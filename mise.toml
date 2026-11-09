@@ -1,0 +1,76 @@
+[tools]
+rust = "1.99.1"
+java = "27"
+kotlin = "2.4.21"
+gradle = "9.9.0"
+hyperfine = "2.0.0"
+"cargo:cargo-nextest" = "0.9.151"
+
+[env]
+RUST_BACKTRACE = "1"
+
+[tasks.setup]
+description = "Install all pinned tools"
+run = "mise install"
+
+[tasks.check]
+description = "Type-check the Rust workspace without producing binaries"
+run = "cargo check --workspace --all-targets"
+
+[tasks.build]
+description = "Build rmt in release mode"
+run = "cargo build --workspace --release"
+
+[tasks.test]
+description = "Run all Rust tests"
+run = "cargo nextest run --workspace"
+
+[tasks.fmt]
+description = "Format Rust sources"
+run = "cargo fmt --all"
+
+[tasks.fmt-check]
+description = "Verify Rust formatting without changing files"
+run = "cargo fmt --all -- --check"
+
+[tasks.lint]
+description = "Run clippy and deny warnings"
+run = "cargo clippy --workspace --all-targets -- -D warnings"
+
+[tasks.oracle]
+description = "Compile a source tree with kotlinc and rmt and compare the output bytes"
+depends = ["build"]
+usage = 'arg "<src>" help="Directory with .kt and .java sources"'
+run = 'scripts/oracle.sh "$usage_src"'
+
+[tasks.corpus]
+description = "Run the live kotlinc-vs-rmt oracle on every fixture under tests/fixtures"
+depends = ["build"]
+run = """
+for dir in tests/fixtures/*/; do
+  scripts/oracle.sh "$dir" || exit 1
+done
+"""
+
+[tasks.ci]
+description = "Formatting, lint and tests"
+depends = ["fmt-check", "lint", "test"]
+
+[tasks.ref-versions]
+description = "Print the reference JVM toolchain (kotlinc, javac, gradle)"
+run = '''
+kotlinc -version
+javac -version
+gradle --version | head -n 3
+'''
+
+[tasks.bench-startup]
+description = "Compare JVM kotlinc startup against the rmt binary on a trivial file"
+depends = ["build"]
+run = '''
+mkdir -p target/bench
+printf 'fun main() = println("hi")\n' > target/bench/Hello.kt
+hyperfine --warmup 2 \
+  'kotlinc target/bench/Hello.kt -d target/bench/kotlinc-out' \
+  'target/release/rmt target/bench/Hello.kt -d target/bench/rmt-out'
+'''

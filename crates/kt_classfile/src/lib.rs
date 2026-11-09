@@ -1,0 +1,9 @@
+//! JVM class file writer. It assigns constant pool indices in the order ASM does, because the
+//! Kotlin compiler writes class files through ASM and byte-identical output depends on that order.
+
+mod class_writer;
+mod constant_pool;
+mod method;
+
+pub use class_writer::{AnnotationValue, ClassWriter};
+pub use method::{IntOp, Method, MethodWriter};

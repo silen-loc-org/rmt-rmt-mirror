@@ -1,0 +1,16 @@
+[package]
+name = "kt_cli"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "rmt"
+path = "src/main.rs"
+
+[dependencies]
+kt_codegen = { path = "../kt_codegen" }
+kt_syntax = { path = "../kt_syntax" }
+
+[lints]
+workspace = true

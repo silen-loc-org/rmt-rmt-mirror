@@ -1,0 +1,42 @@
+# rmt roadmap
+
+Goal: a Kotlin/JVM compiler in Rust whose output is byte-identical to kotlinc 2.4.21 (pinned in
+`UPSTREAM.json`), faster than kotlinc, usable from Gradle, and eventually able to compile its own
+upstream source.
+
+## How a step is accepted
+
+A step is done when:
+
+1. Its fixture lives in `tests/fixtures/<step>/main.kt`, with the kotlinc output in
+   `tests/fixtures/<step>/expected/` (generated with the pinned kotlinc, never edited by hand).
+2. `mise run corpus` reports byte-identical for every fixture, including the earlier ones.
+3. `mise run ci` passes (fmt, clippy with `-D warnings`, tests).
+
+Hill climbing: each step is one change at a time. A change is kept only if it moves the corpus
+forward and does not break an earlier fixture. A failing attempt is reverted, and the diff against
+kotlinc (`javap -v -p`) is written down as the next thing to learn.
+
+## Steps
+
+| # | Step | Fixture | Status |
+|---|------|---------|--------|
+| 1 | Top-level `fun f()` returning Unit, `println("<literal>")`, `main` entry wrapper | `hello` | done |
+| 2 | Calls between same-file functions with no arguments; wrapper placed after all functions | `calls`, `main-first` | done |
+| 3 | `String` parameters: null-check prologue, `@NotNull` parameter annotations, LocalVariableTable for parameters, metadata value parameters, `println(param)`, calls with string-literal arguments | `params` | done |
+| 4 | String templates `"$x"` over `String` parameters (JVM target 1.8 string building) | `templates` | done |
+| 5 | `Int`: literals, parameters, return values, arithmetic (`+ - * / %`), `println(Int)` with temporaries | `ints` | done |
+| 5b | Comparisons, `Boolean`, `if` / `else` | `control` | next |
+| 6 | Local `val` / `var`, assignment, `Boolean`, `if` / `else` (statement and expression), `while`, `for` over ranges | `control` | |
+| 7 | Non-Unit return types, expression bodies `fun f() = ...`, nullable types, `?:`, `!!` | `returns` | |
+| 8 | Classes: primary constructors, properties with getters/setters, methods, inheritance, interfaces | `classes` | |
+| 9 | Standard library calls resolved through kotlin-stdlib metadata (collections, `String` functions) | `stdlib` | |
+| 10 | Java interop: `.java` sources in the same compilation, JDK type resolution from the JDK class files | `java-interop` | |
+| 11 | Multiple files and packages, `-classpath`, `.kotlin_module` for every package | `packages` | |
+| 12 | Generics, lambdas (inline and non-inline), `when`, sealed classes, data classes | `generics` | |
+| 13 | Gradle integration: a Kotlin Gradle plugin route that calls `rmt` instead of kotlinc | `gradle` | |
+| 14 | Speed: rmt at least 4x faster than kotlinc on the same input (hyperfine, one run) | `bench` | |
+| 15 | A real project: compile one of the user's Kotlin+Java modules with byte-identical output | `project` | |
+| 16 | kotlinc's own source compiles with rmt and the output runs the kotlinc test suite | `self` | |
+
+Steps 1 to 5 are complete. Step 5b is the next climb.

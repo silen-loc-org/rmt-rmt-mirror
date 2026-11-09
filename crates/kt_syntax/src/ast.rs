@@ -1,0 +1,75 @@
+/// A parsed file: its top-level functions in declaration order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct File {
+    pub functions: Vec<Function>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Function {
+    pub name: String,
+    pub parameters: Vec<Parameter>,
+    pub return_type: Option<String>,
+    pub body: Vec<Statement>,
+    /// Line of the `fun` keyword.
+    pub line: u32,
+    /// Line of the closing brace.
+    pub end_line: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Parameter {
+    pub name: String,
+    pub type_name: String,
+    pub line: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Statement {
+    /// An expression evaluated for its effect, such as a call.
+    Expr { expr: Expr, line: u32 },
+    /// `return` with an optional value.
+    Return { value: Option<Expr>, line: u32 },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Expr {
+    /// A string literal without templates.
+    String(String),
+    /// A string literal with `$name` templates; it has at least one name part.
+    Template(Vec<Part>),
+    /// An integer literal.
+    Int(i32),
+    /// A reference to a parameter of the enclosing function.
+    Name(String),
+    /// A call to a function of the same file or to `println`.
+    Call(Call),
+    Binary {
+        op: BinaryOp,
+        left: Box<Expr>,
+        right: Box<Expr>,
+        line: u32,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Call {
+    pub callee: String,
+    pub args: Vec<Expr>,
+    pub line: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BinaryOp {
+    Add,
+    Subtract,
+    Multiply,
+    Divide,
+    Remainder,
+}
+
+/// A piece of a string literal: literal text, or a `$name` reference.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Part {
+    Text(String),
+    Name(String),
+}

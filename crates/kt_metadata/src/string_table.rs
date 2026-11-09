@@ -1,0 +1,170 @@
+use std::collections::HashMap;
+
+use crate::proto::{Message, delimited};
+
+// Kotlin: core/metadata.jvm/src/org/jetbrains/kotlin/metadata/jvm/serialization/JvmStringTable.kt
+// Kotlin: core/metadata.jvm/src/org/jetbrains/kotlin/metadata/jvm/deserialization/JvmNameResolverBase.kt:PREDEFINED_STRINGS
+
+const PREDEFINED_STRINGS: &[&str] = &[
+    "kotlin/Any",
+    "kotlin/Nothing",
+    "kotlin/Unit",
+    "kotlin/Throwable",
+    "kotlin/Number",
+    "kotlin/Byte",
+    "kotlin/Double",
+    "kotlin/Float",
+    "kotlin/Int",
+    "kotlin/Long",
+    "kotlin/Short",
+    "kotlin/Boolean",
+    "kotlin/Char",
+    "kotlin/CharSequence",
+    "kotlin/String",
+    "kotlin/Comparable",
+    "kotlin/Enum",
+    "kotlin/Array",
+    "kotlin/ByteArray",
+    "kotlin/DoubleArray",
+    "kotlin/FloatArray",
+    "kotlin/IntArray",
+    "kotlin/LongArray",
+    "kotlin/ShortArray",
+    "kotlin/BooleanArray",
+    "kotlin/CharArray",
+    "kotlin/Cloneable",
+    "kotlin/Annotation",
+    "kotlin/collections/Iterable",
+    "kotlin/collections/MutableIterable",
+    "kotlin/collections/Collection",
+    "kotlin/collections/MutableCollection",
+    "kotlin/collections/List",
+    "kotlin/collections/MutableList",
+    "kotlin/collections/Set",
+    "kotlin/collections/MutableSet",
+    "kotlin/collections/Map",
+    "kotlin/collections/MutableMap",
+    "kotlin/collections/Map.Entry",
+    "kotlin/collections/MutableMap.MutableEntry",
+    "kotlin/collections/Iterator",
+    "kotlin/collections/MutableIterator",
+    "kotlin/collections/ListIterator",
+    "kotlin/collections/MutableListIterator",
+];
+
+const FIELD_RANGE: u32 = 1;
+const FIELD_PREDEFINED_INDEX: u32 = 2;
+const FIELD_OPERATION: u32 = 3;
+const FIELD_RECORD: u32 = 1;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Operation {
+    DescToClassId = 2,
+}
+
+#[derive(Clone, Copy, Default)]
+struct Record {
+    range: Option<i32>,
+    predefined_index: Option<i32>,
+    operation: Option<Operation>,
+}
+
+impl Record {
+    fn is_trivial(&self) -> bool {
+        self.predefined_index.is_none() && self.operation.is_none()
+    }
+
+    fn to_message(self) -> Message {
+        let mut message = Message::new();
+        if let Some(range) = self.range {
+            message.int32(FIELD_RANGE, range);
+        }
+        if let Some(index) = self.predefined_index {
+            message.int32(FIELD_PREDEFINED_INDEX, index);
+        }
+        if let Some(operation) = self.operation {
+            message.int32(FIELD_OPERATION, operation as i32);
+        }
+        message
+    }
+}
+
+/// The string table of a file facade. Strings are numbered in the order they are first used, and
+/// well-known class names are stored as predefined indices.
+#[derive(Default)]
+pub(crate) struct StringTable {
+    strings: Vec<String>,
+    records: Vec<Record>,
+    indices: HashMap<String, i32>,
+}
+
+impl StringTable {
+    pub fn string_index(&mut self, value: &str) -> i32 {
+        if let Some(&index) = self.indices.get(value) {
+            return index;
+        }
+        let index = self.push_string(value.to_owned());
+        match self.records.last_mut() {
+            Some(last) if last.is_trivial() => {
+                last.range = Some(last.range.unwrap_or(1) + 1);
+            }
+            _ => self.records.push(Record::default()),
+        }
+        self.indices.insert(value.to_owned(), index);
+        index
+    }
+
+    /// Index of a class name in JVM internal form, such as `kotlin/Unit`.
+    pub fn class_name_index(&mut self, class_name: &str) -> i32 {
+        if let Some(&index) = self.indices.get(class_name) {
+            return index;
+        }
+        let record = if class_name.contains('$') {
+            self.push_string(class_name.to_owned());
+            Record::default()
+        } else if let Some(predefined) = predefined_index(class_name) {
+            self.push_string(String::new());
+            Record {
+                predefined_index: Some(predefined),
+                ..Record::default()
+            }
+        } else {
+            let descriptor = format!("L{};", class_name.replace('.', "$"));
+            self.push_string(descriptor);
+            Record {
+                operation: Some(Operation::DescToClassId),
+                ..Record::default()
+            }
+        };
+        let index = i32::try_from(self.strings.len() - 1).expect("string table overflow");
+        self.records.push(record);
+        self.indices.insert(class_name.to_owned(), index);
+        index
+    }
+
+    /// The record list, written as the start of the metadata payload.
+    pub fn serialize_records(&self) -> Vec<u8> {
+        let mut table = Message::new();
+        for record in &self.records {
+            table.message(FIELD_RECORD, record.to_message());
+        }
+        delimited(&table.into_bytes())
+    }
+
+    pub fn into_strings(self) -> Vec<String> {
+        self.strings
+    }
+
+    fn push_string(&mut self, value: String) -> i32 {
+        let index = i32::try_from(self.strings.len()).expect("string table overflow");
+        self.strings.push(value);
+        index
+    }
+}
+
+fn predefined_index(class_name: &str) -> Option<i32> {
+    PREDEFINED_STRINGS
+        .iter()
+        .position(|name| *name == class_name)
+        .map(|index| i32::try_from(index).expect("predefined table is small"))
+}

@@ -1,0 +1,251 @@
+use crate::ParseError;
+use crate::ast::Part;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Token {
+    Fun,
+    Return,
+    Ident(String),
+    Str(Vec<Part>),
+    Int(i32),
+    LParen,
+    RParen,
+    LBrace,
+    RBrace,
+    Colon,
+    Comma,
+    Semicolon,
+    Plus,
+    Minus,
+    Star,
+    Slash,
+    Percent,
+    Eof,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct Spanned {
+    pub token: Token,
+    pub line: u32,
+}
+
+pub(crate) fn tokenize(source: &str) -> Result<Vec<Spanned>, ParseError> {
+    let chars: Vec<char> = source.chars().collect();
+    let mut tokens = Vec::new();
+    let mut line = 1;
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        let token = match c {
+            '\n' => {
+                line += 1;
+                i += 1;
+                continue;
+            }
+            c if c.is_whitespace() => {
+                i += 1;
+                continue;
+            }
+            '/' if chars.get(i + 1) == Some(&'/') => {
+                while i < chars.len() && chars[i] != '\n' {
+                    i += 1;
+                }
+                continue;
+            }
+            '(' => Token::LParen,
+            ')' => Token::RParen,
+            '{' => Token::LBrace,
+            '}' => Token::RBrace,
+            ':' => Token::Colon,
+            ',' => Token::Comma,
+            ';' => Token::Semicolon,
+            '+' => Token::Plus,
+            '-' => Token::Minus,
+            '*' => Token::Star,
+            '/' => Token::Slash,
+            '%' => Token::Percent,
+            '"' => {
+                let (parts, next) = read_string(&chars, i, line)?;
+                tokens.push(Spanned {
+                    token: Token::Str(parts),
+                    line,
+                });
+                i = next;
+                continue;
+            }
+            c if c.is_ascii_digit() => {
+                let start = i;
+                while i < chars.len() && chars[i].is_ascii_digit() {
+                    i += 1;
+                }
+                let digits: String = chars[start..i].iter().collect();
+                let value = digits.parse::<i32>().map_err(|_| ParseError {
+                    line,
+                    message: format!("integer literal `{digits}` is out of range"),
+                })?;
+                tokens.push(Spanned {
+                    token: Token::Int(value),
+                    line,
+                });
+                continue;
+            }
+            c if c.is_alphabetic() || c == '_' => {
+                let start = i;
+                while i < chars.len() && (chars[i].is_alphanumeric() || chars[i] == '_') {
+                    i += 1;
+                }
+                let word: String = chars[start..i].iter().collect();
+                let token = match word.as_str() {
+                    "fun" => Token::Fun,
+                    "return" => Token::Return,
+                    _ => Token::Ident(word),
+                };
+                tokens.push(Spanned { token, line });
+                continue;
+            }
+            other => {
+                return Err(ParseError {
+                    line,
+                    message: format!("unexpected character `{other}`"),
+                });
+            }
+        };
+        tokens.push(Spanned { token, line });
+        i += 1;
+    }
+    tokens.push(Spanned {
+        token: Token::Eof,
+        line,
+    });
+    Ok(tokens)
+}
+
+/// Reads a string literal that starts at `start` (the opening quote). Returns its parts and the
+/// index after the closing quote. Adjacent text is merged.
+fn read_string(chars: &[char], start: usize, line: u32) -> Result<(Vec<Part>, usize), ParseError> {
+    let mut parts: Vec<Part> = Vec::new();
+    let mut text = String::new();
+    let mut i = start + 1;
+    loop {
+        match chars.get(i).copied() {
+            None | Some('\n') => {
+                return Err(ParseError {
+                    line,
+                    message: "unterminated string literal".to_owned(),
+                });
+            }
+            Some('"') => {
+                if !text.is_empty() || parts.is_empty() {
+                    parts.push(Part::Text(text));
+                }
+                return Ok((parts, i + 1));
+            }
+            Some('$') => {
+                let name_start = i + 1;
+                match chars.get(name_start).copied() {
+                    Some(c) if c.is_alphabetic() || c == '_' => {
+                        let mut end = name_start;
+                        while end < chars.len()
+                            && (chars[end].is_alphanumeric() || chars[end] == '_')
+                        {
+                            end += 1;
+                        }
+                        if !text.is_empty() {
+                            parts.push(Part::Text(std::mem::take(&mut text)));
+                        }
+                        parts.push(Part::Name(chars[name_start..end].iter().collect()));
+                        i = end;
+                    }
+                    Some('{') => {
+                        return Err(ParseError {
+                            line,
+                            message: "`${...}` string templates are not supported yet".to_owned(),
+                        });
+                    }
+                    _ => {
+                        text.push('$');
+                        i += 1;
+                    }
+                }
+            }
+            Some('\\') => {
+                let escaped = chars.get(i + 1).copied();
+                let value = match escaped {
+                    Some('n') => '\n',
+                    Some('t') => '\t',
+                    Some('"') => '"',
+                    Some('\\') => '\\',
+                    Some('$') => '$',
+                    other => {
+                        return Err(ParseError {
+                            line,
+                            message: format!(
+                                "unsupported escape sequence `\\{}`",
+                                other.unwrap_or(' ')
+                            ),
+                        });
+                    }
+                };
+                text.push(value);
+                i += 2;
+            }
+            Some(c) => {
+                text.push(c);
+                i += 1;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Token, tokenize};
+    use crate::ast::Part;
+
+    #[test]
+    fn tokenizes_a_call_with_a_string() {
+        let tokens = tokenize("fun main() {\n    println(\"hi\")\n}\n").unwrap();
+        let kinds: Vec<Token> = tokens.into_iter().map(|t| t.token).collect();
+        assert_eq!(kinds[0], Token::Fun);
+        assert_eq!(kinds[1], Token::Ident("main".to_owned()));
+        assert_eq!(kinds[5], Token::Ident("println".to_owned()));
+        assert_eq!(kinds[7], Token::Str(vec![Part::Text("hi".to_owned())]));
+    }
+
+    #[test]
+    fn splits_templates_into_parts() {
+        let tokens = tokenize("\"Hello, $name!\"").unwrap();
+        assert_eq!(
+            tokens[0].token,
+            Token::Str(vec![
+                Part::Text("Hello, ".to_owned()),
+                Part::Name("name".to_owned()),
+                Part::Text("!".to_owned()),
+            ])
+        );
+    }
+
+    #[test]
+    fn lone_dollar_is_text() {
+        let tokens = tokenize("\"cost $ 5\"").unwrap();
+        assert_eq!(
+            tokens[0].token,
+            Token::Str(vec![Part::Text("cost $ 5".to_owned())])
+        );
+    }
+
+    #[test]
+    fn rejects_braced_templates() {
+        let error = tokenize("\"${x}\"").unwrap_err();
+        assert_eq!(error.line, 1);
+    }
+
+    #[test]
+    fn tokenizes_integers_and_operators() {
+        let tokens = tokenize("return n + 41").unwrap();
+        let kinds: Vec<Token> = tokens.into_iter().map(|t| t.token).collect();
+        assert_eq!(kinds[0], Token::Return);
+        assert_eq!(kinds[2], Token::Plus);
+        assert_eq!(kinds[3], Token::Int(41));
+    }
+}

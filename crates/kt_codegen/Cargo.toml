@@ -1,0 +1,13 @@
+[package]
+name = "kt_codegen"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+kt_classfile = { path = "../kt_classfile" }
+kt_metadata = { path = "../kt_metadata" }
+kt_syntax = { path = "../kt_syntax" }
+
+[lints]
+workspace = true

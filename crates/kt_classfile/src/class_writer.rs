@@ -1,0 +1,268 @@
+use crate::constant_pool::ConstantPool;
+use crate::method::{Code, Method, MethodWriter};
+
+const MAGIC: u32 = 0xCAFE_BABE;
+const TAG_INT: u8 = b'I';
+const TAG_STRING: u8 = b's';
+const TAG_ARRAY: u8 = b'[';
+
+/// A value of a class-level annotation element.
+pub enum AnnotationValue {
+    Int(i32),
+    Ints(Vec<i32>),
+    Strings(Vec<String>),
+}
+
+enum Element {
+    Int(u16),
+    String(u16),
+    Array(Vec<Element>),
+}
+
+struct Annotation {
+    descriptor: u16,
+    pairs: Vec<(u16, Element)>,
+}
+
+struct MethodNames {
+    code: u16,
+    line_numbers: Option<u16>,
+    local_variables: Option<u16>,
+    parameter_annotations: Option<u16>,
+}
+
+pub struct ClassWriter {
+    pool: ConstantPool,
+    major_version: u16,
+    access: u16,
+    this_class: u16,
+    super_class: u16,
+    methods: Vec<Method>,
+    annotations: Vec<Annotation>,
+    source_file: Option<u16>,
+}
+
+impl ClassWriter {
+    pub fn new(access: u16, name: &str, super_name: &str, major_version: u16) -> Self {
+        let mut pool = ConstantPool::default();
+        let this_class = pool.class(name);
+        let super_class = pool.class(super_name);
+        Self {
+            pool,
+            major_version,
+            access,
+            this_class,
+            super_class,
+            methods: Vec::new(),
+            annotations: Vec::new(),
+            source_file: None,
+        }
+    }
+
+    pub fn method(&mut self, access: u16, name: &str, descriptor: &str) -> MethodWriter<'_> {
+        let name = self.pool.utf8(name);
+        let descriptor = self.pool.utf8(descriptor);
+        MethodWriter::new(&mut self.pool, access, name, descriptor)
+    }
+
+    pub fn add_method(&mut self, method: Method) {
+        self.methods.push(method);
+    }
+
+    pub fn visit_annotation(&mut self, descriptor: &str, values: Vec<(&str, AnnotationValue)>) {
+        let descriptor = self.pool.utf8(descriptor);
+        let mut pairs = Vec::with_capacity(values.len());
+        for (name, value) in values {
+            let name = self.pool.utf8(name);
+            let element = self.element(value);
+            pairs.push((name, element));
+        }
+        self.annotations.push(Annotation { descriptor, pairs });
+    }
+
+    pub fn visit_source(&mut self, file: &str) {
+        self.source_file = Some(self.pool.utf8(file));
+    }
+
+    pub fn to_bytes(mut self) -> Vec<u8> {
+        let mut method_names = Vec::with_capacity(self.methods.len());
+        for method in &self.methods {
+            let code = &method.code;
+            let code_name = self.pool.utf8("Code");
+            let line_numbers = (!code.lines.is_empty()).then(|| self.pool.utf8("LineNumberTable"));
+            let local_variables =
+                (!code.locals.is_empty()).then(|| self.pool.utf8("LocalVariableTable"));
+            let parameter_annotations = (!method.parameter_annotations.is_empty())
+                .then(|| self.pool.utf8("RuntimeInvisibleParameterAnnotations"));
+            method_names.push(MethodNames {
+                code: code_name,
+                line_numbers,
+                local_variables,
+                parameter_annotations,
+            });
+        }
+        let source_name = self.source_file.map(|_| self.pool.utf8("SourceFile"));
+        let annotations_name =
+            (!self.annotations.is_empty()).then(|| self.pool.utf8("RuntimeVisibleAnnotations"));
+
+        let mut out = Vec::new();
+        out.extend_from_slice(&MAGIC.to_be_bytes());
+        push_u16(&mut out, 0);
+        push_u16(&mut out, self.major_version);
+        self.pool.write_to(&mut out);
+        push_u16(&mut out, self.access);
+        push_u16(&mut out, self.this_class);
+        push_u16(&mut out, self.super_class);
+        push_u16(&mut out, 0);
+        push_u16(&mut out, 0);
+        push_u16(&mut out, count(self.methods.len()));
+        for (method, names) in self.methods.iter().zip(&method_names) {
+            write_method(&mut out, method, names);
+        }
+
+        let attribute_count =
+            u16::from(source_name.is_some()) + u16::from(annotations_name.is_some());
+        push_u16(&mut out, attribute_count);
+        if let (Some(name), Some(file)) = (source_name, self.source_file) {
+            push_attribute(&mut out, name, &file.to_be_bytes());
+        }
+        if let Some(name) = annotations_name {
+            let body = annotations_body(&self.annotations);
+            push_attribute(&mut out, name, &body);
+        }
+        out
+    }
+
+    fn element(&mut self, value: AnnotationValue) -> Element {
+        match value {
+            AnnotationValue::Int(value) => Element::Int(self.pool.integer(value)),
+            AnnotationValue::Ints(values) => Element::Array(
+                values
+                    .into_iter()
+                    .map(|value| Element::Int(self.pool.integer(value)))
+                    .collect(),
+            ),
+            AnnotationValue::Strings(values) => Element::Array(
+                values
+                    .iter()
+                    .map(|value| Element::String(self.pool.utf8(value)))
+                    .collect(),
+            ),
+        }
+    }
+}
+
+fn write_method(out: &mut Vec<u8>, method: &Method, names: &MethodNames) {
+    push_u16(out, method.access);
+    push_u16(out, method.name);
+    push_u16(out, method.descriptor);
+    let parameter_annotations = names.parameter_annotations.map(|name| (name, method));
+    push_u16(out, 1 + u16::from(parameter_annotations.is_some()));
+    let body = code_body(&method.code, names);
+    push_attribute(out, names.code, &body);
+    if let Some((name, method)) = parameter_annotations {
+        let body = parameter_annotations_body(&method.parameter_annotations);
+        push_attribute(out, name, &body);
+    }
+}
+
+fn code_body(code: &Code, names: &MethodNames) -> Vec<u8> {
+    let mut body = Vec::new();
+    push_u16(&mut body, code.max_stack);
+    push_u16(&mut body, code.max_locals);
+    let code_length = u32::try_from(code.bytes.len()).expect("method code exceeds u32");
+    body.extend_from_slice(&code_length.to_be_bytes());
+    body.extend_from_slice(&code.bytes);
+    push_u16(&mut body, 0);
+
+    let mut attributes = Vec::new();
+    let mut attribute_count = 0;
+    if let Some(name) = names.line_numbers {
+        let mut table = Vec::new();
+        push_u16(&mut table, count(code.lines.len()));
+        for &(pc, line) in &code.lines {
+            push_u16(&mut table, pc);
+            push_u16(&mut table, line);
+        }
+        push_attribute(&mut attributes, name, &table);
+        attribute_count += 1;
+    }
+    if let Some(name) = names.local_variables {
+        let length = u16::try_from(code.bytes.len()).expect("method code exceeds 65535 bytes");
+        let mut table = Vec::new();
+        push_u16(&mut table, count(code.locals.len()));
+        for local in &code.locals {
+            push_u16(&mut table, 0);
+            push_u16(&mut table, length);
+            push_u16(&mut table, local.name);
+            push_u16(&mut table, local.descriptor);
+            push_u16(&mut table, local.slot);
+        }
+        push_attribute(&mut attributes, name, &table);
+        attribute_count += 1;
+    }
+    push_u16(&mut body, attribute_count);
+    body.extend_from_slice(&attributes);
+    body
+}
+
+fn parameter_annotations_body(parameters: &[Vec<u16>]) -> Vec<u8> {
+    let mut body = vec![u8::try_from(parameters.len()).expect("too many parameters")];
+    for annotations in parameters {
+        push_u16(&mut body, count(annotations.len()));
+        for &descriptor in annotations {
+            push_u16(&mut body, descriptor);
+            push_u16(&mut body, 0);
+        }
+    }
+    body
+}
+
+fn annotations_body(annotations: &[Annotation]) -> Vec<u8> {
+    let mut body = Vec::new();
+    push_u16(&mut body, count(annotations.len()));
+    for annotation in annotations {
+        push_u16(&mut body, annotation.descriptor);
+        push_u16(&mut body, count(annotation.pairs.len()));
+        for (name, element) in &annotation.pairs {
+            push_u16(&mut body, *name);
+            write_element(&mut body, element);
+        }
+    }
+    body
+}
+
+fn write_element(out: &mut Vec<u8>, element: &Element) {
+    match element {
+        Element::Int(index) => {
+            out.push(TAG_INT);
+            push_u16(out, *index);
+        }
+        Element::String(index) => {
+            out.push(TAG_STRING);
+            push_u16(out, *index);
+        }
+        Element::Array(items) => {
+            out.push(TAG_ARRAY);
+            push_u16(out, count(items.len()));
+            for item in items {
+                write_element(out, item);
+            }
+        }
+    }
+}
+
+fn push_attribute(out: &mut Vec<u8>, name: u16, body: &[u8]) {
+    push_u16(out, name);
+    let length = u32::try_from(body.len()).expect("attribute exceeds u32");
+    out.extend_from_slice(&length.to_be_bytes());
+    out.extend_from_slice(body);
+}
+
+fn push_u16(out: &mut Vec<u8>, value: u16) {
+    out.extend_from_slice(&value.to_be_bytes());
+}
+
+fn count(length: usize) -> u16 {
+    u16::try_from(length).expect("class file table exceeds 65535 entries")
+}
