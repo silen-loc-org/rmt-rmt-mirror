@@ -36,6 +36,33 @@ pub enum Statement {
         else_body: Option<Vec<Statement>>,
         line: u32,
     },
+    /// `val name = value` or `var name = value`.
+    Local {
+        name: String,
+        mutable: bool,
+        value: Expr,
+        line: u32,
+    },
+    /// `name = value` for a `var`.
+    Assign {
+        name: String,
+        value: Expr,
+        line: u32,
+    },
+    /// `while (condition) { ... }`.
+    While {
+        condition: Condition,
+        body: Vec<Statement>,
+        line: u32,
+    },
+    /// `for (name in from..to) { ... }`, with both bounds inclusive integer literals.
+    For {
+        name: String,
+        from: i32,
+        to: i32,
+        body: Vec<Statement>,
+        line: u32,
+    },
 }
 
 /// A comparison of two `Int` values, used as an `if` condition.

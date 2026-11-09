@@ -11,6 +11,7 @@ const ALOAD: u8 = 0x19;
 const ALOAD_0: u8 = 0x2a;
 const ISTORE: u8 = 0x36;
 const ISTORE_0: u8 = 0x3b;
+const IINC: u8 = 0x84;
 const IF_ICMPEQ: u8 = 0x9f;
 const IF_ICMPNE: u8 = 0xa0;
 const IF_ICMPLT: u8 = 0xa1;
@@ -48,15 +49,43 @@ pub(crate) struct Code {
     pub max_locals: u16,
     pub bytes: Vec<u8>,
     pub lines: Vec<(u16, u16)>,
-    pub locals: Vec<LocalVariable>,
-    /// Offsets of the branch targets, which get a frame in the StackMapTable.
-    pub frames: Vec<u16>,
+    pub locals: Vec<LocalEntry>,
+    pub entry_locals: Vec<VerificationType>,
+    pub frames: Vec<Frame>,
 }
 
-pub(crate) struct LocalVariable {
+pub(crate) struct LocalEntry {
     pub name: u16,
     pub descriptor: u16,
     pub slot: u16,
+    pub start: u16,
+    pub end: u16,
+}
+
+/// A local variable whose names are not in the constant pool yet. They are added when the method
+/// is finished, in the order the table lists them, as kotlinc does.
+struct PendingLocal {
+    name: String,
+    descriptor: String,
+    slot: u16,
+    start: u16,
+    end: u16,
+}
+
+/// The type of a local or stack value in a stack map frame.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum VerificationType {
+    /// The slot holds no value on every path to the frame.
+    Top,
+    Integer,
+    Object(String),
+}
+
+/// A stack map frame at a branch target: the locals definitely assigned there.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Frame {
+    pub pc: u16,
+    pub locals: Vec<VerificationType>,
 }
 
 /// An `int` arithmetic instruction.
@@ -108,6 +137,13 @@ impl IntCompare {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Label(usize);
 
+#[derive(Default)]
+struct LabelState {
+    pc: Option<usize>,
+    /// The locals of each jump that targets this label.
+    incoming: Vec<Vec<VerificationType>>,
+}
+
 /// Writes the code of one method. Constant pool entries are requested as instructions are emitted,
 /// in the same order ASM requests them.
 pub struct MethodWriter<'a> {
@@ -120,12 +156,20 @@ pub struct MethodWriter<'a> {
     max_stack: i32,
     max_locals: u16,
     lines: Vec<(u16, u16)>,
-    locals: Vec<LocalVariable>,
     parameter_annotations: Vec<Vec<u16>>,
-    labels: Vec<Option<usize>>,
+    labels: Vec<LabelState>,
     /// Jump operands to patch: (instruction offset, operand offset, target).
     fixups: Vec<(usize, usize, Label)>,
-    frames: Vec<usize>,
+    frames: Vec<Frame>,
+    /// Locals definitely assigned at the current point, or `None` after an unconditional jump.
+    state: Option<Vec<VerificationType>>,
+    entry_locals: Vec<VerificationType>,
+    /// Locals whose scope is open, in declaration order.
+    open_locals: Vec<PendingLocal>,
+    /// Locals whose scope has closed, in the order they closed.
+    closed_locals: Vec<PendingLocal>,
+    /// Parameters, which cover the whole method.
+    parameters: Vec<PendingLocal>,
 }
 
 impl<'a> MethodWriter<'a> {
@@ -140,12 +184,22 @@ impl<'a> MethodWriter<'a> {
             max_stack: 0,
             max_locals: 0,
             lines: Vec::new(),
-            locals: Vec::new(),
             parameter_annotations: Vec::new(),
             labels: Vec::new(),
             fixups: Vec::new(),
             frames: Vec::new(),
+            state: Some(Vec::new()),
+            entry_locals: Vec::new(),
+            open_locals: Vec::new(),
+            closed_locals: Vec::new(),
+            parameters: Vec::new(),
         }
+    }
+
+    /// Sets the locals the method starts with, which are its parameters.
+    pub fn set_entry_locals(&mut self, locals: Vec<VerificationType>) {
+        self.state = Some(locals.clone());
+        self.entry_locals = locals;
     }
 
     pub fn ldc_string(&mut self, value: &str) {
@@ -191,6 +245,7 @@ impl<'a> MethodWriter<'a> {
 
     pub fn return_void(&mut self) {
         self.emit(&[RETURN], 0);
+        self.state = None;
     }
 
     /// Allocates an uninitialized instance of `class`, which must then be initialized.
@@ -247,6 +302,12 @@ impl<'a> MethodWriter<'a> {
         } else {
             self.emit(&[ISTORE, slot], -1);
         }
+        self.assign(slot, VerificationType::Integer);
+    }
+
+    /// Adds a constant to the `int` in `slot` in place.
+    pub fn increment_int(&mut self, slot: u8, amount: i8) {
+        self.emit(&[IINC, slot, amount as u8], 0);
     }
 
     pub fn int_op(&mut self, op: IntOp) {
@@ -262,6 +323,7 @@ impl<'a> MethodWriter<'a> {
 
     pub fn return_int(&mut self) {
         self.emit(&[IRETURN], -1);
+        self.state = None;
     }
 
     /// Discards the value on top of the stack.
@@ -271,15 +333,42 @@ impl<'a> MethodWriter<'a> {
 
     /// Creates a label that jumps can refer to before it is placed.
     pub fn new_label(&mut self) -> Label {
-        self.labels.push(None);
+        self.labels.push(LabelState::default());
         Label(self.labels.len() - 1)
     }
 
-    /// Places `label` at the next instruction. It becomes a stack map frame.
+    /// Places `label` at the next instruction. Jumps to it that come earlier have already been
+    /// recorded, so the locals there are those assigned on every path.
     pub fn place(&mut self, label: Label) {
-        assert!(self.labels[label.0].is_none(), "label placed twice");
-        self.labels[label.0] = Some(self.code.len());
-        self.frames.push(self.code.len());
+        let state = &mut self.labels[label.0];
+        assert!(state.pc.is_none(), "label placed twice");
+        state.pc = Some(self.code.len());
+        let incoming = std::mem::take(&mut state.incoming);
+        let mut merged = self.state.clone();
+        for locals in &incoming {
+            merged = Some(match merged {
+                None => locals.clone(),
+                Some(current) => intersect(&current, locals),
+            });
+        }
+        if !incoming.is_empty() {
+            let pc = u16::try_from(self.code.len()).expect("method code exceeds 65535 bytes");
+            self.frames.push(Frame {
+                pc,
+                locals: merged.clone().unwrap_or_default(),
+            });
+        }
+        self.state = merged;
+    }
+
+    /// Places the head of a loop. Its back edge is emitted after it, so it always gets a frame.
+    pub fn place_loop_head(&mut self, label: Label) {
+        self.place(label);
+        let pc = u16::try_from(self.code.len()).expect("method code exceeds 65535 bytes");
+        if self.frames.last().is_none_or(|frame| frame.pc != pc) {
+            let locals = self.state.clone().unwrap_or_default();
+            self.frames.push(Frame { pc, locals });
+        }
     }
 
     /// Jumps to `target` when the two `int`s on the stack satisfy `condition`.
@@ -289,6 +378,7 @@ impl<'a> MethodWriter<'a> {
 
     pub fn goto(&mut self, target: Label) {
         self.emit_jump(GOTO, target, 0);
+        self.state = None;
     }
 
     /// Maps the following instructions to a source line.
@@ -302,14 +392,40 @@ impl<'a> MethodWriter<'a> {
         self.max_locals = count;
     }
 
-    /// Declares a local that covers the whole method body.
-    pub fn local_variable(&mut self, name: &str, descriptor: &str, slot: u16) {
-        let name = self.pool.utf8(name);
-        let descriptor = self.pool.utf8(descriptor);
-        self.locals.push(LocalVariable {
-            name,
-            descriptor,
+    /// Starts the scope of a local at the current position. Call it after the local is stored.
+    pub fn declare_local(&mut self, name: &str, descriptor: &str, slot: u16) {
+        let start = u16::try_from(self.code.len()).expect("method code exceeds 65535 bytes");
+        self.open_locals.push(PendingLocal {
+            name: name.to_owned(),
+            descriptor: descriptor.to_owned(),
             slot,
+            start,
+            end: start,
+        });
+    }
+
+    /// The number of open local scopes, to pass to `close_scope` when a block ends.
+    pub fn scope_mark(&self) -> usize {
+        self.open_locals.len()
+    }
+
+    /// Ends the scopes of the locals declared after `mark`.
+    pub fn close_scope(&mut self, mark: usize) {
+        let end = u16::try_from(self.code.len()).expect("method code exceeds 65535 bytes");
+        for mut local in self.open_locals.split_off(mark) {
+            local.end = end;
+            self.closed_locals.push(local);
+        }
+    }
+
+    /// Declares a parameter. Its scope covers the whole method.
+    pub fn local_variable(&mut self, name: &str, descriptor: &str, slot: u16) {
+        self.parameters.push(PendingLocal {
+            name: name.to_owned(),
+            descriptor: descriptor.to_owned(),
+            slot,
+            start: 0,
+            end: 0,
         });
     }
 
@@ -323,23 +439,40 @@ impl<'a> MethodWriter<'a> {
     }
 
     pub fn finish(mut self) -> Method {
+        let code_length = u16::try_from(self.code.len()).expect("method code exceeds 65535 bytes");
+        self.close_scope(0);
+        for mut parameter in std::mem::take(&mut self.parameters) {
+            parameter.end = code_length;
+            self.closed_locals.push(parameter);
+        }
+        let closed = std::mem::take(&mut self.closed_locals);
+        let mut locals = Vec::with_capacity(closed.len());
+        for local in closed {
+            locals.push(LocalEntry {
+                name: self.pool.utf8(&local.name),
+                descriptor: self.pool.utf8(&local.descriptor),
+                slot: local.slot,
+                start: local.start,
+                end: local.end,
+            });
+        }
         for (instruction, operand, label) in std::mem::take(&mut self.fixups) {
-            let target = self.labels[label.0].expect("jump to a label that was never placed");
+            let target = self.labels[label.0]
+                .pc
+                .expect("jump to a label that was never placed");
             let offset = i16::try_from(target as i64 - instruction as i64)
                 .expect("jump offset exceeds 16 bits");
             self.code[operand..operand + 2].copy_from_slice(&offset.to_be_bytes());
         }
-        let mut frames: Vec<u16> = self
-            .frames
-            .iter()
-            .map(|pc| u16::try_from(*pc).expect("method code exceeds 65535 bytes"))
-            .collect();
-        frames.sort_unstable();
-        frames.dedup();
+        let mut frames: Vec<Frame> = Vec::new();
+        for frame in std::mem::take(&mut self.frames) {
+            match frames.last() {
+                Some(last) if last.pc == frame.pc => *frames.last_mut().expect("checked") = frame,
+                _ => frames.push(frame),
+            }
+        }
         assert!(
-            frames
-                .last()
-                .is_none_or(|pc| usize::from(*pc) < self.code.len()),
+            frames.last().is_none_or(|frame| frame.pc < code_length),
             "a label was placed after the last instruction"
         );
         Method {
@@ -351,10 +484,21 @@ impl<'a> MethodWriter<'a> {
                 max_locals: self.max_locals,
                 bytes: self.code,
                 lines: self.lines,
-                locals: self.locals,
+                locals,
+                entry_locals: self.entry_locals,
                 frames,
             },
             parameter_annotations: self.parameter_annotations,
+        }
+    }
+
+    fn assign(&mut self, slot: u8, ty: VerificationType) {
+        if let Some(state) = &mut self.state {
+            let slot = usize::from(slot);
+            if state.len() <= slot {
+                state.resize(slot + 1, VerificationType::Top);
+            }
+            state[slot] = ty;
         }
     }
 
@@ -372,8 +516,25 @@ impl<'a> MethodWriter<'a> {
     fn emit_jump(&mut self, opcode: u8, target: Label, stack_delta: i32) {
         let instruction = self.code.len();
         self.fixups.push((instruction, instruction + 1, target));
+        if let Some(state) = self.state.clone() {
+            self.labels[target.0].incoming.push(state);
+        }
         self.emit(&[opcode, 0, 0], stack_delta);
     }
+}
+
+/// The locals that both inputs agree on. A slot where they differ, or where one has no value,
+/// becomes `Top`.
+fn intersect(a: &[VerificationType], b: &[VerificationType]) -> Vec<VerificationType> {
+    (0..a.len().min(b.len()))
+        .map(|slot| {
+            if a[slot] == b[slot] {
+                a[slot].clone()
+            } else {
+                VerificationType::Top
+            }
+        })
+        .collect()
 }
 
 /// Returns the operand stack slots taken by the arguments and by the return value of a method
@@ -429,7 +590,7 @@ fn skip_type(descriptor: &str, start: usize) -> usize {
 
 #[cfg(test)]
 mod tests {
-    use super::descriptor_slots;
+    use super::{VerificationType, descriptor_slots, intersect};
 
     #[test]
     fn slots_of_descriptors() {
@@ -437,5 +598,12 @@ mod tests {
         assert_eq!(descriptor_slots("(Ljava/lang/Object;)V"), (1, 0));
         assert_eq!(descriptor_slots("([Ljava/lang/String;)V"), (1, 0));
         assert_eq!(descriptor_slots("(JD)J"), (4, 2));
+    }
+
+    #[test]
+    fn intersection_keeps_agreeing_slots() {
+        let a = [VerificationType::Integer, VerificationType::Integer];
+        let b = [VerificationType::Integer];
+        assert_eq!(intersect(&a, &b), vec![VerificationType::Integer]);
     }
 }

@@ -6,4 +6,4 @@ mod constant_pool;
 mod method;
 
 pub use class_writer::{AnnotationValue, ClassWriter};
-pub use method::{IntCompare, IntOp, Label, Method, MethodWriter};
+pub use method::{IntCompare, IntOp, Label, Method, MethodWriter, VerificationType};

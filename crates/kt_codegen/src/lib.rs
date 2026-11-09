@@ -3,7 +3,9 @@
 
 use std::fmt;
 
-use kt_classfile::{AnnotationValue, ClassWriter, IntCompare, IntOp, MethodWriter};
+use kt_classfile::{
+    AnnotationValue, ClassWriter, IntCompare, IntOp, MethodWriter, VerificationType,
+};
 use kt_metadata::{
     FunctionSignature, METADATA_VERSION, ValueParameter, encode_file_facade, serialize_module,
 };
@@ -25,6 +27,7 @@ const FILE_FACADE_EXTRA_FLAGS: i32 = 48;
 const INTRINSICS: &str = "kotlin/jvm/internal/Intrinsics";
 const NOT_NULL_ANNOTATION: &str = "Lorg/jetbrains/annotations/NotNull;";
 const STRING_BUILDER: &str = "java/lang/StringBuilder";
+const STRING_CLASS: &str = "java/lang/String";
 const STRING_DESCRIPTOR: &str = "Ljava/lang/String;";
 const PRINT_STREAM: &str = "java/io/PrintStream";
 const SYSTEM_OUT: (&str, &str, &str) = ("java/lang/System", "out", "Ljava/io/PrintStream;");
@@ -92,6 +95,15 @@ impl Ty {
             Ty::String => "kotlin/String",
         }
     }
+
+    /// The type a local of this kind has in a stack map frame.
+    fn verification_type(self) -> VerificationType {
+        match self {
+            Ty::Int => VerificationType::Integer,
+            Ty::String => VerificationType::Object(STRING_CLASS.to_owned()),
+            Ty::Unit => VerificationType::Top,
+        }
+    }
 }
 
 /// Everything lowering needs to know about the file's functions.
@@ -107,23 +119,68 @@ struct Signature {
     return_type: Ty,
 }
 
-/// The parameters of the function being lowered. Parameter `i` is in slot `i`, because every
-/// supported parameter type takes one slot.
+/// A name visible in a function body: the slot it lives in and what it may do.
+#[derive(Debug, Clone, Copy)]
+struct Binding {
+    slot: u8,
+    ty: Ty,
+    mutable: bool,
+}
+
+struct Local {
+    name: String,
+    binding: Binding,
+}
+
+/// The slots and the visible names of the function being lowered. Slots are not reused, and a
+/// temporary takes the slot just above the locals declared so far.
 struct Scope {
     parameters: Vec<(String, Ty)>,
+    locals: Vec<Local>,
+    next_slot: u8,
+    max_slot: u8,
 }
 
 impl Scope {
-    fn lookup(&self, name: &str) -> Option<(u8, Ty)> {
+    fn new(parameters: &[(String, Ty)]) -> Self {
+        let next_slot = u8::try_from(parameters.len()).expect("too many parameters");
+        Self {
+            parameters: parameters.to_vec(),
+            locals: Vec::new(),
+            next_slot,
+            max_slot: next_slot,
+        }
+    }
+
+    fn resolve(&self, name: &str) -> Option<Binding> {
+        if let Some(local) = self.locals.iter().rev().find(|local| local.name == name) {
+            return Some(local.binding);
+        }
         self.parameters
             .iter()
             .position(|(parameter, _)| parameter == name)
-            .map(|index| {
-                (
-                    u8::try_from(index).expect("too many parameters"),
-                    self.parameters[index].1,
-                )
+            .map(|index| Binding {
+                slot: u8::try_from(index).expect("too many parameters"),
+                ty: self.parameters[index].1,
+                mutable: false,
             })
+    }
+
+    fn declare(&mut self, name: &str, ty: Ty, mutable: bool) -> u8 {
+        let slot = self.next_slot;
+        self.next_slot += 1;
+        self.max_slot = self.max_slot.max(self.next_slot);
+        self.locals.push(Local {
+            name: name.to_owned(),
+            binding: Binding { slot, ty, mutable },
+        });
+        slot
+    }
+
+    fn temporary(&mut self) -> u8 {
+        let slot = self.next_slot;
+        self.max_slot = self.max_slot.max(slot + 1);
+        slot
     }
 }
 
@@ -251,15 +308,38 @@ fn metadata_signature(signature: &Signature) -> FunctionSignature {
     }
 }
 
-/// Checks a function's body, so that lowering never has to guess.
-fn check_function(context: &Context, function: &Function) -> Result<(), CodegenError> {
-    let signature = context
+fn function_descriptor(parameters: &[Ty], return_type: Ty) -> String {
+    let mut descriptor = String::from("(");
+    for ty in parameters {
+        descriptor.push_str(ty.descriptor());
+    }
+    descriptor.push(')');
+    descriptor.push_str(return_type.descriptor());
+    descriptor
+}
+
+fn signature_for<'a>(context: &'a Context, function: &Function) -> &'a Signature {
+    context
         .functions
         .iter()
         .find(|signature| signature.name == function.name)
-        .expect("every function has a signature");
-    let scope = scope_of(function, signature);
-    check_statements(context, &scope, signature, &function.body)?;
+        .expect("every function has a signature")
+}
+
+fn parameters_of(signature: &Signature) -> Vec<(String, Ty)> {
+    signature
+        .parameter_names
+        .iter()
+        .cloned()
+        .zip(signature.parameters.iter().copied())
+        .collect()
+}
+
+/// Checks a function's body, so that lowering never has to guess.
+fn check_function(context: &Context, function: &Function) -> Result<(), CodegenError> {
+    let signature = signature_for(context, function);
+    let mut scope = Scope::new(&parameters_of(signature));
+    check_statements(context, &mut scope, signature, &function.body)?;
     if signature.return_type != Ty::Unit && !always_returns(&function.body) {
         return Err(unsupported(
             function.end_line,
@@ -269,20 +349,9 @@ fn check_function(context: &Context, function: &Function) -> Result<(), CodegenE
     Ok(())
 }
 
-fn scope_of(function: &Function, signature: &Signature) -> Scope {
-    Scope {
-        parameters: function
-            .parameters
-            .iter()
-            .zip(&signature.parameters)
-            .map(|(parameter, ty)| (parameter.name.clone(), *ty))
-            .collect(),
-    }
-}
-
 fn check_statements(
     context: &Context,
-    scope: &Scope,
+    scope: &mut Scope,
     signature: &Signature,
     statements: &[Statement],
 ) -> Result<(), CodegenError> {
@@ -313,12 +382,79 @@ fn check_statements(
                 ..
             } => {
                 check_condition(context, scope, condition)?;
-                check_statements(context, scope, signature, then_body)?;
+                check_block(context, scope, signature, then_body)?;
                 if let Some(else_body) = else_body {
-                    check_statements(context, scope, signature, else_body)?;
+                    check_block(context, scope, signature, else_body)?;
                 }
             }
+            Statement::Local {
+                name,
+                mutable,
+                value,
+                line,
+            } => {
+                if check_value(context, scope, value, *line)? != Ty::Int {
+                    return Err(unsupported(*line, "local values other than Int"));
+                }
+                check_fresh_name(scope, name, *line)?;
+                scope.declare(name, Ty::Int, *mutable);
+            }
+            Statement::Assign { name, value, line } => {
+                let binding = scope
+                    .resolve(name)
+                    .ok_or_else(|| unsupported(*line, format!("reference to `{name}`")))?;
+                if !binding.mutable {
+                    return Err(unsupported(
+                        *line,
+                        format!("assignment to `{name}`, which is not a var"),
+                    ));
+                }
+                if binding.ty != Ty::Int || check_value(context, scope, value, *line)? != Ty::Int {
+                    return Err(unsupported(*line, "assignment of values other than Int"));
+                }
+            }
+            Statement::While {
+                condition, body, ..
+            } => {
+                check_condition(context, scope, condition)?;
+                check_block(context, scope, signature, body)?;
+            }
+            Statement::For {
+                name,
+                to,
+                body,
+                line,
+                ..
+            } => {
+                if *to == i32::MAX {
+                    return Err(unsupported(*line, "a range ending at the largest Int"));
+                }
+                check_fresh_name(scope, name, *line)?;
+                let mark = scope.locals.len();
+                scope.declare(name, Ty::Int, false);
+                check_statements(context, scope, signature, body)?;
+                scope.locals.truncate(mark);
+            }
         }
+    }
+    Ok(())
+}
+
+fn check_block(
+    context: &Context,
+    scope: &mut Scope,
+    signature: &Signature,
+    statements: &[Statement],
+) -> Result<(), CodegenError> {
+    let mark = scope.locals.len();
+    check_statements(context, scope, signature, statements)?;
+    scope.locals.truncate(mark);
+    Ok(())
+}
+
+fn check_fresh_name(scope: &Scope, name: &str, line: u32) -> Result<(), CodegenError> {
+    if scope.resolve(name).is_some() {
+        return Err(unsupported(line, format!("redeclaration of `{name}`")));
     }
     Ok(())
 }
@@ -337,19 +473,6 @@ fn check_condition(
             condition.line,
             "comparison of values other than Int",
         ))
-    }
-}
-
-/// Whether every path through `statements` ends in a `return`.
-fn always_returns(statements: &[Statement]) -> bool {
-    match statements.last() {
-        Some(Statement::Return { .. }) => true,
-        Some(Statement::If {
-            then_body,
-            else_body: Some(else_body),
-            ..
-        }) => always_returns(then_body) && always_returns(else_body),
-        _ => false,
     }
 }
 
@@ -381,8 +504,8 @@ fn check_value(
         Expr::Template(parts) => {
             for part in parts {
                 if let Part::Name(name) = part {
-                    match scope.lookup(name) {
-                        Some((_, Ty::String)) => {}
+                    match scope.resolve(name) {
+                        Some(Binding { ty: Ty::String, .. }) => {}
                         Some(_) => {
                             return Err(unsupported(line, "templates over non-String values"));
                         }
@@ -393,8 +516,8 @@ fn check_value(
             Ok(Ty::String)
         }
         Expr::Name(name) => scope
-            .lookup(name)
-            .map(|(_, ty)| ty)
+            .resolve(name)
+            .map(|binding| binding.ty)
             .ok_or_else(|| unsupported(line, format!("reference to `{name}`"))),
         Expr::Binary {
             left, right, line, ..
@@ -436,25 +559,40 @@ fn check_value(
     }
 }
 
+/// Whether every path through `statements` ends in a `return`.
+fn always_returns(statements: &[Statement]) -> bool {
+    match statements.last() {
+        Some(Statement::Return { .. }) => true,
+        Some(Statement::If {
+            then_body,
+            else_body: Some(else_body),
+            ..
+        }) => always_returns(then_body) && always_returns(else_body),
+        _ => false,
+    }
+}
+
 fn lower_function(class: &mut ClassWriter, context: &Context, function: &Function) {
-    let signature = context
-        .functions
-        .iter()
-        .find(|signature| signature.name == function.name)
-        .expect("every function has a signature");
+    let signature = signature_for(context, function);
     let descriptor = function_descriptor(&signature.parameters, signature.return_type);
+    let parameters = parameters_of(signature);
     let mut method = class.method(
         ACC_PUBLIC | ACC_STATIC | ACC_FINAL,
         &function.name,
         &descriptor,
     );
-    let scope = scope_of(function, signature);
-    for (index, (_, ty)) in scope.parameters.iter().enumerate() {
+    method.set_entry_locals(
+        parameters
+            .iter()
+            .map(|(_, ty)| ty.verification_type())
+            .collect(),
+    );
+    for (index, (_, ty)) in parameters.iter().enumerate() {
         if *ty == Ty::String {
             method.parameter_annotation(index, NOT_NULL_ANNOTATION);
         }
     }
-    for (slot, (name, ty)) in scope.parameters.iter().enumerate() {
+    for (slot, (name, ty)) in parameters.iter().enumerate() {
         if *ty == Ty::String {
             let slot = u8::try_from(slot).expect("too many parameters");
             method.load_reference(slot);
@@ -467,55 +605,20 @@ fn lower_function(class: &mut ClassWriter, context: &Context, function: &Functio
         }
     }
 
-    let mut frame = Frame::new(scope.parameters.len());
-    lower_statements(&mut method, context, &scope, &mut frame, &function.body);
+    let mut scope = Scope::new(&parameters);
+    lower_statements(&mut method, context, &mut scope, &function.body);
     if !always_returns(&function.body) {
         method.line(function.end_line);
         method.return_void();
     }
 
-    method.set_max_locals(frame.max_slots);
-    for (slot, (name, ty)) in scope.parameters.iter().enumerate() {
+    method.set_max_locals(u16::from(scope.max_slot));
+    for (slot, (name, ty)) in parameters.iter().enumerate() {
         let slot = u16::try_from(slot).expect("too many parameters");
         method.local_variable(name, ty.descriptor(), slot);
     }
     let finished = method.finish();
     class.add_method(finished);
-}
-
-/// Slots of the method being written: parameters first, then temporaries for each statement.
-struct Frame {
-    parameter_slots: u8,
-    next_temp: u8,
-    max_slots: u16,
-}
-
-impl Frame {
-    fn new(parameters: usize) -> Self {
-        let parameter_slots = u8::try_from(parameters).expect("too many parameters");
-        Self {
-            parameter_slots,
-            next_temp: parameter_slots,
-            max_slots: u16::from(parameter_slots),
-        }
-    }
-
-    fn temporary(&mut self) -> u8 {
-        let slot = self.next_temp;
-        self.next_temp += 1;
-        self.max_slots = self.max_slots.max(u16::from(self.next_temp));
-        slot
-    }
-}
-
-fn function_descriptor(parameters: &[Ty], return_type: Ty) -> String {
-    let mut descriptor = String::from("(");
-    for ty in parameters {
-        descriptor.push_str(ty.descriptor());
-    }
-    descriptor.push(')');
-    descriptor.push_str(return_type.descriptor());
-    descriptor
 }
 
 /// The `public static void main(String[])` kotlinc adds for `fun main()`. It comes after all the
@@ -537,21 +640,32 @@ fn add_main_entry_point(class: &mut ClassWriter, facade: &str) {
 fn lower_statements(
     method: &mut MethodWriter<'_>,
     context: &Context,
-    scope: &Scope,
-    frame: &mut Frame,
+    scope: &mut Scope,
     statements: &[Statement],
 ) {
     for statement in statements {
-        frame.next_temp = frame.parameter_slots;
-        lower_statement(method, context, scope, frame, statement);
+        lower_statement(method, context, scope, statement);
     }
+}
+
+/// Lowers a block. Its locals end their scope when the block ends.
+fn lower_block(
+    method: &mut MethodWriter<'_>,
+    context: &Context,
+    scope: &mut Scope,
+    statements: &[Statement],
+) {
+    let names = scope.locals.len();
+    let mark = method.scope_mark();
+    lower_statements(method, context, scope, statements);
+    method.close_scope(mark);
+    scope.locals.truncate(names);
 }
 
 fn lower_statement(
     method: &mut MethodWriter<'_>,
     context: &Context,
-    scope: &Scope,
-    frame: &mut Frame,
+    scope: &mut Scope,
     statement: &Statement,
 ) {
     match statement {
@@ -560,7 +674,7 @@ fn lower_statement(
             line,
         } => {
             if call.callee == "println" {
-                lower_println(method, context, scope, frame, &call.args[0], *line);
+                lower_println(method, context, scope, &call.args[0], *line);
             } else {
                 method.line(*line);
                 let ty = push_value(method, context, scope, &Expr::Call(call.clone()));
@@ -589,23 +703,109 @@ fn lower_statement(
             method,
             context,
             scope,
-            frame,
             condition,
             then_body,
             else_body.as_deref(),
             *line,
         ),
+        Statement::Local {
+            name,
+            mutable,
+            value,
+            line,
+        } => {
+            method.line(*line);
+            push_value(method, context, scope, value);
+            let slot = scope.declare(name, Ty::Int, *mutable);
+            method.store_int(slot);
+            method.declare_local(name, Ty::Int.descriptor(), u16::from(slot));
+        }
+        Statement::Assign { name, value, line } => {
+            method.line(*line);
+            let binding = scope.resolve(name).expect("checked before lowering");
+            match increment_amount(name, value) {
+                Some(amount) => method.increment_int(binding.slot, amount),
+                None => {
+                    push_value(method, context, scope, value);
+                    method.store_int(binding.slot);
+                }
+            }
+        }
+        Statement::While {
+            condition,
+            body,
+            line,
+        } => {
+            let head = method.new_label();
+            method.place_loop_head(head);
+            method.line(*line);
+            let exit = method.new_label();
+            push_value(method, context, scope, &condition.left);
+            push_value(method, context, scope, &condition.right);
+            method.jump_if_int(int_compare(condition.op).negate(), exit);
+            lower_block(method, context, scope, body);
+            method.goto(head);
+            method.place(exit);
+        }
+        Statement::For {
+            name,
+            from,
+            to,
+            body,
+            line,
+        } => {
+            method.line(*line);
+            method.push_int(*from);
+            let names = scope.locals.len();
+            let slot = scope.declare(name, Ty::Int, false);
+            method.store_int(slot);
+            let mark = method.scope_mark();
+            let head = method.new_label();
+            method.place_loop_head(head);
+            method.declare_local(name, Ty::Int.descriptor(), u16::from(slot));
+            let exit = method.new_label();
+            method.load_int(slot);
+            method.push_int(to + 1);
+            method.jump_if_int(IntCompare::Ge, exit);
+            lower_block(method, context, scope, body);
+            method.line(*line);
+            method.increment_int(slot, 1);
+            method.goto(head);
+            method.place(exit);
+            method.close_scope(mark);
+            scope.locals.truncate(names);
+        }
     }
+}
+
+/// `name = name + c` and `name = name - c` with a small constant are an `iinc`.
+fn increment_amount(name: &str, value: &Expr) -> Option<i8> {
+    let Expr::Binary {
+        op, left, right, ..
+    } = value
+    else {
+        return None;
+    };
+    let (Expr::Name(source), Expr::Int(amount)) = (left.as_ref(), right.as_ref()) else {
+        return None;
+    };
+    if source != name {
+        return None;
+    }
+    let signed = match op {
+        BinaryOp::Add => *amount,
+        BinaryOp::Subtract => amount.checked_neg()?,
+        _ => return None,
+    };
+    i8::try_from(signed).ok()
 }
 
 /// Lowers `if`. The condition jumps past the then block when it is false, which is the negated
 /// comparison kotlinc emits. A then block that falls through jumps over the else block.
-#[allow(clippy::too_many_arguments)]
 fn lower_if(
     method: &mut MethodWriter<'_>,
     context: &Context,
-    scope: &Scope,
-    frame: &mut Frame,
+    scope: &mut Scope,
     condition: &Condition,
     then_body: &[Statement],
     else_body: Option<&[Statement]>,
@@ -616,7 +816,7 @@ fn lower_if(
     push_value(method, context, scope, &condition.left);
     push_value(method, context, scope, &condition.right);
     method.jump_if_int(int_compare(condition.op).negate(), else_label);
-    lower_statements(method, context, scope, frame, then_body);
+    lower_block(method, context, scope, then_body);
     match else_body {
         None => method.place(else_label),
         Some(else_body) => {
@@ -626,7 +826,7 @@ fn lower_if(
                 method.goto(end);
             }
             method.place(else_label);
-            lower_statements(method, context, scope, frame, else_body);
+            lower_block(method, context, scope, else_body);
             if then_falls_through {
                 method.place(end);
             }
@@ -647,51 +847,48 @@ fn int_compare(op: CompareOp) -> IntCompare {
 
 /// Lowers `println(<value>)`.
 ///
-/// A parameter is loaded after `System.out`. A `String` value is computed first and `System.out` is
-/// swapped under it. An `Int` call or expression is stored in a temporary local first.
+/// A parameter or local is loaded after `System.out`. A `String` value is computed first and
+/// `System.out` is swapped under it. An `Int` call or expression is stored in a temporary local
+/// first.
 fn lower_println(
     method: &mut MethodWriter<'_>,
     context: &Context,
-    scope: &Scope,
-    frame: &mut Frame,
+    scope: &mut Scope,
     arg: &Expr,
     line: u32,
 ) {
     method.line(line);
     let (owner, name, field) = SYSTEM_OUT;
-    match (arg, check_value_for_lowering(context, scope, arg)) {
-        (Expr::Name(name_of_parameter), Ty::String) => {
+    match arg {
+        Expr::Name(variable) => {
+            let binding = scope.resolve(variable).expect("checked before lowering");
             method.get_static(owner, name, field);
-            let (slot, _) = scope.lookup(name_of_parameter).expect("checked");
-            method.load_reference(slot);
-            method.invoke_virtual(PRINT_STREAM, "println", "(Ljava/lang/Object;)V");
+            match binding.ty {
+                Ty::Int => {
+                    method.load_int(binding.slot);
+                    method.invoke_virtual(PRINT_STREAM, "println", "(I)V");
+                }
+                _ => {
+                    method.load_reference(binding.slot);
+                    method.invoke_virtual(PRINT_STREAM, "println", "(Ljava/lang/Object;)V");
+                }
+            }
         }
-        (Expr::Name(name_of_parameter), Ty::Int) => {
-            method.get_static(owner, name, field);
-            let (slot, _) = scope.lookup(name_of_parameter).expect("checked");
-            method.load_int(slot);
-            method.invoke_virtual(PRINT_STREAM, "println", "(I)V");
-        }
-        (value, Ty::Int) => {
-            push_value(method, context, scope, value);
-            let slot = frame.temporary();
-            method.store_int(slot);
-            method.get_static(owner, name, field);
-            method.load_int(slot);
-            method.invoke_virtual(PRINT_STREAM, "println", "(I)V");
-        }
-        (value, _) => {
-            push_value(method, context, scope, value);
-            method.get_static(owner, name, field);
-            method.swap();
-            method.invoke_virtual(PRINT_STREAM, "println", "(Ljava/lang/Object;)V");
+        value => {
+            let ty = push_value(method, context, scope, value);
+            if ty == Ty::Int {
+                let slot = scope.temporary();
+                method.store_int(slot);
+                method.get_static(owner, name, field);
+                method.load_int(slot);
+                method.invoke_virtual(PRINT_STREAM, "println", "(I)V");
+            } else {
+                method.get_static(owner, name, field);
+                method.swap();
+                method.invoke_virtual(PRINT_STREAM, "println", "(Ljava/lang/Object;)V");
+            }
         }
     }
-}
-
-/// The type of a value that has passed `check_value`.
-fn check_value_for_lowering(context: &Context, scope: &Scope, value: &Expr) -> Ty {
-    check_value(context, scope, value, 0).expect("checked before lowering")
 }
 
 /// Pushes the value of an expression and returns its type.
@@ -706,12 +903,12 @@ fn push_value(method: &mut MethodWriter<'_>, context: &Context, scope: &Scope, v
             Ty::Int
         }
         Expr::Name(name) => {
-            let (slot, ty) = scope.lookup(name).expect("checked");
-            match ty {
-                Ty::Int => method.load_int(slot),
-                _ => method.load_reference(slot),
+            let binding = scope.resolve(name).expect("checked before lowering");
+            match binding.ty {
+                Ty::Int => method.load_int(binding.slot),
+                _ => method.load_reference(binding.slot),
             }
-            ty
+            binding.ty
         }
         Expr::Template(parts) => {
             push_template(method, scope, parts);
@@ -726,11 +923,7 @@ fn push_value(method: &mut MethodWriter<'_>, context: &Context, scope: &Scope, v
             Ty::Int
         }
         Expr::Call(call) => {
-            let callee = context
-                .functions
-                .iter()
-                .find(|signature| signature.name == call.callee)
-                .expect("checked");
+            let callee = signature_by_name(context, &call.callee);
             for arg in &call.args {
                 push_value(method, context, scope, arg);
             }
@@ -739,6 +932,14 @@ fn push_value(method: &mut MethodWriter<'_>, context: &Context, scope: &Scope, v
             callee.return_type
         }
     }
+}
+
+fn signature_by_name<'a>(context: &'a Context, name: &str) -> &'a Signature {
+    context
+        .functions
+        .iter()
+        .find(|signature| signature.name == name)
+        .expect("checked before lowering")
 }
 
 fn int_op(op: BinaryOp) -> IntOp {
@@ -756,10 +957,10 @@ fn int_op(op: BinaryOp) -> IntOp {
 /// each reference as a `String`.
 fn push_template(method: &mut MethodWriter<'_>, scope: &Scope, parts: &[Part]) {
     if let [Part::Name(name)] = parts {
-        let (slot, _) = scope.lookup(name).expect("checked");
-        method.load_reference(slot);
+        let binding = scope.resolve(name).expect("checked before lowering");
+        method.load_reference(binding.slot);
         method.invoke_static(
-            "java/lang/String",
+            STRING_CLASS,
             "valueOf",
             "(Ljava/lang/Object;)Ljava/lang/String;",
         );
@@ -784,8 +985,8 @@ fn push_template(method: &mut MethodWriter<'_>, scope: &Scope, parts: &[Part]) {
                 );
             }
             Part::Name(name) => {
-                let (slot, _) = scope.lookup(name).expect("checked");
-                method.load_reference(slot);
+                let binding = scope.resolve(name).expect("checked before lowering");
+                method.load_reference(binding.slot);
                 method.invoke_virtual(
                     STRING_BUILDER,
                     "append",

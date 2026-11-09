@@ -1,10 +1,14 @@
 use crate::constant_pool::ConstantPool;
-use crate::method::{Code, Method, MethodWriter};
+use crate::method::{Code, Frame, LocalEntry, Method, MethodWriter, VerificationType};
 
 const MAGIC: u32 = 0xCAFE_BABE;
 const TAG_INT: u8 = b'I';
 const TAG_STRING: u8 = b's';
 const TAG_ARRAY: u8 = b'[';
+
+const VERIFICATION_TOP: u8 = 0;
+const VERIFICATION_INTEGER: u8 = 1;
+const VERIFICATION_OBJECT: u8 = 7;
 
 /// A value of a class-level annotation element.
 pub enum AnnotationValue {
@@ -26,7 +30,7 @@ struct Annotation {
 
 struct MethodNames {
     code: u16,
-    stack_map: Option<u16>,
+    stack_map: Option<(u16, Vec<u8>)>,
     line_numbers: Option<u16>,
     local_variables: Option<u16>,
     parameter_annotations: Option<u16>,
@@ -90,7 +94,13 @@ impl ClassWriter {
         for method in &self.methods {
             let code = &method.code;
             let code_name = self.pool.utf8("Code");
-            let stack_map = (!code.frames.is_empty()).then(|| self.pool.utf8("StackMapTable"));
+            let stack_map = if code.frames.is_empty() {
+                None
+            } else {
+                let name = self.pool.utf8("StackMapTable");
+                let body = stack_map_body(&mut self.pool, &code.entry_locals, &code.frames);
+                Some((name, body))
+            };
             let line_numbers = (!code.lines.is_empty()).then(|| self.pool.utf8("LineNumberTable"));
             let local_variables =
                 (!code.locals.is_empty()).then(|| self.pool.utf8("LocalVariableTable"));
@@ -180,8 +190,8 @@ fn code_body(code: &Code, names: &MethodNames) -> Vec<u8> {
 
     let mut attributes = Vec::new();
     let mut attribute_count = 0;
-    if let Some(name) = names.stack_map {
-        push_attribute(&mut attributes, name, &stack_map_body(&code.frames));
+    if let Some((name, stack_map)) = &names.stack_map {
+        push_attribute(&mut attributes, *name, stack_map);
         attribute_count += 1;
     }
     if let Some(name) = names.line_numbers {
@@ -195,15 +205,10 @@ fn code_body(code: &Code, names: &MethodNames) -> Vec<u8> {
         attribute_count += 1;
     }
     if let Some(name) = names.local_variables {
-        let length = u16::try_from(code.bytes.len()).expect("method code exceeds 65535 bytes");
         let mut table = Vec::new();
         push_u16(&mut table, count(code.locals.len()));
         for local in &code.locals {
-            push_u16(&mut table, 0);
-            push_u16(&mut table, length);
-            push_u16(&mut table, local.name);
-            push_u16(&mut table, local.descriptor);
-            push_u16(&mut table, local.slot);
+            write_local(&mut table, local);
         }
         push_attribute(&mut attributes, name, &table);
         attribute_count += 1;
@@ -213,26 +218,91 @@ fn code_body(code: &Code, names: &MethodNames) -> Vec<u8> {
     body
 }
 
-/// Every frame has the locals the method starts with and an empty stack, so each one is a
-/// `same_frame` (or `same_frame_extended`) that only records its offset.
-fn stack_map_body(frames: &[u16]) -> Vec<u8> {
+fn write_local(out: &mut Vec<u8>, local: &LocalEntry) {
+    push_u16(out, local.start);
+    push_u16(out, local.end - local.start);
+    push_u16(out, local.name);
+    push_u16(out, local.descriptor);
+    push_u16(out, local.slot);
+}
+
+/// The locals of a frame without the `Top`s at its end, which the verifier does not need.
+fn trimmed(locals: &[VerificationType]) -> &[VerificationType] {
+    let length = locals
+        .iter()
+        .rposition(|ty| *ty != VerificationType::Top)
+        .map_or(0, |last| last + 1);
+    &locals[..length]
+}
+
+/// Encodes the frames the way ASM does: each frame is compared with the one before it, and written
+/// as `same`, `append`, `chop` or `full`. The first one is compared with the method's entry locals.
+fn stack_map_body(
+    pool: &mut ConstantPool,
+    entry: &[VerificationType],
+    frames: &[Frame],
+) -> Vec<u8> {
     let mut body = Vec::new();
     push_u16(&mut body, count(frames.len()));
-    let mut previous: Option<u16> = None;
-    for &pc in frames {
-        let delta = match previous {
-            None => pc,
-            Some(previous) => pc - previous - 1,
+    let mut previous: Vec<VerificationType> = trimmed(entry).to_vec();
+    let mut previous_pc: Option<u16> = None;
+    for frame in frames {
+        let locals = trimmed(&frame.locals).to_vec();
+        let delta = match previous_pc {
+            None => frame.pc,
+            Some(pc) => frame.pc - pc - 1,
         };
-        if delta < 64 {
-            body.push(delta as u8);
-        } else {
-            body.push(251);
+        let added = locals.len().wrapping_sub(previous.len());
+        if locals == previous {
+            if delta < 64 {
+                body.push(delta as u8);
+            } else {
+                body.push(251);
+                push_u16(&mut body, delta);
+            }
+        } else if locals.len() > previous.len()
+            && added <= 3
+            && locals.starts_with(&previous)
+            && locals[previous.len()..]
+                .iter()
+                .all(|ty| *ty != VerificationType::Top)
+        {
+            body.push(251 + added as u8);
             push_u16(&mut body, delta);
+            for ty in &locals[previous.len()..] {
+                write_verification_type(pool, &mut body, ty);
+            }
+        } else if locals.len() < previous.len()
+            && previous.len() - locals.len() <= 3
+            && previous.starts_with(&locals)
+        {
+            body.push(251 - (previous.len() - locals.len()) as u8);
+            push_u16(&mut body, delta);
+        } else {
+            body.push(255);
+            push_u16(&mut body, delta);
+            push_u16(&mut body, count(locals.len()));
+            for ty in &locals {
+                write_verification_type(pool, &mut body, ty);
+            }
+            push_u16(&mut body, 0);
         }
-        previous = Some(pc);
+        previous = locals;
+        previous_pc = Some(frame.pc);
     }
     body
+}
+
+fn write_verification_type(pool: &mut ConstantPool, out: &mut Vec<u8>, ty: &VerificationType) {
+    match ty {
+        VerificationType::Top => out.push(VERIFICATION_TOP),
+        VerificationType::Integer => out.push(VERIFICATION_INTEGER),
+        VerificationType::Object(class) => {
+            out.push(VERIFICATION_OBJECT);
+            let index = pool.class(class);
+            push_u16(out, index);
+        }
+    }
 }
 
 fn parameter_annotations_body(parameters: &[Vec<u16>]) -> Vec<u8> {

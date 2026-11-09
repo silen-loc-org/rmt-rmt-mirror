@@ -26,6 +26,11 @@ impl Parser {
         &self.tokens[self.position]
     }
 
+    fn peek_next(&self) -> &Token {
+        let next = (self.position + 1).min(self.tokens.len() - 1);
+        &self.tokens[next].token
+    }
+
     fn at_end(&self) -> bool {
         self.peek().token == Token::Eof
     }
@@ -51,6 +56,16 @@ impl Parser {
             Token::Ident(name) => {
                 self.advance();
                 Ok(name)
+            }
+            _ => Err(self.error(format!("expected {what}"))),
+        }
+    }
+
+    fn int_literal(&mut self, what: &str) -> Result<i32, ParseError> {
+        match self.peek().token {
+            Token::Int(value) => {
+                self.advance();
+                Ok(value)
             }
             _ => Err(self.error(format!("expected {what}"))),
         }
@@ -121,7 +136,7 @@ impl Parser {
 
     fn statement(&mut self) -> Result<Statement, ParseError> {
         let line = self.peek().line;
-        match self.peek().token {
+        match self.peek().token.clone() {
             Token::Return => {
                 self.advance();
                 let ends = matches!(self.peek().token, Token::RBrace | Token::Semicolon);
@@ -129,6 +144,35 @@ impl Parser {
                 Ok(Statement::Return { value, line })
             }
             Token::If => self.if_statement(),
+            Token::While => {
+                self.advance();
+                let condition = self.parenthesized_condition()?;
+                let (body, _) = self.block()?;
+                Ok(Statement::While {
+                    condition,
+                    body,
+                    line,
+                })
+            }
+            Token::For => self.for_statement(),
+            Token::Val | Token::Var => {
+                let mutable = self.advance().token == Token::Var;
+                let name = self.identifier("variable name")?;
+                self.expect(Token::Assign, "`=`")?;
+                let value = self.expression()?;
+                Ok(Statement::Local {
+                    name,
+                    mutable,
+                    value,
+                    line,
+                })
+            }
+            Token::Ident(name) if *self.peek_next() == Token::Assign => {
+                self.advance();
+                self.advance();
+                let value = self.expression()?;
+                Ok(Statement::Assign { name, value, line })
+            }
             _ => {
                 let expr = self.expression()?;
                 if !matches!(expr, Expr::Call(_)) {
@@ -144,7 +188,45 @@ impl Parser {
 
     fn if_statement(&mut self) -> Result<Statement, ParseError> {
         let line = self.advance().line;
+        let condition = self.parenthesized_condition()?;
+        let (then_body, _) = self.block()?;
+        let else_body = if self.peek().token == Token::Else {
+            self.advance();
+            Some(self.block()?.0)
+        } else {
+            None
+        };
+        Ok(Statement::If {
+            condition,
+            then_body,
+            else_body,
+            line,
+        })
+    }
+
+    fn for_statement(&mut self) -> Result<Statement, ParseError> {
+        let line = self.advance().line;
         self.expect(Token::LParen, "`(`")?;
+        let name = self.identifier("loop variable")?;
+        self.expect(Token::In, "`in`")?;
+        let from = self.int_literal("an integer literal")?;
+        self.expect(Token::DotDot, "`..`")?;
+        let to = self.int_literal("an integer literal")?;
+        self.expect(Token::RParen, "`)`")?;
+        let (body, _) = self.block()?;
+        Ok(Statement::For {
+            name,
+            from,
+            to,
+            body,
+            line,
+        })
+    }
+
+    /// `( left <comparison> right )`.
+    fn parenthesized_condition(&mut self) -> Result<Condition, ParseError> {
+        self.expect(Token::LParen, "`(`")?;
+        let line = self.peek().line;
         let left = self.expression()?;
         let op = match self.peek().token {
             Token::EqEq => CompareOp::Eq,
@@ -158,22 +240,10 @@ impl Parser {
         self.advance();
         let right = self.expression()?;
         self.expect(Token::RParen, "`)`")?;
-        let (then_body, _) = self.block()?;
-        let else_body = if self.peek().token == Token::Else {
-            self.advance();
-            Some(self.block()?.0)
-        } else {
-            None
-        };
-        Ok(Statement::If {
-            condition: Condition {
-                op,
-                left,
-                right,
-                line,
-            },
-            then_body,
-            else_body,
+        Ok(Condition {
+            op,
+            left,
+            right,
             line,
         })
     }
@@ -364,6 +434,19 @@ mod tests {
         assert_eq!(condition.op, CompareOp::Ge);
         assert_eq!(then_body.len(), 1);
         assert_eq!(else_body.map(|body| body.len()), Some(1));
+    }
+
+    #[test]
+    fn parses_locals_assignments_and_loops() {
+        let file = parse(
+            "fun f(n: Int) {\n    var i = 1\n    i = i + 1\n    while (i <= n) {\n        i = i + 1\n    }\n    for (k in 1..3) {\n        println(k)\n    }\n}\n",
+        )
+        .unwrap();
+        let body = &file.functions[0].body;
+        assert!(matches!(body[0], Statement::Local { mutable: true, .. }));
+        assert!(matches!(body[1], Statement::Assign { .. }));
+        assert!(matches!(body[2], Statement::While { .. }));
+        assert!(matches!(body[3], Statement::For { from: 1, to: 3, .. }));
     }
 
     #[test]

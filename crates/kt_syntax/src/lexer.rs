@@ -7,6 +7,13 @@ pub(crate) enum Token {
     Return,
     If,
     Else,
+    Val,
+    Var,
+    While,
+    For,
+    In,
+    Assign,
+    DotDot,
     EqEq,
     NotEq,
     Lt,
@@ -75,6 +82,15 @@ pub(crate) fn tokenize(source: &str) -> Result<Vec<Spanned>, ParseError> {
                 i += 2;
                 continue;
             }
+            '.' if chars.get(i + 1) == Some(&'.') => {
+                tokens.push(Spanned {
+                    token: Token::DotDot,
+                    line,
+                });
+                i += 2;
+                continue;
+            }
+            '=' => Token::Assign,
             '!' if chars.get(i + 1) == Some(&'=') => {
                 tokens.push(Spanned {
                     token: Token::NotEq,
@@ -136,6 +152,11 @@ pub(crate) fn tokenize(source: &str) -> Result<Vec<Spanned>, ParseError> {
                     "return" => Token::Return,
                     "if" => Token::If,
                     "else" => Token::Else,
+                    "val" => Token::Val,
+                    "var" => Token::Var,
+                    "while" => Token::While,
+                    "for" => Token::For,
+                    "in" => Token::In,
                     _ => Token::Ident(word),
                 };
                 tokens.push(Spanned { token, line });
