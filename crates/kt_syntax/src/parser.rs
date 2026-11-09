@@ -96,6 +96,22 @@ impl Parser {
         } else {
             None
         };
+        if self.peek().token == Token::Assign {
+            self.advance();
+            let line = self.peek().line;
+            let value = self.expression()?;
+            return Ok(Function {
+                name,
+                parameters,
+                return_type,
+                body: vec![Statement::Return {
+                    value: Some(value),
+                    line,
+                }],
+                line: start.line,
+                end_line: line,
+            });
+        }
         let (body, end_line) = self.block()?;
         Ok(Function {
             name,

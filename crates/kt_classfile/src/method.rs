@@ -22,6 +22,7 @@ const IF_ICMPGT: u8 = 0xa3;
 const IF_ICMPLE: u8 = 0xa4;
 const GOTO: u8 = 0xa7;
 const IRETURN: u8 = 0xac;
+const ARETURN: u8 = 0xb0;
 const RETURN: u8 = 0xb1;
 const GETSTATIC: u8 = 0xb2;
 const INVOKEVIRTUAL: u8 = 0xb6;
@@ -44,6 +45,7 @@ pub struct Method {
     pub(crate) descriptor: u16,
     pub(crate) code: Code,
     pub(crate) parameter_annotations: Vec<Vec<u16>>,
+    pub(crate) annotations: Vec<u16>,
 }
 
 pub(crate) struct Code {
@@ -159,6 +161,7 @@ pub struct MethodWriter<'a> {
     max_locals: u16,
     lines: Vec<(u16, u16)>,
     parameter_annotations: Vec<Vec<u16>>,
+    annotations: Vec<u16>,
     labels: Vec<LabelState>,
     /// Jump operands to patch: (instruction offset, operand offset, target).
     fixups: Vec<(usize, usize, Label)>,
@@ -187,6 +190,7 @@ impl<'a> MethodWriter<'a> {
             max_locals: 0,
             lines: Vec::new(),
             parameter_annotations: Vec::new(),
+            annotations: Vec::new(),
             labels: Vec::new(),
             fixups: Vec::new(),
             frames: Vec::new(),
@@ -331,6 +335,17 @@ impl<'a> MethodWriter<'a> {
             IntOp::Remainder => IREM,
         };
         self.emit(&[opcode], -1);
+    }
+
+    pub fn return_reference(&mut self) {
+        self.emit(&[ARETURN], -1);
+        self.state = None;
+    }
+
+    /// Declares an annotation on the method itself. Only the annotation type is written.
+    pub fn method_annotation(&mut self, descriptor: &str) {
+        let index = self.pool.utf8(descriptor);
+        self.annotations.push(index);
     }
 
     pub fn return_int(&mut self) {
@@ -516,6 +531,7 @@ impl<'a> MethodWriter<'a> {
                 frames,
             },
             parameter_annotations: self.parameter_annotations,
+            annotations: self.annotations,
         }
     }
 

@@ -271,10 +271,8 @@ fn signature_of(function: &Function) -> Result<Signature, CodegenError> {
     let return_type = match &function.return_type {
         None => Ty::Unit,
         Some(name) => match Ty::from_name(name) {
-            Some(Ty::String) | None => {
-                return Err(unsupported(function.line, format!("return type `{name}`")));
-            }
             Some(ty) => ty,
+            None => return Err(unsupported(function.line, format!("return type `{name}`"))),
         },
     };
     let mut parameters = Vec::with_capacity(function.parameters.len());
@@ -374,8 +372,8 @@ fn check_statements(
             },
             Statement::Return { value, line } => match (value, signature.return_type) {
                 (None, Ty::Unit) => {}
-                (Some(value), Ty::Int) => {
-                    if check_value(context, scope, value, *line)? != Ty::Int {
+                (Some(value), expected @ (Ty::Int | Ty::String)) => {
+                    if check_value(context, scope, value, *line)? != expected {
                         return Err(unsupported(*line, "returning a value of another type"));
                     }
                 }
@@ -535,9 +533,12 @@ fn check_value(
             for part in parts {
                 if let Part::Name(name) = part {
                     match scope.resolve(name) {
-                        Some(Binding { ty: Ty::String, .. }) => {}
+                        Some(Binding {
+                            ty: Ty::String | Ty::Int,
+                            ..
+                        }) => {}
                         Some(_) => {
-                            return Err(unsupported(line, "templates over non-String values"));
+                            return Err(unsupported(line, "templates over values of another type"));
                         }
                         None => return Err(unsupported(line, format!("reference to `{name}`"))),
                     }
@@ -617,6 +618,9 @@ fn lower_function(class: &mut ClassWriter, context: &Context, function: &Functio
             .map(|(_, ty)| ty.verification_type())
             .collect(),
     );
+    if signature.return_type == Ty::String {
+        method.method_annotation(NOT_NULL_ANNOTATION);
+    }
     method.reserve_parameters(parameters.len());
     for (index, (_, ty)) in parameters.iter().enumerate() {
         if *ty == Ty::String {
@@ -719,10 +723,10 @@ fn lower_statement(
             method.line(*line);
             match value {
                 None => method.return_void(),
-                Some(value) => {
-                    push_value(method, context, scope, value);
-                    method.return_int();
-                }
+                Some(value) => match push_value(method, context, scope, value) {
+                    Ty::Int => method.return_int(),
+                    _ => method.return_reference(),
+                },
             }
         }
         Statement::If {
@@ -1074,12 +1078,20 @@ fn int_op(op: BinaryOp) -> IntOp {
 fn push_template(method: &mut MethodWriter<'_>, scope: &Scope, parts: &[Part]) {
     if let [Part::Name(name)] = parts {
         let binding = scope.resolve(name).expect("checked before lowering");
-        method.load_reference(binding.slot);
-        method.invoke_static(
-            STRING_CLASS,
-            "valueOf",
-            "(Ljava/lang/Object;)Ljava/lang/String;",
-        );
+        match binding.ty {
+            Ty::Int => {
+                method.load_int(binding.slot);
+                method.invoke_static(STRING_CLASS, "valueOf", "(I)Ljava/lang/String;");
+            }
+            _ => {
+                method.load_reference(binding.slot);
+                method.invoke_static(
+                    STRING_CLASS,
+                    "valueOf",
+                    "(Ljava/lang/Object;)Ljava/lang/String;",
+                );
+            }
+        }
         return;
     }
     method.new_object(STRING_BUILDER);
@@ -1102,12 +1114,24 @@ fn push_template(method: &mut MethodWriter<'_>, scope: &Scope, parts: &[Part]) {
             }
             Part::Name(name) => {
                 let binding = scope.resolve(name).expect("checked before lowering");
-                method.load_reference(binding.slot);
-                method.invoke_virtual(
-                    STRING_BUILDER,
-                    "append",
-                    "(Ljava/lang/String;)Ljava/lang/StringBuilder;",
-                );
+                match binding.ty {
+                    Ty::Int => {
+                        method.load_int(binding.slot);
+                        method.invoke_virtual(
+                            STRING_BUILDER,
+                            "append",
+                            "(I)Ljava/lang/StringBuilder;",
+                        );
+                    }
+                    _ => {
+                        method.load_reference(binding.slot);
+                        method.invoke_virtual(
+                            STRING_BUILDER,
+                            "append",
+                            "(Ljava/lang/String;)Ljava/lang/StringBuilder;",
+                        );
+                    }
+                }
             }
         }
     }

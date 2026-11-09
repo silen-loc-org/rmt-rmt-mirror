@@ -33,6 +33,7 @@ struct MethodNames {
     stack_map: Option<(u16, Vec<u8>)>,
     line_numbers: Option<u16>,
     local_variables: Option<u16>,
+    annotations: Option<u16>,
     parameter_annotations: Option<u16>,
 }
 
@@ -104,6 +105,8 @@ impl ClassWriter {
             let line_numbers = (!code.lines.is_empty()).then(|| self.pool.utf8("LineNumberTable"));
             let local_variables =
                 (!code.locals.is_empty()).then(|| self.pool.utf8("LocalVariableTable"));
+            let annotations = (!method.annotations.is_empty())
+                .then(|| self.pool.utf8("RuntimeInvisibleAnnotations"));
             let parameter_annotations = method
                 .parameter_annotations
                 .iter()
@@ -114,6 +117,7 @@ impl ClassWriter {
                 stack_map,
                 line_numbers,
                 local_variables,
+                annotations,
                 parameter_annotations,
             });
         }
@@ -173,9 +177,16 @@ fn write_method(out: &mut Vec<u8>, method: &Method, names: &MethodNames) {
     push_u16(out, method.name);
     push_u16(out, method.descriptor);
     let parameter_annotations = names.parameter_annotations.map(|name| (name, method));
-    push_u16(out, 1 + u16::from(parameter_annotations.is_some()));
+    let annotations = names.annotations.map(|name| (name, method));
+    let attribute_count =
+        1 + u16::from(annotations.is_some()) + u16::from(parameter_annotations.is_some());
+    push_u16(out, attribute_count);
     let body = code_body(&method.code, names);
     push_attribute(out, names.code, &body);
+    if let Some((name, method)) = annotations {
+        let body = annotation_list_body(&method.annotations);
+        push_attribute(out, name, &body);
+    }
     if let Some((name, method)) = parameter_annotations {
         let body = parameter_annotations_body(&method.parameter_annotations);
         push_attribute(out, name, &body);
@@ -306,6 +317,17 @@ fn write_verification_type(pool: &mut ConstantPool, out: &mut Vec<u8>, ty: &Veri
             push_u16(out, index);
         }
     }
+}
+
+/// The body of a `RuntimeInvisibleAnnotations` attribute: annotations without element values.
+fn annotation_list_body(descriptors: &[u16]) -> Vec<u8> {
+    let mut body = Vec::new();
+    push_u16(&mut body, count(descriptors.len()));
+    for &descriptor in descriptors {
+        push_u16(&mut body, descriptor);
+        push_u16(&mut body, 0);
+    }
+    body
 }
 
 fn parameter_annotations_body(parameters: &[Vec<u16>]) -> Vec<u8> {
