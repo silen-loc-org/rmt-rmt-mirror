@@ -29,6 +29,32 @@ pub enum Statement {
     Expr { expr: Expr, line: u32 },
     /// `return` with an optional value.
     Return { value: Option<Expr>, line: u32 },
+    /// `if (condition) { ... } else { ... }`; the else block is optional.
+    If {
+        condition: Condition,
+        then_body: Vec<Statement>,
+        else_body: Option<Vec<Statement>>,
+        line: u32,
+    },
+}
+
+/// A comparison of two `Int` values, used as an `if` condition.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Condition {
+    pub op: CompareOp,
+    pub left: Expr,
+    pub right: Expr,
+    pub line: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CompareOp {
+    Eq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

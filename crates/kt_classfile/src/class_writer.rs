@@ -26,6 +26,7 @@ struct Annotation {
 
 struct MethodNames {
     code: u16,
+    stack_map: Option<u16>,
     line_numbers: Option<u16>,
     local_variables: Option<u16>,
     parameter_annotations: Option<u16>,
@@ -89,6 +90,7 @@ impl ClassWriter {
         for method in &self.methods {
             let code = &method.code;
             let code_name = self.pool.utf8("Code");
+            let stack_map = (!code.frames.is_empty()).then(|| self.pool.utf8("StackMapTable"));
             let line_numbers = (!code.lines.is_empty()).then(|| self.pool.utf8("LineNumberTable"));
             let local_variables =
                 (!code.locals.is_empty()).then(|| self.pool.utf8("LocalVariableTable"));
@@ -96,6 +98,7 @@ impl ClassWriter {
                 .then(|| self.pool.utf8("RuntimeInvisibleParameterAnnotations"));
             method_names.push(MethodNames {
                 code: code_name,
+                stack_map,
                 line_numbers,
                 local_variables,
                 parameter_annotations,
@@ -177,6 +180,10 @@ fn code_body(code: &Code, names: &MethodNames) -> Vec<u8> {
 
     let mut attributes = Vec::new();
     let mut attribute_count = 0;
+    if let Some(name) = names.stack_map {
+        push_attribute(&mut attributes, name, &stack_map_body(&code.frames));
+        attribute_count += 1;
+    }
     if let Some(name) = names.line_numbers {
         let mut table = Vec::new();
         push_u16(&mut table, count(code.lines.len()));
@@ -203,6 +210,28 @@ fn code_body(code: &Code, names: &MethodNames) -> Vec<u8> {
     }
     push_u16(&mut body, attribute_count);
     body.extend_from_slice(&attributes);
+    body
+}
+
+/// Every frame has the locals the method starts with and an empty stack, so each one is a
+/// `same_frame` (or `same_frame_extended`) that only records its offset.
+fn stack_map_body(frames: &[u16]) -> Vec<u8> {
+    let mut body = Vec::new();
+    push_u16(&mut body, count(frames.len()));
+    let mut previous: Option<u16> = None;
+    for &pc in frames {
+        let delta = match previous {
+            None => pc,
+            Some(previous) => pc - previous - 1,
+        };
+        if delta < 64 {
+            body.push(delta as u8);
+        } else {
+            body.push(251);
+            push_u16(&mut body, delta);
+        }
+        previous = Some(pc);
+    }
     body
 }
 

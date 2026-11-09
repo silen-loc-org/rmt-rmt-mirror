@@ -4,7 +4,9 @@ mod parser;
 
 use std::fmt;
 
-pub use ast::{BinaryOp, Call, Expr, File, Function, Parameter, Part, Statement};
+pub use ast::{
+    BinaryOp, Call, CompareOp, Condition, Expr, File, Function, Parameter, Part, Statement,
+};
 pub use parser::parse;
 
 #[derive(Debug, Clone, PartialEq, Eq)]

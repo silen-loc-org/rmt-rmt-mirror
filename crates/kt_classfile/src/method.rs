@@ -2,40 +2,37 @@ use crate::constant_pool::ConstantPool;
 
 const LDC: u8 = 0x12;
 const LDC_W: u8 = 0x13;
-const ALOAD: u8 = 0x19;
-const ALOAD_0: u8 = 0x2a;
-const GETSTATIC: u8 = 0xb2;
-const INVOKEVIRTUAL: u8 = 0xb6;
-const INVOKESTATIC: u8 = 0xb8;
-const SWAP: u8 = 0x5f;
-const RETURN: u8 = 0xb1;
-const NEW: u8 = 0xbb;
-const DUP: u8 = 0x59;
+const ICONST_0: u8 = 0x03;
 const BIPUSH: u8 = 0x10;
 const SIPUSH: u8 = 0x11;
-const INVOKESPECIAL: u8 = 0xb7;
-const ICONST_0: u8 = 0x03;
 const ILOAD: u8 = 0x15;
 const ILOAD_0: u8 = 0x1a;
+const ALOAD: u8 = 0x19;
+const ALOAD_0: u8 = 0x2a;
 const ISTORE: u8 = 0x36;
 const ISTORE_0: u8 = 0x3b;
+const IF_ICMPEQ: u8 = 0x9f;
+const IF_ICMPNE: u8 = 0xa0;
+const IF_ICMPLT: u8 = 0xa1;
+const IF_ICMPGE: u8 = 0xa2;
+const IF_ICMPGT: u8 = 0xa3;
+const IF_ICMPLE: u8 = 0xa4;
+const GOTO: u8 = 0xa7;
 const IRETURN: u8 = 0xac;
+const RETURN: u8 = 0xb1;
+const GETSTATIC: u8 = 0xb2;
+const INVOKEVIRTUAL: u8 = 0xb6;
+const INVOKESPECIAL: u8 = 0xb7;
+const INVOKESTATIC: u8 = 0xb8;
+const NEW: u8 = 0xbb;
+const DUP: u8 = 0x59;
 const POP: u8 = 0x57;
+const SWAP: u8 = 0x5f;
 const IADD: u8 = 0x60;
 const ISUB: u8 = 0x64;
 const IMUL: u8 = 0x68;
 const IDIV: u8 = 0x6c;
 const IREM: u8 = 0x70;
-
-/// An integer arithmetic instruction.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum IntOp {
-    Add,
-    Subtract,
-    Multiply,
-    Divide,
-    Remainder,
-}
 
 /// A method whose code is complete. Pass it to `ClassWriter::add_method`.
 pub struct Method {
@@ -52,6 +49,8 @@ pub(crate) struct Code {
     pub bytes: Vec<u8>,
     pub lines: Vec<(u16, u16)>,
     pub locals: Vec<LocalVariable>,
+    /// Offsets of the branch targets, which get a frame in the StackMapTable.
+    pub frames: Vec<u16>,
 }
 
 pub(crate) struct LocalVariable {
@@ -59,6 +58,55 @@ pub(crate) struct LocalVariable {
     pub descriptor: u16,
     pub slot: u16,
 }
+
+/// An `int` arithmetic instruction.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IntOp {
+    Add,
+    Subtract,
+    Multiply,
+    Divide,
+    Remainder,
+}
+
+/// An integer comparison, as used by `if_icmp<cond>`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IntCompare {
+    Eq,
+    Ne,
+    Lt,
+    Ge,
+    Gt,
+    Le,
+}
+
+impl IntCompare {
+    pub fn negate(self) -> Self {
+        match self {
+            IntCompare::Eq => IntCompare::Ne,
+            IntCompare::Ne => IntCompare::Eq,
+            IntCompare::Lt => IntCompare::Ge,
+            IntCompare::Ge => IntCompare::Lt,
+            IntCompare::Gt => IntCompare::Le,
+            IntCompare::Le => IntCompare::Gt,
+        }
+    }
+
+    fn opcode(self) -> u8 {
+        match self {
+            IntCompare::Eq => IF_ICMPEQ,
+            IntCompare::Ne => IF_ICMPNE,
+            IntCompare::Lt => IF_ICMPLT,
+            IntCompare::Ge => IF_ICMPGE,
+            IntCompare::Gt => IF_ICMPGT,
+            IntCompare::Le => IF_ICMPLE,
+        }
+    }
+}
+
+/// A position in the code, which jumps refer to before it is placed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Label(usize);
 
 /// Writes the code of one method. Constant pool entries are requested as instructions are emitted,
 /// in the same order ASM requests them.
@@ -74,6 +122,10 @@ pub struct MethodWriter<'a> {
     lines: Vec<(u16, u16)>,
     locals: Vec<LocalVariable>,
     parameter_annotations: Vec<Vec<u16>>,
+    labels: Vec<Option<usize>>,
+    /// Jump operands to patch: (instruction offset, operand offset, target).
+    fixups: Vec<(usize, usize, Label)>,
+    frames: Vec<usize>,
 }
 
 impl<'a> MethodWriter<'a> {
@@ -90,6 +142,9 @@ impl<'a> MethodWriter<'a> {
             lines: Vec::new(),
             locals: Vec::new(),
             parameter_annotations: Vec::new(),
+            labels: Vec::new(),
+            fixups: Vec::new(),
+            frames: Vec::new(),
         }
     }
 
@@ -157,7 +212,8 @@ impl<'a> MethodWriter<'a> {
     /// Pushes an integer constant, using the shortest form.
     pub fn push_int(&mut self, value: i32) {
         if (-1..=5).contains(&value) {
-            self.emit(&[(ICONST_0 as i32 + value) as u8], 1);
+            let opcode = (i32::from(ICONST_0) + value) as u8;
+            self.emit(&[opcode], 1);
         } else if let Ok(byte) = i8::try_from(value) {
             self.emit(&[BIPUSH, byte as u8], 1);
         } else if let Ok(short) = i16::try_from(value) {
@@ -213,6 +269,28 @@ impl<'a> MethodWriter<'a> {
         self.emit(&[POP], -1);
     }
 
+    /// Creates a label that jumps can refer to before it is placed.
+    pub fn new_label(&mut self) -> Label {
+        self.labels.push(None);
+        Label(self.labels.len() - 1)
+    }
+
+    /// Places `label` at the next instruction. It becomes a stack map frame.
+    pub fn place(&mut self, label: Label) {
+        assert!(self.labels[label.0].is_none(), "label placed twice");
+        self.labels[label.0] = Some(self.code.len());
+        self.frames.push(self.code.len());
+    }
+
+    /// Jumps to `target` when the two `int`s on the stack satisfy `condition`.
+    pub fn jump_if_int(&mut self, condition: IntCompare, target: Label) {
+        self.emit_jump(condition.opcode(), target, -2);
+    }
+
+    pub fn goto(&mut self, target: Label) {
+        self.emit_jump(GOTO, target, 0);
+    }
+
     /// Maps the following instructions to a source line.
     pub fn line(&mut self, line: u32) {
         let pc = u16::try_from(self.code.len()).expect("method code exceeds 65535 bytes");
@@ -244,7 +322,26 @@ impl<'a> MethodWriter<'a> {
         self.parameter_annotations[parameter].push(index);
     }
 
-    pub fn finish(self) -> Method {
+    pub fn finish(mut self) -> Method {
+        for (instruction, operand, label) in std::mem::take(&mut self.fixups) {
+            let target = self.labels[label.0].expect("jump to a label that was never placed");
+            let offset = i16::try_from(target as i64 - instruction as i64)
+                .expect("jump offset exceeds 16 bits");
+            self.code[operand..operand + 2].copy_from_slice(&offset.to_be_bytes());
+        }
+        let mut frames: Vec<u16> = self
+            .frames
+            .iter()
+            .map(|pc| u16::try_from(*pc).expect("method code exceeds 65535 bytes"))
+            .collect();
+        frames.sort_unstable();
+        frames.dedup();
+        assert!(
+            frames
+                .last()
+                .is_none_or(|pc| usize::from(*pc) < self.code.len()),
+            "a label was placed after the last instruction"
+        );
         Method {
             access: self.access,
             name: self.name,
@@ -255,6 +352,7 @@ impl<'a> MethodWriter<'a> {
                 bytes: self.code,
                 lines: self.lines,
                 locals: self.locals,
+                frames,
             },
             parameter_annotations: self.parameter_annotations,
         }
@@ -269,6 +367,12 @@ impl<'a> MethodWriter<'a> {
     fn emit_indexed(&mut self, opcode: u8, index: u16, stack_delta: i32) {
         let [high, low] = index.to_be_bytes();
         self.emit(&[opcode, high, low], stack_delta);
+    }
+
+    fn emit_jump(&mut self, opcode: u8, target: Label, stack_delta: i32) {
+        let instruction = self.code.len();
+        self.fixups.push((instruction, instruction + 1, target));
+        self.emit(&[opcode, 0, 0], stack_delta);
     }
 }
 

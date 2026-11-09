@@ -26,7 +26,8 @@ kotlinc (`javap -v -p`) is written down as the next thing to learn.
 | 3 | `String` parameters: null-check prologue, `@NotNull` parameter annotations, LocalVariableTable for parameters, metadata value parameters, `println(param)`, calls with string-literal arguments | `params` | done |
 | 4 | String templates `"$x"` over `String` parameters (JVM target 1.8 string building) | `templates` | done |
 | 5 | `Int`: literals, parameters, return values, arithmetic (`+ - * / %`), `println(Int)` with temporaries | `ints` | done |
-| 5b | Comparisons, `Boolean`, `if` / `else` | `control` | next |
+| 5b | `if` / `else` with `Int` comparisons (`== != < <= > >=`), StackMapTable for branch targets. Still open: `Boolean` values and `&&` / `\|\|` | `control`, `branches` | done |
+| 6 | Local `val` / `var`, assignment, `while`, `for` over ranges | `loops` | next |
 | 6 | Local `val` / `var`, assignment, `Boolean`, `if` / `else` (statement and expression), `while`, `for` over ranges | `control` | |
 | 7 | Non-Unit return types, expression bodies `fun f() = ...`, nullable types, `?:`, `!!` | `returns` | |
 | 8 | Classes: primary constructors, properties with getters/setters, methods, inheritance, interfaces | `classes` | |
@@ -39,4 +40,4 @@ kotlinc (`javap -v -p`) is written down as the next thing to learn.
 | 15 | A real project: compile one of the user's Kotlin+Java modules with byte-identical output | `project` | |
 | 16 | kotlinc's own source compiles with rmt and the output runs the kotlinc test suite | `self` | |
 
-Steps 1 to 5 are complete. Step 5b is the next climb.
+Steps 1 to 5b are complete. Step 6 is the next climb.

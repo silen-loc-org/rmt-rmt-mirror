@@ -1,5 +1,7 @@
 use crate::ParseError;
-use crate::ast::{BinaryOp, Call, Expr, File, Function, Parameter, Part, Statement};
+use crate::ast::{
+    BinaryOp, Call, CompareOp, Condition, Expr, File, Function, Parameter, Part, Statement,
+};
 use crate::lexer::{Spanned, Token, tokenize};
 
 pub fn parse(source: &str) -> Result<File, ParseError> {
@@ -89,6 +91,19 @@ impl Parser {
         } else {
             None
         };
+        let (body, end_line) = self.block()?;
+        Ok(Function {
+            name,
+            parameters,
+            return_type,
+            body,
+            line: start.line,
+            end_line,
+        })
+    }
+
+    /// A `{ ... }` block. Returns its statements and the line of the closing brace.
+    fn block(&mut self) -> Result<(Vec<Statement>, u32), ParseError> {
         self.expect(Token::LBrace, "`{`")?;
         let mut body = Vec::new();
         while self.peek().token != Token::RBrace {
@@ -101,32 +116,66 @@ impl Parser {
             }
         }
         let end = self.advance();
-        Ok(Function {
-            name,
-            parameters,
-            return_type,
-            body,
-            line: start.line,
-            end_line: end.line,
-        })
+        Ok((body, end.line))
     }
 
     fn statement(&mut self) -> Result<Statement, ParseError> {
         let line = self.peek().line;
-        if self.peek().token == Token::Return {
+        match self.peek().token {
+            Token::Return => {
+                self.advance();
+                let ends = matches!(self.peek().token, Token::RBrace | Token::Semicolon);
+                let value = if ends { None } else { Some(self.expression()?) };
+                Ok(Statement::Return { value, line })
+            }
+            Token::If => self.if_statement(),
+            _ => {
+                let expr = self.expression()?;
+                if !matches!(expr, Expr::Call(_)) {
+                    return Err(ParseError {
+                        line,
+                        message: "only calls can be used as statements yet".to_owned(),
+                    });
+                }
+                Ok(Statement::Expr { expr, line })
+            }
+        }
+    }
+
+    fn if_statement(&mut self) -> Result<Statement, ParseError> {
+        let line = self.advance().line;
+        self.expect(Token::LParen, "`(`")?;
+        let left = self.expression()?;
+        let op = match self.peek().token {
+            Token::EqEq => CompareOp::Eq,
+            Token::NotEq => CompareOp::Ne,
+            Token::Lt => CompareOp::Lt,
+            Token::Le => CompareOp::Le,
+            Token::Gt => CompareOp::Gt,
+            Token::Ge => CompareOp::Ge,
+            _ => return Err(self.error("expected a comparison".to_owned())),
+        };
+        self.advance();
+        let right = self.expression()?;
+        self.expect(Token::RParen, "`)`")?;
+        let (then_body, _) = self.block()?;
+        let else_body = if self.peek().token == Token::Else {
             self.advance();
-            let ends = matches!(self.peek().token, Token::RBrace | Token::Semicolon);
-            let value = if ends { None } else { Some(self.expression()?) };
-            return Ok(Statement::Return { value, line });
-        }
-        let expr = self.expression()?;
-        if !matches!(expr, Expr::Call(_)) {
-            return Err(ParseError {
+            Some(self.block()?.0)
+        } else {
+            None
+        };
+        Ok(Statement::If {
+            condition: Condition {
+                op,
+                left,
+                right,
                 line,
-                message: "only calls can be used as statements yet".to_owned(),
-            });
-        }
-        Ok(Statement::Expr { expr, line })
+            },
+            then_body,
+            else_body,
+            line,
+        })
     }
 
     /// `additive`, the lowest precedence of the expression grammar.
@@ -232,7 +281,7 @@ fn string_expr(parts: Vec<Part>) -> Expr {
 #[cfg(test)]
 mod tests {
     use super::parse;
-    use crate::ast::{BinaryOp, Call, Part, Statement};
+    use crate::ast::{BinaryOp, Call, CompareOp, Part, Statement};
     use crate::{Expr, ParseError};
 
     fn only_statement(source: &str) -> Statement {
@@ -297,6 +346,24 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn parses_if_else_with_a_comparison() {
+        let Statement::If {
+            condition,
+            then_body,
+            else_body,
+            ..
+        } = only_statement(
+            "fun f(n: Int) {\n    if (n >= 2) {\n        return\n    } else {\n        return\n    }\n}\n",
+        )
+        else {
+            panic!("expected an if statement");
+        };
+        assert_eq!(condition.op, CompareOp::Ge);
+        assert_eq!(then_body.len(), 1);
+        assert_eq!(else_body.map(|body| body.len()), Some(1));
     }
 
     #[test]

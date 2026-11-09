@@ -5,6 +5,14 @@ use crate::ast::Part;
 pub(crate) enum Token {
     Fun,
     Return,
+    If,
+    Else,
+    EqEq,
+    NotEq,
+    Lt,
+    Le,
+    Gt,
+    Ge,
     Ident(String),
     Str(Vec<Part>),
     Int(i32),
@@ -59,6 +67,34 @@ pub(crate) fn tokenize(source: &str) -> Result<Vec<Spanned>, ParseError> {
             ':' => Token::Colon,
             ',' => Token::Comma,
             ';' => Token::Semicolon,
+            '=' if chars.get(i + 1) == Some(&'=') => {
+                tokens.push(Spanned {
+                    token: Token::EqEq,
+                    line,
+                });
+                i += 2;
+                continue;
+            }
+            '!' if chars.get(i + 1) == Some(&'=') => {
+                tokens.push(Spanned {
+                    token: Token::NotEq,
+                    line,
+                });
+                i += 2;
+                continue;
+            }
+            '<' | '>' => {
+                let two = chars.get(i + 1) == Some(&'=');
+                let token = match (c, two) {
+                    ('<', false) => Token::Lt,
+                    ('<', true) => Token::Le,
+                    ('>', false) => Token::Gt,
+                    _ => Token::Ge,
+                };
+                tokens.push(Spanned { token, line });
+                i += if two { 2 } else { 1 };
+                continue;
+            }
             '+' => Token::Plus,
             '-' => Token::Minus,
             '*' => Token::Star,
@@ -98,6 +134,8 @@ pub(crate) fn tokenize(source: &str) -> Result<Vec<Spanned>, ParseError> {
                 let token = match word.as_str() {
                     "fun" => Token::Fun,
                     "return" => Token::Return,
+                    "if" => Token::If,
+                    "else" => Token::Else,
                     _ => Token::Ident(word),
                 };
                 tokens.push(Spanned { token, line });

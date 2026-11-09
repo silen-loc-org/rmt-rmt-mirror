@@ -3,11 +3,11 @@
 
 use std::fmt;
 
-use kt_classfile::{AnnotationValue, ClassWriter, IntOp, MethodWriter};
+use kt_classfile::{AnnotationValue, ClassWriter, IntCompare, IntOp, MethodWriter};
 use kt_metadata::{
     FunctionSignature, METADATA_VERSION, ValueParameter, encode_file_facade, serialize_module,
 };
-use kt_syntax::{BinaryOp, Call, Expr, File, Function, Part, Statement};
+use kt_syntax::{BinaryOp, Call, CompareOp, Condition, Expr, File, Function, Part, Statement};
 
 const ACC_PUBLIC: u16 = 0x0001;
 const ACC_STATIC: u16 = 0x0008;
@@ -259,32 +259,8 @@ fn check_function(context: &Context, function: &Function) -> Result<(), CodegenE
         .find(|signature| signature.name == function.name)
         .expect("every function has a signature");
     let scope = scope_of(function, signature);
-    for statement in &function.body {
-        match statement {
-            Statement::Expr { expr, line } => match expr {
-                Expr::Call(call) if call.callee == "println" => {
-                    check_println(context, &scope, call, *line)?
-                }
-                Expr::Call(_) => {
-                    check_value(context, &scope, expr, *line)?;
-                }
-                _ => return Err(unsupported(*line, "expression statements other than calls")),
-            },
-            Statement::Return { value, line } => match (value, signature.return_type) {
-                (None, Ty::Unit) => {}
-                (Some(value), Ty::Int) => {
-                    let ty = check_value(context, &scope, value, *line)?;
-                    if ty != Ty::Int {
-                        return Err(unsupported(*line, "returning a value of another type"));
-                    }
-                }
-                _ => return Err(unsupported(*line, "return with a value of another type")),
-            },
-        }
-    }
-    if signature.return_type != Ty::Unit
-        && !matches!(function.body.last(), Some(Statement::Return { .. }))
-    {
+    check_statements(context, &scope, signature, &function.body)?;
+    if signature.return_type != Ty::Unit && !always_returns(&function.body) {
         return Err(unsupported(
             function.end_line,
             "a function body that does not end in return",
@@ -301,6 +277,79 @@ fn scope_of(function: &Function, signature: &Signature) -> Scope {
             .zip(&signature.parameters)
             .map(|(parameter, ty)| (parameter.name.clone(), *ty))
             .collect(),
+    }
+}
+
+fn check_statements(
+    context: &Context,
+    scope: &Scope,
+    signature: &Signature,
+    statements: &[Statement],
+) -> Result<(), CodegenError> {
+    for statement in statements {
+        match statement {
+            Statement::Expr { expr, line } => match expr {
+                Expr::Call(call) if call.callee == "println" => {
+                    check_println(context, scope, call, *line)?
+                }
+                Expr::Call(_) => {
+                    check_value(context, scope, expr, *line)?;
+                }
+                _ => return Err(unsupported(*line, "expression statements other than calls")),
+            },
+            Statement::Return { value, line } => match (value, signature.return_type) {
+                (None, Ty::Unit) => {}
+                (Some(value), Ty::Int) => {
+                    if check_value(context, scope, value, *line)? != Ty::Int {
+                        return Err(unsupported(*line, "returning a value of another type"));
+                    }
+                }
+                _ => return Err(unsupported(*line, "return with a value of another type")),
+            },
+            Statement::If {
+                condition,
+                then_body,
+                else_body,
+                ..
+            } => {
+                check_condition(context, scope, condition)?;
+                check_statements(context, scope, signature, then_body)?;
+                if let Some(else_body) = else_body {
+                    check_statements(context, scope, signature, else_body)?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn check_condition(
+    context: &Context,
+    scope: &Scope,
+    condition: &Condition,
+) -> Result<(), CodegenError> {
+    let left = check_value(context, scope, &condition.left, condition.line)?;
+    let right = check_value(context, scope, &condition.right, condition.line)?;
+    if left == Ty::Int && right == Ty::Int {
+        Ok(())
+    } else {
+        Err(unsupported(
+            condition.line,
+            "comparison of values other than Int",
+        ))
+    }
+}
+
+/// Whether every path through `statements` ends in a `return`.
+fn always_returns(statements: &[Statement]) -> bool {
+    match statements.last() {
+        Some(Statement::Return { .. }) => true,
+        Some(Statement::If {
+            then_body,
+            else_body: Some(else_body),
+            ..
+        }) => always_returns(then_body) && always_returns(else_body),
+        _ => false,
     }
 }
 
@@ -419,12 +468,8 @@ fn lower_function(class: &mut ClassWriter, context: &Context, function: &Functio
     }
 
     let mut frame = Frame::new(scope.parameters.len());
-    for statement in &function.body {
-        frame.next_temp = frame.parameter_slots;
-        lower_statement(&mut method, context, &scope, &mut frame, statement);
-    }
-    let ends_in_return = matches!(function.body.last(), Some(Statement::Return { .. }));
-    if !ends_in_return {
+    lower_statements(&mut method, context, &scope, &mut frame, &function.body);
+    if !always_returns(&function.body) {
         method.line(function.end_line);
         method.return_void();
     }
@@ -489,6 +534,19 @@ fn add_main_entry_point(class: &mut ClassWriter, facade: &str) {
     class.add_method(finished);
 }
 
+fn lower_statements(
+    method: &mut MethodWriter<'_>,
+    context: &Context,
+    scope: &Scope,
+    frame: &mut Frame,
+    statements: &[Statement],
+) {
+    for statement in statements {
+        frame.next_temp = frame.parameter_slots;
+        lower_statement(method, context, scope, frame, statement);
+    }
+}
+
 fn lower_statement(
     method: &mut MethodWriter<'_>,
     context: &Context,
@@ -522,6 +580,68 @@ fn lower_statement(
                 }
             }
         }
+        Statement::If {
+            condition,
+            then_body,
+            else_body,
+            line,
+        } => lower_if(
+            method,
+            context,
+            scope,
+            frame,
+            condition,
+            then_body,
+            else_body.as_deref(),
+            *line,
+        ),
+    }
+}
+
+/// Lowers `if`. The condition jumps past the then block when it is false, which is the negated
+/// comparison kotlinc emits. A then block that falls through jumps over the else block.
+#[allow(clippy::too_many_arguments)]
+fn lower_if(
+    method: &mut MethodWriter<'_>,
+    context: &Context,
+    scope: &Scope,
+    frame: &mut Frame,
+    condition: &Condition,
+    then_body: &[Statement],
+    else_body: Option<&[Statement]>,
+    line: u32,
+) {
+    method.line(line);
+    let else_label = method.new_label();
+    push_value(method, context, scope, &condition.left);
+    push_value(method, context, scope, &condition.right);
+    method.jump_if_int(int_compare(condition.op).negate(), else_label);
+    lower_statements(method, context, scope, frame, then_body);
+    match else_body {
+        None => method.place(else_label),
+        Some(else_body) => {
+            let end = method.new_label();
+            let then_falls_through = !always_returns(then_body);
+            if then_falls_through {
+                method.goto(end);
+            }
+            method.place(else_label);
+            lower_statements(method, context, scope, frame, else_body);
+            if then_falls_through {
+                method.place(end);
+            }
+        }
+    }
+}
+
+fn int_compare(op: CompareOp) -> IntCompare {
+    match op {
+        CompareOp::Eq => IntCompare::Eq,
+        CompareOp::Ne => IntCompare::Ne,
+        CompareOp::Lt => IntCompare::Lt,
+        CompareOp::Le => IntCompare::Le,
+        CompareOp::Gt => IntCompare::Gt,
+        CompareOp::Ge => IntCompare::Ge,
     }
 }
 
