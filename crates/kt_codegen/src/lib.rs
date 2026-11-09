@@ -4,7 +4,7 @@
 use std::fmt;
 
 use kt_classfile::{
-    AnnotationValue, ClassWriter, IntCompare, IntOp, MethodWriter, VerificationType,
+    AnnotationValue, ClassWriter, IntCompare, IntOp, Label, MethodWriter, VerificationType,
 };
 use kt_metadata::{
     FunctionSignature, METADATA_VERSION, ValueParameter, encode_file_facade, serialize_module,
@@ -139,6 +139,10 @@ struct Scope {
     locals: Vec<Local>,
     next_slot: u8,
     max_slot: u8,
+    /// Loops enclosing the statement being checked.
+    loop_depth: usize,
+    /// Exit labels of the loops enclosing the statement being lowered, innermost last.
+    loop_exits: Vec<Label>,
 }
 
 impl Scope {
@@ -149,6 +153,8 @@ impl Scope {
             locals: Vec::new(),
             next_slot,
             max_slot: next_slot,
+            loop_depth: 0,
+            loop_exits: Vec::new(),
         }
     }
 
@@ -393,11 +399,12 @@ fn check_statements(
                 value,
                 line,
             } => {
-                if check_value(context, scope, value, *line)? != Ty::Int {
-                    return Err(unsupported(*line, "local values other than Int"));
+                let ty = check_value(context, scope, value, *line)?;
+                if ty == Ty::Unit {
+                    return Err(unsupported(*line, "local values of type Unit"));
                 }
                 check_fresh_name(scope, name, *line)?;
-                scope.declare(name, Ty::Int, *mutable);
+                scope.declare(name, ty, *mutable);
             }
             Statement::Assign { name, value, line } => {
                 let binding = scope
@@ -409,31 +416,54 @@ fn check_statements(
                         format!("assignment to `{name}`, which is not a var"),
                     ));
                 }
-                if binding.ty != Ty::Int || check_value(context, scope, value, *line)? != Ty::Int {
-                    return Err(unsupported(*line, "assignment of values other than Int"));
+                if check_value(context, scope, value, *line)? != binding.ty {
+                    return Err(unsupported(*line, "assignment of a value of another type"));
                 }
             }
             Statement::While {
                 condition, body, ..
             } => {
                 check_condition(context, scope, condition)?;
+                scope.loop_depth += 1;
                 check_block(context, scope, signature, body)?;
+                scope.loop_depth -= 1;
             }
             Statement::For {
                 name,
+                from,
                 to,
                 body,
                 line,
-                ..
             } => {
-                if *to == i32::MAX {
-                    return Err(unsupported(*line, "a range ending at the largest Int"));
+                if check_value(context, scope, from, *line)? != Ty::Int
+                    || check_value(context, scope, to, *line)? != Ty::Int
+                {
+                    return Err(unsupported(*line, "a range of values other than Int"));
+                }
+                match to {
+                    Expr::Int(end) if *end == i32::MAX => {
+                        return Err(unsupported(*line, "a range ending at the largest Int"));
+                    }
+                    Expr::Int(_) | Expr::Name(_) => {}
+                    _ => {
+                        return Err(unsupported(
+                            *line,
+                            "a range end other than a literal or a name",
+                        ));
+                    }
                 }
                 check_fresh_name(scope, name, *line)?;
                 let mark = scope.locals.len();
                 scope.declare(name, Ty::Int, false);
+                scope.loop_depth += 1;
                 check_statements(context, scope, signature, body)?;
+                scope.loop_depth -= 1;
                 scope.locals.truncate(mark);
+            }
+            Statement::Break { line } => {
+                if scope.loop_depth == 0 {
+                    return Err(unsupported(*line, "break outside a loop"));
+                }
             }
         }
     }
@@ -587,6 +617,7 @@ fn lower_function(class: &mut ClassWriter, context: &Context, function: &Functio
             .map(|(_, ty)| ty.verification_type())
             .collect(),
     );
+    method.reserve_parameters(parameters.len());
     for (index, (_, ty)) in parameters.iter().enumerate() {
         if *ty == Ty::String {
             method.parameter_annotation(index, NOT_NULL_ANNOTATION);
@@ -715,20 +746,24 @@ fn lower_statement(
             line,
         } => {
             method.line(*line);
-            push_value(method, context, scope, value);
-            let slot = scope.declare(name, Ty::Int, *mutable);
-            method.store_int(slot);
-            method.declare_local(name, Ty::Int.descriptor(), u16::from(slot));
+            let ty = push_value(method, context, scope, value);
+            let slot = scope.declare(name, ty, *mutable);
+            store_value(method, ty, slot);
+            method.declare_local(name, ty.descriptor(), u16::from(slot));
         }
         Statement::Assign { name, value, line } => {
             method.line(*line);
             let binding = scope.resolve(name).expect("checked before lowering");
-            match increment_amount(name, value) {
-                Some(amount) => method.increment_int(binding.slot, amount),
-                None => {
-                    push_value(method, context, scope, value);
-                    method.store_int(binding.slot);
-                }
+            let amount = if binding.ty == Ty::Int {
+                increment_amount(name, value)
+            } else {
+                None
+            };
+            if let Some(amount) = amount {
+                method.increment_int(binding.slot, amount);
+            } else {
+                push_value(method, context, scope, value);
+                store_value(method, binding.ty, binding.slot);
             }
         }
         Statement::While {
@@ -743,7 +778,9 @@ fn lower_statement(
             push_value(method, context, scope, &condition.left);
             push_value(method, context, scope, &condition.right);
             method.jump_if_int(int_compare(condition.op).negate(), exit);
+            scope.loop_exits.push(exit);
             lower_block(method, context, scope, body);
+            scope.loop_exits.pop();
             method.goto(head);
             method.place(exit);
         }
@@ -753,29 +790,108 @@ fn lower_statement(
             to,
             body,
             line,
-        } => {
+        } => match to {
+            Expr::Name(end) => {
+                lower_variable_for(method, context, scope, name, from, end, body, *line)
+            }
+            end => {
+                let Expr::Int(end) = end else {
+                    unreachable!("checked before lowering")
+                };
+                lower_counted_for(method, context, scope, name, from, *end, body, *line);
+            }
+        },
+        Statement::Break { line } => {
             method.line(*line);
-            method.push_int(*from);
-            let names = scope.locals.len();
-            let slot = scope.declare(name, Ty::Int, false);
-            method.store_int(slot);
-            let mark = method.scope_mark();
-            let head = method.new_label();
-            method.place_loop_head(head);
-            method.declare_local(name, Ty::Int.descriptor(), u16::from(slot));
-            let exit = method.new_label();
-            method.load_int(slot);
-            method.push_int(to + 1);
-            method.jump_if_int(IntCompare::Ge, exit);
-            lower_block(method, context, scope, body);
-            method.line(*line);
-            method.increment_int(slot, 1);
-            method.goto(head);
-            method.place(exit);
-            method.close_scope(mark);
-            scope.locals.truncate(names);
+            let exit = *scope.loop_exits.last().expect("checked before lowering");
+            method.goto(exit);
         }
     }
+}
+
+fn store_value(method: &mut MethodWriter<'_>, ty: Ty, slot: u8) {
+    match ty {
+        Ty::Int => method.store_int(slot),
+        _ => method.store_reference(slot, STRING_CLASS),
+    }
+}
+
+/// `for (name in from..end)` with a literal end. The test comes first, as kotlinc emits it for a
+/// constant range.
+#[allow(clippy::too_many_arguments)]
+fn lower_counted_for(
+    method: &mut MethodWriter<'_>,
+    context: &Context,
+    scope: &mut Scope,
+    name: &str,
+    from: &Expr,
+    end: i32,
+    body: &[Statement],
+    line: u32,
+) {
+    method.line(line);
+    push_value(method, context, scope, from);
+    let names = scope.locals.len();
+    let slot = scope.declare(name, Ty::Int, false);
+    method.store_int(slot);
+    let mark = method.scope_mark();
+    method.declare_local(name, Ty::Int.descriptor(), u16::from(slot));
+    let head = method.new_label();
+    method.place_loop_head(head);
+    let exit = method.new_label();
+    method.load_int(slot);
+    method.push_int(end + 1);
+    method.jump_if_int(IntCompare::Ge, exit);
+    scope.loop_exits.push(exit);
+    lower_block(method, context, scope, body);
+    scope.loop_exits.pop();
+    method.line(line);
+    method.increment_int(slot, 1);
+    method.goto(head);
+    method.place(exit);
+    method.close_scope(mark);
+    scope.locals.truncate(names);
+}
+
+/// `for (name in from..end)` with a name as the end. The test comes once before the loop, and the
+/// loop tests for the last value after each body, as kotlinc emits it.
+#[allow(clippy::too_many_arguments)]
+fn lower_variable_for(
+    method: &mut MethodWriter<'_>,
+    context: &Context,
+    scope: &mut Scope,
+    name: &str,
+    from: &Expr,
+    end: &str,
+    body: &[Statement],
+    line: u32,
+) {
+    method.line(line);
+    push_value(method, context, scope, from);
+    let end_slot = scope.resolve(end).expect("checked before lowering").slot;
+    let names = scope.locals.len();
+    let slot = scope.declare(name, Ty::Int, false);
+    method.store_int(slot);
+    let mark = method.scope_mark();
+    method.declare_local(name, Ty::Int.descriptor(), u16::from(slot));
+    let exit = method.new_label();
+    method.load_int(slot);
+    method.load_int(end_slot);
+    method.jump_if_int(IntCompare::Gt, exit);
+    let body_start = method.new_label();
+    method.place_loop_head(body_start);
+    scope.loop_exits.push(exit);
+    lower_block(method, context, scope, body);
+    scope.loop_exits.pop();
+    method.line(line);
+    method.load_int(slot);
+    method.load_int(end_slot);
+    method.jump_if_int(IntCompare::Eq, exit);
+    method.increment_int(slot, 1);
+    method.goto(body_start);
+    method.place(exit);
+    method.close_scope(mark);
+    scope.locals.truncate(names);
 }
 
 /// `name = name + c` and `name = name - c` with a small constant are an `iinc`.

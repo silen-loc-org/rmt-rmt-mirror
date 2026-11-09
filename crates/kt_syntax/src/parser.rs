@@ -61,16 +61,6 @@ impl Parser {
         }
     }
 
-    fn int_literal(&mut self, what: &str) -> Result<i32, ParseError> {
-        match self.peek().token {
-            Token::Int(value) => {
-                self.advance();
-                Ok(value)
-            }
-            _ => Err(self.error(format!("expected {what}"))),
-        }
-    }
-
     fn error(&self, message: String) -> ParseError {
         ParseError {
             line: self.peek().line,
@@ -143,6 +133,10 @@ impl Parser {
                 let value = if ends { None } else { Some(self.expression()?) };
                 Ok(Statement::Return { value, line })
             }
+            Token::Break => {
+                self.advance();
+                Ok(Statement::Break { line })
+            }
             Token::If => self.if_statement(),
             Token::While => {
                 self.advance();
@@ -209,9 +203,9 @@ impl Parser {
         self.expect(Token::LParen, "`(`")?;
         let name = self.identifier("loop variable")?;
         self.expect(Token::In, "`in`")?;
-        let from = self.int_literal("an integer literal")?;
+        let from = self.expression()?;
         self.expect(Token::DotDot, "`..`")?;
-        let to = self.int_literal("an integer literal")?;
+        let to = self.expression()?;
         self.expect(Token::RParen, "`)`")?;
         let (body, _) = self.block()?;
         Ok(Statement::For {
@@ -446,7 +440,14 @@ mod tests {
         assert!(matches!(body[0], Statement::Local { mutable: true, .. }));
         assert!(matches!(body[1], Statement::Assign { .. }));
         assert!(matches!(body[2], Statement::While { .. }));
-        assert!(matches!(body[3], Statement::For { from: 1, to: 3, .. }));
+        assert!(matches!(
+            body[3],
+            Statement::For {
+                from: Expr::Int(1),
+                to: Expr::Int(3),
+                ..
+            }
+        ));
     }
 
     #[test]

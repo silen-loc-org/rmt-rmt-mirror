@@ -11,6 +11,8 @@ const ALOAD: u8 = 0x19;
 const ALOAD_0: u8 = 0x2a;
 const ISTORE: u8 = 0x36;
 const ISTORE_0: u8 = 0x3b;
+const ASTORE: u8 = 0x3a;
+const ASTORE_0: u8 = 0x4b;
 const IINC: u8 = 0x84;
 const IF_ICMPEQ: u8 = 0x9f;
 const IF_ICMPNE: u8 = 0xa0;
@@ -305,6 +307,16 @@ impl<'a> MethodWriter<'a> {
         self.assign(slot, VerificationType::Integer);
     }
 
+    /// Stores the reference on top of the stack into `slot`. `class` is its type in stack map frames.
+    pub fn store_reference(&mut self, slot: u8, class: &str) {
+        if slot < 4 {
+            self.emit(&[ASTORE_0 + slot], -1);
+        } else {
+            self.emit(&[ASTORE, slot], -1);
+        }
+        self.assign(slot, VerificationType::Object(class.to_owned()));
+    }
+
     /// Adds a constant to the `int` in `slot` in place.
     pub fn increment_int(&mut self, slot: u8, amount: i8) {
         self.emit(&[IINC, slot, amount as u8], 0);
@@ -429,6 +441,14 @@ impl<'a> MethodWriter<'a> {
         });
     }
 
+    /// Makes room for `count` parameters in the parameter annotations, so that a method with an
+    /// annotated parameter lists all of its parameters.
+    pub fn reserve_parameters(&mut self, count: usize) {
+        if self.parameter_annotations.len() < count {
+            self.parameter_annotations.resize(count, Vec::new());
+        }
+    }
+
     /// Declares an annotation on parameter `parameter`. Only the annotation type is written.
     pub fn parameter_annotation(&mut self, parameter: usize, descriptor: &str) {
         let index = self.pool.utf8(descriptor);
@@ -475,6 +495,13 @@ impl<'a> MethodWriter<'a> {
             frames.last().is_none_or(|frame| frame.pc < code_length),
             "a label was placed after the last instruction"
         );
+        for frame in &frames {
+            for ty in &frame.locals {
+                if let VerificationType::Object(class) = ty {
+                    self.pool.class(class);
+                }
+            }
+        }
         Method {
             access: self.access,
             name: self.name,

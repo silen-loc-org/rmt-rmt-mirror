@@ -104,7 +104,10 @@ impl ClassWriter {
             let line_numbers = (!code.lines.is_empty()).then(|| self.pool.utf8("LineNumberTable"));
             let local_variables =
                 (!code.locals.is_empty()).then(|| self.pool.utf8("LocalVariableTable"));
-            let parameter_annotations = (!method.parameter_annotations.is_empty())
+            let parameter_annotations = method
+                .parameter_annotations
+                .iter()
+                .any(|annotations| !annotations.is_empty())
                 .then(|| self.pool.utf8("RuntimeInvisibleParameterAnnotations"));
             method_names.push(MethodNames {
                 code: code_name,

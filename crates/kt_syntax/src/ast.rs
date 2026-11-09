@@ -55,14 +55,17 @@ pub enum Statement {
         body: Vec<Statement>,
         line: u32,
     },
-    /// `for (name in from..to) { ... }`, with both bounds inclusive integer literals.
+    /// `for (name in from..to) { ... }`, with inclusive bounds. The end is an integer literal or a
+    /// name.
     For {
         name: String,
-        from: i32,
-        to: i32,
+        from: Expr,
+        to: Expr,
         body: Vec<Statement>,
         line: u32,
     },
+    /// `break` out of the innermost loop.
+    Break { line: u32 },
 }
 
 /// A comparison of two `Int` values, used as an `if` condition.

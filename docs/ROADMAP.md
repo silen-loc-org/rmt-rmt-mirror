@@ -28,7 +28,7 @@ kotlinc (`javap -v -p`) is written down as the next thing to learn.
 | 5 | `Int`: literals, parameters, return values, arithmetic (`+ - * / %`), `println(Int)` with temporaries | `ints` | done |
 | 5b | `if` / `else` with `Int` comparisons (`== != < <= > >=`), StackMapTable for branch targets. Still open: `Boolean` values and `&&` / `\|\|` | `control`, `branches` | done |
 | 6 | Local `val` / `var` of type `Int`, assignment (`x = x + c` as `iinc`), `while`, `for` over literal ranges, frames from definite assignment, LocalVariableTable scopes | `loops` | done |
-| 6b | Non-Int locals (`String`), `for` over non-literal ranges, `break` / `continue` | | next |
+| 6b | `String` locals, `for` over a name as the end (rotated loop), `break` (`continue` still open) | `locals6b` | done |
 | 6 | Local `val` / `var`, assignment, `Boolean`, `if` / `else` (statement and expression), `while`, `for` over ranges | `control` | |
 | 7 | Non-Unit return types, expression bodies `fun f() = ...`, nullable types, `?:`, `!!` | `returns` | |
 | 8 | Classes: primary constructors, properties with getters/setters, methods, inheritance, interfaces | `classes` | |
@@ -41,4 +41,4 @@ kotlinc (`javap -v -p`) is written down as the next thing to learn.
 | 15 | A real project: compile one of the user's Kotlin+Java modules with byte-identical output | `project` | |
 | 16 | kotlinc's own source compiles with rmt and the output runs the kotlinc test suite | `self` | |
 
-Steps 1 to 6 are complete. Step 6b and step 7 are next.
+Steps 1 to 6b are complete. Step 7 is next.

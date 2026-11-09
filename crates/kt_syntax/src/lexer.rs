@@ -14,6 +14,7 @@ pub(crate) enum Token {
     In,
     Assign,
     DotDot,
+    Break,
     EqEq,
     NotEq,
     Lt,
@@ -157,6 +158,7 @@ pub(crate) fn tokenize(source: &str) -> Result<Vec<Spanned>, ParseError> {
                     "while" => Token::While,
                     "for" => Token::For,
                     "in" => Token::In,
+                    "break" => Token::Break,
                     _ => Token::Ident(word),
                 };
                 tokens.push(Spanned { token, line });
