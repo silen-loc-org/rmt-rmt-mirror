@@ -61,8 +61,12 @@ rmt is a Rust port of the Kotlin/JVM compiler, modeled on
   more checks (one check reads it directly), and the temporary's slot is free after the `when`. Each
   branch's line is set at its `instanceof`, then `ifeq` to the next check and `goto end` unless the
   branch returns. Without `else`, the last failed check falls to `new NoWhenBranchMatchedException`,
-  `dup`, `<init>`, `athrow` on the `when` line. A body that smart-casts the subject loads the parameter
-  and then `checkcast`s it to the subclass; the checks read the temporary.
+  `dup`, `<init>`, `athrow` on the `when` line. The checks read the temporary. A member call on a
+  smart-cast parameter loads the parameter and `checkcast`s it to the subclass first; passing it on
+  as its declared type needs no cast.
+- `val t = p` copies a class-typed parameter: kotlinc keeps the local and does not fold the `when`
+  over it. A local built by a constructor call is folded (kotlinc rejects `is` checks on it that can
+  never match), so rmt refuses it.
 - A subclass value passed for a superclass parameter is `checkcast` to the parameter's class, as
   `String` for `CharSequence` is. A value of the same class gets no cast. Class-typed parameters get
   `checkNotNullParameter` and `@NotNull` as `String` parameters do.

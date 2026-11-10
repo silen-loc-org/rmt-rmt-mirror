@@ -2132,8 +2132,13 @@ fn check_statements(
                 if matches!(ty, Ty::Function0 | Ty::Function1Int) {
                     return Err(unsupported(*line, "local values of function type"));
                 }
-                if let Ty::Class(_) = ty {
-                    return Err(unsupported(*line, "local values of a class type"));
+                if let Ty::Class(_) = ty
+                    && !is_parameter_copy(scope, value)
+                {
+                    return Err(unsupported(
+                        *line,
+                        "a local of a class type that is not a copy of a parameter",
+                    ));
                 }
                 check_fresh_name(scope, name, *line)?;
                 scope.declare(name, ty, *mutable);
@@ -2264,6 +2269,20 @@ fn check_println(
         },
         _ => Err(unsupported(line, "println with other than one argument")),
     }
+}
+
+/// Whether `value` names a parameter that is neither shadowed nor smart cast. A local copied from
+/// such a parameter has the parameter's declared type, which is all kotlinc's data flow knows of it.
+fn is_parameter_copy(scope: &Scope, value: &Expr) -> bool {
+    let Expr::Name(name) = value else {
+        return false;
+    };
+    scope
+        .parameters
+        .iter()
+        .any(|(parameter, _)| parameter == name)
+        && scope.locals.iter().all(|local| local.name != *name)
+        && scope.narrowed.iter().all(|(narrowed, _)| narrowed != name)
 }
 
 /// The function type of `name` when it is a parameter of function type, which a call may invoke.
@@ -3586,9 +3605,6 @@ fn load_binding(method: &mut MethodWriter<'_>, scope: &Scope, name: &str, bindin
         method.get_field(&scope.owner, name, binding.ty.descriptor());
     } else {
         load_parameter(method, binding.ty, binding.slot);
-        if let (true, Ty::Class(class)) = (binding.narrowed, binding.ty) {
-            method.check_cast(&class.name);
-        }
     }
 }
 
@@ -3893,7 +3909,7 @@ fn push_value(method: &mut MethodWriter<'_>, context: &Context, scope: &Scope, v
             line,
         } => match check_value(context, scope, receiver, *line).expect("checked before lowering") {
             Ty::Class(class_type) => {
-                push_value(method, context, scope, receiver);
+                push_receiver(method, context, scope, receiver);
                 let class = &context.classes[class_type.index];
                 let method_signature =
                     find_method(context, class_type.index, name).expect("checked before lowering");
@@ -3923,7 +3939,7 @@ fn push_value(method: &mut MethodWriter<'_>, context: &Context, scope: &Scope, v
             line,
         } => match check_value(context, scope, receiver, *line).expect("checked before lowering") {
             Ty::Class(class_type) => {
-                push_value(method, context, scope, receiver);
+                push_receiver(method, context, scope, receiver);
                 let property = find_property(context, class_type.index, name)
                     .expect("checked before lowering");
                 let owner = &class_type.name;
@@ -4105,6 +4121,17 @@ fn push_value(method: &mut MethodWriter<'_>, context: &Context, scope: &Scope, v
         },
     }
 }
+/// Pushes the receiver of a member call. A parameter smart cast to a subclass is cast to it here,
+/// where its members are called. Elsewhere it stays of its declared type.
+fn push_receiver(method: &mut MethodWriter<'_>, context: &Context, scope: &Scope, receiver: &Expr) {
+    let ty = push_value(method, context, scope, receiver);
+    if let (Expr::Name(name), Ty::Class(class)) = (receiver, ty)
+        && scope.resolve(name).is_some_and(|binding| binding.narrowed)
+    {
+        method.check_cast(&class.name);
+    }
+}
+
 /// Pushes an argument for a parameter of type `expected`. An `Int` for a type parameter is boxed, and
 /// a `String` for a `CharSequence` is cast to it, as kotlinc does.
 fn push_argument(
@@ -4118,10 +4145,20 @@ fn push_argument(
     if actual == Ty::String && expected == Ty::CharSequence {
         method.check_cast(CHAR_SEQUENCE_CLASS);
     }
-    if let (Ty::Class(actual), Ty::Class(expected)) = (actual, expected)
-        && actual.index != expected.index
-    {
-        method.check_cast(&expected.name);
+    if let (Ty::Class(actual), Ty::Class(expected)) = (actual, expected) {
+        // A smart cast parameter is still of its declared type on the stack.
+        let on_stack = match arg {
+            Expr::Name(name) if scope.resolve(name).is_some_and(|binding| binding.narrowed) => {
+                match scope.resolve_declared(name).map(|binding| binding.ty) {
+                    Some(Ty::Class(declared)) => declared,
+                    _ => actual,
+                }
+            }
+            _ => actual,
+        };
+        if on_stack.index != expected.index {
+            method.check_cast(&expected.name);
+        }
     }
     if actual == Ty::Int && matches!(expected, Ty::Generic(_)) {
         method.invoke_static("java/lang/Integer", "valueOf", "(I)Ljava/lang/Integer;");
