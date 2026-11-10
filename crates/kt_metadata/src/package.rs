@@ -16,6 +16,12 @@ const FIELD_VALUE_PARAMETER_NAME: u32 = 2;
 const FIELD_VALUE_PARAMETER_TYPE: u32 = 3;
 const FIELD_TYPE_CLASS_NAME: u32 = 6;
 const FIELD_TYPE_NULLABLE: u32 = 3;
+const FIELD_FUNCTION_FLAGS: u32 = 9;
+
+/// Default flags of a declaration: public, final, not annotated. kotlinc leaves them out.
+pub(crate) const DEFAULT_FLAGS: i32 = 6;
+/// The modality bit of an open declaration, which adds to the default flags.
+pub(crate) const OPEN_MODALITY: i32 = 16;
 
 /// A top-level function of a file facade, as the metadata describes it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -25,6 +31,8 @@ pub struct FunctionSignature {
     /// JVM internal name of the return type, such as `kotlin/Unit` or `kotlin/Int`.
     pub return_type: String,
     pub return_nullable: bool,
+    /// Declared open, or overriding a member that is open.
+    pub open: bool,
 }
 
 /// A value parameter: its name and the JVM internal name of its class, such as `kotlin/String`.
@@ -69,6 +77,9 @@ pub fn encode_file_facade(functions: &[FunctionSignature]) -> (Vec<String>, Vec<
             value.message(FIELD_VALUE_PARAMETER_TYPE, parameter_type);
             message.message(FIELD_FUNCTION_VALUE_PARAMETER, value);
         }
+        if function.open {
+            message.int32(FIELD_FUNCTION_FLAGS, DEFAULT_FLAGS + OPEN_MODALITY);
+        }
         package.message(FIELD_PACKAGE_FUNCTION, message);
     }
     let mut data = strings.serialize_records();
@@ -86,6 +97,7 @@ mod tests {
             parameters: Vec::new(),
             return_type: "kotlin/Unit".to_owned(),
             return_nullable: false,
+            open: false,
         }
     }
 

@@ -1,10 +1,11 @@
 use crate::bit_encoding::encode_bytes;
-use crate::package::{FunctionSignature, ValueParameter};
+use crate::package::{DEFAULT_FLAGS, FunctionSignature, OPEN_MODALITY, ValueParameter};
 use crate::proto::Message;
 use crate::string_table::StringTable;
 
 // Kotlin: compiler/serialization (ProtoBuf.Class of a class, written by JvmSerializerExtension)
 
+const FIELD_CLASS_FLAGS: u32 = 1;
 const FIELD_CLASS_FQ_NAME: u32 = 3;
 const FIELD_CLASS_SUPERTYPE: u32 = 6;
 const FIELD_CLASS_CONSTRUCTOR: u32 = 8;
@@ -17,6 +18,7 @@ const FIELD_METHOD_SIGNATURE_DESC: u32 = 2;
 const FIELD_FUNCTION_NAME: u32 = 2;
 const FIELD_FUNCTION_RETURN_TYPE: u32 = 3;
 const FIELD_FUNCTION_VALUE_PARAMETER: u32 = 6;
+const FIELD_FUNCTION_FLAGS: u32 = 9;
 const FIELD_PROPERTY_NAME: u32 = 2;
 const FIELD_PROPERTY_RETURN_TYPE: u32 = 3;
 const FIELD_PROPERTY_SIGNATURE: u32 = 100;
@@ -45,25 +47,27 @@ pub struct PropertySignature {
     pub getter_descriptor: String,
 }
 
-/// Encodes the `Class` message of a class extending `kotlin.Any`. Returns the `d1` and `d2`
-/// strings of `kotlin.Metadata`.
+/// Encodes the `Class` message of a class with the given superclass, which is `kotlin/Any` for a
+/// class that extends nothing. Returns the `d1` and `d2` strings of `kotlin.Metadata`.
 ///
 /// Strings are numbered in the order kotlinc requests them: the constructor, then the properties,
 /// then the functions. The messages themselves are written in field-number order.
 pub fn encode_class(
     internal_name: &str,
+    open: bool,
+    superclass: &str,
     constructor: &ConstructorSignature,
     properties: &[PropertySignature],
     functions: &[FunctionSignature],
 ) -> (Vec<String>, Vec<String>) {
     let mut strings = StringTable::default();
     let mut class = Message::new();
+    if open {
+        class.int32(FIELD_CLASS_FLAGS, DEFAULT_FLAGS + OPEN_MODALITY);
+    }
     class.int32(FIELD_CLASS_FQ_NAME, strings.class_name_index(internal_name));
     let mut supertype = Message::new();
-    supertype.int32(
-        FIELD_TYPE_CLASS_NAME,
-        strings.class_name_index("kotlin/Any"),
-    );
+    supertype.int32(FIELD_TYPE_CLASS_NAME, strings.class_name_index(superclass));
     class.message(FIELD_CLASS_SUPERTYPE, supertype);
 
     let mut constructor_message = Message::new();
@@ -109,6 +113,9 @@ pub fn encode_class(
         for parameter in &function.parameters {
             let value = value_parameter(&mut strings, parameter);
             message.message(FIELD_FUNCTION_VALUE_PARAMETER, value);
+        }
+        if function.open {
+            message.int32(FIELD_FUNCTION_FLAGS, DEFAULT_FLAGS + OPEN_MODALITY);
         }
         function_messages.push(message);
     }

@@ -12,6 +12,7 @@ use kt_metadata::{
 };
 use kt_syntax::{
     BinaryOp, Call, Class, CompareOp, Condition, Expr, File, Function, Parameter, Part, Statement,
+    SuperCall,
 };
 
 const ACC_PUBLIC: u16 = 0x0001;
@@ -139,6 +140,9 @@ struct Context {
 /// A class: its primary constructor, its properties and its member functions.
 struct ClassSignature {
     name: String,
+    open: bool,
+    /// Index of the superclass in `Context::classes`. `None` extends `kotlin.Any`.
+    superclass: Option<usize>,
     constructor: Signature,
     properties: Vec<Property>,
     methods: Vec<Signature>,
@@ -153,6 +157,8 @@ struct Property {
 
 struct Signature {
     name: String,
+    /// Open or overriding, so that a subclass may override it. Such a member is not final.
+    open: bool,
     parameter_names: Vec<String>,
     parameters: Vec<Ty>,
     return_type: Ty,
@@ -182,6 +188,10 @@ struct Scope {
     properties: Vec<(String, Ty)>,
     /// JVM internal name of the class of a member function, which owns the properties.
     owner: String,
+    /// Index in `Context::classes` of the class of a member function or constructor.
+    class: Option<usize>,
+    /// Whether the scope is a member function body, where unqualified calls may dispatch on `this`.
+    member: bool,
     /// The slot of the first parameter: 1 in a member function, where slot 0 is `this`.
     base: u8,
     next_slot: u8,
@@ -197,14 +207,23 @@ impl Scope {
         Self::with_base(parameters, 0)
     }
 
-    fn member(class: &ClassSignature, parameters: &[(String, Ty)]) -> Self {
-        let mut scope = Self::with_base(parameters, 1);
+    fn member(index: usize, class: &ClassSignature, parameters: &[(String, Ty)]) -> Self {
+        let mut scope = Self::constructor(index, class, parameters);
+        scope.member = true;
         scope.properties = class
             .properties
             .iter()
             .map(|property| (property.name.clone(), property.ty))
             .collect();
+        scope
+    }
+
+    /// The scope of a constructor, where slot 0 is `this` and the parameters follow it. The
+    /// properties are not visible yet.
+    fn constructor(index: usize, class: &ClassSignature, parameters: &[(String, Ty)]) -> Self {
+        let mut scope = Self::with_base(parameters, 1);
         scope.owner = class.name.clone();
+        scope.class = Some(index);
         scope
     }
 
@@ -215,6 +234,8 @@ impl Scope {
             locals: Vec::new(),
             properties: Vec::new(),
             owner: String::new(),
+            class: None,
+            member: false,
             base,
             next_slot,
             max_slot: next_slot,
@@ -293,13 +314,40 @@ pub fn compile(file: &File, options: &Options) -> Result<Vec<Output>, CodegenErr
         signatures.push(signature_of(function)?);
     }
     let mut classes = Vec::with_capacity(file.classes.len());
-    for class in &file.classes {
+    for (index, class) in file.classes.iter().enumerate() {
         let mut methods = Vec::with_capacity(class.methods.len());
         for method in &class.methods {
             methods.push(signature_of(method)?);
         }
+        let superclass = match &class.superclass {
+            None => None,
+            Some(call) => {
+                let superclass = file
+                    .classes
+                    .iter()
+                    .position(|other| other.name == call.name)
+                    .ok_or_else(|| {
+                        unsupported(
+                            call.line,
+                            format!("superclass `{}` outside this file", call.name),
+                        )
+                    })?;
+                if superclass == index {
+                    return Err(unsupported(call.line, "a class that extends itself"));
+                }
+                if !file.classes[superclass].open {
+                    return Err(unsupported(
+                        call.line,
+                        format!("extending the final class `{}`", call.name),
+                    ));
+                }
+                Some(superclass)
+            }
+        };
         classes.push(ClassSignature {
             name: class.name.clone(),
+            open: class.open,
+            superclass,
             constructor: constructor_signature(class)?,
             properties: properties_of(class)?,
             methods,
@@ -316,6 +364,11 @@ pub fn compile(file: &File, options: &Options) -> Result<Vec<Output>, CodegenErr
         check_function(&context, function)?;
     }
     for (index, class) in file.classes.iter().enumerate() {
+        if let (Some(call), Some(superclass)) =
+            (&class.superclass, context.classes[index].superclass)
+        {
+            check_super_constructor(&context, index, superclass, call)?;
+        }
         for method in &class.methods {
             check_member(&context, index, method)?;
         }
@@ -372,12 +425,25 @@ fn check_member(
     function: &Function,
 ) -> Result<(), CodegenError> {
     let class = &context.classes[class_index];
+    if function.overrides
+        && !class
+            .superclass
+            .is_some_and(|superclass| find_method(context, superclass, &function.name).is_some())
+    {
+        return Err(unsupported(
+            function.line,
+            format!(
+                "override of `{}` without a superclass member",
+                function.name
+            ),
+        ));
+    }
     let signature = class
         .methods
         .iter()
         .find(|signature| signature.name == function.name)
         .expect("every member has a signature");
-    let mut scope = Scope::member(class, &parameters_of(signature));
+    let mut scope = Scope::member(class_index, class, &parameters_of(signature));
     check_statements(context, &mut scope, signature, &function.body)?;
     if signature.return_type != Ty::Unit && !always_returns(&function.body) {
         return Err(unsupported(
@@ -392,14 +458,19 @@ fn check_member(
 fn lower_class(context: &Context, index: usize, class: &Class, source_file: &str) -> Output {
     let class_signature = &context.classes[index];
     let descriptor_of_this = format!("L{};", class.name);
-    let mut writer = ClassWriter::new(
-        ACC_PUBLIC | ACC_FINAL | ACC_SUPER,
-        &class.name,
-        "java/lang/Object",
-        JAVA_8_MAJOR_VERSION,
-    );
+    let super_name = class_signature
+        .superclass
+        .map_or("java/lang/Object", |superclass| {
+            context.classes[superclass].name.as_str()
+        });
+    let access = if class_signature.open {
+        ACC_PUBLIC | ACC_SUPER
+    } else {
+        ACC_PUBLIC | ACC_FINAL | ACC_SUPER
+    };
+    let mut writer = ClassWriter::new(access, &class.name, super_name, JAVA_8_MAJOR_VERSION);
 
-    lower_constructor(&mut writer, class, class_signature, &descriptor_of_this);
+    lower_constructor(&mut writer, context, index, class, &descriptor_of_this);
     for property in &class_signature.properties {
         lower_getter(&mut writer, &class.name, property, &descriptor_of_this);
     }
@@ -413,7 +484,7 @@ fn lower_class(context: &Context, index: usize, class: &Class, source_file: &str
         lower_member(
             &mut writer,
             context,
-            class_signature,
+            index,
             function,
             signature,
             &descriptor_of_this,
@@ -440,7 +511,19 @@ fn lower_class(context: &Context, index: usize, class: &Class, source_file: &str
         .iter()
         .map(metadata_signature)
         .collect();
-    let (d1, d2) = encode_class(&class.name, &constructor_metadata, &properties, &signatures);
+    let supertype = class_signature
+        .superclass
+        .map_or("kotlin/Any", |superclass| {
+            context.classes[superclass].name.as_str()
+        });
+    let (d1, d2) = encode_class(
+        &class.name,
+        class_signature.open,
+        supertype,
+        &constructor_metadata,
+        &properties,
+        &signatures,
+    );
     writer.visit_annotation(
         "Lkotlin/Metadata;",
         vec![
@@ -462,10 +545,12 @@ fn lower_class(context: &Context, index: usize, class: &Class, source_file: &str
 /// constructor, and stores each `val` parameter in its field. The fields are declared after it.
 fn lower_constructor(
     writer: &mut ClassWriter,
+    context: &Context,
+    index: usize,
     class: &Class,
-    class_signature: &ClassSignature,
     descriptor_of_this: &str,
 ) {
+    let class_signature = &context.classes[index];
     let constructor = &class_signature.constructor;
     let parameters = parameters_of(constructor);
     let descriptor = function_descriptor(&constructor.parameters, Ty::Unit);
@@ -495,7 +580,24 @@ fn lower_constructor(
     }
     method.line(class.line);
     method.load_reference(0);
-    method.invoke_special("java/lang/Object", "<init>", "()V");
+    match class_signature.superclass {
+        None => method.invoke_special("java/lang/Object", "<init>", "()V"),
+        Some(superclass) => {
+            let call = class
+                .superclass
+                .as_ref()
+                .expect("a superclass has a constructor call");
+            let scope = Scope::constructor(index, class_signature, &parameters);
+            for arg in &call.args {
+                push_value(&mut method, context, &scope, arg);
+            }
+            let descriptor = function_descriptor(
+                &context.classes[superclass].constructor.parameters,
+                Ty::Unit,
+            );
+            method.invoke_special(&context.classes[superclass].name, "<init>", &descriptor);
+        }
+    }
     for (index, (name, ty)) in parameters.iter().enumerate() {
         if class.parameters[index].property {
             let slot = u8::try_from(index + 1).expect("too many parameters");
@@ -573,14 +675,16 @@ fn getter_name(property: &str) -> String {
 fn lower_member(
     writer: &mut ClassWriter,
     context: &Context,
-    class: &ClassSignature,
+    index: usize,
     function: &Function,
     signature: &Signature,
     descriptor_of_this: &str,
 ) {
+    let class = &context.classes[index];
     let parameters = parameters_of(signature);
     let descriptor = function_descriptor(&signature.parameters, signature.return_type);
-    let mut method = writer.method(ACC_PUBLIC | ACC_FINAL, &function.name, &descriptor);
+    let access = ACC_PUBLIC | if signature.open { 0 } else { ACC_FINAL };
+    let mut method = writer.method(access, &function.name, &descriptor);
     let mut entry = vec![VerificationType::Object(class.name.clone())];
     entry.extend(parameters.iter().map(|(_, ty)| ty.verification_type()));
     method.set_entry_locals(entry);
@@ -607,7 +711,7 @@ fn lower_member(
             );
         }
     }
-    let mut scope = Scope::member(class, &parameters);
+    let mut scope = Scope::member(index, class, &parameters);
     lower_statements(&mut method, context, &mut scope, &function.body);
     if !always_returns(&function.body) {
         method.line(function.end_line);
@@ -634,6 +738,59 @@ pub fn facade_class_name(source_file: &str) -> String {
     name
 }
 
+/// The member function `name` that an unqualified call in `scope` dispatches on `this`, with the
+/// index of the enclosing class. Members take precedence over top-level functions.
+fn this_method<'a>(
+    context: &'a Context,
+    scope: &Scope,
+    name: &str,
+) -> Option<(usize, &'a Signature)> {
+    let index = scope.class.filter(|_| scope.member)?;
+    find_method(context, index, name).map(|signature| (index, signature))
+}
+
+/// The member function `name` of class `index`, or of the nearest superclass that declares it.
+fn find_method<'a>(context: &'a Context, index: usize, name: &str) -> Option<&'a Signature> {
+    let mut current = Some(index);
+    for _ in 0..context.classes.len() {
+        let class = &context.classes[current?];
+        if let Some(method) = class.methods.iter().find(|method| method.name == name) {
+            return Some(method);
+        }
+        current = class.superclass;
+    }
+    None
+}
+
+/// Checks the arguments of the superclass constructor call in a class header. They see the
+/// constructor parameters.
+fn check_super_constructor(
+    context: &Context,
+    index: usize,
+    superclass: usize,
+    call: &SuperCall,
+) -> Result<(), CodegenError> {
+    let class = &context.classes[index];
+    let constructor = &context.classes[superclass].constructor;
+    if constructor.parameters.len() != call.args.len() {
+        return Err(unsupported(
+            call.line,
+            format!(
+                "constructor of `{}` with {} arguments",
+                call.name,
+                call.args.len()
+            ),
+        ));
+    }
+    let scope = Scope::constructor(index, class, &parameters_of(&class.constructor));
+    for (arg, expected) in call.args.iter().zip(&constructor.parameters) {
+        if !check_value(context, &scope, arg, call.line)?.assignable_to(*expected) {
+            return Err(unsupported(call.line, "argument of another type"));
+        }
+    }
+    Ok(())
+}
+
 fn signature_of(function: &Function) -> Result<Signature, CodegenError> {
     let return_type = match &function.return_type {
         None => Ty::Unit,
@@ -652,6 +809,7 @@ fn signature_of(function: &Function) -> Result<Signature, CodegenError> {
     }
     Ok(Signature {
         name: function.name.clone(),
+        open: function.open || function.overrides,
         parameter_names,
         parameters,
         return_type,
@@ -666,6 +824,7 @@ fn constructor_signature(class: &Class) -> Result<Signature, CodegenError> {
     }
     Ok(Signature {
         name: "<init>".to_owned(),
+        open: false,
         parameter_names: class.parameters.iter().map(|p| p.name.clone()).collect(),
         parameters,
         return_type: Ty::Unit,
@@ -701,6 +860,7 @@ fn metadata_signature(signature: &Signature) -> FunctionSignature {
         parameters: value_parameters(signature),
         return_type: signature.return_type.metadata_class().to_owned(),
         return_nullable: signature.return_type.is_nullable(),
+        open: signature.open,
     }
 }
 
@@ -773,7 +933,7 @@ fn check_statements(
                 Expr::Call(_) => {
                     check_value(context, scope, expr, *line)?;
                 }
-                Expr::Member { .. } => {
+                Expr::Member { .. } | Expr::SuperCall { .. } => {
                     check_value(context, scope, expr, *line)?;
                 }
                 _ => return Err(unsupported(*line, "expression statements other than calls")),
@@ -1004,11 +1164,30 @@ fn check_value(
                     "member call on a value that is not a class instance",
                 ));
             };
-            let method = context.classes[index]
-                .methods
-                .iter()
-                .find(|method| method.name == *name)
+            let method = find_method(context, index, name)
                 .ok_or_else(|| unsupported(*line, format!("member `{name}`")))?;
+            if method.parameters.len() != args.len() {
+                return Err(unsupported(
+                    *line,
+                    format!("member `{name}` with {} arguments", args.len()),
+                ));
+            }
+            for (arg, expected) in args.iter().zip(&method.parameters) {
+                if !check_value(context, scope, arg, *line)?.assignable_to(*expected) {
+                    return Err(unsupported(*line, "argument of another type"));
+                }
+            }
+            Ok(method.return_type)
+        }
+        Expr::SuperCall { name, args, line } => {
+            let index = scope
+                .class
+                .ok_or_else(|| unsupported(*line, "super outside a class member"))?;
+            let superclass = context.classes[index]
+                .superclass
+                .ok_or_else(|| unsupported(*line, "super in a class without a superclass"))?;
+            let method = find_method(context, superclass, name)
+                .ok_or_else(|| unsupported(*line, format!("member `{name}` of the superclass")))?;
             if method.parameters.len() != args.len() {
                 return Err(unsupported(
                     *line,
@@ -1025,6 +1204,24 @@ fn check_value(
         Expr::Call(call) => {
             if call.callee == "println" {
                 return Err(unsupported(call.line, "println used as a value"));
+            }
+            if let Some((_, method)) = this_method(context, scope, &call.callee) {
+                if method.parameters.len() != call.args.len() {
+                    return Err(unsupported(
+                        call.line,
+                        format!(
+                            "member `{}` with {} arguments",
+                            call.callee,
+                            call.args.len()
+                        ),
+                    ));
+                }
+                for (arg, expected) in call.args.iter().zip(&method.parameters) {
+                    if !check_value(context, scope, arg, call.line)?.assignable_to(*expected) {
+                        return Err(unsupported(call.line, "argument of another type"));
+                    }
+                }
+                return Ok(method.return_type);
             }
             if let Some(callee) = context
                 .functions
@@ -1587,11 +1784,8 @@ fn push_value(method: &mut MethodWriter<'_>, context: &Context, scope: &Scope, v
                 unreachable!("checked before lowering")
             };
             let class = &context.classes[index];
-            let method_signature = class
-                .methods
-                .iter()
-                .find(|method_signature| method_signature.name == *name)
-                .expect("checked before lowering");
+            let method_signature =
+                find_method(context, index, name).expect("checked before lowering");
             for arg in args {
                 push_value(method, context, scope, arg);
             }
@@ -1599,6 +1793,31 @@ fn push_value(method: &mut MethodWriter<'_>, context: &Context, scope: &Scope, v
                 function_descriptor(&method_signature.parameters, method_signature.return_type);
             method.invoke_virtual(&class.name, name, &descriptor);
             method_signature.return_type
+        }
+        Expr::Call(call) if this_method(context, scope, &call.callee).is_some() => {
+            let (index, signature) =
+                this_method(context, scope, &call.callee).expect("checked by the guard");
+            method.load_reference(0);
+            for arg in &call.args {
+                push_value(method, context, scope, arg);
+            }
+            let descriptor = function_descriptor(&signature.parameters, signature.return_type);
+            method.invoke_virtual(&context.classes[index].name, &call.callee, &descriptor);
+            signature.return_type
+        }
+        Expr::SuperCall { name, args, .. } => {
+            let superclass = context.classes[scope.class.expect("checked before lowering")]
+                .superclass
+                .expect("checked before lowering");
+            let signature =
+                find_method(context, superclass, name).expect("checked before lowering");
+            method.load_reference(0);
+            for arg in args {
+                push_value(method, context, scope, arg);
+            }
+            let descriptor = function_descriptor(&signature.parameters, signature.return_type);
+            method.invoke_special(&context.classes[superclass].name, name, &descriptor);
+            signature.return_type
         }
         Expr::Call(call) => match context
             .functions

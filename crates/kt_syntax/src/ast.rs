@@ -9,8 +9,12 @@ pub struct File {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Class {
     pub name: String,
+    /// Declared with `open`, so that other classes may extend it.
+    pub open: bool,
     /// Parameters of the primary constructor, in declaration order.
     pub parameters: Vec<Parameter>,
+    /// The superclass and the arguments of its constructor call, if the class extends one.
+    pub superclass: Option<SuperCall>,
     pub methods: Vec<Function>,
     /// Line of the `class` keyword.
     pub line: u32,
@@ -18,9 +22,21 @@ pub struct Class {
     pub end_line: u32,
 }
 
+/// The superclass named after `:` in a class header, with the arguments of its constructor.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SuperCall {
+    pub name: String,
+    pub args: Vec<Expr>,
+    pub line: u32,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Function {
     pub name: String,
+    /// Declared with `open`.
+    pub open: bool,
+    /// Declared with `override`.
+    pub overrides: bool,
     pub parameters: Vec<Parameter>,
     pub return_type: Option<String>,
     pub body: Vec<Statement>,
@@ -132,6 +148,12 @@ pub enum Expr {
     },
     /// `expr!!`.
     NotNull { expr: Box<Expr>, line: u32 },
+    /// `super.name(args)`, a call of the superclass's member function on `this`.
+    SuperCall {
+        name: String,
+        args: Vec<Expr>,
+        line: u32,
+    },
     /// A call to a function of the same file or to `println`.
     Call(Call),
     Binary {

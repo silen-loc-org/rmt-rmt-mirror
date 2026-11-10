@@ -6,6 +6,7 @@ use std::fmt;
 
 pub use ast::{
     BinaryOp, Call, Class, CompareOp, Condition, Expr, File, Function, Parameter, Part, Statement,
+    SuperCall,
 };
 pub use parser::parse;
 

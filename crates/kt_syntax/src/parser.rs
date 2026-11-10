@@ -1,6 +1,7 @@
 use crate::ParseError;
 use crate::ast::{
     BinaryOp, Call, Class, CompareOp, Condition, Expr, File, Function, Parameter, Part, Statement,
+    SuperCall,
 };
 use crate::lexer::{Spanned, Token, tokenize};
 
@@ -12,10 +13,11 @@ pub fn parse(source: &str) -> Result<File, ParseError> {
     let mut functions = Vec::new();
     let mut classes = Vec::new();
     while !parser.at_end() {
+        let modifiers = parser.modifiers();
         if parser.peek().token == Token::Class {
-            classes.push(parser.class()?);
+            classes.push(parser.class(modifiers.open)?);
         } else {
-            functions.push(parser.function()?);
+            functions.push(parser.function(modifiers)?);
         }
     }
     Ok(File { functions, classes })
@@ -24,6 +26,14 @@ pub fn parse(source: &str) -> Result<File, ParseError> {
 struct Parser {
     tokens: Vec<Spanned>,
     position: usize,
+}
+
+/// The modifiers in front of a class or function. `open` and `override` are not keywords: they are
+/// modifiers only where a declaration starts, so they remain usable as names elsewhere.
+#[derive(Clone, Copy, Default)]
+struct Modifiers {
+    open: bool,
+    overrides: bool,
 }
 
 impl Parser {
@@ -66,7 +76,30 @@ impl Parser {
         }
     }
 
-    fn class(&mut self) -> Result<Class, ParseError> {
+    fn modifiers(&mut self) -> Modifiers {
+        let mut modifiers = Modifiers::default();
+        loop {
+            let name = match &self.peek().token {
+                Token::Ident(name) if matches!(name.as_str(), "open" | "override") => name.clone(),
+                _ => return modifiers,
+            };
+            let followed = matches!(
+                self.peek_next(),
+                Token::Class | Token::Fun | Token::Ident(_)
+            );
+            if !followed {
+                return modifiers;
+            }
+            self.advance();
+            if name == "open" {
+                modifiers.open = true;
+            } else {
+                modifiers.overrides = true;
+            }
+        }
+    }
+
+    fn class(&mut self, open: bool) -> Result<Class, ParseError> {
         let start = self.advance();
         let name = self.identifier("class name")?;
         let parameters = if self.peek().token == Token::LParen {
@@ -75,10 +108,22 @@ impl Parser {
         } else {
             Vec::new()
         };
+        let superclass = if self.peek().token == Token::Colon {
+            self.advance();
+            let line = self.peek().line;
+            let name = self.identifier("superclass name")?;
+            self.expect(Token::LParen, "`(`")?;
+            let args = self.arguments()?;
+            Some(SuperCall { name, args, line })
+        } else {
+            None
+        };
         if self.peek().token != Token::LBrace {
             return Ok(Class {
                 name,
+                open,
                 parameters,
+                superclass,
                 methods: Vec::new(),
                 line: start.line,
                 end_line: start.line,
@@ -90,15 +135,18 @@ impl Parser {
             if self.at_end() {
                 return Err(self.error("unexpected end of file, missing `}`".to_owned()));
             }
+            let modifiers = self.modifiers();
             if self.peek().token != Token::Fun {
                 return Err(self.error("expected a member function".to_owned()));
             }
-            methods.push(self.function()?);
+            methods.push(self.function(modifiers)?);
         }
         let end = self.advance();
         Ok(Class {
             name,
+            open,
             parameters,
+            superclass,
             methods,
             line: start.line,
             end_line: end.line,
@@ -154,7 +202,7 @@ impl Parser {
         }
     }
 
-    fn function(&mut self) -> Result<Function, ParseError> {
+    fn function(&mut self, modifiers: Modifiers) -> Result<Function, ParseError> {
         let start = self.expect(Token::Fun, "`fun`")?;
         let name = self.identifier("function name")?;
         self.expect(Token::LParen, "`(`")?;
@@ -171,6 +219,8 @@ impl Parser {
             let value = self.expression()?;
             return Ok(Function {
                 name,
+                open: modifiers.open,
+                overrides: modifiers.overrides,
                 parameters,
                 return_type,
                 body: vec![Statement::Return {
@@ -184,6 +234,8 @@ impl Parser {
         let (body, end_line) = self.block()?;
         Ok(Function {
             name,
+            open: modifiers.open,
+            overrides: modifiers.overrides,
             parameters,
             return_type,
             body,
@@ -258,7 +310,10 @@ impl Parser {
             }
             _ => {
                 let expr = self.expression()?;
-                if !matches!(expr, Expr::Call(_) | Expr::Member { .. }) {
+                if !matches!(
+                    expr,
+                    Expr::Call(_) | Expr::Member { .. } | Expr::SuperCall { .. }
+                ) {
                     return Err(ParseError {
                         line,
                         message: "only calls can be used as statements yet".to_owned(),
@@ -434,6 +489,14 @@ impl Parser {
                 let inner = self.expression()?;
                 self.expect(Token::RParen, "`)`")?;
                 Ok(inner)
+            }
+            Token::Ident(name) if name == "super" && *self.peek_next() == Token::Dot => {
+                self.advance();
+                self.advance();
+                let name = self.identifier("member name")?;
+                self.expect(Token::LParen, "`(`")?;
+                let args = self.arguments()?;
+                Ok(Expr::SuperCall { name, args, line })
             }
             Token::Ident(name) => {
                 self.advance();
@@ -619,6 +682,29 @@ mod tests {
         assert!(parameters[0].property);
         assert!(!parameters[1].property);
         assert_eq!(parameters[1].type_name, "Int");
+    }
+
+    #[test]
+    fn parses_open_classes_superclass_calls_and_super_calls() {
+        let file = parse(
+            "open class Animal(val name: String) {\n    open fun sound(): String = \"...\"\n}\n\nclass Dog(name: String) : Animal(name) {\n    override fun sound(): String = super.sound()\n}\n",
+        )
+        .unwrap();
+        assert!(file.classes[0].open);
+        assert!(file.classes[0].methods[0].open);
+        let dog = &file.classes[1];
+        assert!(!dog.open);
+        let superclass = dog.superclass.as_ref().unwrap();
+        assert_eq!(superclass.name, "Animal");
+        assert_eq!(superclass.args, vec![Expr::Name("name".to_owned())]);
+        assert!(dog.methods[0].overrides);
+        assert!(matches!(
+            &dog.methods[0].body[0],
+            Statement::Return {
+                value: Some(Expr::SuperCall { name, .. }),
+                ..
+            } if name == "sound"
+        ));
     }
 
     #[test]
