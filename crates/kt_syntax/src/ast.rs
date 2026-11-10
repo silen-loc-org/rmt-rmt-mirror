@@ -215,6 +215,8 @@ pub enum Expr {
     },
     /// A call to a function of the same file or to `println`.
     Call(Call),
+    /// `is Class`, which is only a condition of a `when` branch: it tests the subject's class.
+    Is { class: String, line: u32 },
     /// A lambda literal, such as `{ println("hi") }` or `{ it + 1 }`. Its `parameter` is the name of
     /// its one parameter, if it has one.
     Lambda {

@@ -42,6 +42,7 @@ const INVOKEDYNAMIC: u8 = 0xba;
 const NEW: u8 = 0xbb;
 const CHECKCAST: u8 = 0xc0;
 const INSTANCEOF: u8 = 0xc1;
+const ATHROW: u8 = 0xbf;
 const IF_ACMPEQ: u8 = 0xa5;
 const IF_ACMPNE: u8 = 0xa6;
 const IAND: u8 = 0x7e;
@@ -361,6 +362,13 @@ impl<'a> MethodWriter<'a> {
         self.state = None;
     }
 
+    /// Throws the reference on top of the stack. The code after it is unreachable.
+    pub fn throw(&mut self) {
+        self.drop_values(1);
+        self.emit(&[ATHROW]);
+        self.state = None;
+    }
+
     /// Allocates an uninitialized instance of `class`, which must then be initialized.
     pub fn new_object(&mut self, class: &str) {
         let index = self.pool.class(class);
@@ -647,8 +655,10 @@ impl<'a> MethodWriter<'a> {
         }
     }
 
+    /// Sets the number of local slots. A store into a slot above it raises the count, so that a
+    /// temporary that a lowering allocated in a copy of its scope is still counted.
     pub fn set_max_locals(&mut self, count: u16) {
-        self.max_locals = count;
+        self.max_locals = self.max_locals.max(count);
     }
 
     /// Starts the scope of a local at the current position. Call it after the local is stored.
@@ -802,6 +812,7 @@ impl<'a> MethodWriter<'a> {
     }
 
     fn assign(&mut self, slot: u8, ty: VerificationType) {
+        self.max_locals = self.max_locals.max(u16::from(slot) + 1);
         if let Some(state) = &mut self.state {
             let slot = usize::from(slot);
             if state.len() <= slot {

@@ -57,6 +57,15 @@ rmt is a Rust port of the Kotlin/JVM compiler, modeled on
 - Non-null `String` parameters get `Intrinsics.checkNotNullParameter` and `@NotNull`. Nullable
   ones get `@Nullable` and no check. A `String` return gets a method-level `@NotNull`.
 - `?:` is `dup; ifnonnull; pop; <right>`. `!!` is `dup; Intrinsics.checkNotNull`.
+- `when` over a class value with `is` branches: the subject is copied to a temporary only with two or
+  more checks (one check reads it directly), and the temporary's slot is free after the `when`. Each
+  branch's line is set at its `instanceof`, then `ifeq` to the next check and `goto end` unless the
+  branch returns. Without `else`, the last failed check falls to `new NoWhenBranchMatchedException`,
+  `dup`, `<init>`, `athrow` on the `when` line. A body that smart-casts the subject loads the parameter
+  and then `checkcast`s it to the subclass; the checks read the temporary.
+- A subclass value passed for a superclass parameter is `checkcast` to the parameter's class, as
+  `String` for `CharSequence` is. A value of the same class gets no cast. Class-typed parameters get
+  `checkNotNullParameter` and `@NotNull` as `String` parameters do.
 - Metadata is protobuf: messages are written in field-number order, not call order. Strings are
   numbered in first-use order, predefined class names (`kotlin/Unit`, `kotlin/Int`, ...) are stored
   as predefined indices, and nullable types carry the nullable flag before the class name.

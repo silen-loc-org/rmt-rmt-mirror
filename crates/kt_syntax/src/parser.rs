@@ -481,7 +481,7 @@ impl Parser {
             }
             let mut conditions = Vec::new();
             loop {
-                conditions.push(self.expression()?);
+                conditions.push(self.when_condition()?);
                 if self.peek().token == Token::Comma {
                     self.advance();
                 } else {
@@ -505,6 +505,16 @@ impl Parser {
             line,
             end_line,
         })
+    }
+
+    /// A condition of a `when` branch: a constant, or `is Class`.
+    fn when_condition(&mut self) -> Result<Expr, ParseError> {
+        if self.peek().token == Token::Is {
+            let line = self.advance().line;
+            let class = self.identifier("a class name")?;
+            return Ok(Expr::Is { class, line });
+        }
+        self.expression()
     }
 
     /// The body of a `when` branch: a block, a statement, or a single expression.

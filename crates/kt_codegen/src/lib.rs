@@ -73,6 +73,7 @@ const FUNCTION1_SIGNATURE: &str =
 const FUNCTION1_INVOKE_DESCRIPTOR: &str = "(Ljava/lang/Object;)Ljava/lang/Object;";
 const INTEGER_LAMBDA_DESCRIPTOR: &str = "(Ljava/lang/Integer;)Ljava/lang/Integer;";
 const INT_LAMBDA_METHOD_DESCRIPTOR: &str = "(I)I";
+const NO_WHEN_BRANCH_MATCHED: &str = "kotlin/NoWhenBranchMatchedException";
 const UNIT_CLASS: &str = "kotlin/Unit";
 const UNIT_DESCRIPTOR: &str = "Lkotlin/Unit;";
 const LAMBDA_METHOD_DESCRIPTOR: &str = "()Lkotlin/Unit;";
@@ -117,6 +118,19 @@ impl fmt::Display for CodegenError {
 
 impl std::error::Error for CodegenError {}
 
+/// A class declared in the file, as a type. Its names are leaked once per compilation, which keeps
+/// `Ty` `Copy`.
+#[derive(Debug, PartialEq, Eq)]
+struct ClassType {
+    /// Index in `Context::classes`.
+    index: usize,
+    /// The JVM internal name, which is the class name in the default package.
+    name: String,
+    descriptor: String,
+    /// Indices of the superclasses, nearest first. A value of this class is also a value of each.
+    ancestors: Vec<usize>,
+}
+
 /// The types the subset knows about.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Ty {
@@ -127,8 +141,8 @@ enum Ty {
     NullableString,
     /// A `String` passed as a `CharSequence` is cast to it, as kotlinc does.
     CharSequence,
-    /// An instance of the class with this index in `Context::classes`.
-    Class(usize),
+    /// An instance of a class of the file.
+    Class(&'static ClassType),
     /// A type parameter of the generic function being lowered, by its index among the function's
     /// type parameters. It is erased to `Object`.
     Generic(usize),
@@ -166,7 +180,7 @@ impl Ty {
             Ty::Function0 => FUNCTION0_DESCRIPTOR,
             Ty::Function1Int => FUNCTION1_DESCRIPTOR,
             Ty::Generic(_) | Ty::Erased => OBJECT_DESCRIPTOR,
-            Ty::Class(_) => unreachable!("class types never reach a descriptor"),
+            Ty::Class(class) => &class.descriptor,
         }
     }
 
@@ -178,6 +192,7 @@ impl Ty {
             Ty::Function0 => FUNCTION0_CLASS,
             Ty::Function1Int => FUNCTION1_CLASS,
             Ty::Generic(_) | Ty::Erased => OBJECT_CLASS,
+            Ty::Class(class) => &class.name,
             _ => unreachable!("only references are stored as a reference class"),
         }
     }
@@ -193,7 +208,7 @@ impl Ty {
             Ty::Function0 => "kotlin/Function0",
             Ty::Function1Int => "kotlin/Function1",
             Ty::Generic(_) | Ty::Erased => "kotlin/Any",
-            Ty::Class(_) => unreachable!("class types never reach the metadata of a signature"),
+            Ty::Class(class) => &class.name,
         }
     }
 
@@ -211,7 +226,7 @@ impl Ty {
             Ty::Function0 => VerificationType::Object(FUNCTION0_CLASS.to_owned()),
             Ty::Function1Int => VerificationType::Object(FUNCTION1_CLASS.to_owned()),
             Ty::Generic(_) | Ty::Erased => VerificationType::Object(OBJECT_CLASS.to_owned()),
-            Ty::Class(_) => unreachable!("class types are not parameters"),
+            Ty::Class(class) => VerificationType::Object(class.name.clone()),
         }
     }
 
@@ -219,6 +234,8 @@ impl Ty {
     fn assignable_to(self, expected: Ty) -> bool {
         self == expected
             || (self == Ty::String && matches!(expected, Ty::NullableString | Ty::CharSequence))
+            || matches!((self, expected), (Ty::Class(actual), Ty::Class(expected))
+                if actual.ancestors.contains(&expected.index))
     }
 
     /// Whether the JVM holds a value of this type in an `int`.
@@ -320,8 +337,8 @@ struct FileInfo {
 }
 
 /// A data class needs properties of type `Int` or `String`, which the generated members support.
-fn check_data_class(class: &Class) -> Result<(), CodegenError> {
-    let properties = properties_of(class)?;
+fn check_data_class(class: &Class, classes: &[&'static ClassType]) -> Result<(), CodegenError> {
+    let properties = properties_of(class, classes)?;
     if properties.is_empty() {
         return Err(unsupported(class.line, "a data class without properties"));
     }
@@ -352,6 +369,8 @@ struct ClassSignature {
     data: bool,
     /// A sealed class: abstract, with a private constructor and a synthetic one for its subclasses.
     sealed: bool,
+    /// The class as a type.
+    ty: &'static ClassType,
     /// Index of the superclass in `Context::classes`. `None` extends `kotlin.Any`.
     superclass: Option<usize>,
     constructor: Signature,
@@ -390,6 +409,9 @@ struct Binding {
     ty: Ty,
     mutable: bool,
     property: bool,
+    /// A parameter smart cast to a subclass in a `when` branch: its type is the subclass, and it is
+    /// cast to it when loaded.
+    narrowed: bool,
 }
 
 #[derive(Clone)]
@@ -436,6 +458,9 @@ struct Scope {
     loop_exits: Vec<(Label, Label)>,
     /// The lambdas that inline calls substitute for their parameters, innermost last.
     inlined: Vec<InlinedLambda>,
+    /// The parameters smart cast to a subclass in the `when` branch being checked or lowered,
+    /// innermost last.
+    narrowed: Vec<(String, Ty)>,
 }
 
 impl Scope {
@@ -479,6 +504,7 @@ impl Scope {
             loop_depth: 0,
             loop_exits: Vec::new(),
             inlined: Vec::new(),
+            narrowed: Vec::new(),
         }
     }
 
@@ -487,6 +513,23 @@ impl Scope {
     }
 
     fn resolve(&self, name: &str) -> Option<Binding> {
+        let binding = self.resolve_declared(name)?;
+        match self
+            .narrowed
+            .iter()
+            .rev()
+            .find(|(narrowed, _)| narrowed == name)
+        {
+            Some((_, ty)) => Some(Binding {
+                ty: *ty,
+                narrowed: true,
+                ..binding
+            }),
+            None => Some(binding),
+        }
+    }
+
+    fn resolve_declared(&self, name: &str) -> Option<Binding> {
         if let Some(local) = self.locals.iter().rev().find(|local| local.name == name) {
             return Some(local.binding);
         }
@@ -498,6 +541,7 @@ impl Scope {
                 ty: self.parameters[index].1,
                 mutable: false,
                 property: false,
+                narrowed: false,
             })
             .or_else(|| {
                 self.properties
@@ -508,6 +552,7 @@ impl Scope {
                         ty: *ty,
                         mutable: false,
                         property: true,
+                        narrowed: false,
                     })
             })
     }
@@ -523,6 +568,7 @@ impl Scope {
                 ty,
                 mutable,
                 property: false,
+                narrowed: false,
             },
         });
         slot
@@ -567,6 +613,17 @@ pub fn compile(
     {
         return Err(unsupported(first_line, "files without top-level functions"));
     }
+    let mut declarations: Vec<(usize, &Class)> = Vec::new();
+    for (file_index, source) in sources.iter().enumerate() {
+        for class in &source.file.classes {
+            if !source.file.package.is_empty() {
+                return Err(unsupported(class.line, "classes in a package"));
+            }
+            declarations.push((file_index, class));
+        }
+    }
+    let superclasses = superclasses(&declarations)?;
+    let class_types = class_types(&declarations, &superclasses)?;
     let mut files = Vec::with_capacity(sources.len());
     let mut packages_with_main = HashSet::new();
     for source in sources {
@@ -581,7 +638,7 @@ pub fn compile(
             if function.name == "main" && !packages_with_main.insert(source.file.package.clone()) {
                 return Err(unsupported(function.line, "conflicting overloads of main"));
             }
-            functions.push(signature_of(function)?);
+            functions.push(signature_of(function, &class_types)?);
         }
         let facade_name = facade_class_name(&source.name);
         let package_path = source.file.package.replace('.', "/");
@@ -607,15 +664,6 @@ pub fn compile(
         });
     }
 
-    let mut declarations: Vec<(usize, &Class)> = Vec::new();
-    for (file_index, source) in sources.iter().enumerate() {
-        for class in &source.file.classes {
-            if !source.file.package.is_empty() {
-                return Err(unsupported(class.line, "classes in a package"));
-            }
-            declarations.push((file_index, class));
-        }
-    }
     let mut classes = Vec::with_capacity(declarations.len());
     for (index, (file_index, class)) in declarations.iter().enumerate() {
         let mut methods = Vec::with_capacity(class.methods.len());
@@ -630,35 +678,11 @@ pub fn compile(
             {
                 return Err(unsupported(method.line, "function types in a class"));
             }
-            methods.push(signature_of(method)?);
+            methods.push(signature_of(method, &class_types)?);
         }
         if class.data {
-            methods.extend(data_signatures(class)?);
+            methods.extend(data_signatures(class, &class_types)?);
         }
-        let superclass = match &class.superclass {
-            None => None,
-            Some(call) => {
-                let superclass = declarations
-                    .iter()
-                    .position(|(_, other)| other.name == call.name)
-                    .ok_or_else(|| {
-                        unsupported(
-                            call.line,
-                            format!("superclass `{}` outside this file", call.name),
-                        )
-                    })?;
-                if superclass == index {
-                    return Err(unsupported(call.line, "a class that extends itself"));
-                }
-                if !declarations[superclass].1.open && !declarations[superclass].1.sealed {
-                    return Err(unsupported(
-                        call.line,
-                        format!("extending the final class `{}`", call.name),
-                    ));
-                }
-                Some(superclass)
-            }
-        };
         if class.sealed && !class.parameters.is_empty() {
             return Err(unsupported(
                 class.line,
@@ -666,7 +690,7 @@ pub fn compile(
             ));
         }
         if class.data {
-            check_data_class(class)?;
+            check_data_class(class, &class_types)?;
         }
         classes.push(ClassSignature {
             name: class.name.clone(),
@@ -674,9 +698,10 @@ pub fn compile(
             open: class.open,
             data: class.data,
             sealed: class.sealed,
-            superclass,
-            constructor: constructor_signature(class)?,
-            properties: properties_of(class)?,
+            ty: class_types[index],
+            superclass: superclasses[index],
+            constructor: constructor_signature(class, &class_types)?,
+            properties: properties_of(class, &class_types)?,
             methods,
         });
     }
@@ -787,6 +812,66 @@ pub fn compile(
         bytes: serialize_module(&parts),
     });
     Ok(outputs)
+}
+
+/// The index of the superclass of each declared class, or `None` for a class that extends
+/// `kotlin.Any`. Only the superclasses that kotlinc accepts are kept.
+fn superclasses(declarations: &[(usize, &Class)]) -> Result<Vec<Option<usize>>, CodegenError> {
+    let mut superclasses = Vec::with_capacity(declarations.len());
+    for (index, (_, class)) in declarations.iter().enumerate() {
+        superclasses.push(match &class.superclass {
+            None => None,
+            Some(call) => {
+                let superclass = declarations
+                    .iter()
+                    .position(|(_, other)| other.name == call.name)
+                    .ok_or_else(|| {
+                        unsupported(
+                            call.line,
+                            format!("superclass `{}` outside this file", call.name),
+                        )
+                    })?;
+                if superclass == index {
+                    return Err(unsupported(call.line, "a class that extends itself"));
+                }
+                if !declarations[superclass].1.open && !declarations[superclass].1.sealed {
+                    return Err(unsupported(
+                        call.line,
+                        format!("extending the final class `{}`", call.name),
+                    ));
+                }
+                Some(superclass)
+            }
+        });
+    }
+    Ok(superclasses)
+}
+
+/// The types of the declared classes, with the superclasses of each. The names are leaked once,
+/// so that the types can be `Copy`.
+fn class_types(
+    declarations: &[(usize, &Class)],
+    superclasses: &[Option<usize>],
+) -> Result<Vec<&'static ClassType>, CodegenError> {
+    let mut types = Vec::with_capacity(declarations.len());
+    for (index, (_, class)) in declarations.iter().enumerate() {
+        let mut ancestors = Vec::new();
+        let mut current = superclasses[index];
+        while let Some(superclass) = current {
+            if ancestors.len() == declarations.len() {
+                return Err(unsupported(class.line, "a cyclic superclass chain"));
+            }
+            ancestors.push(superclass);
+            current = superclasses[superclass];
+        }
+        types.push(Box::leak(Box::new(ClassType {
+            index,
+            name: class.name.clone(),
+            descriptor: format!("L{};", class.name),
+            ancestors,
+        })) as &'static ClassType);
+    }
+    Ok(types)
 }
 
 /// Checks a member function. Its body sees the class instance as `this` in slot 0.
@@ -975,7 +1060,7 @@ fn lower_constructor(
     method.reserve_parameters(parameters.len());
     for (index, (_, ty)) in parameters.iter().enumerate() {
         match ty {
-            Ty::String | Ty::Function0 | Ty::Function1Int => {
+            Ty::String | Ty::Function0 | Ty::Function1Int | Ty::Class(_) => {
                 method.parameter_annotation(index, NOT_NULL_ANNOTATION)
             }
             Ty::NullableString => method.parameter_annotation(index, NULLABLE_ANNOTATION),
@@ -983,7 +1068,7 @@ fn lower_constructor(
         }
     }
     for (index, (name, ty)) in parameters.iter().enumerate() {
-        if *ty == Ty::String {
+        if matches!(ty, Ty::String | Ty::Class(_)) {
             let slot = u8::try_from(index + 1).expect("too many parameters");
             method.load_reference(slot);
             method.ldc_string(name);
@@ -1372,8 +1457,11 @@ fn lower_data_equals(
 
 /// The signatures of the members a data class generates that a call can name: `componentN`,
 /// `hashCode` and `toString`. `copy` and `equals` are generated but not callable yet.
-fn data_signatures(class: &Class) -> Result<Vec<Signature>, CodegenError> {
-    let properties = properties_of(class)?;
+fn data_signatures(
+    class: &Class,
+    classes: &[&'static ClassType],
+) -> Result<Vec<Signature>, CodegenError> {
+    let properties = properties_of(class, classes)?;
     let mut signatures = Vec::new();
     for (index, property) in properties.iter().enumerate() {
         signatures.push(Signature {
@@ -1584,7 +1672,7 @@ fn lower_member(
     method.reserve_parameters(parameters.len());
     for (index, (_, ty)) in parameters.iter().enumerate() {
         match ty {
-            Ty::String | Ty::Function0 | Ty::Function1Int => {
+            Ty::String | Ty::Function0 | Ty::Function1Int | Ty::Class(_) => {
                 method.parameter_annotation(index, NOT_NULL_ANNOTATION)
             }
             Ty::NullableString => method.parameter_annotation(index, NULLABLE_ANNOTATION),
@@ -1592,7 +1680,7 @@ fn lower_member(
         }
     }
     for (index, (name, ty)) in parameters.iter().enumerate() {
-        if *ty == Ty::String {
+        if matches!(ty, Ty::String | Ty::Class(_)) {
             let slot = u8::try_from(index + 1).expect("too many parameters");
             method.load_reference(slot);
             method.ldc_string(name);
@@ -1684,20 +1772,31 @@ fn check_super_constructor(
 }
 
 /// The type named `name` in a function with these type parameters.
-fn type_named(name: &str, type_params: &[String]) -> Option<Ty> {
+fn type_named(name: &str, type_params: &[String], classes: &[&'static ClassType]) -> Option<Ty> {
     match type_params.iter().position(|param| param == name) {
         Some(index) => Some(Ty::Generic(index)),
-        None => Ty::from_name(name),
+        None => Ty::from_name(name).or_else(|| {
+            classes
+                .iter()
+                .find(|class| class.name == name)
+                .map(|class| Ty::Class(class))
+        }),
     }
 }
 
-fn signature_of(function: &Function) -> Result<Signature, CodegenError> {
+fn signature_of(
+    function: &Function,
+    classes: &[&'static ClassType],
+) -> Result<Signature, CodegenError> {
     let type_params = &function.type_params;
     let return_type = match &function.return_type {
         None => Ty::Unit,
-        Some(name) => match type_named(name, type_params) {
+        Some(name) => match type_named(name, type_params, classes) {
             Some(Ty::NullableString) => {
                 return Err(unsupported(function.line, "nullable return types"));
+            }
+            Some(Ty::Class(_)) => {
+                return Err(unsupported(function.line, "class types as return types"));
             }
             Some(ty) => ty,
             None => return Err(unsupported(function.line, format!("return type `{name}`"))),
@@ -1709,7 +1808,7 @@ fn signature_of(function: &Function) -> Result<Signature, CodegenError> {
     let mut parameters = Vec::with_capacity(function.parameters.len());
     let parameter_names = function.parameters.iter().map(|p| p.name.clone()).collect();
     for parameter in &function.parameters {
-        parameters.push(parameter_type(parameter, type_params)?);
+        parameters.push(parameter_type(parameter, type_params, classes)?);
     }
     Ok(Signature {
         name: function.name.clone(),
@@ -1724,7 +1823,10 @@ fn signature_of(function: &Function) -> Result<Signature, CodegenError> {
 }
 
 /// The primary constructor of a class, which returns nothing.
-fn constructor_signature(class: &Class) -> Result<Signature, CodegenError> {
+fn constructor_signature(
+    class: &Class,
+    classes: &[&'static ClassType],
+) -> Result<Signature, CodegenError> {
     if class
         .parameters
         .iter()
@@ -1734,7 +1836,7 @@ fn constructor_signature(class: &Class) -> Result<Signature, CodegenError> {
     }
     let mut parameters = Vec::with_capacity(class.parameters.len());
     for parameter in &class.parameters {
-        parameters.push(parameter_type(parameter, &[])?);
+        parameters.push(parameter_type(parameter, &[], classes)?);
     }
     Ok(Signature {
         name: "<init>".to_owned(),
@@ -1749,20 +1851,31 @@ fn constructor_signature(class: &Class) -> Result<Signature, CodegenError> {
 }
 
 /// The `val` parameters of a primary constructor, in declaration order.
-fn properties_of(class: &Class) -> Result<Vec<Property>, CodegenError> {
+fn properties_of(
+    class: &Class,
+    classes: &[&'static ClassType],
+) -> Result<Vec<Property>, CodegenError> {
     let mut properties = Vec::new();
     for parameter in class.parameters.iter().filter(|p| p.property) {
+        let ty = parameter_type(parameter, &[], classes)?;
+        if let Ty::Class(_) = ty {
+            return Err(unsupported(parameter.line, "a property of a class type"));
+        }
         properties.push(Property {
             name: parameter.name.clone(),
-            ty: parameter_type(parameter, &[])?,
+            ty,
             line: parameter.line,
         });
     }
     Ok(properties)
 }
 
-fn parameter_type(parameter: &Parameter, type_params: &[String]) -> Result<Ty, CodegenError> {
-    match type_named(&parameter.type_name, type_params) {
+fn parameter_type(
+    parameter: &Parameter,
+    type_params: &[String],
+    classes: &[&'static ClassType],
+) -> Result<Ty, CodegenError> {
+    match type_named(&parameter.type_name, type_params, classes) {
         Some(Ty::Unit) | None => Err(unsupported(
             parameter.line,
             format!("parameter type `{}`", parameter.type_name),
@@ -2338,6 +2451,7 @@ fn check_value(
             line: start,
             ..
         } => check_lambda(context, scope, parameter.as_deref(), body, *start),
+        Expr::Is { line, .. } => Err(unsupported(*line, "an `is` check outside a `when` branch")),
         Expr::String(_) => Ok(Ty::String),
         Expr::Int(_) => Ok(Ty::Int),
         Expr::Null => Ok(Ty::NullableString),
@@ -2401,7 +2515,7 @@ fn check_value(
                     None => Err(unsupported(*line, format!("member `{name}` of `{owner}`"))),
                 };
             }
-            let Ty::Class(index) = check_value(context, scope, receiver, *line)? else {
+            let Ty::Class(class_type) = check_value(context, scope, receiver, *line)? else {
                 let call = resolve_library_call(
                     context,
                     scope,
@@ -2415,7 +2529,7 @@ fn check_value(
                     None => Err(unsupported(*line, format!("member `{name}`"))),
                 };
             };
-            let method = find_method(context, index, name)
+            let method = find_method(context, class_type.index, name)
                 .ok_or_else(|| unsupported(*line, format!("member `{name}`")))?;
             if method.parameters.len() != args.len() {
                 return Err(unsupported(
@@ -2537,7 +2651,7 @@ fn check_value(
                             return Err(unsupported(call.line, "argument of another type"));
                         }
                     }
-                    Ok(Ty::Class(index))
+                    Ok(Ty::Class(context.classes[index].ty))
                 }
                 None => match resolve_library_call(
                     context,
@@ -2561,7 +2675,7 @@ fn check_value(
             name,
             line,
         } => match check_value(context, scope, receiver, *line)? {
-            Ty::Class(index) => find_property(context, index, name)
+            Ty::Class(class_type) => find_property(context, class_type.index, name)
                 .map(|property| property.ty)
                 .ok_or_else(|| unsupported(*line, format!("property `{name}`"))),
             Ty::String if name == "length" => Ok(Ty::Int),
@@ -2579,6 +2693,13 @@ fn check_when(
     when: &When,
     expression: bool,
 ) -> Result<Ty, CodegenError> {
+    if let Some(Binding {
+        ty: Ty::Class(subject),
+        ..
+    }) = scope.resolve(&when.subject)
+    {
+        return check_is_when(context, scope, signature, when, subject, expression);
+    }
     match scope.resolve(&when.subject) {
         Some(Binding {
             ty: Ty::Int,
@@ -2613,6 +2734,11 @@ fn check_when(
         }
         None => {}
     }
+    when_type(when, &values, expression)
+}
+
+/// The type of a `when` from the types of its branch values: `Unit` for a statement.
+fn when_type(when: &When, values: &[Ty], expression: bool) -> Result<Ty, CodegenError> {
     if !expression {
         return Ok(Ty::Unit);
     }
@@ -2624,6 +2750,95 @@ fn check_when(
         ));
     }
     Ok(ty)
+}
+
+/// Checks a `when` over a value of a class of the file. Each branch has one `is` check on a
+/// subclass, and its body sees the subject smart cast to that subclass. Without an `else`, the
+/// checks must cover every subclass, which kotlinc requires of a sealed subject.
+fn check_is_when(
+    context: &Context,
+    scope: &mut Scope,
+    signature: Option<&Signature>,
+    when: &When,
+    subject: &'static ClassType,
+    expression: bool,
+) -> Result<Ty, CodegenError> {
+    let mut covered = Vec::with_capacity(when.branches.len());
+    for branch in &when.branches {
+        let class = is_check(context, subject, branch)?;
+        if covered.contains(&class) {
+            return Err(unsupported(branch.line, "a repeated `is` check"));
+        }
+        covered.push(class);
+    }
+    if when.else_branch.is_none() && !is_covered(context, subject.index, &covered) {
+        return Err(unsupported(
+            when.line,
+            "a `when` over a class without `else` that does not cover its subclasses",
+        ));
+    }
+    let mut values = Vec::new();
+    for branch in &when.branches {
+        let class = is_check(context, subject, branch)?;
+        scope
+            .narrowed
+            .push((when.subject.clone(), Ty::Class(context.classes[class].ty)));
+        let checked = check_when_branch(context, scope, signature, branch, expression, &mut values);
+        scope.narrowed.pop();
+        checked?;
+    }
+    if let Some(branch) = &when.else_branch {
+        check_when_branch(context, scope, signature, branch, expression, &mut values)?;
+    }
+    when_type(when, &values, expression)
+}
+
+/// The subclass of `subject` that a branch of a `when` over a class tests with `is`.
+fn is_check(
+    context: &Context,
+    subject: &ClassType,
+    branch: &WhenBranch,
+) -> Result<usize, CodegenError> {
+    let [Expr::Is { class, line }] = branch.conditions.as_slice() else {
+        return Err(unsupported(
+            branch.line,
+            "a `when` over a class with a condition other than one `is` check",
+        ));
+    };
+    let index = context
+        .classes
+        .iter()
+        .position(|other| other.name == *class)
+        .ok_or_else(|| unsupported(*line, format!("`is {class}` outside this file")))?;
+    if !context.classes[index].ty.ancestors.contains(&subject.index) {
+        return Err(unsupported(
+            *line,
+            format!("`is {class}`, which is not a subclass of the subject"),
+        ));
+    }
+    Ok(index)
+}
+
+/// Whether the `is` checks of `covered` match every instance of the class `index`: the class is a
+/// subclass of a checked class, or it is sealed and each of its subclasses is matched.
+fn is_covered(context: &Context, index: usize, covered: &[usize]) -> bool {
+    let class = &context.classes[index];
+    if covered
+        .iter()
+        .any(|&checked| checked == index || class.ty.ancestors.contains(&checked))
+    {
+        return true;
+    }
+    if !class.sealed {
+        return false;
+    }
+    let children: Vec<usize> = (0..context.classes.len())
+        .filter(|&child| context.classes[child].superclass == Some(index))
+        .collect();
+    !children.is_empty()
+        && children
+            .iter()
+            .all(|&child| is_covered(context, child, covered))
 }
 
 fn check_when_branch(
@@ -2677,6 +2892,13 @@ fn lower_when(
     when: &When,
     expression: bool,
 ) -> Ty {
+    if let Some(Binding {
+        ty: Ty::Class(subject),
+        ..
+    }) = scope.resolve(&when.subject)
+    {
+        return lower_is_when(method, context, scope, when, subject, expression);
+    }
     method.line(when.line);
     let ty = if expression {
         let first = when
@@ -2790,6 +3012,74 @@ fn lower_when(
     ty
 }
 
+/// Lowers a `when` over a class, as `check_is_when` checks it. Each branch tests its class with
+/// `instanceof` and skips its body when the test fails. With two or more branches the subject is
+/// copied to a temporary that every test reads, and the temporary's slot is free after the `when`.
+/// Without an `else`, the last test that fails throws `NoWhenBranchMatchedException`.
+fn lower_is_when(
+    method: &mut MethodWriter<'_>,
+    context: &Context,
+    scope: &mut Scope,
+    when: &When,
+    subject: &'static ClassType,
+    expression: bool,
+) -> Ty {
+    method.line(when.line);
+    let ty = if expression {
+        check_is_when(context, &mut scope.clone(), None, when, subject, true)
+            .expect("checked before lowering")
+    } else {
+        Ty::Unit
+    };
+    let binding = scope
+        .resolve(&when.subject)
+        .expect("checked before lowering");
+    let free_slot = scope.next_slot;
+    load_binding(method, scope, &when.subject, binding);
+    let copy = (when.branches.len() > 1).then(|| {
+        let slot = scope.temporary_slot();
+        store_value(method, binding.ty, slot);
+        slot
+    });
+    let end = method.new_label();
+    for branch in &when.branches {
+        let class = is_check(context, subject, branch).expect("checked before lowering");
+        let class_ty = Ty::Class(context.classes[class].ty);
+        method.line(branch.line);
+        if let Some(slot) = copy {
+            method.load_reference(slot);
+        }
+        method.instance_of(&context.classes[class].name);
+        let next = method.new_label();
+        method.jump_if_zero(IntCompare::Eq, next);
+        scope.narrowed.push((when.subject.clone(), class_ty));
+        lower_when_branch(method, context, scope, branch, expression);
+        scope.narrowed.pop();
+        if !when_branch_returns(branch) {
+            method.goto(end);
+        }
+        method.place(next);
+    }
+    match &when.else_branch {
+        Some(else_branch) => {
+            if else_branch.value.is_some() {
+                method.line(else_branch.line);
+            }
+            lower_when_branch(method, context, scope, else_branch, expression);
+        }
+        None => {
+            method.line(when.line);
+            method.new_object(NO_WHEN_BRANCH_MATCHED);
+            method.dup();
+            method.invoke_special(NO_WHEN_BRANCH_MATCHED, "<init>", "()V");
+            method.throw();
+        }
+    }
+    method.place(end);
+    scope.next_slot = free_slot;
+    ty
+}
+
 fn lower_when_branch(
     method: &mut MethodWriter<'_>,
     context: &Context,
@@ -2814,9 +3104,19 @@ fn always_returns(statements: &[Statement]) -> bool {
             else_body: Some(else_body),
             ..
         }) => always_returns(then_body) && always_returns(else_body),
-        Some(Statement::When(when)) => when.else_branch.as_ref().is_some_and(|else_branch| {
-            when_branch_returns(else_branch) && when.branches.iter().all(when_branch_returns)
-        }),
+        Some(Statement::When(when)) => {
+            when.branches.iter().all(when_branch_returns)
+                && match &when.else_branch {
+                    Some(else_branch) => when_branch_returns(else_branch),
+                    // `check_is_when` checks that the `is` checks cover the subject.
+                    None => {
+                        !when.branches.is_empty()
+                            && when.branches.iter().all(|branch| {
+                                matches!(branch.conditions.as_slice(), [Expr::Is { .. }])
+                            })
+                    }
+                }
+        }
         _ => false,
     }
 }
@@ -2850,7 +3150,7 @@ fn lower_function(class: &mut ClassWriter, context: &Context, file: usize, funct
     method.reserve_parameters(parameters.len());
     for (index, (_, ty)) in parameters.iter().enumerate() {
         match ty {
-            Ty::String | Ty::Function0 | Ty::Function1Int => {
+            Ty::String | Ty::Function0 | Ty::Function1Int | Ty::Class(_) => {
                 method.parameter_annotation(index, NOT_NULL_ANNOTATION)
             }
             Ty::NullableString => method.parameter_annotation(index, NULLABLE_ANNOTATION),
@@ -2858,7 +3158,10 @@ fn lower_function(class: &mut ClassWriter, context: &Context, file: usize, funct
         }
     }
     for (slot, (name, ty)) in parameters.iter().enumerate() {
-        if matches!(ty, Ty::String | Ty::Function0 | Ty::Function1Int) {
+        if matches!(
+            ty,
+            Ty::String | Ty::Function0 | Ty::Function1Int | Ty::Class(_)
+        ) {
             let slot = u8::try_from(slot).expect("too many parameters");
             method.load_reference(slot);
             method.ldc_string(name);
@@ -3283,6 +3586,9 @@ fn load_binding(method: &mut MethodWriter<'_>, scope: &Scope, name: &str, bindin
         method.get_field(&scope.owner, name, binding.ty.descriptor());
     } else {
         load_parameter(method, binding.ty, binding.slot);
+        if let (true, Ty::Class(class)) = (binding.narrowed, binding.ty) {
+            method.check_cast(&class.name);
+        }
     }
 }
 
@@ -3533,6 +3839,7 @@ fn push_value(method: &mut MethodWriter<'_>, context: &Context, scope: &Scope, v
             load_binding(method, scope, name, binding);
             binding.ty
         }
+        Expr::Is { .. } => unreachable!("checked before lowering"),
         Expr::Template(parts) => {
             push_template(method, scope, parts);
             Ty::String
@@ -3585,11 +3892,11 @@ fn push_value(method: &mut MethodWriter<'_>, context: &Context, scope: &Scope, v
             args,
             line,
         } => match check_value(context, scope, receiver, *line).expect("checked before lowering") {
-            Ty::Class(index) => {
+            Ty::Class(class_type) => {
                 push_value(method, context, scope, receiver);
-                let class = &context.classes[index];
+                let class = &context.classes[class_type.index];
                 let method_signature =
-                    find_method(context, index, name).expect("checked before lowering");
+                    find_method(context, class_type.index, name).expect("checked before lowering");
                 for (arg, expected) in args.iter().zip(&method_signature.parameters) {
                     push_argument(method, context, scope, arg, *expected);
                 }
@@ -3615,11 +3922,11 @@ fn push_value(method: &mut MethodWriter<'_>, context: &Context, scope: &Scope, v
             name,
             line,
         } => match check_value(context, scope, receiver, *line).expect("checked before lowering") {
-            Ty::Class(index) => {
+            Ty::Class(class_type) => {
                 push_value(method, context, scope, receiver);
-                let property =
-                    find_property(context, index, name).expect("checked before lowering");
-                let owner = &context.classes[index].name;
+                let property = find_property(context, class_type.index, name)
+                    .expect("checked before lowering");
+                let owner = &class_type.name;
                 let descriptor = format!("(){}", property.ty.descriptor());
                 method.invoke_virtual(owner, &getter_name(name), &descriptor);
                 property.ty
@@ -3779,7 +4086,7 @@ fn push_value(method: &mut MethodWriter<'_>, context: &Context, scope: &Scope, v
                     }
                     let descriptor = function_descriptor(&class.constructor.parameters, Ty::Unit);
                     method.invoke_special(&class.name, "<init>", &descriptor);
-                    Ty::Class(index)
+                    Ty::Class(class.ty)
                 }
                 None => {
                     let library = resolve_library_call(
@@ -3810,6 +4117,11 @@ fn push_argument(
     let actual = push_value(method, context, scope, arg);
     if actual == Ty::String && expected == Ty::CharSequence {
         method.check_cast(CHAR_SEQUENCE_CLASS);
+    }
+    if let (Ty::Class(actual), Ty::Class(expected)) = (actual, expected)
+        && actual.index != expected.index
+    {
+        method.check_cast(&expected.name);
     }
     if actual == Ty::Int && matches!(expected, Ty::Generic(_)) {
         method.invoke_static("java/lang/Integer", "valueOf", "(I)Ljava/lang/Integer;");
