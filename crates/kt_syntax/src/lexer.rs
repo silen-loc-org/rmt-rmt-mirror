@@ -16,6 +16,10 @@ pub(crate) enum Token {
     DotDot,
     Break,
     Continue,
+    Question,
+    Null,
+    Elvis,
+    BangBang,
     EqEq,
     NotEq,
     Lt,
@@ -93,6 +97,23 @@ pub(crate) fn tokenize(source: &str) -> Result<Vec<Spanned>, ParseError> {
                 continue;
             }
             '=' => Token::Assign,
+            '?' => {
+                let elvis = chars.get(i + 1) == Some(&':');
+                tokens.push(Spanned {
+                    token: if elvis { Token::Elvis } else { Token::Question },
+                    line,
+                });
+                i += if elvis { 2 } else { 1 };
+                continue;
+            }
+            '!' if chars.get(i + 1) == Some(&'!') => {
+                tokens.push(Spanned {
+                    token: Token::BangBang,
+                    line,
+                });
+                i += 2;
+                continue;
+            }
             '!' if chars.get(i + 1) == Some(&'=') => {
                 tokens.push(Spanned {
                     token: Token::NotEq,
@@ -161,6 +182,7 @@ pub(crate) fn tokenize(source: &str) -> Result<Vec<Spanned>, ParseError> {
                     "in" => Token::In,
                     "break" => Token::Break,
                     "continue" => Token::Continue,
+                    "null" => Token::Null,
                     _ => Token::Ident(word),
                 };
                 tokens.push(Spanned { token, line });

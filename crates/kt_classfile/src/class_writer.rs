@@ -267,7 +267,28 @@ fn stack_map_body(
             Some(pc) => frame.pc - pc - 1,
         };
         let added = locals.len().wrapping_sub(previous.len());
-        if locals == previous {
+        if !frame.stack.is_empty() {
+            if frame.stack.len() == 1 && locals == previous {
+                if delta < 64 {
+                    body.push(64 + delta as u8);
+                } else {
+                    body.push(247);
+                    push_u16(&mut body, delta);
+                }
+                write_verification_type(pool, &mut body, &frame.stack[0]);
+            } else {
+                body.push(255);
+                push_u16(&mut body, delta);
+                push_u16(&mut body, count(locals.len()));
+                for ty in &locals {
+                    write_verification_type(pool, &mut body, ty);
+                }
+                push_u16(&mut body, count(frame.stack.len()));
+                for ty in &frame.stack {
+                    write_verification_type(pool, &mut body, ty);
+                }
+            }
+        } else if locals == previous {
             if delta < 64 {
                 body.push(delta as u8);
             } else {

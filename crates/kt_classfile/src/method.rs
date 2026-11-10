@@ -1,5 +1,6 @@
 use crate::constant_pool::ConstantPool;
 
+const ACONST_NULL: u8 = 0x01;
 const LDC: u8 = 0x12;
 const LDC_W: u8 = 0x13;
 const ICONST_0: u8 = 0x03;
@@ -20,6 +21,7 @@ const IF_ICMPLT: u8 = 0xa1;
 const IF_ICMPGE: u8 = 0xa2;
 const IF_ICMPGT: u8 = 0xa3;
 const IF_ICMPLE: u8 = 0xa4;
+const IFNONNULL: u8 = 0xc7;
 const GOTO: u8 = 0xa7;
 const IRETURN: u8 = 0xac;
 const ARETURN: u8 = 0xb0;
@@ -85,11 +87,12 @@ pub enum VerificationType {
     Object(String),
 }
 
-/// A stack map frame at a branch target: the locals definitely assigned there.
+/// A stack map frame at a branch target: the locals definitely assigned there and the stack.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Frame {
     pub pc: u16,
     pub locals: Vec<VerificationType>,
+    pub stack: Vec<VerificationType>,
 }
 
 /// An `int` arithmetic instruction.
@@ -141,11 +144,17 @@ impl IntCompare {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Label(usize);
 
+/// The state a jump carries to its target.
+#[derive(Clone)]
+struct Snapshot {
+    locals: Vec<VerificationType>,
+    stack: Vec<VerificationType>,
+}
+
 #[derive(Default)]
 struct LabelState {
     pc: Option<usize>,
-    /// The locals of each jump that targets this label.
-    incoming: Vec<Vec<VerificationType>>,
+    incoming: Vec<Snapshot>,
 }
 
 /// Writes the code of one method. Constant pool entries are requested as instructions are emitted,
@@ -156,8 +165,9 @@ pub struct MethodWriter<'a> {
     name: u16,
     descriptor: u16,
     code: Vec<u8>,
-    depth: i32,
-    max_stack: i32,
+    /// Types of the operand stack.
+    stack: Vec<VerificationType>,
+    max_stack: usize,
     max_locals: u16,
     lines: Vec<(u16, u16)>,
     parameter_annotations: Vec<Vec<u16>>,
@@ -185,7 +195,7 @@ impl<'a> MethodWriter<'a> {
             name,
             descriptor,
             code: Vec::new(),
-            depth: 0,
+            stack: Vec::new(),
             max_stack: 0,
             max_locals: 0,
             lines: Vec::new(),
@@ -211,119 +221,157 @@ impl<'a> MethodWriter<'a> {
     pub fn ldc_string(&mut self, value: &str) {
         let index = self.pool.string(value);
         match u8::try_from(index) {
-            Ok(small) => self.emit(&[LDC, small], 1),
+            Ok(small) => self.emit(&[LDC, small]),
             Err(_) => {
                 let [high, low] = index.to_be_bytes();
-                self.emit(&[LDC_W, high, low], 1);
+                self.emit(&[LDC_W, high, low]);
             }
         }
+        self.push(VerificationType::Object("java/lang/String".to_owned()));
     }
 
-    /// Loads the reference in `slot`.
+    /// Loads the reference in `slot`. Its type is the one the local has at this point.
     pub fn load_reference(&mut self, slot: u8) {
+        let ty = self
+            .state
+            .as_ref()
+            .and_then(|locals| locals.get(usize::from(slot)).cloned())
+            .filter(|ty| *ty != VerificationType::Top)
+            .unwrap_or_else(|| VerificationType::Object("java/lang/Object".to_owned()));
         if slot < 4 {
-            self.emit(&[ALOAD_0 + slot], 1);
+            self.emit(&[ALOAD_0 + slot]);
         } else {
-            self.emit(&[ALOAD, slot], 1);
+            self.emit(&[ALOAD, slot]);
         }
+        self.push(ty);
+    }
+
+    /// Pushes the `null` reference.
+    pub fn push_null(&mut self) {
+        self.emit(&[ACONST_NULL]);
+        self.push(VerificationType::Object("java/lang/Object".to_owned()));
     }
 
     pub fn get_static(&mut self, owner: &str, name: &str, descriptor: &str) {
         let index = self.pool.field_ref(owner, name, descriptor);
-        self.emit_indexed(GETSTATIC, index, 1);
+        self.emit_indexed(GETSTATIC, index);
+        if let Some(ty) = type_of_descriptor(descriptor) {
+            self.push(ty);
+        }
     }
 
     pub fn swap(&mut self) {
-        self.emit(&[SWAP], 0);
+        self.emit(&[SWAP]);
+        let len = self.stack.len();
+        if len >= 2 {
+            self.stack.swap(len - 1, len - 2);
+        }
     }
 
     pub fn invoke_virtual(&mut self, owner: &str, name: &str, descriptor: &str) {
         let index = self.pool.method_ref(owner, name, descriptor);
-        let (arguments, returned) = descriptor_slots(descriptor);
-        self.emit_indexed(INVOKEVIRTUAL, index, returned - arguments - 1);
+        self.emit_indexed(INVOKEVIRTUAL, index);
+        self.drop_values(argument_count(descriptor) + 1);
+        self.push_return(descriptor);
     }
 
     pub fn invoke_static(&mut self, owner: &str, name: &str, descriptor: &str) {
         let index = self.pool.method_ref(owner, name, descriptor);
-        let (arguments, returned) = descriptor_slots(descriptor);
-        self.emit_indexed(INVOKESTATIC, index, returned - arguments);
+        self.emit_indexed(INVOKESTATIC, index);
+        self.drop_values(argument_count(descriptor));
+        self.push_return(descriptor);
     }
 
     pub fn return_void(&mut self) {
-        self.emit(&[RETURN], 0);
+        self.emit(&[RETURN]);
         self.state = None;
     }
 
     /// Allocates an uninitialized instance of `class`, which must then be initialized.
     pub fn new_object(&mut self, class: &str) {
         let index = self.pool.class(class);
-        self.emit_indexed(NEW, index, 1);
+        self.emit_indexed(NEW, index);
+        self.push(VerificationType::Object(class.to_owned()));
     }
 
     pub fn dup(&mut self) {
-        self.emit(&[DUP], 1);
+        self.emit(&[DUP]);
+        if let Some(top) = self.stack.last().cloned() {
+            self.push(top);
+        }
+    }
+
+    /// Discards the value on top of the stack.
+    pub fn pop(&mut self) {
+        self.emit(&[POP]);
+        self.stack.pop();
     }
 
     pub fn invoke_special(&mut self, owner: &str, name: &str, descriptor: &str) {
         let index = self.pool.method_ref(owner, name, descriptor);
-        let (arguments, returned) = descriptor_slots(descriptor);
-        self.emit_indexed(INVOKESPECIAL, index, returned - arguments - 1);
+        self.emit_indexed(INVOKESPECIAL, index);
+        self.drop_values(argument_count(descriptor) + 1);
+        self.push_return(descriptor);
     }
 
     /// Pushes an integer constant, using the shortest form.
     pub fn push_int(&mut self, value: i32) {
         if (-1..=5).contains(&value) {
             let opcode = (i32::from(ICONST_0) + value) as u8;
-            self.emit(&[opcode], 1);
+            self.emit(&[opcode]);
         } else if let Ok(byte) = i8::try_from(value) {
-            self.emit(&[BIPUSH, byte as u8], 1);
+            self.emit(&[BIPUSH, byte as u8]);
         } else if let Ok(short) = i16::try_from(value) {
             let [high, low] = short.to_be_bytes();
-            self.emit(&[SIPUSH, high, low], 1);
+            self.emit(&[SIPUSH, high, low]);
         } else {
             let index = self.pool.integer(value);
             match u8::try_from(index) {
-                Ok(small) => self.emit(&[LDC, small], 1),
+                Ok(small) => self.emit(&[LDC, small]),
                 Err(_) => {
                     let [high, low] = index.to_be_bytes();
-                    self.emit(&[LDC_W, high, low], 1);
+                    self.emit(&[LDC_W, high, low]);
                 }
             }
         }
+        self.push(VerificationType::Integer);
     }
 
     /// Loads the `int` in `slot`.
     pub fn load_int(&mut self, slot: u8) {
         if slot < 4 {
-            self.emit(&[ILOAD_0 + slot], 1);
+            self.emit(&[ILOAD_0 + slot]);
         } else {
-            self.emit(&[ILOAD, slot], 1);
+            self.emit(&[ILOAD, slot]);
         }
+        self.push(VerificationType::Integer);
     }
 
     /// Stores the `int` on top of the stack into `slot`.
     pub fn store_int(&mut self, slot: u8) {
         if slot < 4 {
-            self.emit(&[ISTORE_0 + slot], -1);
+            self.emit(&[ISTORE_0 + slot]);
         } else {
-            self.emit(&[ISTORE, slot], -1);
+            self.emit(&[ISTORE, slot]);
         }
+        self.stack.pop();
         self.assign(slot, VerificationType::Integer);
     }
 
     /// Stores the reference on top of the stack into `slot`. `class` is its type in stack map frames.
     pub fn store_reference(&mut self, slot: u8, class: &str) {
         if slot < 4 {
-            self.emit(&[ASTORE_0 + slot], -1);
+            self.emit(&[ASTORE_0 + slot]);
         } else {
-            self.emit(&[ASTORE, slot], -1);
+            self.emit(&[ASTORE, slot]);
         }
+        self.stack.pop();
         self.assign(slot, VerificationType::Object(class.to_owned()));
     }
 
     /// Adds a constant to the `int` in `slot` in place.
     pub fn increment_int(&mut self, slot: u8, amount: i8) {
-        self.emit(&[IINC, slot, amount as u8], 0);
+        self.emit(&[IINC, slot, amount as u8]);
     }
 
     pub fn int_op(&mut self, op: IntOp) {
@@ -334,11 +382,20 @@ impl<'a> MethodWriter<'a> {
             IntOp::Divide => IDIV,
             IntOp::Remainder => IREM,
         };
-        self.emit(&[opcode], -1);
+        self.emit(&[opcode]);
+        self.drop_values(2);
+        self.push(VerificationType::Integer);
+    }
+
+    pub fn return_int(&mut self) {
+        self.emit(&[IRETURN]);
+        self.drop_values(1);
+        self.state = None;
     }
 
     pub fn return_reference(&mut self) {
-        self.emit(&[ARETURN], -1);
+        self.emit(&[ARETURN]);
+        self.drop_values(1);
         self.state = None;
     }
 
@@ -348,16 +405,6 @@ impl<'a> MethodWriter<'a> {
         self.annotations.push(index);
     }
 
-    pub fn return_int(&mut self) {
-        self.emit(&[IRETURN], -1);
-        self.state = None;
-    }
-
-    /// Discards the value on top of the stack.
-    pub fn pop(&mut self) {
-        self.emit(&[POP], -1);
-    }
-
     /// Creates a label that jumps can refer to before it is placed.
     pub fn new_label(&mut self) -> Label {
         self.labels.push(LabelState::default());
@@ -365,46 +412,57 @@ impl<'a> MethodWriter<'a> {
     }
 
     /// Places `label` at the next instruction. Jumps to it that come earlier have already been
-    /// recorded, so the locals there are those assigned on every path.
+    /// recorded, so the state there is the one every path agrees on.
     pub fn place(&mut self, label: Label) {
-        let state = &mut self.labels[label.0];
-        assert!(state.pc.is_none(), "label placed twice");
-        state.pc = Some(self.code.len());
-        let incoming = std::mem::take(&mut state.incoming);
-        let mut merged = self.state.clone();
-        for locals in &incoming {
-            merged = Some(match merged {
-                None => locals.clone(),
-                Some(current) => intersect(&current, locals),
-            });
+        let pc = self.place_label(label);
+        if let Some((locals, stack)) = self.merged_state(label) {
+            if !self.labels[label.0].incoming_taken_empty() {
+                self.frames.push(Frame {
+                    pc,
+                    locals: locals.clone(),
+                    stack: stack.clone(),
+                });
+            }
+            self.state = Some(locals);
+            self.stack = stack;
+        } else {
+            self.state = None;
         }
-        if !incoming.is_empty() {
-            let pc = u16::try_from(self.code.len()).expect("method code exceeds 65535 bytes");
-            self.frames.push(Frame {
-                pc,
-                locals: merged.clone().unwrap_or_default(),
-            });
-        }
-        self.state = merged;
     }
 
     /// Places the head of a loop. Its back edge is emitted after it, so it always gets a frame.
     pub fn place_loop_head(&mut self, label: Label) {
-        self.place(label);
-        let pc = u16::try_from(self.code.len()).expect("method code exceeds 65535 bytes");
+        let pc = self.place_label(label);
+        let merged = self.merged_state(label);
+        let (locals, stack) = match merged {
+            Some(merged) => merged,
+            None => (self.state.clone().unwrap_or_default(), self.stack.clone()),
+        };
         if self.frames.last().is_none_or(|frame| frame.pc != pc) {
-            let locals = self.state.clone().unwrap_or_default();
-            self.frames.push(Frame { pc, locals });
+            self.frames.push(Frame {
+                pc,
+                locals: locals.clone(),
+                stack: stack.clone(),
+            });
         }
+        self.state = Some(locals);
+        self.stack = stack;
     }
 
     /// Jumps to `target` when the two `int`s on the stack satisfy `condition`.
     pub fn jump_if_int(&mut self, condition: IntCompare, target: Label) {
-        self.emit_jump(condition.opcode(), target, -2);
+        self.drop_values(2);
+        self.emit_jump(condition.opcode(), target);
+    }
+
+    /// Jumps to `target` when the reference on top of the stack is not null.
+    pub fn jump_if_nonnull(&mut self, target: Label) {
+        self.drop_values(1);
+        self.emit_jump(IFNONNULL, target);
     }
 
     pub fn goto(&mut self, target: Label) {
-        self.emit_jump(GOTO, target, 0);
+        self.emit_jump(GOTO, target);
         self.state = None;
     }
 
@@ -511,7 +569,7 @@ impl<'a> MethodWriter<'a> {
             "a label was placed after the last instruction"
         );
         for frame in &frames {
-            for ty in &frame.locals {
+            for ty in frame.locals.iter().chain(&frame.stack) {
                 if let VerificationType::Object(class) = ty {
                     self.pool.class(class);
                 }
@@ -535,6 +593,35 @@ impl<'a> MethodWriter<'a> {
         }
     }
 
+    /// Records the pc of `label` and returns it.
+    fn place_label(&mut self, label: Label) -> u16 {
+        let state = &mut self.labels[label.0];
+        assert!(state.pc.is_none(), "label placed twice");
+        state.pc = Some(self.code.len());
+        u16::try_from(self.code.len()).expect("method code exceeds 65535 bytes")
+    }
+
+    /// The locals and stack that every jump to `label`, and the fall-through if any, agree on.
+    fn merged_state(
+        &mut self,
+        label: Label,
+    ) -> Option<(Vec<VerificationType>, Vec<VerificationType>)> {
+        let incoming = std::mem::take(&mut self.labels[label.0].incoming);
+        let mut locals = self.state.clone();
+        let mut stack = self.state.as_ref().map(|_| self.stack.clone());
+        for snapshot in &incoming {
+            locals = Some(match locals {
+                None => snapshot.locals.clone(),
+                Some(current) => intersect(&current, &snapshot.locals),
+            });
+            if stack.is_none() {
+                stack = Some(snapshot.stack.clone());
+            }
+        }
+        self.labels[label.0].incoming = incoming;
+        locals.zip(stack)
+    }
+
     fn assign(&mut self, slot: u8, ty: VerificationType) {
         if let Some(state) = &mut self.state {
             let slot = usize::from(slot);
@@ -545,25 +632,86 @@ impl<'a> MethodWriter<'a> {
         }
     }
 
-    fn emit(&mut self, bytes: &[u8], stack_delta: i32) {
+    fn push(&mut self, ty: VerificationType) {
+        self.stack.push(ty);
+        self.max_stack = self.max_stack.max(self.stack.len());
+    }
+
+    fn drop_values(&mut self, count: usize) {
+        let length = self.stack.len().saturating_sub(count);
+        self.stack.truncate(length);
+    }
+
+    fn push_return(&mut self, descriptor: &str) {
+        let close = descriptor.find(')').expect("method descriptor without `)`");
+        if let Some(ty) = type_of_descriptor(&descriptor[close + 1..]) {
+            self.push(ty);
+        }
+    }
+
+    fn emit(&mut self, bytes: &[u8]) {
         self.code.extend_from_slice(bytes);
-        self.depth += stack_delta;
-        self.max_stack = self.max_stack.max(self.depth);
     }
 
-    fn emit_indexed(&mut self, opcode: u8, index: u16, stack_delta: i32) {
+    fn emit_indexed(&mut self, opcode: u8, index: u16) {
         let [high, low] = index.to_be_bytes();
-        self.emit(&[opcode, high, low], stack_delta);
+        self.emit(&[opcode, high, low]);
     }
 
-    fn emit_jump(&mut self, opcode: u8, target: Label, stack_delta: i32) {
+    /// Emits a jump and records the state it carries. The caller has already popped its operands.
+    fn emit_jump(&mut self, opcode: u8, target: Label) {
         let instruction = self.code.len();
         self.fixups.push((instruction, instruction + 1, target));
-        if let Some(state) = self.state.clone() {
-            self.labels[target.0].incoming.push(state);
+        if let Some(locals) = self.state.clone() {
+            self.labels[target.0].incoming.push(Snapshot {
+                locals,
+                stack: self.stack.clone(),
+            });
         }
-        self.emit(&[opcode, 0, 0], stack_delta);
+        self.emit(&[opcode, 0, 0]);
     }
+}
+
+impl LabelState {
+    fn incoming_taken_empty(&self) -> bool {
+        self.incoming.is_empty()
+    }
+}
+
+/// The verification type of a value with the given field or return descriptor, or `None` for
+/// `void`.
+fn type_of_descriptor(descriptor: &str) -> Option<VerificationType> {
+    match descriptor.as_bytes().first()? {
+        b'V' => None,
+        b'L' => Some(VerificationType::Object(
+            descriptor[1..descriptor.len() - 1].to_owned(),
+        )),
+        b'[' => Some(VerificationType::Object(descriptor.to_owned())),
+        _ => Some(VerificationType::Integer),
+    }
+}
+
+/// The number of arguments of a method descriptor.
+fn argument_count(descriptor: &str) -> usize {
+    let bytes = descriptor.as_bytes();
+    let close = descriptor.find(')').expect("method descriptor without `)`");
+    let mut count = 0;
+    let mut i = 1;
+    while i < close {
+        while bytes[i] == b'[' {
+            i += 1;
+        }
+        if bytes[i] == b'L' {
+            i += descriptor[i..]
+                .find(';')
+                .expect("unterminated class name in descriptor")
+                + 1;
+        } else {
+            i += 1;
+        }
+        count += 1;
+    }
+    count
 }
 
 /// The locals that both inputs agree on. A slot where they differ, or where one has no value,
@@ -580,67 +728,25 @@ fn intersect(a: &[VerificationType], b: &[VerificationType]) -> Vec<Verification
         .collect()
 }
 
-/// Returns the operand stack slots taken by the arguments and by the return value of a method
-/// descriptor.
-fn descriptor_slots(descriptor: &str) -> (i32, i32) {
-    let bytes = descriptor.as_bytes();
-    let close = descriptor.find(')').expect("method descriptor without `)`");
-    let mut arguments = 0;
-    let mut i = 1;
-    while i < close {
-        match bytes[i] {
-            b'[' => {
-                while bytes[i] == b'[' {
-                    i += 1;
-                }
-                i = skip_type(descriptor, i);
-                arguments += 1;
-            }
-            b'L' => {
-                i = skip_type(descriptor, i);
-                arguments += 1;
-            }
-            b'J' | b'D' => {
-                i += 1;
-                arguments += 2;
-            }
-            _ => {
-                i += 1;
-                arguments += 1;
-            }
-        }
-    }
-    let returned = match bytes[close + 1] {
-        b'V' => 0,
-        b'J' | b'D' => 2,
-        _ => 1,
-    };
-    (arguments, returned)
-}
-
-fn skip_type(descriptor: &str, start: usize) -> usize {
-    match descriptor.as_bytes()[start] {
-        b'L' => {
-            descriptor[start..]
-                .find(';')
-                .expect("unterminated class name in descriptor")
-                + start
-                + 1
-        }
-        _ => start + 1,
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use super::{VerificationType, descriptor_slots, intersect};
+    use super::{VerificationType, argument_count, intersect, type_of_descriptor};
 
     #[test]
-    fn slots_of_descriptors() {
-        assert_eq!(descriptor_slots("()V"), (0, 0));
-        assert_eq!(descriptor_slots("(Ljava/lang/Object;)V"), (1, 0));
-        assert_eq!(descriptor_slots("([Ljava/lang/String;)V"), (1, 0));
-        assert_eq!(descriptor_slots("(JD)J"), (4, 2));
+    fn argument_counts() {
+        assert_eq!(argument_count("()V"), 0);
+        assert_eq!(argument_count("(Ljava/lang/Object;)V"), 1);
+        assert_eq!(argument_count("([Ljava/lang/String;I)V"), 2);
+    }
+
+    #[test]
+    fn descriptor_types() {
+        assert_eq!(type_of_descriptor("V"), None);
+        assert_eq!(type_of_descriptor("I"), Some(VerificationType::Integer));
+        assert_eq!(
+            type_of_descriptor("Ljava/lang/String;"),
+            Some(VerificationType::Object("java/lang/String".to_owned()))
+        );
     }
 
     #[test]

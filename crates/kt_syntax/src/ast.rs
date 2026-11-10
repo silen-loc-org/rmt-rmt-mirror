@@ -99,6 +99,16 @@ pub enum Expr {
     Int(i32),
     /// A reference to a parameter of the enclosing function.
     Name(String),
+    /// The `null` literal.
+    Null,
+    /// `left ?: right`.
+    Elvis {
+        left: Box<Expr>,
+        right: Box<Expr>,
+        line: u32,
+    },
+    /// `expr!!`.
+    NotNull { expr: Box<Expr>, line: u32 },
     /// A call to a function of the same file or to `println`.
     Call(Call),
     Binary {

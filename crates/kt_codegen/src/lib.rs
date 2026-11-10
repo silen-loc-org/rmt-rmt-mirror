@@ -26,6 +26,7 @@ const FILE_FACADE_EXTRA_FLAGS: i32 = 48;
 
 const INTRINSICS: &str = "kotlin/jvm/internal/Intrinsics";
 const NOT_NULL_ANNOTATION: &str = "Lorg/jetbrains/annotations/NotNull;";
+const NULLABLE_ANNOTATION: &str = "Lorg/jetbrains/annotations/Nullable;";
 const STRING_BUILDER: &str = "java/lang/StringBuilder";
 const STRING_CLASS: &str = "java/lang/String";
 const STRING_DESCRIPTOR: &str = "Ljava/lang/String;";
@@ -67,6 +68,7 @@ enum Ty {
     Unit,
     Int,
     String,
+    NullableString,
 }
 
 impl Ty {
@@ -75,6 +77,7 @@ impl Ty {
             "Unit" => Some(Ty::Unit),
             "Int" => Some(Ty::Int),
             "String" => Some(Ty::String),
+            "String?" => Some(Ty::NullableString),
             _ => None,
         }
     }
@@ -83,7 +86,7 @@ impl Ty {
         match self {
             Ty::Unit => "V",
             Ty::Int => "I",
-            Ty::String => STRING_DESCRIPTOR,
+            Ty::String | Ty::NullableString => STRING_DESCRIPTOR,
         }
     }
 
@@ -92,17 +95,26 @@ impl Ty {
         match self {
             Ty::Unit => "kotlin/Unit",
             Ty::Int => "kotlin/Int",
-            Ty::String => "kotlin/String",
+            Ty::String | Ty::NullableString => "kotlin/String",
         }
+    }
+
+    fn is_nullable(self) -> bool {
+        self == Ty::NullableString
     }
 
     /// The type a local of this kind has in a stack map frame.
     fn verification_type(self) -> VerificationType {
         match self {
             Ty::Int => VerificationType::Integer,
-            Ty::String => VerificationType::Object(STRING_CLASS.to_owned()),
+            Ty::String | Ty::NullableString => VerificationType::Object(STRING_CLASS.to_owned()),
             Ty::Unit => VerificationType::Top,
         }
+    }
+
+    /// Whether a value of this type can be passed where `expected` is wanted.
+    fn assignable_to(self, expected: Ty) -> bool {
+        self == expected || (self == Ty::String && expected == Ty::NullableString)
     }
 }
 
@@ -271,6 +283,9 @@ fn signature_of(function: &Function) -> Result<Signature, CodegenError> {
     let return_type = match &function.return_type {
         None => Ty::Unit,
         Some(name) => match Ty::from_name(name) {
+            Some(Ty::NullableString) => {
+                return Err(unsupported(function.line, "nullable return types"));
+            }
             Some(ty) => ty,
             None => return Err(unsupported(function.line, format!("return type `{name}`"))),
         },
@@ -306,9 +321,11 @@ fn metadata_signature(signature: &Signature) -> FunctionSignature {
             .map(|(ty, name)| ValueParameter {
                 name: name.clone(),
                 class_name: ty.metadata_class().to_owned(),
+                nullable: ty.is_nullable(),
             })
             .collect(),
         return_type: signature.return_type.metadata_class().to_owned(),
+        return_nullable: signature.return_type.is_nullable(),
     }
 }
 
@@ -512,7 +529,7 @@ fn check_println(
 ) -> Result<(), CodegenError> {
     match call.args.as_slice() {
         [arg] => match check_value(context, scope, arg, line)? {
-            Ty::String | Ty::Int => Ok(()),
+            Ty::String | Ty::NullableString | Ty::Int => Ok(()),
             Ty::Unit => Err(unsupported(line, "printing a Unit value")),
         },
         _ => Err(unsupported(line, "println with other than one argument")),
@@ -529,12 +546,13 @@ fn check_value(
     match value {
         Expr::String(_) => Ok(Ty::String),
         Expr::Int(_) => Ok(Ty::Int),
+        Expr::Null => Ok(Ty::NullableString),
         Expr::Template(parts) => {
             for part in parts {
                 if let Part::Name(name) = part {
                     match scope.resolve(name) {
                         Some(Binding {
-                            ty: Ty::String | Ty::Int,
+                            ty: Ty::String | Ty::NullableString | Ty::Int,
                             ..
                         }) => {}
                         Some(_) => {
@@ -561,6 +579,22 @@ fn check_value(
                 Err(unsupported(*line, "arithmetic on values other than Int"))
             }
         }
+        Expr::Elvis { left, right, line } => {
+            if check_value(context, scope, left, *line)? != Ty::NullableString {
+                return Err(unsupported(*line, "`?:` on a value that is not nullable"));
+            }
+            match check_value(context, scope, right, *line)? {
+                Ty::String => Ok(Ty::String),
+                _ => Err(unsupported(
+                    *line,
+                    "`?:` with a right side other than String",
+                )),
+            }
+        }
+        Expr::NotNull { expr, line } => match check_value(context, scope, expr, *line)? {
+            Ty::String | Ty::NullableString => Ok(Ty::String),
+            _ => Err(unsupported(*line, "`!!` on a value other than String")),
+        },
         Expr::Call(call) => {
             if call.callee == "println" {
                 return Err(unsupported(call.line, "println used as a value"));
@@ -581,7 +615,7 @@ fn check_value(
                 ));
             }
             for (arg, expected) in call.args.iter().zip(&callee.parameters) {
-                if check_value(context, scope, arg, call.line)? != *expected {
+                if !check_value(context, scope, arg, call.line)?.assignable_to(*expected) {
                     return Err(unsupported(call.line, "argument of another type"));
                 }
             }
@@ -623,8 +657,10 @@ fn lower_function(class: &mut ClassWriter, context: &Context, function: &Functio
     }
     method.reserve_parameters(parameters.len());
     for (index, (_, ty)) in parameters.iter().enumerate() {
-        if *ty == Ty::String {
-            method.parameter_annotation(index, NOT_NULL_ANNOTATION);
+        match ty {
+            Ty::String => method.parameter_annotation(index, NOT_NULL_ANNOTATION),
+            Ty::NullableString => method.parameter_annotation(index, NULLABLE_ANNOTATION),
+            _ => {}
         }
     }
     for (slot, (name, ty)) in parameters.iter().enumerate() {
@@ -1050,6 +1086,26 @@ fn push_value(method: &mut MethodWriter<'_>, context: &Context, scope: &Scope, v
             push_value(method, context, scope, right);
             method.int_op(int_op(*op));
             Ty::Int
+        }
+        Expr::Null => {
+            method.push_null();
+            Ty::NullableString
+        }
+        Expr::Elvis { left, right, .. } => {
+            push_value(method, context, scope, left);
+            let end = method.new_label();
+            method.dup();
+            method.jump_if_nonnull(end);
+            method.pop();
+            push_value(method, context, scope, right);
+            method.place(end);
+            Ty::String
+        }
+        Expr::NotNull { expr, .. } => {
+            push_value(method, context, scope, expr);
+            method.dup();
+            method.invoke_static(INTRINSICS, "checkNotNull", "(Ljava/lang/Object;)V");
+            Ty::String
         }
         Expr::Call(call) => {
             let callee = signature_by_name(context, &call.callee);

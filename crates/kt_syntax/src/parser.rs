@@ -61,6 +61,16 @@ impl Parser {
         }
     }
 
+    /// A type name, with `?` when it is nullable.
+    fn type_name(&mut self, what: &str) -> Result<String, ParseError> {
+        let mut name = self.identifier(what)?;
+        if self.peek().token == Token::Question {
+            self.advance();
+            name.push('?');
+        }
+        Ok(name)
+    }
+
     fn error(&self, message: String) -> ParseError {
         ParseError {
             line: self.peek().line,
@@ -77,7 +87,7 @@ impl Parser {
             let line = self.peek().line;
             let name = self.identifier("parameter name")?;
             self.expect(Token::Colon, "`:`")?;
-            let type_name = self.identifier("parameter type")?;
+            let type_name = self.type_name("parameter type")?;
             parameters.push(Parameter {
                 name,
                 type_name,
@@ -92,7 +102,7 @@ impl Parser {
         self.expect(Token::RParen, "`)`")?;
         let return_type = if self.peek().token == Token::Colon {
             self.advance();
-            Some(self.identifier("return type")?)
+            Some(self.type_name("return type")?)
         } else {
             None
         };
@@ -262,8 +272,22 @@ impl Parser {
         })
     }
 
-    /// `additive`, the lowest precedence of the expression grammar.
+    /// `left ?: right`, the lowest precedence of the expression grammar.
     fn expression(&mut self) -> Result<Expr, ParseError> {
+        let left = self.additive()?;
+        if self.peek().token == Token::Elvis {
+            let line = self.advance().line;
+            let right = self.expression()?;
+            return Ok(Expr::Elvis {
+                left: Box::new(left),
+                right: Box::new(right),
+                line,
+            });
+        }
+        Ok(left)
+    }
+
+    fn additive(&mut self) -> Result<Expr, ParseError> {
         let mut left = self.term()?;
         loop {
             let op = match self.peek().token {
@@ -302,12 +326,29 @@ impl Parser {
         }
     }
 
+    /// An atom followed by any number of `!!`.
     fn primary(&mut self) -> Result<Expr, ParseError> {
+        let mut expr = self.atom()?;
+        while self.peek().token == Token::BangBang {
+            let line = self.advance().line;
+            expr = Expr::NotNull {
+                expr: Box::new(expr),
+                line,
+            };
+        }
+        Ok(expr)
+    }
+
+    fn atom(&mut self) -> Result<Expr, ParseError> {
         let line = self.peek().line;
         match self.peek().token.clone() {
             Token::Int(value) => {
                 self.advance();
                 Ok(Expr::Int(value))
+            }
+            Token::Null => {
+                self.advance();
+                Ok(Expr::Null)
             }
             Token::Str(parts) => {
                 self.advance();

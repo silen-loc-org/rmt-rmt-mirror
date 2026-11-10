@@ -30,7 +30,7 @@ kotlinc (`javap -v -p`) is written down as the next thing to learn.
 | 6 | Local `val` / `var` of type `Int`, assignment (`x = x + c` as `iinc`), `while`, `for` over literal ranges, frames from definite assignment, LocalVariableTable scopes | `loops` | done |
 | 6b | `String` locals, `for` over a name as the end (rotated loop), `break`, `continue` | `locals6b`, `continue6b` | done |
 | 6 | Local `val` / `var`, assignment, `Boolean`, `if` / `else` (statement and expression), `while`, `for` over ranges | `control` | |
-| 7 | `String` return types, expression bodies `fun f(): T = expr`, `Int` parts in templates, method-level `@NotNull` on String returns. Still open: nullable types, `?:`, `!!`, Unit expression bodies | `returns7` | partly done |
+| 7 | `String` and `Int` returns, expression bodies, nullable parameters and types (`String?`), `null`, `?:`, `!!`, stack-carrying frames, method and parameter nullability annotations. Still open: Unit expression bodies | `returns7`, `nullable7` | done (except Unit expression bodies) |
 | 8 | Classes: primary constructors, properties with getters/setters, methods, inheritance, interfaces | `classes` | |
 | 9 | Standard library calls resolved through kotlin-stdlib metadata (collections, `String` functions) | `stdlib` | |
 | 10 | Java interop: `.java` sources in the same compilation, JDK type resolution from the JDK class files | `java-interop` | |
@@ -41,4 +41,4 @@ kotlinc (`javap -v -p`) is written down as the next thing to learn.
 | 15 | A real project: compile one of the user's Kotlin+Java modules with byte-identical output | `project` | |
 | 16 | kotlinc's own source compiles with rmt and the output runs the kotlinc test suite | `self` | |
 
-Steps 1 to 6b are complete; step 7 is partly complete (nullable types, `?:` and `!!` remain).
+Steps 1 to 6b are complete; step 7 is complete apart from Unit expression bodies. Step 8 (classes) is next.

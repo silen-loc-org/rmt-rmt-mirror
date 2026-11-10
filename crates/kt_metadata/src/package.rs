@@ -15,6 +15,7 @@ const FIELD_FUNCTION_VALUE_PARAMETER: u32 = 6;
 const FIELD_VALUE_PARAMETER_NAME: u32 = 2;
 const FIELD_VALUE_PARAMETER_TYPE: u32 = 3;
 const FIELD_TYPE_CLASS_NAME: u32 = 6;
+const FIELD_TYPE_NULLABLE: u32 = 3;
 
 /// A top-level function of a file facade, as the metadata describes it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -23,6 +24,7 @@ pub struct FunctionSignature {
     pub parameters: Vec<ValueParameter>,
     /// JVM internal name of the return type, such as `kotlin/Unit` or `kotlin/Int`.
     pub return_type: String,
+    pub return_nullable: bool,
 }
 
 /// A value parameter: its name and the JVM internal name of its class, such as `kotlin/String`.
@@ -30,6 +32,7 @@ pub struct FunctionSignature {
 pub struct ValueParameter {
     pub name: String,
     pub class_name: String,
+    pub nullable: bool,
 }
 
 /// Encodes the `Package` message of a file facade. Returns the `d1` and `d2` strings of
@@ -41,6 +44,9 @@ pub fn encode_file_facade(functions: &[FunctionSignature]) -> (Vec<String>, Vec<
         let mut message = Message::new();
         message.int32(FIELD_FUNCTION_NAME, strings.string_index(&function.name));
         let mut return_type = Message::new();
+        if function.return_nullable {
+            return_type.int32(FIELD_TYPE_NULLABLE, 1);
+        }
         return_type.int32(
             FIELD_TYPE_CLASS_NAME,
             strings.class_name_index(&function.return_type),
@@ -53,6 +59,9 @@ pub fn encode_file_facade(functions: &[FunctionSignature]) -> (Vec<String>, Vec<
                 strings.string_index(&parameter.name),
             );
             let mut parameter_type = Message::new();
+            if parameter.nullable {
+                parameter_type.int32(FIELD_TYPE_NULLABLE, 1);
+            }
             parameter_type.int32(
                 FIELD_TYPE_CLASS_NAME,
                 strings.class_name_index(&parameter.class_name),
@@ -76,6 +85,7 @@ mod tests {
             name: name.to_owned(),
             parameters: Vec::new(),
             return_type: "kotlin/Unit".to_owned(),
+            return_nullable: false,
         }
     }
 
