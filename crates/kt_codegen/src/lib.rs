@@ -7,9 +7,12 @@ use kt_classfile::{
     AnnotationValue, ClassWriter, IntCompare, IntOp, Label, MethodWriter, VerificationType,
 };
 use kt_metadata::{
-    FunctionSignature, METADATA_VERSION, ValueParameter, encode_file_facade, serialize_module,
+    FunctionSignature, METADATA_VERSION, ValueParameter, encode_class, encode_file_facade,
+    serialize_module,
 };
-use kt_syntax::{BinaryOp, Call, CompareOp, Condition, Expr, File, Function, Part, Statement};
+use kt_syntax::{
+    BinaryOp, Call, Class, CompareOp, Condition, Expr, File, Function, Part, Statement,
+};
 
 const ACC_PUBLIC: u16 = 0x0001;
 const ACC_STATIC: u16 = 0x0008;
@@ -23,6 +26,8 @@ const JAVA_8_MAJOR_VERSION: u16 = 52;
 const FILE_FACADE_KIND: i32 = 2;
 /// `xi` of `kotlin.Metadata` for a plain file facade.
 const FILE_FACADE_EXTRA_FLAGS: i32 = 48;
+/// `k` of `kotlin.Metadata`: 1 marks a class.
+const CLASS_KIND: i32 = 1;
 
 const INTRINSICS: &str = "kotlin/jvm/internal/Intrinsics";
 const NOT_NULL_ANNOTATION: &str = "Lorg/jetbrains/annotations/NotNull;";
@@ -69,6 +74,8 @@ enum Ty {
     Int,
     String,
     NullableString,
+    /// An instance of the class with this index in `Context::classes`.
+    Class(usize),
 }
 
 impl Ty {
@@ -87,6 +94,7 @@ impl Ty {
             Ty::Unit => "V",
             Ty::Int => "I",
             Ty::String | Ty::NullableString => STRING_DESCRIPTOR,
+            Ty::Class(_) => unreachable!("class types never reach a descriptor"),
         }
     }
 
@@ -96,6 +104,7 @@ impl Ty {
             Ty::Unit => "kotlin/Unit",
             Ty::Int => "kotlin/Int",
             Ty::String | Ty::NullableString => "kotlin/String",
+            Ty::Class(_) => unreachable!("class types never reach the metadata of a signature"),
         }
     }
 
@@ -109,6 +118,7 @@ impl Ty {
             Ty::Int => VerificationType::Integer,
             Ty::String | Ty::NullableString => VerificationType::Object(STRING_CLASS.to_owned()),
             Ty::Unit => VerificationType::Top,
+            Ty::Class(_) => unreachable!("class types are not parameters"),
         }
     }
 
@@ -122,6 +132,13 @@ impl Ty {
 struct Context {
     facade: String,
     functions: Vec<Signature>,
+    classes: Vec<ClassSignature>,
+}
+
+/// The member functions of a class.
+struct ClassSignature {
+    name: String,
+    methods: Vec<Signature>,
 }
 
 struct Signature {
@@ -149,6 +166,8 @@ struct Local {
 struct Scope {
     parameters: Vec<(String, Ty)>,
     locals: Vec<Local>,
+    /// The slot of the first parameter: 1 in a member function, where slot 0 is `this`.
+    base: u8,
     next_slot: u8,
     max_slot: u8,
     /// Loops enclosing the statement being checked.
@@ -159,10 +178,15 @@ struct Scope {
 
 impl Scope {
     fn new(parameters: &[(String, Ty)]) -> Self {
-        let next_slot = u8::try_from(parameters.len()).expect("too many parameters");
+        Self::with_base(parameters, 0)
+    }
+
+    fn with_base(parameters: &[(String, Ty)], base: u8) -> Self {
+        let next_slot = base + u8::try_from(parameters.len()).expect("too many parameters");
         Self {
             parameters: parameters.to_vec(),
             locals: Vec::new(),
+            base,
             next_slot,
             max_slot: next_slot,
             loop_depth: 0,
@@ -178,7 +202,7 @@ impl Scope {
             .iter()
             .position(|(parameter, _)| parameter == name)
             .map(|index| Binding {
-                slot: u8::try_from(index).expect("too many parameters"),
+                slot: self.base + u8::try_from(index).expect("too many parameters"),
                 ty: self.parameters[index].1,
                 mutable: false,
             })
@@ -203,8 +227,13 @@ impl Scope {
 }
 
 pub fn compile(file: &File, options: &Options) -> Result<Vec<Output>, CodegenError> {
-    let first_line = file.functions.first().map_or(1, |function| function.line);
-    if file.functions.is_empty() {
+    let first_line = file
+        .functions
+        .first()
+        .map(|function| function.line)
+        .or_else(|| file.classes.first().map(|class| class.line))
+        .unwrap_or(1);
+    if file.functions.is_empty() && file.classes.is_empty() {
         return Err(unsupported(first_line, "files without top-level functions"));
     }
     let mut signatures = Vec::with_capacity(file.functions.len());
@@ -217,56 +246,169 @@ pub fn compile(file: &File, options: &Options) -> Result<Vec<Output>, CodegenErr
         }
         signatures.push(signature_of(function)?);
     }
+    let mut classes = Vec::with_capacity(file.classes.len());
+    for class in &file.classes {
+        let mut methods = Vec::with_capacity(class.methods.len());
+        for method in &class.methods {
+            if !method.parameters.is_empty() {
+                return Err(unsupported(method.line, "member functions with parameters"));
+            }
+            methods.push(signature_of(method)?);
+        }
+        classes.push(ClassSignature {
+            name: class.name.clone(),
+            methods,
+        });
+    }
     let facade = facade_class_name(&options.source_file);
     let context = Context {
         facade: facade.clone(),
         functions: signatures,
+        classes,
     };
 
     for function in &file.functions {
         check_function(&context, function)?;
     }
+    for (index, class) in file.classes.iter().enumerate() {
+        for method in &class.methods {
+            check_member(&context, index, method)?;
+        }
+    }
 
-    let mut class = ClassWriter::new(
+    let mut outputs = Vec::new();
+    if !file.functions.is_empty() {
+        let mut class = ClassWriter::new(
+            ACC_PUBLIC | ACC_FINAL | ACC_SUPER,
+            &facade,
+            "java/lang/Object",
+            JAVA_8_MAJOR_VERSION,
+        );
+        for function in &file.functions {
+            lower_function(&mut class, &context, function);
+        }
+        if file.functions.iter().any(|f| f.name == "main") {
+            add_main_entry_point(&mut class, &facade);
+        }
+
+        let metadata: Vec<FunctionSignature> =
+            context.functions.iter().map(metadata_signature).collect();
+        let (d1, d2) = encode_file_facade(&metadata);
+        class.visit_annotation(
+            "Lkotlin/Metadata;",
+            vec![
+                ("mv", AnnotationValue::Ints(METADATA_VERSION.to_vec())),
+                ("k", AnnotationValue::Int(FILE_FACADE_KIND)),
+                ("xi", AnnotationValue::Int(FILE_FACADE_EXTRA_FLAGS)),
+                ("d1", AnnotationValue::Strings(d1)),
+                ("d2", AnnotationValue::Strings(d2)),
+            ],
+        );
+        class.visit_source(&options.source_file);
+        outputs.push(Output {
+            path: format!("{facade}.class"),
+            bytes: class.to_bytes(),
+        });
+    }
+    for (index, class) in file.classes.iter().enumerate() {
+        outputs.push(lower_class(&context, index, class, &options.source_file));
+    }
+    outputs.push(Output {
+        path: format!("META-INF/{}.kotlin_module", options.module_name),
+        bytes: serialize_module("", &[facade.as_str()]),
+    });
+    Ok(outputs)
+}
+
+/// Checks a member function. Its body sees the class instance as `this` in slot 0.
+fn check_member(
+    context: &Context,
+    class_index: usize,
+    function: &Function,
+) -> Result<(), CodegenError> {
+    let signature = context.classes[class_index]
+        .methods
+        .iter()
+        .find(|signature| signature.name == function.name)
+        .expect("every member has a signature");
+    let mut scope = Scope::with_base(&[], 1);
+    check_statements(context, &mut scope, signature, &function.body)?;
+    if signature.return_type != Ty::Unit && !always_returns(&function.body) {
+        return Err(unsupported(
+            function.end_line,
+            "a function body that does not end in return",
+        ));
+    }
+    Ok(())
+}
+
+/// Lowers a class with a no-argument constructor and its member functions.
+fn lower_class(context: &Context, index: usize, class: &Class, source_file: &str) -> Output {
+    let descriptor_of_this = format!("L{};", class.name);
+    let mut writer = ClassWriter::new(
         ACC_PUBLIC | ACC_FINAL | ACC_SUPER,
-        &facade,
+        &class.name,
         "java/lang/Object",
         JAVA_8_MAJOR_VERSION,
     );
-    for function in &file.functions {
-        lower_function(&mut class, &context, function);
-    }
-    if file.functions.iter().any(|f| f.name == "main") {
-        add_main_entry_point(&mut class, &facade);
+
+    let mut constructor = writer.method(ACC_PUBLIC, "<init>", "()V");
+    constructor.set_entry_locals(vec![VerificationType::Object(class.name.clone())]);
+    constructor.line(class.line);
+    constructor.load_reference(0);
+    constructor.invoke_special("java/lang/Object", "<init>", "()V");
+    constructor.return_void();
+    constructor.set_max_locals(1);
+    constructor.local_variable("this", &descriptor_of_this, 0);
+    let finished = constructor.finish();
+    writer.add_method(finished);
+
+    for function in &class.methods {
+        let signature = context.classes[index]
+            .methods
+            .iter()
+            .find(|signature| signature.name == function.name)
+            .expect("every member has a signature");
+        let descriptor = function_descriptor(&[], signature.return_type);
+        let mut method = writer.method(ACC_PUBLIC | ACC_FINAL, &function.name, &descriptor);
+        method.set_entry_locals(vec![VerificationType::Object(class.name.clone())]);
+        if signature.return_type == Ty::String {
+            method.method_annotation(NOT_NULL_ANNOTATION);
+        }
+        let mut scope = Scope::with_base(&[], 1);
+        lower_statements(&mut method, context, &mut scope, &function.body);
+        if !always_returns(&function.body) {
+            method.line(function.end_line);
+            method.return_void();
+        }
+        method.set_max_locals(u16::from(scope.max_slot));
+        method.local_variable("this", &descriptor_of_this, 0);
+        let finished = method.finish();
+        writer.add_method(finished);
     }
 
-    let metadata: Vec<FunctionSignature> =
-        context.functions.iter().map(metadata_signature).collect();
-    let (d1, d2) = encode_file_facade(&metadata);
-    class.visit_annotation(
+    let signatures: Vec<FunctionSignature> = context.classes[index]
+        .methods
+        .iter()
+        .map(metadata_signature)
+        .collect();
+    let (d1, d2) = encode_class(&class.name, &signatures);
+    writer.visit_annotation(
         "Lkotlin/Metadata;",
         vec![
             ("mv", AnnotationValue::Ints(METADATA_VERSION.to_vec())),
-            ("k", AnnotationValue::Int(FILE_FACADE_KIND)),
+            ("k", AnnotationValue::Int(CLASS_KIND)),
             ("xi", AnnotationValue::Int(FILE_FACADE_EXTRA_FLAGS)),
             ("d1", AnnotationValue::Strings(d1)),
             ("d2", AnnotationValue::Strings(d2)),
         ],
     );
-    class.visit_source(&options.source_file);
-
-    Ok(vec![
-        Output {
-            path: format!("{facade}.class"),
-            bytes: class.to_bytes(),
-        },
-        Output {
-            path: format!("META-INF/{}.kotlin_module", options.module_name),
-            bytes: serialize_module("", &[facade.as_str()]),
-        },
-    ])
+    writer.visit_source(source_file);
+    Output {
+        path: format!("{}.class", class.name),
+        bytes: writer.to_bytes(),
+    }
 }
-
 /// The JVM class of a file facade: the file name without `.kt`, capitalized, plus `Kt`.
 pub fn facade_class_name(source_file: &str) -> String {
     let stem = source_file.strip_suffix(".kt").unwrap_or(source_file);
@@ -383,6 +525,9 @@ fn check_statements(
                     check_println(context, scope, call, *line)?
                 }
                 Expr::Call(_) => {
+                    check_value(context, scope, expr, *line)?;
+                }
+                Expr::Member { .. } => {
                     check_value(context, scope, expr, *line)?;
                 }
                 _ => return Err(unsupported(*line, "expression statements other than calls")),
@@ -530,7 +675,7 @@ fn check_println(
     match call.args.as_slice() {
         [arg] => match check_value(context, scope, arg, line)? {
             Ty::String | Ty::NullableString | Ty::Int => Ok(()),
-            Ty::Unit => Err(unsupported(line, "printing a Unit value")),
+            Ty::Unit | Ty::Class(_) => Err(unsupported(line, "printing a value of this type")),
         },
         _ => Err(unsupported(line, "println with other than one argument")),
     }
@@ -595,35 +740,66 @@ fn check_value(
             Ty::String | Ty::NullableString => Ok(Ty::String),
             _ => Err(unsupported(*line, "`!!` on a value other than String")),
         },
+        Expr::Member {
+            receiver,
+            name,
+            args,
+            line,
+        } => {
+            let Ty::Class(index) = check_value(context, scope, receiver, *line)? else {
+                return Err(unsupported(
+                    *line,
+                    "member call on a value that is not a class instance",
+                ));
+            };
+            let method = context.classes[index]
+                .methods
+                .iter()
+                .find(|method| method.name == *name)
+                .ok_or_else(|| unsupported(*line, format!("member `{name}`")))?;
+            if !args.is_empty() {
+                return Err(unsupported(*line, "member functions with arguments"));
+            }
+            Ok(method.return_type)
+        }
         Expr::Call(call) => {
             if call.callee == "println" {
                 return Err(unsupported(call.line, "println used as a value"));
             }
-            let callee = context
+            if let Some(callee) = context
                 .functions
                 .iter()
                 .find(|signature| signature.name == call.callee)
-                .ok_or_else(|| unsupported(call.line, format!("call to `{}`", call.callee)))?;
-            if callee.parameters.len() != call.args.len() {
-                return Err(unsupported(
-                    call.line,
-                    format!(
-                        "call to `{}` with {} arguments",
-                        call.callee,
-                        call.args.len()
-                    ),
-                ));
-            }
-            for (arg, expected) in call.args.iter().zip(&callee.parameters) {
-                if !check_value(context, scope, arg, call.line)?.assignable_to(*expected) {
-                    return Err(unsupported(call.line, "argument of another type"));
+            {
+                if callee.parameters.len() != call.args.len() {
+                    return Err(unsupported(
+                        call.line,
+                        format!(
+                            "call to `{}` with {} arguments",
+                            call.callee,
+                            call.args.len()
+                        ),
+                    ));
                 }
+                for (arg, expected) in call.args.iter().zip(&callee.parameters) {
+                    if !check_value(context, scope, arg, call.line)?.assignable_to(*expected) {
+                        return Err(unsupported(call.line, "argument of another type"));
+                    }
+                }
+                return Ok(callee.return_type);
             }
-            Ok(callee.return_type)
+            match context
+                .classes
+                .iter()
+                .position(|class| class.name == call.callee)
+            {
+                Some(index) if call.args.is_empty() => Ok(Ty::Class(index)),
+                Some(_) => Err(unsupported(call.line, "constructor arguments")),
+                None => Err(unsupported(call.line, format!("call to `{}`", call.callee))),
+            }
         }
     }
 }
-
 /// Whether every path through `statements` ends in a `return`.
 fn always_returns(statements: &[Statement]) -> bool {
     match statements.last() {
@@ -754,7 +930,13 @@ fn lower_statement(
                 }
             }
         }
-        Statement::Expr { .. } => unreachable!("checked before lowering"),
+        Statement::Expr { expr, line } => {
+            method.line(*line);
+            let ty = push_value(method, context, scope, expr);
+            if ty != Ty::Unit {
+                method.pop();
+            }
+        }
         Statement::Return { value, line } => {
             method.line(*line);
             match value {
@@ -1067,6 +1249,10 @@ fn push_value(method: &mut MethodWriter<'_>, context: &Context, scope: &Scope, v
             method.push_int(*number);
             Ty::Int
         }
+        Expr::Null => {
+            method.push_null();
+            Ty::NullableString
+        }
         Expr::Name(name) => {
             let binding = scope.resolve(name).expect("checked before lowering");
             match binding.ty {
@@ -1087,10 +1273,6 @@ fn push_value(method: &mut MethodWriter<'_>, context: &Context, scope: &Scope, v
             method.int_op(int_op(*op));
             Ty::Int
         }
-        Expr::Null => {
-            method.push_null();
-            Ty::NullableString
-        }
         Expr::Elvis { left, right, .. } => {
             push_value(method, context, scope, left);
             let end = method.new_label();
@@ -1107,26 +1289,48 @@ fn push_value(method: &mut MethodWriter<'_>, context: &Context, scope: &Scope, v
             method.invoke_static(INTRINSICS, "checkNotNull", "(Ljava/lang/Object;)V");
             Ty::String
         }
-        Expr::Call(call) => {
-            let callee = signature_by_name(context, &call.callee);
-            for arg in &call.args {
-                push_value(method, context, scope, arg);
-            }
-            let descriptor = function_descriptor(&callee.parameters, callee.return_type);
-            method.invoke_static(&context.facade, &callee.name, &descriptor);
-            callee.return_type
+        Expr::Member { receiver, name, .. } => {
+            let Ty::Class(index) = push_value(method, context, scope, receiver) else {
+                unreachable!("checked before lowering")
+            };
+            let class = &context.classes[index];
+            let method_signature = class
+                .methods
+                .iter()
+                .find(|method_signature| method_signature.name == *name)
+                .expect("checked before lowering");
+            let descriptor = function_descriptor(&[], method_signature.return_type);
+            method.invoke_virtual(&class.name, name, &descriptor);
+            method_signature.return_type
         }
+        Expr::Call(call) => match context
+            .functions
+            .iter()
+            .find(|signature| signature.name == call.callee)
+        {
+            Some(callee) => {
+                for arg in &call.args {
+                    push_value(method, context, scope, arg);
+                }
+                let descriptor = function_descriptor(&callee.parameters, callee.return_type);
+                method.invoke_static(&context.facade, &callee.name, &descriptor);
+                callee.return_type
+            }
+            None => {
+                let index = context
+                    .classes
+                    .iter()
+                    .position(|class| class.name == call.callee)
+                    .expect("checked before lowering");
+                let name = &context.classes[index].name;
+                method.new_object(name);
+                method.dup();
+                method.invoke_special(name, "<init>", "()V");
+                Ty::Class(index)
+            }
+        },
     }
 }
-
-fn signature_by_name<'a>(context: &'a Context, name: &str) -> &'a Signature {
-    context
-        .functions
-        .iter()
-        .find(|signature| signature.name == name)
-        .expect("checked before lowering")
-}
-
 fn int_op(op: BinaryOp) -> IntOp {
     match op {
         BinaryOp::Add => IntOp::Add,

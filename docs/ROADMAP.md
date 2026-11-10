@@ -31,7 +31,10 @@ kotlinc (`javap -v -p`) is written down as the next thing to learn.
 | 6b | `String` locals, `for` over a name as the end (rotated loop), `break`, `continue` | `locals6b`, `continue6b` | done |
 | 6 | Local `val` / `var`, assignment, `Boolean`, `if` / `else` (statement and expression), `while`, `for` over ranges | `control` | |
 | 7 | `String` and `Int` returns, expression bodies, nullable parameters and types (`String?`), `null`, `?:`, `!!`, stack-carrying frames, method and parameter nullability annotations. Still open: Unit expression bodies | `returns7`, `nullable7` | done (except Unit expression bodies) |
-| 8 | Classes: primary constructors, properties with getters/setters, methods, inheritance, interfaces | `classes` | |
+| 8a | Classes with the default constructor and member functions without parameters; class metadata (`k=1`) | `class8a` | done |
+| 8b | Member functions with parameters, calls with arguments on instances | | next |
+| 8c | Primary constructors with parameters, `val` properties (fields, getters, `@NotNull` field annotations) | `tests/pending/class8` | |
+| 8d | `open` classes, inheritance, `override`, `super` calls | | |
 | 9 | Standard library calls resolved through kotlin-stdlib metadata (collections, `String` functions) | `stdlib` | |
 | 10 | Java interop: `.java` sources in the same compilation, JDK type resolution from the JDK class files | `java-interop` | |
 | 11 | Multiple files and packages, `-classpath`, `.kotlin_module` for every package | `packages` | |
@@ -41,4 +44,4 @@ kotlinc (`javap -v -p`) is written down as the next thing to learn.
 | 15 | A real project: compile one of the user's Kotlin+Java modules with byte-identical output | `project` | |
 | 16 | kotlinc's own source compiles with rmt and the output runs the kotlinc test suite | `self` | |
 
-Steps 1 to 6b are complete; step 7 is complete apart from Unit expression bodies. Step 8 (classes) is next.
+Steps 1 to 7 are complete apart from Unit expression bodies. Step 8 is in progress: 8a is done, 8b next.

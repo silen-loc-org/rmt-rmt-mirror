@@ -1,6 +1,6 @@
 use crate::ParseError;
 use crate::ast::{
-    BinaryOp, Call, CompareOp, Condition, Expr, File, Function, Parameter, Part, Statement,
+    BinaryOp, Call, Class, CompareOp, Condition, Expr, File, Function, Parameter, Part, Statement,
 };
 use crate::lexer::{Spanned, Token, tokenize};
 
@@ -10,10 +10,15 @@ pub fn parse(source: &str) -> Result<File, ParseError> {
         position: 0,
     };
     let mut functions = Vec::new();
+    let mut classes = Vec::new();
     while !parser.at_end() {
-        functions.push(parser.function()?);
+        if parser.peek().token == Token::Class {
+            classes.push(parser.class()?);
+        } else {
+            functions.push(parser.function()?);
+        }
     }
-    Ok(File { functions })
+    Ok(File { functions, classes })
 }
 
 struct Parser {
@@ -59,6 +64,32 @@ impl Parser {
             }
             _ => Err(self.error(format!("expected {what}"))),
         }
+    }
+
+    fn class(&mut self) -> Result<Class, ParseError> {
+        let start = self.advance();
+        let name = self.identifier("class name")?;
+        if self.peek().token == Token::LParen {
+            return Err(self.error("constructor parameters are not supported yet".to_owned()));
+        }
+        self.expect(Token::LBrace, "`{`")?;
+        let mut methods = Vec::new();
+        while self.peek().token != Token::RBrace {
+            if self.at_end() {
+                return Err(self.error("unexpected end of file, missing `}`".to_owned()));
+            }
+            if self.peek().token != Token::Fun {
+                return Err(self.error("expected a member function".to_owned()));
+            }
+            methods.push(self.function()?);
+        }
+        let end = self.advance();
+        Ok(Class {
+            name,
+            methods,
+            line: start.line,
+            end_line: end.line,
+        })
     }
 
     /// A type name, with `?` when it is nullable.
@@ -199,7 +230,7 @@ impl Parser {
             }
             _ => {
                 let expr = self.expression()?;
-                if !matches!(expr, Expr::Call(_)) {
+                if !matches!(expr, Expr::Call(_) | Expr::Member { .. }) {
                     return Err(ParseError {
                         line,
                         message: "only calls can be used as statements yet".to_owned(),
@@ -329,14 +360,30 @@ impl Parser {
     /// An atom followed by any number of `!!`.
     fn primary(&mut self) -> Result<Expr, ParseError> {
         let mut expr = self.atom()?;
-        while self.peek().token == Token::BangBang {
-            let line = self.advance().line;
-            expr = Expr::NotNull {
-                expr: Box::new(expr),
-                line,
-            };
+        loop {
+            match self.peek().token {
+                Token::Dot => {
+                    let line = self.advance().line;
+                    let name = self.identifier("member name")?;
+                    self.expect(Token::LParen, "`(`")?;
+                    let args = self.arguments()?;
+                    expr = Expr::Member {
+                        receiver: Box::new(expr),
+                        name,
+                        args,
+                        line,
+                    };
+                }
+                Token::BangBang => {
+                    let line = self.advance().line;
+                    expr = Expr::NotNull {
+                        expr: Box::new(expr),
+                        line,
+                    };
+                }
+                _ => return Ok(expr),
+            }
         }
-        Ok(expr)
     }
 
     fn atom(&mut self) -> Result<Expr, ParseError> {
@@ -373,6 +420,12 @@ impl Parser {
     }
 
     fn call_arguments(&mut self, callee: String, line: u32) -> Result<Expr, ParseError> {
+        let args = self.arguments()?;
+        Ok(Expr::Call(Call { callee, args, line }))
+    }
+
+    /// The arguments of a call, up to and including the closing parenthesis.
+    fn arguments(&mut self) -> Result<Vec<Expr>, ParseError> {
         let mut args = Vec::new();
         while self.peek().token != Token::RParen {
             args.push(self.expression()?);
@@ -383,7 +436,7 @@ impl Parser {
             }
         }
         self.expect(Token::RParen, "`)`")?;
-        Ok(Expr::Call(Call { callee, args, line }))
+        Ok(args)
     }
 }
 

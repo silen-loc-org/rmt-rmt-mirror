@@ -2,6 +2,18 @@
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct File {
     pub functions: Vec<Function>,
+    pub classes: Vec<Class>,
+}
+
+/// A class with no constructor parameters and member functions.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Class {
+    pub name: String,
+    pub methods: Vec<Function>,
+    /// Line of the `class` keyword.
+    pub line: u32,
+    /// Line of the closing brace.
+    pub end_line: u32,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -101,6 +113,13 @@ pub enum Expr {
     Name(String),
     /// The `null` literal.
     Null,
+    /// `receiver.name(args)`.
+    Member {
+        receiver: Box<Expr>,
+        name: String,
+        args: Vec<Expr>,
+        line: u32,
+    },
     /// `left ?: right`.
     Elvis {
         left: Box<Expr>,
