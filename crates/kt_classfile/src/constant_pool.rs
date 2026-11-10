@@ -206,7 +206,7 @@ fn indexed(tag: u8, indices: &[u16]) -> Vec<u8> {
 
 /// Modified UTF-8 as stored in class files: NUL is 0xC0 0x80 and supplementary characters are
 /// surrogate pairs, each encoded in three bytes.
-fn modified_utf8(value: &str) -> Vec<u8> {
+pub(crate) fn modified_utf8(value: &str) -> Vec<u8> {
     let mut out = Vec::with_capacity(value.len());
     for unit in value.encode_utf16() {
         match unit {

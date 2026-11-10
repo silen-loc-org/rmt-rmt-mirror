@@ -110,7 +110,8 @@ fn run(args: &[String]) -> Result<(), String> {
             .and_then(|name| name.to_str())
             .ok_or_else(|| format!("{}: file name is not UTF-8", source.display()))?
             .to_owned();
-        compiled.push(kt_codegen::SourceFile { name, file });
+        let lines = u32::try_from(text.matches('\n').count() + 1).expect("source too long");
+        compiled.push(kt_codegen::SourceFile { name, file, lines });
     }
     let options = kt_codegen::Options {
         module_name: parsed

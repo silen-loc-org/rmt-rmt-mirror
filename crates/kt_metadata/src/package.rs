@@ -19,6 +19,13 @@ const FIELD_TYPE_ARGUMENT: u32 = 2;
 const FIELD_ARGUMENT_TYPE: u32 = 2;
 const FIELD_TYPE_NULLABLE: u32 = 3;
 const FIELD_FUNCTION_FLAGS: u32 = 9;
+const FIELD_FUNCTION_VERSION_REQUIREMENT: u32 = 31;
+const FIELD_PACKAGE_VERSION_TABLE: u32 = 32;
+const FIELD_TABLE_REQUIREMENT: u32 = 1;
+const FIELD_REQUIREMENT_VERSION: u32 = 1;
+const FIELD_REQUIREMENT_KIND: u32 = 6;
+const INLINE_VERSION_REQUIREMENT: i32 = 6425;
+const INLINE_VERSION_KIND: i32 = 1;
 const FIELD_FUNCTION_TYPE_PARAMETER: u32 = 4;
 const FIELD_FUNCTION_JVM_SIGNATURE: u32 = 100;
 const FIELD_TYPE_PARAMETER_ID: u32 = 1;
@@ -59,6 +66,9 @@ pub struct FunctionSignature {
     /// The JVM descriptor of a generic function, which the metadata states because it cannot be
     /// derived from the types.
     pub jvm_descriptor: Option<String>,
+    /// Whether the function records the version requirement that kotlinc gives an inline function
+    /// with a function-typed parameter: entry 0 of the file's version requirement table.
+    pub version_requirement: bool,
     /// The flags of the function: its visibility, modality and kind, as the metadata encodes them.
     /// kotlinc leaves out the default, `DEFAULT_FLAGS`.
     pub flags: i32,
@@ -77,6 +87,18 @@ pub struct ValueParameter {
     pub arguments: Vec<String>,
     /// Whether the parameter declares a default value.
     pub declares_default: bool,
+}
+
+/// The version requirement table that kotlinc writes for inline functions with a function-typed
+/// parameter. Its one entry, version 6425 of kind 1, is what kotlinc 2.4.21 writes; the metadata
+/// does not derive it from the types.
+fn version_requirement_table() -> Message {
+    let mut requirement = Message::new();
+    requirement.int32(FIELD_REQUIREMENT_VERSION, INLINE_VERSION_REQUIREMENT);
+    requirement.int32(FIELD_REQUIREMENT_KIND, INLINE_VERSION_KIND);
+    let mut table = Message::new();
+    table.message(FIELD_TABLE_REQUIREMENT, requirement);
+    table
 }
 
 /// Encodes the `Package` message of a file facade. Returns the `d1` and `d2` strings of
@@ -167,12 +189,21 @@ pub fn encode_file_facade(functions: &[FunctionSignature]) -> (Vec<String>, Vec<
         if function.flags != DEFAULT_FLAGS {
             message.int32(FIELD_FUNCTION_FLAGS, function.flags);
         }
+        if function.version_requirement {
+            message.int32(FIELD_FUNCTION_VERSION_REQUIREMENT, 0);
+        }
         if let Some(index) = jvm_signature {
             let mut signature = Message::new();
             signature.int32(FIELD_JVM_METHOD_SIGNATURE_DESC, index);
             message.message(FIELD_FUNCTION_JVM_SIGNATURE, signature);
         }
         package.message(FIELD_PACKAGE_FUNCTION, message);
+    }
+    if functions
+        .iter()
+        .any(|function| function.version_requirement)
+    {
+        package.message(FIELD_PACKAGE_VERSION_TABLE, version_requirement_table());
     }
     let mut data = strings.serialize_records();
     data.extend(package.into_bytes());
@@ -192,6 +223,7 @@ mod tests {
             return_nullable: false,
             return_type_parameter: None,
             jvm_descriptor: None,
+            version_requirement: false,
             flags: DEFAULT_FLAGS,
         }
     }

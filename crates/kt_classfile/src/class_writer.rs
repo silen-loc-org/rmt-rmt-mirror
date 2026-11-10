@@ -1,4 +1,4 @@
-use crate::constant_pool::ConstantPool;
+use crate::constant_pool::{ConstantPool, modified_utf8};
 use crate::method::{Code, Frame, LocalEntry, Method, MethodWriter, VerificationType};
 
 const MAGIC: u32 = 0xCAFE_BABE;
@@ -54,7 +54,9 @@ pub struct ClassWriter {
     fields: Vec<Field>,
     methods: Vec<Method>,
     annotations: Vec<Annotation>,
+    invisible_annotations: Vec<Annotation>,
     source_file: Option<u16>,
+    source_debug: Option<String>,
 }
 
 impl ClassWriter {
@@ -71,7 +73,9 @@ impl ClassWriter {
             fields: Vec::new(),
             methods: Vec::new(),
             annotations: Vec::new(),
+            invisible_annotations: Vec::new(),
             source_file: None,
+            source_debug: None,
         }
     }
 
@@ -102,6 +106,22 @@ impl ClassWriter {
     }
 
     pub fn visit_annotation(&mut self, descriptor: &str, values: Vec<(&str, AnnotationValue)>) {
+        let annotation = self.annotation(descriptor, values);
+        self.annotations.push(annotation);
+    }
+
+    /// Declares an annotation that is kept in the class file but not visible at run time, which
+    /// kotlinc uses for `SourceDebugExtension`.
+    pub fn visit_invisible_annotation(
+        &mut self,
+        descriptor: &str,
+        values: Vec<(&str, AnnotationValue)>,
+    ) {
+        let annotation = self.annotation(descriptor, values);
+        self.invisible_annotations.push(annotation);
+    }
+
+    fn annotation(&mut self, descriptor: &str, values: Vec<(&str, AnnotationValue)>) -> Annotation {
         let descriptor = self.pool.utf8(descriptor);
         let mut pairs = Vec::with_capacity(values.len());
         for (name, value) in values {
@@ -109,7 +129,12 @@ impl ClassWriter {
             let element = self.element(value);
             pairs.push((name, element));
         }
-        self.annotations.push(Annotation { descriptor, pairs });
+        Annotation { descriptor, pairs }
+    }
+
+    /// Declares the `SourceDebugExtension` attribute, which holds the source map of inlined code.
+    pub fn visit_source_debug(&mut self, text: &str) {
+        self.source_debug = Some(text.to_owned());
     }
 
     pub fn visit_source(&mut self, file: &str) {
@@ -155,8 +180,14 @@ impl ClassWriter {
             });
         }
         let source_name = self.source_file.map(|_| self.pool.utf8("SourceFile"));
+        let debug_name = self
+            .source_debug
+            .as_ref()
+            .map(|_| self.pool.utf8("SourceDebugExtension"));
         let annotations_name =
             (!self.annotations.is_empty()).then(|| self.pool.utf8("RuntimeVisibleAnnotations"));
+        let invisible_name = (!self.invisible_annotations.is_empty())
+            .then(|| self.pool.utf8("RuntimeInvisibleAnnotations"));
         let bootstrap_name =
             (!self.pool.bootstrap_methods.is_empty()).then(|| self.pool.utf8("BootstrapMethods"));
 
@@ -179,14 +210,23 @@ impl ClassWriter {
         }
 
         let attribute_count = u16::from(source_name.is_some())
+            + u16::from(debug_name.is_some())
             + u16::from(annotations_name.is_some())
+            + u16::from(invisible_name.is_some())
             + u16::from(bootstrap_name.is_some());
         push_u16(&mut out, attribute_count);
         if let (Some(name), Some(file)) = (source_name, self.source_file) {
             push_attribute(&mut out, name, &file.to_be_bytes());
         }
+        if let (Some(name), Some(text)) = (debug_name, &self.source_debug) {
+            push_attribute(&mut out, name, &modified_utf8(text));
+        }
         if let Some(name) = annotations_name {
             let body = annotations_body(&self.annotations);
+            push_attribute(&mut out, name, &body);
+        }
+        if let Some(name) = invisible_name {
+            let body = annotations_body(&self.invisible_annotations);
             push_attribute(&mut out, name, &body);
         }
         if let Some(name) = bootstrap_name {

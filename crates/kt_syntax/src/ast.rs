@@ -54,6 +54,8 @@ pub struct Function {
     pub open: bool,
     /// Declared with `override`.
     pub overrides: bool,
+    /// Declared with `inline`, so that calls with a lambda literal are expanded in place.
+    pub inline: bool,
     pub parameters: Vec<Parameter>,
     pub return_type: Option<String>,
     pub body: Vec<Statement>,

@@ -53,6 +53,7 @@ struct Modifiers {
     open: bool,
     overrides: bool,
     data: bool,
+    inline: bool,
 }
 
 impl Parser {
@@ -147,7 +148,9 @@ impl Parser {
         let mut modifiers = Modifiers::default();
         loop {
             let name = match &self.peek().token {
-                Token::Ident(name) if matches!(name.as_str(), "open" | "override" | "data") => {
+                Token::Ident(name)
+                    if matches!(name.as_str(), "open" | "override" | "data" | "inline") =>
+                {
                     name.clone()
                 }
                 _ => return modifiers,
@@ -163,6 +166,7 @@ impl Parser {
             match name.as_str() {
                 "open" => modifiers.open = true,
                 "data" => modifiers.data = true,
+                "inline" => modifiers.inline = true,
                 _ => modifiers.overrides = true,
             }
         }
@@ -330,6 +334,7 @@ impl Parser {
                 type_params,
                 open: modifiers.open,
                 overrides: modifiers.overrides,
+                inline: modifiers.inline,
                 parameters,
                 return_type,
                 body: vec![Statement::Return {
@@ -347,6 +352,7 @@ impl Parser {
             type_params,
             open: modifiers.open,
             overrides: modifiers.overrides,
+            inline: modifiers.inline,
             parameters,
             return_type,
             body,

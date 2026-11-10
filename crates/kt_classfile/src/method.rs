@@ -33,6 +33,7 @@ const RETURN: u8 = 0xb1;
 const GETSTATIC: u8 = 0xb2;
 const PUTFIELD: u8 = 0xb5;
 const GETFIELD: u8 = 0xb4;
+const NOP: u8 = 0x00;
 const INVOKEVIRTUAL: u8 = 0xb6;
 const INVOKESPECIAL: u8 = 0xb7;
 const INVOKESTATIC: u8 = 0xb8;
@@ -197,6 +198,8 @@ pub struct MethodWriter<'a> {
     max_stack: usize,
     max_locals: u16,
     lines: Vec<(u16, u16)>,
+    /// Maps the lines given to `line` and `force_line` to output lines, for inlined code.
+    line_map: Option<(u32, u32)>,
     parameter_annotations: Vec<Vec<u16>>,
     annotations: Vec<u16>,
     /// The generic signature of the method, which the `Signature` attribute holds.
@@ -230,6 +233,7 @@ impl<'a> MethodWriter<'a> {
             max_stack: 0,
             max_locals: 0,
             lines: Vec::new(),
+            line_map: None,
             parameter_annotations: Vec::new(),
             annotations: Vec::new(),
             signature: None,
@@ -606,9 +610,26 @@ impl<'a> MethodWriter<'a> {
 
     /// Maps the following instructions to a source line. A line that is the same as the last one
     /// mapped is not repeated, as kotlinc does.
+    /// Maps the lines of inlined code: a line `l` becomes `output + (l - source)` for `(source, output)`.
+    /// Returns the previous map, to restore with another call.
+    pub fn set_line_map(&mut self, map: Option<(u32, u32)>) -> Option<(u32, u32)> {
+        std::mem::replace(&mut self.line_map, map)
+    }
+
+    fn mapped(&self, line: u32) -> u32 {
+        match self.line_map {
+            Some((source, output)) => output + line - source,
+            None => line,
+        }
+    }
+
+    pub fn nop(&mut self) {
+        self.emit(&[NOP]);
+    }
+
     pub fn line(&mut self, line: u32) {
         let pc = u16::try_from(self.code.len()).expect("method code exceeds 65535 bytes");
-        let line = u16::try_from(line).expect("line number exceeds 65535");
+        let line = u16::try_from(self.mapped(line)).expect("line number exceeds 65535");
         if self.lines.last().is_some_and(|&(_, last)| last == line) {
             return;
         }
@@ -619,7 +640,7 @@ impl<'a> MethodWriter<'a> {
     /// does before the implicit `Unit` return of a lambda.
     pub fn force_line(&mut self, line: u32) {
         let pc = u16::try_from(self.code.len()).expect("method code exceeds 65535 bytes");
-        let line = u16::try_from(line).expect("line number exceeds 65535");
+        let line = u16::try_from(self.mapped(line)).expect("line number exceeds 65535");
         match self.lines.last_mut() {
             Some(last) if last.0 == pc => last.1 = line,
             _ => self.lines.push((pc, line)),

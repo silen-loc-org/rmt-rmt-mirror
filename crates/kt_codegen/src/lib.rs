@@ -89,6 +89,8 @@ pub struct Options {
 pub struct SourceFile {
     pub name: String,
     pub file: File,
+    /// The number of lines of the source as the source map counts them: its newlines plus one.
+    pub lines: u32,
 }
 
 /// A generated file, relative to the output directory.
@@ -229,6 +231,7 @@ impl Ty {
 struct Lambdas {
     /// The name of the function being lowered.
     function: String,
+    /// The lambdas of the function being lowered, inlined ones included, numbered in order.
     next: u32,
     pending: Vec<PendingLambda>,
 }
@@ -242,10 +245,52 @@ struct PendingLambda {
     end_line: u32,
 }
 
+/// The source map of a facade. Lines of inlined code are numbered after the lines of the file, in
+/// ranges that the map records as `SmapRange`s.
+struct Smap {
+    /// The first output line that the next inlined range takes.
+    next: u32,
+    ranges: Vec<SmapRange>,
+}
+
+struct SmapRange {
+    /// The line of the inline call, which the debug stratum maps to the range.
+    call_line: u32,
+    /// The first line of the inlined function's body.
+    first_line: u32,
+    /// The number of lines of the range.
+    count: u32,
+    output: u32,
+}
+
+impl Smap {
+    fn new(lines: u32) -> Self {
+        Self {
+            next: lines + 1,
+            ranges: Vec::new(),
+        }
+    }
+
+    /// Adds a range for an inline call and returns its first output line.
+    fn add(&mut self, call_line: u32, first_line: u32, count: u32) -> u32 {
+        let output = self.next;
+        self.next += count;
+        self.ranges.push(SmapRange {
+            call_line,
+            first_line,
+            count,
+            output,
+        });
+        output
+    }
+}
+
 struct Context<'a> {
     files: Vec<FileInfo>,
     /// The lambdas created while lowering the functions of the facade.
     lambdas: RefCell<Lambdas>,
+    /// The source map of the facade being lowered.
+    smap: RefCell<Smap>,
     classes: Vec<ClassSignature>,
     /// The standard library, which calls that no file declares are resolved against.
     library: Option<&'a Library>,
@@ -267,6 +312,8 @@ struct FileInfo {
     facade: String,
     imports: Vec<Import>,
     functions: Vec<Signature>,
+    /// The functions declared `inline`, whose calls with a lambda literal are expanded in place.
+    inline_functions: Vec<Function>,
 }
 
 /// A data class needs properties of type `Int` or `String`, which the generated members support.
@@ -320,6 +367,8 @@ struct Signature {
     type_parameters: Vec<String>,
     /// Open or overriding, so that a subclass may override it. Such a member is not final.
     open: bool,
+    /// Declared `inline`, which the metadata records.
+    inline: bool,
     /// Generated for a data class. Its code comes from `lower_data_members`, and its metadata from
     /// `data_metadata`, so it is not lowered or described as a declared member.
     synthetic: bool,
@@ -346,6 +395,18 @@ struct Local {
 
 /// The slots and the visible names of the function being lowered. Slots are not reused, and a
 /// temporary takes the slot just above the locals declared so far.
+/// A lambda that an inline call substitutes for the function parameter of the same name. Its body
+/// runs in the scope of the call, where its names resolve.
+#[derive(Clone)]
+struct InlinedLambda {
+    name: String,
+    body: Vec<Statement>,
+    end_line: u32,
+    caller: Scope,
+    /// The name of the marker local of each invocation, such as `$i$a$-twice-MainKt$main$1`.
+    marker: String,
+}
+
 #[derive(Clone)]
 struct Scope {
     /// Index in `Context::files` of the file whose names are visible.
@@ -368,6 +429,8 @@ struct Scope {
     loop_depth: usize,
     /// Exit and continue labels of the loops enclosing the statement being lowered, innermost last.
     loop_exits: Vec<(Label, Label)>,
+    /// The lambdas that inline calls substitute for their parameters, innermost last.
+    inlined: Vec<InlinedLambda>,
 }
 
 impl Scope {
@@ -410,7 +473,12 @@ impl Scope {
             max_slot: next_slot,
             loop_depth: 0,
             loop_exits: Vec::new(),
+            inlined: Vec::new(),
         }
+    }
+
+    fn inlined_lambda(&self, name: &str) -> Option<&InlinedLambda> {
+        self.inlined.iter().rev().find(|lambda| lambda.name == name)
     }
 
     fn resolve(&self, name: &str) -> Option<Binding> {
@@ -452,6 +520,14 @@ impl Scope {
                 property: false,
             },
         });
+        slot
+    }
+
+    /// Allocates a slot that no other local uses, for a marker of inlined code.
+    fn temporary_slot(&mut self) -> u8 {
+        let slot = self.next_slot;
+        self.next_slot += 1;
+        self.max_slot = self.max_slot.max(self.next_slot);
         slot
     }
 
@@ -516,6 +592,13 @@ pub fn compile(
             facade,
             imports: source.file.imports.clone(),
             functions,
+            inline_functions: source
+                .file
+                .functions
+                .iter()
+                .filter(|function| function.inline)
+                .cloned()
+                .collect(),
         });
     }
 
@@ -592,6 +675,7 @@ pub fn compile(
         jdk,
         java: java.iter().map(|class| Rc::new(class.clone())).collect(),
         lambdas: RefCell::new(Lambdas::default()),
+        smap: RefCell::new(Smap::new(0)),
     };
 
     for (file_index, source) in sources.iter().enumerate() {
@@ -623,6 +707,7 @@ pub fn compile(
             JAVA_8_MAJOR_VERSION,
         );
         *context.lambdas.borrow_mut() = Lambdas::default();
+        *context.smap.borrow_mut() = Smap::new(source.lines);
         for function in &source.file.functions {
             lower_function(&mut class, &context, file_index, function);
         }
@@ -645,6 +730,15 @@ pub fn compile(
             ],
         );
         class.visit_source(&info.name);
+        let ranges = std::mem::take(&mut context.smap.borrow_mut().ranges);
+        if !ranges.is_empty() {
+            let text = smap_text(&info.name, &info.facade_name, source.lines, &ranges);
+            class.visit_invisible_annotation(
+                "Lkotlin/jvm/internal/SourceDebugExtension;",
+                vec![("value", AnnotationValue::Strings(vec![text.clone()]))],
+            );
+            class.visit_source_debug(&text);
+        }
         outputs.push(Output {
             path: format!("{}.class", info.facade),
             bytes: class.to_bytes(),
@@ -1235,6 +1329,7 @@ fn data_signatures(class: &Class) -> Result<Vec<Signature>, CodegenError> {
             type_parameters: Vec::new(),
             open: false,
             synthetic: true,
+            inline: false,
             parameter_names: Vec::new(),
             parameters: Vec::new(),
             return_type: property.ty,
@@ -1245,6 +1340,7 @@ fn data_signatures(class: &Class) -> Result<Vec<Signature>, CodegenError> {
         type_parameters: Vec::new(),
         open: true,
         synthetic: true,
+        inline: false,
         parameter_names: Vec::new(),
         parameters: Vec::new(),
         return_type: Ty::Int,
@@ -1254,6 +1350,7 @@ fn data_signatures(class: &Class) -> Result<Vec<Signature>, CodegenError> {
         type_parameters: Vec::new(),
         open: true,
         synthetic: true,
+        inline: false,
         parameter_names: Vec::new(),
         parameters: Vec::new(),
         return_type: Ty::String,
@@ -1275,6 +1372,7 @@ fn data_metadata(class_signature: &ClassSignature) -> Vec<FunctionSignature> {
             return_nullable: property.ty.is_nullable(),
             return_type_parameter: None,
             jvm_descriptor: None,
+            version_requirement: false,
             flags: member + OPERATOR_FUNCTION,
         });
     }
@@ -1297,6 +1395,7 @@ fn data_metadata(class_signature: &ClassSignature) -> Vec<FunctionSignature> {
         return_nullable: false,
         return_type_parameter: None,
         jvm_descriptor: None,
+        version_requirement: false,
         flags: member,
     });
     let overriding = member + OPEN_MODALITY + RETURN_VALUE_STATUS;
@@ -1315,6 +1414,7 @@ fn data_metadata(class_signature: &ClassSignature) -> Vec<FunctionSignature> {
         return_nullable: false,
         return_type_parameter: None,
         jvm_descriptor: None,
+        version_requirement: false,
         flags: overriding + OPERATOR_FUNCTION,
     });
     functions.push(FunctionSignature {
@@ -1325,6 +1425,7 @@ fn data_metadata(class_signature: &ClassSignature) -> Vec<FunctionSignature> {
         return_nullable: false,
         return_type_parameter: None,
         jvm_descriptor: None,
+        version_requirement: false,
         flags: overriding,
     });
     functions.push(FunctionSignature {
@@ -1335,6 +1436,7 @@ fn data_metadata(class_signature: &ClassSignature) -> Vec<FunctionSignature> {
         return_nullable: false,
         return_type_parameter: None,
         jvm_descriptor: None,
+        version_requirement: false,
         flags: overriding,
     });
     functions
@@ -1536,6 +1638,7 @@ fn signature_of(function: &Function) -> Result<Signature, CodegenError> {
         type_parameters: type_params.clone(),
         open: function.open || function.overrides,
         synthetic: false,
+        inline: function.inline,
         parameter_names,
         parameters,
         return_type,
@@ -1560,6 +1663,7 @@ fn constructor_signature(class: &Class) -> Result<Signature, CodegenError> {
         type_parameters: Vec::new(),
         open: false,
         synthetic: false,
+        inline: false,
         parameter_names: class.parameters.iter().map(|p| p.name.clone()).collect(),
         parameters,
         return_type: Ty::Unit,
@@ -1600,11 +1704,18 @@ fn metadata_signature(signature: &Signature) -> FunctionSignature {
         return_nullable: signature.return_type.is_nullable(),
         return_type_parameter: type_parameter_of(signature, signature.return_type),
         jvm_descriptor,
-        flags: if signature.open {
-            DEFAULT_FLAGS + OPEN_MODALITY
-        } else {
-            DEFAULT_FLAGS
-        },
+        version_requirement: signature.inline
+            && signature
+                .parameters
+                .iter()
+                .any(|ty| matches!(ty, Ty::Function0 | Ty::Function1Int)),
+        flags: DEFAULT_FLAGS
+            + if signature.open { OPEN_MODALITY } else { 0 }
+            + if signature.inline {
+                FUNCTION_FLAG_INLINE as i32
+            } else {
+                0
+            },
     }
 }
 
@@ -2002,6 +2113,88 @@ fn check_function_value_call(
     }
 }
 
+/// The function declared `inline` in the file with this name, if there is one.
+fn inline_function<'a>(context: &'a Context, file: usize, name: &str) -> Option<&'a Function> {
+    context.files[file]
+        .inline_functions
+        .iter()
+        .find(|function| function.name == name)
+}
+
+/// Checks an inline call. The function takes one `() -> Unit` parameter, and its body is calls that
+/// do not take lambdas, which may invoke the parameter.
+fn check_inline_call(
+    context: &Context,
+    scope: &Scope,
+    function: &Function,
+    call: &Call,
+) -> Result<Ty, CodegenError> {
+    let (body, end_line, line) = match call.args.as_slice() {
+        [
+            Expr::Lambda {
+                parameter: None,
+                body,
+                end_line,
+                line,
+            },
+        ] => (body, *end_line, *line),
+        _ => {
+            return Err(unsupported(
+                call.line,
+                "an inline call without a lambda argument",
+            ));
+        }
+    };
+    if function.parameters.len() != 1
+        || function.parameters[0].type_name != "() -> Unit"
+        || !matches!(function.return_type.as_deref(), None | Some("Unit"))
+    {
+        return Err(unsupported(
+            call.line,
+            "an inline function other than one taking () -> Unit",
+        ));
+    }
+    let calls_only = |statement: &Statement| {
+        matches!(
+            statement,
+            Statement::Expr { expr: Expr::Call(inner), .. }
+                if inner.args.iter().all(|arg| !matches!(arg, Expr::Lambda { .. }))
+        )
+    };
+    if function.body.is_empty() || !function.body.iter().all(calls_only) {
+        return Err(unsupported(
+            function.line,
+            "inline bodies other than calls without lambdas",
+        ));
+    }
+    check_lambda(context, scope, None, body, line)?;
+    let mut inner = Scope::new(scope.file, &[]);
+    inner.inlined.push(InlinedLambda {
+        name: function.parameters[0].name.clone(),
+        body: body.clone(),
+        end_line,
+        caller: scope.clone(),
+        marker: String::new(),
+    });
+    let unit = unit_signature();
+    check_statements(context, &mut inner, &unit, &function.body)?;
+    Ok(Ty::Unit)
+}
+
+/// The signature of a function that returns `Unit` and takes nothing, for checking a body.
+fn unit_signature() -> Signature {
+    Signature {
+        name: "body".to_owned(),
+        type_parameters: Vec::new(),
+        open: false,
+        inline: false,
+        synthetic: false,
+        parameter_names: Vec::new(),
+        parameters: Vec::new(),
+        return_type: Ty::Unit,
+    }
+}
+
 /// Checks a lambda literal. A lambda without a parameter is a `Function0`, whose body is calls. A
 /// lambda with one `Int` parameter is a `Function1Int`, whose body is one `Int` expression.
 fn check_lambda(
@@ -2032,6 +2225,7 @@ fn check_lambda(
             type_parameters: Vec::new(),
             open: false,
             synthetic: false,
+            inline: false,
             parameter_names: Vec::new(),
             parameters: Vec::new(),
             return_type: Ty::Unit,
@@ -2183,6 +2377,16 @@ fn check_value(
         Expr::Call(call) => {
             if call.callee == "println" {
                 return Err(unsupported(call.line, "println used as a value"));
+            }
+            if scope.inlined_lambda(&call.callee).is_some() {
+                return if call.args.is_empty() {
+                    Ok(Ty::Unit)
+                } else {
+                    Err(unsupported(call.line, "an inlined lambda with arguments"))
+                };
+            }
+            if let Some(function) = inline_function(context, scope.file, &call.callee) {
+                return check_inline_call(context, scope, function, call);
             }
             if let Some(function) = function_value(scope, &call.callee) {
                 return check_function_value_call(context, scope, function, call);
@@ -2586,10 +2790,21 @@ fn lower_function(class: &mut ClassWriter, context: &Context, file: usize, funct
     }
 
     let mut scope = Scope::new(file, &parameters);
+    let inline_marker = function.inline.then(|| {
+        let slot = scope.temporary_slot();
+        method.push_int(0);
+        method.store_int(slot);
+        let mark = method.scope_mark();
+        method.declare_local(&format!("$i$f${}", function.name), "I", u16::from(slot));
+        mark
+    });
     lower_statements(&mut method, context, &mut scope, &function.body);
     if !always_returns(&function.body) {
         method.line(function.end_line);
         method.return_void();
+    }
+    if let Some(mark) = inline_marker {
+        method.close_scope(mark);
     }
 
     method.set_max_locals(u16::from(scope.max_slot));
@@ -2678,6 +2893,130 @@ fn lambda_method_descriptor(parameter: &Option<String>) -> &'static str {
     }
 }
 
+/// Lowers an inline call as a statement. kotlinc expands the body of the function in place: a marker
+/// local named `$i$f$<function>` is set, the body's lines are numbered after the file's lines in the
+/// source map, and the parameter's invocations expand the lambda where the body calls it.
+fn lower_inline_call(
+    method: &mut MethodWriter<'_>,
+    context: &Context,
+    scope: &mut Scope,
+    call: &Call,
+    function: &Function,
+) {
+    let Some(Expr::Lambda { body, end_line, .. }) = call.args.first() else {
+        unreachable!("checked before lowering")
+    };
+    let first_line = match function.body.first() {
+        Some(Statement::Expr { line, .. }) => *line,
+        _ => unreachable!("checked before lowering"),
+    };
+    let marker_slot = scope.next_slot;
+    scope.next_slot += 1;
+    scope.max_slot = scope.max_slot.max(scope.next_slot);
+    method.push_int(0);
+    method.store_int(marker_slot);
+    let mark = method.scope_mark();
+    method.declare_local(
+        &format!("$i$f${}", function.name),
+        "I",
+        u16::from(marker_slot),
+    );
+    let (index, enclosing) = {
+        let mut lambdas = context.lambdas.borrow_mut();
+        lambdas.next += 1;
+        (lambdas.next, lambdas.function.clone())
+    };
+    let marker = format!(
+        "$i$a$-{}-{}${}${}",
+        function.name, context.files[scope.file].facade_name, enclosing, index
+    );
+    let count = function.end_line - first_line + 1;
+    let output = context.smap.borrow_mut().add(call.line, first_line, count);
+    let previous = method.set_line_map(Some((first_line, output)));
+    let mut inner = Scope::new(scope.file, &[]);
+    inner.next_slot = scope.next_slot;
+    inner.max_slot = scope.next_slot;
+    inner.inlined.push(InlinedLambda {
+        name: function.parameters[0].name.clone(),
+        body: body.clone(),
+        end_line: *end_line,
+        caller: scope.clone(),
+        marker,
+    });
+    lower_statements(method, context, &mut inner, &function.body);
+    method.force_line(function.end_line);
+    method.nop();
+    method.set_line_map(previous);
+    method.close_scope(mark);
+    scope.max_slot = scope.max_slot.max(inner.max_slot);
+    scope.next_slot = marker_slot;
+}
+
+/// Lowers one invocation of an inlined lambda: its marker local, its statements in the scope of the
+/// inline call, and the two `nop`s that close it. The statements keep their own lines, and the
+/// invocation's line is the mapped line of the body.
+fn lower_inlined_invocation(
+    method: &mut MethodWriter<'_>,
+    context: &Context,
+    scope: &mut Scope,
+    entry: &InlinedLambda,
+    line: u32,
+) {
+    let previous = method.set_line_map(None);
+    let slot = scope.next_slot;
+    scope.next_slot += 1;
+    scope.max_slot = scope.max_slot.max(scope.next_slot);
+    method.push_int(0);
+    method.store_int(slot);
+    let mark = method.scope_mark();
+    method.declare_local(&entry.marker, "I", u16::from(slot));
+    let mut caller = entry.caller.clone();
+    caller.next_slot = scope.next_slot;
+    caller.max_slot = scope.max_slot;
+    lower_statements(method, context, &mut caller, &entry.body);
+    method.force_line(entry.end_line);
+    method.nop();
+    method.close_scope(mark);
+    scope.max_slot = scope.max_slot.max(caller.max_slot);
+    method.set_line_map(previous);
+    method.force_line(line);
+    method.nop();
+    scope.next_slot = slot;
+}
+
+/// The `SourceDebugExtension` of a facade with inlined code: the file's lines, then the inlined
+/// ranges, which the debug stratum maps back to the call lines.
+fn smap_text(file: &str, facade: &str, lines: u32, ranges: &[SmapRange]) -> String {
+    let count = |count: u32| {
+        if count == 1 {
+            String::new()
+        } else {
+            format!(",{count}")
+        }
+    };
+    let mut out =
+        format!("SMAP\n{file}\nKotlin\n*S Kotlin\n*F\n+ 1 {file}\n{facade}\n*L\n1#1,{lines}:1\n");
+    for range in ranges {
+        out.push_str(&format!(
+            "{}#1{}:{}\n",
+            range.first_line,
+            count(range.count),
+            range.output
+        ));
+    }
+    out.push_str(&format!("*S KotlinDebug\n*F\n+ 1 {file}\n{facade}\n*L\n"));
+    for range in ranges {
+        out.push_str(&format!(
+            "{}#1:{}{}\n",
+            range.call_line,
+            range.output,
+            count(range.count)
+        ));
+    }
+    out.push_str("*E\n");
+    out
+}
+
 fn lower_statements(
     method: &mut MethodWriter<'_>,
     context: &Context,
@@ -2718,9 +3057,15 @@ fn lower_statement(
                 lower_println(method, context, scope, &call.args[0], *line);
             } else {
                 method.line(*line);
-                let ty = push_value(method, context, scope, &Expr::Call(call.clone()));
-                if ty != Ty::Unit {
-                    method.pop();
+                if let Some(entry) = scope.inlined_lambda(&call.callee).cloned() {
+                    lower_inlined_invocation(method, context, scope, &entry, *line);
+                } else if let Some(function) = inline_function(context, scope.file, &call.callee) {
+                    lower_inline_call(method, context, scope, call, function);
+                } else {
+                    let ty = push_value(method, context, scope, &Expr::Call(call.clone()));
+                    if ty != Ty::Unit {
+                        method.pop();
+                    }
                 }
             }
         }
