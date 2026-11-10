@@ -65,6 +65,16 @@ javac -version
 gradle --version | head -n 3
 '''
 
+[tasks.bench]
+description = "Time kotlinc and rmt on the same input, tests/fixtures/bench (step 14)"
+depends = ["build"]
+run = """
+mkdir -p target/bench
+hyperfine --warmup 1 --min-runs 5 \
+  'kotlinc tests/fixtures/bench/main.kt -d target/bench/kotlinc-out' \
+  'target/release/rmt tests/fixtures/bench/main.kt -d target/bench/rmt-out'
+"""
+
 [tasks.bench-startup]
 description = "Compare JVM kotlinc startup against the rmt binary on a trivial file"
 depends = ["build"]
