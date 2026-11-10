@@ -15,6 +15,8 @@ const FIELD_FUNCTION_VALUE_PARAMETER: u32 = 6;
 const FIELD_VALUE_PARAMETER_NAME: u32 = 2;
 const FIELD_VALUE_PARAMETER_TYPE: u32 = 3;
 const FIELD_TYPE_CLASS_NAME: u32 = 6;
+const FIELD_TYPE_ARGUMENT: u32 = 2;
+const FIELD_ARGUMENT_TYPE: u32 = 2;
 const FIELD_TYPE_NULLABLE: u32 = 3;
 const FIELD_FUNCTION_FLAGS: u32 = 9;
 const FIELD_FUNCTION_TYPE_PARAMETER: u32 = 4;
@@ -70,6 +72,9 @@ pub struct ValueParameter {
     pub nullable: bool,
     /// The type parameter that the parameter's type is, if it is one.
     pub type_parameter: Option<String>,
+    /// The JVM internal names of the type arguments of the parameter's type, such as `kotlin/Unit`
+    /// in `() -> Unit`.
+    pub arguments: Vec<String>,
     /// Whether the parameter declares a default value.
     pub declares_default: bool,
 }
@@ -127,6 +132,14 @@ pub fn encode_file_facade(functions: &[FunctionSignature]) -> (Vec<String>, Vec<
                 None => {
                     if parameter.nullable {
                         parameter_type.int32(FIELD_TYPE_NULLABLE, 1);
+                    }
+                    for argument in &parameter.arguments {
+                        let mut argument_type = Message::new();
+                        argument_type
+                            .int32(FIELD_TYPE_CLASS_NAME, strings.class_name_index(argument));
+                        let mut type_argument = Message::new();
+                        type_argument.message(FIELD_ARGUMENT_TYPE, argument_type);
+                        parameter_type.message(FIELD_TYPE_ARGUMENT, type_argument);
                     }
                     parameter_type.int32(
                         FIELD_TYPE_CLASS_NAME,

@@ -6,7 +6,11 @@ const TAG_CLASS: u8 = 7;
 const TAG_STRING: u8 = 8;
 const TAG_FIELD_REF: u8 = 9;
 const TAG_METHOD_REF: u8 = 10;
+const TAG_INTERFACE_METHOD_REF: u8 = 11;
 const TAG_NAME_AND_TYPE: u8 = 12;
+const TAG_METHOD_HANDLE: u8 = 15;
+const TAG_METHOD_TYPE: u8 = 16;
+const TAG_INVOKE_DYNAMIC: u8 = 18;
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 enum Key {
@@ -17,6 +21,31 @@ enum Key {
     NameAndType(u16, u16),
     FieldRef(u16, u16),
     MethodRef(u16, u16),
+    InterfaceMethodRef(u16, u16),
+    MethodHandle(u8, u16),
+    MethodType(u16),
+    InvokeDynamic(u16, u16),
+}
+
+/// A constant that a bootstrap method takes as an argument.
+pub enum BootstrapArgument<'a> {
+    MethodType(&'a str),
+    MethodHandle {
+        kind: u8,
+        owner: &'a str,
+        name: &'a str,
+        descriptor: &'a str,
+    },
+}
+
+/// A bootstrap method of an `invokedynamic` call: the method that links the call site, and the
+/// constants it takes.
+pub struct Bootstrap<'a> {
+    pub kind: u8,
+    pub owner: &'a str,
+    pub name: &'a str,
+    pub descriptor: &'a str,
+    pub arguments: Vec<BootstrapArgument<'a>>,
 }
 
 /// Constant pool entries get their index the first time they are requested. Requesting an entry
@@ -25,6 +54,9 @@ enum Key {
 pub struct ConstantPool {
     entries: Vec<Vec<u8>>,
     indices: HashMap<Key, u16>,
+    /// The bootstrap methods, each with its method handle and arguments, in the order of the
+    /// `BootstrapMethods` attribute.
+    pub(crate) bootstrap_methods: Vec<(u16, Vec<u16>)>,
 }
 
 impl ConstantPool {
@@ -78,6 +110,70 @@ impl ConstantPool {
         let name_and_type = self.name_and_type(name, descriptor);
         self.add(Key::MethodRef(class, name_and_type), || {
             indexed(TAG_METHOD_REF, &[class, name_and_type])
+        })
+    }
+
+    pub fn interface_method_ref(&mut self, owner: &str, name: &str, descriptor: &str) -> u16 {
+        let class = self.class(owner);
+        let name_and_type = self.name_and_type(name, descriptor);
+        self.add(Key::InterfaceMethodRef(class, name_and_type), || {
+            indexed(TAG_INTERFACE_METHOD_REF, &[class, name_and_type])
+        })
+    }
+
+    pub fn method_handle(&mut self, kind: u8, reference: u16) -> u16 {
+        self.add(Key::MethodHandle(kind, reference), || {
+            let mut entry = vec![TAG_METHOD_HANDLE, kind];
+            entry.extend_from_slice(&reference.to_be_bytes());
+            entry
+        })
+    }
+
+    pub fn method_type(&mut self, descriptor: &str) -> u16 {
+        let descriptor = self.utf8(descriptor);
+        self.add(Key::MethodType(descriptor), || {
+            indexed(TAG_METHOD_TYPE, &[descriptor])
+        })
+    }
+
+    /// Returns the index of the bootstrap method, adding it if needed. Its arguments are added
+    /// first, then its method handle, as ASM does.
+    pub fn bootstrap_method(&mut self, bootstrap: &Bootstrap) -> u16 {
+        let arguments: Vec<u16> = bootstrap
+            .arguments
+            .iter()
+            .map(|argument| match argument {
+                BootstrapArgument::MethodType(descriptor) => self.method_type(descriptor),
+                BootstrapArgument::MethodHandle {
+                    kind,
+                    owner,
+                    name,
+                    descriptor,
+                } => {
+                    let reference = self.method_ref(owner, name, descriptor);
+                    self.method_handle(*kind, reference)
+                }
+            })
+            .collect();
+        let reference = self.method_ref(bootstrap.owner, bootstrap.name, bootstrap.descriptor);
+        let handle = self.method_handle(bootstrap.kind, reference);
+        match self
+            .bootstrap_methods
+            .iter()
+            .position(|(known, known_arguments)| *known == handle && *known_arguments == arguments)
+        {
+            Some(index) => index as u16,
+            None => {
+                self.bootstrap_methods.push((handle, arguments));
+                (self.bootstrap_methods.len() - 1) as u16
+            }
+        }
+    }
+
+    pub fn invoke_dynamic(&mut self, bootstrap: u16, name: &str, descriptor: &str) -> u16 {
+        let name_and_type = self.name_and_type(name, descriptor);
+        self.add(Key::InvokeDynamic(bootstrap, name_and_type), || {
+            indexed(TAG_INVOKE_DYNAMIC, &[bootstrap, name_and_type])
         })
     }
 

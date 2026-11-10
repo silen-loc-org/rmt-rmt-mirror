@@ -7,5 +7,6 @@ mod method;
 mod reader;
 
 pub use class_writer::{AnnotationValue, ClassWriter};
+pub use constant_pool::{Bootstrap, BootstrapArgument};
 pub use method::{IntCompare, IntOp, Label, Method, MethodWriter, VerificationType};
 pub use reader::{ClassInfo, KotlinMetadata, MethodInfo, read_class, read_kotlin_metadata};

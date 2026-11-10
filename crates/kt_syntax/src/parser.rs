@@ -253,8 +253,15 @@ impl Parser {
         Ok(parameters)
     }
 
-    /// A type name, with `?` when it is nullable.
+    /// A type name, with `?` when it is nullable. A function type `() -> R` is named by its text.
     fn type_name(&mut self, what: &str) -> Result<String, ParseError> {
+        if self.peek().token == Token::LParen {
+            self.advance();
+            self.expect(Token::RParen, "`)`")?;
+            self.expect(Token::Arrow, "`->`")?;
+            let result = self.identifier("the result type of a function type")?;
+            return Ok(format!("() -> {result}"));
+        }
         let mut name = self.identifier(what)?;
         if self.peek().token == Token::Question {
             self.advance();
@@ -702,6 +709,14 @@ impl Parser {
                     self.advance();
                     return self.call_arguments(name, line);
                 }
+                if self.peek().token == Token::LBrace {
+                    let lambda = self.lambda()?;
+                    return Ok(Expr::Call(Call {
+                        callee: name,
+                        args: vec![lambda],
+                        line,
+                    }));
+                }
                 Ok(Expr::Name(name))
             }
             _ => Err(self.error("unsupported expression".to_owned())),
@@ -709,8 +724,22 @@ impl Parser {
     }
 
     fn call_arguments(&mut self, callee: String, line: u32) -> Result<Expr, ParseError> {
-        let args = self.arguments()?;
+        let mut args = self.arguments()?;
+        if self.peek().token == Token::LBrace {
+            args.push(self.lambda()?);
+        }
         Ok(Expr::Call(Call { callee, args, line }))
+    }
+
+    /// A lambda literal, which starts at its `{`.
+    fn lambda(&mut self) -> Result<Expr, ParseError> {
+        let line = self.peek().line;
+        let (body, end_line) = self.block()?;
+        Ok(Expr::Lambda {
+            body,
+            line,
+            end_line,
+        })
     }
 
     /// The arguments of a call, up to and including the closing parenthesis.

@@ -1,5 +1,5 @@
 use crate::class_writer::stack_map_body;
-use crate::constant_pool::ConstantPool;
+use crate::constant_pool::{Bootstrap, ConstantPool};
 
 const ACONST_NULL: u8 = 0x01;
 const LDC: u8 = 0x12;
@@ -36,6 +36,8 @@ const GETFIELD: u8 = 0xb4;
 const INVOKEVIRTUAL: u8 = 0xb6;
 const INVOKESPECIAL: u8 = 0xb7;
 const INVOKESTATIC: u8 = 0xb8;
+const INVOKEINTERFACE: u8 = 0xb9;
+const INVOKEDYNAMIC: u8 = 0xba;
 const NEW: u8 = 0xbb;
 const CHECKCAST: u8 = 0xc0;
 const INSTANCEOF: u8 = 0xc1;
@@ -330,6 +332,26 @@ impl<'a> MethodWriter<'a> {
         self.push_return(descriptor);
     }
 
+    pub fn invoke_interface(&mut self, owner: &str, name: &str, descriptor: &str) {
+        let index = self.pool.interface_method_ref(owner, name, descriptor);
+        let count = u8::try_from(argument_count(descriptor) + 1).expect("too many arguments");
+        let [high, low] = index.to_be_bytes();
+        self.emit(&[INVOKEINTERFACE, high, low, count, 0]);
+        self.drop_values(argument_count(descriptor) + 1);
+        self.push_return(descriptor);
+    }
+
+    /// Calls the call site that `bootstrap` links for `name` with `descriptor`. The call site
+    /// takes its operands from the stack, which this call does not use.
+    pub fn invoke_dynamic(&mut self, name: &str, descriptor: &str, bootstrap: &Bootstrap) {
+        let bootstrap = self.pool.bootstrap_method(bootstrap);
+        let index = self.pool.invoke_dynamic(bootstrap, name, descriptor);
+        let [high, low] = index.to_be_bytes();
+        self.emit(&[INVOKEDYNAMIC, high, low, 0, 0]);
+        self.drop_values(argument_count(descriptor));
+        self.push_return(descriptor);
+    }
+
     pub fn return_void(&mut self) {
         self.emit(&[RETURN]);
         self.state = None;
@@ -591,6 +613,17 @@ impl<'a> MethodWriter<'a> {
             return;
         }
         self.lines.push((pc, line));
+    }
+
+    /// Marks `line` at the current position even when the line before it is the same, as kotlinc
+    /// does before the implicit `Unit` return of a lambda.
+    pub fn force_line(&mut self, line: u32) {
+        let pc = u16::try_from(self.code.len()).expect("method code exceeds 65535 bytes");
+        let line = u16::try_from(line).expect("line number exceeds 65535");
+        match self.lines.last_mut() {
+            Some(last) if last.0 == pc => last.1 = line,
+            _ => self.lines.push((pc, line)),
+        }
     }
 
     pub fn set_max_locals(&mut self, count: u16) {

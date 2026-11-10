@@ -1,14 +1,15 @@
 //! Lowers the parsed Kotlin AST to the JVM class file and metadata that kotlinc 2.4.21 writes for a
 //! file facade.
 
+use std::cell::RefCell;
 use std::fmt;
 
 use std::collections::HashSet;
 use std::rc::Rc;
 
 use kt_classfile::{
-    AnnotationValue, ClassInfo, ClassWriter, IntCompare, IntOp, Label, MethodWriter,
-    VerificationType,
+    AnnotationValue, Bootstrap, BootstrapArgument, ClassInfo, ClassWriter, IntCompare, IntOp,
+    Label, MethodWriter, VerificationType,
 };
 use kt_library::{Jdk, Library};
 use kt_metadata::{
@@ -58,6 +59,16 @@ const DEFAULT_IMPORTS: &[&str] = &[
     "kotlin/text",
 ];
 const STRING_DESCRIPTOR: &str = "Ljava/lang/String;";
+const FUNCTION0_CLASS: &str = "kotlin/jvm/functions/Function0";
+const FUNCTION0_DESCRIPTOR: &str = "Lkotlin/jvm/functions/Function0;";
+const FUNCTION0_SIGNATURE: &str = "Lkotlin/jvm/functions/Function0<Lkotlin/Unit;>;";
+const FUNCTION0_INVOKE_DESCRIPTOR: &str = "()Ljava/lang/Object;";
+const UNIT_CLASS: &str = "kotlin/Unit";
+const UNIT_DESCRIPTOR: &str = "Lkotlin/Unit;";
+const LAMBDA_METHOD_DESCRIPTOR: &str = "()Lkotlin/Unit;";
+const LAMBDA_METAFACTORY: &str = "java/lang/invoke/LambdaMetafactory";
+const METAFACTORY_DESCRIPTOR: &str = "(Ljava/lang/invoke/MethodHandles$Lookup;Ljava/lang/String;Ljava/lang/invoke/MethodType;Ljava/lang/invoke/MethodType;Ljava/lang/invoke/MethodHandle;Ljava/lang/invoke/MethodType;)Ljava/lang/invoke/CallSite;";
+const REF_INVOKE_STATIC: u8 = 6;
 const PRINT_STREAM: &str = "java/io/PrintStream";
 const SYSTEM_OUT: (&str, &str, &str) = ("java/lang/System", "out", "Ljava/io/PrintStream;");
 
@@ -112,6 +123,8 @@ enum Ty {
     /// The result of a generic call whose type argument is a reference. It is erased to `Object`,
     /// so the only use kotlinc makes of it without a cast, printing, is the only use allowed.
     Erased,
+    /// A function of no parameters that returns `Unit`, `() -> Unit`, which is a `Function0`.
+    Function0,
 }
 
 impl Ty {
@@ -123,6 +136,7 @@ impl Ty {
             "CharSequence" => Some(Ty::CharSequence),
             "String" => Some(Ty::String),
             "String?" => Some(Ty::NullableString),
+            "() -> Unit" => Some(Ty::Function0),
             _ => None,
         }
     }
@@ -134,6 +148,7 @@ impl Ty {
             Ty::Boolean => "Z",
             Ty::CharSequence => "Ljava/lang/CharSequence;",
             Ty::String | Ty::NullableString => STRING_DESCRIPTOR,
+            Ty::Function0 => FUNCTION0_DESCRIPTOR,
             Ty::Generic(_) | Ty::Erased => OBJECT_DESCRIPTOR,
             Ty::Class(_) => unreachable!("class types never reach a descriptor"),
         }
@@ -144,6 +159,7 @@ impl Ty {
         match self {
             Ty::String | Ty::NullableString => STRING_CLASS,
             Ty::CharSequence => CHAR_SEQUENCE_CLASS,
+            Ty::Function0 => FUNCTION0_CLASS,
             Ty::Generic(_) | Ty::Erased => OBJECT_CLASS,
             _ => unreachable!("only references are stored as a reference class"),
         }
@@ -157,6 +173,7 @@ impl Ty {
             Ty::Boolean => "kotlin/Boolean",
             Ty::CharSequence => "kotlin/CharSequence",
             Ty::String | Ty::NullableString => "kotlin/String",
+            Ty::Function0 => "kotlin/Function0",
             Ty::Generic(_) | Ty::Erased => "kotlin/Any",
             Ty::Class(_) => unreachable!("class types never reach the metadata of a signature"),
         }
@@ -173,6 +190,7 @@ impl Ty {
             Ty::CharSequence => VerificationType::Object(CHAR_SEQUENCE_CLASS.to_owned()),
             Ty::String | Ty::NullableString => VerificationType::Object(STRING_CLASS.to_owned()),
             Ty::Unit => VerificationType::Top,
+            Ty::Function0 => VerificationType::Object(FUNCTION0_CLASS.to_owned()),
             Ty::Generic(_) | Ty::Erased => VerificationType::Object(OBJECT_CLASS.to_owned()),
             Ty::Class(_) => unreachable!("class types are not parameters"),
         }
@@ -191,8 +209,27 @@ impl Ty {
 }
 
 /// Everything lowering needs to know about the file's functions.
+/// The lambdas of the facade being lowered. Each becomes a method of the facade after the functions,
+/// named after the function that holds it and numbered within that function.
+#[derive(Default)]
+struct Lambdas {
+    /// The name of the function being lowered.
+    function: String,
+    next: u32,
+    pending: Vec<PendingLambda>,
+}
+
+struct PendingLambda {
+    name: String,
+    file: usize,
+    body: Vec<Statement>,
+    end_line: u32,
+}
+
 struct Context<'a> {
     files: Vec<FileInfo>,
+    /// The lambdas created while lowering the functions of the facade.
+    lambdas: RefCell<Lambdas>,
     classes: Vec<ClassSignature>,
     /// The standard library, which calls that no file declares are resolved against.
     library: Option<&'a Library>,
@@ -482,6 +519,13 @@ pub fn compile(
             if !method.type_params.is_empty() {
                 return Err(unsupported(method.line, "generic member functions"));
             }
+            if method
+                .parameters
+                .iter()
+                .any(|p| p.type_name.starts_with("() ->"))
+            {
+                return Err(unsupported(method.line, "function types in a class"));
+            }
             methods.push(signature_of(method)?);
         }
         if class.data {
@@ -531,6 +575,7 @@ pub fn compile(
         library,
         jdk,
         java: java.iter().map(|class| Rc::new(class.clone())).collect(),
+        lambdas: RefCell::new(Lambdas::default()),
     };
 
     for (file_index, source) in sources.iter().enumerate() {
@@ -561,12 +606,14 @@ pub fn compile(
             "java/lang/Object",
             JAVA_8_MAJOR_VERSION,
         );
+        *context.lambdas.borrow_mut() = Lambdas::default();
         for function in &source.file.functions {
             lower_function(&mut class, &context, file_index, function);
         }
         if source.file.functions.iter().any(|f| f.name == "main") {
             add_main_entry_point(&mut class, &info.facade);
         }
+        lower_pending_lambdas(&mut class, &context);
 
         let metadata: Vec<FunctionSignature> =
             info.functions.iter().map(metadata_signature).collect();
@@ -775,7 +822,7 @@ fn lower_constructor(
     method.reserve_parameters(parameters.len());
     for (index, (_, ty)) in parameters.iter().enumerate() {
         match ty {
-            Ty::String => method.parameter_annotation(index, NOT_NULL_ANNOTATION),
+            Ty::String | Ty::Function0 => method.parameter_annotation(index, NOT_NULL_ANNOTATION),
             Ty::NullableString => method.parameter_annotation(index, NULLABLE_ANNOTATION),
             _ => {}
         }
@@ -1224,6 +1271,7 @@ fn data_metadata(class_signature: &ClassSignature) -> Vec<FunctionSignature> {
                 class_name: property.ty.metadata_class().to_owned(),
                 nullable: property.ty.is_nullable(),
                 type_parameter: None,
+                arguments: Vec::new(),
                 declares_default: true,
             })
             .collect(),
@@ -1242,6 +1290,7 @@ fn data_metadata(class_signature: &ClassSignature) -> Vec<FunctionSignature> {
             class_name: "kotlin/Any".to_owned(),
             nullable: true,
             type_parameter: None,
+            arguments: Vec::new(),
             declares_default: false,
         }],
         return_type: "kotlin/Boolean".to_owned(),
@@ -1337,7 +1386,7 @@ fn lower_member(
     method.reserve_parameters(parameters.len());
     for (index, (_, ty)) in parameters.iter().enumerate() {
         match ty {
-            Ty::String => method.parameter_annotation(index, NOT_NULL_ANNOTATION),
+            Ty::String | Ty::Function0 => method.parameter_annotation(index, NOT_NULL_ANNOTATION),
             Ty::NullableString => method.parameter_annotation(index, NULLABLE_ANNOTATION),
             _ => {}
         }
@@ -1454,6 +1503,9 @@ fn signature_of(function: &Function) -> Result<Signature, CodegenError> {
             None => return Err(unsupported(function.line, format!("return type `{name}`"))),
         },
     };
+    if return_type == Ty::Function0 {
+        return Err(unsupported(function.line, "function types as return types"));
+    }
     let mut parameters = Vec::with_capacity(function.parameters.len());
     let parameter_names = function.parameters.iter().map(|p| p.name.clone()).collect();
     for parameter in &function.parameters {
@@ -1472,6 +1524,13 @@ fn signature_of(function: &Function) -> Result<Signature, CodegenError> {
 
 /// The primary constructor of a class, which returns nothing.
 fn constructor_signature(class: &Class) -> Result<Signature, CodegenError> {
+    if class
+        .parameters
+        .iter()
+        .any(|p| p.type_name.starts_with("() ->"))
+    {
+        return Err(unsupported(class.line, "function types in a class"));
+    }
     let mut parameters = Vec::with_capacity(class.parameters.len());
     for parameter in &class.parameters {
         parameters.push(parameter_type(parameter, &[])?);
@@ -1537,6 +1596,14 @@ fn type_parameter_of(signature: &Signature, ty: Ty) -> Option<String> {
     }
 }
 
+/// The type arguments that the metadata writes for a type: `kotlin/Unit` for `() -> Unit`.
+fn type_arguments_of(ty: Ty) -> Vec<String> {
+    match ty {
+        Ty::Function0 => vec![UNIT_CLASS.to_owned()],
+        _ => Vec::new(),
+    }
+}
+
 fn value_parameters(signature: &Signature) -> Vec<ValueParameter> {
     signature
         .parameters
@@ -1547,18 +1614,30 @@ fn value_parameters(signature: &Signature) -> Vec<ValueParameter> {
             class_name: ty.metadata_class().to_owned(),
             nullable: ty.is_nullable(),
             type_parameter: type_parameter_of(signature, *ty),
+            arguments: type_arguments_of(*ty),
             declares_default: false,
         })
         .collect()
 }
 
-/// The generic signature of a function with type parameters, such as `<T:Ljava/lang/Object;>(TT;)TT;`.
+/// Whether a function needs a `Signature` attribute: it has type parameters, or a parameter whose
+/// type has type arguments.
+fn needs_signature(signature: &Signature) -> bool {
+    !signature.type_parameters.is_empty() || signature.parameters.contains(&Ty::Function0)
+}
+
+/// The generic signature of a function, such as `<T:Ljava/lang/Object;>(TT;)TT;`. The type
+/// parameters are declared only when there are any.
 fn generic_signature(signature: &Signature) -> String {
-    let mut out = String::from("<");
-    for name in &signature.type_parameters {
-        out.push_str(&format!("{name}:{OBJECT_DESCRIPTOR}"));
+    let mut out = String::new();
+    if !signature.type_parameters.is_empty() {
+        out.push('<');
+        for name in &signature.type_parameters {
+            out.push_str(&format!("{name}:{OBJECT_DESCRIPTOR}"));
+        }
+        out.push('>');
     }
-    out.push_str(">(");
+    out.push('(');
     for ty in &signature.parameters {
         out.push_str(&type_signature(signature, *ty));
     }
@@ -1570,6 +1649,7 @@ fn generic_signature(signature: &Signature) -> String {
 fn type_signature(signature: &Signature, ty: Ty) -> String {
     match ty {
         Ty::Generic(index) => format!("T{};", signature.type_parameters[index]),
+        Ty::Function0 => FUNCTION0_SIGNATURE.to_owned(),
         other => other.descriptor().to_owned(),
     }
 }
@@ -1721,6 +1801,9 @@ fn check_statements(
                 if ty == Ty::Erased {
                     return Err(unsupported(*line, "a local bound to a generic call"));
                 }
+                if ty == Ty::Function0 {
+                    return Err(unsupported(*line, "local values of function type"));
+                }
                 if let Ty::Class(_) = ty {
                     return Err(unsupported(*line, "local values of a class type"));
                 }
@@ -1847,12 +1930,58 @@ fn check_println(
             | Ty::Boolean
             | Ty::Generic(_)
             | Ty::Erased => Ok(()),
-            Ty::Unit | Ty::CharSequence | Ty::Class(_) => {
+            Ty::Unit | Ty::CharSequence | Ty::Class(_) | Ty::Function0 => {
                 Err(unsupported(line, "printing a value of this type"))
             }
         },
         _ => Err(unsupported(line, "println with other than one argument")),
     }
+}
+
+/// Whether `name` is a parameter of function type, which a call may invoke.
+fn is_function_value(scope: &Scope, name: &str) -> bool {
+    matches!(
+        scope.resolve(name),
+        Some(Binding {
+            ty: Ty::Function0,
+            ..
+        })
+    )
+}
+
+/// Checks a lambda literal. Its body is calls, which the lambda runs as its statements.
+fn check_lambda(
+    context: &Context,
+    scope: &Scope,
+    body: &[Statement],
+    line: u32,
+) -> Result<(), CodegenError> {
+    if scope.class.is_some() {
+        return Err(unsupported(line, "lambdas in a class"));
+    }
+    for statement in body {
+        match statement {
+            Statement::Expr {
+                expr: Expr::Call(call),
+                ..
+            } if call
+                .args
+                .iter()
+                .all(|arg| !matches!(arg, Expr::Lambda { .. })) => {}
+            _ => return Err(unsupported(line, "lambda bodies other than calls")),
+        }
+    }
+    let unit = Signature {
+        name: "lambda".to_owned(),
+        type_parameters: Vec::new(),
+        open: false,
+        synthetic: false,
+        parameter_names: Vec::new(),
+        parameters: Vec::new(),
+        return_type: Ty::Unit,
+    };
+    let mut lambda = Scope::new(scope.file, &[]);
+    check_statements(context, &mut lambda, &unit, body)
 }
 
 /// Returns the type of a value expression, checking everything it refers to.
@@ -1863,6 +1992,12 @@ fn check_value(
     line: u32,
 ) -> Result<Ty, CodegenError> {
     match value {
+        Expr::Lambda {
+            body, line: start, ..
+        } => {
+            check_lambda(context, scope, body, *start)?;
+            Ok(Ty::Function0)
+        }
         Expr::String(_) => Ok(Ty::String),
         Expr::Int(_) => Ok(Ty::Int),
         Expr::Null => Ok(Ty::NullableString),
@@ -1980,6 +2115,16 @@ fn check_value(
         Expr::Call(call) => {
             if call.callee == "println" {
                 return Err(unsupported(call.line, "println used as a value"));
+            }
+            if is_function_value(scope, &call.callee) {
+                return if call.args.is_empty() {
+                    Ok(Ty::Unit)
+                } else {
+                    Err(unsupported(
+                        call.line,
+                        "a call of a function value with arguments",
+                    ))
+                };
             }
             if let Some((_, method)) = this_method(context, scope, &call.callee) {
                 if method.parameters.len() != call.args.len() {
@@ -2331,6 +2476,11 @@ fn always_returns(statements: &[Statement]) -> bool {
 }
 
 fn lower_function(class: &mut ClassWriter, context: &Context, file: usize, function: &Function) {
+    {
+        let mut lambdas = context.lambdas.borrow_mut();
+        lambdas.function = function.name.clone();
+        lambdas.next = 0;
+    }
     let signature = signature_for(&context.files[file], function);
     let descriptor = function_descriptor(&signature.parameters, signature.return_type);
     let parameters = parameters_of(signature);
@@ -2339,7 +2489,7 @@ fn lower_function(class: &mut ClassWriter, context: &Context, file: usize, funct
         &function.name,
         &descriptor,
     );
-    if !signature.type_parameters.is_empty() {
+    if needs_signature(signature) {
         method.signature(&generic_signature(signature));
     }
     method.set_entry_locals(
@@ -2354,13 +2504,13 @@ fn lower_function(class: &mut ClassWriter, context: &Context, file: usize, funct
     method.reserve_parameters(parameters.len());
     for (index, (_, ty)) in parameters.iter().enumerate() {
         match ty {
-            Ty::String => method.parameter_annotation(index, NOT_NULL_ANNOTATION),
+            Ty::String | Ty::Function0 => method.parameter_annotation(index, NOT_NULL_ANNOTATION),
             Ty::NullableString => method.parameter_annotation(index, NULLABLE_ANNOTATION),
             _ => {}
         }
     }
     for (slot, (name, ty)) in parameters.iter().enumerate() {
-        if *ty == Ty::String {
+        if matches!(ty, Ty::String | Ty::Function0) {
             let slot = u8::try_from(slot).expect("too many parameters");
             method.load_reference(slot);
             method.ldc_string(name);
@@ -2401,6 +2551,39 @@ fn add_main_entry_point(class: &mut ClassWriter, facade: &str) {
     entry.local_variable("args", "[Ljava/lang/String;", 0);
     entry.set_max_locals(1);
     let finished = entry.finish();
+    class.add_method(finished);
+}
+
+/// Lowers the lambdas that the functions of a facade created, after the functions. A lambda is not
+/// nested in another, so the queue holds only the lambdas of the functions.
+fn lower_pending_lambdas(class: &mut ClassWriter, context: &Context) {
+    loop {
+        let lambda = {
+            let mut lambdas = context.lambdas.borrow_mut();
+            if lambdas.pending.is_empty() {
+                break;
+            }
+            lambdas.pending.remove(0)
+        };
+        lower_lambda(class, context, &lambda);
+    }
+}
+
+/// Lowers a lambda as a private static method that returns `Unit`. The `invokedynamic` that creates
+/// it implements `Function0` with this method.
+fn lower_lambda(class: &mut ClassWriter, context: &Context, lambda: &PendingLambda) {
+    let mut method = class.method(
+        ACC_PRIVATE | ACC_STATIC | ACC_FINAL,
+        &lambda.name,
+        LAMBDA_METHOD_DESCRIPTOR,
+    );
+    let mut scope = Scope::new(lambda.file, &[]);
+    lower_statements(&mut method, context, &mut scope, &lambda.body);
+    method.force_line(lambda.end_line);
+    method.get_static(UNIT_CLASS, "INSTANCE", UNIT_DESCRIPTOR);
+    method.return_reference();
+    method.set_max_locals(u16::from(scope.max_slot));
+    let finished = method.finish();
     class.add_method(finished);
 }
 
@@ -2937,6 +3120,51 @@ fn push_value(method: &mut MethodWriter<'_>, context: &Context, scope: &Scope, v
                 Ty::Int
             }
         },
+        Expr::Lambda { body, end_line, .. } => {
+            let name = {
+                let mut lambdas = context.lambdas.borrow_mut();
+                let name = format!("{}$lambda${}", lambdas.function, lambdas.next);
+                lambdas.next += 1;
+                lambdas.pending.push(PendingLambda {
+                    name: name.clone(),
+                    file: scope.file,
+                    body: body.clone(),
+                    end_line: *end_line,
+                });
+                name
+            };
+            let facade = &context.files[scope.file].facade;
+            method.invoke_dynamic(
+                "invoke",
+                &format!("(){FUNCTION0_DESCRIPTOR}"),
+                &Bootstrap {
+                    kind: REF_INVOKE_STATIC,
+                    owner: LAMBDA_METAFACTORY,
+                    name: "metafactory",
+                    descriptor: METAFACTORY_DESCRIPTOR,
+                    arguments: vec![
+                        BootstrapArgument::MethodType(FUNCTION0_INVOKE_DESCRIPTOR),
+                        BootstrapArgument::MethodHandle {
+                            kind: REF_INVOKE_STATIC,
+                            owner: facade,
+                            name: &name,
+                            descriptor: LAMBDA_METHOD_DESCRIPTOR,
+                        },
+                        BootstrapArgument::MethodType(LAMBDA_METHOD_DESCRIPTOR),
+                    ],
+                },
+            );
+            Ty::Function0
+        }
+        Expr::Call(call) if is_function_value(scope, &call.callee) => {
+            let binding = scope
+                .resolve(&call.callee)
+                .expect("checked before lowering");
+            load_binding(method, scope, &call.callee, binding);
+            method.invoke_interface(FUNCTION0_CLASS, "invoke", FUNCTION0_INVOKE_DESCRIPTOR);
+            method.pop();
+            Ty::Unit
+        }
         Expr::Call(call) if this_method(context, scope, &call.callee).is_some() => {
             let (index, signature) =
                 this_method(context, scope, &call.callee).expect("checked by the guard");

@@ -136,6 +136,7 @@ impl ClassWriter {
             let line_numbers = (!code.lines.is_empty()).then(|| self.pool.utf8("LineNumberTable"));
             let local_variables =
                 (!code.locals.is_empty()).then(|| self.pool.utf8("LocalVariableTable"));
+            let signature = method.signature.map(|_| self.pool.utf8("Signature"));
             let annotations = (!method.annotations.is_empty())
                 .then(|| self.pool.utf8("RuntimeInvisibleAnnotations"));
             let parameter_annotations = method
@@ -143,7 +144,6 @@ impl ClassWriter {
                 .iter()
                 .any(|annotations| !annotations.is_empty())
                 .then(|| self.pool.utf8("RuntimeInvisibleParameterAnnotations"));
-            let signature = method.signature.map(|_| self.pool.utf8("Signature"));
             method_names.push(MethodNames {
                 code: code_name,
                 stack_map,
@@ -157,6 +157,8 @@ impl ClassWriter {
         let source_name = self.source_file.map(|_| self.pool.utf8("SourceFile"));
         let annotations_name =
             (!self.annotations.is_empty()).then(|| self.pool.utf8("RuntimeVisibleAnnotations"));
+        let bootstrap_name =
+            (!self.pool.bootstrap_methods.is_empty()).then(|| self.pool.utf8("BootstrapMethods"));
 
         let mut out = Vec::new();
         out.extend_from_slice(&MAGIC.to_be_bytes());
@@ -176,14 +178,19 @@ impl ClassWriter {
             write_method(&mut out, method, names);
         }
 
-        let attribute_count =
-            u16::from(source_name.is_some()) + u16::from(annotations_name.is_some());
+        let attribute_count = u16::from(source_name.is_some())
+            + u16::from(annotations_name.is_some())
+            + u16::from(bootstrap_name.is_some());
         push_u16(&mut out, attribute_count);
         if let (Some(name), Some(file)) = (source_name, self.source_file) {
             push_attribute(&mut out, name, &file.to_be_bytes());
         }
         if let Some(name) = annotations_name {
             let body = annotations_body(&self.annotations);
+            push_attribute(&mut out, name, &body);
+        }
+        if let Some(name) = bootstrap_name {
+            let body = bootstrap_methods_body(&self.pool.bootstrap_methods);
             push_attribute(&mut out, name, &body);
         }
         out
@@ -235,6 +242,9 @@ fn write_method(out: &mut Vec<u8>, method: &Method, names: &MethodNames) {
     push_u16(out, attribute_count);
     let body = code_body(&method.code, names);
     push_attribute(out, names.code, &body);
+    if let Some((name, index)) = signature {
+        push_attribute(out, name, &index.to_be_bytes());
+    }
     if let Some((name, method)) = annotations {
         let body = annotation_list_body(&method.annotations);
         push_attribute(out, name, &body);
@@ -242,9 +252,6 @@ fn write_method(out: &mut Vec<u8>, method: &Method, names: &MethodNames) {
     if let Some((name, method)) = parameter_annotations {
         let body = parameter_annotations_body(&method.parameter_annotations);
         push_attribute(out, name, &body);
-    }
-    if let Some((name, index)) = signature {
-        push_attribute(out, name, &index.to_be_bytes());
     }
 }
 
@@ -427,6 +434,19 @@ fn annotations_body(annotations: &[Annotation]) -> Vec<u8> {
         for (name, element) in &annotation.pairs {
             push_u16(&mut body, *name);
             write_element(&mut body, element);
+        }
+    }
+    body
+}
+
+fn bootstrap_methods_body(methods: &[(u16, Vec<u16>)]) -> Vec<u8> {
+    let mut body = Vec::new();
+    push_u16(&mut body, count(methods.len()));
+    for (handle, arguments) in methods {
+        push_u16(&mut body, *handle);
+        push_u16(&mut body, count(arguments.len()));
+        for argument in arguments {
+            push_u16(&mut body, *argument);
         }
     }
     body

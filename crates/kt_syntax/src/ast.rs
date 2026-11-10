@@ -211,6 +211,13 @@ pub enum Expr {
     },
     /// A call to a function of the same file or to `println`.
     Call(Call),
+    /// A lambda literal without parameters, such as `{ println("hi") }`. Its body is a list of
+    /// calls.
+    Lambda {
+        body: Vec<Statement>,
+        line: u32,
+        end_line: u32,
+    },
     Binary {
         op: BinaryOp,
         left: Box<Expr>,
