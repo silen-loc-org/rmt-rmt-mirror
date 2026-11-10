@@ -84,9 +84,9 @@ fn run(args: &[String]) -> Result<(), String> {
         .iter()
         .filter(|source| source.extension().and_then(|ext| ext.to_str()) == Some("kt"))
         .collect();
-    let [source] = kotlin.as_slice() else {
-        return Err("exactly one Kotlin source file is supported for now".to_owned());
-    };
+    if kotlin.is_empty() {
+        return Err("no Kotlin source file".to_owned());
+    }
     let mut java = Vec::new();
     for path in sources
         .iter()
@@ -99,17 +99,24 @@ fn run(args: &[String]) -> Result<(), String> {
         java.extend(classes);
     }
 
-    let text = fs::read_to_string(source)
-        .map_err(|error| format!("cannot read {}: {error}", source.display()))?;
-    let file = kt_syntax::parse(&text).map_err(|error| format!("{}: {error}", source.display()))?;
-    let source_file = source
-        .file_name()
-        .and_then(|name| name.to_str())
-        .ok_or_else(|| format!("{}: file name is not UTF-8", source.display()))?
-        .to_owned();
+    let mut compiled = Vec::new();
+    for source in &kotlin {
+        let text = fs::read_to_string(source)
+            .map_err(|error| format!("cannot read {}: {error}", source.display()))?;
+        let file =
+            kt_syntax::parse(&text).map_err(|error| format!("{}: {error}", source.display()))?;
+        let name = source
+            .file_name()
+            .and_then(|name| name.to_str())
+            .ok_or_else(|| format!("{}: file name is not UTF-8", source.display()))?
+            .to_owned();
+        compiled.push(kt_codegen::SourceFile { name, file });
+    }
     let options = kt_codegen::Options {
-        source_file,
-        module_name: parsed.module_name.unwrap_or_else(|| "main".to_owned()),
+        module_name: parsed
+            .module_name
+            .clone()
+            .unwrap_or_else(|| "main".to_owned()),
     };
     let library = stdlib_path()
         .map(|path| kt_library::Library::open(&path))
@@ -117,8 +124,8 @@ fn run(args: &[String]) -> Result<(), String> {
     let jdk = jdk_home()
         .map(|home| kt_library::Jdk::open(&home))
         .transpose()?;
-    let outputs = kt_codegen::compile(&file, &options, library.as_ref(), jdk.as_ref(), &java)
-        .map_err(|error| format!("{}: {error}", source.display()))?;
+    let outputs = kt_codegen::compile(&compiled, &options, library.as_ref(), jdk.as_ref(), &java)
+        .map_err(|error| error.to_string())?;
 
     for output in outputs {
         let path = destination.join(&output.path);

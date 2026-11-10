@@ -1,7 +1,7 @@
 use crate::ParseError;
 use crate::ast::{
-    BinaryOp, Call, Class, CompareOp, Condition, Expr, File, Function, Parameter, Part, Statement,
-    SuperCall,
+    BinaryOp, Call, Class, CompareOp, Condition, Expr, File, Function, Import, Parameter, Part,
+    Statement, SuperCall,
 };
 use crate::lexer::{Spanned, Token, tokenize};
 
@@ -10,9 +10,19 @@ pub fn parse(source: &str) -> Result<File, ParseError> {
         tokens: tokenize(source)?,
         position: 0,
     };
+    let mut package = String::new();
+    if parser.is_word("package") {
+        parser.advance();
+        package = parser.qualified_name()?.join(".");
+    }
+    let mut imports = Vec::new();
     let mut functions = Vec::new();
     let mut classes = Vec::new();
     while !parser.at_end() {
+        if parser.is_word("import") {
+            imports.push(parser.import()?);
+            continue;
+        }
         let modifiers = parser.modifiers();
         if parser.peek().token == Token::Class {
             classes.push(parser.class(modifiers.open)?);
@@ -20,7 +30,12 @@ pub fn parse(source: &str) -> Result<File, ParseError> {
             functions.push(parser.function(modifiers)?);
         }
     }
-    Ok(File { functions, classes })
+    Ok(File {
+        package,
+        imports,
+        functions,
+        classes,
+    })
 }
 
 struct Parser {
@@ -74,6 +89,49 @@ impl Parser {
             }
             _ => Err(self.error(format!("expected {what}"))),
         }
+    }
+
+    fn is_word(&self, word: &str) -> bool {
+        matches!(&self.peek().token, Token::Ident(name) if name == word)
+    }
+
+    /// A dotted name such as `app.util`, as a list of its parts.
+    fn qualified_name(&mut self) -> Result<Vec<String>, ParseError> {
+        let mut parts = vec![self.identifier("a name")?];
+        while self.peek().token == Token::Dot && matches!(self.peek_next(), Token::Ident(_)) {
+            self.advance();
+            parts.push(self.identifier("a name")?);
+        }
+        Ok(parts)
+    }
+
+    /// `import a.b.name` or `import a.b.*`.
+    fn import(&mut self) -> Result<Import, ParseError> {
+        let line = self.advance().line;
+        let mut parts = vec![self.identifier("an imported name")?];
+        let mut star = false;
+        while self.peek().token == Token::Dot {
+            self.advance();
+            if self.peek().token == Token::Star {
+                self.advance();
+                star = true;
+                break;
+            }
+            parts.push(self.identifier("an imported name")?);
+        }
+        if star {
+            return Ok(Import {
+                package: parts.join("."),
+                name: None,
+                line,
+            });
+        }
+        let name = parts.pop().expect("an import has a name");
+        Ok(Import {
+            package: parts.join("."),
+            name: Some(name),
+            line,
+        })
     }
 
     fn modifiers(&mut self) -> Modifiers {
@@ -720,6 +778,19 @@ mod tests {
                 ..
             } if name == "sound"
         ));
+    }
+
+    #[test]
+    fn parses_package_and_imports() {
+        let file =
+            parse("package app.util\n\nimport app.util.twice\nimport app.text.*\n\nfun f() {}\n")
+                .unwrap();
+        assert_eq!(file.package, "app.util");
+        assert_eq!(file.imports.len(), 2);
+        assert_eq!(file.imports[0].package, "app.util");
+        assert_eq!(file.imports[0].name.as_deref(), Some("twice"));
+        assert_eq!(file.imports[1].package, "app.text");
+        assert_eq!(file.imports[1].name, None);
     }
 
     #[test]

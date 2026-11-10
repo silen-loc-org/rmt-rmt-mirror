@@ -10,15 +10,18 @@ const FIELD_PART_SHORT_CLASS_NAME: u32 = 2;
 const FIELD_STRING_TABLE: u32 = 4;
 const FIELD_QUALIFIED_NAME_TABLE: u32 = 5;
 
-/// Serializes a `META-INF/<module>.kotlin_module` file for one package.
-pub fn serialize_module(package_fq_name: &str, short_class_names: &[&str]) -> Vec<u8> {
-    let mut parts = Message::new();
-    parts.bytes(FIELD_PART_PACKAGE_NAME, package_fq_name.as_bytes());
-    for name in short_class_names {
-        parts.bytes(FIELD_PART_SHORT_CLASS_NAME, name.as_bytes());
-    }
+/// Serializes a `META-INF/<module>.kotlin_module` file. Each part lists a package, by its dotted
+/// name, and the short names of the file facades in it.
+pub fn serialize_module(parts: &[(String, Vec<String>)]) -> Vec<u8> {
     let mut module = Message::new();
-    module.message(FIELD_PACKAGE_PARTS, parts);
+    for (package_fq_name, short_class_names) in parts {
+        let mut part = Message::new();
+        part.bytes(FIELD_PART_PACKAGE_NAME, package_fq_name.as_bytes());
+        for name in short_class_names {
+            part.bytes(FIELD_PART_SHORT_CLASS_NAME, name.as_bytes());
+        }
+        module.message(FIELD_PACKAGE_PARTS, part);
+    }
     module.message(FIELD_STRING_TABLE, Message::new());
     module.message(FIELD_QUALIFIED_NAME_TABLE, Message::new());
 

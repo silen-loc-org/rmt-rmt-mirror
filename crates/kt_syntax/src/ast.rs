@@ -1,8 +1,20 @@
 /// A parsed file: its top-level functions in declaration order.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct File {
+    /// The package named by the `package` line, in dotted form. Empty for the default package.
+    pub package: String,
+    pub imports: Vec<Import>,
     pub functions: Vec<Function>,
     pub classes: Vec<Class>,
+}
+
+/// An `import` line. `name` is `None` for a star import, which brings every declaration of the
+/// package into scope.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Import {
+    pub package: String,
+    pub name: Option<String>,
+    pub line: u32,
 }
 
 /// A class with a primary constructor and member functions.

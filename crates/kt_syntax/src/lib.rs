@@ -5,8 +5,8 @@ mod parser;
 use std::fmt;
 
 pub use ast::{
-    BinaryOp, Call, Class, CompareOp, Condition, Expr, File, Function, Parameter, Part, Statement,
-    SuperCall,
+    BinaryOp, Call, Class, CompareOp, Condition, Expr, File, Function, Import, Parameter, Part,
+    Statement, SuperCall,
 };
 pub use parser::parse;
 

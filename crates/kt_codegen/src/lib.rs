@@ -3,6 +3,7 @@
 
 use std::fmt;
 
+use std::collections::HashSet;
 use std::rc::Rc;
 
 use kt_classfile::{
@@ -11,12 +12,12 @@ use kt_classfile::{
 };
 use kt_library::{Jdk, Library};
 use kt_metadata::{
-    ConstructorSignature, FunctionSignature, LibraryType, METADATA_VERSION, PropertySignature,
-    ValueParameter, encode_class, encode_file_facade, serialize_module,
+    ConstructorSignature, FUNCTION_FLAG_INLINE, FunctionSignature, LibraryType, METADATA_VERSION,
+    PropertySignature, ValueParameter, encode_class, encode_file_facade, serialize_module,
 };
 use kt_syntax::{
-    BinaryOp, Call, Class, CompareOp, Condition, Expr, File, Function, Parameter, Part, Statement,
-    SuperCall,
+    BinaryOp, Call, Class, CompareOp, Condition, Expr, File, Function, Import, Parameter, Part,
+    Statement, SuperCall,
 };
 
 const ACC_PUBLIC: u16 = 0x0001;
@@ -58,10 +59,14 @@ const SYSTEM_OUT: (&str, &str, &str) = ("java/lang/System", "out", "Ljava/io/Pri
 
 #[derive(Debug, Clone)]
 pub struct Options {
-    /// File name of the source, such as `main.kt`. It names the facade class and the SourceFile.
-    pub source_file: String,
     /// Module name, which names the `.kotlin_module` file. kotlinc uses `main` by default.
     pub module_name: String,
+}
+
+/// A source file of the compilation: its name, such as `main.kt`, and its syntax.
+pub struct SourceFile {
+    pub name: String,
+    pub file: File,
 }
 
 /// A generated file, relative to the output directory.
@@ -164,8 +169,7 @@ impl Ty {
 
 /// Everything lowering needs to know about the file's functions.
 struct Context<'a> {
-    facade: String,
-    functions: Vec<Signature>,
+    files: Vec<FileInfo>,
     classes: Vec<ClassSignature>,
     /// The standard library, which calls that no file declares are resolved against.
     library: Option<&'a Library>,
@@ -175,9 +179,25 @@ struct Context<'a> {
     java: Vec<Rc<ClassInfo>>,
 }
 
+/// A source file: its package, its facade and the top-level functions it declares.
+struct FileInfo {
+    /// The name of the file, such as `main.kt`.
+    name: String,
+    /// The package in dotted form, empty for the default package.
+    package: String,
+    /// The facade class without its package, such as `MathKt`.
+    facade_name: String,
+    /// The JVM name of the facade with its package, such as `app/util/MathKt`.
+    facade: String,
+    imports: Vec<Import>,
+    functions: Vec<Signature>,
+}
+
 /// A class: its primary constructor, its properties and its member functions.
 struct ClassSignature {
     name: String,
+    /// Index in `Context::files` of the file that declares the class.
+    file: usize,
     open: bool,
     /// Index of the superclass in `Context::classes`. `None` extends `kotlin.Any`.
     superclass: Option<usize>,
@@ -220,6 +240,8 @@ struct Local {
 /// The slots and the visible names of the function being lowered. Slots are not reused, and a
 /// temporary takes the slot just above the locals declared so far.
 struct Scope {
+    /// Index in `Context::files` of the file whose names are visible.
+    file: usize,
     parameters: Vec<(String, Ty)>,
     locals: Vec<Local>,
     /// The properties of the class of a member function, which are visible after the parameters.
@@ -241,8 +263,8 @@ struct Scope {
 }
 
 impl Scope {
-    fn new(parameters: &[(String, Ty)]) -> Self {
-        Self::with_base(parameters, 0)
+    fn new(file: usize, parameters: &[(String, Ty)]) -> Self {
+        Self::with_base(file, parameters, 0)
     }
 
     fn member(index: usize, class: &ClassSignature, parameters: &[(String, Ty)]) -> Self {
@@ -259,15 +281,16 @@ impl Scope {
     /// The scope of a constructor, where slot 0 is `this` and the parameters follow it. The
     /// properties are not visible yet.
     fn constructor(index: usize, class: &ClassSignature, parameters: &[(String, Ty)]) -> Self {
-        let mut scope = Self::with_base(parameters, 1);
+        let mut scope = Self::with_base(class.file, parameters, 1);
         scope.owner = class.name.clone();
         scope.class = Some(index);
         scope
     }
 
-    fn with_base(parameters: &[(String, Ty)], base: u8) -> Self {
+    fn with_base(file: usize, parameters: &[(String, Ty)], base: u8) -> Self {
         let next_slot = base + u8::try_from(parameters.len()).expect("too many parameters");
         Self {
+            file,
             parameters: parameters.to_vec(),
             locals: Vec::new(),
             properties: Vec::new(),
@@ -332,33 +355,73 @@ impl Scope {
 }
 
 pub fn compile(
-    file: &File,
+    sources: &[SourceFile],
     options: &Options,
     library: Option<&Library>,
     jdk: Option<&Jdk>,
     java: &[ClassInfo],
 ) -> Result<Vec<Output>, CodegenError> {
-    let first_line = file
-        .functions
-        .first()
-        .map(|function| function.line)
-        .or_else(|| file.classes.first().map(|class| class.line))
+    let first_line = sources
+        .iter()
+        .find_map(|source| {
+            source
+                .file
+                .functions
+                .first()
+                .map(|function| function.line)
+                .or_else(|| source.file.classes.first().map(|class| class.line))
+        })
         .unwrap_or(1);
-    if file.functions.is_empty() && file.classes.is_empty() {
+    if sources
+        .iter()
+        .all(|source| source.file.functions.is_empty() && source.file.classes.is_empty())
+    {
         return Err(unsupported(first_line, "files without top-level functions"));
     }
-    let mut signatures = Vec::with_capacity(file.functions.len());
-    for (index, function) in file.functions.iter().enumerate() {
-        if file.functions[..index]
-            .iter()
-            .any(|f| f.name == function.name)
-        {
-            return Err(unsupported(function.line, "overloaded functions"));
+    let mut files = Vec::with_capacity(sources.len());
+    let mut packages_with_main = HashSet::new();
+    for source in sources {
+        let mut functions = Vec::with_capacity(source.file.functions.len());
+        for (index, function) in source.file.functions.iter().enumerate() {
+            if source.file.functions[..index]
+                .iter()
+                .any(|f| f.name == function.name)
+            {
+                return Err(unsupported(function.line, "overloaded functions"));
+            }
+            if function.name == "main" && !packages_with_main.insert(source.file.package.clone()) {
+                return Err(unsupported(function.line, "conflicting overloads of main"));
+            }
+            functions.push(signature_of(function)?);
         }
-        signatures.push(signature_of(function)?);
+        let facade_name = facade_class_name(&source.name);
+        let package_path = source.file.package.replace('.', "/");
+        let facade = if package_path.is_empty() {
+            facade_name.clone()
+        } else {
+            format!("{package_path}/{facade_name}")
+        };
+        files.push(FileInfo {
+            name: source.name.clone(),
+            package: source.file.package.clone(),
+            facade_name,
+            facade,
+            imports: source.file.imports.clone(),
+            functions,
+        });
     }
-    let mut classes = Vec::with_capacity(file.classes.len());
-    for (index, class) in file.classes.iter().enumerate() {
+
+    let mut declarations: Vec<(usize, &Class)> = Vec::new();
+    for (file_index, source) in sources.iter().enumerate() {
+        for class in &source.file.classes {
+            if !source.file.package.is_empty() {
+                return Err(unsupported(class.line, "classes in a package"));
+            }
+            declarations.push((file_index, class));
+        }
+    }
+    let mut classes = Vec::with_capacity(declarations.len());
+    for (index, (file_index, class)) in declarations.iter().enumerate() {
         let mut methods = Vec::with_capacity(class.methods.len());
         for method in &class.methods {
             methods.push(signature_of(method)?);
@@ -366,10 +429,9 @@ pub fn compile(
         let superclass = match &class.superclass {
             None => None,
             Some(call) => {
-                let superclass = file
-                    .classes
+                let superclass = declarations
                     .iter()
-                    .position(|other| other.name == call.name)
+                    .position(|(_, other)| other.name == call.name)
                     .ok_or_else(|| {
                         unsupported(
                             call.line,
@@ -379,7 +441,7 @@ pub fn compile(
                 if superclass == index {
                     return Err(unsupported(call.line, "a class that extends itself"));
                 }
-                if !file.classes[superclass].open {
+                if !declarations[superclass].1.open {
                     return Err(unsupported(
                         call.line,
                         format!("extending the final class `{}`", call.name),
@@ -390,6 +452,7 @@ pub fn compile(
         };
         classes.push(ClassSignature {
             name: class.name.clone(),
+            file: *file_index,
             open: class.open,
             superclass,
             constructor: constructor_signature(class)?,
@@ -397,20 +460,20 @@ pub fn compile(
             methods,
         });
     }
-    let facade = facade_class_name(&options.source_file);
     let context = Context {
-        facade: facade.clone(),
-        functions: signatures,
+        files,
         classes,
         library,
         jdk,
         java: java.iter().map(|class| Rc::new(class.clone())).collect(),
     };
 
-    for function in &file.functions {
-        check_function(&context, function)?;
+    for (file_index, source) in sources.iter().enumerate() {
+        for function in &source.file.functions {
+            check_function(&context, file_index, function)?;
+        }
     }
-    for (index, class) in file.classes.iter().enumerate() {
+    for (index, (_, class)) in declarations.iter().enumerate() {
         if let (Some(call), Some(superclass)) =
             (&class.superclass, context.classes[index].superclass)
         {
@@ -422,22 +485,26 @@ pub fn compile(
     }
 
     let mut outputs = Vec::new();
-    if !file.functions.is_empty() {
+    for (file_index, source) in sources.iter().enumerate() {
+        let info = &context.files[file_index];
+        if info.functions.is_empty() {
+            continue;
+        }
         let mut class = ClassWriter::new(
             ACC_PUBLIC | ACC_FINAL | ACC_SUPER,
-            &facade,
+            &info.facade,
             "java/lang/Object",
             JAVA_8_MAJOR_VERSION,
         );
-        for function in &file.functions {
-            lower_function(&mut class, &context, function);
+        for function in &source.file.functions {
+            lower_function(&mut class, &context, file_index, function);
         }
-        if file.functions.iter().any(|f| f.name == "main") {
-            add_main_entry_point(&mut class, &facade);
+        if source.file.functions.iter().any(|f| f.name == "main") {
+            add_main_entry_point(&mut class, &info.facade);
         }
 
         let metadata: Vec<FunctionSignature> =
-            context.functions.iter().map(metadata_signature).collect();
+            info.functions.iter().map(metadata_signature).collect();
         let (d1, d2) = encode_file_facade(&metadata);
         class.visit_annotation(
             "Lkotlin/Metadata;",
@@ -449,18 +516,41 @@ pub fn compile(
                 ("d2", AnnotationValue::Strings(d2)),
             ],
         );
-        class.visit_source(&options.source_file);
+        class.visit_source(&info.name);
         outputs.push(Output {
-            path: format!("{facade}.class"),
+            path: format!("{}.class", info.facade),
             bytes: class.to_bytes(),
         });
     }
-    for (index, class) in file.classes.iter().enumerate() {
-        outputs.push(lower_class(&context, index, class, &options.source_file));
+    for (index, (file_index, class)) in declarations.iter().enumerate() {
+        outputs.push(lower_class(
+            &context,
+            index,
+            class,
+            &context.files[*file_index].name,
+        ));
+    }
+
+    let mut parts: Vec<(String, Vec<String>)> = Vec::new();
+    for info in &context.files {
+        if info.functions.is_empty() {
+            continue;
+        }
+        match parts
+            .iter_mut()
+            .find(|(package, _)| *package == info.package)
+        {
+            Some((_, names)) => names.push(info.facade_name.clone()),
+            None => parts.push((info.package.clone(), vec![info.facade_name.clone()])),
+        }
+    }
+    parts.sort_by(|a, b| a.0.cmp(&b.0));
+    for (_, names) in &mut parts {
+        names.sort();
     }
     outputs.push(Output {
         path: format!("META-INF/{}.kotlin_module", options.module_name),
-        bytes: serialize_module("", &[facade.as_str()]),
+        bytes: serialize_module(&parts),
     });
     Ok(outputs)
 }
@@ -936,12 +1026,64 @@ fn function_descriptor(parameters: &[Ty], return_type: Ty) -> String {
     descriptor
 }
 
-fn signature_for<'a>(context: &'a Context, function: &Function) -> &'a Signature {
-    context
-        .functions
+fn signature_for<'a>(file: &'a FileInfo, function: &Function) -> &'a Signature {
+    file.functions
         .iter()
         .find(|signature| signature.name == function.name)
         .expect("every function has a signature")
+}
+
+/// The top-level function that `name` refers to in `file`, with the index of the file that declares
+/// it. Kotlin looks in the explicit imports first, then in the file's own package, then in the star
+/// imports.
+fn resolve_function<'a>(
+    context: &'a Context,
+    file: usize,
+    name: &str,
+    line: u32,
+) -> Result<Option<(usize, &'a Signature)>, CodegenError> {
+    let scope_file = &context.files[file];
+    let explicit: Vec<(usize, &Signature)> = scope_file
+        .imports
+        .iter()
+        .filter(|import| import.name.as_deref() == Some(name))
+        .flat_map(|import| functions_in_package(context, &import.package, name))
+        .collect();
+    let same_package = functions_in_package(context, &scope_file.package, name);
+    let star: Vec<(usize, &Signature)> = scope_file
+        .imports
+        .iter()
+        .filter(|import| import.name.is_none())
+        .flat_map(|import| functions_in_package(context, &import.package, name))
+        .collect();
+    for mut candidates in [explicit, same_package, star] {
+        match candidates.len() {
+            0 => continue,
+            1 => return Ok(candidates.pop()),
+            _ => return Err(unsupported(line, format!("ambiguous call of `{name}`"))),
+        }
+    }
+    Ok(None)
+}
+
+/// The top-level functions named `name` in `package`, with the index of the file of each.
+fn functions_in_package<'a>(
+    context: &'a Context,
+    package: &str,
+    name: &str,
+) -> Vec<(usize, &'a Signature)> {
+    let mut found = Vec::new();
+    for (index, file) in context.files.iter().enumerate() {
+        if file.package == package {
+            found.extend(
+                file.functions
+                    .iter()
+                    .filter(|function| function.name == name)
+                    .map(|function| (index, function)),
+            );
+        }
+    }
+    found
 }
 
 fn parameters_of(signature: &Signature) -> Vec<(String, Ty)> {
@@ -954,9 +1096,9 @@ fn parameters_of(signature: &Signature) -> Vec<(String, Ty)> {
 }
 
 /// Checks a function's body, so that lowering never has to guess.
-fn check_function(context: &Context, function: &Function) -> Result<(), CodegenError> {
-    let signature = signature_for(context, function);
-    let mut scope = Scope::new(&parameters_of(signature));
+fn check_function(context: &Context, file: usize, function: &Function) -> Result<(), CodegenError> {
+    let signature = signature_for(&context.files[file], function);
+    let mut scope = Scope::new(file, &parameters_of(signature));
     check_statements(context, &mut scope, signature, &function.body)?;
     if signature.return_type != Ty::Unit && !always_returns(&function.body) {
         return Err(unsupported(
@@ -1288,10 +1430,8 @@ fn check_value(
                 }
                 return Ok(method.return_type);
             }
-            if let Some(callee) = context
-                .functions
-                .iter()
-                .find(|signature| signature.name == call.callee)
+            if let Some((_, callee)) =
+                resolve_function(context, scope.file, &call.callee, call.line)?
             {
                 if callee.parameters.len() != call.args.len() {
                     return Err(unsupported(
@@ -1373,8 +1513,8 @@ fn always_returns(statements: &[Statement]) -> bool {
     }
 }
 
-fn lower_function(class: &mut ClassWriter, context: &Context, function: &Function) {
-    let signature = signature_for(context, function);
+fn lower_function(class: &mut ClassWriter, context: &Context, file: usize, function: &Function) {
+    let signature = signature_for(&context.files[file], function);
     let descriptor = function_descriptor(&signature.parameters, signature.return_type);
     let parameters = parameters_of(signature);
     let mut method = class.method(
@@ -1412,7 +1552,7 @@ fn lower_function(class: &mut ClassWriter, context: &Context, function: &Functio
         }
     }
 
-    let mut scope = Scope::new(&parameters);
+    let mut scope = Scope::new(file, &parameters);
     lower_statements(&mut method, context, &mut scope, &function.body);
     if !always_returns(&function.body) {
         method.line(function.end_line);
@@ -1965,17 +2105,15 @@ fn push_value(method: &mut MethodWriter<'_>, context: &Context, scope: &Scope, v
             method.invoke_special(&context.classes[superclass].name, name, &descriptor);
             signature.return_type
         }
-        Expr::Call(call) => match context
-            .functions
-            .iter()
-            .find(|signature| signature.name == call.callee)
+        Expr::Call(call) => match resolve_function(context, scope.file, &call.callee, call.line)
+            .expect("checked before lowering")
         {
-            Some(callee) => {
+            Some((file, callee)) => {
                 for (arg, expected) in call.args.iter().zip(&callee.parameters) {
                     push_argument(method, context, scope, arg, *expected);
                 }
                 let descriptor = function_descriptor(&callee.parameters, callee.return_type);
-                method.invoke_static(&context.facade, &callee.name, &descriptor);
+                method.invoke_static(&context.files[file].facade, &callee.name, &descriptor);
                 callee.return_type
             }
             None => match context
@@ -2115,6 +2253,12 @@ fn resolve_library_call(
                         break;
                     }
                 }
+            }
+            if usable && function.flags & FUNCTION_FLAG_INLINE != 0 {
+                return Err(unsupported(
+                    line,
+                    format!("inline library function `{name}`"),
+                ));
             }
             if usable {
                 matches.push(LibraryCall {
