@@ -1,43 +1,70 @@
 # rmt working rules
 
-rmt is a Rust port of the Kotlin/JVM compiler. It is modeled on
-[pingdotgg/ts-rust](https://github.com/pingdotgg/ts-rust), a Rust port of a pinned
-upstream compiler.
+rmt is a Rust port of the Kotlin/JVM compiler, modeled on
+[pingdotgg/ts-rust](https://github.com/pingdotgg/ts-rust). The goal and the ordered steps are in
+`docs/ROADMAP.md`. Read it first, then this file.
 
 ## Source of truth
 
 - `UPSTREAM.json` pins the upstream revision: JetBrains/kotlin tag `v2.4.21`, commit
-  `9180ce6a7a7d3627f88b424717583f28ddca052d`. Port only that revision. Do not port from
-  `master` or from other tags.
-- The oracle is `kotlinc` 2.4.21 from mise. Its output is the reference. Byte equality is the
-  bar: `.class` files and jars must match kotlinc's byte for byte, including constant pool order,
-  `kotlin.Metadata`, `LineNumberTable` and `SourceFile` attributes.
-- Behavior that differs between rmt and kotlinc is a bug in rmt, unless the same difference
-  appears in the pinned kotlinc build.
+  `9180ce6a7a7d3627f88b424717583f28ddca052d`, and the kotlinc 2.4.21 oracle. Port only that revision.
+- The oracle is `kotlinc` 2.4.21 from mise. Byte equality with its output is the bar, including
+  constant-pool order, `StackMapTable`, `LocalVariableTable`, `LineNumberTable`, `kotlin.Metadata`
+  and `.kotlin_module`.
+- Upstream sources for a rule are fetched at the pinned commit. Cite the path and line in code
+  comments (`// Kotlin: <path>:<function>`). Guessing a rule is not allowed; if the source is not
+  available, derive the rule from kotlinc output and say so in the comment.
 
-## Porting rules
+## Procedure for each change
 
-- Each ported function carries a marker to its source: `// Kotlin: <path>:<line> <name>`
-  (path relative to the upstream repo root). Keep the marker in step when the code moves.
-- Keep crates small and single-purpose (`crates/kt_<area>`). A crate owns one stage: lexer,
-  parser, frontend, IR, JVM backend, class-file writer, jar, CLI, Gradle bridge.
-- Keep upstream's structure and names when porting. Do not redesign a stage to make it
-  smaller; a design change needs a note in `docs/` that says how upstream does it.
+1. Write the fixture: `tests/fixtures/<name>/main.kt` (or `tests/pending/<name>/` while it is not
+   yet passing, so it does not break the protected set).
+2. Generate the baseline with the pinned kotlinc, from the project directory (mise must resolve
+   the tool):
+   `kotlinc tests/fixtures/<name>/main.kt -d tests/fixtures/<name>/expected`
+   Never edit `expected/` by hand.
+3. Build: `mise run build`. Run `target/release/rmt tests/fixtures/<name>/main.kt -d /tmp/x`.
+4. Compare file by file with `cmp`. For a difference, diff `javap -c -p -v` output of both sides;
+   the diff shows the missing instruction, attribute or constant-pool entry.
+5. Hill-climb: change one thing, keep it only if the corpus moves forward.
+6. `mise run fmt`, then `mise run ci` (fmt check, clippy with `-D warnings`, nextest) and
+   `mise run corpus` (byte compare of every fixture in `tests/fixtures`) must both pass.
+7. Update the status row in `docs/ROADMAP.md`, commit on the working branch, then fast-forward
+   `main` (the main checkout is `/home/silen/rmt`, which is a worktree-shared repo).
+8. Push only when asked.
 
-## Acceptance
+## Things learned from kotlinc output (do not rediscover them)
 
-- A change is accepted only when the protected set does not lose a pass. The protected set is
-  the byte-compare fixtures under `tests/`, each with kotlinc's expected output. A fixture that
-  passed in the last accepted revision must still pass.
-- Expected outputs come from kotlinc. Do not edit an expectation to make rmt pass.
-- Run the oracle with `mise run oracle <source-dir>`. It runs kotlinc and rmt on the same
-  sources and compares the output trees.
-- Performance target: rmt at least 4x faster than kotlinc on the same input. Measure with
-  `mise run bench-startup` and, once it exists, a benchmark on a full project. Compare numbers
-  only within one hyperfine run.
+- Constant pool order follows ASM: an entry is created when it is first requested, and a request
+  creates the entries it depends on first (class before its name, Methodref after its class and
+  name-and-type). Attribute names are created at serialization time, in this order per method:
+  `Code`, `StackMapTable`, `LineNumberTable`, `LocalVariableTable`,
+  `RuntimeInvisibleParameterAnnotations`. Class-level: `SourceFile`, `RuntimeVisibleAnnotations`.
+- Local variable names are added to the pool when the method is finished, in table order
+  (closed scopes first in close order, then parameters).
+- Method-level annotations and parameter annotations are created at the start of the method.
+- `StackMapTable`: a frame is the locals definitely assigned on every path (definite assignment),
+  with a stack. Frames are `same`, `same_locals_1_stack_item`, `append`, `chop` or `full`, chosen
+  by comparing with the previous frame. Loop heads always get a frame. A frame's class entries are
+  created when the method finishes.
+- `if (a op b)` jumps on the negated comparison. `iinc` for `x = x + c` and `x = x - c` with a
+  small constant. `iconst_m1..5`, then `bipush`, `sipush`, `ldc`.
+- `println(v)`: a parameter or local is loaded after `System.out`; any other value is computed
+  first, then `System.out`, then `swap`. An `Int` value that is not a parameter goes through a
+  temporary local.
+- String templates: a single `$name` is `String.valueOf`; otherwise a `StringBuilder`, with a
+  one-character literal appended as `char`, a longer literal as `String`, `Int` values as `int`.
+- Non-null `String` parameters get `Intrinsics.checkNotNullParameter` and `@NotNull`. Nullable
+  ones get `@Nullable` and no check. A `String` return gets a method-level `@NotNull`.
+- `?:` is `dup; ifnonnull; pop; <right>`. `!!` is `dup; Intrinsics.checkNotNull`.
+- Metadata is protobuf: messages are written in field-number order, not call order. Strings are
+  numbered in first-use order, predefined class names (`kotlin/Unit`, `kotlin/Int`, ...) are stored
+  as predefined indices, and nullable types carry the nullable flag before the class name.
+- A class's `kotlin.Metadata` has `k=1`, `Class` with `fq_name`, `supertype`, `constructor` (with
+  the `<init>` JVM signature), and `function` messages with value parameters.
 
 ## Working style
 
-- One writer per file. Subagents own separate files and do not edit the same file at once.
-- Run `mise run ci` before reporting a change as done.
-- Record each measured revision and its outcome in `docs/` before starting the next one.
+- One writer per file. Keep the change set to one step of the roadmap.
+- Failing fixtures live in `tests/pending/`, not `tests/fixtures/`.
+- Report measured outcomes (fixtures byte-identical, tests passing) rather than expectations.

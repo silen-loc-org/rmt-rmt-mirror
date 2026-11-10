@@ -29,7 +29,6 @@ kotlinc (`javap -v -p`) is written down as the next thing to learn.
 | 5b | `if` / `else` with `Int` comparisons (`== != < <= > >=`), StackMapTable for branch targets. Still open: `Boolean` values and `&&` / `\|\|` | `control`, `branches` | done |
 | 6 | Local `val` / `var` of type `Int`, assignment (`x = x + c` as `iinc`), `while`, `for` over literal ranges, frames from definite assignment, LocalVariableTable scopes | `loops` | done |
 | 6b | `String` locals, `for` over a name as the end (rotated loop), `break`, `continue` | `locals6b`, `continue6b` | done |
-| 6 | Local `val` / `var`, assignment, `Boolean`, `if` / `else` (statement and expression), `while`, `for` over ranges | `control` | |
 | 7 | `String` and `Int` returns, expression bodies, nullable parameters and types (`String?`), `null`, `?:`, `!!`, stack-carrying frames, method and parameter nullability annotations. Still open: Unit expression bodies | `returns7`, `nullable7` | done (except Unit expression bodies) |
 | 8a | Classes with the default constructor and member functions without parameters; class metadata (`k=1`) | `class8a` | done |
 | 8b | Member functions with parameters (`String`, `Int`), calls with arguments on instances, parameter metadata of member functions | `class8b` | done |
