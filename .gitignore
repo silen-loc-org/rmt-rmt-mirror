@@ -1,1 +1,5 @@
 target/
+tests/gradle/build/
+tests/gradle/.gradle/
+tests/gradle/buildSrc/build/
+tests/gradle/buildSrc/.gradle/

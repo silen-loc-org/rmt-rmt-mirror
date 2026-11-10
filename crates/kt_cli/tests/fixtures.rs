@@ -27,6 +27,9 @@ fn fixtures_match_kotlinc_output_byte_for_byte() {
         {
             command.arg(source);
         }
+        if let Ok(module) = fs::read_to_string(fixture.join("module-name")) {
+            command.arg("-module-name").arg(module.trim());
+        }
         let status = command
             .arg("-d")
             .arg(&output)

@@ -41,6 +41,8 @@ const FILE_FACADE_KIND: i32 = 2;
 const FILE_FACADE_EXTRA_FLAGS: i32 = 48;
 /// `k` of `kotlin.Metadata`: 1 marks a class.
 const CLASS_KIND: i32 = 1;
+/// The module name kotlinc uses when none is given. Metadata names only other modules.
+const DEFAULT_MODULE_NAME: &str = "main";
 
 const INTRINSICS: &str = "kotlin/jvm/internal/Intrinsics";
 const NOT_NULL_ANNOTATION: &str = "Lorg/jetbrains/annotations/NotNull;";
@@ -306,6 +308,8 @@ impl Smap {
 }
 
 struct Context<'a> {
+    /// The module name, when it is not the default; metadata records it.
+    module: Option<String>,
     files: Vec<FileInfo>,
     /// The lambdas created while lowering the functions of the facade.
     lambdas: RefCell<Lambdas>,
@@ -706,6 +710,7 @@ pub fn compile(
         });
     }
     let context = Context {
+        module: (options.module_name != DEFAULT_MODULE_NAME).then(|| options.module_name.clone()),
         files,
         classes,
         library,
@@ -755,7 +760,7 @@ pub fn compile(
 
         let metadata: Vec<FunctionSignature> =
             info.functions.iter().map(metadata_signature).collect();
-        let (d1, d2) = encode_file_facade(&metadata);
+        let (d1, d2) = encode_file_facade(&metadata, context.module.as_deref());
         class.visit_annotation(
             "Lkotlin/Metadata;",
             vec![
@@ -1017,6 +1022,7 @@ fn lower_class(context: &Context, index: usize, class: &Class, source_file: &str
         &properties,
         &signatures,
         &sealed_subclasses,
+        context.module.as_deref(),
     );
     writer.visit_annotation(
         "Lkotlin/Metadata;",
@@ -3863,6 +3869,10 @@ fn push_value(method: &mut MethodWriter<'_>, context: &Context, scope: &Scope, v
         Expr::Binary {
             op, left, right, ..
         } => {
+            if let Some(value) = constant_int(value) {
+                method.push_int(value);
+                return Ty::Int;
+            }
             push_value(method, context, scope, left);
             push_value(method, context, scope, right);
             method.int_op(int_op(*op));
@@ -4514,6 +4524,28 @@ fn push_java_call(
     }
     method.invoke_static(&call.owner, &call.name, &call.descriptor);
     call.return_type
+}
+
+/// The value of an `Int` expression made of literals, which kotlinc folds at compile time. The
+/// arithmetic wraps as the JVM's does. A division by zero is left to run.
+fn constant_int(value: &Expr) -> Option<i32> {
+    match value {
+        Expr::Int(number) => Some(*number),
+        Expr::Binary {
+            op, left, right, ..
+        } => {
+            let (left, right) = (constant_int(left)?, constant_int(right)?);
+            match op {
+                BinaryOp::Add => Some(left.wrapping_add(right)),
+                BinaryOp::Subtract => Some(left.wrapping_sub(right)),
+                BinaryOp::Multiply => Some(left.wrapping_mul(right)),
+                BinaryOp::Divide | BinaryOp::Remainder if right == 0 => None,
+                BinaryOp::Divide => Some(left.wrapping_div(right)),
+                BinaryOp::Remainder => Some(left.wrapping_rem(right)),
+            }
+        }
+        _ => None,
+    }
 }
 
 fn int_op(op: BinaryOp) -> IntOp {

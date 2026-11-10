@@ -70,6 +70,10 @@ rmt is a Rust port of the Kotlin/JVM compiler, modeled on
 - A subclass value passed for a superclass parameter is `checkcast` to the parameter's class, as
   `String` for `CharSequence` is. A value of the same class gets no cast. Class-typed parameters get
   `checkNotNullParameter` and `@NotNull` as `String` parameters do.
+- Int expressions made of literals are folded at compile time with JVM wrapping, so `1 + 2 * 3` is
+  `bipush 7`; a division by zero is not folded.
+- A module name other than `main` is written into the metadata of every class and file facade as field
+  101 (a string index, last in the message). `main`, given or not, writes nothing.
 - Metadata is protobuf: messages are written in field-number order, not call order. Strings are
   numbered in first-use order, predefined class names (`kotlin/Unit`, `kotlin/Int`, ...) are stored
   as predefined indices, and nullable types carry the nullable flag before the class name.

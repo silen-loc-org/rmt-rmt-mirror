@@ -21,6 +21,8 @@ const FIELD_TYPE_NULLABLE: u32 = 3;
 const FIELD_FUNCTION_FLAGS: u32 = 9;
 const FIELD_FUNCTION_VERSION_REQUIREMENT: u32 = 31;
 const FIELD_PACKAGE_VERSION_TABLE: u32 = 32;
+/// The module name, written only when it is not the default `main`.
+const FIELD_MODULE_NAME: u32 = 101;
 const FIELD_TABLE_REQUIREMENT: u32 = 1;
 const FIELD_REQUIREMENT_VERSION: u32 = 1;
 const FIELD_REQUIREMENT_KIND: u32 = 6;
@@ -103,7 +105,10 @@ fn version_requirement_table() -> Message {
 
 /// Encodes the `Package` message of a file facade. Returns the `d1` and `d2` strings of
 /// `kotlin.Metadata`.
-pub fn encode_file_facade(functions: &[FunctionSignature]) -> (Vec<String>, Vec<String>) {
+pub fn encode_file_facade(
+    functions: &[FunctionSignature],
+    module_name: Option<&str>,
+) -> (Vec<String>, Vec<String>) {
     let mut strings = StringTable::default();
     let mut package = Message::new();
     for function in functions {
@@ -205,6 +210,9 @@ pub fn encode_file_facade(functions: &[FunctionSignature]) -> (Vec<String>, Vec<
     {
         package.message(FIELD_PACKAGE_VERSION_TABLE, version_requirement_table());
     }
+    if let Some(module) = module_name {
+        package.int32(FIELD_MODULE_NAME, strings.string_index(module));
+    }
     let mut data = strings.serialize_records();
     data.extend(package.into_bytes());
     (encode_bytes(&data), strings.into_strings())
@@ -230,7 +238,7 @@ mod tests {
 
     #[test]
     fn single_unit_function_matches_kotlinc() {
-        let (d1, d2) = encode_file_facade(&[unit_function("main")]);
+        let (d1, d2) = encode_file_facade(&[unit_function("main")], None);
         assert_eq!(d2, vec!["main".to_owned(), String::new()]);
         assert_eq!(d1.len(), 1);
         let bytes: Vec<u32> = d1[0].chars().map(u32::from).collect();

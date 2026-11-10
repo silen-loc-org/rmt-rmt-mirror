@@ -44,12 +44,13 @@ usage = 'arg "<src>" help="Directory with .kt and .java sources"'
 run = 'scripts/oracle.sh "$usage_src"'
 
 [tasks.corpus]
-description = "Run the live kotlinc-vs-rmt oracle on every fixture under tests/fixtures"
+description = "Run the live kotlinc-vs-rmt oracle on every fixture under tests/fixtures and on the Gradle project"
 depends = ["build"]
 run = """
 for dir in tests/fixtures/*/; do
   scripts/oracle.sh "$dir" || exit 1
 done
+scripts/gradle-oracle.sh tests/gradle || exit 1
 """
 
 [tasks.ci]

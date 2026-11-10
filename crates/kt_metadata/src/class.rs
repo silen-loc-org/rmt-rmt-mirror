@@ -15,6 +15,8 @@ const FIELD_CONSTRUCTOR_FLAGS: u32 = 1;
 const FIELD_CONSTRUCTOR_VALUE_PARAMETER: u32 = 2;
 const FIELD_CLASS_SEALED_SUBCLASS: u32 = 16;
 const FIELD_CONSTRUCTOR_SIGNATURE: u32 = 100;
+/// The module name, written only when it is not the default `main`.
+const FIELD_MODULE_NAME: u32 = 101;
 const FIELD_METHOD_SIGNATURE_NAME: u32 = 1;
 const FIELD_METHOD_SIGNATURE_DESC: u32 = 2;
 const FIELD_FUNCTION_NAME: u32 = 2;
@@ -62,6 +64,7 @@ pub struct PropertySignature {
 ///
 /// Strings are numbered in the order kotlinc requests them: the constructor, then the properties,
 /// then the functions. The messages themselves are written in field-number order.
+#[allow(clippy::too_many_arguments)]
 pub fn encode_class(
     internal_name: &str,
     class_flags: i32,
@@ -70,6 +73,7 @@ pub fn encode_class(
     properties: &[PropertySignature],
     functions: &[FunctionSignature],
     sealed_subclasses: &[String],
+    module_name: Option<&str>,
 ) -> (Vec<String>, Vec<String>) {
     let mut strings = StringTable::default();
     let mut class = Message::new();
@@ -147,6 +151,9 @@ pub fn encode_class(
             .map(|name| strings.class_name_index(name))
             .collect();
         class.packed_int32s(FIELD_CLASS_SEALED_SUBCLASS, &indices);
+    }
+    if let Some(module) = module_name {
+        class.int32(FIELD_MODULE_NAME, strings.string_index(module));
     }
     let mut data = strings.serialize_records();
     data.extend(class.into_bytes());
