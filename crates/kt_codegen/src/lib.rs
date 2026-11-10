@@ -250,9 +250,6 @@ pub fn compile(file: &File, options: &Options) -> Result<Vec<Output>, CodegenErr
     for class in &file.classes {
         let mut methods = Vec::with_capacity(class.methods.len());
         for method in &class.methods {
-            if !method.parameters.is_empty() {
-                return Err(unsupported(method.line, "member functions with parameters"));
-            }
             methods.push(signature_of(method)?);
         }
         classes.push(ClassSignature {
@@ -331,7 +328,7 @@ fn check_member(
         .iter()
         .find(|signature| signature.name == function.name)
         .expect("every member has a signature");
-    let mut scope = Scope::with_base(&[], 1);
+    let mut scope = Scope::with_base(&parameters_of(signature), 1);
     check_statements(context, &mut scope, signature, &function.body)?;
     if signature.return_type != Ty::Unit && !always_returns(&function.body) {
         return Err(unsupported(
@@ -369,22 +366,14 @@ fn lower_class(context: &Context, index: usize, class: &Class, source_file: &str
             .iter()
             .find(|signature| signature.name == function.name)
             .expect("every member has a signature");
-        let descriptor = function_descriptor(&[], signature.return_type);
-        let mut method = writer.method(ACC_PUBLIC | ACC_FINAL, &function.name, &descriptor);
-        method.set_entry_locals(vec![VerificationType::Object(class.name.clone())]);
-        if signature.return_type == Ty::String {
-            method.method_annotation(NOT_NULL_ANNOTATION);
-        }
-        let mut scope = Scope::with_base(&[], 1);
-        lower_statements(&mut method, context, &mut scope, &function.body);
-        if !always_returns(&function.body) {
-            method.line(function.end_line);
-            method.return_void();
-        }
-        method.set_max_locals(u16::from(scope.max_slot));
-        method.local_variable("this", &descriptor_of_this, 0);
-        let finished = method.finish();
-        writer.add_method(finished);
+        lower_member(
+            &mut writer,
+            context,
+            class,
+            function,
+            signature,
+            &descriptor_of_this,
+        );
     }
 
     let signatures: Vec<FunctionSignature> = context.classes[index]
@@ -408,6 +397,60 @@ fn lower_class(context: &Context, index: usize, class: &Class, source_file: &str
         path: format!("{}.class", class.name),
         bytes: writer.to_bytes(),
     }
+}
+
+/// Lowers a member function. Slot 0 is `this`, and the parameters follow it.
+fn lower_member(
+    writer: &mut ClassWriter,
+    context: &Context,
+    class: &Class,
+    function: &Function,
+    signature: &Signature,
+    descriptor_of_this: &str,
+) {
+    let parameters = parameters_of(signature);
+    let descriptor = function_descriptor(&signature.parameters, signature.return_type);
+    let mut method = writer.method(ACC_PUBLIC | ACC_FINAL, &function.name, &descriptor);
+    let mut entry = vec![VerificationType::Object(class.name.clone())];
+    entry.extend(parameters.iter().map(|(_, ty)| ty.verification_type()));
+    method.set_entry_locals(entry);
+    if signature.return_type == Ty::String {
+        method.method_annotation(NOT_NULL_ANNOTATION);
+    }
+    method.reserve_parameters(parameters.len());
+    for (index, (_, ty)) in parameters.iter().enumerate() {
+        match ty {
+            Ty::String => method.parameter_annotation(index, NOT_NULL_ANNOTATION),
+            Ty::NullableString => method.parameter_annotation(index, NULLABLE_ANNOTATION),
+            _ => {}
+        }
+    }
+    for (index, (name, ty)) in parameters.iter().enumerate() {
+        if *ty == Ty::String {
+            let slot = u8::try_from(index + 1).expect("too many parameters");
+            method.load_reference(slot);
+            method.ldc_string(name);
+            method.invoke_static(
+                INTRINSICS,
+                "checkNotNullParameter",
+                "(Ljava/lang/Object;Ljava/lang/String;)V",
+            );
+        }
+    }
+    let mut scope = Scope::with_base(&parameters, 1);
+    lower_statements(&mut method, context, &mut scope, &function.body);
+    if !always_returns(&function.body) {
+        method.line(function.end_line);
+        method.return_void();
+    }
+    method.set_max_locals(u16::from(scope.max_slot));
+    method.local_variable("this", descriptor_of_this, 0);
+    for (index, (name, ty)) in parameters.iter().enumerate() {
+        let slot = u16::try_from(index + 1).expect("too many parameters");
+        method.local_variable(name, ty.descriptor(), slot);
+    }
+    let finished = method.finish();
+    writer.add_method(finished);
 }
 /// The JVM class of a file facade: the file name without `.kt`, capitalized, plus `Kt`.
 pub fn facade_class_name(source_file: &str) -> String {
@@ -757,8 +800,16 @@ fn check_value(
                 .iter()
                 .find(|method| method.name == *name)
                 .ok_or_else(|| unsupported(*line, format!("member `{name}`")))?;
-            if !args.is_empty() {
-                return Err(unsupported(*line, "member functions with arguments"));
+            if method.parameters.len() != args.len() {
+                return Err(unsupported(
+                    *line,
+                    format!("member `{name}` with {} arguments", args.len()),
+                ));
+            }
+            for (arg, expected) in args.iter().zip(&method.parameters) {
+                if !check_value(context, scope, arg, *line)?.assignable_to(*expected) {
+                    return Err(unsupported(*line, "argument of another type"));
+                }
             }
             Ok(method.return_type)
         }
@@ -1289,7 +1340,12 @@ fn push_value(method: &mut MethodWriter<'_>, context: &Context, scope: &Scope, v
             method.invoke_static(INTRINSICS, "checkNotNull", "(Ljava/lang/Object;)V");
             Ty::String
         }
-        Expr::Member { receiver, name, .. } => {
+        Expr::Member {
+            receiver,
+            name,
+            args,
+            ..
+        } => {
             let Ty::Class(index) = push_value(method, context, scope, receiver) else {
                 unreachable!("checked before lowering")
             };
@@ -1299,7 +1355,11 @@ fn push_value(method: &mut MethodWriter<'_>, context: &Context, scope: &Scope, v
                 .iter()
                 .find(|method_signature| method_signature.name == *name)
                 .expect("checked before lowering");
-            let descriptor = function_descriptor(&[], method_signature.return_type);
+            for arg in args {
+                push_value(method, context, scope, arg);
+            }
+            let descriptor =
+                function_descriptor(&method_signature.parameters, method_signature.return_type);
             method.invoke_virtual(&class.name, name, &descriptor);
             method_signature.return_type
         }

@@ -15,6 +15,10 @@ const FIELD_METHOD_SIGNATURE_DESC: u32 = 2;
 const FIELD_FUNCTION_NAME: u32 = 2;
 const FIELD_FUNCTION_RETURN_TYPE: u32 = 3;
 const FIELD_TYPE_CLASS_NAME: u32 = 6;
+const FIELD_TYPE_NULLABLE: u32 = 3;
+const FIELD_FUNCTION_VALUE_PARAMETER: u32 = 6;
+const FIELD_VALUE_PARAMETER_NAME: u32 = 2;
+const FIELD_VALUE_PARAMETER_TYPE: u32 = 3;
 
 /// Encodes the `Class` message of a class with a no-argument primary constructor, extending
 /// `kotlin.Any`, and the given member functions. Returns the `d1` and `d2` strings of
@@ -42,11 +46,31 @@ pub fn encode_class(
         let mut message = Message::new();
         message.int32(FIELD_FUNCTION_NAME, strings.string_index(&function.name));
         let mut return_type = Message::new();
+        if function.return_nullable {
+            return_type.int32(FIELD_TYPE_NULLABLE, 1);
+        }
         return_type.int32(
             FIELD_TYPE_CLASS_NAME,
             strings.class_name_index(&function.return_type),
         );
         message.message(FIELD_FUNCTION_RETURN_TYPE, return_type);
+        for parameter in &function.parameters {
+            let mut value = Message::new();
+            value.int32(
+                FIELD_VALUE_PARAMETER_NAME,
+                strings.string_index(&parameter.name),
+            );
+            let mut parameter_type = Message::new();
+            if parameter.nullable {
+                parameter_type.int32(FIELD_TYPE_NULLABLE, 1);
+            }
+            parameter_type.int32(
+                FIELD_TYPE_CLASS_NAME,
+                strings.class_name_index(&parameter.class_name),
+            );
+            value.message(FIELD_VALUE_PARAMETER_TYPE, parameter_type);
+            message.message(FIELD_FUNCTION_VALUE_PARAMETER, value);
+        }
         class.message(FIELD_CLASS_FUNCTION, message);
     }
     let mut data = strings.serialize_records();
