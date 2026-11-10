@@ -211,9 +211,10 @@ pub enum Expr {
     },
     /// A call to a function of the same file or to `println`.
     Call(Call),
-    /// A lambda literal without parameters, such as `{ println("hi") }`. Its body is a list of
-    /// calls.
+    /// A lambda literal, such as `{ println("hi") }` or `{ it + 1 }`. Its `parameter` is the name of
+    /// its one parameter, if it has one.
     Lambda {
+        parameter: Option<String>,
         body: Vec<Statement>,
         line: u32,
         end_line: u32,

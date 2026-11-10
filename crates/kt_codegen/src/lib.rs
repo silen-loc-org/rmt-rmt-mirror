@@ -63,6 +63,13 @@ const FUNCTION0_CLASS: &str = "kotlin/jvm/functions/Function0";
 const FUNCTION0_DESCRIPTOR: &str = "Lkotlin/jvm/functions/Function0;";
 const FUNCTION0_SIGNATURE: &str = "Lkotlin/jvm/functions/Function0<Lkotlin/Unit;>;";
 const FUNCTION0_INVOKE_DESCRIPTOR: &str = "()Ljava/lang/Object;";
+const FUNCTION1_CLASS: &str = "kotlin/jvm/functions/Function1";
+const FUNCTION1_DESCRIPTOR: &str = "Lkotlin/jvm/functions/Function1;";
+const FUNCTION1_SIGNATURE: &str =
+    "Lkotlin/jvm/functions/Function1<-Ljava/lang/Integer;Ljava/lang/Integer;>;";
+const FUNCTION1_INVOKE_DESCRIPTOR: &str = "(Ljava/lang/Object;)Ljava/lang/Object;";
+const INTEGER_LAMBDA_DESCRIPTOR: &str = "(Ljava/lang/Integer;)Ljava/lang/Integer;";
+const INT_LAMBDA_METHOD_DESCRIPTOR: &str = "(I)I";
 const UNIT_CLASS: &str = "kotlin/Unit";
 const UNIT_DESCRIPTOR: &str = "Lkotlin/Unit;";
 const LAMBDA_METHOD_DESCRIPTOR: &str = "()Lkotlin/Unit;";
@@ -125,6 +132,8 @@ enum Ty {
     Erased,
     /// A function of no parameters that returns `Unit`, `() -> Unit`, which is a `Function0`.
     Function0,
+    /// A function of one `Int` that returns an `Int`, `(Int) -> Int`, which is a `Function1`.
+    Function1Int,
 }
 
 impl Ty {
@@ -137,6 +146,7 @@ impl Ty {
             "String" => Some(Ty::String),
             "String?" => Some(Ty::NullableString),
             "() -> Unit" => Some(Ty::Function0),
+            "(Int) -> Int" => Some(Ty::Function1Int),
             _ => None,
         }
     }
@@ -149,6 +159,7 @@ impl Ty {
             Ty::CharSequence => "Ljava/lang/CharSequence;",
             Ty::String | Ty::NullableString => STRING_DESCRIPTOR,
             Ty::Function0 => FUNCTION0_DESCRIPTOR,
+            Ty::Function1Int => FUNCTION1_DESCRIPTOR,
             Ty::Generic(_) | Ty::Erased => OBJECT_DESCRIPTOR,
             Ty::Class(_) => unreachable!("class types never reach a descriptor"),
         }
@@ -160,6 +171,7 @@ impl Ty {
             Ty::String | Ty::NullableString => STRING_CLASS,
             Ty::CharSequence => CHAR_SEQUENCE_CLASS,
             Ty::Function0 => FUNCTION0_CLASS,
+            Ty::Function1Int => FUNCTION1_CLASS,
             Ty::Generic(_) | Ty::Erased => OBJECT_CLASS,
             _ => unreachable!("only references are stored as a reference class"),
         }
@@ -174,6 +186,7 @@ impl Ty {
             Ty::CharSequence => "kotlin/CharSequence",
             Ty::String | Ty::NullableString => "kotlin/String",
             Ty::Function0 => "kotlin/Function0",
+            Ty::Function1Int => "kotlin/Function1",
             Ty::Generic(_) | Ty::Erased => "kotlin/Any",
             Ty::Class(_) => unreachable!("class types never reach the metadata of a signature"),
         }
@@ -191,6 +204,7 @@ impl Ty {
             Ty::String | Ty::NullableString => VerificationType::Object(STRING_CLASS.to_owned()),
             Ty::Unit => VerificationType::Top,
             Ty::Function0 => VerificationType::Object(FUNCTION0_CLASS.to_owned()),
+            Ty::Function1Int => VerificationType::Object(FUNCTION1_CLASS.to_owned()),
             Ty::Generic(_) | Ty::Erased => VerificationType::Object(OBJECT_CLASS.to_owned()),
             Ty::Class(_) => unreachable!("class types are not parameters"),
         }
@@ -222,6 +236,8 @@ struct Lambdas {
 struct PendingLambda {
     name: String,
     file: usize,
+    /// The name of the parameter of a lambda with one `Int` parameter.
+    parameter: Option<String>,
     body: Vec<Statement>,
     end_line: u32,
 }
@@ -522,7 +538,7 @@ pub fn compile(
             if method
                 .parameters
                 .iter()
-                .any(|p| p.type_name.starts_with("() ->"))
+                .any(|p| p.type_name.starts_with('('))
             {
                 return Err(unsupported(method.line, "function types in a class"));
             }
@@ -822,7 +838,9 @@ fn lower_constructor(
     method.reserve_parameters(parameters.len());
     for (index, (_, ty)) in parameters.iter().enumerate() {
         match ty {
-            Ty::String | Ty::Function0 => method.parameter_annotation(index, NOT_NULL_ANNOTATION),
+            Ty::String | Ty::Function0 | Ty::Function1Int => {
+                method.parameter_annotation(index, NOT_NULL_ANNOTATION)
+            }
             Ty::NullableString => method.parameter_annotation(index, NULLABLE_ANNOTATION),
             _ => {}
         }
@@ -1386,7 +1404,9 @@ fn lower_member(
     method.reserve_parameters(parameters.len());
     for (index, (_, ty)) in parameters.iter().enumerate() {
         match ty {
-            Ty::String | Ty::Function0 => method.parameter_annotation(index, NOT_NULL_ANNOTATION),
+            Ty::String | Ty::Function0 | Ty::Function1Int => {
+                method.parameter_annotation(index, NOT_NULL_ANNOTATION)
+            }
             Ty::NullableString => method.parameter_annotation(index, NULLABLE_ANNOTATION),
             _ => {}
         }
@@ -1503,7 +1523,7 @@ fn signature_of(function: &Function) -> Result<Signature, CodegenError> {
             None => return Err(unsupported(function.line, format!("return type `{name}`"))),
         },
     };
-    if return_type == Ty::Function0 {
+    if matches!(return_type, Ty::Function0 | Ty::Function1Int) {
         return Err(unsupported(function.line, "function types as return types"));
     }
     let mut parameters = Vec::with_capacity(function.parameters.len());
@@ -1527,7 +1547,7 @@ fn constructor_signature(class: &Class) -> Result<Signature, CodegenError> {
     if class
         .parameters
         .iter()
-        .any(|p| p.type_name.starts_with("() ->"))
+        .any(|p| p.type_name.starts_with('('))
     {
         return Err(unsupported(class.line, "function types in a class"));
     }
@@ -1600,6 +1620,7 @@ fn type_parameter_of(signature: &Signature, ty: Ty) -> Option<String> {
 fn type_arguments_of(ty: Ty) -> Vec<String> {
     match ty {
         Ty::Function0 => vec![UNIT_CLASS.to_owned()],
+        Ty::Function1Int => vec!["kotlin/Int".to_owned(), "kotlin/Int".to_owned()],
         _ => Vec::new(),
     }
 }
@@ -1623,7 +1644,11 @@ fn value_parameters(signature: &Signature) -> Vec<ValueParameter> {
 /// Whether a function needs a `Signature` attribute: it has type parameters, or a parameter whose
 /// type has type arguments.
 fn needs_signature(signature: &Signature) -> bool {
-    !signature.type_parameters.is_empty() || signature.parameters.contains(&Ty::Function0)
+    !signature.type_parameters.is_empty()
+        || signature
+            .parameters
+            .iter()
+            .any(|ty| matches!(ty, Ty::Function0 | Ty::Function1Int))
 }
 
 /// The generic signature of a function, such as `<T:Ljava/lang/Object;>(TT;)TT;`. The type
@@ -1650,6 +1675,7 @@ fn type_signature(signature: &Signature, ty: Ty) -> String {
     match ty {
         Ty::Generic(index) => format!("T{};", signature.type_parameters[index]),
         Ty::Function0 => FUNCTION0_SIGNATURE.to_owned(),
+        Ty::Function1Int => FUNCTION1_SIGNATURE.to_owned(),
         other => other.descriptor().to_owned(),
     }
 }
@@ -1801,7 +1827,7 @@ fn check_statements(
                 if ty == Ty::Erased {
                     return Err(unsupported(*line, "a local bound to a generic call"));
                 }
-                if ty == Ty::Function0 {
+                if matches!(ty, Ty::Function0 | Ty::Function1Int) {
                     return Err(unsupported(*line, "local values of function type"));
                 }
                 if let Ty::Class(_) = ty {
@@ -1930,7 +1956,7 @@ fn check_println(
             | Ty::Boolean
             | Ty::Generic(_)
             | Ty::Erased => Ok(()),
-            Ty::Unit | Ty::CharSequence | Ty::Class(_) | Ty::Function0 => {
+            Ty::Unit | Ty::CharSequence | Ty::Class(_) | Ty::Function0 | Ty::Function1Int => {
                 Err(unsupported(line, "printing a value of this type"))
             }
         },
@@ -1938,50 +1964,92 @@ fn check_println(
     }
 }
 
-/// Whether `name` is a parameter of function type, which a call may invoke.
-fn is_function_value(scope: &Scope, name: &str) -> bool {
-    matches!(
-        scope.resolve(name),
+/// The function type of `name` when it is a parameter of function type, which a call may invoke.
+fn function_value(scope: &Scope, name: &str) -> Option<Ty> {
+    match scope.resolve(name) {
         Some(Binding {
-            ty: Ty::Function0,
+            ty: ty @ (Ty::Function0 | Ty::Function1Int),
             ..
-        })
-    )
+        }) => Some(ty),
+        _ => None,
+    }
 }
 
-/// Checks a lambda literal. Its body is calls, which the lambda runs as its statements.
+/// Checks a call of a function value: a `Function0` takes no arguments and yields `Unit`, and a
+/// `Function1Int` takes an `Int` and yields an `Int`.
+fn check_function_value_call(
+    context: &Context,
+    scope: &Scope,
+    function: Ty,
+    call: &Call,
+) -> Result<Ty, CodegenError> {
+    match (function, call.args.as_slice()) {
+        (Ty::Function0, []) => Ok(Ty::Unit),
+        (Ty::Function1Int, [arg]) => {
+            if check_value(context, scope, arg, call.line)? == Ty::Int {
+                Ok(Ty::Int)
+            } else {
+                Err(unsupported(
+                    call.line,
+                    "a call of a function value with an argument of another type",
+                ))
+            }
+        }
+        _ => Err(unsupported(
+            call.line,
+            "a call of a function value with these arguments",
+        )),
+    }
+}
+
+/// Checks a lambda literal. A lambda without a parameter is a `Function0`, whose body is calls. A
+/// lambda with one `Int` parameter is a `Function1Int`, whose body is one `Int` expression.
 fn check_lambda(
     context: &Context,
     scope: &Scope,
+    parameter: Option<&str>,
     body: &[Statement],
     line: u32,
-) -> Result<(), CodegenError> {
+) -> Result<Ty, CodegenError> {
     if scope.class.is_some() {
         return Err(unsupported(line, "lambdas in a class"));
     }
-    for statement in body {
-        match statement {
-            Statement::Expr {
-                expr: Expr::Call(call),
-                ..
-            } if call
-                .args
-                .iter()
-                .all(|arg| !matches!(arg, Expr::Lambda { .. })) => {}
-            _ => return Err(unsupported(line, "lambda bodies other than calls")),
+    let Some(name) = parameter else {
+        for statement in body {
+            match statement {
+                Statement::Expr {
+                    expr: Expr::Call(call),
+                    ..
+                } if call
+                    .args
+                    .iter()
+                    .all(|arg| !matches!(arg, Expr::Lambda { .. })) => {}
+                _ => return Err(unsupported(line, "lambda bodies other than calls")),
+            }
         }
-    }
-    let unit = Signature {
-        name: "lambda".to_owned(),
-        type_parameters: Vec::new(),
-        open: false,
-        synthetic: false,
-        parameter_names: Vec::new(),
-        parameters: Vec::new(),
-        return_type: Ty::Unit,
+        let unit = Signature {
+            name: "lambda".to_owned(),
+            type_parameters: Vec::new(),
+            open: false,
+            synthetic: false,
+            parameter_names: Vec::new(),
+            parameters: Vec::new(),
+            return_type: Ty::Unit,
+        };
+        let mut lambda = Scope::new(scope.file, &[]);
+        check_statements(context, &mut lambda, &unit, body)?;
+        return Ok(Ty::Function0);
     };
-    let mut lambda = Scope::new(scope.file, &[]);
-    check_statements(context, &mut lambda, &unit, body)
+    match body {
+        [Statement::Expr { expr, .. }] => {
+            let lambda = Scope::new(scope.file, &[(name.to_owned(), Ty::Int)]);
+            if check_value(context, &lambda, expr, line)? != Ty::Int {
+                return Err(unsupported(line, "a lambda result other than Int"));
+            }
+            Ok(Ty::Function1Int)
+        }
+        _ => Err(unsupported(line, "a lambda body other than one expression")),
+    }
 }
 
 /// Returns the type of a value expression, checking everything it refers to.
@@ -1993,11 +2061,11 @@ fn check_value(
 ) -> Result<Ty, CodegenError> {
     match value {
         Expr::Lambda {
-            body, line: start, ..
-        } => {
-            check_lambda(context, scope, body, *start)?;
-            Ok(Ty::Function0)
-        }
+            parameter,
+            body,
+            line: start,
+            ..
+        } => check_lambda(context, scope, parameter.as_deref(), body, *start),
         Expr::String(_) => Ok(Ty::String),
         Expr::Int(_) => Ok(Ty::Int),
         Expr::Null => Ok(Ty::NullableString),
@@ -2116,15 +2184,8 @@ fn check_value(
             if call.callee == "println" {
                 return Err(unsupported(call.line, "println used as a value"));
             }
-            if is_function_value(scope, &call.callee) {
-                return if call.args.is_empty() {
-                    Ok(Ty::Unit)
-                } else {
-                    Err(unsupported(
-                        call.line,
-                        "a call of a function value with arguments",
-                    ))
-                };
+            if let Some(function) = function_value(scope, &call.callee) {
+                return check_function_value_call(context, scope, function, call);
             }
             if let Some((_, method)) = this_method(context, scope, &call.callee) {
                 if method.parameters.len() != call.args.len() {
@@ -2504,13 +2565,15 @@ fn lower_function(class: &mut ClassWriter, context: &Context, file: usize, funct
     method.reserve_parameters(parameters.len());
     for (index, (_, ty)) in parameters.iter().enumerate() {
         match ty {
-            Ty::String | Ty::Function0 => method.parameter_annotation(index, NOT_NULL_ANNOTATION),
+            Ty::String | Ty::Function0 | Ty::Function1Int => {
+                method.parameter_annotation(index, NOT_NULL_ANNOTATION)
+            }
             Ty::NullableString => method.parameter_annotation(index, NULLABLE_ANNOTATION),
             _ => {}
         }
     }
     for (slot, (name, ty)) in parameters.iter().enumerate() {
-        if matches!(ty, Ty::String | Ty::Function0) {
+        if matches!(ty, Ty::String | Ty::Function0 | Ty::Function1Int) {
             let slot = u8::try_from(slot).expect("too many parameters");
             method.load_reference(slot);
             method.ldc_string(name);
@@ -2569,22 +2632,50 @@ fn lower_pending_lambdas(class: &mut ClassWriter, context: &Context) {
     }
 }
 
-/// Lowers a lambda as a private static method that returns `Unit`. The `invokedynamic` that creates
-/// it implements `Function0` with this method.
+/// Lowers a lambda as a private static method. A lambda without a parameter returns `Unit`; one with
+/// an `Int` parameter takes and returns an `int`. The `invokedynamic` that creates it implements the
+/// function interface with this method.
 fn lower_lambda(class: &mut ClassWriter, context: &Context, lambda: &PendingLambda) {
     let mut method = class.method(
         ACC_PRIVATE | ACC_STATIC | ACC_FINAL,
         &lambda.name,
-        LAMBDA_METHOD_DESCRIPTOR,
+        lambda_method_descriptor(&lambda.parameter),
     );
-    let mut scope = Scope::new(lambda.file, &[]);
-    lower_statements(&mut method, context, &mut scope, &lambda.body);
-    method.force_line(lambda.end_line);
-    method.get_static(UNIT_CLASS, "INSTANCE", UNIT_DESCRIPTOR);
-    method.return_reference();
-    method.set_max_locals(u16::from(scope.max_slot));
+    match &lambda.parameter {
+        None => {
+            let mut scope = Scope::new(lambda.file, &[]);
+            lower_statements(&mut method, context, &mut scope, &lambda.body);
+            method.force_line(lambda.end_line);
+            method.get_static(UNIT_CLASS, "INSTANCE", UNIT_DESCRIPTOR);
+            method.return_reference();
+            method.set_max_locals(u16::from(scope.max_slot));
+        }
+        Some(name) => {
+            let [Statement::Expr { expr, line }] = lambda.body.as_slice() else {
+                unreachable!("checked before lowering")
+            };
+            let result = [Statement::Return {
+                value: Some(expr.clone()),
+                line: *line,
+                end_line: *line,
+            }];
+            method.set_entry_locals(vec![VerificationType::Integer]);
+            let mut scope = Scope::new(lambda.file, &[(name.clone(), Ty::Int)]);
+            lower_statements(&mut method, context, &mut scope, &result);
+            method.set_max_locals(u16::from(scope.max_slot));
+            method.local_variable(name, "I", 0);
+        }
+    }
     let finished = method.finish();
     class.add_method(finished);
+}
+
+/// The descriptor of the method that a lambda is lowered to.
+fn lambda_method_descriptor(parameter: &Option<String>) -> &'static str {
+    match parameter {
+        None => LAMBDA_METHOD_DESCRIPTOR,
+        Some(_) => INT_LAMBDA_METHOD_DESCRIPTOR,
+    }
 }
 
 fn lower_statements(
@@ -3120,7 +3211,12 @@ fn push_value(method: &mut MethodWriter<'_>, context: &Context, scope: &Scope, v
                 Ty::Int
             }
         },
-        Expr::Lambda { body, end_line, .. } => {
+        Expr::Lambda {
+            parameter,
+            body,
+            end_line,
+            ..
+        } => {
             let name = {
                 let mut lambdas = context.lambdas.borrow_mut();
                 let name = format!("{}$lambda${}", lambdas.function, lambdas.next);
@@ -3128,42 +3224,68 @@ fn push_value(method: &mut MethodWriter<'_>, context: &Context, scope: &Scope, v
                 lambdas.pending.push(PendingLambda {
                     name: name.clone(),
                     file: scope.file,
+                    parameter: parameter.clone(),
                     body: body.clone(),
                     end_line: *end_line,
                 });
                 name
             };
             let facade = &context.files[scope.file].facade;
+            let (ty, sam, instantiated) = match parameter {
+                None => (
+                    Ty::Function0,
+                    FUNCTION0_INVOKE_DESCRIPTOR,
+                    LAMBDA_METHOD_DESCRIPTOR,
+                ),
+                Some(_) => (
+                    Ty::Function1Int,
+                    FUNCTION1_INVOKE_DESCRIPTOR,
+                    INTEGER_LAMBDA_DESCRIPTOR,
+                ),
+            };
             method.invoke_dynamic(
                 "invoke",
-                &format!("(){FUNCTION0_DESCRIPTOR}"),
+                &format!("(){}", ty.descriptor()),
                 &Bootstrap {
                     kind: REF_INVOKE_STATIC,
                     owner: LAMBDA_METAFACTORY,
                     name: "metafactory",
                     descriptor: METAFACTORY_DESCRIPTOR,
                     arguments: vec![
-                        BootstrapArgument::MethodType(FUNCTION0_INVOKE_DESCRIPTOR),
+                        BootstrapArgument::MethodType(sam),
                         BootstrapArgument::MethodHandle {
                             kind: REF_INVOKE_STATIC,
                             owner: facade,
                             name: &name,
-                            descriptor: LAMBDA_METHOD_DESCRIPTOR,
+                            descriptor: lambda_method_descriptor(parameter),
                         },
-                        BootstrapArgument::MethodType(LAMBDA_METHOD_DESCRIPTOR),
+                        BootstrapArgument::MethodType(instantiated),
                     ],
                 },
             );
-            Ty::Function0
+            ty
         }
-        Expr::Call(call) if is_function_value(scope, &call.callee) => {
+        Expr::Call(call) if function_value(scope, &call.callee).is_some() => {
+            let function = function_value(scope, &call.callee).expect("checked before lowering");
             let binding = scope
                 .resolve(&call.callee)
                 .expect("checked before lowering");
             load_binding(method, scope, &call.callee, binding);
-            method.invoke_interface(FUNCTION0_CLASS, "invoke", FUNCTION0_INVOKE_DESCRIPTOR);
-            method.pop();
-            Ty::Unit
+            match function {
+                Ty::Function1Int => {
+                    push_value(method, context, scope, &call.args[0]);
+                    method.invoke_static("java/lang/Integer", "valueOf", "(I)Ljava/lang/Integer;");
+                    method.invoke_interface(FUNCTION1_CLASS, "invoke", FUNCTION1_INVOKE_DESCRIPTOR);
+                    method.check_cast("java/lang/Number");
+                    method.invoke_virtual("java/lang/Number", "intValue", "()I");
+                    Ty::Int
+                }
+                _ => {
+                    method.invoke_interface(FUNCTION0_CLASS, "invoke", FUNCTION0_INVOKE_DESCRIPTOR);
+                    method.pop();
+                    Ty::Unit
+                }
+            }
         }
         Expr::Call(call) if this_method(context, scope, &call.callee).is_some() => {
             let (index, signature) =

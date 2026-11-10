@@ -9,6 +9,7 @@ pub fn parse(source: &str) -> Result<File, ParseError> {
     let mut parser = Parser {
         tokens: tokenize(source)?,
         position: 0,
+        uses_it: false,
     };
     let mut package = String::new();
     if parser.is_word("package") {
@@ -41,6 +42,8 @@ pub fn parse(source: &str) -> Result<File, ParseError> {
 struct Parser {
     tokens: Vec<Spanned>,
     position: usize,
+    /// Whether the lambda being parsed refers to `it`, which makes it a lambda with one parameter.
+    uses_it: bool,
 }
 
 /// The modifiers in front of a class or function. `open` and `override` are not keywords: they are
@@ -253,14 +256,24 @@ impl Parser {
         Ok(parameters)
     }
 
-    /// A type name, with `?` when it is nullable. A function type `() -> R` is named by its text.
+    /// A type name, with `?` when it is nullable. A function type such as `(Int) -> Int` is named
+    /// by its text.
     fn type_name(&mut self, what: &str) -> Result<String, ParseError> {
         if self.peek().token == Token::LParen {
             self.advance();
+            let mut parameters = Vec::new();
+            while self.peek().token != Token::RParen {
+                parameters.push(self.identifier("a parameter type of a function type")?);
+                if self.peek().token == Token::Comma {
+                    self.advance();
+                } else {
+                    break;
+                }
+            }
             self.expect(Token::RParen, "`)`")?;
             self.expect(Token::Arrow, "`->`")?;
             let result = self.identifier("the result type of a function type")?;
-            return Ok(format!("() -> {result}"));
+            return Ok(format!("({}) -> {result}", parameters.join(", ")));
         }
         let mut name = self.identifier(what)?;
         if self.peek().token == Token::Question {
@@ -709,6 +722,9 @@ impl Parser {
                     self.advance();
                     return self.call_arguments(name, line);
                 }
+                if name == "it" {
+                    self.uses_it = true;
+                }
                 if self.peek().token == Token::LBrace {
                     let lambda = self.lambda()?;
                     return Ok(Expr::Call(Call {
@@ -731,15 +747,60 @@ impl Parser {
         Ok(Expr::Call(Call { callee, args, line }))
     }
 
-    /// A lambda literal, which starts at its `{`.
+    /// A lambda literal, which starts at its `{`. Its parameter is `x` in `{ x -> ... }`, or `it`
+    /// when the body refers to `it` without a declared parameter.
     fn lambda(&mut self) -> Result<Expr, ParseError> {
-        let line = self.peek().line;
-        let (body, end_line) = self.block()?;
+        let line = self.expect(Token::LBrace, "`{`")?.line;
+        let explicit = match &self.peek().token {
+            Token::Ident(name) if *self.peek_next() == Token::Arrow => Some(name.clone()),
+            _ => None,
+        };
+        if explicit.is_some() {
+            self.advance();
+            self.advance();
+        }
+        let outer = std::mem::replace(&mut self.uses_it, false);
+        let mut body = Vec::new();
+        while self.peek().token != Token::RBrace {
+            if self.at_end() {
+                return Err(self.error("unexpected end of file, missing `}`".to_owned()));
+            }
+            body.push(self.lambda_statement()?);
+            if self.peek().token == Token::Semicolon {
+                self.advance();
+            }
+        }
+        let end_line = self.advance().line;
+        let uses_it = std::mem::replace(&mut self.uses_it, outer);
+        let parameter = explicit.or_else(|| uses_it.then(|| "it".to_owned()));
         Ok(Expr::Lambda {
+            parameter,
             body,
             line,
             end_line,
         })
+    }
+
+    /// A statement of a lambda body. Unlike a statement of a block, it may be any expression, since
+    /// the last expression of a lambda is its result.
+    fn lambda_statement(&mut self) -> Result<Statement, ParseError> {
+        let line = self.peek().line;
+        match self.peek().token.clone() {
+            Token::Return
+            | Token::Break
+            | Token::Continue
+            | Token::If
+            | Token::When
+            | Token::While
+            | Token::For
+            | Token::Val
+            | Token::Var => self.statement(),
+            Token::Ident(_) if *self.peek_next() == Token::Assign => self.statement(),
+            _ => Ok(Statement::Expr {
+                expr: self.expression()?,
+                line,
+            }),
+        }
     }
 
     /// The arguments of a call, up to and including the closing parenthesis.
