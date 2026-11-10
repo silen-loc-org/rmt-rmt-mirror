@@ -43,4 +43,4 @@ kotlinc (`javap -v -p`) is written down as the next thing to learn.
 | 15 | A real project: compile one of the user's Kotlin+Java modules with byte-identical output | `project` | |
 | 16 | kotlinc's own source compiles with rmt and the output runs the kotlinc test suite | `self` | |
 
-Steps 1 to 7 are complete apart from Unit expression bodies. Step 8 is complete: 8a to 8d are done. Step 10 is done in its narrow form: static Java methods from JDK and from `.java` sources. Step 9 is done in its narrow form: non-inline `String` and `kotlin.text` functions. The collections part of step 9 (generic, boxed, vararg calls) and the inline and default-argument calls are still open.
+Steps 1 to 7 are complete apart from Unit expression bodies. Step 8 is complete (8a to 8d). Steps 9 and 10 are done in narrow form: the stdlib's non-inline `String` and `kotlin.text` functions (step 9), and static methods of the JDK and of `.java` sources in the same compilation (step 10). The open parts of 9 and 10 are listed in the table. Step 11 is next.
