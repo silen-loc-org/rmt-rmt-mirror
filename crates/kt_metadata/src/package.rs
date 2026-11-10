@@ -17,6 +17,13 @@ const FIELD_VALUE_PARAMETER_TYPE: u32 = 3;
 const FIELD_TYPE_CLASS_NAME: u32 = 6;
 const FIELD_TYPE_NULLABLE: u32 = 3;
 const FIELD_FUNCTION_FLAGS: u32 = 9;
+const FIELD_FUNCTION_TYPE_PARAMETER: u32 = 4;
+const FIELD_FUNCTION_JVM_SIGNATURE: u32 = 100;
+const FIELD_TYPE_PARAMETER_ID: u32 = 1;
+const FIELD_TYPE_PARAMETER_NAME: u32 = 2;
+/// The name of the type parameter a `Type` refers to.
+const FIELD_TYPE_PARAMETER_NAME_REFERENCE: u32 = 9;
+const FIELD_JVM_METHOD_SIGNATURE_DESC: u32 = 2;
 const FIELD_VALUE_PARAMETER_FLAGS: u32 = 1;
 
 /// Default flags of a declaration: public, final, not annotated. kotlinc leaves them out.
@@ -39,10 +46,17 @@ pub const DECLARES_DEFAULT_VALUE: i32 = 2;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FunctionSignature {
     pub name: String,
+    /// The names of the type parameters, in declaration order.
+    pub type_parameters: Vec<String>,
     pub parameters: Vec<ValueParameter>,
     /// JVM internal name of the return type, such as `kotlin/Unit` or `kotlin/Int`.
     pub return_type: String,
     pub return_nullable: bool,
+    /// The type parameter that the return type is, if it is one.
+    pub return_type_parameter: Option<String>,
+    /// The JVM descriptor of a generic function, which the metadata states because it cannot be
+    /// derived from the types.
+    pub jvm_descriptor: Option<String>,
     /// The flags of the function: its visibility, modality and kind, as the metadata encodes them.
     /// kotlinc leaves out the default, `DEFAULT_FLAGS`.
     pub flags: i32,
@@ -54,6 +68,8 @@ pub struct ValueParameter {
     pub name: String,
     pub class_name: String,
     pub nullable: bool,
+    /// The type parameter that the parameter's type is, if it is one.
+    pub type_parameter: Option<String>,
     /// Whether the parameter declares a default value.
     pub declares_default: bool,
 }
@@ -64,17 +80,35 @@ pub fn encode_file_facade(functions: &[FunctionSignature]) -> (Vec<String>, Vec<
     let mut strings = StringTable::default();
     let mut package = Message::new();
     for function in functions {
-        let mut message = Message::new();
-        message.int32(FIELD_FUNCTION_NAME, strings.string_index(&function.name));
-        let mut return_type = Message::new();
-        if function.return_nullable {
-            return_type.int32(FIELD_TYPE_NULLABLE, 1);
+        // The strings are numbered in the order they are first used here; the fields are written in
+        // field-number order.
+        let name = strings.string_index(&function.name);
+        let mut type_parameters = Vec::with_capacity(function.type_parameters.len());
+        for (id, parameter) in function.type_parameters.iter().enumerate() {
+            let mut message = Message::new();
+            message.int32(FIELD_TYPE_PARAMETER_ID, id as i32);
+            message.int32(FIELD_TYPE_PARAMETER_NAME, strings.string_index(parameter));
+            type_parameters.push(message);
         }
-        return_type.int32(
-            FIELD_TYPE_CLASS_NAME,
-            strings.class_name_index(&function.return_type),
-        );
-        message.message(FIELD_FUNCTION_RETURN_TYPE, return_type);
+        let mut return_type = Message::new();
+        match &function.return_type_parameter {
+            Some(parameter) => {
+                return_type.int32(
+                    FIELD_TYPE_PARAMETER_NAME_REFERENCE,
+                    strings.string_index(parameter),
+                );
+            }
+            None => {
+                if function.return_nullable {
+                    return_type.int32(FIELD_TYPE_NULLABLE, 1);
+                }
+                return_type.int32(
+                    FIELD_TYPE_CLASS_NAME,
+                    strings.class_name_index(&function.return_type),
+                );
+            }
+        }
+        let mut parameters = Vec::with_capacity(function.parameters.len());
         for parameter in &function.parameters {
             let mut value = Message::new();
             if parameter.declares_default {
@@ -85,18 +119,45 @@ pub fn encode_file_facade(functions: &[FunctionSignature]) -> (Vec<String>, Vec<
                 strings.string_index(&parameter.name),
             );
             let mut parameter_type = Message::new();
-            if parameter.nullable {
-                parameter_type.int32(FIELD_TYPE_NULLABLE, 1);
+            match &parameter.type_parameter {
+                Some(type_parameter) => parameter_type.int32(
+                    FIELD_TYPE_PARAMETER_NAME_REFERENCE,
+                    strings.string_index(type_parameter),
+                ),
+                None => {
+                    if parameter.nullable {
+                        parameter_type.int32(FIELD_TYPE_NULLABLE, 1);
+                    }
+                    parameter_type.int32(
+                        FIELD_TYPE_CLASS_NAME,
+                        strings.class_name_index(&parameter.class_name),
+                    );
+                }
             }
-            parameter_type.int32(
-                FIELD_TYPE_CLASS_NAME,
-                strings.class_name_index(&parameter.class_name),
-            );
             value.message(FIELD_VALUE_PARAMETER_TYPE, parameter_type);
+            parameters.push(value);
+        }
+        let jvm_signature = function
+            .jvm_descriptor
+            .as_ref()
+            .map(|descriptor| strings.string_index(descriptor));
+
+        let mut message = Message::new();
+        message.int32(FIELD_FUNCTION_NAME, name);
+        message.message(FIELD_FUNCTION_RETURN_TYPE, return_type);
+        for type_parameter in type_parameters {
+            message.message(FIELD_FUNCTION_TYPE_PARAMETER, type_parameter);
+        }
+        for value in parameters {
             message.message(FIELD_FUNCTION_VALUE_PARAMETER, value);
         }
         if function.flags != DEFAULT_FLAGS {
             message.int32(FIELD_FUNCTION_FLAGS, function.flags);
+        }
+        if let Some(index) = jvm_signature {
+            let mut signature = Message::new();
+            signature.int32(FIELD_JVM_METHOD_SIGNATURE_DESC, index);
+            message.message(FIELD_FUNCTION_JVM_SIGNATURE, signature);
         }
         package.message(FIELD_PACKAGE_FUNCTION, message);
     }
@@ -112,9 +173,12 @@ mod tests {
     fn unit_function(name: &str) -> FunctionSignature {
         FunctionSignature {
             name: name.to_owned(),
+            type_parameters: Vec::new(),
             parameters: Vec::new(),
             return_type: "kotlin/Unit".to_owned(),
             return_nullable: false,
+            return_type_parameter: None,
+            jvm_descriptor: None,
             flags: DEFAULT_FLAGS,
         }
     }

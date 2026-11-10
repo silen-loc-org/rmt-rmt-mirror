@@ -48,6 +48,8 @@ pub struct SuperCall {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Function {
     pub name: String,
+    /// The type parameters of a generic function, such as `T` in `fun <T> first(...)`.
+    pub type_params: Vec<String>,
     /// Declared with `open`.
     pub open: bool,
     /// Declared with `override`.

@@ -43,6 +43,8 @@ const NOT_NULL_ANNOTATION: &str = "Lorg/jetbrains/annotations/NotNull;";
 const NULLABLE_ANNOTATION: &str = "Lorg/jetbrains/annotations/Nullable;";
 const STRING_BUILDER: &str = "java/lang/StringBuilder";
 const STRING_CLASS: &str = "java/lang/String";
+const OBJECT_CLASS: &str = "java/lang/Object";
+const OBJECT_DESCRIPTOR: &str = "Ljava/lang/Object;";
 const CHAR_SEQUENCE_CLASS: &str = "java/lang/CharSequence";
 /// The package of the Java classes that a file sees without an import.
 const JAVA_DEFAULT_PACKAGE: &str = "java/lang";
@@ -104,6 +106,12 @@ enum Ty {
     CharSequence,
     /// An instance of the class with this index in `Context::classes`.
     Class(usize),
+    /// A type parameter of the generic function being lowered, by its index among the function's
+    /// type parameters. It is erased to `Object`.
+    Generic(usize),
+    /// The result of a generic call whose type argument is a reference. It is erased to `Object`,
+    /// so the only use kotlinc makes of it without a cast, printing, is the only use allowed.
+    Erased,
 }
 
 impl Ty {
@@ -126,7 +134,18 @@ impl Ty {
             Ty::Boolean => "Z",
             Ty::CharSequence => "Ljava/lang/CharSequence;",
             Ty::String | Ty::NullableString => STRING_DESCRIPTOR,
+            Ty::Generic(_) | Ty::Erased => OBJECT_DESCRIPTOR,
             Ty::Class(_) => unreachable!("class types never reach a descriptor"),
+        }
+    }
+
+    /// The JVM internal name of the class that a reference of this type is stored as.
+    fn reference_class(self) -> &'static str {
+        match self {
+            Ty::String | Ty::NullableString => STRING_CLASS,
+            Ty::CharSequence => CHAR_SEQUENCE_CLASS,
+            Ty::Generic(_) | Ty::Erased => OBJECT_CLASS,
+            _ => unreachable!("only references are stored as a reference class"),
         }
     }
 
@@ -138,6 +157,7 @@ impl Ty {
             Ty::Boolean => "kotlin/Boolean",
             Ty::CharSequence => "kotlin/CharSequence",
             Ty::String | Ty::NullableString => "kotlin/String",
+            Ty::Generic(_) | Ty::Erased => "kotlin/Any",
             Ty::Class(_) => unreachable!("class types never reach the metadata of a signature"),
         }
     }
@@ -153,6 +173,7 @@ impl Ty {
             Ty::CharSequence => VerificationType::Object(CHAR_SEQUENCE_CLASS.to_owned()),
             Ty::String | Ty::NullableString => VerificationType::Object(STRING_CLASS.to_owned()),
             Ty::Unit => VerificationType::Top,
+            Ty::Generic(_) | Ty::Erased => VerificationType::Object(OBJECT_CLASS.to_owned()),
             Ty::Class(_) => unreachable!("class types are not parameters"),
         }
     }
@@ -242,6 +263,8 @@ struct Property {
 
 struct Signature {
     name: String,
+    /// The type parameters of a generic function, by name. `Ty::Generic` refers to them by index.
+    type_parameters: Vec<String>,
     /// Open or overriding, so that a subclass may override it. Such a member is not final.
     open: bool,
     /// Generated for a data class. Its code comes from `lower_data_members`, and its metadata from
@@ -456,6 +479,9 @@ pub fn compile(
     for (index, (file_index, class)) in declarations.iter().enumerate() {
         let mut methods = Vec::with_capacity(class.methods.len());
         for method in &class.methods {
+            if !method.type_params.is_empty() {
+                return Err(unsupported(method.line, "generic member functions"));
+            }
             methods.push(signature_of(method)?);
         }
         if class.data {
@@ -1141,6 +1167,7 @@ fn data_signatures(class: &Class) -> Result<Vec<Signature>, CodegenError> {
     for (index, property) in properties.iter().enumerate() {
         signatures.push(Signature {
             name: format!("component{}", index + 1),
+            type_parameters: Vec::new(),
             open: false,
             synthetic: true,
             parameter_names: Vec::new(),
@@ -1150,6 +1177,7 @@ fn data_signatures(class: &Class) -> Result<Vec<Signature>, CodegenError> {
     }
     signatures.push(Signature {
         name: "hashCode".to_owned(),
+        type_parameters: Vec::new(),
         open: true,
         synthetic: true,
         parameter_names: Vec::new(),
@@ -1158,6 +1186,7 @@ fn data_signatures(class: &Class) -> Result<Vec<Signature>, CodegenError> {
     });
     signatures.push(Signature {
         name: "toString".to_owned(),
+        type_parameters: Vec::new(),
         open: true,
         synthetic: true,
         parameter_names: Vec::new(),
@@ -1174,14 +1203,18 @@ fn data_metadata(class_signature: &ClassSignature) -> Vec<FunctionSignature> {
     let mut functions = Vec::new();
     for (index, property) in class_signature.properties.iter().enumerate() {
         functions.push(FunctionSignature {
+            type_parameters: Vec::new(),
             name: format!("component{}", index + 1),
             parameters: Vec::new(),
             return_type: property.ty.metadata_class().to_owned(),
             return_nullable: property.ty.is_nullable(),
+            return_type_parameter: None,
+            jvm_descriptor: None,
             flags: member + OPERATOR_FUNCTION,
         });
     }
     functions.push(FunctionSignature {
+        type_parameters: Vec::new(),
         name: "copy".to_owned(),
         parameters: class_signature
             .properties
@@ -1190,38 +1223,51 @@ fn data_metadata(class_signature: &ClassSignature) -> Vec<FunctionSignature> {
                 name: property.name.clone(),
                 class_name: property.ty.metadata_class().to_owned(),
                 nullable: property.ty.is_nullable(),
+                type_parameter: None,
                 declares_default: true,
             })
             .collect(),
         return_type: class_signature.name.clone(),
         return_nullable: false,
+        return_type_parameter: None,
+        jvm_descriptor: None,
         flags: member,
     });
     let overriding = member + OPEN_MODALITY + RETURN_VALUE_STATUS;
     functions.push(FunctionSignature {
+        type_parameters: Vec::new(),
         name: "equals".to_owned(),
         parameters: vec![ValueParameter {
             name: "other".to_owned(),
             class_name: "kotlin/Any".to_owned(),
             nullable: true,
+            type_parameter: None,
             declares_default: false,
         }],
         return_type: "kotlin/Boolean".to_owned(),
         return_nullable: false,
+        return_type_parameter: None,
+        jvm_descriptor: None,
         flags: overriding + OPERATOR_FUNCTION,
     });
     functions.push(FunctionSignature {
+        type_parameters: Vec::new(),
         name: "hashCode".to_owned(),
         parameters: Vec::new(),
         return_type: "kotlin/Int".to_owned(),
         return_nullable: false,
+        return_type_parameter: None,
+        jvm_descriptor: None,
         flags: overriding,
     });
     functions.push(FunctionSignature {
+        type_parameters: Vec::new(),
         name: "toString".to_owned(),
         parameters: Vec::new(),
         return_type: "kotlin/String".to_owned(),
         return_nullable: false,
+        return_type_parameter: None,
+        jvm_descriptor: None,
         flags: overriding,
     });
     functions
@@ -1388,10 +1434,19 @@ fn check_super_constructor(
     Ok(())
 }
 
+/// The type named `name` in a function with these type parameters.
+fn type_named(name: &str, type_params: &[String]) -> Option<Ty> {
+    match type_params.iter().position(|param| param == name) {
+        Some(index) => Some(Ty::Generic(index)),
+        None => Ty::from_name(name),
+    }
+}
+
 fn signature_of(function: &Function) -> Result<Signature, CodegenError> {
+    let type_params = &function.type_params;
     let return_type = match &function.return_type {
         None => Ty::Unit,
-        Some(name) => match Ty::from_name(name) {
+        Some(name) => match type_named(name, type_params) {
             Some(Ty::NullableString) => {
                 return Err(unsupported(function.line, "nullable return types"));
             }
@@ -1402,10 +1457,11 @@ fn signature_of(function: &Function) -> Result<Signature, CodegenError> {
     let mut parameters = Vec::with_capacity(function.parameters.len());
     let parameter_names = function.parameters.iter().map(|p| p.name.clone()).collect();
     for parameter in &function.parameters {
-        parameters.push(parameter_type(parameter)?);
+        parameters.push(parameter_type(parameter, type_params)?);
     }
     Ok(Signature {
         name: function.name.clone(),
+        type_parameters: type_params.clone(),
         open: function.open || function.overrides,
         synthetic: false,
         parameter_names,
@@ -1418,10 +1474,11 @@ fn signature_of(function: &Function) -> Result<Signature, CodegenError> {
 fn constructor_signature(class: &Class) -> Result<Signature, CodegenError> {
     let mut parameters = Vec::with_capacity(class.parameters.len());
     for parameter in &class.parameters {
-        parameters.push(parameter_type(parameter)?);
+        parameters.push(parameter_type(parameter, &[])?);
     }
     Ok(Signature {
         name: "<init>".to_owned(),
+        type_parameters: Vec::new(),
         open: false,
         synthetic: false,
         parameter_names: class.parameters.iter().map(|p| p.name.clone()).collect(),
@@ -1436,15 +1493,15 @@ fn properties_of(class: &Class) -> Result<Vec<Property>, CodegenError> {
     for parameter in class.parameters.iter().filter(|p| p.property) {
         properties.push(Property {
             name: parameter.name.clone(),
-            ty: parameter_type(parameter)?,
+            ty: parameter_type(parameter, &[])?,
             line: parameter.line,
         });
     }
     Ok(properties)
 }
 
-fn parameter_type(parameter: &Parameter) -> Result<Ty, CodegenError> {
-    match Ty::from_name(&parameter.type_name) {
+fn parameter_type(parameter: &Parameter, type_params: &[String]) -> Result<Ty, CodegenError> {
+    match type_named(&parameter.type_name, type_params) {
         Some(Ty::Unit) | None => Err(unsupported(
             parameter.line,
             format!("parameter type `{}`", parameter.type_name),
@@ -1454,16 +1511,29 @@ fn parameter_type(parameter: &Parameter) -> Result<Ty, CodegenError> {
 }
 
 fn metadata_signature(signature: &Signature) -> FunctionSignature {
+    let jvm_descriptor = (!signature.type_parameters.is_empty())
+        .then(|| function_descriptor(&signature.parameters, signature.return_type));
     FunctionSignature {
         name: signature.name.clone(),
+        type_parameters: signature.type_parameters.clone(),
         parameters: value_parameters(signature),
         return_type: signature.return_type.metadata_class().to_owned(),
         return_nullable: signature.return_type.is_nullable(),
+        return_type_parameter: type_parameter_of(signature, signature.return_type),
+        jvm_descriptor,
         flags: if signature.open {
             DEFAULT_FLAGS + OPEN_MODALITY
         } else {
             DEFAULT_FLAGS
         },
+    }
+}
+
+/// The name of the type parameter that a type of `signature` is, if it is one.
+fn type_parameter_of(signature: &Signature, ty: Ty) -> Option<String> {
+    match ty {
+        Ty::Generic(index) => Some(signature.type_parameters[index].clone()),
+        _ => None,
     }
 }
 
@@ -1476,9 +1546,32 @@ fn value_parameters(signature: &Signature) -> Vec<ValueParameter> {
             name: name.clone(),
             class_name: ty.metadata_class().to_owned(),
             nullable: ty.is_nullable(),
+            type_parameter: type_parameter_of(signature, *ty),
             declares_default: false,
         })
         .collect()
+}
+
+/// The generic signature of a function with type parameters, such as `<T:Ljava/lang/Object;>(TT;)TT;`.
+fn generic_signature(signature: &Signature) -> String {
+    let mut out = String::from("<");
+    for name in &signature.type_parameters {
+        out.push_str(&format!("{name}:{OBJECT_DESCRIPTOR}"));
+    }
+    out.push_str(">(");
+    for ty in &signature.parameters {
+        out.push_str(&type_signature(signature, *ty));
+    }
+    out.push(')');
+    out.push_str(&type_signature(signature, signature.return_type));
+    out
+}
+
+fn type_signature(signature: &Signature, ty: Ty) -> String {
+    match ty {
+        Ty::Generic(index) => format!("T{};", signature.type_parameters[index]),
+        other => other.descriptor().to_owned(),
+    }
 }
 
 fn function_descriptor(parameters: &[Ty], return_type: Ty) -> String {
@@ -1596,7 +1689,7 @@ fn check_statements(
             },
             Statement::Return { value, line, .. } => match (value, signature.return_type) {
                 (None, Ty::Unit) => {}
-                (Some(value), expected @ (Ty::Int | Ty::Boolean | Ty::String)) => {
+                (Some(value), expected @ (Ty::Int | Ty::Boolean | Ty::String | Ty::Generic(_))) => {
                     if check_value(context, scope, value, *line)? != expected {
                         return Err(unsupported(*line, "returning a value of another type"));
                     }
@@ -1624,6 +1717,9 @@ fn check_statements(
                 let ty = check_value(context, scope, value, *line)?;
                 if ty == Ty::Unit {
                     return Err(unsupported(*line, "local values of type Unit"));
+                }
+                if ty == Ty::Erased {
+                    return Err(unsupported(*line, "a local bound to a generic call"));
                 }
                 if let Ty::Class(_) = ty {
                     return Err(unsupported(*line, "local values of a class type"));
@@ -1745,7 +1841,12 @@ fn check_println(
 ) -> Result<(), CodegenError> {
     match call.args.as_slice() {
         [arg] => match check_value(context, scope, arg, line)? {
-            Ty::String | Ty::NullableString | Ty::Int | Ty::Boolean => Ok(()),
+            Ty::String
+            | Ty::NullableString
+            | Ty::Int
+            | Ty::Boolean
+            | Ty::Generic(_)
+            | Ty::Erased => Ok(()),
             Ty::Unit | Ty::CharSequence | Ty::Class(_) => {
                 Err(unsupported(line, "printing a value of this type"))
             }
@@ -1911,12 +2012,17 @@ fn check_value(
                         ),
                     ));
                 }
-                for (arg, expected) in call.args.iter().zip(&callee.parameters) {
-                    if !check_value(context, scope, arg, call.line)?.assignable_to(*expected) {
+                let mut arguments = Vec::with_capacity(call.args.len());
+                for arg in &call.args {
+                    arguments.push(check_value(context, scope, arg, call.line)?);
+                }
+                let bindings = bind_type_arguments(callee, &arguments, call.line)?;
+                for (declared, actual) in callee.parameters.iter().zip(&arguments) {
+                    if !actual.assignable_to(instantiate(*declared, &bindings)) {
                         return Err(unsupported(call.line, "argument of another type"));
                     }
                 }
-                return Ok(callee.return_type);
+                return Ok(call_result(callee.return_type, &bindings));
             }
             match context
                 .classes
@@ -2233,6 +2339,9 @@ fn lower_function(class: &mut ClassWriter, context: &Context, file: usize, funct
         &function.name,
         &descriptor,
     );
+    if !signature.type_parameters.is_empty() {
+        method.signature(&generic_signature(signature));
+    }
     method.set_entry_locals(
         parameters
             .iter()
@@ -2462,7 +2571,7 @@ fn store_value(method: &mut MethodWriter<'_>, ty: Ty, slot: u8) {
     if ty.is_int_like() {
         method.store_int(slot);
     } else {
-        method.store_reference(slot, STRING_CLASS);
+        method.store_reference(slot, ty.reference_class());
     }
 }
 
@@ -2857,12 +2966,28 @@ fn push_value(method: &mut MethodWriter<'_>, context: &Context, scope: &Scope, v
             .expect("checked before lowering")
         {
             Some((file, callee)) => {
+                let arguments: Vec<Ty> = call
+                    .args
+                    .iter()
+                    .map(|arg| {
+                        check_value(context, scope, arg, call.line)
+                            .expect("checked before lowering")
+                    })
+                    .collect();
+                let bindings = bind_type_arguments(callee, &arguments, call.line)
+                    .expect("checked before lowering");
                 for (arg, expected) in call.args.iter().zip(&callee.parameters) {
                     push_argument(method, context, scope, arg, *expected);
                 }
                 let descriptor = function_descriptor(&callee.parameters, callee.return_type);
                 method.invoke_static(&context.files[file].facade, &callee.name, &descriptor);
-                callee.return_type
+                // The erased `Object` result of an `Int` type argument is unboxed, as kotlinc does.
+                if matches!(callee.return_type, Ty::Generic(index) if bindings[index] == Ty::Int) {
+                    method.check_cast("java/lang/Number");
+                    method.invoke_virtual("java/lang/Number", "intValue", "()I");
+                    return Ty::Int;
+                }
+                call_result(callee.return_type, &bindings)
             }
             None => match context
                 .classes
@@ -2897,7 +3022,8 @@ fn push_value(method: &mut MethodWriter<'_>, context: &Context, scope: &Scope, v
         },
     }
 }
-/// Pushes an argument for a parameter of type `expected`.
+/// Pushes an argument for a parameter of type `expected`. An `Int` for a type parameter is boxed, and
+/// a `String` for a `CharSequence` is cast to it, as kotlinc does.
 fn push_argument(
     method: &mut MethodWriter<'_>,
     context: &Context,
@@ -2908,6 +3034,64 @@ fn push_argument(
     let actual = push_value(method, context, scope, arg);
     if actual == Ty::String && expected == Ty::CharSequence {
         method.check_cast(CHAR_SEQUENCE_CLASS);
+    }
+    if actual == Ty::Int && matches!(expected, Ty::Generic(_)) {
+        method.invoke_static("java/lang/Integer", "valueOf", "(I)Ljava/lang/Integer;");
+    }
+}
+
+/// The types that the type parameters of a generic function take in a call, bound from the argument
+/// types. Only `Int` and `String` can be type arguments in the subset.
+fn bind_type_arguments(
+    callee: &Signature,
+    arguments: &[Ty],
+    line: u32,
+) -> Result<Vec<Ty>, CodegenError> {
+    let mut bindings: Vec<Option<Ty>> = vec![None; callee.type_parameters.len()];
+    for (declared, actual) in callee.parameters.iter().zip(arguments) {
+        let Ty::Generic(index) = *declared else {
+            continue;
+        };
+        let bound = match actual {
+            Ty::Int | Ty::String => *actual,
+            _ => {
+                return Err(unsupported(
+                    line,
+                    "a type argument other than Int or String",
+                ));
+            }
+        };
+        match bindings[index] {
+            None => bindings[index] = Some(bound),
+            Some(previous) if previous == bound => {}
+            Some(_) => return Err(unsupported(line, "type arguments that differ")),
+        }
+    }
+    bindings
+        .into_iter()
+        .map(|binding| {
+            binding.ok_or_else(|| unsupported(line, "a type parameter no argument determines"))
+        })
+        .collect()
+}
+
+/// The type of a declared parameter type in a call, with its type parameters bound.
+fn instantiate(declared: Ty, bindings: &[Ty]) -> Ty {
+    match declared {
+        Ty::Generic(index) => bindings[index],
+        other => other,
+    }
+}
+
+/// The type of a call's result: a bound `Int` is unboxed, and a bound `String` is an `Erased`
+/// reference that only printing may use.
+fn call_result(declared: Ty, bindings: &[Ty]) -> Ty {
+    match declared {
+        Ty::Generic(index) => match bindings[index] {
+            Ty::Int => Ty::Int,
+            _ => Ty::Erased,
+        },
+        other => other,
     }
 }
 

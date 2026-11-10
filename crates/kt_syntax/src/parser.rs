@@ -270,8 +270,28 @@ impl Parser {
         }
     }
 
+    /// The type parameters in `<T, U>` before a function's name, or none.
+    fn type_parameters(&mut self) -> Result<Vec<String>, ParseError> {
+        let mut names = Vec::new();
+        if self.peek().token != Token::Lt {
+            return Ok(names);
+        }
+        self.advance();
+        loop {
+            names.push(self.identifier("a type parameter name")?);
+            if self.peek().token == Token::Comma {
+                self.advance();
+            } else {
+                break;
+            }
+        }
+        self.expect(Token::Gt, "`>`")?;
+        Ok(names)
+    }
+
     fn function(&mut self, modifiers: Modifiers) -> Result<Function, ParseError> {
         let start = self.expect(Token::Fun, "`fun`")?;
+        let type_params = self.type_parameters()?;
         let name = self.identifier("function name")?;
         self.expect(Token::LParen, "`(`")?;
         let parameters = self.parameter_list(false)?;
@@ -287,6 +307,7 @@ impl Parser {
             let value = self.expression()?;
             return Ok(Function {
                 name,
+                type_params,
                 open: modifiers.open,
                 overrides: modifiers.overrides,
                 parameters,
@@ -303,6 +324,7 @@ impl Parser {
         let (body, end_line) = self.block()?;
         Ok(Function {
             name,
+            type_params,
             open: modifiers.open,
             overrides: modifiers.overrides,
             parameters,

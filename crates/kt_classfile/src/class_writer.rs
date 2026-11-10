@@ -35,6 +35,7 @@ struct MethodNames {
     local_variables: Option<u16>,
     annotations: Option<u16>,
     parameter_annotations: Option<u16>,
+    signature: Option<u16>,
 }
 
 struct Field {
@@ -142,6 +143,7 @@ impl ClassWriter {
                 .iter()
                 .any(|annotations| !annotations.is_empty())
                 .then(|| self.pool.utf8("RuntimeInvisibleParameterAnnotations"));
+            let signature = method.signature.map(|_| self.pool.utf8("Signature"));
             method_names.push(MethodNames {
                 code: code_name,
                 stack_map,
@@ -149,6 +151,7 @@ impl ClassWriter {
                 local_variables,
                 annotations,
                 parameter_annotations,
+                signature,
             });
         }
         let source_name = self.source_file.map(|_| self.pool.utf8("SourceFile"));
@@ -224,8 +227,11 @@ fn write_method(out: &mut Vec<u8>, method: &Method, names: &MethodNames) {
     push_u16(out, method.descriptor);
     let parameter_annotations = names.parameter_annotations.map(|name| (name, method));
     let annotations = names.annotations.map(|name| (name, method));
-    let attribute_count =
-        1 + u16::from(annotations.is_some()) + u16::from(parameter_annotations.is_some());
+    let signature = names.signature.zip(method.signature);
+    let attribute_count = 1
+        + u16::from(annotations.is_some())
+        + u16::from(parameter_annotations.is_some())
+        + u16::from(signature.is_some());
     push_u16(out, attribute_count);
     let body = code_body(&method.code, names);
     push_attribute(out, names.code, &body);
@@ -236,6 +242,9 @@ fn write_method(out: &mut Vec<u8>, method: &Method, names: &MethodNames) {
     if let Some((name, method)) = parameter_annotations {
         let body = parameter_annotations_body(&method.parameter_annotations);
         push_attribute(out, name, &body);
+    }
+    if let Some((name, index)) = signature {
+        push_attribute(out, name, &index.to_be_bytes());
     }
 }
 

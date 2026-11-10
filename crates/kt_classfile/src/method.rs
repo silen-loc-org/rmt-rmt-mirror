@@ -59,6 +59,7 @@ pub struct Method {
     pub(crate) code: Code,
     pub(crate) parameter_annotations: Vec<Vec<u16>>,
     pub(crate) annotations: Vec<u16>,
+    pub(crate) signature: Option<u16>,
 }
 
 pub(crate) struct Code {
@@ -196,6 +197,8 @@ pub struct MethodWriter<'a> {
     lines: Vec<(u16, u16)>,
     parameter_annotations: Vec<Vec<u16>>,
     annotations: Vec<u16>,
+    /// The generic signature of the method, which the `Signature` attribute holds.
+    signature: Option<u16>,
     labels: Vec<LabelState>,
     /// Jump operands to patch: (instruction offset, operand offset, target).
     fixups: Vec<(usize, usize, Label)>,
@@ -227,6 +230,7 @@ impl<'a> MethodWriter<'a> {
             lines: Vec::new(),
             parameter_annotations: Vec::new(),
             annotations: Vec::new(),
+            signature: None,
             labels: Vec::new(),
             fixups: Vec::new(),
             wide_fixups: Vec::new(),
@@ -468,6 +472,11 @@ impl<'a> MethodWriter<'a> {
         self.state = None;
     }
 
+    /// Declares the generic signature of the method, such as `<T:Ljava/lang/Object;>(TT;)TT;`.
+    pub fn signature(&mut self, value: &str) {
+        self.signature = Some(self.pool.utf8(value));
+    }
+
     /// Declares an annotation on the method itself. Only the annotation type is written.
     pub fn method_annotation(&mut self, descriptor: &str) {
         let index = self.pool.utf8(descriptor);
@@ -705,6 +714,7 @@ impl<'a> MethodWriter<'a> {
             },
             parameter_annotations: self.parameter_annotations,
             annotations: self.annotations,
+            signature: self.signature,
         }
     }
 
