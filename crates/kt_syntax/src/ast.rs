@@ -66,6 +66,8 @@ pub enum Statement {
     },
     /// `break` out of the innermost loop.
     Break { line: u32 },
+    /// `continue` with the next iteration of the innermost loop.
+    Continue { line: u32 },
 }
 
 /// A comparison of two `Int` values, used as an `if` condition.

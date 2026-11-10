@@ -28,7 +28,7 @@ kotlinc (`javap -v -p`) is written down as the next thing to learn.
 | 5 | `Int`: literals, parameters, return values, arithmetic (`+ - * / %`), `println(Int)` with temporaries | `ints` | done |
 | 5b | `if` / `else` with `Int` comparisons (`== != < <= > >=`), StackMapTable for branch targets. Still open: `Boolean` values and `&&` / `\|\|` | `control`, `branches` | done |
 | 6 | Local `val` / `var` of type `Int`, assignment (`x = x + c` as `iinc`), `while`, `for` over literal ranges, frames from definite assignment, LocalVariableTable scopes | `loops` | done |
-| 6b | `String` locals, `for` over a name as the end (rotated loop), `break` (`continue` still open) | `locals6b` | done |
+| 6b | `String` locals, `for` over a name as the end (rotated loop), `break`, `continue` | `locals6b`, `continue6b` | done |
 | 6 | Local `val` / `var`, assignment, `Boolean`, `if` / `else` (statement and expression), `while`, `for` over ranges | `control` | |
 | 7 | `String` return types, expression bodies `fun f(): T = expr`, `Int` parts in templates, method-level `@NotNull` on String returns. Still open: nullable types, `?:`, `!!`, Unit expression bodies | `returns7` | partly done |
 | 8 | Classes: primary constructors, properties with getters/setters, methods, inheritance, interfaces | `classes` | |

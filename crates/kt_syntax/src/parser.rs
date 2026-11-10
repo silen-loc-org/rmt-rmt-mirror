@@ -149,6 +149,10 @@ impl Parser {
                 let value = if ends { None } else { Some(self.expression()?) };
                 Ok(Statement::Return { value, line })
             }
+            Token::Continue => {
+                self.advance();
+                Ok(Statement::Continue { line })
+            }
             Token::Break => {
                 self.advance();
                 Ok(Statement::Break { line })

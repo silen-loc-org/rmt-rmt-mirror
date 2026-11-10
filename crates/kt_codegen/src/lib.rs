@@ -141,8 +141,8 @@ struct Scope {
     max_slot: u8,
     /// Loops enclosing the statement being checked.
     loop_depth: usize,
-    /// Exit labels of the loops enclosing the statement being lowered, innermost last.
-    loop_exits: Vec<Label>,
+    /// Exit and continue labels of the loops enclosing the statement being lowered, innermost last.
+    loop_exits: Vec<(Label, Label)>,
 }
 
 impl Scope {
@@ -458,9 +458,9 @@ fn check_statements(
                 scope.loop_depth -= 1;
                 scope.locals.truncate(mark);
             }
-            Statement::Break { line } => {
+            Statement::Break { line } | Statement::Continue { line } => {
                 if scope.loop_depth == 0 {
-                    return Err(unsupported(*line, "break outside a loop"));
+                    return Err(unsupported(*line, "break or continue outside a loop"));
                 }
             }
         }
@@ -782,7 +782,7 @@ fn lower_statement(
             push_value(method, context, scope, &condition.left);
             push_value(method, context, scope, &condition.right);
             method.jump_if_int(int_compare(condition.op).negate(), exit);
-            scope.loop_exits.push(exit);
+            scope.loop_exits.push((exit, head));
             lower_block(method, context, scope, body);
             scope.loop_exits.pop();
             method.goto(head);
@@ -807,8 +807,13 @@ fn lower_statement(
         },
         Statement::Break { line } => {
             method.line(*line);
-            let exit = *scope.loop_exits.last().expect("checked before lowering");
+            let (exit, _) = *scope.loop_exits.last().expect("checked before lowering");
             method.goto(exit);
+        }
+        Statement::Continue { line } => {
+            method.line(*line);
+            let (_, next) = *scope.loop_exits.last().expect("checked before lowering");
+            method.goto(next);
         }
     }
 }
@@ -843,12 +848,14 @@ fn lower_counted_for(
     let head = method.new_label();
     method.place_loop_head(head);
     let exit = method.new_label();
+    let next = method.new_label();
     method.load_int(slot);
     method.push_int(end + 1);
     method.jump_if_int(IntCompare::Ge, exit);
-    scope.loop_exits.push(exit);
+    scope.loop_exits.push((exit, next));
     lower_block(method, context, scope, body);
     scope.loop_exits.pop();
+    method.place(next);
     method.line(line);
     method.increment_int(slot, 1);
     method.goto(head);
@@ -884,9 +891,11 @@ fn lower_variable_for(
     method.jump_if_int(IntCompare::Gt, exit);
     let body_start = method.new_label();
     method.place_loop_head(body_start);
-    scope.loop_exits.push(exit);
+    let check = method.new_label();
+    scope.loop_exits.push((exit, check));
     lower_block(method, context, scope, body);
     scope.loop_exits.pop();
+    method.place(check);
     method.line(line);
     method.load_int(slot);
     method.load_int(end_slot);
