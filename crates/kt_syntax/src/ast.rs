@@ -133,6 +133,12 @@ pub enum Expr {
     Name(String),
     /// The `null` literal.
     Null,
+    /// `receiver.name`, a property without arguments.
+    Property {
+        receiver: Box<Expr>,
+        name: String,
+        line: u32,
+    },
     /// `receiver.name(args)`.
     Member {
         receiver: Box<Expr>,

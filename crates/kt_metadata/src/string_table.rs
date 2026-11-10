@@ -5,7 +5,7 @@ use crate::proto::{Message, delimited};
 // Kotlin: core/metadata.jvm/src/org/jetbrains/kotlin/metadata/jvm/serialization/JvmStringTable.kt
 // Kotlin: core/metadata.jvm/src/org/jetbrains/kotlin/metadata/jvm/deserialization/JvmNameResolverBase.kt:PREDEFINED_STRINGS
 
-const PREDEFINED_STRINGS: &[&str] = &[
+pub(crate) const PREDEFINED_STRINGS: &[&str] = &[
     "kotlin/Any",
     "kotlin/Nothing",
     "kotlin/Unit",

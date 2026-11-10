@@ -1,0 +1,156 @@
+//! The Kotlin standard library as a source of declarations. Functions are read from the class
+//! files of a kotlin-stdlib jar: a package's file facades and multifile parts carry their
+//! signatures in `kotlin.Metadata`.
+
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::path::Path;
+use std::rc::Rc;
+
+use kt_classfile::read_kotlin_metadata;
+use kt_jar::Jar;
+use kt_metadata::{PackageFunction, read_package_functions};
+
+/// A top-level function of the library and the JVM class that holds its bytecode.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LibraryFunction {
+    /// JVM internal name of the facade, such as `kotlin/text/StringsKt`. Calls are `invokestatic`
+    /// on it.
+    pub owner: String,
+    pub function: PackageFunction,
+}
+
+/// The index of one package: its top-level functions by name.
+type PackageIndex = Rc<HashMap<String, Vec<LibraryFunction>>>;
+
+pub struct Library {
+    jar: Jar,
+    packages: RefCell<HashMap<String, PackageIndex>>,
+}
+
+impl Library {
+    pub fn open(path: &Path) -> Result<Self, String> {
+        let jar = Jar::open(path).map_err(|e| e.to_string())?;
+        Ok(Self {
+            jar,
+            packages: RefCell::new(HashMap::new()),
+        })
+    }
+
+    /// The top-level functions named `name` in `package`, such as `kotlin/text`. The package is
+    /// read on first use.
+    pub fn functions(&self, package: &str, name: &str) -> Result<Vec<LibraryFunction>, String> {
+        let index = self.package(package)?;
+        Ok(index.get(name).cloned().unwrap_or_default())
+    }
+
+    fn package(&self, package: &str) -> Result<PackageIndex, String> {
+        if let Some(index) = self.packages.borrow().get(package) {
+            return Ok(Rc::clone(index));
+        }
+        let index = Rc::new(self.build_package(package)?);
+        self.packages
+            .borrow_mut()
+            .insert(package.to_owned(), Rc::clone(&index));
+        Ok(index)
+    }
+
+    fn build_package(
+        &self,
+        package: &str,
+    ) -> Result<HashMap<String, Vec<LibraryFunction>>, String> {
+        let prefix = format!("{package}/");
+        let classes: Vec<String> = self
+            .jar
+            .names()
+            .filter(|name| {
+                name.strip_prefix(&prefix)
+                    .is_some_and(|rest| rest.ends_with(".class") && !rest.contains('/'))
+            })
+            .map(str::to_owned)
+            .collect();
+        let mut index: HashMap<String, Vec<LibraryFunction>> = HashMap::new();
+        for class in classes {
+            let bytes = self
+                .jar
+                .read(&class)
+                .map_err(|e| e.to_string())?
+                .ok_or_else(|| format!("{class} vanished from the jar"))?;
+            let Some(metadata) =
+                read_kotlin_metadata(&bytes).map_err(|e| format!("{class}: {e}"))?
+            else {
+                continue;
+            };
+            // A file facade declares its own functions. A multifile part declares them for the
+            // facade named in `xs`, which is the class that the callers invoke.
+            let owner = match metadata.kind {
+                2 => class.trim_end_matches(".class").to_owned(),
+                5 => metadata
+                    .extra_string
+                    .clone()
+                    .ok_or_else(|| format!("{class}: multifile part without a facade"))?,
+                _ => continue,
+            };
+            let functions = read_package_functions(&metadata.data1, &metadata.data2)
+                .map_err(|e| format!("{class}: {e}"))?;
+            for function in functions {
+                index
+                    .entry(function.name.clone())
+                    .or_default()
+                    .push(LibraryFunction {
+                        owner: owner.clone(),
+                        function,
+                    });
+            }
+        }
+        Ok(index)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use super::Library;
+
+    /// The stdlib of the pinned kotlinc, when the test runs under `mise` (which puts it on PATH).
+    fn stdlib() -> Option<PathBuf> {
+        let path = std::env::var_os("PATH")?;
+        std::env::split_paths(&path)
+            .map(|dir| dir.join("kotlinc"))
+            .find(|candidate| candidate.is_file())
+            .and_then(|kotlinc| std::fs::canonicalize(kotlinc).ok())
+            .and_then(|kotlinc| Some(kotlinc.parent()?.parent()?.join("lib/kotlin-stdlib.jar")))
+            .filter(|jar| jar.is_file())
+    }
+
+    #[test]
+    fn finds_the_string_extension_repeat() {
+        let Some(jar) = stdlib() else {
+            eprintln!("kotlin-stdlib not found on PATH; skipping");
+            return;
+        };
+        let library = Library::open(&jar).unwrap();
+        let functions = library.functions("kotlin/text", "repeat").unwrap();
+        let repeat = functions
+            .iter()
+            .find(|f| f.function.receiver.is_some())
+            .expect("repeat has a receiver");
+        assert_eq!(repeat.owner, "kotlin/text/StringsKt");
+        assert_eq!(
+            repeat
+                .function
+                .receiver
+                .as_ref()
+                .unwrap()
+                .class_name
+                .as_deref(),
+            Some("kotlin/CharSequence")
+        );
+        assert_eq!(repeat.function.parameters.len(), 1);
+        assert_eq!(
+            repeat.function.return_type.class_name.as_deref(),
+            Some("kotlin/String")
+        );
+    }
+}

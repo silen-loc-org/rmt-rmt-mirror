@@ -448,14 +448,22 @@ impl Parser {
                 Token::Dot => {
                     let line = self.advance().line;
                     let name = self.identifier("member name")?;
-                    self.expect(Token::LParen, "`(`")?;
-                    let args = self.arguments()?;
-                    expr = Expr::Member {
-                        receiver: Box::new(expr),
-                        name,
-                        args,
-                        line,
-                    };
+                    if self.peek().token == Token::LParen {
+                        self.advance();
+                        let args = self.arguments()?;
+                        expr = Expr::Member {
+                            receiver: Box::new(expr),
+                            name,
+                            args,
+                            line,
+                        };
+                    } else {
+                        expr = Expr::Property {
+                            receiver: Box::new(expr),
+                            name,
+                            line,
+                        };
+                    }
                 }
                 Token::BangBang => {
                     let line = self.advance().line;

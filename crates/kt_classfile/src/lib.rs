@@ -4,6 +4,8 @@
 mod class_writer;
 mod constant_pool;
 mod method;
+mod reader;
 
 pub use class_writer::{AnnotationValue, ClassWriter};
 pub use method::{IntCompare, IntOp, Label, Method, MethodWriter, VerificationType};
+pub use reader::{KotlinMetadata, read_kotlin_metadata};

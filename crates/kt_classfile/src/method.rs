@@ -33,6 +33,7 @@ const INVOKEVIRTUAL: u8 = 0xb6;
 const INVOKESPECIAL: u8 = 0xb7;
 const INVOKESTATIC: u8 = 0xb8;
 const NEW: u8 = 0xbb;
+const CHECKCAST: u8 = 0xc0;
 const DUP: u8 = 0x59;
 const POP: u8 = 0x57;
 const SWAP: u8 = 0x5f;
@@ -310,6 +311,14 @@ impl<'a> MethodWriter<'a> {
     pub fn new_object(&mut self, class: &str) {
         let index = self.pool.class(class);
         self.emit_indexed(NEW, index);
+        self.push(VerificationType::Object(class.to_owned()));
+    }
+
+    /// Casts the reference on top of the stack to `class`, which it is known to be an instance of.
+    pub fn check_cast(&mut self, class: &str) {
+        let index = self.pool.class(class);
+        self.emit_indexed(CHECKCAST, index);
+        self.stack.pop();
         self.push(VerificationType::Object(class.to_owned()));
     }
 

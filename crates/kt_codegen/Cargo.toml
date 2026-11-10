@@ -6,6 +6,7 @@ publish.workspace = true
 
 [dependencies]
 kt_classfile = { path = "../kt_classfile" }
+kt_library = { path = "../kt_library" }
 kt_metadata = { path = "../kt_metadata" }
 kt_syntax = { path = "../kt_syntax" }
 

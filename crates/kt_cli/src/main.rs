@@ -45,6 +45,21 @@ fn value_of<'a>(
         .ok_or_else(|| format!("option `{option}` needs a value"))
 }
 
+/// The kotlin-stdlib jar: `RMT_STDLIB` if set, otherwise the one of the `kotlinc` on `PATH`, whose
+/// `bin` directory sits next to the `lib` directory that holds the jar.
+fn stdlib_path() -> Option<PathBuf> {
+    if let Some(path) = std::env::var_os("RMT_STDLIB") {
+        return Some(PathBuf::from(path));
+    }
+    let path = std::env::var_os("PATH")?;
+    std::env::split_paths(&path)
+        .map(|dir| dir.join("kotlinc"))
+        .filter(|candidate| candidate.is_file())
+        .filter_map(|candidate| fs::canonicalize(candidate).ok())
+        .filter_map(|kotlinc| Some(kotlinc.parent()?.parent()?.join("lib/kotlin-stdlib.jar")))
+        .find(|jar| jar.is_file())
+}
+
 fn run(args: &[String]) -> Result<(), String> {
     let parsed = parse_arguments(args)?;
     let destination = parsed
@@ -69,7 +84,10 @@ fn run(args: &[String]) -> Result<(), String> {
         source_file,
         module_name: parsed.module_name.unwrap_or_else(|| "main".to_owned()),
     };
-    let outputs = kt_codegen::compile(&file, &options)
+    let library = stdlib_path()
+        .map(|path| kt_library::Library::open(&path))
+        .transpose()?;
+    let outputs = kt_codegen::compile(&file, &options, library.as_ref())
         .map_err(|error| format!("{}: {error}", source.display()))?;
 
     for output in outputs {

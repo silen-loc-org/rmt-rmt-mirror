@@ -34,7 +34,7 @@ kotlinc (`javap -v -p`) is written down as the next thing to learn.
 | 8b | Member functions with parameters (`String`, `Int`), calls with arguments on instances, parameter metadata of member functions | `class8b` | done |
 | 8c | Primary constructors with parameters, `val` properties (fields, getters, `@NotNull` field annotations), `Int` and `String?` properties, property reads in member functions and templates, constructor arguments | `class8c`, `class8c2` | done |
 | 8d | `open` classes (non-final class and members, `open`/`override` flags in metadata), superclass constructor calls with arguments, inherited member calls (also unqualified, dispatched on `this`), `override`, `super.name(args)` | `class8d`, `class8d2` | done |
-| 9 | Standard library calls resolved through kotlin-stdlib metadata (collections, `String` functions) | `stdlib` | |
+| 9 | Standard library calls resolved through kotlin-stdlib metadata: extension and top-level functions of `kotlin`, `kotlin.text` and the other default imports that are not inline and take no default arguments (`String.repeat`, `String.isBlank`), `String.length` (a string literal's length is folded), `Boolean` and `CharSequence` types. Still open: collections (generics, boxing, vararg), inline functions, default arguments | `stdlib`, `stdlib2` | done (narrow) |
 | 10 | Java interop: `.java` sources in the same compilation, JDK type resolution from the JDK class files | `java-interop` | |
 | 11 | Multiple files and packages, `-classpath`, `.kotlin_module` for every package | `packages` | |
 | 12 | Generics, lambdas (inline and non-inline), `when`, sealed classes, data classes | `generics` | |
@@ -43,4 +43,4 @@ kotlinc (`javap -v -p`) is written down as the next thing to learn.
 | 15 | A real project: compile one of the user's Kotlin+Java modules with byte-identical output | `project` | |
 | 16 | kotlinc's own source compiles with rmt and the output runs the kotlinc test suite | `self` | |
 
-Steps 1 to 7 are complete apart from Unit expression bodies. Step 8 is complete: 8a to 8d are done. Step 9 (standard library calls) is next.
+Steps 1 to 7 are complete apart from Unit expression bodies. Step 8 is complete: 8a to 8d are done. Step 9 is done in its narrow form: non-inline `String` and `kotlin.text` functions. The collections part of step 9 (generic, boxed, vararg calls) and the inline and default-argument calls are still open.

@@ -6,9 +6,10 @@ use std::fmt;
 use kt_classfile::{
     AnnotationValue, ClassWriter, IntCompare, IntOp, Label, MethodWriter, VerificationType,
 };
+use kt_library::Library;
 use kt_metadata::{
-    ConstructorSignature, FunctionSignature, METADATA_VERSION, PropertySignature, ValueParameter,
-    encode_class, encode_file_facade, serialize_module,
+    ConstructorSignature, FunctionSignature, LibraryType, METADATA_VERSION, PropertySignature,
+    ValueParameter, encode_class, encode_file_facade, serialize_module,
 };
 use kt_syntax::{
     BinaryOp, Call, Class, CompareOp, Condition, Expr, File, Function, Parameter, Part, Statement,
@@ -36,6 +37,16 @@ const NOT_NULL_ANNOTATION: &str = "Lorg/jetbrains/annotations/NotNull;";
 const NULLABLE_ANNOTATION: &str = "Lorg/jetbrains/annotations/Nullable;";
 const STRING_BUILDER: &str = "java/lang/StringBuilder";
 const STRING_CLASS: &str = "java/lang/String";
+const CHAR_SEQUENCE_CLASS: &str = "java/lang/CharSequence";
+/// The packages whose functions a file sees without an import, in the order kotlinc searches them.
+const DEFAULT_IMPORTS: &[&str] = &[
+    "kotlin",
+    "kotlin/collections",
+    "kotlin/io",
+    "kotlin/ranges",
+    "kotlin/sequences",
+    "kotlin/text",
+];
 const STRING_DESCRIPTOR: &str = "Ljava/lang/String;";
 const PRINT_STREAM: &str = "java/io/PrintStream";
 const SYSTEM_OUT: (&str, &str, &str) = ("java/lang/System", "out", "Ljava/io/PrintStream;");
@@ -74,8 +85,11 @@ impl std::error::Error for CodegenError {}
 enum Ty {
     Unit,
     Int,
+    Boolean,
     String,
     NullableString,
+    /// A `String` passed as a `CharSequence` is cast to it, as kotlinc does.
+    CharSequence,
     /// An instance of the class with this index in `Context::classes`.
     Class(usize),
 }
@@ -85,6 +99,8 @@ impl Ty {
         match name {
             "Unit" => Some(Ty::Unit),
             "Int" => Some(Ty::Int),
+            "Boolean" => Some(Ty::Boolean),
+            "CharSequence" => Some(Ty::CharSequence),
             "String" => Some(Ty::String),
             "String?" => Some(Ty::NullableString),
             _ => None,
@@ -95,6 +111,8 @@ impl Ty {
         match self {
             Ty::Unit => "V",
             Ty::Int => "I",
+            Ty::Boolean => "Z",
+            Ty::CharSequence => "Ljava/lang/CharSequence;",
             Ty::String | Ty::NullableString => STRING_DESCRIPTOR,
             Ty::Class(_) => unreachable!("class types never reach a descriptor"),
         }
@@ -105,6 +123,8 @@ impl Ty {
         match self {
             Ty::Unit => "kotlin/Unit",
             Ty::Int => "kotlin/Int",
+            Ty::Boolean => "kotlin/Boolean",
+            Ty::CharSequence => "kotlin/CharSequence",
             Ty::String | Ty::NullableString => "kotlin/String",
             Ty::Class(_) => unreachable!("class types never reach the metadata of a signature"),
         }
@@ -117,7 +137,8 @@ impl Ty {
     /// The type a local of this kind has in a stack map frame.
     fn verification_type(self) -> VerificationType {
         match self {
-            Ty::Int => VerificationType::Integer,
+            Ty::Int | Ty::Boolean => VerificationType::Integer,
+            Ty::CharSequence => VerificationType::Object(CHAR_SEQUENCE_CLASS.to_owned()),
             Ty::String | Ty::NullableString => VerificationType::Object(STRING_CLASS.to_owned()),
             Ty::Unit => VerificationType::Top,
             Ty::Class(_) => unreachable!("class types are not parameters"),
@@ -126,15 +147,23 @@ impl Ty {
 
     /// Whether a value of this type can be passed where `expected` is wanted.
     fn assignable_to(self, expected: Ty) -> bool {
-        self == expected || (self == Ty::String && expected == Ty::NullableString)
+        self == expected
+            || (self == Ty::String && matches!(expected, Ty::NullableString | Ty::CharSequence))
+    }
+
+    /// Whether the JVM holds a value of this type in an `int`.
+    fn is_int_like(self) -> bool {
+        matches!(self, Ty::Int | Ty::Boolean)
     }
 }
 
 /// Everything lowering needs to know about the file's functions.
-struct Context {
+struct Context<'a> {
     facade: String,
     functions: Vec<Signature>,
     classes: Vec<ClassSignature>,
+    /// The standard library, which calls that no file declares are resolved against.
+    library: Option<&'a Library>,
 }
 
 /// A class: its primary constructor, its properties and its member functions.
@@ -293,7 +322,11 @@ impl Scope {
     }
 }
 
-pub fn compile(file: &File, options: &Options) -> Result<Vec<Output>, CodegenError> {
+pub fn compile(
+    file: &File,
+    options: &Options,
+    library: Option<&Library>,
+) -> Result<Vec<Output>, CodegenError> {
     let first_line = file
         .functions
         .first()
@@ -358,6 +391,7 @@ pub fn compile(file: &File, options: &Options) -> Result<Vec<Output>, CodegenErr
         facade: facade.clone(),
         functions: signatures,
         classes,
+        library,
     };
 
     for function in &file.functions {
@@ -588,8 +622,9 @@ fn lower_constructor(
                 .as_ref()
                 .expect("a superclass has a constructor call");
             let scope = Scope::constructor(index, class_signature, &parameters);
-            for arg in &call.args {
-                push_value(&mut method, context, &scope, arg);
+            let expected = &context.classes[superclass].constructor.parameters;
+            for (arg, expected) in call.args.iter().zip(expected) {
+                push_argument(&mut method, context, &scope, arg, *expected);
             }
             let descriptor = function_descriptor(
                 &context.classes[superclass].constructor.parameters,
@@ -651,9 +686,10 @@ fn lower_getter(
     method.line(property.line);
     method.load_reference(0);
     method.get_field(class_name, &property.name, property.ty.descriptor());
-    match property.ty {
-        Ty::Int => method.return_int(),
-        _ => method.return_reference(),
+    if property.ty.is_int_like() {
+        method.return_int();
+    } else {
+        method.return_reference();
     }
     method.set_max_locals(1);
     method.local_variable("this", descriptor_of_this, 0);
@@ -940,7 +976,7 @@ fn check_statements(
             },
             Statement::Return { value, line } => match (value, signature.return_type) {
                 (None, Ty::Unit) => {}
-                (Some(value), expected @ (Ty::Int | Ty::String)) => {
+                (Some(value), expected @ (Ty::Int | Ty::Boolean | Ty::String)) => {
                     if check_value(context, scope, value, *line)? != expected {
                         return Err(unsupported(*line, "returning a value of another type"));
                     }
@@ -1086,8 +1122,10 @@ fn check_println(
 ) -> Result<(), CodegenError> {
     match call.args.as_slice() {
         [arg] => match check_value(context, scope, arg, line)? {
-            Ty::String | Ty::NullableString | Ty::Int => Ok(()),
-            Ty::Unit | Ty::Class(_) => Err(unsupported(line, "printing a value of this type")),
+            Ty::String | Ty::NullableString | Ty::Int | Ty::Boolean => Ok(()),
+            Ty::Unit | Ty::CharSequence | Ty::Class(_) => {
+                Err(unsupported(line, "printing a value of this type"))
+            }
         },
         _ => Err(unsupported(line, "println with other than one argument")),
     }
@@ -1159,10 +1197,18 @@ fn check_value(
             line,
         } => {
             let Ty::Class(index) = check_value(context, scope, receiver, *line)? else {
-                return Err(unsupported(
+                let call = resolve_library_call(
+                    context,
+                    scope,
+                    Some(check_value(context, scope, receiver, *line)?),
+                    name,
+                    args,
                     *line,
-                    "member call on a value that is not a class instance",
-                ));
+                )?;
+                return match call {
+                    Some(call) => Ok(call.return_type),
+                    None => Err(unsupported(*line, format!("member `{name}`"))),
+                };
             };
             let method = find_method(context, index, name)
                 .ok_or_else(|| unsupported(*line, format!("member `{name}`")))?;
@@ -1269,9 +1315,30 @@ fn check_value(
                     }
                     Ok(Ty::Class(index))
                 }
-                None => Err(unsupported(call.line, format!("call to `{}`", call.callee))),
+                None => match resolve_library_call(
+                    context,
+                    scope,
+                    None,
+                    &call.callee,
+                    &call.args,
+                    call.line,
+                )? {
+                    Some(library) => Ok(library.return_type),
+                    None => Err(unsupported(call.line, format!("call to `{}`", call.callee))),
+                },
             }
         }
+        Expr::Property {
+            receiver,
+            name,
+            line,
+        } => match check_value(context, scope, receiver, *line)? {
+            Ty::Class(index) => find_property(context, index, name)
+                .map(|property| property.ty)
+                .ok_or_else(|| unsupported(*line, format!("property `{name}`"))),
+            Ty::String if name == "length" => Ok(Ty::Int),
+            _ => Err(unsupported(*line, format!("property `{name}`"))),
+        },
     }
 }
 /// Whether every path through `statements` ends in a `return`.
@@ -1415,10 +1482,14 @@ fn lower_statement(
             method.line(*line);
             match value {
                 None => method.return_void(),
-                Some(value) => match push_value(method, context, scope, value) {
-                    Ty::Int => method.return_int(),
-                    _ => method.return_reference(),
-                },
+                Some(value) => {
+                    let ty = push_value(method, context, scope, value);
+                    if ty.is_int_like() {
+                        method.return_int();
+                    } else {
+                        method.return_reference();
+                    }
+                }
             }
         }
         Statement::If {
@@ -1511,9 +1582,10 @@ fn lower_statement(
 }
 
 fn store_value(method: &mut MethodWriter<'_>, ty: Ty, slot: u8) {
-    match ty {
-        Ty::Int => method.store_int(slot),
-        _ => method.store_reference(slot, STRING_CLASS),
+    if ty.is_int_like() {
+        method.store_int(slot);
+    } else {
+        method.store_reference(slot, STRING_CLASS);
     }
 }
 
@@ -1530,9 +1602,10 @@ fn load_binding(method: &mut MethodWriter<'_>, scope: &Scope, name: &str, bindin
 
 /// Loads the value of type `ty` in `slot`.
 fn load_parameter(method: &mut MethodWriter<'_>, ty: Ty, slot: u8) {
-    match ty {
-        Ty::Int => method.load_int(slot),
-        _ => method.load_reference(slot),
+    if ty.is_int_like() {
+        method.load_int(slot);
+    } else {
+        method.load_reference(slot);
     }
 }
 
@@ -1706,17 +1779,19 @@ fn lower_println(
             load_binding(method, scope, variable, binding);
             match binding.ty {
                 Ty::Int => method.invoke_virtual(PRINT_STREAM, "println", "(I)V"),
+                Ty::Boolean => method.invoke_virtual(PRINT_STREAM, "println", "(Z)V"),
                 _ => method.invoke_virtual(PRINT_STREAM, "println", "(Ljava/lang/Object;)V"),
             }
         }
         value => {
             let ty = push_value(method, context, scope, value);
-            if ty == Ty::Int {
+            if ty.is_int_like() {
                 let slot = scope.temporary();
                 method.store_int(slot);
                 method.get_static(owner, name, field);
                 method.load_int(slot);
-                method.invoke_virtual(PRINT_STREAM, "println", "(I)V");
+                let descriptor = if ty == Ty::Int { "(I)V" } else { "(Z)V" };
+                method.invoke_virtual(PRINT_STREAM, "println", descriptor);
             } else {
                 method.get_static(owner, name, field);
                 method.swap();
@@ -1778,28 +1853,62 @@ fn push_value(method: &mut MethodWriter<'_>, context: &Context, scope: &Scope, v
             receiver,
             name,
             args,
-            ..
-        } => {
-            let Ty::Class(index) = push_value(method, context, scope, receiver) else {
-                unreachable!("checked before lowering")
-            };
-            let class = &context.classes[index];
-            let method_signature =
-                find_method(context, index, name).expect("checked before lowering");
-            for arg in args {
-                push_value(method, context, scope, arg);
+            line,
+        } => match check_value(context, scope, receiver, *line).expect("checked before lowering") {
+            Ty::Class(index) => {
+                push_value(method, context, scope, receiver);
+                let class = &context.classes[index];
+                let method_signature =
+                    find_method(context, index, name).expect("checked before lowering");
+                for (arg, expected) in args.iter().zip(&method_signature.parameters) {
+                    push_argument(method, context, scope, arg, *expected);
+                }
+                let descriptor =
+                    function_descriptor(&method_signature.parameters, method_signature.return_type);
+                method.invoke_virtual(&class.name, name, &descriptor);
+                method_signature.return_type
             }
-            let descriptor =
-                function_descriptor(&method_signature.parameters, method_signature.return_type);
-            method.invoke_virtual(&class.name, name, &descriptor);
-            method_signature.return_type
-        }
+            receiver_ty => {
+                let call =
+                    resolve_library_call(context, scope, Some(receiver_ty), name, args, *line)
+                        .expect("checked before lowering")
+                        .expect("checked before lowering");
+                push_library_call(method, context, scope, Some(receiver), args, &call)
+            }
+        },
+        Expr::Property {
+            receiver,
+            name,
+            line,
+        } => match check_value(context, scope, receiver, *line).expect("checked before lowering") {
+            Ty::Class(index) => {
+                push_value(method, context, scope, receiver);
+                let property =
+                    find_property(context, index, name).expect("checked before lowering");
+                let owner = &context.classes[index].name;
+                let descriptor = format!("(){}", property.ty.descriptor());
+                method.invoke_virtual(owner, &getter_name(name), &descriptor);
+                property.ty
+            }
+            _ => {
+                // kotlinc folds the length of a string literal to a constant.
+                if let Expr::String(text) = receiver.as_ref() {
+                    let length =
+                        i32::try_from(text.encode_utf16().count()).expect("string too long");
+                    method.push_int(length);
+                    return Ty::Int;
+                }
+                push_value(method, context, scope, receiver);
+                method.invoke_virtual(STRING_CLASS, "length", "()I");
+                Ty::Int
+            }
+        },
         Expr::Call(call) if this_method(context, scope, &call.callee).is_some() => {
             let (index, signature) =
                 this_method(context, scope, &call.callee).expect("checked by the guard");
             method.load_reference(0);
-            for arg in &call.args {
-                push_value(method, context, scope, arg);
+            for (arg, expected) in call.args.iter().zip(&signature.parameters) {
+                push_argument(method, context, scope, arg, *expected);
             }
             let descriptor = function_descriptor(&signature.parameters, signature.return_type);
             method.invoke_virtual(&context.classes[index].name, &call.callee, &descriptor);
@@ -1812,8 +1921,8 @@ fn push_value(method: &mut MethodWriter<'_>, context: &Context, scope: &Scope, v
             let signature =
                 find_method(context, superclass, name).expect("checked before lowering");
             method.load_reference(0);
-            for arg in args {
-                push_value(method, context, scope, arg);
+            for (arg, expected) in args.iter().zip(&signature.parameters) {
+                push_argument(method, context, scope, arg, *expected);
             }
             let descriptor = function_descriptor(&signature.parameters, signature.return_type);
             method.invoke_special(&context.classes[superclass].name, name, &descriptor);
@@ -1825,32 +1934,190 @@ fn push_value(method: &mut MethodWriter<'_>, context: &Context, scope: &Scope, v
             .find(|signature| signature.name == call.callee)
         {
             Some(callee) => {
-                for arg in &call.args {
-                    push_value(method, context, scope, arg);
+                for (arg, expected) in call.args.iter().zip(&callee.parameters) {
+                    push_argument(method, context, scope, arg, *expected);
                 }
                 let descriptor = function_descriptor(&callee.parameters, callee.return_type);
                 method.invoke_static(&context.facade, &callee.name, &descriptor);
                 callee.return_type
             }
-            None => {
-                let index = context
-                    .classes
-                    .iter()
-                    .position(|class| class.name == call.callee)
-                    .expect("checked before lowering");
-                let class = &context.classes[index];
-                method.new_object(&class.name);
-                method.dup();
-                for arg in &call.args {
-                    push_value(method, context, scope, arg);
+            None => match context
+                .classes
+                .iter()
+                .position(|class| class.name == call.callee)
+            {
+                Some(index) => {
+                    let class = &context.classes[index];
+                    method.new_object(&class.name);
+                    method.dup();
+                    for (arg, expected) in call.args.iter().zip(&class.constructor.parameters) {
+                        push_argument(method, context, scope, arg, *expected);
+                    }
+                    let descriptor = function_descriptor(&class.constructor.parameters, Ty::Unit);
+                    method.invoke_special(&class.name, "<init>", &descriptor);
+                    Ty::Class(index)
                 }
-                let descriptor = function_descriptor(&class.constructor.parameters, Ty::Unit);
-                method.invoke_special(&class.name, "<init>", &descriptor);
-                Ty::Class(index)
-            }
+                None => {
+                    let library = resolve_library_call(
+                        context,
+                        scope,
+                        None,
+                        &call.callee,
+                        &call.args,
+                        call.line,
+                    )
+                    .expect("checked before lowering")
+                    .expect("checked before lowering");
+                    push_library_call(method, context, scope, None, &call.args, &library)
+                }
+            },
         },
     }
 }
+/// Pushes an argument for a parameter of type `expected`.
+fn push_argument(
+    method: &mut MethodWriter<'_>,
+    context: &Context,
+    scope: &Scope,
+    arg: &Expr,
+    expected: Ty,
+) {
+    let actual = push_value(method, context, scope, arg);
+    if actual == Ty::String && expected == Ty::CharSequence {
+        method.check_cast(CHAR_SEQUENCE_CLASS);
+    }
+}
+
+/// The property `name` of class `index`, or of the nearest superclass that declares it.
+fn find_property<'a>(context: &'a Context, index: usize, name: &str) -> Option<&'a Property> {
+    let mut current = Some(index);
+    for _ in 0..context.classes.len() {
+        let class = &context.classes[current?];
+        if let Some(property) = class
+            .properties
+            .iter()
+            .find(|property| property.name == name)
+        {
+            return Some(property);
+        }
+        current = class.superclass;
+    }
+    None
+}
+
+/// A standard library function chosen for a call: its JVM owner and its parameter types, with the
+/// receiver first.
+struct LibraryCall {
+    owner: String,
+    name: String,
+    parameters: Vec<Ty>,
+    return_type: Ty,
+}
+
+/// The type of a library declaration. Types outside the subset are `None`.
+fn library_type(ty: &LibraryType) -> Option<Ty> {
+    match (ty.class_name.as_deref()?, ty.nullable) {
+        ("kotlin/String", false) => Some(Ty::String),
+        ("kotlin/String", true) => Some(Ty::NullableString),
+        ("kotlin/CharSequence", false) => Some(Ty::CharSequence),
+        ("kotlin/Int", false) => Some(Ty::Int),
+        ("kotlin/Boolean", false) => Some(Ty::Boolean),
+        ("kotlin/Unit", false) => Some(Ty::Unit),
+        _ => None,
+    }
+}
+
+/// Finds the standard library function a call refers to: a top-level function when `receiver` is
+/// `None`, otherwise an extension on the receiver. `None` when no function matches.
+fn resolve_library_call(
+    context: &Context,
+    scope: &Scope,
+    receiver: Option<Ty>,
+    name: &str,
+    args: &[Expr],
+    line: u32,
+) -> Result<Option<LibraryCall>, CodegenError> {
+    let Some(library) = context.library else {
+        return Ok(None);
+    };
+    let mut arguments = Vec::with_capacity(args.len());
+    for arg in args {
+        arguments.push(check_value(context, scope, arg, line)?);
+    }
+    let mut matches = Vec::new();
+    for package in DEFAULT_IMPORTS {
+        let candidates = library
+            .functions(package, name)
+            .map_err(|error| unsupported(line, error))?;
+        for candidate in candidates {
+            let function = &candidate.function;
+            if function.receiver.is_some() != receiver.is_some()
+                || function.parameters.len() != args.len()
+            {
+                continue;
+            }
+            let Some(return_type) = library_type(&function.return_type) else {
+                continue;
+            };
+            let mut parameters = Vec::with_capacity(args.len() + 1);
+            if let (Some(actual), Some(declared)) = (receiver, &function.receiver) {
+                let Some(expected) = library_type(declared) else {
+                    continue;
+                };
+                if !actual.assignable_to(expected) {
+                    continue;
+                }
+                parameters.push(expected);
+            }
+            let mut usable = true;
+            for (parameter, actual) in function.parameters.iter().zip(&arguments) {
+                match library_type(&parameter.ty) {
+                    Some(expected) if actual.assignable_to(expected) => parameters.push(expected),
+                    _ => {
+                        usable = false;
+                        break;
+                    }
+                }
+            }
+            if usable {
+                matches.push(LibraryCall {
+                    owner: candidate.owner.clone(),
+                    name: name.to_owned(),
+                    parameters,
+                    return_type,
+                });
+            }
+        }
+    }
+    match matches.len() {
+        0 => Ok(None),
+        1 => Ok(matches.pop()),
+        _ => Err(unsupported(line, format!("ambiguous call of `{name}`"))),
+    }
+}
+
+/// Pushes the receiver and arguments of a standard library call, then the call.
+fn push_library_call(
+    method: &mut MethodWriter<'_>,
+    context: &Context,
+    scope: &Scope,
+    receiver: Option<&Expr>,
+    args: &[Expr],
+    call: &LibraryCall,
+) -> Ty {
+    let mut expected = call.parameters.iter().copied();
+    if let Some(receiver) = receiver {
+        let ty = expected.next().expect("a receiver parameter");
+        push_argument(method, context, scope, receiver, ty);
+    }
+    for (arg, ty) in args.iter().zip(expected) {
+        push_argument(method, context, scope, arg, ty);
+    }
+    let descriptor = function_descriptor(&call.parameters, call.return_type);
+    method.invoke_static(&call.owner, &call.name, &descriptor);
+    call.return_type
+}
+
 fn int_op(op: BinaryOp) -> IntOp {
     match op {
         BinaryOp::Add => IntOp::Add,
