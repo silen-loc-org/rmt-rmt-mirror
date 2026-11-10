@@ -15,6 +15,7 @@ const ISTORE_0: u8 = 0x3b;
 const ASTORE: u8 = 0x3a;
 const ASTORE_0: u8 = 0x4b;
 const IINC: u8 = 0x84;
+const IFEQ: u8 = 0x99;
 const IF_ICMPEQ: u8 = 0x9f;
 const IF_ICMPNE: u8 = 0xa0;
 const IF_ICMPLT: u8 = 0xa1;
@@ -23,6 +24,8 @@ const IF_ICMPGT: u8 = 0xa3;
 const IF_ICMPLE: u8 = 0xa4;
 const IFNONNULL: u8 = 0xc7;
 const GOTO: u8 = 0xa7;
+const TABLESWITCH: u8 = 0xaa;
+const LOOKUPSWITCH: u8 = 0xab;
 const IRETURN: u8 = 0xac;
 const ARETURN: u8 = 0xb0;
 const RETURN: u8 = 0xb1;
@@ -131,6 +134,18 @@ impl IntCompare {
         }
     }
 
+    /// The `if<cond>` opcode that compares one `int` with zero.
+    fn zero_opcode(self) -> u8 {
+        IFEQ + match self {
+            IntCompare::Eq => 0,
+            IntCompare::Ne => 1,
+            IntCompare::Lt => 2,
+            IntCompare::Ge => 3,
+            IntCompare::Gt => 4,
+            IntCompare::Le => 5,
+        }
+    }
+
     fn opcode(self) -> u8 {
         match self {
             IntCompare::Eq => IF_ICMPEQ,
@@ -178,6 +193,8 @@ pub struct MethodWriter<'a> {
     labels: Vec<LabelState>,
     /// Jump operands to patch: (instruction offset, operand offset, target).
     fixups: Vec<(usize, usize, Label)>,
+    /// Offsets of switch targets, which are 4 bytes wide: (instruction, operand, target).
+    wide_fixups: Vec<(usize, usize, Label)>,
     frames: Vec<Frame>,
     /// Locals definitely assigned at the current point, or `None` after an unconditional jump.
     state: Option<Vec<VerificationType>>,
@@ -206,6 +223,7 @@ impl<'a> MethodWriter<'a> {
             annotations: Vec::new(),
             labels: Vec::new(),
             fixups: Vec::new(),
+            wide_fixups: Vec::new(),
             frames: Vec::new(),
             state: Some(Vec::new()),
             entry_locals: Vec::new(),
@@ -483,6 +501,44 @@ impl<'a> MethodWriter<'a> {
         self.emit_jump(condition.opcode(), target);
     }
 
+    /// Jumps to `target` when the `int` on top of the stack satisfies `condition` against zero.
+    pub fn jump_if_zero(&mut self, condition: IntCompare, target: Label) {
+        self.drop_values(1);
+        self.emit_jump(condition.zero_opcode(), target);
+    }
+
+    /// `tableswitch` on the `int` on top of the stack. The values `low..=high` jump to `targets`
+    /// in order, and every other value to `default`.
+    pub fn table_switch(&mut self, low: i32, high: i32, default: Label, targets: &[Label]) {
+        self.drop_values(1);
+        let instruction = self.code.len();
+        self.emit(&[TABLESWITCH]);
+        self.pad_switch();
+        self.wide_jump(instruction, default);
+        self.emit(&low.to_be_bytes());
+        self.emit(&high.to_be_bytes());
+        for target in targets {
+            self.wide_jump(instruction, *target);
+        }
+        self.state = None;
+    }
+
+    /// `lookupswitch` on the `int` on top of the stack. `pairs` are sorted by their keys; a value
+    /// that matches none goes to `default`.
+    pub fn lookup_switch(&mut self, default: Label, pairs: &[(i32, Label)]) {
+        self.drop_values(1);
+        let instruction = self.code.len();
+        self.emit(&[LOOKUPSWITCH]);
+        self.pad_switch();
+        self.wide_jump(instruction, default);
+        self.emit(&(pairs.len() as i32).to_be_bytes());
+        for (key, target) in pairs {
+            self.emit(&key.to_be_bytes());
+            self.wide_jump(instruction, *target);
+        }
+        self.state = None;
+    }
+
     /// Jumps to `target` when the reference on top of the stack is not null.
     pub fn jump_if_nonnull(&mut self, target: Label) {
         self.drop_values(1);
@@ -494,10 +550,14 @@ impl<'a> MethodWriter<'a> {
         self.state = None;
     }
 
-    /// Maps the following instructions to a source line.
+    /// Maps the following instructions to a source line. A line that is the same as the last one
+    /// mapped is not repeated, as kotlinc does.
     pub fn line(&mut self, line: u32) {
         let pc = u16::try_from(self.code.len()).expect("method code exceeds 65535 bytes");
         let line = u16::try_from(line).expect("line number exceeds 65535");
+        if self.lines.last().is_some_and(|&(_, last)| last == line) {
+            return;
+        }
         self.lines.push((pc, line));
     }
 
@@ -584,6 +644,14 @@ impl<'a> MethodWriter<'a> {
             let offset = i16::try_from(target as i64 - instruction as i64)
                 .expect("jump offset exceeds 16 bits");
             self.code[operand..operand + 2].copy_from_slice(&offset.to_be_bytes());
+        }
+        for (instruction, operand, label) in std::mem::take(&mut self.wide_fixups) {
+            let target = self.labels[label.0]
+                .pc
+                .expect("jump to a label that was never placed");
+            let offset = i32::try_from(target as i64 - instruction as i64)
+                .expect("switch offset exceeds 32 bits");
+            self.code[operand..operand + 4].copy_from_slice(&offset.to_be_bytes());
         }
         let mut frames: Vec<Frame> = Vec::new();
         for frame in std::mem::take(&mut self.frames) {
@@ -679,6 +747,27 @@ impl<'a> MethodWriter<'a> {
 
     fn emit(&mut self, bytes: &[u8]) {
         self.code.extend_from_slice(bytes);
+    }
+
+    /// Pads the code to a multiple of 4 bytes, where a switch's operands begin.
+    fn pad_switch(&mut self) {
+        while !self.code.len().is_multiple_of(4) {
+            self.emit(&[0]);
+        }
+    }
+
+    /// Emits a 4-byte offset to `target` from the switch at `instruction`, and records the state the
+    /// switch carries to the target.
+    fn wide_jump(&mut self, instruction: usize, target: Label) {
+        let operand = self.code.len();
+        self.wide_fixups.push((instruction, operand, target));
+        if let Some(locals) = self.state.clone() {
+            self.labels[target.0].incoming.push(Snapshot {
+                locals,
+                stack: self.stack.clone(),
+            });
+        }
+        self.emit(&[0, 0, 0, 0]);
     }
 
     fn emit_indexed(&mut self, opcode: u8, index: u16) {

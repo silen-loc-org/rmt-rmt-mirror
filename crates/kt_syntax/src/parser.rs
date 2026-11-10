@@ -1,7 +1,7 @@
 use crate::ParseError;
 use crate::ast::{
     BinaryOp, Call, Class, CompareOp, Condition, Expr, File, Function, Import, Parameter, Part,
-    Statement, SuperCall,
+    Statement, SuperCall, When, WhenBranch,
 };
 use crate::lexer::{Spanned, Token, tokenize};
 
@@ -89,6 +89,11 @@ impl Parser {
             }
             _ => Err(self.error(format!("expected {what}"))),
         }
+    }
+
+    /// The line of the last token consumed.
+    fn last_line(&self) -> u32 {
+        self.tokens[self.position.saturating_sub(1)].line
     }
 
     fn is_word(&self, word: &str) -> bool {
@@ -284,6 +289,7 @@ impl Parser {
                 body: vec![Statement::Return {
                     value: Some(value),
                     line,
+                    end_line: self.last_line(),
                 }],
                 line: start.line,
                 end_line: line,
@@ -326,7 +332,11 @@ impl Parser {
                 self.advance();
                 let ends = matches!(self.peek().token, Token::RBrace | Token::Semicolon);
                 let value = if ends { None } else { Some(self.expression()?) };
-                Ok(Statement::Return { value, line })
+                Ok(Statement::Return {
+                    value,
+                    line,
+                    end_line: line,
+                })
             }
             Token::Continue => {
                 self.advance();
@@ -337,6 +347,7 @@ impl Parser {
                 Ok(Statement::Break { line })
             }
             Token::If => self.if_statement(),
+            Token::When => Ok(Statement::When(self.when_expression()?)),
             Token::While => {
                 self.advance();
                 let condition = self.parenthesized_condition()?;
@@ -382,13 +393,99 @@ impl Parser {
         }
     }
 
+    /// `when (name) { conditions -> body ... else -> body }`.
+    fn when_expression(&mut self) -> Result<When, ParseError> {
+        let line = self.advance().line;
+        self.expect(Token::LParen, "`(`")?;
+        let subject = self.identifier("a subject name")?;
+        self.expect(Token::RParen, "`)`")?;
+        self.expect(Token::LBrace, "`{`")?;
+        let mut branches = Vec::new();
+        let mut else_branch = None;
+        while self.peek().token != Token::RBrace {
+            if self.at_end() {
+                return Err(self.error("unexpected end of file, missing `}`".to_owned()));
+            }
+            let branch_line = self.peek().line;
+            if self.peek().token == Token::Else {
+                self.advance();
+                self.expect(Token::Arrow, "`->`")?;
+                let (body, value) = self.when_body()?;
+                else_branch = Some(WhenBranch {
+                    conditions: Vec::new(),
+                    body,
+                    value,
+                    line: branch_line,
+                });
+                continue;
+            }
+            let mut conditions = Vec::new();
+            loop {
+                conditions.push(self.expression()?);
+                if self.peek().token == Token::Comma {
+                    self.advance();
+                } else {
+                    break;
+                }
+            }
+            self.expect(Token::Arrow, "`->`")?;
+            let (body, value) = self.when_body()?;
+            branches.push(WhenBranch {
+                conditions,
+                body,
+                value,
+                line: branch_line,
+            });
+        }
+        let end_line = self.advance().line;
+        Ok(When {
+            subject,
+            branches,
+            else_branch,
+            line,
+            end_line,
+        })
+    }
+
+    /// The body of a `when` branch: a block, a statement, or a single expression.
+    fn when_body(&mut self) -> Result<(Vec<Statement>, Option<Expr>), ParseError> {
+        if self.peek().token == Token::LBrace {
+            let (body, _) = self.block()?;
+            return Ok((body, None));
+        }
+        let statement = match self.peek().token {
+            Token::Return
+            | Token::Break
+            | Token::Continue
+            | Token::If
+            | Token::While
+            | Token::For
+            | Token::Val
+            | Token::Var => true,
+            Token::Ident(_) => *self.peek_next() == Token::Assign,
+            _ => false,
+        };
+        if statement {
+            return Ok((vec![self.statement()?], None));
+        }
+        Ok((Vec::new(), Some(self.expression()?)))
+    }
+
+    /// The body of an `if` or `else`: a block, or a single statement without braces.
+    fn branch_body(&mut self) -> Result<Vec<Statement>, ParseError> {
+        if self.peek().token == Token::LBrace {
+            return Ok(self.block()?.0);
+        }
+        Ok(vec![self.statement()?])
+    }
+
     fn if_statement(&mut self) -> Result<Statement, ParseError> {
         let line = self.advance().line;
         let condition = self.parenthesized_condition()?;
-        let (then_body, _) = self.block()?;
+        let then_body = self.branch_body()?;
         let else_body = if self.peek().token == Token::Else {
             self.advance();
-            Some(self.block()?.0)
+            Some(self.branch_body()?)
         } else {
             None
         };
@@ -553,6 +650,7 @@ impl Parser {
                 self.advance();
                 Ok(Expr::Null)
             }
+            Token::When => Ok(Expr::When(Box::new(self.when_expression()?))),
             Token::Str(parts) => {
                 self.advance();
                 Ok(string_expr(parts))

@@ -72,7 +72,13 @@ pub enum Statement {
     /// An expression evaluated for its effect, such as a call.
     Expr { expr: Expr, line: u32 },
     /// `return` with an optional value.
-    Return { value: Option<Expr>, line: u32 },
+    /// `line` is where the value starts. `end_line` is the line of the `return` instruction, which
+    /// is the line of the last token of the value.
+    Return {
+        value: Option<Expr>,
+        line: u32,
+        end_line: u32,
+    },
     /// `if (condition) { ... } else { ... }`; the else block is optional.
     If {
         condition: Condition,
@@ -108,10 +114,34 @@ pub enum Statement {
         body: Vec<Statement>,
         line: u32,
     },
+    /// `when (subject) { ... }` as a statement.
+    When(When),
     /// `break` out of the innermost loop.
     Break { line: u32 },
     /// `continue` with the next iteration of the innermost loop.
     Continue { line: u32 },
+}
+
+/// A `when` over an `Int` subject: a name, compared with constants in the branches.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct When {
+    pub subject: String,
+    pub branches: Vec<WhenBranch>,
+    /// The `else` branch. It has no conditions.
+    pub else_branch: Option<WhenBranch>,
+    pub line: u32,
+    /// Line of the closing brace.
+    pub end_line: u32,
+}
+
+/// A branch of a `when`: the constants it matches, and its body. A body that is a single
+/// expression is its `value`; a block or a statement such as `return` is its `body`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WhenBranch {
+    pub conditions: Vec<Expr>,
+    pub body: Vec<Statement>,
+    pub value: Option<Expr>,
+    pub line: u32,
 }
 
 /// A comparison of two `Int` values, used as an `if` condition.
@@ -166,6 +196,8 @@ pub enum Expr {
     },
     /// `expr!!`.
     NotNull { expr: Box<Expr>, line: u32 },
+    /// `when (subject) { ... }` as an expression, whose branches all have values.
+    When(Box<When>),
     /// `super.name(args)`, a call of the superclass's member function on `this`.
     SuperCall {
         name: String,

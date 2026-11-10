@@ -17,7 +17,7 @@ use kt_metadata::{
 };
 use kt_syntax::{
     BinaryOp, Call, Class, CompareOp, Condition, Expr, File, Function, Import, Parameter, Part,
-    Statement, SuperCall,
+    Statement, SuperCall, When, WhenBranch,
 };
 
 const ACC_PUBLIC: u16 = 0x0001;
@@ -232,6 +232,7 @@ struct Binding {
     property: bool,
 }
 
+#[derive(Clone)]
 struct Local {
     name: String,
     binding: Binding,
@@ -239,6 +240,7 @@ struct Local {
 
 /// The slots and the visible names of the function being lowered. Slots are not reused, and a
 /// temporary takes the slot just above the locals declared so far.
+#[derive(Clone)]
 struct Scope {
     /// Index in `Context::files` of the file whose names are visible.
     file: usize,
@@ -1129,7 +1131,7 @@ fn check_statements(
                 }
                 _ => return Err(unsupported(*line, "expression statements other than calls")),
             },
-            Statement::Return { value, line } => match (value, signature.return_type) {
+            Statement::Return { value, line, .. } => match (value, signature.return_type) {
                 (None, Ty::Unit) => {}
                 (Some(value), expected @ (Ty::Int | Ty::Boolean | Ty::String)) => {
                     if check_value(context, scope, value, *line)? != expected {
@@ -1222,6 +1224,9 @@ fn check_statements(
                 check_statements(context, scope, signature, body)?;
                 scope.loop_depth -= 1;
                 scope.locals.truncate(mark);
+            }
+            Statement::When(when) => {
+                check_when(context, scope, Some(signature), when, false)?;
             }
             Statement::Break { line } | Statement::Continue { line } => {
                 if scope.loop_depth == 0 {
@@ -1487,6 +1492,10 @@ fn check_value(
                 },
             }
         }
+        Expr::When(when) => {
+            let mut local = scope.clone();
+            check_when(context, &mut local, None, when, true)
+        }
         Expr::Property {
             receiver,
             name,
@@ -1500,6 +1509,242 @@ fn check_value(
         },
     }
 }
+/// Checks a `when` over an `Int` local or parameter, whose conditions are `Int` constants. As an
+/// expression it needs an `else` branch and branches of one type, which is returned. A statement
+/// has type `Unit`. A statement form needs `signature`, for the `return`s in its bodies.
+fn check_when(
+    context: &Context,
+    scope: &mut Scope,
+    signature: Option<&Signature>,
+    when: &When,
+    expression: bool,
+) -> Result<Ty, CodegenError> {
+    match scope.resolve(&when.subject) {
+        Some(Binding {
+            ty: Ty::Int,
+            property: false,
+            ..
+        }) => {}
+        _ => {
+            return Err(unsupported(
+                when.line,
+                "a `when` on a subject other than an Int local or parameter",
+            ));
+        }
+    }
+    let mut values = Vec::new();
+    for branch in &when.branches {
+        for condition in &branch.conditions {
+            if !matches!(condition, Expr::Int(_)) {
+                return Err(unsupported(
+                    branch.line,
+                    "a `when` condition other than an Int constant",
+                ));
+            }
+        }
+        check_when_branch(context, scope, signature, branch, expression, &mut values)?;
+    }
+    match &when.else_branch {
+        Some(branch) => {
+            check_when_branch(context, scope, signature, branch, expression, &mut values)?
+        }
+        None if expression => {
+            return Err(unsupported(when.line, "a `when` expression without `else`"));
+        }
+        None => {}
+    }
+    if !expression {
+        return Ok(Ty::Unit);
+    }
+    let ty = values[0];
+    if values.iter().any(|value| *value != ty) || ty == Ty::Unit {
+        return Err(unsupported(
+            when.line,
+            "a `when` expression whose branches differ in type",
+        ));
+    }
+    Ok(ty)
+}
+
+fn check_when_branch(
+    context: &Context,
+    scope: &mut Scope,
+    signature: Option<&Signature>,
+    branch: &WhenBranch,
+    expression: bool,
+    values: &mut Vec<Ty>,
+) -> Result<(), CodegenError> {
+    if expression {
+        let Some(value) = &branch.value else {
+            return Err(unsupported(
+                branch.line,
+                "a block as the value of a `when` branch",
+            ));
+        };
+        values.push(check_value(context, scope, value, branch.line)?);
+        return Ok(());
+    }
+    let signature = signature.expect("a statement `when` has a signature");
+    let mark = scope.locals.len();
+    check_statements(context, scope, signature, &when_branch_statements(branch))?;
+    scope.locals.truncate(mark);
+    Ok(())
+}
+
+/// The statements of a branch in statement form: a single expression is an expression statement.
+fn when_branch_statements(branch: &WhenBranch) -> Vec<Statement> {
+    match &branch.value {
+        Some(value) => vec![Statement::Expr {
+            expr: value.clone(),
+            line: branch.line,
+        }],
+        None => branch.body.clone(),
+    }
+}
+
+/// Whether a `when` branch never completes normally, so that no `goto` follows it.
+fn when_branch_returns(branch: &WhenBranch) -> bool {
+    branch.value.is_none() && always_returns(&branch.body)
+}
+
+/// Lowers a `when`. One constant selects a branch with an `if`. Two or more constants use a
+/// `tableswitch`, or a `lookupswitch` when the constants are sparse, as kotlinc does. As an
+/// expression every branch leaves its value on the stack, and the result type is returned.
+fn lower_when(
+    method: &mut MethodWriter<'_>,
+    context: &Context,
+    scope: &mut Scope,
+    when: &When,
+    expression: bool,
+) -> Ty {
+    method.line(when.line);
+    let ty = if expression {
+        let first = when
+            .branches
+            .iter()
+            .chain(&when.else_branch)
+            .find_map(|branch| branch.value.as_ref())
+            .expect("checked before lowering");
+        check_value(context, scope, first, when.line).expect("checked before lowering")
+    } else {
+        Ty::Unit
+    };
+    let binding = scope
+        .resolve(&when.subject)
+        .expect("checked before lowering");
+    // The distinct constants, each with the branch it selects. A repeated constant is unreachable.
+    let mut cases: Vec<(i32, usize)> = Vec::new();
+    for (index, branch) in when.branches.iter().enumerate() {
+        for condition in &branch.conditions {
+            let Expr::Int(value) = condition else {
+                unreachable!("checked before lowering")
+            };
+            if !cases.iter().any(|(case, _)| *case == *value) {
+                cases.push((*value, index));
+            }
+        }
+    }
+    let end = method.new_label();
+    let else_label = method.new_label();
+    let branch_labels: Vec<Label> = when.branches.iter().map(|_| method.new_label()).collect();
+    let mut reachable = vec![false; when.branches.len()];
+    for (_, index) in &cases {
+        reachable[*index] = true;
+    }
+    let last_reachable = reachable.iter().rposition(|&reached| reached);
+    let exit_is_next = |index: usize| when.else_branch.is_none() && Some(index) == last_reachable;
+
+    if cases.len() > 1 {
+        method.load_int(binding.slot);
+        let mut sorted: Vec<(i32, Label)> = cases
+            .iter()
+            .map(|&(value, index)| (value, branch_labels[index]))
+            .collect();
+        sorted.sort_by_key(|&(value, _)| value);
+        let low = sorted[0].0;
+        let high = sorted[sorted.len() - 1].0;
+        let range = i64::from(high) - i64::from(low) + 1;
+        if range > 2 * sorted.len() as i64 {
+            method.lookup_switch(else_label, &sorted);
+        } else {
+            let targets: Vec<Label> = (0..range)
+                .map(|offset| {
+                    let value = (i64::from(low) + offset) as i32;
+                    sorted
+                        .iter()
+                        .find(|(case, _)| *case == value)
+                        .map_or(else_label, |&(_, label)| label)
+                })
+                .collect();
+            method.table_switch(low, high, else_label, &targets);
+        }
+        for (index, branch) in when.branches.iter().enumerate() {
+            if !reachable[index] {
+                continue;
+            }
+            method.place(branch_labels[index]);
+            if branch.value.is_some() {
+                method.line(branch.line);
+            }
+            lower_when_branch(method, context, scope, branch, expression);
+            if !when_branch_returns(branch) && !exit_is_next(index) {
+                method.goto(end);
+            }
+        }
+        method.place(else_label);
+        if let Some(branch) = &when.else_branch {
+            if branch.value.is_some() {
+                method.line(branch.line);
+            }
+            lower_when_branch(method, context, scope, branch, expression);
+        }
+        method.place(end);
+    } else if let Some(&(value, index)) = cases.first() {
+        method.load_int(binding.slot);
+        let branch = &when.branches[index];
+        method.line(branch.line);
+        if value == 0 {
+            method.jump_if_zero(IntCompare::Ne, else_label);
+        } else {
+            method.push_int(value);
+            method.jump_if_int(IntCompare::Ne, else_label);
+        }
+        lower_when_branch(method, context, scope, branch, expression);
+        match &when.else_branch {
+            Some(else_branch) => {
+                if !when_branch_returns(branch) {
+                    method.goto(end);
+                }
+                method.place(else_label);
+                if else_branch.value.is_some() {
+                    method.line(else_branch.line);
+                }
+                lower_when_branch(method, context, scope, else_branch, expression);
+                method.place(end);
+            }
+            None => method.place(else_label),
+        }
+    } else if let Some(else_branch) = &when.else_branch {
+        lower_when_branch(method, context, scope, else_branch, expression);
+    }
+    ty
+}
+
+fn lower_when_branch(
+    method: &mut MethodWriter<'_>,
+    context: &Context,
+    scope: &mut Scope,
+    branch: &WhenBranch,
+    expression: bool,
+) {
+    if expression {
+        let value = branch.value.as_ref().expect("checked before lowering");
+        push_value(method, context, scope, value);
+    } else {
+        lower_block(method, context, scope, &when_branch_statements(branch));
+    }
+}
+
 /// Whether every path through `statements` ends in a `return`.
 fn always_returns(statements: &[Statement]) -> bool {
     match statements.last() {
@@ -1509,6 +1754,9 @@ fn always_returns(statements: &[Statement]) -> bool {
             else_body: Some(else_body),
             ..
         }) => always_returns(then_body) && always_returns(else_body),
+        Some(Statement::When(when)) => when.else_branch.as_ref().is_some_and(|else_branch| {
+            when_branch_returns(else_branch) && when.branches.iter().all(when_branch_returns)
+        }),
         _ => false,
     }
 }
@@ -1637,12 +1885,17 @@ fn lower_statement(
                 method.pop();
             }
         }
-        Statement::Return { value, line } => {
+        Statement::Return {
+            value,
+            line,
+            end_line,
+        } => {
             method.line(*line);
             match value {
                 None => method.return_void(),
                 Some(value) => {
                     let ty = push_value(method, context, scope, value);
+                    method.line(*end_line);
                     if ty.is_int_like() {
                         method.return_int();
                     } else {
@@ -1673,6 +1926,7 @@ fn lower_statement(
         } => {
             method.line(*line);
             let ty = push_value(method, context, scope, value);
+            method.line(*line);
             let slot = scope.declare(name, ty, *mutable);
             store_value(method, ty, slot);
             method.declare_local(name, ty.descriptor(), u16::from(slot));
@@ -1701,9 +1955,7 @@ fn lower_statement(
             method.place_loop_head(head);
             method.line(*line);
             let exit = method.new_label();
-            push_value(method, context, scope, &condition.left);
-            push_value(method, context, scope, &condition.right);
-            method.jump_if_int(int_compare(condition.op).negate(), exit);
+            jump_unless(method, context, scope, condition, exit);
             scope.loop_exits.push((exit, head));
             lower_block(method, context, scope, body);
             scope.loop_exits.pop();
@@ -1727,6 +1979,9 @@ fn lower_statement(
                 lower_counted_for(method, context, scope, name, from, *end, body, *line);
             }
         },
+        Statement::When(when) => {
+            lower_when(method, context, scope, when, false);
+        }
         Statement::Break { line } => {
             method.line(*line);
             let (exit, _) = *scope.loop_exits.last().expect("checked before lowering");
@@ -1885,9 +2140,7 @@ fn lower_if(
 ) {
     method.line(line);
     let else_label = method.new_label();
-    push_value(method, context, scope, &condition.left);
-    push_value(method, context, scope, &condition.right);
-    method.jump_if_int(int_compare(condition.op).negate(), else_label);
+    jump_unless(method, context, scope, condition, else_label);
     lower_block(method, context, scope, then_body);
     match else_body {
         None => method.place(else_label),
@@ -1903,6 +2156,26 @@ fn lower_if(
                 method.place(end);
             }
         }
+    }
+}
+
+/// Jumps to `target` when `condition` is false. A comparison with zero tests the other operand alone,
+/// with an `if<cond>`, as kotlinc emits it.
+fn jump_unless(
+    method: &mut MethodWriter<'_>,
+    context: &Context,
+    scope: &Scope,
+    condition: &Condition,
+    target: Label,
+) {
+    let compare = int_compare(condition.op).negate();
+    if condition.right == Expr::Int(0) {
+        push_value(method, context, scope, &condition.left);
+        method.jump_if_zero(compare, target);
+    } else {
+        push_value(method, context, scope, &condition.left);
+        push_value(method, context, scope, &condition.right);
+        method.jump_if_int(compare, target);
     }
 }
 
@@ -1947,10 +2220,18 @@ fn lower_println(
             if ty.is_int_like() {
                 let slot = scope.temporary();
                 method.store_int(slot);
+                method.line(line);
                 method.get_static(owner, name, field);
                 method.load_int(slot);
                 let descriptor = if ty == Ty::Int { "(I)V" } else { "(Z)V" };
                 method.invoke_virtual(PRINT_STREAM, "println", descriptor);
+            } else if matches!(value, Expr::When(_)) {
+                let slot = scope.temporary();
+                method.store_reference(slot, STRING_CLASS);
+                method.line(line);
+                method.get_static(owner, name, field);
+                method.load_reference(slot);
+                method.invoke_virtual(PRINT_STREAM, "println", "(Ljava/lang/Object;)V");
             } else {
                 method.get_static(owner, name, field);
                 method.swap();
@@ -2053,6 +2334,10 @@ fn push_value(method: &mut MethodWriter<'_>, context: &Context, scope: &Scope, v
                 push_library_call(method, context, scope, Some(receiver), args, &call)
             }
         },
+        Expr::When(when) => {
+            let mut local = scope.clone();
+            lower_when(method, context, &mut local, when, true)
+        }
         Expr::Property {
             receiver,
             name,

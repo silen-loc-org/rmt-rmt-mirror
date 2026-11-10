@@ -7,6 +7,9 @@ pub(crate) enum Token {
     Return,
     If,
     Else,
+    When,
+    /// `->` in a `when` branch.
+    Arrow,
     Val,
     Var,
     While,
@@ -137,6 +140,14 @@ pub(crate) fn tokenize(source: &str) -> Result<Vec<Spanned>, ParseError> {
                 i += if two { 2 } else { 1 };
                 continue;
             }
+            '-' if chars.get(i + 1) == Some(&'>') => {
+                tokens.push(Spanned {
+                    token: Token::Arrow,
+                    line,
+                });
+                i += 2;
+                continue;
+            }
             '+' => Token::Plus,
             '-' => Token::Minus,
             '*' => Token::Star,
@@ -178,6 +189,7 @@ pub(crate) fn tokenize(source: &str) -> Result<Vec<Spanned>, ParseError> {
                     "return" => Token::Return,
                     "if" => Token::If,
                     "else" => Token::Else,
+                    "when" => Token::When,
                     "val" => Token::Val,
                     "var" => Token::Var,
                     "while" => Token::While,
