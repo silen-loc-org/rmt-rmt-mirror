@@ -26,6 +26,8 @@ pub struct Class {
     /// Declared with `data`, which generates `componentN`, `copy`, `toString`, `hashCode` and
     /// `equals` from the primary constructor's properties.
     pub data: bool,
+    /// Declared with `sealed`: it cannot be instantiated, and its subclasses are known to the metadata.
+    pub sealed: bool,
     /// Parameters of the primary constructor, in declaration order.
     pub parameters: Vec<Parameter>,
     /// The superclass and the arguments of its constructor call, if the class extends one.

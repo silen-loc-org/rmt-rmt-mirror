@@ -7,7 +7,9 @@ mod reader;
 mod string_table;
 
 pub use bit_encoding::encode_bytes;
-pub use class::{ConstructorSignature, PropertySignature, encode_class};
+pub use class::{
+    ConstructorSignature, PROTECTED_VISIBILITY, PropertySignature, SEALED_MODALITY, encode_class,
+};
 pub use module::serialize_module;
 pub use package::{
     DATA_CLASS, DECLARES_DEFAULT_VALUE, DEFAULT_FLAGS, FunctionSignature, METADATA_VERSION,

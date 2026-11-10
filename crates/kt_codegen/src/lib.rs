@@ -14,9 +14,9 @@ use kt_classfile::{
 use kt_library::{Jdk, Library};
 use kt_metadata::{
     ConstructorSignature, DATA_CLASS, DEFAULT_FLAGS, FUNCTION_FLAG_INLINE, FunctionSignature,
-    LibraryType, METADATA_VERSION, OPEN_MODALITY, OPERATOR_FUNCTION, PropertySignature,
-    RETURN_VALUE_STATUS, SYNTHESIZED_MEMBER, ValueParameter, encode_class, encode_file_facade,
-    serialize_module,
+    LibraryType, METADATA_VERSION, OPEN_MODALITY, OPERATOR_FUNCTION, PROTECTED_VISIBILITY,
+    PropertySignature, RETURN_VALUE_STATUS, SEALED_MODALITY, SYNTHESIZED_MEMBER, ValueParameter,
+    encode_class, encode_file_facade, serialize_module,
 };
 use kt_syntax::{
     BinaryOp, Call, Class, CompareOp, Condition, Expr, File, Function, Import, Parameter, Part,
@@ -29,6 +29,9 @@ const ACC_STATIC: u16 = 0x0008;
 const ACC_FINAL: u16 = 0x0010;
 const ACC_SUPER: u16 = 0x0020;
 const ACC_SYNTHETIC: u16 = 0x1000;
+const ACC_ABSTRACT: u16 = 0x0400;
+const DEFAULT_CONSTRUCTOR_MARKER: &str = "kotlin/jvm/internal/DefaultConstructorMarker";
+const SEALED_CONSTRUCTOR_DESCRIPTOR: &str = "(Lkotlin/jvm/internal/DefaultConstructorMarker;)V";
 
 /// Class file version of Java 8, the default JVM target of kotlinc 2.4.
 const JAVA_8_MAJOR_VERSION: u16 = 52;
@@ -347,6 +350,8 @@ struct ClassSignature {
     open: bool,
     /// A data class, which generates the members of `data_metadata`.
     data: bool,
+    /// A sealed class: abstract, with a private constructor and a synthetic one for its subclasses.
+    sealed: bool,
     /// Index of the superclass in `Context::classes`. `None` extends `kotlin.Any`.
     superclass: Option<usize>,
     constructor: Signature,
@@ -645,7 +650,7 @@ pub fn compile(
                 if superclass == index {
                     return Err(unsupported(call.line, "a class that extends itself"));
                 }
-                if !declarations[superclass].1.open {
+                if !declarations[superclass].1.open && !declarations[superclass].1.sealed {
                     return Err(unsupported(
                         call.line,
                         format!("extending the final class `{}`", call.name),
@@ -654,6 +659,12 @@ pub fn compile(
                 Some(superclass)
             }
         };
+        if class.sealed && !class.parameters.is_empty() {
+            return Err(unsupported(
+                class.line,
+                "sealed classes with constructor parameters",
+            ));
+        }
         if class.data {
             check_data_class(class)?;
         }
@@ -662,6 +673,7 @@ pub fn compile(
             file: *file_index,
             open: class.open,
             data: class.data,
+            sealed: class.sealed,
             superclass,
             constructor: constructor_signature(class)?,
             properties: properties_of(class)?,
@@ -822,7 +834,9 @@ fn lower_class(context: &Context, index: usize, class: &Class, source_file: &str
         .map_or("java/lang/Object", |superclass| {
             context.classes[superclass].name.as_str()
         });
-    let access = if class_signature.open {
+    let access = if class_signature.sealed {
+        ACC_PUBLIC | ACC_SUPER | ACC_ABSTRACT
+    } else if class_signature.open {
         ACC_PUBLIC | ACC_SUPER
     } else {
         ACC_PUBLIC | ACC_FINAL | ACC_SUPER
@@ -850,9 +864,17 @@ fn lower_class(context: &Context, index: usize, class: &Class, source_file: &str
         );
     }
 
+    if class_signature.sealed {
+        lower_sealed_constructor(&mut writer, &class.name, &descriptor_of_this);
+    }
     let constructor_metadata = ConstructorSignature {
         parameters: value_parameters(&class_signature.constructor),
         descriptor: function_descriptor(&class_signature.constructor.parameters, Ty::Unit),
+        flags: if class_signature.sealed {
+            PROTECTED_VISIBILITY
+        } else {
+            DEFAULT_FLAGS
+        },
     };
     let properties: Vec<PropertySignature> = class_signature
         .properties
@@ -877,16 +899,31 @@ fn lower_class(context: &Context, index: usize, class: &Class, source_file: &str
     if class_signature.data {
         signatures.extend(data_metadata(class_signature));
     }
-    let class_flags = match (class_signature.data, class_signature.open) {
-        (true, _) => DEFAULT_FLAGS + DATA_CLASS,
-        (false, true) => DEFAULT_FLAGS + OPEN_MODALITY,
-        (false, false) => DEFAULT_FLAGS,
+    let class_flags = match (
+        class_signature.sealed,
+        class_signature.data,
+        class_signature.open,
+    ) {
+        (true, _, _) => DEFAULT_FLAGS + SEALED_MODALITY,
+        (false, true, _) => DEFAULT_FLAGS + DATA_CLASS,
+        (false, false, true) => DEFAULT_FLAGS + OPEN_MODALITY,
+        (false, false, false) => DEFAULT_FLAGS,
     };
     let supertype = class_signature
         .superclass
         .map_or("kotlin/Any", |superclass| {
             context.classes[superclass].name.as_str()
         });
+    let sealed_subclasses: Vec<String> = if class_signature.sealed {
+        context
+            .classes
+            .iter()
+            .filter(|class| class.superclass == Some(index))
+            .map(|class| class.name.clone())
+            .collect()
+    } else {
+        Vec::new()
+    };
     let (d1, d2) = encode_class(
         &class.name,
         class_flags,
@@ -894,6 +931,7 @@ fn lower_class(context: &Context, index: usize, class: &Class, source_file: &str
         &constructor_metadata,
         &properties,
         &signatures,
+        &sealed_subclasses,
     );
     writer.visit_annotation(
         "Lkotlin/Metadata;",
@@ -925,7 +963,12 @@ fn lower_constructor(
     let constructor = &class_signature.constructor;
     let parameters = parameters_of(constructor);
     let descriptor = function_descriptor(&constructor.parameters, Ty::Unit);
-    let mut method = writer.method(ACC_PUBLIC, "<init>", &descriptor);
+    let access = if class_signature.sealed {
+        ACC_PRIVATE
+    } else {
+        ACC_PUBLIC
+    };
+    let mut method = writer.method(access, "<init>", &descriptor);
     let mut entry = vec![VerificationType::Object(class.name.clone())];
     entry.extend(parameters.iter().map(|(_, ty)| ty.verification_type()));
     method.set_entry_locals(entry);
@@ -969,7 +1012,16 @@ fn lower_constructor(
                 &context.classes[superclass].constructor.parameters,
                 Ty::Unit,
             );
-            method.invoke_special(&context.classes[superclass].name, "<init>", &descriptor);
+            if context.classes[superclass].sealed {
+                method.push_null();
+                method.invoke_special(
+                    &context.classes[superclass].name,
+                    "<init>",
+                    SEALED_CONSTRUCTOR_DESCRIPTOR,
+                );
+            } else {
+                method.invoke_special(&context.classes[superclass].name, "<init>", &descriptor);
+            }
         }
     }
     for (index, (name, ty)) in parameters.iter().enumerate() {
@@ -1440,6 +1492,32 @@ fn data_metadata(class_signature: &ClassSignature) -> Vec<FunctionSignature> {
         flags: overriding,
     });
     functions
+}
+
+/// The synthetic constructor that a sealed class adds for its subclasses, which call it with a null
+/// marker because the constructor of the sealed class is private.
+fn lower_sealed_constructor(writer: &mut ClassWriter, class_name: &str, descriptor_of_this: &str) {
+    let mut method = writer.method(
+        ACC_PUBLIC | ACC_SYNTHETIC,
+        "<init>",
+        SEALED_CONSTRUCTOR_DESCRIPTOR,
+    );
+    method.set_entry_locals(vec![
+        VerificationType::Object(class_name.to_owned()),
+        VerificationType::Object(DEFAULT_CONSTRUCTOR_MARKER.to_owned()),
+    ]);
+    method.load_reference(0);
+    method.invoke_special(class_name, "<init>", "()V");
+    method.return_void();
+    method.set_max_locals(2);
+    method.local_variable("this", descriptor_of_this, 0);
+    method.local_variable(
+        "$constructor_marker",
+        "Lkotlin/jvm/internal/DefaultConstructorMarker;",
+        1,
+    );
+    let finished = method.finish();
+    writer.add_method(finished);
 }
 
 fn lower_getter(
@@ -2440,6 +2518,9 @@ fn check_value(
                 .position(|class| class.name == call.callee)
             {
                 Some(index) => {
+                    if context.classes[index].sealed {
+                        return Err(unsupported(call.line, "instantiating a sealed class"));
+                    }
                     let constructor = &context.classes[index].constructor;
                     if constructor.parameters.len() != call.args.len() {
                         return Err(unsupported(

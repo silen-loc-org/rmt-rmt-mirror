@@ -26,7 +26,7 @@ pub fn parse(source: &str) -> Result<File, ParseError> {
         }
         let modifiers = parser.modifiers();
         if parser.peek().token == Token::Class {
-            classes.push(parser.class(modifiers.open, modifiers.data)?);
+            classes.push(parser.class(modifiers.open, modifiers.data, modifiers.sealed)?);
         } else {
             functions.push(parser.function(modifiers)?);
         }
@@ -54,6 +54,7 @@ struct Modifiers {
     overrides: bool,
     data: bool,
     inline: bool,
+    sealed: bool,
 }
 
 impl Parser {
@@ -149,7 +150,10 @@ impl Parser {
         loop {
             let name = match &self.peek().token {
                 Token::Ident(name)
-                    if matches!(name.as_str(), "open" | "override" | "data" | "inline") =>
+                    if matches!(
+                        name.as_str(),
+                        "open" | "override" | "data" | "inline" | "sealed"
+                    ) =>
                 {
                     name.clone()
                 }
@@ -166,13 +170,14 @@ impl Parser {
             match name.as_str() {
                 "open" => modifiers.open = true,
                 "data" => modifiers.data = true,
+                "sealed" => modifiers.sealed = true,
                 "inline" => modifiers.inline = true,
                 _ => modifiers.overrides = true,
             }
         }
     }
 
-    fn class(&mut self, open: bool, data: bool) -> Result<Class, ParseError> {
+    fn class(&mut self, open: bool, data: bool, sealed: bool) -> Result<Class, ParseError> {
         let start = self.advance();
         let name = self.identifier("class name")?;
         let parameters = if self.peek().token == Token::LParen {
@@ -196,6 +201,7 @@ impl Parser {
                 name,
                 open,
                 data,
+                sealed,
                 parameters,
                 superclass,
                 methods: Vec::new(),
@@ -220,6 +226,7 @@ impl Parser {
             name,
             open,
             data,
+            sealed,
             parameters,
             superclass,
             methods,

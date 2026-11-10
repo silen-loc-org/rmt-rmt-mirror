@@ -15,6 +15,15 @@ impl Message {
         write_varint(&mut self.bytes, i64::from(value) as u64);
     }
 
+    /// A packed repeated int32 field.
+    pub fn packed_int32s(&mut self, field: u32, values: &[i32]) {
+        let mut packed = Vec::new();
+        for value in values {
+            write_varint(&mut packed, i64::from(*value) as u64);
+        }
+        self.bytes(field, &packed);
+    }
+
     pub fn bytes(&mut self, field: u32, value: &[u8]) {
         self.tag(field, 2);
         write_varint(&mut self.bytes, value.len() as u64);

@@ -11,7 +11,9 @@ const FIELD_CLASS_SUPERTYPE: u32 = 6;
 const FIELD_CLASS_CONSTRUCTOR: u32 = 8;
 const FIELD_CLASS_FUNCTION: u32 = 9;
 const FIELD_CLASS_PROPERTY: u32 = 10;
+const FIELD_CONSTRUCTOR_FLAGS: u32 = 1;
 const FIELD_CONSTRUCTOR_VALUE_PARAMETER: u32 = 2;
+const FIELD_CLASS_SEALED_SUBCLASS: u32 = 16;
 const FIELD_CONSTRUCTOR_SIGNATURE: u32 = 100;
 const FIELD_METHOD_SIGNATURE_NAME: u32 = 1;
 const FIELD_METHOD_SIGNATURE_DESC: u32 = 2;
@@ -30,11 +32,18 @@ const FIELD_TYPE_NULLABLE: u32 = 3;
 const FIELD_VALUE_PARAMETER_NAME: u32 = 2;
 const FIELD_VALUE_PARAMETER_TYPE: u32 = 3;
 
+/// The modality of a sealed class, which the class flags record.
+pub const SEALED_MODALITY: i32 = 3 << 4;
+/// The visibility of a protected constructor, which a sealed class's constructor is in the metadata.
+pub const PROTECTED_VISIBILITY: i32 = 2 << 1;
+
 /// The primary constructor of a class: its value parameters and its JVM descriptor.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConstructorSignature {
     pub parameters: Vec<ValueParameter>,
     pub descriptor: String,
+    /// The flags of the constructor: its visibility. kotlinc leaves out the default.
+    pub flags: i32,
 }
 
 /// A property with a backing field and a getter, as the metadata describes it.
@@ -60,6 +69,7 @@ pub fn encode_class(
     constructor: &ConstructorSignature,
     properties: &[PropertySignature],
     functions: &[FunctionSignature],
+    sealed_subclasses: &[String],
 ) -> (Vec<String>, Vec<String>) {
     let mut strings = StringTable::default();
     let mut class = Message::new();
@@ -72,6 +82,9 @@ pub fn encode_class(
     class.message(FIELD_CLASS_SUPERTYPE, supertype);
 
     let mut constructor_message = Message::new();
+    if constructor.flags != DEFAULT_FLAGS {
+        constructor_message.int32(FIELD_CONSTRUCTOR_FLAGS, constructor.flags);
+    }
     for parameter in &constructor.parameters {
         let value = value_parameter(&mut strings, parameter);
         constructor_message.message(FIELD_CONSTRUCTOR_VALUE_PARAMETER, value);
@@ -127,6 +140,13 @@ pub fn encode_class(
     }
     for message in property_messages {
         class.message(FIELD_CLASS_PROPERTY, message);
+    }
+    if !sealed_subclasses.is_empty() {
+        let indices: Vec<i32> = sealed_subclasses
+            .iter()
+            .map(|name| strings.class_name_index(name))
+            .collect();
+        class.packed_int32s(FIELD_CLASS_SEALED_SUBCLASS, &indices);
     }
     let mut data = strings.serialize_records();
     data.extend(class.into_bytes());
