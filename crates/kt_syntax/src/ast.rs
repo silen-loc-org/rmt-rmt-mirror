@@ -23,6 +23,9 @@ pub struct Class {
     pub name: String,
     /// Declared with `open`, so that other classes may extend it.
     pub open: bool,
+    /// Declared with `data`, which generates `componentN`, `copy`, `toString`, `hashCode` and
+    /// `equals` from the primary constructor's properties.
+    pub data: bool,
     /// Parameters of the primary constructor, in declaration order.
     pub parameters: Vec<Parameter>,
     /// The superclass and the arguments of its constructor call, if the class extends one.

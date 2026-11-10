@@ -9,7 +9,11 @@ mod string_table;
 pub use bit_encoding::encode_bytes;
 pub use class::{ConstructorSignature, PropertySignature, encode_class};
 pub use module::serialize_module;
-pub use package::{FunctionSignature, METADATA_VERSION, ValueParameter, encode_file_facade};
+pub use package::{
+    DATA_CLASS, DECLARES_DEFAULT_VALUE, DEFAULT_FLAGS, FunctionSignature, METADATA_VERSION,
+    OPEN_MODALITY, OPERATOR_FUNCTION, RETURN_VALUE_STATUS, SYNTHESIZED_MEMBER, ValueParameter,
+    encode_file_facade,
+};
 
 pub use reader::{
     DEFAULT_FUNCTION_FLAGS, FUNCTION_FLAG_INLINE, PackageFunction, Parameter as LibraryParameter,

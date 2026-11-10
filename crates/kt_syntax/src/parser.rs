@@ -25,7 +25,7 @@ pub fn parse(source: &str) -> Result<File, ParseError> {
         }
         let modifiers = parser.modifiers();
         if parser.peek().token == Token::Class {
-            classes.push(parser.class(modifiers.open)?);
+            classes.push(parser.class(modifiers.open, modifiers.data)?);
         } else {
             functions.push(parser.function(modifiers)?);
         }
@@ -49,6 +49,7 @@ struct Parser {
 struct Modifiers {
     open: bool,
     overrides: bool,
+    data: bool,
 }
 
 impl Parser {
@@ -143,7 +144,9 @@ impl Parser {
         let mut modifiers = Modifiers::default();
         loop {
             let name = match &self.peek().token {
-                Token::Ident(name) if matches!(name.as_str(), "open" | "override") => name.clone(),
+                Token::Ident(name) if matches!(name.as_str(), "open" | "override" | "data") => {
+                    name.clone()
+                }
                 _ => return modifiers,
             };
             let followed = matches!(
@@ -154,15 +157,15 @@ impl Parser {
                 return modifiers;
             }
             self.advance();
-            if name == "open" {
-                modifiers.open = true;
-            } else {
-                modifiers.overrides = true;
+            match name.as_str() {
+                "open" => modifiers.open = true,
+                "data" => modifiers.data = true,
+                _ => modifiers.overrides = true,
             }
         }
     }
 
-    fn class(&mut self, open: bool) -> Result<Class, ParseError> {
+    fn class(&mut self, open: bool, data: bool) -> Result<Class, ParseError> {
         let start = self.advance();
         let name = self.identifier("class name")?;
         let parameters = if self.peek().token == Token::LParen {
@@ -185,6 +188,7 @@ impl Parser {
             return Ok(Class {
                 name,
                 open,
+                data,
                 parameters,
                 superclass,
                 methods: Vec::new(),
@@ -208,6 +212,7 @@ impl Parser {
         Ok(Class {
             name,
             open,
+            data,
             parameters,
             superclass,
             methods,

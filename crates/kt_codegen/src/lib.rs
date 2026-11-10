@@ -12,8 +12,10 @@ use kt_classfile::{
 };
 use kt_library::{Jdk, Library};
 use kt_metadata::{
-    ConstructorSignature, FUNCTION_FLAG_INLINE, FunctionSignature, LibraryType, METADATA_VERSION,
-    PropertySignature, ValueParameter, encode_class, encode_file_facade, serialize_module,
+    ConstructorSignature, DATA_CLASS, DEFAULT_FLAGS, FUNCTION_FLAG_INLINE, FunctionSignature,
+    LibraryType, METADATA_VERSION, OPEN_MODALITY, OPERATOR_FUNCTION, PropertySignature,
+    RETURN_VALUE_STATUS, SYNTHESIZED_MEMBER, ValueParameter, encode_class, encode_file_facade,
+    serialize_module,
 };
 use kt_syntax::{
     BinaryOp, Call, Class, CompareOp, Condition, Expr, File, Function, Import, Parameter, Part,
@@ -193,12 +195,37 @@ struct FileInfo {
     functions: Vec<Signature>,
 }
 
+/// A data class needs properties of type `Int` or `String`, which the generated members support.
+fn check_data_class(class: &Class) -> Result<(), CodegenError> {
+    let properties = properties_of(class)?;
+    if properties.is_empty() {
+        return Err(unsupported(class.line, "a data class without properties"));
+    }
+    for property in &properties {
+        if !matches!(property.ty, Ty::Int | Ty::String) {
+            let name = match property.ty {
+                Ty::NullableString => "String?",
+                Ty::Boolean => "Boolean",
+                Ty::CharSequence => "CharSequence",
+                _ => "a class type",
+            };
+            return Err(unsupported(
+                property.line,
+                format!("a data class property of type `{name}`"),
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// A class: its primary constructor, its properties and its member functions.
 struct ClassSignature {
     name: String,
     /// Index in `Context::files` of the file that declares the class.
     file: usize,
     open: bool,
+    /// A data class, which generates the members of `data_metadata`.
+    data: bool,
     /// Index of the superclass in `Context::classes`. `None` extends `kotlin.Any`.
     superclass: Option<usize>,
     constructor: Signature,
@@ -217,6 +244,9 @@ struct Signature {
     name: String,
     /// Open or overriding, so that a subclass may override it. Such a member is not final.
     open: bool,
+    /// Generated for a data class. Its code comes from `lower_data_members`, and its metadata from
+    /// `data_metadata`, so it is not lowered or described as a declared member.
+    synthetic: bool,
     parameter_names: Vec<String>,
     parameters: Vec<Ty>,
     return_type: Ty,
@@ -428,6 +458,9 @@ pub fn compile(
         for method in &class.methods {
             methods.push(signature_of(method)?);
         }
+        if class.data {
+            methods.extend(data_signatures(class)?);
+        }
         let superclass = match &class.superclass {
             None => None,
             Some(call) => {
@@ -452,10 +485,14 @@ pub fn compile(
                 Some(superclass)
             }
         };
+        if class.data {
+            check_data_class(class)?;
+        }
         classes.push(ClassSignature {
             name: class.name.clone(),
             file: *file_index,
             open: class.open,
+            data: class.data,
             superclass,
             constructor: constructor_signature(class)?,
             properties: properties_of(class)?,
@@ -645,11 +682,23 @@ fn lower_class(context: &Context, index: usize, class: &Class, source_file: &str
             getter_descriptor: format!("(){}", property.ty.descriptor()),
         })
         .collect();
-    let signatures: Vec<FunctionSignature> = class_signature
+    if class_signature.data {
+        lower_data_members(&mut writer, class_signature, &descriptor_of_this);
+    }
+    let mut signatures: Vec<FunctionSignature> = class_signature
         .methods
         .iter()
+        .filter(|signature| !signature.synthetic)
         .map(metadata_signature)
         .collect();
+    if class_signature.data {
+        signatures.extend(data_metadata(class_signature));
+    }
+    let class_flags = match (class_signature.data, class_signature.open) {
+        (true, _) => DEFAULT_FLAGS + DATA_CLASS,
+        (false, true) => DEFAULT_FLAGS + OPEN_MODALITY,
+        (false, false) => DEFAULT_FLAGS,
+    };
     let supertype = class_signature
         .superclass
         .map_or("kotlin/Any", |superclass| {
@@ -657,7 +706,7 @@ fn lower_class(context: &Context, index: usize, class: &Class, source_file: &str
         });
     let (d1, d2) = encode_class(
         &class.name,
-        class_signature.open,
+        class_flags,
         supertype,
         &constructor_metadata,
         &properties,
@@ -771,6 +820,413 @@ fn lower_constructor(
 }
 
 /// Lowers the getter of a property, which reads its field.
+/// Lowers the members that a data class generates after its own members: `componentN` for each
+/// property, `copy`, its synthetic `copy$default`, `toString`, `hashCode` and `equals`.
+fn lower_data_members(
+    writer: &mut ClassWriter,
+    class_signature: &ClassSignature,
+    descriptor_of_this: &str,
+) {
+    let class = class_signature.name.as_str();
+    for (index, property) in class_signature.properties.iter().enumerate() {
+        lower_component(writer, class, index, property, descriptor_of_this);
+    }
+    lower_data_copy(writer, class_signature, descriptor_of_this);
+    lower_data_copy_default(writer, class_signature);
+    lower_data_to_string(writer, class_signature, descriptor_of_this);
+    lower_data_hash_code(writer, class_signature, descriptor_of_this);
+    lower_data_equals(writer, class_signature, descriptor_of_this);
+}
+
+/// `componentN`, which reads the property. Unlike a getter it has no line of its own.
+fn lower_component(
+    writer: &mut ClassWriter,
+    class_name: &str,
+    index: usize,
+    property: &Property,
+    descriptor_of_this: &str,
+) {
+    let mut method = writer.method(
+        ACC_PUBLIC | ACC_FINAL,
+        &format!("component{}", index + 1),
+        &format!("(){}", property.ty.descriptor()),
+    );
+    method.set_entry_locals(vec![VerificationType::Object(class_name.to_owned())]);
+    if property.ty == Ty::String {
+        method.method_annotation(NOT_NULL_ANNOTATION);
+    }
+    method.load_reference(0);
+    method.get_field(class_name, &property.name, property.ty.descriptor());
+    if property.ty.is_int_like() {
+        method.return_int();
+    } else {
+        method.return_reference();
+    }
+    method.set_max_locals(1);
+    method.local_variable("this", descriptor_of_this, 0);
+    let finished = method.finish();
+    writer.add_method(finished);
+}
+
+/// The descriptor of `copy`, which takes the properties and returns the class.
+fn data_copy_descriptor(class_signature: &ClassSignature) -> String {
+    let mut descriptor = String::from("(");
+    for property in &class_signature.properties {
+        descriptor.push_str(property.ty.descriptor());
+    }
+    descriptor.push_str(&format!(")L{};", class_signature.name));
+    descriptor
+}
+
+fn lower_data_copy(
+    writer: &mut ClassWriter,
+    class_signature: &ClassSignature,
+    descriptor_of_this: &str,
+) {
+    let class = class_signature.name.as_str();
+    let properties = &class_signature.properties;
+    let mut method = writer.method(
+        ACC_PUBLIC | ACC_FINAL,
+        "copy",
+        &data_copy_descriptor(class_signature),
+    );
+    let mut entry = vec![VerificationType::Object(class.to_owned())];
+    entry.extend(
+        properties
+            .iter()
+            .map(|property| property.ty.verification_type()),
+    );
+    method.set_entry_locals(entry);
+    method.method_annotation(NOT_NULL_ANNOTATION);
+    method.reserve_parameters(properties.len());
+    for (index, property) in properties.iter().enumerate() {
+        if property.ty == Ty::String {
+            method.parameter_annotation(index, NOT_NULL_ANNOTATION);
+        }
+    }
+    for (index, property) in properties.iter().enumerate() {
+        if property.ty == Ty::String {
+            let slot = u8::try_from(index + 1).expect("too many properties");
+            method.load_reference(slot);
+            method.ldc_string(&property.name);
+            method.invoke_static(
+                INTRINSICS,
+                "checkNotNullParameter",
+                "(Ljava/lang/Object;Ljava/lang/String;)V",
+            );
+        }
+    }
+    method.new_object(class);
+    method.dup();
+    for (index, property) in properties.iter().enumerate() {
+        let slot = u8::try_from(index + 1).expect("too many properties");
+        load_parameter(&mut method, property.ty, slot);
+    }
+    method.invoke_special(class, "<init>", &constructor_descriptor(class_signature));
+    method.return_reference();
+    method.set_max_locals(u16::try_from(properties.len() + 1).expect("too many properties"));
+    method.local_variable("this", descriptor_of_this, 0);
+    for (index, property) in properties.iter().enumerate() {
+        let slot = u16::try_from(index + 1).expect("too many properties");
+        method.local_variable(&property.name, property.ty.descriptor(), slot);
+    }
+    let finished = method.finish();
+    writer.add_method(finished);
+}
+
+/// The descriptor of the primary constructor, which takes the parameters of the class.
+fn constructor_descriptor(class_signature: &ClassSignature) -> String {
+    function_descriptor(&class_signature.constructor.parameters, Ty::Unit)
+}
+
+/// `copy$default`: each property that the mask does not select as changed is read from the
+/// instance, then `copy` is called.
+fn lower_data_copy_default(writer: &mut ClassWriter, class_signature: &ClassSignature) {
+    let class = class_signature.name.as_str();
+    let properties = &class_signature.properties;
+    let mut descriptor = format!("(L{class};");
+    for property in properties {
+        descriptor.push_str(property.ty.descriptor());
+    }
+    descriptor.push_str(&format!("ILjava/lang/Object;)L{class};"));
+    let mut method = writer.method(
+        ACC_PUBLIC | ACC_STATIC | ACC_SYNTHETIC,
+        "copy$default",
+        &descriptor,
+    );
+    let mut entry = vec![VerificationType::Object(class.to_owned())];
+    entry.extend(
+        properties
+            .iter()
+            .map(|property| property.ty.verification_type()),
+    );
+    entry.push(VerificationType::Integer);
+    entry.push(VerificationType::Object("java/lang/Object".to_owned()));
+    method.set_entry_locals(entry);
+    let mask = u8::try_from(properties.len() + 1).expect("too many properties");
+    for (index, property) in properties.iter().enumerate() {
+        let slot = u8::try_from(index + 1).expect("too many properties");
+        let unchanged = method.new_label();
+        method.load_int(mask);
+        method.push_int(1 << index);
+        method.int_op(IntOp::And);
+        method.jump_if_zero(IntCompare::Eq, unchanged);
+        method.load_reference(0);
+        method.get_field(class, &property.name, property.ty.descriptor());
+        store_value(&mut method, property.ty, slot);
+        method.place(unchanged);
+    }
+    method.load_reference(0);
+    for (index, property) in properties.iter().enumerate() {
+        let slot = u8::try_from(index + 1).expect("too many properties");
+        load_parameter(&mut method, property.ty, slot);
+    }
+    method.invoke_virtual(class, "copy", &data_copy_descriptor(class_signature));
+    method.return_reference();
+    method.set_max_locals(u16::try_from(properties.len() + 3).expect("too many properties"));
+    let finished = method.finish();
+    writer.add_method(finished);
+}
+
+/// `toString`, which spells out the properties as `Class(name=value, ...)`.
+fn lower_data_to_string(
+    writer: &mut ClassWriter,
+    class_signature: &ClassSignature,
+    descriptor_of_this: &str,
+) {
+    let class = class_signature.name.as_str();
+    let mut method = writer.method(ACC_PUBLIC, "toString", "()Ljava/lang/String;");
+    method.set_entry_locals(vec![VerificationType::Object(class.to_owned())]);
+    method.method_annotation(NOT_NULL_ANNOTATION);
+    method.new_object(STRING_BUILDER);
+    method.dup();
+    method.invoke_special(STRING_BUILDER, "<init>", "()V");
+    for (index, property) in class_signature.properties.iter().enumerate() {
+        let label = if index == 0 {
+            format!("{class}({}=", property.name)
+        } else {
+            format!(", {}=", property.name)
+        };
+        method.ldc_string(&label);
+        method.invoke_virtual(
+            STRING_BUILDER,
+            "append",
+            "(Ljava/lang/String;)Ljava/lang/StringBuilder;",
+        );
+        method.load_reference(0);
+        method.get_field(class, &property.name, property.ty.descriptor());
+        if property.ty.is_int_like() {
+            method.invoke_virtual(STRING_BUILDER, "append", "(I)Ljava/lang/StringBuilder;");
+        } else {
+            method.invoke_virtual(
+                STRING_BUILDER,
+                "append",
+                "(Ljava/lang/String;)Ljava/lang/StringBuilder;",
+            );
+        }
+    }
+    method.push_int(i32::from(b')'));
+    method.invoke_virtual(STRING_BUILDER, "append", "(C)Ljava/lang/StringBuilder;");
+    method.invoke_virtual(STRING_BUILDER, "toString", "()Ljava/lang/String;");
+    method.return_reference();
+    method.set_max_locals(1);
+    method.local_variable("this", descriptor_of_this, 0);
+    let finished = method.finish();
+    writer.add_method(finished);
+}
+
+/// `hashCode`: `31 * h + hash(property)` over the properties, starting from the first one's hash.
+fn lower_data_hash_code(
+    writer: &mut ClassWriter,
+    class_signature: &ClassSignature,
+    descriptor_of_this: &str,
+) {
+    let class = class_signature.name.as_str();
+    let mut method = writer.method(ACC_PUBLIC, "hashCode", "()I");
+    method.set_entry_locals(vec![VerificationType::Object(class.to_owned())]);
+    for (index, property) in class_signature.properties.iter().enumerate() {
+        if index > 0 {
+            method.load_int(1);
+            method.push_int(31);
+            method.int_op(IntOp::Multiply);
+        }
+        method.load_reference(0);
+        method.get_field(class, &property.name, property.ty.descriptor());
+        if property.ty == Ty::Int {
+            method.invoke_static("java/lang/Integer", "hashCode", "(I)I");
+        } else {
+            method.invoke_virtual(STRING_CLASS, "hashCode", "()I");
+        }
+        if index > 0 {
+            method.int_op(IntOp::Add);
+        }
+        method.store_int(1);
+        if index == 0 {
+            method.declare_local("result", "I", 1);
+        }
+    }
+    method.load_int(1);
+    method.return_int();
+    method.set_max_locals(2);
+    method.local_variable("this", descriptor_of_this, 0);
+    let finished = method.finish();
+    writer.add_method(finished);
+}
+
+/// `equals`: identity, then the class, then each property in turn.
+fn lower_data_equals(
+    writer: &mut ClassWriter,
+    class_signature: &ClassSignature,
+    descriptor_of_this: &str,
+) {
+    let class = class_signature.name.as_str();
+    let mut method = writer.method(ACC_PUBLIC, "equals", "(Ljava/lang/Object;)Z");
+    method.set_entry_locals(vec![
+        VerificationType::Object(class.to_owned()),
+        VerificationType::Object("java/lang/Object".to_owned()),
+    ]);
+    method.reserve_parameters(1);
+    method.parameter_annotation(0, NULLABLE_ANNOTATION);
+    let different = method.new_label();
+    method.load_reference(0);
+    method.load_reference(1);
+    method.jump_if_same(false, different);
+    method.push_int(1);
+    method.return_int();
+    method.place(different);
+    let other_class = method.new_label();
+    method.load_reference(1);
+    method.instance_of(class);
+    method.jump_if_zero(IntCompare::Ne, other_class);
+    method.push_int(0);
+    method.return_int();
+    method.place(other_class);
+    method.load_reference(1);
+    method.check_cast(class);
+    method.store_reference(2, class);
+    for property in &class_signature.properties {
+        let next = method.new_label();
+        method.load_reference(0);
+        method.get_field(class, &property.name, property.ty.descriptor());
+        method.load_reference(2);
+        method.get_field(class, &property.name, property.ty.descriptor());
+        if property.ty == Ty::Int {
+            method.jump_if_int(IntCompare::Eq, next);
+        } else {
+            method.invoke_static(
+                INTRINSICS,
+                "areEqual",
+                "(Ljava/lang/Object;Ljava/lang/Object;)Z",
+            );
+            method.jump_if_zero(IntCompare::Ne, next);
+        }
+        method.push_int(0);
+        method.return_int();
+        method.place(next);
+    }
+    method.push_int(1);
+    method.return_int();
+    method.set_max_locals(3);
+    method.local_variable("this", descriptor_of_this, 0);
+    method.local_variable("other", "Ljava/lang/Object;", 1);
+    let finished = method.finish();
+    writer.add_method(finished);
+}
+
+/// The signatures of the members a data class generates that a call can name: `componentN`,
+/// `hashCode` and `toString`. `copy` and `equals` are generated but not callable yet.
+fn data_signatures(class: &Class) -> Result<Vec<Signature>, CodegenError> {
+    let properties = properties_of(class)?;
+    let mut signatures = Vec::new();
+    for (index, property) in properties.iter().enumerate() {
+        signatures.push(Signature {
+            name: format!("component{}", index + 1),
+            open: false,
+            synthetic: true,
+            parameter_names: Vec::new(),
+            parameters: Vec::new(),
+            return_type: property.ty,
+        });
+    }
+    signatures.push(Signature {
+        name: "hashCode".to_owned(),
+        open: true,
+        synthetic: true,
+        parameter_names: Vec::new(),
+        parameters: Vec::new(),
+        return_type: Ty::Int,
+    });
+    signatures.push(Signature {
+        name: "toString".to_owned(),
+        open: true,
+        synthetic: true,
+        parameter_names: Vec::new(),
+        parameters: Vec::new(),
+        return_type: Ty::String,
+    });
+    Ok(signatures)
+}
+
+/// The metadata of the members a data class generates: the component functions, `copy`, `equals`,
+/// `hashCode` and `toString`, in the order kotlinc writes them.
+fn data_metadata(class_signature: &ClassSignature) -> Vec<FunctionSignature> {
+    let member = DEFAULT_FLAGS + SYNTHESIZED_MEMBER;
+    let mut functions = Vec::new();
+    for (index, property) in class_signature.properties.iter().enumerate() {
+        functions.push(FunctionSignature {
+            name: format!("component{}", index + 1),
+            parameters: Vec::new(),
+            return_type: property.ty.metadata_class().to_owned(),
+            return_nullable: property.ty.is_nullable(),
+            flags: member + OPERATOR_FUNCTION,
+        });
+    }
+    functions.push(FunctionSignature {
+        name: "copy".to_owned(),
+        parameters: class_signature
+            .properties
+            .iter()
+            .map(|property| ValueParameter {
+                name: property.name.clone(),
+                class_name: property.ty.metadata_class().to_owned(),
+                nullable: property.ty.is_nullable(),
+                declares_default: true,
+            })
+            .collect(),
+        return_type: class_signature.name.clone(),
+        return_nullable: false,
+        flags: member,
+    });
+    let overriding = member + OPEN_MODALITY + RETURN_VALUE_STATUS;
+    functions.push(FunctionSignature {
+        name: "equals".to_owned(),
+        parameters: vec![ValueParameter {
+            name: "other".to_owned(),
+            class_name: "kotlin/Any".to_owned(),
+            nullable: true,
+            declares_default: false,
+        }],
+        return_type: "kotlin/Boolean".to_owned(),
+        return_nullable: false,
+        flags: overriding + OPERATOR_FUNCTION,
+    });
+    functions.push(FunctionSignature {
+        name: "hashCode".to_owned(),
+        parameters: Vec::new(),
+        return_type: "kotlin/Int".to_owned(),
+        return_nullable: false,
+        flags: overriding,
+    });
+    functions.push(FunctionSignature {
+        name: "toString".to_owned(),
+        parameters: Vec::new(),
+        return_type: "kotlin/String".to_owned(),
+        return_nullable: false,
+        flags: overriding,
+    });
+    functions
+}
+
 fn lower_getter(
     writer: &mut ClassWriter,
     class_name: &str,
@@ -951,6 +1407,7 @@ fn signature_of(function: &Function) -> Result<Signature, CodegenError> {
     Ok(Signature {
         name: function.name.clone(),
         open: function.open || function.overrides,
+        synthetic: false,
         parameter_names,
         parameters,
         return_type,
@@ -966,6 +1423,7 @@ fn constructor_signature(class: &Class) -> Result<Signature, CodegenError> {
     Ok(Signature {
         name: "<init>".to_owned(),
         open: false,
+        synthetic: false,
         parameter_names: class.parameters.iter().map(|p| p.name.clone()).collect(),
         parameters,
         return_type: Ty::Unit,
@@ -1001,7 +1459,11 @@ fn metadata_signature(signature: &Signature) -> FunctionSignature {
         parameters: value_parameters(signature),
         return_type: signature.return_type.metadata_class().to_owned(),
         return_nullable: signature.return_type.is_nullable(),
-        open: signature.open,
+        flags: if signature.open {
+            DEFAULT_FLAGS + OPEN_MODALITY
+        } else {
+            DEFAULT_FLAGS
+        },
     }
 }
 
@@ -1014,6 +1476,7 @@ fn value_parameters(signature: &Signature) -> Vec<ValueParameter> {
             name: name.clone(),
             class_name: ty.metadata_class().to_owned(),
             nullable: ty.is_nullable(),
+            declares_default: false,
         })
         .collect()
 }

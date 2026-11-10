@@ -1,5 +1,5 @@
 use crate::bit_encoding::encode_bytes;
-use crate::package::{DEFAULT_FLAGS, FunctionSignature, OPEN_MODALITY, ValueParameter};
+use crate::package::{DECLARES_DEFAULT_VALUE, DEFAULT_FLAGS, FunctionSignature, ValueParameter};
 use crate::proto::Message;
 use crate::string_table::StringTable;
 
@@ -19,6 +19,7 @@ const FIELD_FUNCTION_NAME: u32 = 2;
 const FIELD_FUNCTION_RETURN_TYPE: u32 = 3;
 const FIELD_FUNCTION_VALUE_PARAMETER: u32 = 6;
 const FIELD_FUNCTION_FLAGS: u32 = 9;
+const FIELD_VALUE_PARAMETER_FLAGS: u32 = 1;
 const FIELD_PROPERTY_NAME: u32 = 2;
 const FIELD_PROPERTY_RETURN_TYPE: u32 = 3;
 const FIELD_PROPERTY_SIGNATURE: u32 = 100;
@@ -54,7 +55,7 @@ pub struct PropertySignature {
 /// then the functions. The messages themselves are written in field-number order.
 pub fn encode_class(
     internal_name: &str,
-    open: bool,
+    class_flags: i32,
     superclass: &str,
     constructor: &ConstructorSignature,
     properties: &[PropertySignature],
@@ -62,8 +63,8 @@ pub fn encode_class(
 ) -> (Vec<String>, Vec<String>) {
     let mut strings = StringTable::default();
     let mut class = Message::new();
-    if open {
-        class.int32(FIELD_CLASS_FLAGS, DEFAULT_FLAGS + OPEN_MODALITY);
+    if class_flags != DEFAULT_FLAGS {
+        class.int32(FIELD_CLASS_FLAGS, class_flags);
     }
     class.int32(FIELD_CLASS_FQ_NAME, strings.class_name_index(internal_name));
     let mut supertype = Message::new();
@@ -114,8 +115,8 @@ pub fn encode_class(
             let value = value_parameter(&mut strings, parameter);
             message.message(FIELD_FUNCTION_VALUE_PARAMETER, value);
         }
-        if function.open {
-            message.int32(FIELD_FUNCTION_FLAGS, DEFAULT_FLAGS + OPEN_MODALITY);
+        if function.flags != DEFAULT_FLAGS {
+            message.int32(FIELD_FUNCTION_FLAGS, function.flags);
         }
         function_messages.push(message);
     }
@@ -134,6 +135,9 @@ pub fn encode_class(
 
 fn value_parameter(strings: &mut StringTable, parameter: &ValueParameter) -> Message {
     let mut value = Message::new();
+    if parameter.declares_default {
+        value.int32(FIELD_VALUE_PARAMETER_FLAGS, DECLARES_DEFAULT_VALUE);
+    }
     value.int32(
         FIELD_VALUE_PARAMETER_NAME,
         strings.string_index(&parameter.name),

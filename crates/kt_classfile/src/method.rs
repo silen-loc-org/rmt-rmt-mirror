@@ -1,3 +1,4 @@
+use crate::class_writer::stack_map_body;
 use crate::constant_pool::ConstantPool;
 
 const ACONST_NULL: u8 = 0x01;
@@ -37,6 +38,10 @@ const INVOKESPECIAL: u8 = 0xb7;
 const INVOKESTATIC: u8 = 0xb8;
 const NEW: u8 = 0xbb;
 const CHECKCAST: u8 = 0xc0;
+const INSTANCEOF: u8 = 0xc1;
+const IF_ACMPEQ: u8 = 0xa5;
+const IF_ACMPNE: u8 = 0xa6;
+const IAND: u8 = 0x7e;
 const DUP: u8 = 0x59;
 const POP: u8 = 0x57;
 const SWAP: u8 = 0x5f;
@@ -109,6 +114,7 @@ pub enum IntOp {
     Multiply,
     Divide,
     Remainder,
+    And,
 }
 
 /// An integer comparison, as used by `if_icmp<cond>`.
@@ -332,6 +338,22 @@ impl<'a> MethodWriter<'a> {
         self.push(VerificationType::Object(class.to_owned()));
     }
 
+    /// Replaces the reference on top of the stack with an `int`: 1 if it is an instance of `class`,
+    /// 0 otherwise. A null reference is not an instance.
+    pub fn instance_of(&mut self, class: &str) {
+        let index = self.pool.class(class);
+        self.emit_indexed(INSTANCEOF, index);
+        self.stack.pop();
+        self.push(VerificationType::Integer);
+    }
+
+    /// Jumps to `target` when the two references on the stack are the same object (`equal`) or
+    /// are not.
+    pub fn jump_if_same(&mut self, equal: bool, target: Label) {
+        self.drop_values(2);
+        self.emit_jump(if equal { IF_ACMPEQ } else { IF_ACMPNE }, target);
+    }
+
     /// Casts the reference on top of the stack to `class`, which it is known to be an instance of.
     pub fn check_cast(&mut self, class: &str) {
         let index = self.pool.class(class);
@@ -427,6 +449,7 @@ impl<'a> MethodWriter<'a> {
             IntOp::Multiply => IMUL,
             IntOp::Divide => IDIV,
             IntOp::Remainder => IREM,
+            IntOp::And => IAND,
         };
         self.emit(&[opcode]);
         self.drop_values(2);
@@ -664,13 +687,9 @@ impl<'a> MethodWriter<'a> {
             frames.last().is_none_or(|frame| frame.pc < code_length),
             "a label was placed after the last instruction"
         );
-        for frame in &frames {
-            for ty in frame.locals.iter().chain(&frame.stack) {
-                if let VerificationType::Object(class) = ty {
-                    self.pool.class(class);
-                }
-            }
-        }
+        // The classes that the frames write are added to the pool now, as kotlinc does. A frame that
+        // repeats the previous one writes no types, so it adds nothing.
+        stack_map_body(&mut *self.pool, &self.entry_locals, &frames);
         Method {
             access: self.access,
             name: self.name,

@@ -297,7 +297,7 @@ fn trimmed(locals: &[VerificationType]) -> &[VerificationType] {
 
 /// Encodes the frames the way ASM does: each frame is compared with the one before it, and written
 /// as `same`, `append`, `chop` or `full`. The first one is compared with the method's entry locals.
-fn stack_map_body(
+pub(crate) fn stack_map_body(
     pool: &mut ConstantPool,
     entry: &[VerificationType],
     frames: &[Frame],

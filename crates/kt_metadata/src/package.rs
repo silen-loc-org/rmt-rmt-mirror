@@ -17,11 +17,23 @@ const FIELD_VALUE_PARAMETER_TYPE: u32 = 3;
 const FIELD_TYPE_CLASS_NAME: u32 = 6;
 const FIELD_TYPE_NULLABLE: u32 = 3;
 const FIELD_FUNCTION_FLAGS: u32 = 9;
+const FIELD_VALUE_PARAMETER_FLAGS: u32 = 1;
 
 /// Default flags of a declaration: public, final, not annotated. kotlinc leaves them out.
-pub(crate) const DEFAULT_FLAGS: i32 = 6;
+pub const DEFAULT_FLAGS: i32 = 6;
 /// The modality bit of an open declaration, which adds to the default flags.
-pub(crate) const OPEN_MODALITY: i32 = 16;
+pub const OPEN_MODALITY: i32 = 16;
+/// The bit of a class that is a data class.
+pub const DATA_CLASS: i32 = 1 << 10;
+/// The bit of a function that is an operator.
+pub const OPERATOR_FUNCTION: i32 = 1 << 8;
+/// The member kind of a function that the compiler generates: 3 in bits 6 and 7.
+pub const SYNTHESIZED_MEMBER: i32 = 3 << 6;
+/// A bit that kotlinc sets on the generated members of a data class and on the functions of the
+/// standard library, whose meaning the metadata does not need here.
+pub const RETURN_VALUE_STATUS: i32 = 1 << 16;
+/// The flag of a value parameter that declares a default value.
+pub const DECLARES_DEFAULT_VALUE: i32 = 2;
 
 /// A top-level function of a file facade, as the metadata describes it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -31,8 +43,9 @@ pub struct FunctionSignature {
     /// JVM internal name of the return type, such as `kotlin/Unit` or `kotlin/Int`.
     pub return_type: String,
     pub return_nullable: bool,
-    /// Declared open, or overriding a member that is open.
-    pub open: bool,
+    /// The flags of the function: its visibility, modality and kind, as the metadata encodes them.
+    /// kotlinc leaves out the default, `DEFAULT_FLAGS`.
+    pub flags: i32,
 }
 
 /// A value parameter: its name and the JVM internal name of its class, such as `kotlin/String`.
@@ -41,6 +54,8 @@ pub struct ValueParameter {
     pub name: String,
     pub class_name: String,
     pub nullable: bool,
+    /// Whether the parameter declares a default value.
+    pub declares_default: bool,
 }
 
 /// Encodes the `Package` message of a file facade. Returns the `d1` and `d2` strings of
@@ -62,6 +77,9 @@ pub fn encode_file_facade(functions: &[FunctionSignature]) -> (Vec<String>, Vec<
         message.message(FIELD_FUNCTION_RETURN_TYPE, return_type);
         for parameter in &function.parameters {
             let mut value = Message::new();
+            if parameter.declares_default {
+                value.int32(FIELD_VALUE_PARAMETER_FLAGS, DECLARES_DEFAULT_VALUE);
+            }
             value.int32(
                 FIELD_VALUE_PARAMETER_NAME,
                 strings.string_index(&parameter.name),
@@ -77,8 +95,8 @@ pub fn encode_file_facade(functions: &[FunctionSignature]) -> (Vec<String>, Vec<
             value.message(FIELD_VALUE_PARAMETER_TYPE, parameter_type);
             message.message(FIELD_FUNCTION_VALUE_PARAMETER, value);
         }
-        if function.open {
-            message.int32(FIELD_FUNCTION_FLAGS, DEFAULT_FLAGS + OPEN_MODALITY);
+        if function.flags != DEFAULT_FLAGS {
+            message.int32(FIELD_FUNCTION_FLAGS, function.flags);
         }
         package.message(FIELD_PACKAGE_FUNCTION, message);
     }
@@ -89,7 +107,7 @@ pub fn encode_file_facade(functions: &[FunctionSignature]) -> (Vec<String>, Vec<
 
 #[cfg(test)]
 mod tests {
-    use super::{FunctionSignature, encode_file_facade};
+    use super::{DEFAULT_FLAGS, FunctionSignature, encode_file_facade};
 
     fn unit_function(name: &str) -> FunctionSignature {
         FunctionSignature {
@@ -97,7 +115,7 @@ mod tests {
             parameters: Vec::new(),
             return_type: "kotlin/Unit".to_owned(),
             return_nullable: false,
-            open: false,
+            flags: DEFAULT_FLAGS,
         }
     }
 
