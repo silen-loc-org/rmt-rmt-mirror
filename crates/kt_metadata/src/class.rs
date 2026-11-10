@@ -1,5 +1,5 @@
 use crate::bit_encoding::encode_bytes;
-use crate::package::FunctionSignature;
+use crate::package::{FunctionSignature, ValueParameter};
 use crate::proto::Message;
 use crate::string_table::StringTable;
 
@@ -9,22 +9,51 @@ const FIELD_CLASS_FQ_NAME: u32 = 3;
 const FIELD_CLASS_SUPERTYPE: u32 = 6;
 const FIELD_CLASS_CONSTRUCTOR: u32 = 8;
 const FIELD_CLASS_FUNCTION: u32 = 9;
+const FIELD_CLASS_PROPERTY: u32 = 10;
+const FIELD_CONSTRUCTOR_VALUE_PARAMETER: u32 = 2;
 const FIELD_CONSTRUCTOR_SIGNATURE: u32 = 100;
 const FIELD_METHOD_SIGNATURE_NAME: u32 = 1;
 const FIELD_METHOD_SIGNATURE_DESC: u32 = 2;
 const FIELD_FUNCTION_NAME: u32 = 2;
 const FIELD_FUNCTION_RETURN_TYPE: u32 = 3;
+const FIELD_FUNCTION_VALUE_PARAMETER: u32 = 6;
+const FIELD_PROPERTY_NAME: u32 = 2;
+const FIELD_PROPERTY_RETURN_TYPE: u32 = 3;
+const FIELD_PROPERTY_SIGNATURE: u32 = 100;
+const FIELD_PROPERTY_SIGNATURE_FIELD: u32 = 1;
+const FIELD_PROPERTY_SIGNATURE_GETTER: u32 = 3;
 const FIELD_TYPE_CLASS_NAME: u32 = 6;
 const FIELD_TYPE_NULLABLE: u32 = 3;
-const FIELD_FUNCTION_VALUE_PARAMETER: u32 = 6;
 const FIELD_VALUE_PARAMETER_NAME: u32 = 2;
 const FIELD_VALUE_PARAMETER_TYPE: u32 = 3;
 
-/// Encodes the `Class` message of a class with a no-argument primary constructor, extending
-/// `kotlin.Any`, and the given member functions. Returns the `d1` and `d2` strings of
-/// `kotlin.Metadata`.
+/// The primary constructor of a class: its value parameters and its JVM descriptor.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConstructorSignature {
+    pub parameters: Vec<ValueParameter>,
+    pub descriptor: String,
+}
+
+/// A property with a backing field and a getter, as the metadata describes it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PropertySignature {
+    pub name: String,
+    /// JVM internal name of the property type, such as `kotlin/String`.
+    pub class_name: String,
+    pub nullable: bool,
+    pub getter_name: String,
+    pub getter_descriptor: String,
+}
+
+/// Encodes the `Class` message of a class extending `kotlin.Any`. Returns the `d1` and `d2`
+/// strings of `kotlin.Metadata`.
+///
+/// Strings are numbered in the order kotlinc requests them: the constructor, then the properties,
+/// then the functions. The messages themselves are written in field-number order.
 pub fn encode_class(
     internal_name: &str,
+    constructor: &ConstructorSignature,
+    properties: &[PropertySignature],
     functions: &[FunctionSignature],
 ) -> (Vec<String>, Vec<String>) {
     let mut strings = StringTable::default();
@@ -36,44 +65,92 @@ pub fn encode_class(
         strings.class_name_index("kotlin/Any"),
     );
     class.message(FIELD_CLASS_SUPERTYPE, supertype);
-    let mut signature = Message::new();
-    signature.int32(FIELD_METHOD_SIGNATURE_NAME, strings.string_index("<init>"));
-    signature.int32(FIELD_METHOD_SIGNATURE_DESC, strings.string_index("()V"));
-    let mut constructor = Message::new();
-    constructor.message(FIELD_CONSTRUCTOR_SIGNATURE, signature);
-    class.message(FIELD_CLASS_CONSTRUCTOR, constructor);
+
+    let mut constructor_message = Message::new();
+    for parameter in &constructor.parameters {
+        let value = value_parameter(&mut strings, parameter);
+        constructor_message.message(FIELD_CONSTRUCTOR_VALUE_PARAMETER, value);
+    }
+    let signature = method_signature(&mut strings, "<init>", &constructor.descriptor);
+    constructor_message.message(FIELD_CONSTRUCTOR_SIGNATURE, signature);
+
+    let mut property_messages = Vec::with_capacity(properties.len());
+    for property in properties {
+        let mut message = Message::new();
+        message.int32(FIELD_PROPERTY_NAME, strings.string_index(&property.name));
+        message.message(
+            FIELD_PROPERTY_RETURN_TYPE,
+            type_message(&mut strings, property.nullable, &property.class_name),
+        );
+        let getter = method_signature(
+            &mut strings,
+            &property.getter_name,
+            &property.getter_descriptor,
+        );
+        let mut jvm = Message::new();
+        jvm.message(FIELD_PROPERTY_SIGNATURE_FIELD, Message::new());
+        jvm.message(FIELD_PROPERTY_SIGNATURE_GETTER, getter);
+        message.message(FIELD_PROPERTY_SIGNATURE, jvm);
+        property_messages.push(message);
+    }
+
+    let mut function_messages = Vec::with_capacity(functions.len());
     for function in functions {
         let mut message = Message::new();
         message.int32(FIELD_FUNCTION_NAME, strings.string_index(&function.name));
-        let mut return_type = Message::new();
-        if function.return_nullable {
-            return_type.int32(FIELD_TYPE_NULLABLE, 1);
-        }
-        return_type.int32(
-            FIELD_TYPE_CLASS_NAME,
-            strings.class_name_index(&function.return_type),
+        message.message(
+            FIELD_FUNCTION_RETURN_TYPE,
+            type_message(
+                &mut strings,
+                function.return_nullable,
+                &function.return_type,
+            ),
         );
-        message.message(FIELD_FUNCTION_RETURN_TYPE, return_type);
         for parameter in &function.parameters {
-            let mut value = Message::new();
-            value.int32(
-                FIELD_VALUE_PARAMETER_NAME,
-                strings.string_index(&parameter.name),
-            );
-            let mut parameter_type = Message::new();
-            if parameter.nullable {
-                parameter_type.int32(FIELD_TYPE_NULLABLE, 1);
-            }
-            parameter_type.int32(
-                FIELD_TYPE_CLASS_NAME,
-                strings.class_name_index(&parameter.class_name),
-            );
-            value.message(FIELD_VALUE_PARAMETER_TYPE, parameter_type);
+            let value = value_parameter(&mut strings, parameter);
             message.message(FIELD_FUNCTION_VALUE_PARAMETER, value);
         }
+        function_messages.push(message);
+    }
+
+    class.message(FIELD_CLASS_CONSTRUCTOR, constructor_message);
+    for message in function_messages {
         class.message(FIELD_CLASS_FUNCTION, message);
+    }
+    for message in property_messages {
+        class.message(FIELD_CLASS_PROPERTY, message);
     }
     let mut data = strings.serialize_records();
     data.extend(class.into_bytes());
     (encode_bytes(&data), strings.into_strings())
+}
+
+fn value_parameter(strings: &mut StringTable, parameter: &ValueParameter) -> Message {
+    let mut value = Message::new();
+    value.int32(
+        FIELD_VALUE_PARAMETER_NAME,
+        strings.string_index(&parameter.name),
+    );
+    let parameter_type = type_message(strings, parameter.nullable, &parameter.class_name);
+    value.message(FIELD_VALUE_PARAMETER_TYPE, parameter_type);
+    value
+}
+
+fn type_message(strings: &mut StringTable, nullable: bool, class_name: &str) -> Message {
+    let mut message = Message::new();
+    if nullable {
+        message.int32(FIELD_TYPE_NULLABLE, 1);
+    }
+    message.int32(FIELD_TYPE_CLASS_NAME, strings.class_name_index(class_name));
+    message
+}
+
+fn method_signature(strings: &mut StringTable, name: &str, descriptor: &str) -> Message {
+    let mut signature = Message::new();
+    signature.int32(FIELD_METHOD_SIGNATURE_NAME, strings.string_index(name));
+    signature.int32(
+        FIELD_METHOD_SIGNATURE_DESC,
+        strings.string_index(descriptor),
+    );
+    signature
 }

@@ -69,8 +69,20 @@ impl Parser {
     fn class(&mut self) -> Result<Class, ParseError> {
         let start = self.advance();
         let name = self.identifier("class name")?;
-        if self.peek().token == Token::LParen {
-            return Err(self.error("constructor parameters are not supported yet".to_owned()));
+        let parameters = if self.peek().token == Token::LParen {
+            self.advance();
+            self.parameter_list(true)?
+        } else {
+            Vec::new()
+        };
+        if self.peek().token != Token::LBrace {
+            return Ok(Class {
+                name,
+                parameters,
+                methods: Vec::new(),
+                line: start.line,
+                end_line: start.line,
+            });
         }
         self.expect(Token::LBrace, "`{`")?;
         let mut methods = Vec::new();
@@ -86,10 +98,43 @@ impl Parser {
         let end = self.advance();
         Ok(Class {
             name,
+            parameters,
             methods,
             line: start.line,
             end_line: end.line,
         })
+    }
+
+    /// Parameters up to and including the closing parenthesis. Constructor parameters may be
+    /// `val` properties; function parameters may not.
+    fn parameter_list(&mut self, constructor: bool) -> Result<Vec<Parameter>, ParseError> {
+        let mut parameters = Vec::new();
+        while self.peek().token != Token::RParen {
+            let line = self.peek().line;
+            let mut property = false;
+            if constructor && self.peek().token == Token::Val {
+                self.advance();
+                property = true;
+            } else if self.peek().token == Token::Var {
+                return Err(self.error("`var` properties are not supported yet".to_owned()));
+            }
+            let name = self.identifier("parameter name")?;
+            self.expect(Token::Colon, "`:`")?;
+            let type_name = self.type_name("parameter type")?;
+            parameters.push(Parameter {
+                name,
+                type_name,
+                property,
+                line,
+            });
+            if self.peek().token == Token::Comma {
+                self.advance();
+            } else {
+                break;
+            }
+        }
+        self.expect(Token::RParen, "`)`")?;
+        Ok(parameters)
     }
 
     /// A type name, with `?` when it is nullable.
@@ -113,24 +158,7 @@ impl Parser {
         let start = self.expect(Token::Fun, "`fun`")?;
         let name = self.identifier("function name")?;
         self.expect(Token::LParen, "`(`")?;
-        let mut parameters = Vec::new();
-        while self.peek().token != Token::RParen {
-            let line = self.peek().line;
-            let name = self.identifier("parameter name")?;
-            self.expect(Token::Colon, "`:`")?;
-            let type_name = self.type_name("parameter type")?;
-            parameters.push(Parameter {
-                name,
-                type_name,
-                line,
-            });
-            if self.peek().token == Token::Comma {
-                self.advance();
-            } else {
-                break;
-            }
-        }
-        self.expect(Token::RParen, "`)`")?;
+        let parameters = self.parameter_list(false)?;
         let return_type = if self.peek().token == Token::Colon {
             self.advance();
             Some(self.type_name("return type")?)
@@ -581,5 +609,28 @@ mod tests {
         let file = parse("fun f(n: Int, name: String) {}\n").unwrap();
         assert_eq!(file.functions[0].parameters[0].type_name, "Int");
         assert_eq!(file.functions[0].parameters[1].name, "name");
+    }
+
+    #[test]
+    fn parses_primary_constructor_with_properties() {
+        let file = parse("class Greeter(val name: String, n: Int) {\n}\n").unwrap();
+        let parameters = &file.classes[0].parameters;
+        assert_eq!(parameters.len(), 2);
+        assert!(parameters[0].property);
+        assert!(!parameters[1].property);
+        assert_eq!(parameters[1].type_name, "Int");
+    }
+
+    #[test]
+    fn parses_class_without_body() {
+        let file = parse("class Box(val n: Int)\n").unwrap();
+        assert_eq!(file.classes[0].parameters[0].name, "n");
+        assert!(file.classes[0].methods.is_empty());
+    }
+
+    #[test]
+    fn rejects_var_properties() {
+        let error = parse("class Box(var n: Int) {\n}\n").unwrap_err();
+        assert_eq!(error.message, "`var` properties are not supported yet");
     }
 }

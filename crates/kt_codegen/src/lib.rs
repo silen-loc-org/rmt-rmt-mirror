@@ -7,14 +7,15 @@ use kt_classfile::{
     AnnotationValue, ClassWriter, IntCompare, IntOp, Label, MethodWriter, VerificationType,
 };
 use kt_metadata::{
-    FunctionSignature, METADATA_VERSION, ValueParameter, encode_class, encode_file_facade,
-    serialize_module,
+    ConstructorSignature, FunctionSignature, METADATA_VERSION, PropertySignature, ValueParameter,
+    encode_class, encode_file_facade, serialize_module,
 };
 use kt_syntax::{
-    BinaryOp, Call, Class, CompareOp, Condition, Expr, File, Function, Part, Statement,
+    BinaryOp, Call, Class, CompareOp, Condition, Expr, File, Function, Parameter, Part, Statement,
 };
 
 const ACC_PUBLIC: u16 = 0x0001;
+const ACC_PRIVATE: u16 = 0x0002;
 const ACC_STATIC: u16 = 0x0008;
 const ACC_FINAL: u16 = 0x0010;
 const ACC_SUPER: u16 = 0x0020;
@@ -135,10 +136,19 @@ struct Context {
     classes: Vec<ClassSignature>,
 }
 
-/// The member functions of a class.
+/// A class: its primary constructor, its properties and its member functions.
 struct ClassSignature {
     name: String,
+    constructor: Signature,
+    properties: Vec<Property>,
     methods: Vec<Signature>,
+}
+
+/// A `val` property of a primary constructor, which has a backing field and a getter.
+struct Property {
+    name: String,
+    ty: Ty,
+    line: u32,
 }
 
 struct Signature {
@@ -148,12 +158,14 @@ struct Signature {
     return_type: Ty,
 }
 
-/// A name visible in a function body: the slot it lives in and what it may do.
+/// A name visible in a function body: the slot it lives in and what it may do. A property is read
+/// from the field of `this`, and its slot is unused.
 #[derive(Debug, Clone, Copy)]
 struct Binding {
     slot: u8,
     ty: Ty,
     mutable: bool,
+    property: bool,
 }
 
 struct Local {
@@ -166,6 +178,10 @@ struct Local {
 struct Scope {
     parameters: Vec<(String, Ty)>,
     locals: Vec<Local>,
+    /// The properties of the class of a member function, which are visible after the parameters.
+    properties: Vec<(String, Ty)>,
+    /// JVM internal name of the class of a member function, which owns the properties.
+    owner: String,
     /// The slot of the first parameter: 1 in a member function, where slot 0 is `this`.
     base: u8,
     next_slot: u8,
@@ -181,11 +197,24 @@ impl Scope {
         Self::with_base(parameters, 0)
     }
 
+    fn member(class: &ClassSignature, parameters: &[(String, Ty)]) -> Self {
+        let mut scope = Self::with_base(parameters, 1);
+        scope.properties = class
+            .properties
+            .iter()
+            .map(|property| (property.name.clone(), property.ty))
+            .collect();
+        scope.owner = class.name.clone();
+        scope
+    }
+
     fn with_base(parameters: &[(String, Ty)], base: u8) -> Self {
         let next_slot = base + u8::try_from(parameters.len()).expect("too many parameters");
         Self {
             parameters: parameters.to_vec(),
             locals: Vec::new(),
+            properties: Vec::new(),
+            owner: String::new(),
             base,
             next_slot,
             max_slot: next_slot,
@@ -205,6 +234,18 @@ impl Scope {
                 slot: self.base + u8::try_from(index).expect("too many parameters"),
                 ty: self.parameters[index].1,
                 mutable: false,
+                property: false,
+            })
+            .or_else(|| {
+                self.properties
+                    .iter()
+                    .find(|(property, _)| property == name)
+                    .map(|(_, ty)| Binding {
+                        slot: 0,
+                        ty: *ty,
+                        mutable: false,
+                        property: true,
+                    })
             })
     }
 
@@ -214,7 +255,12 @@ impl Scope {
         self.max_slot = self.max_slot.max(self.next_slot);
         self.locals.push(Local {
             name: name.to_owned(),
-            binding: Binding { slot, ty, mutable },
+            binding: Binding {
+                slot,
+                ty,
+                mutable,
+                property: false,
+            },
         });
         slot
     }
@@ -254,6 +300,8 @@ pub fn compile(file: &File, options: &Options) -> Result<Vec<Output>, CodegenErr
         }
         classes.push(ClassSignature {
             name: class.name.clone(),
+            constructor: constructor_signature(class)?,
+            properties: properties_of(class)?,
             methods,
         });
     }
@@ -323,12 +371,13 @@ fn check_member(
     class_index: usize,
     function: &Function,
 ) -> Result<(), CodegenError> {
-    let signature = context.classes[class_index]
+    let class = &context.classes[class_index];
+    let signature = class
         .methods
         .iter()
         .find(|signature| signature.name == function.name)
         .expect("every member has a signature");
-    let mut scope = Scope::with_base(&parameters_of(signature), 1);
+    let mut scope = Scope::member(class, &parameters_of(signature));
     check_statements(context, &mut scope, signature, &function.body)?;
     if signature.return_type != Ty::Unit && !always_returns(&function.body) {
         return Err(unsupported(
@@ -339,8 +388,9 @@ fn check_member(
     Ok(())
 }
 
-/// Lowers a class with a no-argument constructor and its member functions.
+/// Lowers a class: its constructor, a getter for each property, and its member functions.
 fn lower_class(context: &Context, index: usize, class: &Class, source_file: &str) -> Output {
+    let class_signature = &context.classes[index];
     let descriptor_of_this = format!("L{};", class.name);
     let mut writer = ClassWriter::new(
         ACC_PUBLIC | ACC_FINAL | ACC_SUPER,
@@ -349,19 +399,13 @@ fn lower_class(context: &Context, index: usize, class: &Class, source_file: &str
         JAVA_8_MAJOR_VERSION,
     );
 
-    let mut constructor = writer.method(ACC_PUBLIC, "<init>", "()V");
-    constructor.set_entry_locals(vec![VerificationType::Object(class.name.clone())]);
-    constructor.line(class.line);
-    constructor.load_reference(0);
-    constructor.invoke_special("java/lang/Object", "<init>", "()V");
-    constructor.return_void();
-    constructor.set_max_locals(1);
-    constructor.local_variable("this", &descriptor_of_this, 0);
-    let finished = constructor.finish();
-    writer.add_method(finished);
+    lower_constructor(&mut writer, class, class_signature, &descriptor_of_this);
+    for property in &class_signature.properties {
+        lower_getter(&mut writer, &class.name, property, &descriptor_of_this);
+    }
 
     for function in &class.methods {
-        let signature = context.classes[index]
+        let signature = class_signature
             .methods
             .iter()
             .find(|signature| signature.name == function.name)
@@ -369,19 +413,34 @@ fn lower_class(context: &Context, index: usize, class: &Class, source_file: &str
         lower_member(
             &mut writer,
             context,
-            class,
+            class_signature,
             function,
             signature,
             &descriptor_of_this,
         );
     }
 
-    let signatures: Vec<FunctionSignature> = context.classes[index]
+    let constructor_metadata = ConstructorSignature {
+        parameters: value_parameters(&class_signature.constructor),
+        descriptor: function_descriptor(&class_signature.constructor.parameters, Ty::Unit),
+    };
+    let properties: Vec<PropertySignature> = class_signature
+        .properties
+        .iter()
+        .map(|property| PropertySignature {
+            name: property.name.clone(),
+            class_name: property.ty.metadata_class().to_owned(),
+            nullable: property.ty.is_nullable(),
+            getter_name: getter_name(&property.name),
+            getter_descriptor: format!("(){}", property.ty.descriptor()),
+        })
+        .collect();
+    let signatures: Vec<FunctionSignature> = class_signature
         .methods
         .iter()
         .map(metadata_signature)
         .collect();
-    let (d1, d2) = encode_class(&class.name, &signatures);
+    let (d1, d2) = encode_class(&class.name, &constructor_metadata, &properties, &signatures);
     writer.visit_annotation(
         "Lkotlin/Metadata;",
         vec![
@@ -399,11 +458,122 @@ fn lower_class(context: &Context, index: usize, class: &Class, source_file: &str
     }
 }
 
+/// Lowers the primary constructor. It checks its `String` parameters, calls the superclass
+/// constructor, and stores each `val` parameter in its field. The fields are declared after it.
+fn lower_constructor(
+    writer: &mut ClassWriter,
+    class: &Class,
+    class_signature: &ClassSignature,
+    descriptor_of_this: &str,
+) {
+    let constructor = &class_signature.constructor;
+    let parameters = parameters_of(constructor);
+    let descriptor = function_descriptor(&constructor.parameters, Ty::Unit);
+    let mut method = writer.method(ACC_PUBLIC, "<init>", &descriptor);
+    let mut entry = vec![VerificationType::Object(class.name.clone())];
+    entry.extend(parameters.iter().map(|(_, ty)| ty.verification_type()));
+    method.set_entry_locals(entry);
+    method.reserve_parameters(parameters.len());
+    for (index, (_, ty)) in parameters.iter().enumerate() {
+        match ty {
+            Ty::String => method.parameter_annotation(index, NOT_NULL_ANNOTATION),
+            Ty::NullableString => method.parameter_annotation(index, NULLABLE_ANNOTATION),
+            _ => {}
+        }
+    }
+    for (index, (name, ty)) in parameters.iter().enumerate() {
+        if *ty == Ty::String {
+            let slot = u8::try_from(index + 1).expect("too many parameters");
+            method.load_reference(slot);
+            method.ldc_string(name);
+            method.invoke_static(
+                INTRINSICS,
+                "checkNotNullParameter",
+                "(Ljava/lang/Object;Ljava/lang/String;)V",
+            );
+        }
+    }
+    method.line(class.line);
+    method.load_reference(0);
+    method.invoke_special("java/lang/Object", "<init>", "()V");
+    for (index, (name, ty)) in parameters.iter().enumerate() {
+        if class.parameters[index].property {
+            let slot = u8::try_from(index + 1).expect("too many parameters");
+            method.load_reference(0);
+            load_parameter(&mut method, *ty, slot);
+            method.put_field(&class.name, name, ty.descriptor());
+        }
+    }
+    method.return_void();
+    method.set_max_locals(u16::try_from(parameters.len() + 1).expect("too many parameters"));
+    method.local_variable("this", descriptor_of_this, 0);
+    for (index, (name, ty)) in parameters.iter().enumerate() {
+        let slot = u16::try_from(index + 1).expect("too many parameters");
+        method.local_variable(name, ty.descriptor(), slot);
+    }
+    let finished = method.finish();
+    writer.add_method(finished);
+    for property in &class_signature.properties {
+        let annotations: &[&str] = match property.ty {
+            Ty::String => &[NOT_NULL_ANNOTATION],
+            Ty::NullableString => &[NULLABLE_ANNOTATION],
+            _ => &[],
+        };
+        writer.add_field(
+            ACC_PRIVATE | ACC_FINAL,
+            &property.name,
+            property.ty.descriptor(),
+            annotations,
+        );
+    }
+}
+
+/// Lowers the getter of a property, which reads its field.
+fn lower_getter(
+    writer: &mut ClassWriter,
+    class_name: &str,
+    property: &Property,
+    descriptor_of_this: &str,
+) {
+    let mut method = writer.method(
+        ACC_PUBLIC | ACC_FINAL,
+        &getter_name(&property.name),
+        &format!("(){}", property.ty.descriptor()),
+    );
+    method.set_entry_locals(vec![VerificationType::Object(class_name.to_owned())]);
+    match property.ty {
+        Ty::String => method.method_annotation(NOT_NULL_ANNOTATION),
+        Ty::NullableString => method.method_annotation(NULLABLE_ANNOTATION),
+        _ => {}
+    }
+    method.line(property.line);
+    method.load_reference(0);
+    method.get_field(class_name, &property.name, property.ty.descriptor());
+    match property.ty {
+        Ty::Int => method.return_int(),
+        _ => method.return_reference(),
+    }
+    method.set_max_locals(1);
+    method.local_variable("this", descriptor_of_this, 0);
+    let finished = method.finish();
+    writer.add_method(finished);
+}
+
+/// `get` and the property name with its first letter capitalized, as kotlinc names a getter.
+fn getter_name(property: &str) -> String {
+    let mut chars = property.chars();
+    let capitalized = match chars.next() {
+        Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
+        None => String::new(),
+    };
+    format!("get{capitalized}")
+}
+
 /// Lowers a member function. Slot 0 is `this`, and the parameters follow it.
 fn lower_member(
     writer: &mut ClassWriter,
     context: &Context,
-    class: &Class,
+    class: &ClassSignature,
     function: &Function,
     signature: &Signature,
     descriptor_of_this: &str,
@@ -437,7 +607,7 @@ fn lower_member(
             );
         }
     }
-    let mut scope = Scope::with_base(&parameters, 1);
+    let mut scope = Scope::member(class, &parameters);
     lower_statements(&mut method, context, &mut scope, &function.body);
     if !always_returns(&function.body) {
         method.line(function.end_line);
@@ -478,15 +648,7 @@ fn signature_of(function: &Function) -> Result<Signature, CodegenError> {
     let mut parameters = Vec::with_capacity(function.parameters.len());
     let parameter_names = function.parameters.iter().map(|p| p.name.clone()).collect();
     for parameter in &function.parameters {
-        match Ty::from_name(&parameter.type_name) {
-            Some(Ty::Unit) | None => {
-                return Err(unsupported(
-                    parameter.line,
-                    format!("parameter type `{}`", parameter.type_name),
-                ));
-            }
-            Some(ty) => parameters.push(ty),
-        }
+        parameters.push(parameter_type(parameter)?);
     }
     Ok(Signature {
         name: function.name.clone(),
@@ -496,22 +658,63 @@ fn signature_of(function: &Function) -> Result<Signature, CodegenError> {
     })
 }
 
+/// The primary constructor of a class, which returns nothing.
+fn constructor_signature(class: &Class) -> Result<Signature, CodegenError> {
+    let mut parameters = Vec::with_capacity(class.parameters.len());
+    for parameter in &class.parameters {
+        parameters.push(parameter_type(parameter)?);
+    }
+    Ok(Signature {
+        name: "<init>".to_owned(),
+        parameter_names: class.parameters.iter().map(|p| p.name.clone()).collect(),
+        parameters,
+        return_type: Ty::Unit,
+    })
+}
+
+/// The `val` parameters of a primary constructor, in declaration order.
+fn properties_of(class: &Class) -> Result<Vec<Property>, CodegenError> {
+    let mut properties = Vec::new();
+    for parameter in class.parameters.iter().filter(|p| p.property) {
+        properties.push(Property {
+            name: parameter.name.clone(),
+            ty: parameter_type(parameter)?,
+            line: parameter.line,
+        });
+    }
+    Ok(properties)
+}
+
+fn parameter_type(parameter: &Parameter) -> Result<Ty, CodegenError> {
+    match Ty::from_name(&parameter.type_name) {
+        Some(Ty::Unit) | None => Err(unsupported(
+            parameter.line,
+            format!("parameter type `{}`", parameter.type_name),
+        )),
+        Some(ty) => Ok(ty),
+    }
+}
+
 fn metadata_signature(signature: &Signature) -> FunctionSignature {
     FunctionSignature {
         name: signature.name.clone(),
-        parameters: signature
-            .parameters
-            .iter()
-            .zip(&signature.parameter_names)
-            .map(|(ty, name)| ValueParameter {
-                name: name.clone(),
-                class_name: ty.metadata_class().to_owned(),
-                nullable: ty.is_nullable(),
-            })
-            .collect(),
+        parameters: value_parameters(signature),
         return_type: signature.return_type.metadata_class().to_owned(),
         return_nullable: signature.return_type.is_nullable(),
     }
+}
+
+fn value_parameters(signature: &Signature) -> Vec<ValueParameter> {
+    signature
+        .parameters
+        .iter()
+        .zip(&signature.parameter_names)
+        .map(|(ty, name)| ValueParameter {
+            name: name.clone(),
+            class_name: ty.metadata_class().to_owned(),
+            nullable: ty.is_nullable(),
+        })
+        .collect()
 }
 
 fn function_descriptor(parameters: &[Ty], return_type: Ty) -> String {
@@ -606,6 +809,9 @@ fn check_statements(
                 if ty == Ty::Unit {
                     return Err(unsupported(*line, "local values of type Unit"));
                 }
+                if let Ty::Class(_) = ty {
+                    return Err(unsupported(*line, "local values of a class type"));
+                }
                 check_fresh_name(scope, name, *line)?;
                 scope.declare(name, ty, *mutable);
             }
@@ -647,6 +853,9 @@ fn check_statements(
                     Expr::Int(end) if *end == i32::MAX => {
                         return Err(unsupported(*line, "a range ending at the largest Int"));
                     }
+                    Expr::Name(end) if scope.resolve(end).is_some_and(|b| b.property) => {
+                        return Err(unsupported(*line, "a range ending at a property"));
+                    }
                     Expr::Int(_) | Expr::Name(_) => {}
                     _ => {
                         return Err(unsupported(
@@ -686,7 +895,7 @@ fn check_block(
 }
 
 fn check_fresh_name(scope: &Scope, name: &str, line: u32) -> Result<(), CodegenError> {
-    if scope.resolve(name).is_some() {
+    if scope.resolve(name).is_some_and(|binding| !binding.property) {
         return Err(unsupported(line, format!("redeclaration of `{name}`")));
     }
     Ok(())
@@ -844,8 +1053,25 @@ fn check_value(
                 .iter()
                 .position(|class| class.name == call.callee)
             {
-                Some(index) if call.args.is_empty() => Ok(Ty::Class(index)),
-                Some(_) => Err(unsupported(call.line, "constructor arguments")),
+                Some(index) => {
+                    let constructor = &context.classes[index].constructor;
+                    if constructor.parameters.len() != call.args.len() {
+                        return Err(unsupported(
+                            call.line,
+                            format!(
+                                "constructor of `{}` with {} arguments",
+                                call.callee,
+                                call.args.len()
+                            ),
+                        ));
+                    }
+                    for (arg, expected) in call.args.iter().zip(&constructor.parameters) {
+                        if !check_value(context, scope, arg, call.line)?.assignable_to(*expected) {
+                            return Err(unsupported(call.line, "argument of another type"));
+                        }
+                    }
+                    Ok(Ty::Class(index))
+                }
                 None => Err(unsupported(call.line, format!("call to `{}`", call.callee))),
             }
         }
@@ -1094,6 +1320,25 @@ fn store_value(method: &mut MethodWriter<'_>, ty: Ty, slot: u8) {
     }
 }
 
+/// Loads the value a name refers to: a local or parameter from its slot, a property from the field
+/// of `this`.
+fn load_binding(method: &mut MethodWriter<'_>, scope: &Scope, name: &str, binding: Binding) {
+    if binding.property {
+        method.load_reference(0);
+        method.get_field(&scope.owner, name, binding.ty.descriptor());
+    } else {
+        load_parameter(method, binding.ty, binding.slot);
+    }
+}
+
+/// Loads the value of type `ty` in `slot`.
+fn load_parameter(method: &mut MethodWriter<'_>, ty: Ty, slot: u8) {
+    match ty {
+        Ty::Int => method.load_int(slot),
+        _ => method.load_reference(slot),
+    }
+}
+
 /// `for (name in from..end)` with a literal end. The test comes first, as kotlinc emits it for a
 /// constant range.
 #[allow(clippy::too_many_arguments)]
@@ -1261,15 +1506,10 @@ fn lower_println(
         Expr::Name(variable) => {
             let binding = scope.resolve(variable).expect("checked before lowering");
             method.get_static(owner, name, field);
+            load_binding(method, scope, variable, binding);
             match binding.ty {
-                Ty::Int => {
-                    method.load_int(binding.slot);
-                    method.invoke_virtual(PRINT_STREAM, "println", "(I)V");
-                }
-                _ => {
-                    method.load_reference(binding.slot);
-                    method.invoke_virtual(PRINT_STREAM, "println", "(Ljava/lang/Object;)V");
-                }
+                Ty::Int => method.invoke_virtual(PRINT_STREAM, "println", "(I)V"),
+                _ => method.invoke_virtual(PRINT_STREAM, "println", "(Ljava/lang/Object;)V"),
             }
         }
         value => {
@@ -1306,10 +1546,7 @@ fn push_value(method: &mut MethodWriter<'_>, context: &Context, scope: &Scope, v
         }
         Expr::Name(name) => {
             let binding = scope.resolve(name).expect("checked before lowering");
-            match binding.ty {
-                Ty::Int => method.load_int(binding.slot),
-                _ => method.load_reference(binding.slot),
-            }
+            load_binding(method, scope, name, binding);
             binding.ty
         }
         Expr::Template(parts) => {
@@ -1382,10 +1619,14 @@ fn push_value(method: &mut MethodWriter<'_>, context: &Context, scope: &Scope, v
                     .iter()
                     .position(|class| class.name == call.callee)
                     .expect("checked before lowering");
-                let name = &context.classes[index].name;
-                method.new_object(name);
+                let class = &context.classes[index];
+                method.new_object(&class.name);
                 method.dup();
-                method.invoke_special(name, "<init>", "()V");
+                for arg in &call.args {
+                    push_value(method, context, scope, arg);
+                }
+                let descriptor = function_descriptor(&class.constructor.parameters, Ty::Unit);
+                method.invoke_special(&class.name, "<init>", &descriptor);
                 Ty::Class(index)
             }
         },
@@ -1407,13 +1648,12 @@ fn int_op(op: BinaryOp) -> IntOp {
 fn push_template(method: &mut MethodWriter<'_>, scope: &Scope, parts: &[Part]) {
     if let [Part::Name(name)] = parts {
         let binding = scope.resolve(name).expect("checked before lowering");
+        load_binding(method, scope, name, binding);
         match binding.ty {
             Ty::Int => {
-                method.load_int(binding.slot);
                 method.invoke_static(STRING_CLASS, "valueOf", "(I)Ljava/lang/String;");
             }
             _ => {
-                method.load_reference(binding.slot);
                 method.invoke_static(
                     STRING_CLASS,
                     "valueOf",
@@ -1443,9 +1683,9 @@ fn push_template(method: &mut MethodWriter<'_>, scope: &Scope, parts: &[Part]) {
             }
             Part::Name(name) => {
                 let binding = scope.resolve(name).expect("checked before lowering");
+                load_binding(method, scope, name, binding);
                 match binding.ty {
                     Ty::Int => {
-                        method.load_int(binding.slot);
                         method.invoke_virtual(
                             STRING_BUILDER,
                             "append",
@@ -1453,7 +1693,6 @@ fn push_template(method: &mut MethodWriter<'_>, scope: &Scope, parts: &[Part]) {
                         );
                     }
                     _ => {
-                        method.load_reference(binding.slot);
                         method.invoke_virtual(
                             STRING_BUILDER,
                             "append",

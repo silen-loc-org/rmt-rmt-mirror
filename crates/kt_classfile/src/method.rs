@@ -27,6 +27,8 @@ const IRETURN: u8 = 0xac;
 const ARETURN: u8 = 0xb0;
 const RETURN: u8 = 0xb1;
 const GETSTATIC: u8 = 0xb2;
+const PUTFIELD: u8 = 0xb5;
+const GETFIELD: u8 = 0xb4;
 const INVOKEVIRTUAL: u8 = 0xb6;
 const INVOKESPECIAL: u8 = 0xb7;
 const INVOKESTATIC: u8 = 0xb8;
@@ -258,6 +260,23 @@ impl<'a> MethodWriter<'a> {
         if let Some(ty) = type_of_descriptor(descriptor) {
             self.push(ty);
         }
+    }
+
+    /// Pops the object reference on top of the stack and pushes the field `name` of it.
+    pub fn get_field(&mut self, owner: &str, name: &str, descriptor: &str) {
+        let index = self.pool.field_ref(owner, name, descriptor);
+        self.emit_indexed(GETFIELD, index);
+        self.drop_values(1);
+        if let Some(ty) = type_of_descriptor(descriptor) {
+            self.push(ty);
+        }
+    }
+
+    /// Pops the value and the object reference below it, and stores the value in the field.
+    pub fn put_field(&mut self, owner: &str, name: &str, descriptor: &str) {
+        let index = self.pool.field_ref(owner, name, descriptor);
+        self.emit_indexed(PUTFIELD, index);
+        self.drop_values(2);
     }
 
     pub fn swap(&mut self) {

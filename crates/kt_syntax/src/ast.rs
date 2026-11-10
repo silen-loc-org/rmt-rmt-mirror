@@ -5,10 +5,12 @@ pub struct File {
     pub classes: Vec<Class>,
 }
 
-/// A class with no constructor parameters and member functions.
+/// A class with a primary constructor and member functions.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Class {
     pub name: String,
+    /// Parameters of the primary constructor, in declaration order.
+    pub parameters: Vec<Parameter>,
     pub methods: Vec<Function>,
     /// Line of the `class` keyword.
     pub line: u32,
@@ -32,6 +34,8 @@ pub struct Function {
 pub struct Parameter {
     pub name: String,
     pub type_name: String,
+    /// A `val` parameter of a primary constructor, which is also a property.
+    pub property: bool,
     pub line: u32,
 }
 

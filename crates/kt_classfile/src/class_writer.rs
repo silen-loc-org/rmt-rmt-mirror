@@ -37,12 +37,20 @@ struct MethodNames {
     parameter_annotations: Option<u16>,
 }
 
+struct Field {
+    access: u16,
+    name: u16,
+    descriptor: u16,
+    annotations: Vec<u16>,
+}
+
 pub struct ClassWriter {
     pool: ConstantPool,
     major_version: u16,
     access: u16,
     this_class: u16,
     super_class: u16,
+    fields: Vec<Field>,
     methods: Vec<Method>,
     annotations: Vec<Annotation>,
     source_file: Option<u16>,
@@ -59,6 +67,7 @@ impl ClassWriter {
             access,
             this_class,
             super_class,
+            fields: Vec::new(),
             methods: Vec::new(),
             annotations: Vec::new(),
             source_file: None,
@@ -69,6 +78,22 @@ impl ClassWriter {
         let name = self.pool.utf8(name);
         let descriptor = self.pool.utf8(descriptor);
         MethodWriter::new(&mut self.pool, access, name, descriptor)
+    }
+
+    /// Declares a field with the given type annotations. Only the annotation types are written.
+    pub fn add_field(&mut self, access: u16, name: &str, descriptor: &str, annotations: &[&str]) {
+        let name = self.pool.utf8(name);
+        let descriptor = self.pool.utf8(descriptor);
+        let annotations = annotations
+            .iter()
+            .map(|annotation| self.pool.utf8(annotation))
+            .collect();
+        self.fields.push(Field {
+            access,
+            name,
+            descriptor,
+            annotations,
+        });
     }
 
     pub fn add_method(&mut self, method: Method) {
@@ -91,6 +116,11 @@ impl ClassWriter {
     }
 
     pub fn to_bytes(mut self) -> Vec<u8> {
+        let field_annotations_name = self
+            .fields
+            .iter()
+            .any(|field| !field.annotations.is_empty())
+            .then(|| self.pool.utf8("RuntimeInvisibleAnnotations"));
         let mut method_names = Vec::with_capacity(self.methods.len());
         for method in &self.methods {
             let code = &method.code;
@@ -134,7 +164,10 @@ impl ClassWriter {
         push_u16(&mut out, self.this_class);
         push_u16(&mut out, self.super_class);
         push_u16(&mut out, 0);
-        push_u16(&mut out, 0);
+        push_u16(&mut out, count(self.fields.len()));
+        for field in &self.fields {
+            write_field(&mut out, field, field_annotations_name);
+        }
         push_u16(&mut out, count(self.methods.len()));
         for (method, names) in self.methods.iter().zip(&method_names) {
             write_method(&mut out, method, names);
@@ -169,6 +202,19 @@ impl ClassWriter {
                     .collect(),
             ),
         }
+    }
+}
+
+fn write_field(out: &mut Vec<u8>, field: &Field, annotations_name: Option<u16>) {
+    push_u16(out, field.access);
+    push_u16(out, field.name);
+    push_u16(out, field.descriptor);
+    match annotations_name.filter(|_| !field.annotations.is_empty()) {
+        Some(name) => {
+            push_u16(out, 1);
+            push_attribute(out, name, &annotation_list_body(&field.annotations));
+        }
+        None => push_u16(out, 0),
     }
 }
 
