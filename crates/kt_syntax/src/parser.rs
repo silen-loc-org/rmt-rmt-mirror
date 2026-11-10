@@ -480,6 +480,13 @@ impl Parser {
     fn atom(&mut self) -> Result<Expr, ParseError> {
         let line = self.peek().line;
         match self.peek().token.clone() {
+            Token::Minus if matches!(self.peek_next(), Token::Int(_)) => {
+                self.advance();
+                match self.advance().token {
+                    Token::Int(value) => Ok(Expr::Int(-value)),
+                    _ => unreachable!("checked by the guard"),
+                }
+            }
             Token::Int(value) => {
                 self.advance();
                 Ok(Expr::Int(value))

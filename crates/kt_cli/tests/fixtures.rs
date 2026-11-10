@@ -20,8 +20,12 @@ fn fixtures_match_kotlinc_output_byte_for_byte() {
         let output = Path::new(env!("CARGO_TARGET_TMPDIR")).join(&name);
         let _ = fs::remove_dir_all(&output);
 
-        let status = Command::new(env!("CARGO_BIN_EXE_rmt"))
-            .arg(fixture.join("main.kt"))
+        let mut command = Command::new(env!("CARGO_BIN_EXE_rmt"));
+        command.arg(fixture.join("main.kt"));
+        for java in java_sources(&fixture) {
+            command.arg(java);
+        }
+        let status = command
             .arg("-d")
             .arg(&output)
             .status()
@@ -42,6 +46,17 @@ fn fixtures_match_kotlinc_output_byte_for_byte() {
             );
         }
     }
+}
+
+/// The Java sources of a fixture, which are compiled together with its `main.kt`.
+fn java_sources(fixture: &Path) -> Vec<PathBuf> {
+    let mut sources: Vec<PathBuf> = fs::read_dir(fixture)
+        .expect("readable fixture directory")
+        .map(|entry| entry.expect("readable fixture entry").path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "java"))
+        .collect();
+    sources.sort();
+    sources
 }
 
 fn files_under(dir: &Path) -> Vec<PathBuf> {

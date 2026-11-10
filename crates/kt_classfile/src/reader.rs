@@ -1,4 +1,5 @@
-//! Reads the `kotlin.Metadata` annotation of a class file, which Kotlin libraries carry.
+//! Reads class files: their names, their methods, and the `kotlin.Metadata` annotation that Kotlin
+//! libraries carry.
 
 /// The fields of a `kotlin.Metadata` annotation that a library needs.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -13,6 +14,24 @@ pub struct KotlinMetadata {
     pub data2: Vec<String>,
 }
 
+/// A method of a class file, as its declaration states it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MethodInfo {
+    pub access: u16,
+    pub name: String,
+    pub descriptor: String,
+}
+
+/// The parts of a class file that a compiler reads from a library class.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClassInfo {
+    pub access: u16,
+    /// Internal name, such as `java/lang/Math`.
+    pub name: String,
+    pub methods: Vec<MethodInfo>,
+    pub metadata: Option<KotlinMetadata>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Value {
     Int(i32),
@@ -21,44 +40,64 @@ enum Value {
     Other,
 }
 
-/// Returns the `kotlin.Metadata` annotation of the class file, or `None` if it has none.
-pub fn read_kotlin_metadata(bytes: &[u8]) -> Result<Option<KotlinMetadata>, String> {
+/// Reads the name, the methods and the `kotlin.Metadata` annotation of a class file.
+pub fn read_class(bytes: &[u8]) -> Result<ClassInfo, String> {
     let mut reader = Reader { bytes, position: 0 };
     if reader.u32()? != 0xCAFE_BABE {
         return Err("not a class file".to_owned());
     }
     reader.skip(4)?;
     let pool = reader.constant_pool()?;
-    reader.skip(6)?;
+    let access = reader.u16()?;
+    let name = pool.class_name(reader.u16()?)?;
+    reader.skip(2)?;
     let interfaces = usize::from(reader.u16()?);
     reader.skip(2 * interfaces)?;
     reader.members()?;
-    reader.members()?;
+    let methods = reader.members_with_names(&pool)?;
+    let mut metadata = None;
     let attributes = reader.u16()?;
     for _ in 0..attributes {
-        let name = pool.utf8(reader.u16()?)?;
+        let attribute = pool.utf8(reader.u16()?)?;
         let length = reader.u32()? as usize;
         let body = reader.take(length)?;
-        if name != "RuntimeVisibleAnnotations" {
+        if attribute != "RuntimeVisibleAnnotations" {
             continue;
         }
-        let mut body = Reader {
-            bytes: body,
-            position: 0,
-        };
-        let count = body.u16()?;
-        for _ in 0..count {
-            let descriptor = pool.utf8(body.u16()?)?;
-            let pairs = body.u16()?;
-            let mut values = Vec::new();
-            for _ in 0..pairs {
-                let key = pool.utf8(body.u16()?)?;
-                let value = body.element(&pool)?;
-                values.push((key, value));
-            }
-            if descriptor == "Lkotlin/Metadata;" {
-                return metadata_from(values).map(Some);
-            }
+        if let Some(found) = kotlin_metadata_in(body, &pool)? {
+            metadata = Some(found);
+        }
+    }
+    Ok(ClassInfo {
+        access,
+        name,
+        methods,
+        metadata,
+    })
+}
+
+/// Returns the `kotlin.Metadata` annotation of the class file, or `None` if it has none.
+pub fn read_kotlin_metadata(bytes: &[u8]) -> Result<Option<KotlinMetadata>, String> {
+    read_class(bytes).map(|class| class.metadata)
+}
+
+fn kotlin_metadata_in(body: &[u8], pool: &Pool) -> Result<Option<KotlinMetadata>, String> {
+    let mut body = Reader {
+        bytes: body,
+        position: 0,
+    };
+    let count = body.u16()?;
+    for _ in 0..count {
+        let descriptor = pool.utf8(body.u16()?)?;
+        let pairs = body.u16()?;
+        let mut values = Vec::new();
+        for _ in 0..pairs {
+            let key = pool.utf8(body.u16()?)?;
+            let value = body.element(pool)?;
+            values.push((key, value));
+        }
+        if descriptor == "Lkotlin/Metadata;" {
+            return metadata_from(values).map(Some);
         }
     }
     Ok(None)
@@ -96,6 +135,7 @@ fn strings(items: Vec<Value>) -> Result<Vec<String>, String> {
 enum Constant {
     Utf8(String),
     Integer(i32),
+    Class(u16),
     Other,
 }
 
@@ -106,6 +146,13 @@ impl Pool {
         match self.0.get(usize::from(index)) {
             Some(Constant::Utf8(text)) => Ok(text.clone()),
             _ => Err(format!("constant {index} is not a Utf8 entry")),
+        }
+    }
+
+    fn class_name(&self, index: u16) -> Result<String, String> {
+        match self.0.get(usize::from(index)) {
+            Some(Constant::Class(name)) => self.utf8(*name),
+            _ => Err(format!("constant {index} is not a Class entry")),
         }
     }
 }
@@ -169,7 +216,11 @@ impl Reader<'_> {
                     entries.push(Constant::Other);
                     entries.push(Constant::Other);
                 }
-                7 | 8 | 16 | 19 | 20 => {
+                7 => {
+                    let name = self.u16()?;
+                    entries.push(Constant::Class(name));
+                }
+                8 | 16 | 19 | 20 => {
                     self.skip(2)?;
                     entries.push(Constant::Other);
                 }
@@ -187,7 +238,7 @@ impl Reader<'_> {
         Ok(Pool(entries))
     }
 
-    /// Skips the fields or methods of a class, which the metadata does not need.
+    /// Skips the fields of a class, which the readers here do not need.
     fn members(&mut self) -> Result<(), String> {
         let count = self.u16()?;
         for _ in 0..count {
@@ -200,6 +251,29 @@ impl Reader<'_> {
             }
         }
         Ok(())
+    }
+
+    /// Reads the methods of a class, keeping their names and descriptors and skipping their code.
+    fn members_with_names(&mut self, pool: &Pool) -> Result<Vec<MethodInfo>, String> {
+        let count = self.u16()?;
+        let mut methods = Vec::with_capacity(usize::from(count));
+        for _ in 0..count {
+            let access = self.u16()?;
+            let name = pool.utf8(self.u16()?)?;
+            let descriptor = pool.utf8(self.u16()?)?;
+            let attributes = self.u16()?;
+            for _ in 0..attributes {
+                self.skip(2)?;
+                let length = self.u32()? as usize;
+                self.skip(length)?;
+            }
+            methods.push(MethodInfo {
+                access,
+                name,
+                descriptor,
+            });
+        }
+        Ok(methods)
     }
 
     fn element(&mut self, pool: &Pool) -> Result<Value, String> {

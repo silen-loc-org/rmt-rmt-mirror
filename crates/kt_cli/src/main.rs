@@ -60,16 +60,43 @@ fn stdlib_path() -> Option<PathBuf> {
         .find(|jar| jar.is_file())
 }
 
+/// The JDK home: `JAVA_HOME` if set, otherwise the home of the `java` on `PATH`.
+fn jdk_home() -> Option<PathBuf> {
+    if let Some(home) = std::env::var_os("JAVA_HOME") {
+        return Some(PathBuf::from(home));
+    }
+    let path = std::env::var_os("PATH")?;
+    std::env::split_paths(&path)
+        .map(|dir| dir.join("java"))
+        .filter(|candidate| candidate.is_file())
+        .filter_map(|candidate| fs::canonicalize(candidate).ok())
+        .find_map(|java| Some(java.parent()?.parent()?.to_path_buf()))
+        .filter(|home| home.join("lib/modules").is_file())
+}
+
 fn run(args: &[String]) -> Result<(), String> {
     let parsed = parse_arguments(args)?;
     let destination = parsed
         .destination
         .ok_or_else(|| "missing `-d <directory>`".to_owned())?;
-    let [source] = parsed.sources.as_slice() else {
+    let sources = &parsed.sources;
+    let kotlin: Vec<&PathBuf> = sources
+        .iter()
+        .filter(|source| source.extension().and_then(|ext| ext.to_str()) == Some("kt"))
+        .collect();
+    let [source] = kotlin.as_slice() else {
         return Err("exactly one Kotlin source file is supported for now".to_owned());
     };
-    if source.extension().and_then(|ext| ext.to_str()) != Some("kt") {
-        return Err(format!("{}: not a .kt file", source.display()));
+    let mut java = Vec::new();
+    for path in sources
+        .iter()
+        .filter(|path| path.extension().and_then(|ext| ext.to_str()) == Some("java"))
+    {
+        let text = fs::read_to_string(path)
+            .map_err(|error| format!("cannot read {}: {error}", path.display()))?;
+        let classes = kt_java::parse_declarations(&text)
+            .map_err(|error| format!("{}: {error}", path.display()))?;
+        java.extend(classes);
     }
 
     let text = fs::read_to_string(source)
@@ -87,7 +114,10 @@ fn run(args: &[String]) -> Result<(), String> {
     let library = stdlib_path()
         .map(|path| kt_library::Library::open(&path))
         .transpose()?;
-    let outputs = kt_codegen::compile(&file, &options, library.as_ref())
+    let jdk = jdk_home()
+        .map(|home| kt_library::Jdk::open(&home))
+        .transpose()?;
+    let outputs = kt_codegen::compile(&file, &options, library.as_ref(), jdk.as_ref(), &java)
         .map_err(|error| format!("{}: {error}", source.display()))?;
 
     for output in outputs {

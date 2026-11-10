@@ -7,8 +7,9 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::rc::Rc;
 
-use kt_classfile::read_kotlin_metadata;
+use kt_classfile::{ClassInfo, read_class, read_kotlin_metadata};
 use kt_jar::Jar;
+use kt_jimage::JImage;
 use kt_metadata::{PackageFunction, read_package_functions};
 
 /// A top-level function of the library and the JVM class that holds its bytecode.
@@ -107,11 +108,45 @@ impl Library {
     }
 }
 
+/// The JDK's classes, read from its module image on demand.
+pub struct Jdk {
+    image: JImage,
+    classes: RefCell<HashMap<String, Option<Rc<ClassInfo>>>>,
+}
+
+impl Jdk {
+    /// Opens the JDK at `home`, which holds `lib/modules`.
+    pub fn open(home: &Path) -> Result<Self, String> {
+        let image = JImage::open(&home.join("lib/modules"))?;
+        Ok(Self {
+            image,
+            classes: RefCell::new(HashMap::new()),
+        })
+    }
+
+    /// The class with this internal name, such as `java/lang/Math`, or `None` if the JDK has none.
+    pub fn class(&self, internal_name: &str) -> Result<Option<Rc<ClassInfo>>, String> {
+        if let Some(class) = self.classes.borrow().get(internal_name) {
+            return Ok(class.clone());
+        }
+        let class = match self.image.read_class(internal_name)? {
+            Some(bytes) => Some(Rc::new(
+                read_class(&bytes).map_err(|e| format!("{internal_name}: {e}"))?,
+            )),
+            None => None,
+        };
+        self.classes
+            .borrow_mut()
+            .insert(internal_name.to_owned(), class.clone());
+        Ok(class)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
 
-    use super::Library;
+    use super::{Jdk, Library};
 
     /// The stdlib of the pinned kotlinc, when the test runs under `mise` (which puts it on PATH).
     fn stdlib() -> Option<PathBuf> {
@@ -152,5 +187,22 @@ mod tests {
             repeat.function.return_type.class_name.as_deref(),
             Some("kotlin/String")
         );
+    }
+
+    #[test]
+    fn finds_jdk_static_methods() {
+        let Some(home) = std::env::var_os("JAVA_HOME") else {
+            eprintln!("JAVA_HOME not set; skipping");
+            return;
+        };
+        let jdk = Jdk::open(&PathBuf::from(home)).unwrap();
+        let math = jdk.class("java/lang/Math").unwrap().expect("Math exists");
+        assert_eq!(math.name, "java/lang/Math");
+        assert!(
+            math.methods
+                .iter()
+                .any(|m| m.name == "max" && m.descriptor == "(II)I")
+        );
+        assert!(jdk.class("no/such/Class").unwrap().is_none());
     }
 }

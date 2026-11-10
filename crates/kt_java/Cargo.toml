@@ -1,0 +1,11 @@
+[package]
+name = "kt_java"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+kt_classfile = { path = "../kt_classfile" }
+
+[lints]
+workspace = true

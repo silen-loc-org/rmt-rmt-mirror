@@ -7,6 +7,7 @@ publish.workspace = true
 [dependencies]
 kt_classfile = { path = "../kt_classfile" }
 kt_jar = { path = "../kt_jar" }
+kt_jimage = { path = "../kt_jimage" }
 kt_metadata = { path = "../kt_metadata" }
 
 [lints]

@@ -3,10 +3,13 @@
 
 use std::fmt;
 
+use std::rc::Rc;
+
 use kt_classfile::{
-    AnnotationValue, ClassWriter, IntCompare, IntOp, Label, MethodWriter, VerificationType,
+    AnnotationValue, ClassInfo, ClassWriter, IntCompare, IntOp, Label, MethodWriter,
+    VerificationType,
 };
-use kt_library::Library;
+use kt_library::{Jdk, Library};
 use kt_metadata::{
     ConstructorSignature, FunctionSignature, LibraryType, METADATA_VERSION, PropertySignature,
     ValueParameter, encode_class, encode_file_facade, serialize_module,
@@ -38,6 +41,8 @@ const NULLABLE_ANNOTATION: &str = "Lorg/jetbrains/annotations/Nullable;";
 const STRING_BUILDER: &str = "java/lang/StringBuilder";
 const STRING_CLASS: &str = "java/lang/String";
 const CHAR_SEQUENCE_CLASS: &str = "java/lang/CharSequence";
+/// The package of the Java classes that a file sees without an import.
+const JAVA_DEFAULT_PACKAGE: &str = "java/lang";
 /// The packages whose functions a file sees without an import, in the order kotlinc searches them.
 const DEFAULT_IMPORTS: &[&str] = &[
     "kotlin",
@@ -164,6 +169,10 @@ struct Context<'a> {
     classes: Vec<ClassSignature>,
     /// The standard library, which calls that no file declares are resolved against.
     library: Option<&'a Library>,
+    /// The JDK, which names such as `Math` resolve to.
+    jdk: Option<&'a Jdk>,
+    /// The classes of the Java sources compiled with the file, which are visible by their names.
+    java: Vec<Rc<ClassInfo>>,
 }
 
 /// A class: its primary constructor, its properties and its member functions.
@@ -326,6 +335,8 @@ pub fn compile(
     file: &File,
     options: &Options,
     library: Option<&Library>,
+    jdk: Option<&Jdk>,
+    java: &[ClassInfo],
 ) -> Result<Vec<Output>, CodegenError> {
     let first_line = file
         .functions
@@ -392,6 +403,8 @@ pub fn compile(
         functions: signatures,
         classes,
         library,
+        jdk,
+        java: java.iter().map(|class| Rc::new(class.clone())).collect(),
     };
 
     for function in &file.functions {
@@ -1196,6 +1209,12 @@ fn check_value(
             args,
             line,
         } => {
+            if let Some(owner) = java_static_owner(context, scope, receiver, *line)? {
+                return match resolve_java_static(context, scope, &owner, name, args, *line)? {
+                    Some(call) => Ok(call.return_type),
+                    None => Err(unsupported(*line, format!("member `{name}` of `{owner}`"))),
+                };
+            }
             let Ty::Class(index) = check_value(context, scope, receiver, *line)? else {
                 let call = resolve_library_call(
                     context,
@@ -1854,6 +1873,24 @@ fn push_value(method: &mut MethodWriter<'_>, context: &Context, scope: &Scope, v
             name,
             args,
             line,
+        } if java_static_owner(context, scope, receiver, *line)
+            .ok()
+            .flatten()
+            .is_some() =>
+        {
+            let owner = java_static_owner(context, scope, receiver, *line)
+                .expect("checked before lowering")
+                .expect("checked by the guard");
+            let call = resolve_java_static(context, scope, &owner, name, args, *line)
+                .expect("checked before lowering")
+                .expect("checked before lowering");
+            push_java_call(method, context, scope, args, &call)
+        }
+        Expr::Member {
+            receiver,
+            name,
+            args,
+            line,
         } => match check_value(context, scope, receiver, *line).expect("checked before lowering") {
             Ty::Class(index) => {
                 push_value(method, context, scope, receiver);
@@ -2115,6 +2152,166 @@ fn push_library_call(
     }
     let descriptor = function_descriptor(&call.parameters, call.return_type);
     method.invoke_static(&call.owner, &call.name, &descriptor);
+    call.return_type
+}
+
+/// The parameter descriptors and the return descriptor of a method descriptor. `None` when a
+/// parameter is an array, which the subset does not support.
+fn descriptor_parts(descriptor: &str) -> Option<(Vec<&str>, &str)> {
+    let rest = descriptor.strip_prefix('(')?;
+    let close = rest.find(')')?;
+    let (parameters, return_descriptor) = (&rest[..close], &rest[close + 1..]);
+    let mut parts = Vec::new();
+    let mut start = 0;
+    while start < parameters.len() {
+        let end = match parameters.as_bytes()[start] {
+            b'[' => return None,
+            b'L' => start + parameters[start..].find(';')? + 1,
+            _ => start + 1,
+        };
+        parts.push(&parameters[start..end]);
+        start = end;
+    }
+    Some((parts, return_descriptor))
+}
+
+/// The type of a Java parameter or result, for the descriptors the subset supports. A `String`
+/// result is a platform type, which the subset does not support yet.
+fn java_type(descriptor: &str, is_result: bool) -> Option<Ty> {
+    match descriptor {
+        "I" => Some(Ty::Int),
+        "Z" => Some(Ty::Boolean),
+        "V" if is_result => Some(Ty::Unit),
+        "Ljava/lang/String;" if !is_result => Some(Ty::String),
+        "Ljava/lang/CharSequence;" if !is_result => Some(Ty::CharSequence),
+        _ => None,
+    }
+}
+
+/// A static method of a JDK class chosen for a call.
+struct JavaCall {
+    owner: String,
+    name: String,
+    descriptor: String,
+    parameters: Vec<Ty>,
+    return_type: Ty,
+}
+
+/// The JDK class that a receiver names, when it names one: `Math` in `Math.max(3, 4)`. A name that
+/// is a local, a parameter or a property is not a class.
+fn java_static_owner(
+    context: &Context,
+    scope: &Scope,
+    receiver: &Expr,
+    line: u32,
+) -> Result<Option<String>, CodegenError> {
+    let Expr::Name(name) = receiver else {
+        return Ok(None);
+    };
+    if scope.resolve(name).is_some() {
+        return Ok(None);
+    }
+    let from_sources = context.java.iter().any(|class| class.name == *name);
+    let internal = if from_sources {
+        name.clone()
+    } else {
+        format!("{JAVA_DEFAULT_PACKAGE}/{name}")
+    };
+    match java_class(context, &internal, line)? {
+        Some(class) if from_sources || class.access & ACC_PUBLIC != 0 => Ok(Some(internal)),
+        _ => Ok(None),
+    }
+}
+
+/// The class with this internal name: one of the Java sources of the compilation, or else a JDK
+/// class.
+fn java_class(
+    context: &Context,
+    internal: &str,
+    line: u32,
+) -> Result<Option<Rc<ClassInfo>>, CodegenError> {
+    if let Some(class) = context.java.iter().find(|class| class.name == internal) {
+        return Ok(Some(Rc::clone(class)));
+    }
+    match context.jdk {
+        Some(jdk) => jdk
+            .class(internal)
+            .map_err(|error| unsupported(line, error)),
+        None => Ok(None),
+    }
+}
+
+/// Finds the public static method of a JDK class that a call refers to. `None` when none matches.
+fn resolve_java_static(
+    context: &Context,
+    scope: &Scope,
+    owner: &str,
+    name: &str,
+    args: &[Expr],
+    line: u32,
+) -> Result<Option<JavaCall>, CodegenError> {
+    let class = java_class(context, owner, line)?
+        .ok_or_else(|| unsupported(line, format!("class `{owner}`")))?;
+    let mut arguments = Vec::with_capacity(args.len());
+    for arg in args {
+        arguments.push(check_value(context, scope, arg, line)?);
+    }
+    let mut matches = Vec::new();
+    for method in &class.methods {
+        if method.name != name
+            || method.access & (ACC_PUBLIC | ACC_STATIC) != ACC_PUBLIC | ACC_STATIC
+        {
+            continue;
+        }
+        let Some((descriptors, return_descriptor)) = descriptor_parts(&method.descriptor) else {
+            continue;
+        };
+        let Some(return_type) = java_type(return_descriptor, true) else {
+            continue;
+        };
+        if descriptors.len() != args.len() {
+            continue;
+        }
+        let mut parameters = Vec::with_capacity(args.len());
+        let mut usable = true;
+        for (descriptor, actual) in descriptors.iter().zip(&arguments) {
+            match java_type(descriptor, false) {
+                Some(expected) if actual.assignable_to(expected) => parameters.push(expected),
+                _ => {
+                    usable = false;
+                    break;
+                }
+            }
+        }
+        if usable {
+            matches.push(JavaCall {
+                owner: owner.to_owned(),
+                name: name.to_owned(),
+                descriptor: method.descriptor.clone(),
+                parameters,
+                return_type,
+            });
+        }
+    }
+    match matches.len() {
+        0 => Ok(None),
+        1 => Ok(matches.pop()),
+        _ => Err(unsupported(line, format!("ambiguous call of `{name}`"))),
+    }
+}
+
+/// Pushes the arguments of a static JDK call, then the call.
+fn push_java_call(
+    method: &mut MethodWriter<'_>,
+    context: &Context,
+    scope: &Scope,
+    args: &[Expr],
+    call: &JavaCall,
+) -> Ty {
+    for (arg, expected) in args.iter().zip(&call.parameters) {
+        push_argument(method, context, scope, arg, *expected);
+    }
+    method.invoke_static(&call.owner, &call.name, &call.descriptor);
     call.return_type
 }
 
