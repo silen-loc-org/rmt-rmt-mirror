@@ -87,7 +87,7 @@ fn jdk_home() -> Option<PathBuf> {
         .filter(|home| home.join("lib/modules").is_file())
 }
 
-/// Parses each Kotlin source on its own and prints `ok <path>` or `error <path>: <message>`. Fails
+/// Parses each Kotlin source on its own with the full parser (`kt_parse`) and prints `ok <path>` or `error <path>: <message>`. Fails
 /// when any file does not parse; the count of failures is the error.
 fn parse_only(sources: &[PathBuf]) -> Result<(), String> {
     let mut failed = 0;
@@ -97,7 +97,7 @@ fn parse_only(sources: &[PathBuf]) -> Result<(), String> {
     {
         let text = fs::read_to_string(source)
             .map_err(|error| format!("cannot read {}: {error}", source.display()))?;
-        match kt_syntax::parse(&text) {
+        match kt_parse::parse(&text) {
             Ok(_) => println!("ok {}", source.display()),
             Err(error) => {
                 failed += 1;

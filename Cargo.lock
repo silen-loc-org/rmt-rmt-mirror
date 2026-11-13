@@ -13,6 +13,7 @@ dependencies = [
  "kt_codegen",
  "kt_java",
  "kt_library",
+ "kt_parse",
  "kt_syntax",
 ]
 
@@ -53,6 +54,10 @@ dependencies = [
 
 [[package]]
 name = "kt_metadata"
+version = "0.1.0"
+
+[[package]]
+name = "kt_parse"
 version = "0.1.0"
 
 [[package]]
