@@ -73,6 +73,9 @@ const FUNCTION1_DESCRIPTOR: &str = "Lkotlin/jvm/functions/Function1;";
 const FUNCTION1_SIGNATURE: &str =
     "Lkotlin/jvm/functions/Function1<-Ljava/lang/Integer;Ljava/lang/Integer;>;";
 const FUNCTION1_INVOKE_DESCRIPTOR: &str = "(Ljava/lang/Object;)Ljava/lang/Object;";
+const LIST_CLASS: &str = "java/util/List";
+const LIST_DESCRIPTOR: &str = "Ljava/util/List;";
+const LIST_STRING_SIGNATURE: &str = "Ljava/util/List<Ljava/lang/String;>;";
 const INTEGER_LAMBDA_DESCRIPTOR: &str = "(Ljava/lang/Integer;)Ljava/lang/Integer;";
 const INT_LAMBDA_METHOD_DESCRIPTOR: &str = "(I)I";
 const NO_WHEN_BRANCH_MATCHED: &str = "kotlin/NoWhenBranchMatchedException";
@@ -157,6 +160,8 @@ enum Ty {
     Function0,
     /// A function of one `Int` that returns an `Int`, `(Int) -> Int`, which is a `Function1`.
     Function1Int,
+    /// A `List<String>`, which is a `java.util.List` whose type argument is `String`.
+    StringList,
 }
 
 impl Ty {
@@ -171,6 +176,7 @@ impl Ty {
             "String?" => Some(Ty::NullableString),
             "() -> Unit" => Some(Ty::Function0),
             "(Int) -> Int" => Some(Ty::Function1Int),
+            "List<String>" => Some(Ty::StringList),
             _ => None,
         }
     }
@@ -185,6 +191,7 @@ impl Ty {
             Ty::String | Ty::NullableString => STRING_DESCRIPTOR,
             Ty::Function0 => FUNCTION0_DESCRIPTOR,
             Ty::Function1Int => FUNCTION1_DESCRIPTOR,
+            Ty::StringList => LIST_DESCRIPTOR,
             Ty::Generic(_) | Ty::Erased => OBJECT_DESCRIPTOR,
             Ty::Class(class) => &class.descriptor,
         }
@@ -197,6 +204,7 @@ impl Ty {
             Ty::CharSequence => CHAR_SEQUENCE_CLASS,
             Ty::Function0 => FUNCTION0_CLASS,
             Ty::Function1Int => FUNCTION1_CLASS,
+            Ty::StringList => LIST_CLASS,
             Ty::Generic(_) | Ty::Erased => OBJECT_CLASS,
             Ty::Class(class) => &class.name,
             _ => unreachable!("only references are stored as a reference class"),
@@ -214,6 +222,7 @@ impl Ty {
             Ty::String | Ty::NullableString => "kotlin/String",
             Ty::Function0 => "kotlin/Function0",
             Ty::Function1Int => "kotlin/Function1",
+            Ty::StringList => "kotlin/collections/List",
             Ty::Generic(_) | Ty::Erased => "kotlin/Any",
             Ty::Class(class) => &class.name,
         }
@@ -232,6 +241,7 @@ impl Ty {
             Ty::Unit => VerificationType::Top,
             Ty::Function0 => VerificationType::Object(FUNCTION0_CLASS.to_owned()),
             Ty::Function1Int => VerificationType::Object(FUNCTION1_CLASS.to_owned()),
+            Ty::StringList => VerificationType::Object(LIST_CLASS.to_owned()),
             Ty::Generic(_) | Ty::Erased => VerificationType::Object(OBJECT_CLASS.to_owned()),
             Ty::Class(class) => VerificationType::Object(class.name.clone()),
         }
@@ -1080,7 +1090,7 @@ fn lower_constructor(
     method.reserve_parameters(parameters.len());
     for (index, (_, ty)) in parameters.iter().enumerate() {
         match ty {
-            Ty::String | Ty::Function0 | Ty::Function1Int | Ty::Class(_) => {
+            Ty::String | Ty::Function0 | Ty::Function1Int | Ty::StringList | Ty::Class(_) => {
                 method.parameter_annotation(index, NOT_NULL_ANNOTATION)
             }
             Ty::NullableString => method.parameter_annotation(index, NULLABLE_ANNOTATION),
@@ -1533,6 +1543,7 @@ fn data_metadata(class_signature: &ClassSignature) -> Vec<FunctionSignature> {
             parameters: Vec::new(),
             return_type: property.ty.metadata_class().to_owned(),
             return_nullable: property.ty.is_nullable(),
+            return_arguments: Vec::new(),
             return_type_parameter: None,
             jvm_descriptor: None,
             version_requirement: false,
@@ -1556,6 +1567,7 @@ fn data_metadata(class_signature: &ClassSignature) -> Vec<FunctionSignature> {
             .collect(),
         return_type: class_signature.name.clone(),
         return_nullable: false,
+        return_arguments: Vec::new(),
         return_type_parameter: None,
         jvm_descriptor: None,
         version_requirement: false,
@@ -1575,6 +1587,7 @@ fn data_metadata(class_signature: &ClassSignature) -> Vec<FunctionSignature> {
         }],
         return_type: "kotlin/Boolean".to_owned(),
         return_nullable: false,
+        return_arguments: Vec::new(),
         return_type_parameter: None,
         jvm_descriptor: None,
         version_requirement: false,
@@ -1586,6 +1599,7 @@ fn data_metadata(class_signature: &ClassSignature) -> Vec<FunctionSignature> {
         parameters: Vec::new(),
         return_type: "kotlin/Int".to_owned(),
         return_nullable: false,
+        return_arguments: Vec::new(),
         return_type_parameter: None,
         jvm_descriptor: None,
         version_requirement: false,
@@ -1597,6 +1611,7 @@ fn data_metadata(class_signature: &ClassSignature) -> Vec<FunctionSignature> {
         parameters: Vec::new(),
         return_type: "kotlin/String".to_owned(),
         return_nullable: false,
+        return_arguments: Vec::new(),
         return_type_parameter: None,
         jvm_descriptor: None,
         version_requirement: false,
@@ -1689,13 +1704,13 @@ fn lower_member(
     let mut entry = vec![VerificationType::Object(class.name.clone())];
     entry.extend(parameters.iter().map(|(_, ty)| ty.verification_type()));
     method.set_entry_locals(entry);
-    if signature.return_type == Ty::String {
+    if matches!(signature.return_type, Ty::String | Ty::StringList) {
         method.method_annotation(NOT_NULL_ANNOTATION);
     }
     method.reserve_parameters(parameters.len());
     for (index, (_, ty)) in parameters.iter().enumerate() {
         match ty {
-            Ty::String | Ty::Function0 | Ty::Function1Int | Ty::Class(_) => {
+            Ty::String | Ty::Function0 | Ty::Function1Int | Ty::StringList | Ty::Class(_) => {
                 method.parameter_annotation(index, NOT_NULL_ANNOTATION)
             }
             Ty::NullableString => method.parameter_annotation(index, NULLABLE_ANNOTATION),
@@ -1918,6 +1933,7 @@ fn metadata_signature(signature: &Signature) -> FunctionSignature {
         parameters: value_parameters(signature),
         return_type: signature.return_type.metadata_class().to_owned(),
         return_nullable: signature.return_type.is_nullable(),
+        return_arguments: type_arguments_of(signature.return_type),
         return_type_parameter: type_parameter_of(signature, signature.return_type),
         jvm_descriptor,
         version_requirement: signature.inline
@@ -1957,6 +1973,7 @@ fn type_arguments_of(ty: Ty) -> Vec<String> {
     match ty {
         Ty::Function0 => vec![UNIT_CLASS.to_owned()],
         Ty::Function1Int => vec!["kotlin/Int".to_owned(), "kotlin/Int".to_owned()],
+        Ty::StringList => vec!["kotlin/String".to_owned()],
         _ => Vec::new(),
     }
 }
@@ -1984,7 +2001,8 @@ fn needs_signature(signature: &Signature) -> bool {
         || signature
             .parameters
             .iter()
-            .any(|ty| matches!(ty, Ty::Function0 | Ty::Function1Int))
+            .chain(std::iter::once(&signature.return_type))
+            .any(|ty| matches!(ty, Ty::Function0 | Ty::Function1Int | Ty::StringList))
 }
 
 /// The generic signature of a function, such as `<T:Ljava/lang/Object;>(TT;)TT;`. The type
@@ -2012,6 +2030,7 @@ fn type_signature(signature: &Signature, ty: Ty) -> String {
         Ty::Generic(index) => format!("T{};", signature.type_parameters[index]),
         Ty::Function0 => FUNCTION0_SIGNATURE.to_owned(),
         Ty::Function1Int => FUNCTION1_SIGNATURE.to_owned(),
+        Ty::StringList => LIST_STRING_SIGNATURE.to_owned(),
         other => other.descriptor().to_owned(),
     }
 }
@@ -2133,7 +2152,12 @@ fn check_statements(
                 (None, Ty::Unit) => {}
                 (
                     Some(value),
-                    expected @ (Ty::Int | Ty::Boolean | Ty::Char | Ty::String | Ty::Generic(_)),
+                    expected @ (Ty::Int
+                    | Ty::Boolean
+                    | Ty::Char
+                    | Ty::String
+                    | Ty::StringList
+                    | Ty::Generic(_)),
                 ) => {
                     if check_value(context, scope, value, *line)? != expected {
                         return Err(unsupported(*line, "returning a value of another type"));
@@ -2315,6 +2339,7 @@ fn check_println(
             | Ty::Int
             | Ty::Boolean
             | Ty::Char
+            | Ty::StringList
             | Ty::Generic(_)
             | Ty::Erased => Ok(()),
             Ty::Unit | Ty::CharSequence | Ty::Class(_) | Ty::Function0 | Ty::Function1Int => {
@@ -2600,6 +2625,7 @@ fn check_value(
                     name,
                     args,
                     *line,
+                    &[],
                 )?;
                 return match call {
                     Some(call) => Ok(call.return_type),
@@ -2737,6 +2763,7 @@ fn check_value(
                     &call.callee,
                     &call.args,
                     call.line,
+                    &call.type_args,
                 )? {
                     Some(library) => Ok(library.return_type),
                     None => Err(unsupported(call.line, format!("call to `{}`", call.callee))),
@@ -3226,13 +3253,13 @@ fn lower_function(class: &mut ClassWriter, context: &Context, file: usize, funct
             .collect(),
     );
     let exposed = signature.visibility != Visibility::Private;
-    if exposed && signature.return_type == Ty::String {
+    if exposed && matches!(signature.return_type, Ty::String | Ty::StringList) {
         method.method_annotation(NOT_NULL_ANNOTATION);
     }
     method.reserve_parameters(parameters.len());
     for (index, (_, ty)) in parameters.iter().enumerate().filter(|_| exposed) {
         match ty {
-            Ty::String | Ty::Function0 | Ty::Function1Int | Ty::Class(_) => {
+            Ty::String | Ty::Function0 | Ty::Function1Int | Ty::StringList | Ty::Class(_) => {
                 method.parameter_annotation(index, NOT_NULL_ANNOTATION)
             }
             Ty::NullableString => method.parameter_annotation(index, NULLABLE_ANNOTATION),
@@ -3243,7 +3270,7 @@ fn lower_function(class: &mut ClassWriter, context: &Context, file: usize, funct
         if exposed
             && matches!(
                 ty,
-                Ty::String | Ty::Function0 | Ty::Function1Int | Ty::Class(_)
+                Ty::String | Ty::Function0 | Ty::Function1Int | Ty::StringList | Ty::Class(_)
             )
         {
             let slot = u8::try_from(slot).expect("too many parameters");
@@ -4078,7 +4105,7 @@ fn push_value(method: &mut MethodWriter<'_>, context: &Context, scope: &Scope, v
             }
             receiver_ty => {
                 let call =
-                    resolve_library_call(context, scope, Some(receiver_ty), name, args, *line)
+                    resolve_library_call(context, scope, Some(receiver_ty), name, args, *line, &[])
                         .expect("checked before lowering")
                         .expect("checked before lowering");
                 push_library_call(method, context, scope, Some(receiver), args, &call)
@@ -4267,6 +4294,7 @@ fn push_value(method: &mut MethodWriter<'_>, context: &Context, scope: &Scope, v
                         &call.callee,
                         &call.args,
                         call.line,
+                        &call.type_args,
                     )
                     .expect("checked before lowering")
                     .expect("checked before lowering");
@@ -4428,6 +4456,7 @@ fn resolve_library_call(
     name: &str,
     args: &[Expr],
     line: u32,
+    type_args: &[String],
 ) -> Result<Option<LibraryCall>, CodegenError> {
     if context.libraries.is_empty() {
         return Ok(None);
@@ -4442,7 +4471,9 @@ fn resolve_library_call(
         .filter(|import| import.name.as_deref() == Some(name))
         .map(|import| import.package.replace('.', "/"))
         .collect();
-    let mut matches = library_matches(context, receiver, name, &arguments, &explicit, line)?;
+    let mut matches = library_matches(
+        context, receiver, name, &arguments, type_args, &explicit, line,
+    )?;
     if matches.is_empty() {
         let mut packages: Vec<String> = imports
             .iter()
@@ -4450,7 +4481,9 @@ fn resolve_library_call(
             .map(|import| import.package.replace('.', "/"))
             .collect();
         packages.extend(DEFAULT_IMPORTS.iter().map(|package| package.to_string()));
-        matches = library_matches(context, receiver, name, &arguments, &packages, line)?;
+        matches = library_matches(
+            context, receiver, name, &arguments, type_args, &packages, line,
+        )?;
     }
     match matches.len() {
         0 => Ok(None),
@@ -4482,6 +4515,7 @@ fn library_matches(
     receiver: Option<Ty>,
     name: &str,
     arguments: &[Ty],
+    type_args: &[String],
     packages: &[String],
     line: u32,
 ) -> Result<Vec<LibraryCall>, CodegenError> {
@@ -4499,8 +4533,18 @@ fn library_matches(
                 {
                     continue;
                 }
-                let Some(return_type) = library_type(&function.return_type) else {
-                    continue;
+                let return_type = if function.return_type.class_name.as_deref()
+                    == Some("kotlin/collections/List")
+                {
+                    if type_args != [String::from("String")] {
+                        continue;
+                    }
+                    Ty::StringList
+                } else {
+                    let Some(return_type) = library_type(&function.return_type) else {
+                        continue;
+                    };
+                    return_type
                 };
                 let mut parameters = Vec::with_capacity(arity + 1);
                 if let (Some(actual), Some(declared)) = (receiver, &function.receiver) {

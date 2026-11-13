@@ -323,6 +323,20 @@ impl Parser {
             return Ok(format!("({}) -> {result}", parameters.join(", ")));
         }
         let mut name = self.identifier(what)?;
+        if self.peek().token == Token::Lt {
+            self.advance();
+            let mut arguments = Vec::new();
+            loop {
+                arguments.push(self.identifier("a type argument")?);
+                if self.peek().token == Token::Comma {
+                    self.advance();
+                } else {
+                    break;
+                }
+            }
+            self.expect(Token::Gt, "`>`")?;
+            name = format!("{name}<{}>", arguments.join(", "));
+        }
         if self.peek().token == Token::Question {
             self.advance();
             name.push('?');
@@ -820,6 +834,28 @@ impl Parser {
                 let args = self.arguments()?;
                 Ok(Expr::SuperCall { name, args, line })
             }
+            Token::Ident(name) if self.type_arguments_call_ahead() => {
+                self.advance();
+                self.advance();
+                let mut type_args = Vec::new();
+                while self.peek().token != Token::Gt {
+                    type_args.push(self.identifier("a type argument")?);
+                    if self.peek().token == Token::Comma {
+                        self.advance();
+                    } else {
+                        break;
+                    }
+                }
+                self.expect(Token::Gt, "`>`")?;
+                self.expect(Token::LParen, "`(`")?;
+                let args = self.arguments()?;
+                Ok(Expr::Call(Call {
+                    callee: name,
+                    type_args,
+                    args,
+                    line,
+                }))
+            }
             Token::Ident(name) => {
                 self.advance();
                 if self.peek().token == Token::LParen {
@@ -833,6 +869,7 @@ impl Parser {
                     let lambda = self.lambda()?;
                     return Ok(Expr::Call(Call {
                         callee: name,
+                        type_args: Vec::new(),
                         args: vec![lambda],
                         line,
                     }));
@@ -843,12 +880,27 @@ impl Parser {
         }
     }
 
+    /// Whether the tokens ahead are `name<Type>(`, a call with explicit type arguments.
+    fn type_arguments_call_ahead(&self) -> bool {
+        let at =
+            |offset: usize| &self.tokens[(self.position + offset).min(self.tokens.len() - 1)].token;
+        *at(1) == Token::Lt
+            && matches!(at(2), Token::Ident(_))
+            && *at(3) == Token::Gt
+            && *at(4) == Token::LParen
+    }
+
     fn call_arguments(&mut self, callee: String, line: u32) -> Result<Expr, ParseError> {
         let mut args = self.arguments()?;
         if self.peek().token == Token::LBrace {
             args.push(self.lambda()?);
         }
-        Ok(Expr::Call(Call { callee, args, line }))
+        Ok(Expr::Call(Call {
+            callee,
+            type_args: Vec::new(),
+            args,
+            line,
+        }))
     }
 
     /// A lambda literal, which starts at its `{`. Its parameter is `x` in `{ x -> ... }`, or `it`
@@ -961,6 +1013,7 @@ mod tests {
             Statement::Expr {
                 expr: Expr::Call(Call {
                     callee: "println".to_owned(),
+                    type_args: Vec::new(),
                     args: vec![Expr::String("Hello, world!".to_owned())],
                     line: 2,
                 }),

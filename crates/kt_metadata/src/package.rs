@@ -63,6 +63,9 @@ pub struct FunctionSignature {
     /// JVM internal name of the return type, such as `kotlin/Unit` or `kotlin/Int`.
     pub return_type: String,
     pub return_nullable: bool,
+    /// The JVM internal names of the type arguments of the return type, such as `kotlin/String` in
+    /// `List<String>`.
+    pub return_arguments: Vec<String>,
     /// The type parameter that the return type is, if it is one.
     pub return_type_parameter: Option<String>,
     /// The JVM descriptor of a generic function, which the metadata states because it cannot be
@@ -134,10 +137,15 @@ pub fn encode_file_facade(
                 if function.return_nullable {
                     return_type.int32(FIELD_TYPE_NULLABLE, 1);
                 }
-                return_type.int32(
-                    FIELD_TYPE_CLASS_NAME,
-                    strings.class_name_index(&function.return_type),
-                );
+                let class_index = strings.class_name_index(&function.return_type);
+                for argument in &function.return_arguments {
+                    let mut argument_type = Message::new();
+                    argument_type.int32(FIELD_TYPE_CLASS_NAME, strings.class_name_index(argument));
+                    let mut type_argument = Message::new();
+                    type_argument.message(FIELD_ARGUMENT_TYPE, argument_type);
+                    return_type.message(FIELD_TYPE_ARGUMENT, type_argument);
+                }
+                return_type.int32(FIELD_TYPE_CLASS_NAME, class_index);
             }
         }
         let mut parameters = Vec::with_capacity(function.parameters.len());
@@ -160,6 +168,7 @@ pub fn encode_file_facade(
                     if parameter.nullable {
                         parameter_type.int32(FIELD_TYPE_NULLABLE, 1);
                     }
+                    let class_index = strings.class_name_index(&parameter.class_name);
                     for argument in &parameter.arguments {
                         let mut argument_type = Message::new();
                         argument_type
@@ -168,10 +177,7 @@ pub fn encode_file_facade(
                         type_argument.message(FIELD_ARGUMENT_TYPE, argument_type);
                         parameter_type.message(FIELD_TYPE_ARGUMENT, type_argument);
                     }
-                    parameter_type.int32(
-                        FIELD_TYPE_CLASS_NAME,
-                        strings.class_name_index(&parameter.class_name),
-                    );
+                    parameter_type.int32(FIELD_TYPE_CLASS_NAME, class_index);
                 }
             }
             value.message(FIELD_VALUE_PARAMETER_TYPE, parameter_type);
@@ -229,6 +235,7 @@ mod tests {
             parameters: Vec::new(),
             return_type: "kotlin/Unit".to_owned(),
             return_nullable: false,
+            return_arguments: Vec::new(),
             return_type_parameter: None,
             jvm_descriptor: None,
             version_requirement: false,

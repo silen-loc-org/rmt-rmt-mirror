@@ -265,6 +265,8 @@ pub enum Expr {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Call {
     pub callee: String,
+    /// The explicit type arguments of the call, such as `String` in `emptyList<String>()`.
+    pub type_args: Vec<String>,
     pub args: Vec<Expr>,
     pub line: u32,
 }
