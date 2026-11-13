@@ -139,6 +139,8 @@ enum Ty {
     Unit,
     Int,
     Boolean,
+    /// A `Char`, which the JVM holds in an `int` as a `char`.
+    Char,
     String,
     NullableString,
     /// A `String` passed as a `CharSequence` is cast to it, as kotlinc does.
@@ -163,6 +165,7 @@ impl Ty {
             "Unit" => Some(Ty::Unit),
             "Int" => Some(Ty::Int),
             "Boolean" => Some(Ty::Boolean),
+            "Char" => Some(Ty::Char),
             "CharSequence" => Some(Ty::CharSequence),
             "String" => Some(Ty::String),
             "String?" => Some(Ty::NullableString),
@@ -177,6 +180,7 @@ impl Ty {
             Ty::Unit => "V",
             Ty::Int => "I",
             Ty::Boolean => "Z",
+            Ty::Char => "C",
             Ty::CharSequence => "Ljava/lang/CharSequence;",
             Ty::String | Ty::NullableString => STRING_DESCRIPTOR,
             Ty::Function0 => FUNCTION0_DESCRIPTOR,
@@ -205,6 +209,7 @@ impl Ty {
             Ty::Unit => "kotlin/Unit",
             Ty::Int => "kotlin/Int",
             Ty::Boolean => "kotlin/Boolean",
+            Ty::Char => "kotlin/Char",
             Ty::CharSequence => "kotlin/CharSequence",
             Ty::String | Ty::NullableString => "kotlin/String",
             Ty::Function0 => "kotlin/Function0",
@@ -221,7 +226,7 @@ impl Ty {
     /// The type a local of this kind has in a stack map frame.
     fn verification_type(self) -> VerificationType {
         match self {
-            Ty::Int | Ty::Boolean => VerificationType::Integer,
+            Ty::Int | Ty::Boolean | Ty::Char => VerificationType::Integer,
             Ty::CharSequence => VerificationType::Object(CHAR_SEQUENCE_CLASS.to_owned()),
             Ty::String | Ty::NullableString => VerificationType::Object(STRING_CLASS.to_owned()),
             Ty::Unit => VerificationType::Top,
@@ -242,7 +247,7 @@ impl Ty {
 
     /// Whether the JVM holds a value of this type in an `int`.
     fn is_int_like(self) -> bool {
-        matches!(self, Ty::Int | Ty::Boolean)
+        matches!(self, Ty::Int | Ty::Boolean | Ty::Char)
     }
 }
 
@@ -2125,7 +2130,10 @@ fn check_statements(
             },
             Statement::Return { value, line, .. } => match (value, signature.return_type) {
                 (None, Ty::Unit) => {}
-                (Some(value), expected @ (Ty::Int | Ty::Boolean | Ty::String | Ty::Generic(_))) => {
+                (
+                    Some(value),
+                    expected @ (Ty::Int | Ty::Boolean | Ty::Char | Ty::String | Ty::Generic(_)),
+                ) => {
                     if check_value(context, scope, value, *line)? != expected {
                         return Err(unsupported(*line, "returning a value of another type"));
                     }
@@ -2269,12 +2277,12 @@ fn check_condition(
         Condition::Compare(comparison) => {
             let left = check_value(context, scope, &comparison.left, comparison.line)?;
             let right = check_value(context, scope, &comparison.right, comparison.line)?;
-            if left == Ty::Int && right == Ty::Int {
+            if left == right && matches!(left, Ty::Int | Ty::Char) {
                 Ok(())
             } else {
                 Err(unsupported(
                     comparison.line,
-                    "comparison of values other than Int",
+                    "comparison of values other than Int or Char",
                 ))
             }
         }
@@ -2305,6 +2313,7 @@ fn check_println(
             | Ty::NullableString
             | Ty::Int
             | Ty::Boolean
+            | Ty::Char
             | Ty::Generic(_)
             | Ty::Erased => Ok(()),
             Ty::Unit | Ty::CharSequence | Ty::Class(_) | Ty::Function0 | Ty::Function1Int => {
@@ -2520,6 +2529,7 @@ fn check_value(
         Expr::String(_) => Ok(Ty::String),
         Expr::Int(_) => Ok(Ty::Int),
         Expr::Bool(_) => Ok(Ty::Boolean),
+        Expr::Char(_) => Ok(Ty::Char),
         Expr::Null => Ok(Ty::NullableString),
         Expr::Template(parts) => {
             for part in parts {
@@ -3933,6 +3943,7 @@ fn lower_println(
             match binding.ty {
                 Ty::Int => method.invoke_virtual(PRINT_STREAM, "println", "(I)V"),
                 Ty::Boolean => method.invoke_virtual(PRINT_STREAM, "println", "(Z)V"),
+                Ty::Char => method.invoke_virtual(PRINT_STREAM, "println", "(C)V"),
                 _ => method.invoke_virtual(PRINT_STREAM, "println", "(Ljava/lang/Object;)V"),
             }
         }
@@ -3944,7 +3955,11 @@ fn lower_println(
                 method.line(line);
                 method.get_static(owner, name, field);
                 method.load_int(slot);
-                let descriptor = if ty == Ty::Int { "(I)V" } else { "(Z)V" };
+                let descriptor = match ty {
+                    Ty::Int => "(I)V",
+                    Ty::Char => "(C)V",
+                    _ => "(Z)V",
+                };
                 method.invoke_virtual(PRINT_STREAM, "println", descriptor);
             } else if matches!(value, Expr::When(_)) {
                 let slot = scope.temporary();
@@ -3976,6 +3991,10 @@ fn push_value(method: &mut MethodWriter<'_>, context: &Context, scope: &Scope, v
         Expr::Bool(value) => {
             method.push_int(i32::from(*value));
             Ty::Boolean
+        }
+        Expr::Char(value) => {
+            method.push_int(*value as i32);
+            Ty::Char
         }
         Expr::Null => {
             method.push_null();

@@ -793,6 +793,10 @@ impl Parser {
                 self.advance();
                 Ok(Expr::Null)
             }
+            Token::Char(value) => {
+                self.advance();
+                Ok(Expr::Char(value))
+            }
             Token::Ident(name) if name == "true" || name == "false" => {
                 self.advance();
                 Ok(Expr::Bool(name == "true"))

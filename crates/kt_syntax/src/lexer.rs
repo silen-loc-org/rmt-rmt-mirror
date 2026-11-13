@@ -39,6 +39,8 @@ pub(crate) enum Token {
     Ident(String),
     Str(Vec<Part>),
     Int(i32),
+    /// A char literal such as `'a'` or `'\n'`.
+    Char(char),
     LParen,
     RParen,
     LBrace,
@@ -187,6 +189,15 @@ pub(crate) fn tokenize(source: &str) -> Result<Vec<Spanned>, ParseError> {
                 i = next;
                 continue;
             }
+            '\'' => {
+                let (value, next) = read_char(&chars, i, line)?;
+                tokens.push(Spanned {
+                    token: Token::Char(value),
+                    line,
+                });
+                i = next;
+                continue;
+            }
             c if c.is_ascii_digit() => {
                 let start = i;
                 while i < chars.len() && chars[i].is_ascii_digit() {
@@ -284,10 +295,25 @@ fn read_string(chars: &[char], start: usize, line: u32) -> Result<(Vec<Part>, us
                         i = end;
                     }
                     Some('{') => {
-                        return Err(ParseError {
-                            line,
-                            message: "`${...}` string templates are not supported yet".to_owned(),
-                        });
+                        let name_start = name_start + 1;
+                        let mut end = name_start;
+                        while end < chars.len()
+                            && (chars[end].is_alphanumeric() || chars[end] == '_')
+                        {
+                            end += 1;
+                        }
+                        if end == name_start || chars.get(end) != Some(&'}') {
+                            return Err(ParseError {
+                                line,
+                                message: "`${...}` string templates are not supported yet"
+                                    .to_owned(),
+                            });
+                        }
+                        if !text.is_empty() {
+                            parts.push(Part::Text(std::mem::take(&mut text)));
+                        }
+                        parts.push(Part::Name(chars[name_start..end].iter().collect()));
+                        i = end + 1;
                     }
                     _ => {
                         text.push('$');
@@ -297,9 +323,16 @@ fn read_string(chars: &[char], start: usize, line: u32) -> Result<(Vec<Part>, us
             }
             Some('\\') => {
                 let escaped = chars.get(i + 1).copied();
+                if escaped == Some('u') {
+                    let value = read_unicode_escape(chars, i, line)?;
+                    text.push(value);
+                    i += 6;
+                    continue;
+                }
                 let value = match escaped {
                     Some('n') => '\n',
                     Some('t') => '\t',
+                    Some('r') => '\r',
                     Some('"') => '"',
                     Some('\\') => '\\',
                     Some('$') => '$',
@@ -322,6 +355,52 @@ fn read_string(chars: &[char], start: usize, line: u32) -> Result<(Vec<Part>, us
             }
         }
     }
+}
+
+/// The character of a char literal that starts at `start`, the quote. Returns it with the index
+/// after the closing quote.
+fn read_char(chars: &[char], start: usize, line: u32) -> Result<(char, usize), ParseError> {
+    let malformed = || ParseError {
+        line,
+        message: "malformed character literal".to_owned(),
+    };
+    let (value, next) = match chars.get(start + 1).copied() {
+        Some('\\') => match chars.get(start + 2).copied() {
+            Some('u') => (read_unicode_escape(chars, start + 1, line)?, start + 8),
+            Some('n') => ('\n', start + 4),
+            Some('t') => ('\t', start + 4),
+            Some('r') => ('\r', start + 4),
+            Some('\'') => ('\'', start + 4),
+            Some('"') => ('"', start + 4),
+            Some('\\') => ('\\', start + 4),
+            Some('$') => ('$', start + 4),
+            _ => return Err(malformed()),
+        },
+        Some(c) if c != '\'' && c != '\n' => (c, start + 3),
+        _ => return Err(malformed()),
+    };
+    if chars.get(next - 1) == Some(&'\'') {
+        Ok((value, next))
+    } else {
+        Err(malformed())
+    }
+}
+
+/// The character of a `\uXXXX` escape that starts at `start`, the backslash.
+fn read_unicode_escape(chars: &[char], start: usize, line: u32) -> Result<char, ParseError> {
+    let digits: String = chars
+        .get(start + 2..start + 6)
+        .unwrap_or(&[])
+        .iter()
+        .collect();
+    u32::from_str_radix(&digits, 16)
+        .ok()
+        .and_then(char::from_u32)
+        .filter(|_| digits.len() == 4)
+        .ok_or_else(|| ParseError {
+            line,
+            message: "malformed unicode escape".to_owned(),
+        })
 }
 
 #[cfg(test)]
@@ -363,8 +442,21 @@ mod tests {
 
     #[test]
     fn rejects_braced_templates() {
-        let error = tokenize("\"${x}\"").unwrap_err();
+        let error = tokenize("\"${x + 1}\"").unwrap_err();
         assert_eq!(error.line, 1);
+    }
+
+    #[test]
+    fn splits_braced_name_templates() {
+        let tokens = tokenize("\"hi ${name}!\"").unwrap();
+        assert_eq!(
+            tokens[0].token,
+            Token::Str(vec![
+                Part::Text("hi ".to_owned()),
+                Part::Name("name".to_owned()),
+                Part::Text("!".to_owned()),
+            ])
+        );
     }
 
     #[test]
@@ -374,5 +466,21 @@ mod tests {
         assert_eq!(kinds[0], Token::Return);
         assert_eq!(kinds[2], Token::Plus);
         assert_eq!(kinds[3], Token::Int(41));
+    }
+
+    #[test]
+    fn tokenizes_char_literals_and_unicode_escapes() {
+        let tokens = tokenize("'a' '\\n' '\\'' '\\u0041'").unwrap();
+        let kinds: Vec<Token> = tokens.into_iter().map(|t| t.token).collect();
+        assert_eq!(kinds[0], Token::Char('a'));
+        assert_eq!(kinds[1], Token::Char('\n'));
+        assert_eq!(kinds[2], Token::Char('\''));
+        assert_eq!(kinds[3], Token::Char('A'));
+    }
+
+    #[test]
+    fn rejects_malformed_char_literals() {
+        assert!(tokenize("'ab'").is_err());
+        assert!(tokenize("''").is_err());
     }
 }

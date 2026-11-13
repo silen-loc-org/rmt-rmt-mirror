@@ -207,6 +207,8 @@ pub enum Expr {
     Int(i32),
     /// A `Boolean` literal, `true` or `false`.
     Bool(bool),
+    /// A `Char` literal.
+    Char(char),
     /// A reference to a parameter of the enclosing function.
     Name(String),
     /// The `null` literal.
