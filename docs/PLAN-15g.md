@@ -83,6 +83,30 @@ corpus is still byte-identical.
 | 15g6 | Hill-climb: rmt compiles the module; every differing class file is diffed (`javap -c -p -v`), the cause gets a fixture, the fix lands, `classes` rises. Files are taken in order of fewest features | `classes 528/528` |
 | 15g7 | Gate: `scripts/oracle.sh tests/projects/http4k-core` is identical, and `mise run corpus` runs it | step 15 done; step 16 can start |
 
+### 15g4 split (written when 15g3 was done)
+
+Measured facts that decide the shape of the back end:
+
+- kotlinc writes classes with ASM (IntelliJ `asm-all` 9.6.1, the ow2 ASM 9.6 code) using
+  `ClassWriter.COMPUTE_FRAMES | COMPUTE_MAXS` and a `getCommonSuperClass` that always answers
+  `java/lang/Object` (`compiler/backend/src/org/jetbrains/kotlin/codegen/ClassBuilderFactories.java`,
+  `BinaryClassWriter`). Stack map frames and max stack/locals are therefore ASM's data-flow
+  results over the final bytecode, not something the code generator decides.
+- Code is generated into ASM tree nodes (`MethodNode`) first: the inliner and the bytecode
+  optimisation passes work on them, then the node is replayed into the `ClassWriter`. The constant
+  pool order is the order of those visits.
+- Stdlib inline functions (35 distinct ones in `core`) are inlined from their class-file bytecode,
+  read with ASM `ClassReader`.
+
+| Sub-step | Work | Exit |
+| --- | --- | --- |
+| 15g4a | `kt_asm`: a port of ASM 9.6's writer side (`ByteVector`, `SymbolTable`, `Label`, `Frame`, `MethodWriter` with `COMPUTE_FRAMES` and `getCommonSuperClass` = `Object`, `ClassWriter`, `FieldWriter`, `AnnotationWriter`), its tree model (`ClassNode`, `MethodNode`, instruction list) and `ClassReader` into the tree | round trip: each of kotlinc's 528 `core` class files read into the tree and written back with frames and maxs recomputed; `asm round trip N/528` code, frames and maxs identical |
+| 15g4b | `kt_backend` skeleton on the typed tree: the module's bodies kept by the checker, file facades with top-level functions, the expression codegen of `ExpressionCodegen.kt` for the constructs of fixtures 1 to 11, written through `kt_asm`; `rmt -Xrmt-new-backend` and a corpus count for it | `new backend fixtures N/82` rising |
+| 15g4c | The rest of the fixture features in the new back end (classes, data classes, objects, companions, enums, sealed classes, lambdas, inline functions, defaults, `vararg`) and metadata through the existing writer; then the CLI switches to the new pipeline and `kt_syntax`/`kt_codegen` are removed | `new backend fixtures 82/82`, corpus green on the new pipeline |
+| 15g4d | The JVM lowerings `core` needs, in upstream order, each with a fixture: property accessors and fields, constructors and `init`, `$default` for members and constructors, interface `DefaultImpls`, `invokedynamic` lambdas and references, anonymous objects and `$N` names, `when` over enums with `$WhenMappings`, `try`/`finally`, string templates, intrinsics | each fixture identical |
+| 15g4e | The inliner: user and stdlib inline functions from bytecode (`$i$f$`/`$i$a$` markers, `$$inlined$` regeneration, SMAP in `SourceDebugExtension`), `reified` | inline fixtures identical; the 35 stdlib functions used by `core` covered |
+| 15g4f | The bytecode passes kotlinc runs on method nodes, as the hill-climb shows them needed | measured per pass |
+
 Rows for these phases replace the earlier 15g1 to 15g7 split in `docs/ROADMAP.md`. Narrow phases
 add their open items as new rows, as the working rules require.
 
