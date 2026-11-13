@@ -32,6 +32,8 @@ pub struct Class {
     pub name: String,
     /// Declared with `interface`: its member functions are abstract, unless they have a body.
     pub interface: bool,
+    /// Declared `abstract`: not instantiable, with members that may have no body.
+    pub abstract_class: bool,
     /// Declared with `object`: a class with one instance, which is `INSTANCE`.
     pub object: bool,
     /// The entries of an `enum class`, in order. `None` for other classes.

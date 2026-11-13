@@ -431,6 +431,8 @@ struct ClassSignature {
     enum_entries: Option<Vec<String>>,
     /// Declared with `interface`: abstract, without a constructor.
     interface: bool,
+    /// Declared `abstract`: not instantiable, with a public constructor.
+    abstract_class: bool,
     /// Index in `Context::files` of the file that declares the class.
     file: usize,
     open: bool,
@@ -790,6 +792,7 @@ pub fn compile(
             object: class.object,
             enum_entries: class.enum_entries.clone(),
             interface: class.interface,
+            abstract_class: class.abstract_class,
             file: *file_index,
             open: class.open,
             data: class.data,
@@ -931,7 +934,10 @@ fn superclasses(declarations: &[(usize, &Class)]) -> Result<Vec<Option<usize>>, 
                 if superclass == index {
                     return Err(unsupported(call.line, "a class that extends itself"));
                 }
-                if !declarations[superclass].1.open && !declarations[superclass].1.sealed {
+                if !declarations[superclass].1.open
+                    && !declarations[superclass].1.sealed
+                    && !declarations[superclass].1.abstract_class
+                {
                     return Err(unsupported(
                         call.line,
                         format!("extending the final class `{}`", call.name),
@@ -984,6 +990,12 @@ fn check_member(
             "private or internal member functions",
         ));
     }
+    if function.abstract_member && !(class.interface || class.abstract_class) {
+        return Err(unsupported(
+            function.line,
+            "abstract member of a class that is not abstract",
+        ));
+    }
     if function.overrides
         && !class
             .superclass
@@ -1027,7 +1039,7 @@ fn lower_class(context: &Context, index: usize, class: &Class, source_file: &str
         });
     let access = if class_signature.interface {
         ACC_PUBLIC | ACC_INTERFACE | ACC_ABSTRACT
-    } else if class_signature.sealed {
+    } else if class_signature.sealed || class_signature.abstract_class {
         ACC_PUBLIC | ACC_SUPER | ACC_ABSTRACT
     } else if class_signature.open {
         ACC_PUBLIC | ACC_SUPER
@@ -1144,6 +1156,7 @@ fn lower_class(context: &Context, index: usize, class: &Class, source_file: &str
         (_, _, _, _, _) if class_signature.interface => {
             DEFAULT_FLAGS + INTERFACE_KIND + ABSTRACT_MODALITY
         }
+        (_, _, _, _, _) if class_signature.abstract_class => DEFAULT_FLAGS + ABSTRACT_MODALITY,
         (true, _, _, _, _) => DEFAULT_FLAGS + SEALED_MODALITY,
         (false, true, _, _, _) => DEFAULT_FLAGS + DATA_CLASS,
         (false, false, true, _, _) => DEFAULT_FLAGS + OPEN_MODALITY,

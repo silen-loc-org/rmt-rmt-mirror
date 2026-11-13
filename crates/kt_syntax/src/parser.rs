@@ -10,7 +10,7 @@ pub fn parse(source: &str) -> Result<File, ParseError> {
         tokens: tokenize(source)?,
         position: 0,
         uses_it: false,
-        in_interface: false,
+        members_may_be_abstract: false,
     };
     let mut package = String::new();
     if parser.is_word("package") {
@@ -42,7 +42,7 @@ pub fn parse(source: &str) -> Result<File, ParseError> {
             if modifiers.visibility != Visibility::Public {
                 return Err(parser.error("visibility of classes is not supported yet".to_owned()));
             }
-            parser.in_interface = interface;
+            parser.members_may_be_abstract = interface || modifiers.is_abstract;
             let mut class = parser.class(
                 modifiers.open,
                 modifiers.data,
@@ -50,10 +50,14 @@ pub fn parse(source: &str) -> Result<File, ParseError> {
                 object,
                 enum_declaration,
             )?;
-            parser.in_interface = false;
+            parser.members_may_be_abstract = false;
             class.interface = interface;
+            class.abstract_class = modifiers.is_abstract;
             classes.push(class);
         } else {
+            if modifiers.is_abstract {
+                return Err(parser.error("abstract functions outside a class".to_owned()));
+            }
             functions.push(parser.function(modifiers)?);
         }
     }
@@ -93,8 +97,8 @@ struct Parser {
     position: usize,
     /// Whether the lambda being parsed refers to `it`, which makes it a lambda with one parameter.
     uses_it: bool,
-    /// Whether the class being parsed is an interface, whose members may have no body.
-    in_interface: bool,
+    /// Whether the class being parsed is an interface or abstract, whose members may have no body.
+    members_may_be_abstract: bool,
 }
 
 /// The modifiers in front of a class or function. `open` and `override` are not keywords: they are
@@ -106,6 +110,7 @@ struct Modifiers {
     data: bool,
     inline: bool,
     sealed: bool,
+    is_abstract: bool,
     visibility: Visibility,
 }
 
@@ -213,6 +218,7 @@ impl Parser {
                             | "data"
                             | "inline"
                             | "sealed"
+                            | "abstract"
                             | "private"
                             | "internal"
                             | "public"
@@ -234,6 +240,7 @@ impl Parser {
                 "open" => modifiers.open = true,
                 "data" => modifiers.data = true,
                 "sealed" => modifiers.sealed = true,
+                "abstract" => modifiers.is_abstract = true,
                 "inline" => modifiers.inline = true,
                 "private" => modifiers.visibility = Visibility::Private,
                 "internal" => modifiers.visibility = Visibility::Internal,
@@ -303,6 +310,7 @@ impl Parser {
             return Ok(Class {
                 name,
                 interface: false,
+                abstract_class: false,
                 object,
                 enum_entries: enum_declaration.then(Vec::new),
                 open,
@@ -346,6 +354,7 @@ impl Parser {
         Ok(Class {
             name,
             interface: false,
+            abstract_class: false,
             object,
             enum_entries,
             open,
@@ -495,7 +504,9 @@ impl Parser {
                 end_line: line,
             });
         }
-        if self.in_interface && self.peek().token != Token::LBrace {
+        if (self.members_may_be_abstract || modifiers.is_abstract)
+            && self.peek().token != Token::LBrace
+        {
             return Ok(Function {
                 name,
                 type_params,
