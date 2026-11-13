@@ -1,7 +1,7 @@
 use crate::ParseError;
 use crate::ast::{
-    BinaryOp, Call, Class, CompareOp, Condition, Expr, File, Function, Import, Parameter, Part,
-    Statement, SuperCall, When, WhenBranch,
+    BinaryOp, Call, Class, CompareOp, Comparison, Condition, Expr, File, Function, Import,
+    Parameter, Part, Statement, SuperCall, When, WhenBranch,
 };
 use crate::lexer::{Spanned, Token, tokenize};
 
@@ -586,9 +586,45 @@ impl Parser {
         })
     }
 
-    /// `( left <comparison> right )`.
+    /// `( condition )`, the condition of an `if` or `while`.
     fn parenthesized_condition(&mut self) -> Result<Condition, ParseError> {
         self.expect(Token::LParen, "`(`")?;
+        let condition = self.or_condition()?;
+        self.expect(Token::RParen, "`)`")?;
+        Ok(condition)
+    }
+
+    /// `||` of `&&` terms, the lowest precedence of conditions.
+    fn or_condition(&mut self) -> Result<Condition, ParseError> {
+        let mut left = self.and_condition()?;
+        while self.peek().token == Token::OrOr {
+            self.advance();
+            let right = self.and_condition()?;
+            left = Condition::Or(Box::new(left), Box::new(right));
+        }
+        Ok(left)
+    }
+
+    fn and_condition(&mut self) -> Result<Condition, ParseError> {
+        let mut left = self.unary_condition()?;
+        while self.peek().token == Token::AndAnd {
+            self.advance();
+            let right = self.unary_condition()?;
+            left = Condition::And(Box::new(left), Box::new(right));
+        }
+        Ok(left)
+    }
+
+    fn unary_condition(&mut self) -> Result<Condition, ParseError> {
+        if self.peek().token == Token::Bang {
+            self.advance();
+            return Ok(Condition::Not(Box::new(self.unary_condition()?)));
+        }
+        self.comparison()
+    }
+
+    /// `left <comparison> right`, or a `Boolean` value on its own.
+    fn comparison(&mut self) -> Result<Condition, ParseError> {
         let line = self.peek().line;
         let left = self.expression()?;
         let op = match self.peek().token {
@@ -598,17 +634,16 @@ impl Parser {
             Token::Le => CompareOp::Le,
             Token::Gt => CompareOp::Gt,
             Token::Ge => CompareOp::Ge,
-            _ => return Err(self.error("expected a comparison".to_owned())),
+            _ => return Ok(Condition::Truth { value: left, line }),
         };
         self.advance();
         let right = self.expression()?;
-        self.expect(Token::RParen, "`)`")?;
-        Ok(Condition {
+        Ok(Condition::Compare(Comparison {
             op,
             left,
             right,
             line,
-        })
+        }))
     }
 
     /// `left ?: right`, the lowest precedence of the expression grammar.
@@ -719,6 +754,10 @@ impl Parser {
             Token::Null => {
                 self.advance();
                 Ok(Expr::Null)
+            }
+            Token::Ident(name) if name == "true" || name == "false" => {
+                self.advance();
+                Ok(Expr::Bool(name == "true"))
             }
             Token::When => Ok(Expr::When(Box::new(self.when_expression()?))),
             Token::Str(parts) => {
@@ -861,8 +900,8 @@ fn string_expr(parts: Vec<Part>) -> Expr {
 #[cfg(test)]
 mod tests {
     use super::parse;
-    use crate::ast::{BinaryOp, Call, CompareOp, Part, Statement};
-    use crate::{Expr, ParseError};
+    use crate::ast::{BinaryOp, Call, CompareOp, Comparison, Part, Statement};
+    use crate::{Condition, Expr, ParseError};
 
     fn only_statement(source: &str) -> Statement {
         parse(source).unwrap().functions.remove(0).body.remove(0)
@@ -941,7 +980,13 @@ mod tests {
         else {
             panic!("expected an if statement");
         };
-        assert_eq!(condition.op, CompareOp::Ge);
+        assert!(matches!(
+            condition,
+            Condition::Compare(Comparison {
+                op: CompareOp::Ge,
+                ..
+            })
+        ));
         assert_eq!(then_body.len(), 1);
         assert_eq!(else_body.map(|body| body.len()), Some(1));
     }

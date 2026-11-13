@@ -19,8 +19,8 @@ use kt_metadata::{
     encode_class, encode_file_facade, serialize_module,
 };
 use kt_syntax::{
-    BinaryOp, Call, Class, CompareOp, Condition, Expr, File, Function, Import, Parameter, Part,
-    Statement, SuperCall, When, WhenBranch,
+    BinaryOp, Call, Class, CompareOp, Comparison, Condition, Expr, File, Function, Import,
+    Parameter, Part, Statement, SuperCall, When, WhenBranch,
 };
 
 const ACC_PUBLIC: u16 = 0x0001;
@@ -2243,15 +2243,31 @@ fn check_condition(
     scope: &Scope,
     condition: &Condition,
 ) -> Result<(), CodegenError> {
-    let left = check_value(context, scope, &condition.left, condition.line)?;
-    let right = check_value(context, scope, &condition.right, condition.line)?;
-    if left == Ty::Int && right == Ty::Int {
-        Ok(())
-    } else {
-        Err(unsupported(
-            condition.line,
-            "comparison of values other than Int",
-        ))
+    match condition {
+        Condition::Compare(comparison) => {
+            let left = check_value(context, scope, &comparison.left, comparison.line)?;
+            let right = check_value(context, scope, &comparison.right, comparison.line)?;
+            if left == Ty::Int && right == Ty::Int {
+                Ok(())
+            } else {
+                Err(unsupported(
+                    comparison.line,
+                    "comparison of values other than Int",
+                ))
+            }
+        }
+        Condition::Truth { value, line } => {
+            if check_value(context, scope, value, *line)? == Ty::Boolean {
+                Ok(())
+            } else {
+                Err(unsupported(*line, "a condition that is not Boolean"))
+            }
+        }
+        Condition::Not(inner) => check_condition(context, scope, inner),
+        Condition::And(left, right) | Condition::Or(left, right) => {
+            check_condition(context, scope, left)?;
+            check_condition(context, scope, right)
+        }
     }
 }
 
@@ -2479,6 +2495,7 @@ fn check_value(
         Expr::Is { line, .. } => Err(unsupported(*line, "an `is` check outside a `when` branch")),
         Expr::String(_) => Ok(Ty::String),
         Expr::Int(_) => Ok(Ty::Int),
+        Expr::Bool(_) => Ok(Ty::Boolean),
         Expr::Null => Ok(Ty::NullableString),
         Expr::Template(parts) => {
             for part in parts {
@@ -3760,7 +3777,8 @@ fn lower_if(
 }
 
 /// Jumps to `target` when `condition` is false. A comparison with zero tests the other operand alone,
-/// with an `if<cond>`, as kotlinc emits it.
+/// with an `if<cond>`, as kotlinc emits it. `&&` and `||` jump as kotlinc does: `a && b` jumps on the
+/// first false operand, `a || b` skips to the body on the first true one.
 fn jump_unless(
     method: &mut MethodWriter<'_>,
     context: &Context,
@@ -3768,13 +3786,85 @@ fn jump_unless(
     condition: &Condition,
     target: Label,
 ) {
-    let compare = int_compare(condition.op).negate();
-    if condition.right == Expr::Int(0) {
-        push_value(method, context, scope, &condition.left);
+    match condition {
+        Condition::Compare(comparison) => {
+            jump_compare(
+                method,
+                context,
+                scope,
+                comparison,
+                int_compare(comparison.op).negate(),
+                target,
+            );
+        }
+        Condition::Truth { value, .. } => {
+            push_value(method, context, scope, value);
+            method.jump_if_zero(IntCompare::Eq, target);
+        }
+        Condition::Not(inner) => jump_if(method, context, scope, inner, target),
+        Condition::And(left, right) => {
+            jump_unless(method, context, scope, left, target);
+            jump_unless(method, context, scope, right, target);
+        }
+        Condition::Or(left, right) => {
+            let body = method.new_label();
+            jump_if(method, context, scope, left, body);
+            jump_unless(method, context, scope, right, target);
+            method.place(body);
+        }
+    }
+}
+
+/// Jumps to `target` when `condition` is true; the mirror of `jump_unless`.
+fn jump_if(
+    method: &mut MethodWriter<'_>,
+    context: &Context,
+    scope: &Scope,
+    condition: &Condition,
+    target: Label,
+) {
+    match condition {
+        Condition::Compare(comparison) => {
+            jump_compare(
+                method,
+                context,
+                scope,
+                comparison,
+                int_compare(comparison.op),
+                target,
+            );
+        }
+        Condition::Truth { value, .. } => {
+            push_value(method, context, scope, value);
+            method.jump_if_zero(IntCompare::Ne, target);
+        }
+        Condition::Not(inner) => jump_unless(method, context, scope, inner, target),
+        Condition::Or(left, right) => {
+            jump_if(method, context, scope, left, target);
+            jump_if(method, context, scope, right, target);
+        }
+        Condition::And(left, right) => {
+            let skip = method.new_label();
+            jump_unless(method, context, scope, left, skip);
+            jump_if(method, context, scope, right, target);
+            method.place(skip);
+        }
+    }
+}
+
+fn jump_compare(
+    method: &mut MethodWriter<'_>,
+    context: &Context,
+    scope: &Scope,
+    comparison: &Comparison,
+    compare: IntCompare,
+    target: Label,
+) {
+    push_value(method, context, scope, &comparison.left);
+    if comparison.right == Expr::Int(0) {
         method.jump_if_zero(compare, target);
     } else {
-        push_value(method, context, scope, &condition.left);
-        push_value(method, context, scope, &condition.right);
+        push_value(method, context, scope, &comparison.right);
         method.jump_if_int(compare, target);
     }
 }
@@ -3851,6 +3941,10 @@ fn push_value(method: &mut MethodWriter<'_>, context: &Context, scope: &Scope, v
         Expr::Int(number) => {
             method.push_int(*number);
             Ty::Int
+        }
+        Expr::Bool(value) => {
+            method.push_int(i32::from(*value));
+            Ty::Boolean
         }
         Expr::Null => {
             method.push_null();

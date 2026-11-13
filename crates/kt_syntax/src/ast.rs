@@ -153,9 +153,24 @@ pub struct WhenBranch {
     pub line: u32,
 }
 
-/// A comparison of two `Int` values, used as an `if` condition.
+/// A condition of an `if` or `while`: comparisons of `Int` values and `Boolean` values, combined
+/// with `!`, `&&` and `||`.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Condition {
+pub enum Condition {
+    Compare(Comparison),
+    /// A `Boolean` value, such as a parameter or `true`.
+    Truth {
+        value: Expr,
+        line: u32,
+    },
+    Not(Box<Condition>),
+    And(Box<Condition>, Box<Condition>),
+    Or(Box<Condition>, Box<Condition>),
+}
+
+/// A comparison of two `Int` values.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Comparison {
     pub op: CompareOp,
     pub left: Expr,
     pub right: Expr,
@@ -180,6 +195,8 @@ pub enum Expr {
     Template(Vec<Part>),
     /// An integer literal.
     Int(i32),
+    /// A `Boolean` literal, `true` or `false`.
+    Bool(bool),
     /// A reference to a parameter of the enclosing function.
     Name(String),
     /// The `null` literal.

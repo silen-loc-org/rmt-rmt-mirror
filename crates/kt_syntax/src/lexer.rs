@@ -26,6 +26,10 @@ pub(crate) enum Token {
     Dot,
     Elvis,
     BangBang,
+    /// A prefix `!`, the negation of a `Boolean` condition.
+    Bang,
+    AndAnd,
+    OrOr,
     EqEq,
     NotEq,
     Lt,
@@ -124,6 +128,23 @@ pub(crate) fn tokenize(source: &str) -> Result<Vec<Spanned>, ParseError> {
             '!' if chars.get(i + 1) == Some(&'=') => {
                 tokens.push(Spanned {
                     token: Token::NotEq,
+                    line,
+                });
+                i += 2;
+                continue;
+            }
+            '!' => Token::Bang,
+            '&' if chars.get(i + 1) == Some(&'&') => {
+                tokens.push(Spanned {
+                    token: Token::AndAnd,
+                    line,
+                });
+                i += 2;
+                continue;
+            }
+            '|' if chars.get(i + 1) == Some(&'|') => {
+                tokens.push(Spanned {
+                    token: Token::OrOr,
                     line,
                 });
                 i += 2;
