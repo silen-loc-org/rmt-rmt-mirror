@@ -14,10 +14,12 @@ use kt_classfile::{
 };
 use kt_library::{Jdk, Library};
 use kt_metadata::{
-    ConstructorSignature, DATA_CLASS, DEFAULT_FLAGS, FUNCTION_FLAG_INLINE, FunctionSignature,
-    LibraryType, METADATA_VERSION, OPEN_MODALITY, OPERATOR_FUNCTION, PARAMETER_DECLARES_DEFAULT,
-    PROTECTED_VISIBILITY, PropertySignature, RETURN_VALUE_STATUS, SEALED_MODALITY,
-    SYNTHESIZED_MEMBER, ValueParameter, encode_class, encode_file_facade, serialize_module,
+    ABSTRACT_MODALITY, ConstructorSignature, DATA_CLASS, DEFAULT_FLAGS, ENUM_HAS_ENTRIES,
+    ENUM_KIND, FUNCTION_FLAG_INLINE, FunctionSignature, INTERFACE_JVM_FLAGS, INTERFACE_KIND,
+    LibraryType, METADATA_VERSION, OBJECT_KIND, OPEN_MODALITY, OPERATOR_FUNCTION,
+    PARAMETER_DECLARES_DEFAULT, PRIVATE_VISIBILITY, PROTECTED_VISIBILITY, PropertySignature,
+    RETURN_VALUE_STATUS, SEALED_MODALITY, SYNTHESIZED_MEMBER, ValueParameter, encode_class,
+    encode_file_facade, serialize_module,
 };
 use kt_syntax::{
     BinaryOp, Call, Class, CompareOp, Comparison, Condition, Expr, File, Function, Import,
@@ -31,6 +33,7 @@ const ACC_FINAL: u16 = 0x0010;
 const ACC_SUPER: u16 = 0x0020;
 const ACC_SYNTHETIC: u16 = 0x1000;
 const ACC_ABSTRACT: u16 = 0x0400;
+const ACC_INTERFACE: u16 = 0x0200;
 const DEFAULT_CONSTRUCTOR_MARKER: &str = "kotlin/jvm/internal/DefaultConstructorMarker";
 const SEALED_CONSTRUCTOR_DESCRIPTOR: &str = "(Lkotlin/jvm/internal/DefaultConstructorMarker;)V";
 
@@ -65,6 +68,9 @@ const DEFAULT_IMPORTS: &[&str] = &[
     "kotlin/text",
 ];
 const STRING_DESCRIPTOR: &str = "Ljava/lang/String;";
+/// The descriptor of the constructor of an enum class: the name and the ordinal, which `Enum` takes.
+const ENUM_CONSTRUCTOR_DESCRIPTOR: &str = "(Ljava/lang/String;I)V";
+const ACC_ENUM: u16 = 0x4000;
 const FUNCTION0_CLASS: &str = "kotlin/jvm/functions/Function0";
 const FUNCTION0_DESCRIPTOR: &str = "Lkotlin/jvm/functions/Function0;";
 const FUNCTION0_SIGNATURE: &str = "Lkotlin/jvm/functions/Function0<Lkotlin/Unit;>;";
@@ -417,6 +423,12 @@ fn check_data_class(class: &Class, classes: &[&'static ClassType]) -> Result<(),
 /// A class: its primary constructor, its properties and its member functions.
 struct ClassSignature {
     name: String,
+    /// Declared with `object`: a class with one instance, read from its `INSTANCE` field.
+    object: bool,
+    /// The entries of an `enum class`, in order. `None` for other classes.
+    enum_entries: Option<Vec<String>>,
+    /// Declared with `interface`: abstract, without a constructor.
+    interface: bool,
     /// Index in `Context::files` of the file that declares the class.
     file: usize,
     open: bool,
@@ -450,6 +462,8 @@ struct Signature {
     inline: bool,
     /// Declared `private` or `internal`. A private top-level function is a private static method.
     visibility: Visibility,
+    /// A member of an interface without a body, which is abstract.
+    abstract_member: bool,
     /// Generated for a data class. Its code comes from `lower_data_members`, and its metadata from
     /// `data_metadata`, so it is not lowered or described as a declared member.
     synthetic: bool,
@@ -756,6 +770,9 @@ pub fn compile(
         }
         classes.push(ClassSignature {
             name: class.name.clone(),
+            object: class.object,
+            enum_entries: class.enum_entries.clone(),
+            interface: class.interface,
             file: *file_index,
             open: class.open,
             data: class.data,
@@ -968,6 +985,9 @@ fn check_member(
         .iter()
         .find(|signature| signature.name == function.name)
         .expect("every member has a signature");
+    if function.abstract_member {
+        return Ok(());
+    }
     let mut scope = Scope::member(class_index, class, &parameters_of(signature));
     check_statements(context, &mut scope, signature, &function.body)?;
     if signature.return_type != Ty::Unit && !always_returns(&function.body) {
@@ -988,16 +1008,38 @@ fn lower_class(context: &Context, index: usize, class: &Class, source_file: &str
         .map_or("java/lang/Object", |superclass| {
             context.classes[superclass].name.as_str()
         });
-    let access = if class_signature.sealed {
+    let access = if class_signature.interface {
+        ACC_PUBLIC | ACC_INTERFACE | ACC_ABSTRACT
+    } else if class_signature.sealed {
         ACC_PUBLIC | ACC_SUPER | ACC_ABSTRACT
     } else if class_signature.open {
         ACC_PUBLIC | ACC_SUPER
     } else {
         ACC_PUBLIC | ACC_FINAL | ACC_SUPER
     };
-    let mut writer = ClassWriter::new(access, &class.name, super_name, JAVA_8_MAJOR_VERSION);
+    let (access, super_name) = if class.enum_entries.is_some() {
+        (
+            ACC_PUBLIC | ACC_FINAL | ACC_SUPER | ACC_ENUM,
+            "java/lang/Enum",
+        )
+    } else {
+        (access, super_name)
+    };
+    let mut writer = if class.enum_entries.is_some() {
+        ClassWriter::with_signature(
+            access,
+            &class.name,
+            super_name,
+            JAVA_8_MAJOR_VERSION,
+            &format!("Ljava/lang/Enum<L{};>;", class.name),
+        )
+    } else {
+        ClassWriter::new(access, &class.name, super_name, JAVA_8_MAJOR_VERSION)
+    };
 
-    lower_constructor(&mut writer, context, index, class, &descriptor_of_this);
+    if !class_signature.interface {
+        lower_constructor(&mut writer, context, index, class, &descriptor_of_this);
+    }
     for property in &class_signature.properties {
         lower_getter(&mut writer, &class.name, property, &descriptor_of_this);
     }
@@ -1008,6 +1050,10 @@ fn lower_class(context: &Context, index: usize, class: &Class, source_file: &str
             .iter()
             .find(|signature| signature.name == function.name)
             .expect("every member has a signature");
+        if function.abstract_member {
+            lower_abstract_member(&mut writer, signature);
+            continue;
+        }
         lower_member(
             &mut writer,
             context,
@@ -1018,18 +1064,36 @@ fn lower_class(context: &Context, index: usize, class: &Class, source_file: &str
         );
     }
 
+    if let Some(entries) = &class_signature.enum_entries {
+        lower_enum_members(
+            &mut writer,
+            &class.name,
+            entries,
+            class.line,
+            &descriptor_of_this,
+        );
+    }
     if class_signature.sealed {
         lower_sealed_constructor(&mut writer, &class.name, &descriptor_of_this);
     }
-    let constructor_metadata = ConstructorSignature {
+    if class_signature.object {
+        lower_object_instance(&mut writer, &class.name, &descriptor_of_this);
+    }
+    let constructor_metadata = (!class_signature.interface).then(|| ConstructorSignature {
         parameters: value_parameters(&class_signature.constructor),
-        descriptor: function_descriptor(&class_signature.constructor.parameters, Ty::Unit),
+        descriptor: if class_signature.enum_entries.is_some() {
+            ENUM_CONSTRUCTOR_DESCRIPTOR.to_owned()
+        } else {
+            function_descriptor(&class_signature.constructor.parameters, Ty::Unit)
+        },
         flags: if class_signature.sealed {
             PROTECTED_VISIBILITY
+        } else if class_signature.object || class_signature.enum_entries.is_some() {
+            PRIVATE_VISIBILITY
         } else {
             DEFAULT_FLAGS
         },
-    };
+    });
     let properties: Vec<PropertySignature> = class_signature
         .properties
         .iter()
@@ -1057,17 +1121,28 @@ fn lower_class(context: &Context, index: usize, class: &Class, source_file: &str
         class_signature.sealed,
         class_signature.data,
         class_signature.open,
+        class_signature.object,
+        class_signature.enum_entries.is_some(),
     ) {
-        (true, _, _) => DEFAULT_FLAGS + SEALED_MODALITY,
-        (false, true, _) => DEFAULT_FLAGS + DATA_CLASS,
-        (false, false, true) => DEFAULT_FLAGS + OPEN_MODALITY,
-        (false, false, false) => DEFAULT_FLAGS,
+        (_, _, _, _, _) if class_signature.interface => {
+            DEFAULT_FLAGS + INTERFACE_KIND + ABSTRACT_MODALITY
+        }
+        (true, _, _, _, _) => DEFAULT_FLAGS + SEALED_MODALITY,
+        (false, true, _, _, _) => DEFAULT_FLAGS + DATA_CLASS,
+        (false, false, true, _, _) => DEFAULT_FLAGS + OPEN_MODALITY,
+        (false, false, false, true, _) => DEFAULT_FLAGS + OBJECT_KIND,
+        (false, false, false, false, true) => DEFAULT_FLAGS + ENUM_KIND + ENUM_HAS_ENTRIES,
+        (false, false, false, false, false) => DEFAULT_FLAGS,
     };
-    let supertype = class_signature
-        .superclass
-        .map_or("kotlin/Any", |superclass| {
-            context.classes[superclass].name.as_str()
-        });
+    let supertype = if class_signature.enum_entries.is_some() {
+        "kotlin/Enum"
+    } else {
+        class_signature
+            .superclass
+            .map_or("kotlin/Any", |superclass| {
+                context.classes[superclass].name.as_str()
+            })
+    };
     let sealed_subclasses: Vec<String> = if class_signature.sealed {
         context
             .classes
@@ -1078,15 +1153,27 @@ fn lower_class(context: &Context, index: usize, class: &Class, source_file: &str
     } else {
         Vec::new()
     };
+    let supertype_arguments: Vec<String> = if class_signature.enum_entries.is_some() {
+        vec![class.name.clone()]
+    } else {
+        Vec::new()
+    };
     let (d1, d2) = encode_class(
         &class.name,
         class_flags,
         supertype,
-        &constructor_metadata,
+        &supertype_arguments,
+        constructor_metadata.as_ref(),
         &properties,
         &signatures,
         &sealed_subclasses,
+        class_signature.enum_entries.as_deref().unwrap_or(&[]),
         context.module.as_deref(),
+        if class_signature.interface {
+            INTERFACE_JVM_FLAGS
+        } else {
+            0
+        },
     );
     writer.visit_annotation(
         "Lkotlin/Metadata;",
@@ -1114,11 +1201,15 @@ fn lower_constructor(
     class: &Class,
     descriptor_of_this: &str,
 ) {
+    if class.enum_entries.is_some() {
+        lower_enum_constructor(writer, class, descriptor_of_this);
+        return;
+    }
     let class_signature = &context.classes[index];
     let constructor = &class_signature.constructor;
     let parameters = parameters_of(constructor);
     let descriptor = function_descriptor(&constructor.parameters, Ty::Unit);
-    let access = if class_signature.sealed {
+    let access = if class_signature.sealed || class_signature.object {
         ACC_PRIVATE
     } else {
         ACC_PUBLIC
@@ -1544,6 +1635,7 @@ fn data_signatures(
             synthetic: true,
             inline: false,
             visibility: Visibility::Public,
+            abstract_member: false,
             parameter_names: Vec::new(),
             parameters: Vec::new(),
             return_type: property.ty,
@@ -1556,6 +1648,7 @@ fn data_signatures(
         synthetic: true,
         inline: false,
         visibility: Visibility::Public,
+        abstract_member: false,
         parameter_names: Vec::new(),
         parameters: Vec::new(),
         return_type: Ty::Int,
@@ -1567,6 +1660,7 @@ fn data_signatures(
         synthetic: true,
         inline: false,
         visibility: Visibility::Public,
+        abstract_member: false,
         parameter_names: Vec::new(),
         parameters: Vec::new(),
         return_type: Ty::String,
@@ -1665,6 +1759,198 @@ fn data_metadata(class_signature: &ClassSignature) -> Vec<FunctionSignature> {
 
 /// The synthetic constructor that a sealed class adds for its subclasses, which call it with a null
 /// marker because the constructor of the sealed class is private.
+/// The constructor of an `enum class`: private, with the name and the ordinal that `Enum` takes.
+/// kotlinc gives it the generic signature `()V`, which leaves the two synthetic parameters out.
+fn lower_enum_constructor(writer: &mut ClassWriter, class: &Class, descriptor_of_this: &str) {
+    let mut method = writer.method(ACC_PRIVATE, "<init>", ENUM_CONSTRUCTOR_DESCRIPTOR);
+    method.set_entry_locals(vec![
+        VerificationType::Object(class.name.clone()),
+        VerificationType::Object(STRING_CLASS.to_owned()),
+        VerificationType::Integer,
+    ]);
+    method.signature("()V");
+    method.line(class.line);
+    method.load_reference(0);
+    method.load_reference(1);
+    method.load_int(2);
+    method.invoke_special("java/lang/Enum", "<init>", ENUM_CONSTRUCTOR_DESCRIPTOR);
+    method.return_void();
+    method.set_max_locals(3);
+    method.local_variable("this", descriptor_of_this, 0);
+    method.local_variable("$enum$name", STRING_DESCRIPTOR, 1);
+    method.local_variable("$enum$ordinal", "I", 2);
+    let finished = method.finish();
+    writer.add_method(finished);
+}
+
+/// A member of an interface without a body: public and abstract, with the nullability annotations
+/// of its signature but no code, parameter checks or local variables.
+fn lower_abstract_member(writer: &mut ClassWriter, signature: &Signature) {
+    let descriptor = function_descriptor(&signature.parameters, signature.return_type);
+    let mut method = writer.method(ACC_PUBLIC | ACC_ABSTRACT, &signature.name, &descriptor);
+    if matches!(
+        signature.return_type,
+        Ty::String | Ty::StringList | Ty::IntList
+    ) {
+        method.method_annotation(NOT_NULL_ANNOTATION);
+    }
+    method.reserve_parameters(signature.parameters.len());
+    for (index, ty) in signature.parameters.iter().enumerate() {
+        match ty {
+            Ty::String
+            | Ty::Function0
+            | Ty::Function1Int
+            | Ty::StringList
+            | Ty::IntList
+            | Ty::Class(_) => method.parameter_annotation(index, NOT_NULL_ANNOTATION),
+            Ty::NullableString => method.parameter_annotation(index, NULLABLE_ANNOTATION),
+            _ => {}
+        }
+    }
+    let finished = method.finish();
+    writer.add_method(finished);
+}
+
+/// The members kotlinc generates for an `enum class`, in its order: `values`, `valueOf`,
+/// `getEntries`, the private `$values` that builds the array, and the static initializer that
+/// creates the entries. The fields follow the initializer: the entries, `$VALUES` and `$ENTRIES`.
+fn lower_enum_members(
+    writer: &mut ClassWriter,
+    class_name: &str,
+    entries: &[String],
+    line: u32,
+    descriptor_of_this: &str,
+) {
+    let array = format!("[L{class_name};");
+    let entries_descriptor = "Lkotlin/enums/EnumEntries;";
+
+    let mut values = writer.method(ACC_PUBLIC | ACC_STATIC, "values", &format!("(){array}"));
+    values.get_static(class_name, "$VALUES", &array);
+    values.invoke_virtual("java/lang/Object", "clone", "()Ljava/lang/Object;");
+    values.check_cast(&array);
+    values.return_reference();
+    values.set_max_locals(0);
+    let finished = values.finish();
+    writer.add_method(finished);
+
+    let mut value_of = writer.method(
+        ACC_PUBLIC | ACC_STATIC,
+        "valueOf",
+        &format!("({STRING_DESCRIPTOR}){descriptor_of_this}"),
+    );
+    value_of.set_entry_locals(vec![VerificationType::Object(STRING_CLASS.to_owned())]);
+    value_of.ldc_class(class_name);
+    value_of.load_reference(0);
+    value_of.invoke_static(
+        "java/lang/Enum",
+        "valueOf",
+        "(Ljava/lang/Class;Ljava/lang/String;)Ljava/lang/Enum;",
+    );
+    value_of.check_cast(class_name);
+    value_of.return_reference();
+    value_of.set_max_locals(1);
+    value_of.local_variable("value", STRING_DESCRIPTOR, 0);
+    let finished = value_of.finish();
+    writer.add_method(finished);
+
+    let mut get_entries = writer.method(
+        ACC_PUBLIC | ACC_STATIC,
+        "getEntries",
+        &format!("(){entries_descriptor}"),
+    );
+    get_entries.signature(&format!("()Lkotlin/enums/EnumEntries<L{class_name};>;"));
+    get_entries.method_annotation(NOT_NULL_ANNOTATION);
+    get_entries.get_static(class_name, "$ENTRIES", entries_descriptor);
+    get_entries.return_reference();
+    get_entries.set_max_locals(0);
+    let finished = get_entries.finish();
+    writer.add_method(finished);
+
+    let mut build = writer.method(
+        ACC_PRIVATE | ACC_STATIC | ACC_FINAL | ACC_SYNTHETIC,
+        "$values",
+        &format!("(){array}"),
+    );
+    build.push_int(i32::try_from(entries.len()).expect("too many entries"));
+    build.new_reference_array(class_name);
+    build.store_reference(0, &array);
+    for (index, entry) in entries.iter().enumerate() {
+        build.load_reference(0);
+        build.push_int(i32::try_from(index).expect("too many entries"));
+        build.get_static(class_name, entry, descriptor_of_this);
+        build.store_reference_element();
+    }
+    build.load_reference(0);
+    build.return_reference();
+    build.set_max_locals(1);
+    let finished = build.finish();
+    writer.add_method(finished);
+
+    let mut initializer = writer.method(ACC_STATIC, "<clinit>", "()V");
+    initializer.line(line);
+    for (index, entry) in entries.iter().enumerate() {
+        initializer.new_object(class_name);
+        initializer.dup();
+        initializer.ldc_string(entry);
+        initializer.push_int(i32::try_from(index).expect("too many entries"));
+        initializer.invoke_special(class_name, "<init>", ENUM_CONSTRUCTOR_DESCRIPTOR);
+        initializer.put_static(class_name, entry, descriptor_of_this);
+    }
+    initializer.invoke_static(class_name, "$values", &format!("(){array}"));
+    initializer.put_static(class_name, "$VALUES", &array);
+    initializer.get_static(class_name, "$VALUES", &array);
+    initializer.check_cast("[Ljava/lang/Enum;");
+    initializer.invoke_static(
+        "kotlin/enums/EnumEntriesKt",
+        "enumEntries",
+        "([Ljava/lang/Enum;)Lkotlin/enums/EnumEntries;",
+    );
+    initializer.put_static(class_name, "$ENTRIES", entries_descriptor);
+    initializer.return_void();
+    let finished = initializer.finish();
+    writer.add_method(finished);
+
+    for entry in entries {
+        writer.add_field(
+            ACC_PUBLIC | ACC_STATIC | ACC_FINAL | ACC_ENUM,
+            entry,
+            descriptor_of_this,
+            &[],
+        );
+    }
+    writer.add_field(
+        ACC_PRIVATE | ACC_STATIC | ACC_FINAL | ACC_SYNTHETIC,
+        "$VALUES",
+        &array,
+        &[],
+    );
+    writer.add_field(
+        ACC_PRIVATE | ACC_STATIC | ACC_FINAL | ACC_SYNTHETIC,
+        "$ENTRIES",
+        entries_descriptor,
+        &[],
+    );
+}
+
+/// The singleton of an `object`: its public `INSTANCE` field, set by the static initializer, which
+/// creates the one instance. kotlinc writes no line numbers or locals for it.
+fn lower_object_instance(writer: &mut ClassWriter, class_name: &str, descriptor_of_this: &str) {
+    let mut method = writer.method(ACC_STATIC, "<clinit>", "()V");
+    method.new_object(class_name);
+    method.dup();
+    method.invoke_special(class_name, "<init>", "()V");
+    method.put_static(class_name, "INSTANCE", descriptor_of_this);
+    method.return_void();
+    let finished = method.finish();
+    writer.add_method(finished);
+    writer.add_field(
+        ACC_PUBLIC | ACC_STATIC | ACC_FINAL,
+        "INSTANCE",
+        descriptor_of_this,
+        &["Lorg/jetbrains/annotations/NotNull;"],
+    );
+}
+
 fn lower_sealed_constructor(writer: &mut ClassWriter, class_name: &str, descriptor_of_this: &str) {
     let mut method = writer.method(
         ACC_PUBLIC | ACC_SYNTHETIC,
@@ -1904,6 +2190,7 @@ fn signature_of(
         synthetic: false,
         inline: function.inline,
         visibility: function.visibility,
+        abstract_member: function.abstract_member,
         parameter_names,
         parameters,
         return_type,
@@ -1933,6 +2220,7 @@ fn constructor_signature(
         synthetic: false,
         inline: false,
         visibility: Visibility::Public,
+        abstract_member: false,
         parameter_names: class.parameters.iter().map(|p| p.name.clone()).collect(),
         parameters,
         return_type: Ty::Unit,
@@ -1991,7 +2279,13 @@ fn metadata_signature(signature: &Signature) -> FunctionSignature {
                 .iter()
                 .any(|ty| matches!(ty, Ty::Function0 | Ty::Function1Int)),
         flags: visibility_flags(signature.visibility)
-            + if signature.open { OPEN_MODALITY } else { 0 }
+            + if signature.abstract_member {
+                ABSTRACT_MODALITY
+            } else if signature.open {
+                OPEN_MODALITY
+            } else {
+                0
+            }
             + if signature.inline {
                 FUNCTION_FLAG_INLINE as i32
             } else {
@@ -2398,14 +2692,12 @@ fn check_println(
             | Ty::Char
             | Ty::StringList
             | Ty::IntList
+            | Ty::Class(_)
             | Ty::Generic(_)
             | Ty::Erased => Ok(()),
-            Ty::Unit
-            | Ty::CharSequence
-            | Ty::Class(_)
-            | Ty::Function0
-            | Ty::Function1Int
-            | Ty::ObjectArray => Err(unsupported(line, "printing a value of this type")),
+            Ty::Unit | Ty::CharSequence | Ty::Function0 | Ty::Function1Int | Ty::ObjectArray => {
+                Err(unsupported(line, "printing a value of this type"))
+            }
         },
         _ => Err(unsupported(line, "println with other than one argument")),
     }
@@ -2539,6 +2831,7 @@ fn unit_signature() -> Signature {
         open: false,
         inline: false,
         visibility: Visibility::Public,
+        abstract_member: false,
         synthetic: false,
         parameter_names: Vec::new(),
         parameters: Vec::new(),
@@ -2578,6 +2871,7 @@ fn check_lambda(
             synthetic: false,
             inline: false,
             visibility: Visibility::Public,
+            abstract_member: false,
             parameter_names: Vec::new(),
             parameters: Vec::new(),
             return_type: Ty::Unit,
@@ -2685,7 +2979,11 @@ fn check_value(
             if let Some(function) = inline_function_of(context, scope, receiver, name, args) {
                 return check_inline(context, scope, function, &args[0], *line);
             }
-            let Ty::Class(class_type) = check_value(context, scope, receiver, *line)? else {
+            let receiver_ty = match object_receiver(context, scope, receiver) {
+                Some(index) => Ty::Class(context.classes[index].ty),
+                None => check_value(context, scope, receiver, *line)?,
+            };
+            let Ty::Class(class_type) = receiver_ty else {
                 let call = resolve_library_call(
                     context,
                     scope,
@@ -2841,6 +3139,15 @@ fn check_value(
         Expr::When(when) => {
             let mut local = scope.clone();
             check_when(context, &mut local, None, when, true)
+        }
+        Expr::Property {
+            receiver,
+            name,
+            line,
+        } if enum_entry_of(context, scope, receiver, name).is_some() => {
+            let index =
+                enum_entry_of(context, scope, receiver, name).expect("checked by the guard");
+            Ok(Ty::Class(context.classes[index].ty))
         }
         Expr::Property {
             receiver,
@@ -4197,9 +4504,18 @@ fn push_value(method: &mut MethodWriter<'_>, context: &Context, scope: &Scope, v
             name,
             args,
             line,
-        } => match check_value(context, scope, receiver, *line).expect("checked before lowering") {
+        } => match object_receiver(context, scope, receiver).map_or_else(
+            || check_value(context, scope, receiver, *line).expect("checked before lowering"),
+            |index| Ty::Class(context.classes[index].ty),
+        ) {
             Ty::Class(class_type) => {
-                push_receiver(method, context, scope, receiver);
+                match object_receiver(context, scope, receiver) {
+                    Some(index) => {
+                        let class = &context.classes[index];
+                        method.get_static(&class.name, "INSTANCE", &format!("L{};", class.name));
+                    }
+                    None => push_receiver(method, context, scope, receiver),
+                }
                 let class = &context.classes[class_type.index];
                 let method_signature =
                     find_method(context, class_type.index, name).expect("checked before lowering");
@@ -4222,6 +4538,15 @@ fn push_value(method: &mut MethodWriter<'_>, context: &Context, scope: &Scope, v
         Expr::When(when) => {
             let mut local = scope.clone();
             lower_when(method, context, &mut local, when, true)
+        }
+        Expr::Property { receiver, name, .. }
+            if enum_entry_of(context, scope, receiver, name).is_some() =>
+        {
+            let index =
+                enum_entry_of(context, scope, receiver, name).expect("checked by the guard");
+            let class = &context.classes[index];
+            method.get_static(&class.name, name, &format!("L{};", class.name));
+            Ty::Class(class.ty)
         }
         Expr::Property {
             receiver,
@@ -5065,6 +5390,41 @@ fn unsupported(line: u32, what: impl Into<String>) -> CodegenError {
         line,
         message: format!("{} is not supported yet", what.into()),
     }
+}
+
+/// The enum class whose entry `name` a receiver names, such as `Color` in `Color.RED`: a name that
+/// no local or parameter binds, and that is an `enum class` declared in the file with that entry.
+fn enum_entry_of(context: &Context, scope: &Scope, receiver: &Expr, name: &str) -> Option<usize> {
+    let Expr::Name(class_name) = receiver else {
+        return None;
+    };
+    if scope.resolve(class_name).is_some() {
+        return None;
+    }
+    context.classes.iter().position(|class| {
+        class.file == scope.file
+            && class
+                .enum_entries
+                .as_ref()
+                .is_some_and(|entries| entries.iter().any(|entry| entry == name))
+            && class.name.rsplit('/').next() == Some(class_name.as_str())
+    })
+}
+
+/// The object that a receiver names, such as `Greeter` in `Greeter.greet()`: a name that no local or
+/// parameter binds, and that is an `object` declared in the file. Its index in `Context::classes`.
+fn object_receiver(context: &Context, scope: &Scope, receiver: &Expr) -> Option<usize> {
+    let Expr::Name(name) = receiver else {
+        return None;
+    };
+    if scope.resolve(name).is_some() {
+        return None;
+    }
+    context.classes.iter().position(|class| {
+        class.object
+            && class.file == scope.file
+            && class.name.rsplit('/').next() == Some(name.as_str())
+    })
 }
 
 /// The descriptor of `Iterable.all`, the inline library function that kotlinc expands in place.

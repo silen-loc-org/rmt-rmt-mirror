@@ -1,5 +1,8 @@
 use crate::bit_encoding::encode_bytes;
-use crate::package::{DECLARES_DEFAULT_VALUE, DEFAULT_FLAGS, FunctionSignature, ValueParameter};
+use crate::package::{
+    DECLARES_DEFAULT_VALUE, DEFAULT_FLAGS, FIELD_ARGUMENT_TYPE, FIELD_TYPE_ARGUMENT,
+    FunctionSignature, ValueParameter,
+};
 use crate::proto::Message;
 use crate::string_table::StringTable;
 
@@ -14,6 +17,9 @@ const FIELD_CLASS_PROPERTY: u32 = 10;
 const FIELD_CONSTRUCTOR_FLAGS: u32 = 1;
 const FIELD_CONSTRUCTOR_VALUE_PARAMETER: u32 = 2;
 const FIELD_CLASS_SEALED_SUBCLASS: u32 = 16;
+const FIELD_CLASS_ENUM_ENTRY: u32 = 13;
+const FIELD_CLASS_JVM_FLAGS: u32 = 104;
+const FIELD_ENUM_ENTRY_NAME: u32 = 1;
 const FIELD_CONSTRUCTOR_SIGNATURE: u32 = 100;
 /// The module name, written only when it is not the default `main`.
 const FIELD_MODULE_NAME: u32 = 101;
@@ -38,6 +44,28 @@ const FIELD_VALUE_PARAMETER_TYPE: u32 = 3;
 pub const SEALED_MODALITY: i32 = 3 << 4;
 /// The visibility of a protected constructor, which a sealed class's constructor is in the metadata.
 pub const PROTECTED_VISIBILITY: i32 = 2 << 1;
+
+/// The visibility of a private constructor, which an `object` has.
+pub const PRIVATE_VISIBILITY: i32 = 1 << 1;
+
+/// The class kind of an `object`, in the flags of its class.
+pub const OBJECT_KIND: i32 = 5 << 6;
+
+/// The class kind of an `enum class`, in the flags of its class.
+pub const ENUM_KIND: i32 = 2 << 6;
+
+/// The class kind of an interface, in the flags of its class.
+pub const INTERFACE_KIND: i32 = 1 << 6;
+
+/// The JVM class flags of an interface without default bodies, which kotlinc writes as the class's
+/// `jvm_class_flags` extension: compiled in JVM default mode, and in compatibility mode.
+pub const INTERFACE_JVM_FLAGS: i32 = 3;
+
+/// The abstract modality, in the flags of a class or of an abstract function.
+pub const ABSTRACT_MODALITY: i32 = 2 << 4;
+
+/// The flag of an enum class that lists its entries, which kotlinc sets with the enum kind.
+pub const ENUM_HAS_ENTRIES: i32 = 1 << 15;
 
 /// The primary constructor of a class: its value parameters and its JVM descriptor.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -69,11 +97,14 @@ pub fn encode_class(
     internal_name: &str,
     class_flags: i32,
     superclass: &str,
-    constructor: &ConstructorSignature,
+    superclass_arguments: &[String],
+    constructor: Option<&ConstructorSignature>,
     properties: &[PropertySignature],
     functions: &[FunctionSignature],
     sealed_subclasses: &[String],
+    enum_entries: &[String],
     module_name: Option<&str>,
+    jvm_class_flags: i32,
 ) -> (Vec<String>, Vec<String>) {
     let mut strings = StringTable::default();
     let mut class = Message::new();
@@ -82,19 +113,29 @@ pub fn encode_class(
     }
     class.int32(FIELD_CLASS_FQ_NAME, strings.class_name_index(internal_name));
     let mut supertype = Message::new();
+    for argument in superclass_arguments {
+        let mut argument_type = Message::new();
+        argument_type.int32(FIELD_TYPE_CLASS_NAME, strings.class_name_index(argument));
+        let mut type_argument = Message::new();
+        type_argument.message(FIELD_ARGUMENT_TYPE, argument_type);
+        supertype.message(FIELD_TYPE_ARGUMENT, type_argument);
+    }
     supertype.int32(FIELD_TYPE_CLASS_NAME, strings.class_name_index(superclass));
     class.message(FIELD_CLASS_SUPERTYPE, supertype);
 
-    let mut constructor_message = Message::new();
-    if constructor.flags != DEFAULT_FLAGS {
-        constructor_message.int32(FIELD_CONSTRUCTOR_FLAGS, constructor.flags);
-    }
-    for parameter in &constructor.parameters {
-        let value = value_parameter(&mut strings, parameter);
-        constructor_message.message(FIELD_CONSTRUCTOR_VALUE_PARAMETER, value);
-    }
-    let signature = method_signature(&mut strings, "<init>", &constructor.descriptor);
-    constructor_message.message(FIELD_CONSTRUCTOR_SIGNATURE, signature);
+    let constructor_message = constructor.map(|constructor| {
+        let mut message = Message::new();
+        if constructor.flags != DEFAULT_FLAGS {
+            message.int32(FIELD_CONSTRUCTOR_FLAGS, constructor.flags);
+        }
+        for parameter in &constructor.parameters {
+            let value = value_parameter(&mut strings, parameter);
+            message.message(FIELD_CONSTRUCTOR_VALUE_PARAMETER, value);
+        }
+        let signature = method_signature(&mut strings, "<init>", &constructor.descriptor);
+        message.message(FIELD_CONSTRUCTOR_SIGNATURE, signature);
+        message
+    });
 
     let mut property_messages = Vec::with_capacity(properties.len());
     for property in properties {
@@ -138,12 +179,19 @@ pub fn encode_class(
         function_messages.push(message);
     }
 
-    class.message(FIELD_CLASS_CONSTRUCTOR, constructor_message);
+    if let Some(message) = constructor_message {
+        class.message(FIELD_CLASS_CONSTRUCTOR, message);
+    }
     for message in function_messages {
         class.message(FIELD_CLASS_FUNCTION, message);
     }
     for message in property_messages {
         class.message(FIELD_CLASS_PROPERTY, message);
+    }
+    for entry in enum_entries {
+        let mut message = Message::new();
+        message.int32(FIELD_ENUM_ENTRY_NAME, strings.string_index(entry));
+        class.message(FIELD_CLASS_ENUM_ENTRY, message);
     }
     if !sealed_subclasses.is_empty() {
         let indices: Vec<i32> = sealed_subclasses
@@ -154,6 +202,9 @@ pub fn encode_class(
     }
     if let Some(module) = module_name {
         class.int32(FIELD_MODULE_NAME, strings.string_index(module));
+    }
+    if jvm_class_flags != 0 {
+        class.int32(FIELD_CLASS_JVM_FLAGS, jvm_class_flags);
     }
     let mut data = strings.serialize_records();
     data.extend(class.into_bytes());

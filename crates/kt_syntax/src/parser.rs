@@ -10,6 +10,7 @@ pub fn parse(source: &str) -> Result<File, ParseError> {
         tokens: tokenize(source)?,
         position: 0,
         uses_it: false,
+        in_interface: false,
     };
     let mut package = String::new();
     if parser.is_word("package") {
@@ -25,11 +26,28 @@ pub fn parse(source: &str) -> Result<File, ParseError> {
             continue;
         }
         let modifiers = parser.modifiers()?;
-        if parser.peek().token == Token::Class {
+        let object = parser.is_word("object") && matches!(parser.peek_next(), Token::Ident(_));
+        let interface =
+            parser.is_word("interface") && matches!(parser.peek_next(), Token::Ident(_));
+        let enum_declaration = parser.is_word("enum") && *parser.peek_next() == Token::Class;
+        if enum_declaration {
+            parser.advance();
+        }
+        if parser.peek().token == Token::Class || object || interface {
             if modifiers.visibility != Visibility::Public {
                 return Err(parser.error("visibility of classes is not supported yet".to_owned()));
             }
-            classes.push(parser.class(modifiers.open, modifiers.data, modifiers.sealed)?);
+            parser.in_interface = interface;
+            let mut class = parser.class(
+                modifiers.open,
+                modifiers.data,
+                modifiers.sealed,
+                object,
+                enum_declaration,
+            )?;
+            parser.in_interface = false;
+            class.interface = interface;
+            classes.push(class);
         } else {
             functions.push(parser.function(modifiers)?);
         }
@@ -47,6 +65,8 @@ struct Parser {
     position: usize,
     /// Whether the lambda being parsed refers to `it`, which makes it a lambda with one parameter.
     uses_it: bool,
+    /// Whether the class being parsed is an interface, whose members may have no body.
+    in_interface: bool,
 }
 
 /// The modifiers in front of a class or function. `open` and `override` are not keywords: they are
@@ -213,7 +233,14 @@ impl Parser {
         Ok(())
     }
 
-    fn class(&mut self, open: bool, data: bool, sealed: bool) -> Result<Class, ParseError> {
+    fn class(
+        &mut self,
+        open: bool,
+        data: bool,
+        sealed: bool,
+        object: bool,
+        enum_declaration: bool,
+    ) -> Result<Class, ParseError> {
         let start = self.advance();
         let name = self.identifier("class name")?;
         let parameters = if self.peek().token == Token::LParen {
@@ -235,6 +262,9 @@ impl Parser {
         if self.peek().token != Token::LBrace {
             return Ok(Class {
                 name,
+                interface: false,
+                object,
+                enum_entries: enum_declaration.then(Vec::new),
                 open,
                 data,
                 sealed,
@@ -246,6 +276,21 @@ impl Parser {
             });
         }
         self.expect(Token::LBrace, "`{`")?;
+        let mut enum_entries = enum_declaration.then(Vec::new);
+        if let Some(entries) = enum_entries.as_mut() {
+            while let Token::Ident(entry) = self.peek().token.clone() {
+                self.advance();
+                entries.push(entry);
+                if self.peek().token == Token::Comma {
+                    self.advance();
+                } else {
+                    break;
+                }
+            }
+            if self.peek().token == Token::Semicolon {
+                self.advance();
+            }
+        }
         let mut methods = Vec::new();
         while self.peek().token != Token::RBrace {
             if self.at_end() {
@@ -260,6 +305,9 @@ impl Parser {
         let end = self.advance();
         Ok(Class {
             name,
+            interface: false,
+            object,
+            enum_entries,
             open,
             data,
             sealed,
@@ -393,6 +441,7 @@ impl Parser {
                 overrides: modifiers.overrides,
                 inline: modifiers.inline,
                 visibility: modifiers.visibility,
+                abstract_member: false,
                 parameters,
                 return_type,
                 body: vec![Statement::Return {
@@ -404,6 +453,22 @@ impl Parser {
                 end_line: line,
             });
         }
+        if self.in_interface && self.peek().token != Token::LBrace {
+            return Ok(Function {
+                name,
+                type_params,
+                open: modifiers.open,
+                overrides: modifiers.overrides,
+                inline: modifiers.inline,
+                visibility: modifiers.visibility,
+                abstract_member: true,
+                parameters,
+                return_type,
+                body: Vec::new(),
+                line: start.line,
+                end_line: self.last_line(),
+            });
+        }
         let (body, end_line) = self.block()?;
         Ok(Function {
             name,
@@ -412,6 +477,7 @@ impl Parser {
             overrides: modifiers.overrides,
             inline: modifiers.inline,
             visibility: modifiers.visibility,
+            abstract_member: false,
             parameters,
             return_type,
             body,

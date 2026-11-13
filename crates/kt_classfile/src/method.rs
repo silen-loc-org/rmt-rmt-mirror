@@ -32,6 +32,7 @@ const ARETURN: u8 = 0xb0;
 const RETURN: u8 = 0xb1;
 const GETSTATIC: u8 = 0xb2;
 const PUTFIELD: u8 = 0xb5;
+const PUTSTATIC: u8 = 0xb3;
 const GETFIELD: u8 = 0xb4;
 const NOP: u8 = 0x00;
 const INVOKEVIRTUAL: u8 = 0xb6;
@@ -258,6 +259,19 @@ impl<'a> MethodWriter<'a> {
         self.entry_locals = locals;
     }
 
+    /// Loads the `Class` constant of `class`, such as `Color` for `Color::class`.
+    pub fn ldc_class(&mut self, class: &str) {
+        let index = self.pool.class(class);
+        match u8::try_from(index) {
+            Ok(small) => self.emit(&[LDC, small]),
+            Err(_) => {
+                let [high, low] = index.to_be_bytes();
+                self.emit(&[LDC_W, high, low]);
+            }
+        }
+        self.push(VerificationType::Object("java/lang/Class".to_owned()));
+    }
+
     pub fn ldc_string(&mut self, value: &str) {
         let index = self.pool.string(value);
         match u8::try_from(index) {
@@ -311,6 +325,12 @@ impl<'a> MethodWriter<'a> {
     }
 
     /// Pops the value and the object reference below it, and stores the value in the field.
+    pub fn put_static(&mut self, owner: &str, name: &str, descriptor: &str) {
+        let index = self.pool.field_ref(owner, name, descriptor);
+        self.emit_indexed(PUTSTATIC, index);
+        self.drop_values(1);
+    }
+
     pub fn put_field(&mut self, owner: &str, name: &str, descriptor: &str) {
         let index = self.pool.field_ref(owner, name, descriptor);
         self.emit_indexed(PUTFIELD, index);

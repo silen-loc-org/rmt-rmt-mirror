@@ -29,7 +29,7 @@ struct Annotation {
 }
 
 struct MethodNames {
-    code: u16,
+    code: Option<u16>,
     stack_map: Option<(u16, Vec<u8>)>,
     line_numbers: Option<u16>,
     local_variables: Option<u16>,
@@ -57,9 +57,32 @@ pub struct ClassWriter {
     invisible_annotations: Vec<Annotation>,
     source_file: Option<u16>,
     source_debug: Option<String>,
+    /// The generic signature of the class, which the `Signature` attribute holds.
+    class_signature: Option<u16>,
 }
 
 impl ClassWriter {
+    /// Declares the generic signature of the class, such as `Ljava/lang/Enum<LColor;>;`.
+    pub fn visit_signature(&mut self, value: &str) {
+        self.class_signature = Some(self.pool.utf8(value));
+    }
+
+    /// A class with a generic signature, which ASM numbers before the superclass.
+    pub fn with_signature(
+        access: u16,
+        name: &str,
+        super_name: &str,
+        major_version: u16,
+        signature: &str,
+    ) -> Self {
+        let mut writer = Self::new(access, name, "java/lang/Object", major_version);
+        writer.pool = ConstantPool::default();
+        writer.this_class = writer.pool.class(name);
+        writer.class_signature = Some(writer.pool.utf8(signature));
+        writer.super_class = writer.pool.class(super_name);
+        writer
+    }
+
     pub fn new(access: u16, name: &str, super_name: &str, major_version: u16) -> Self {
         let mut pool = ConstantPool::default();
         let this_class = pool.class(name);
@@ -76,6 +99,7 @@ impl ClassWriter {
             invisible_annotations: Vec::new(),
             source_file: None,
             source_debug: None,
+            class_signature: None,
         }
     }
 
@@ -150,7 +174,8 @@ impl ClassWriter {
         let mut method_names = Vec::with_capacity(self.methods.len());
         for method in &self.methods {
             let code = &method.code;
-            let code_name = self.pool.utf8("Code");
+            let code_name =
+                (method.access & ACC_ABSTRACT_METHOD == 0).then(|| self.pool.utf8("Code"));
             let stack_map = if code.frames.is_empty() {
                 None
             } else {
@@ -179,6 +204,7 @@ impl ClassWriter {
                 signature,
             });
         }
+        let class_signature_name = self.class_signature.map(|_| self.pool.utf8("Signature"));
         let source_name = self.source_file.map(|_| self.pool.utf8("SourceFile"));
         let debug_name = self
             .source_debug
@@ -209,12 +235,16 @@ impl ClassWriter {
             write_method(&mut out, method, names);
         }
 
-        let attribute_count = u16::from(source_name.is_some())
+        let attribute_count = u16::from(class_signature_name.is_some())
+            + u16::from(source_name.is_some())
             + u16::from(debug_name.is_some())
             + u16::from(annotations_name.is_some())
             + u16::from(invisible_name.is_some())
             + u16::from(bootstrap_name.is_some());
         push_u16(&mut out, attribute_count);
+        if let (Some(name), Some(index)) = (class_signature_name, self.class_signature) {
+            push_attribute(&mut out, name, &index.to_be_bytes());
+        }
         if let (Some(name), Some(file)) = (source_name, self.source_file) {
             push_attribute(&mut out, name, &file.to_be_bytes());
         }
@@ -268,6 +298,9 @@ fn write_field(out: &mut Vec<u8>, field: &Field, annotations_name: Option<u16>) 
     }
 }
 
+/// The `ACC_ABSTRACT` flag of a method, which has no code: no `Code` attribute.
+const ACC_ABSTRACT_METHOD: u16 = 0x0400;
+
 fn write_method(out: &mut Vec<u8>, method: &Method, names: &MethodNames) {
     push_u16(out, method.access);
     push_u16(out, method.name);
@@ -275,13 +308,16 @@ fn write_method(out: &mut Vec<u8>, method: &Method, names: &MethodNames) {
     let parameter_annotations = names.parameter_annotations.map(|name| (name, method));
     let annotations = names.annotations.map(|name| (name, method));
     let signature = names.signature.zip(method.signature);
-    let attribute_count = 1
+    let abstract_method = method.access & ACC_ABSTRACT_METHOD != 0;
+    let attribute_count = u16::from(!abstract_method)
         + u16::from(annotations.is_some())
         + u16::from(parameter_annotations.is_some())
         + u16::from(signature.is_some());
     push_u16(out, attribute_count);
-    let body = code_body(&method.code, names);
-    push_attribute(out, names.code, &body);
+    if let (Some(name), false) = (names.code, abstract_method) {
+        let body = code_body(&method.code, names);
+        push_attribute(out, name, &body);
+    }
     if let Some((name, index)) = signature {
         push_attribute(out, name, &index.to_be_bytes());
     }

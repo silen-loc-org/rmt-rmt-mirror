@@ -21,6 +21,12 @@ pub struct Import {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Class {
     pub name: String,
+    /// Declared with `interface`: its member functions are abstract, unless they have a body.
+    pub interface: bool,
+    /// Declared with `object`: a class with one instance, which is `INSTANCE`.
+    pub object: bool,
+    /// The entries of an `enum class`, in order. `None` for other classes.
+    pub enum_entries: Option<Vec<String>>,
     /// Declared with `open`, so that other classes may extend it.
     pub open: bool,
     /// Declared with `data`, which generates `componentN`, `copy`, `toString`, `hashCode` and
@@ -60,6 +66,8 @@ pub struct Function {
     pub inline: bool,
     /// Declared `private` or `internal`, or neither, which is public.
     pub visibility: Visibility,
+    /// A member of an interface without a body, which is abstract.
+    pub abstract_member: bool,
     pub parameters: Vec<Parameter>,
     pub return_type: Option<String>,
     pub body: Vec<Statement>,

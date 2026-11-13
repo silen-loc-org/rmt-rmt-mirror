@@ -8,7 +8,9 @@ mod string_table;
 
 pub use bit_encoding::encode_bytes;
 pub use class::{
-    ConstructorSignature, PROTECTED_VISIBILITY, PropertySignature, SEALED_MODALITY, encode_class,
+    ABSTRACT_MODALITY, ConstructorSignature, ENUM_HAS_ENTRIES, ENUM_KIND, INTERFACE_JVM_FLAGS,
+    INTERFACE_KIND, OBJECT_KIND, PRIVATE_VISIBILITY, PROTECTED_VISIBILITY, PropertySignature,
+    SEALED_MODALITY, encode_class,
 };
 pub use module::serialize_module;
 pub use package::{
