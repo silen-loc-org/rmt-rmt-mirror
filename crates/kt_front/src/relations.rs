@@ -1,0 +1,286 @@
+//! Relations between types: supertypes with substitution, subtyping, common supertypes.
+//!
+//! Kotlin: compiler/fir/... AbstractTypeChecker (core/compiler.common/src/org/jetbrains/kotlin/types/
+//! AbstractTypeChecker.kt) for subtyping, NewCommonSuperTypeCalculator.kt for common supertypes.
+//! Captured types and intersection types are not modelled; a common supertype of unrelated classes
+//! is their nearest shared superclass or `Any`.
+
+use std::collections::HashMap;
+
+use crate::names::ClassId;
+use crate::session::{Session, substitute};
+use crate::types::{Type, TypeArg, TypeParamId, Variance, kotlin};
+
+impl Session<'_> {
+    /// The direct supertypes of a type, with the class's type parameters replaced by the type's
+    /// arguments. For a type parameter, its bounds.
+    pub fn direct_supertypes(&self, ty: &Type) -> Result<Vec<Type>, String> {
+        match ty {
+            Type::Class { id, args, .. } => {
+                let Some(class) = self.class(id)? else {
+                    return Ok(Vec::new());
+                };
+                let map: HashMap<TypeParamId, TypeArg> = class
+                    .type_params
+                    .iter()
+                    .copied()
+                    .zip(args.iter().cloned())
+                    .collect();
+                Ok(class
+                    .supertypes
+                    .iter()
+                    .map(|s| substitute(s, &map))
+                    .collect())
+            }
+            Type::Param { id, .. } => Ok(self.type_param(*id).bounds.clone()),
+            Type::Flexible(lower, _) => self.direct_supertypes(lower),
+            Type::Error => Ok(Vec::new()),
+        }
+    }
+
+    /// The supertype of `ty` whose class is `target`, with arguments substituted; `None` if `ty`
+    /// is not a subtype of that class. Nullability is the one of `ty`.
+    pub fn supertype_of_class(&self, ty: &Type, target: &ClassId) -> Result<Option<Type>, String> {
+        let nullable = ty.is_marked_nullable();
+        let mut queue = vec![ty.clone().with_nullable(false)];
+        let mut seen = 0;
+        while let Some(current) = queue.pop() {
+            seen += 1;
+            if seen > 512 {
+                break;
+            }
+            if let Type::Class { id, .. } = &current
+                && id == target
+            {
+                return Ok(Some(current.with_nullable(nullable)));
+            }
+            if let Type::Flexible(lower, _) = &current {
+                queue.push(lower.as_ref().clone());
+                continue;
+            }
+            let mut supertypes = self.direct_supertypes(&current)?;
+            supertypes.reverse();
+            queue.extend(supertypes);
+        }
+        Ok(None)
+    }
+
+    /// Whether `sub` is a subtype of `sup`.
+    pub fn is_subtype(&self, sub: &Type, sup: &Type) -> Result<bool, String> {
+        match (sub, sup) {
+            (Type::Error, _) | (_, Type::Error) => Ok(true),
+            (_, Type::Flexible(lower, upper)) => {
+                // Anything between the bounds: it suffices to be below the upper bound.
+                let _ = lower;
+                self.is_subtype(sub, upper)
+            }
+            (Type::Flexible(lower, _), _) => self.is_subtype(lower, sup),
+            _ => {
+                if is_nothing(sub) {
+                    return Ok(!sub.is_marked_nullable()
+                        || sup.is_marked_nullable()
+                        || self.admits_null(sup)?);
+                }
+                if sub.is_marked_nullable()
+                    && !sup.is_marked_nullable()
+                    && !self.admits_null(sup)?
+                {
+                    return Ok(false);
+                }
+                let sub = sub.clone().with_nullable(false);
+                let sup_plain = sup.clone().with_nullable(false);
+                match (&sub, &sup_plain) {
+                    (Type::Param { id: a, .. }, Type::Param { id: b, .. }) if a == b => Ok(true),
+                    (_, Type::Param { .. }) => Ok(false),
+                    (_, Type::Class { id, args, .. }) => {
+                        if id == &kotlin("Any") {
+                            return Ok(true);
+                        }
+                        let Some(found) = self.supertype_of_class(&sub, id)? else {
+                            return Ok(false);
+                        };
+                        let Some(class) = self.class(id)? else {
+                            return Ok(true);
+                        };
+                        let found_args = found.args().to_vec();
+                        for (index, (have, want)) in found_args.iter().zip(args).enumerate() {
+                            let declared = class
+                                .type_params
+                                .get(index)
+                                .map(|p| self.type_param(*p).variance)
+                                .unwrap_or(Variance::Invariant);
+                            if !self.argument_fits(have, want, declared)? {
+                                return Ok(false);
+                            }
+                        }
+                        Ok(true)
+                    }
+                    _ => Ok(false),
+                }
+            }
+        }
+    }
+
+    /// Whether a type argument `have` is contained in `want` for a parameter of this variance.
+    fn argument_fits(
+        &self,
+        have: &TypeArg,
+        want: &TypeArg,
+        declared: Variance,
+    ) -> Result<bool, String> {
+        let (want_variance, want_type) = match want {
+            TypeArg::Star => return Ok(true),
+            TypeArg::Type(variance, ty) => (*variance, ty),
+        };
+        let (have_variance, have_type) = match have {
+            TypeArg::Star => return Ok(false),
+            TypeArg::Type(variance, ty) => (*variance, ty),
+        };
+        let effective = |use_site: Variance| match (declared, use_site) {
+            (Variance::Invariant, v) => v,
+            (v, _) => v,
+        };
+        match effective(want_variance) {
+            Variance::Out => {
+                if effective(have_variance) == Variance::In {
+                    return Ok(false);
+                }
+                self.is_subtype(have_type, want_type)
+            }
+            Variance::In => {
+                if effective(have_variance) == Variance::Out {
+                    return Ok(false);
+                }
+                self.is_subtype(want_type, have_type)
+            }
+            Variance::Invariant => {
+                if effective(have_variance) != Variance::Invariant {
+                    return Ok(false);
+                }
+                Ok(self.is_subtype(have_type, want_type)?
+                    && self.is_subtype(want_type, have_type)?)
+            }
+        }
+    }
+
+    /// Whether `null` is a value of the type: a nullable type, or a type parameter whose bound
+    /// admits `null` (which is not enough to pass a nullable value, but matters for `Nothing?`).
+    fn admits_null(&self, ty: &Type) -> Result<bool, String> {
+        Ok(match ty {
+            Type::Flexible(..) | Type::Error => true,
+            _ => ty.is_marked_nullable(),
+        })
+    }
+
+    /// The least common supertype of the types, as kotlinc infers it for branches of `if`, `when`
+    /// and `?:`, and for the lower bounds of a type variable.
+    pub fn common_supertype(&self, types: &[Type]) -> Result<Type, String> {
+        self.common_supertype_at(types, 0)
+    }
+
+    /// The common supertype at a depth of type arguments; past the limit, differing arguments
+    /// become `*` (NewCommonSuperTypeCalculator's depth limit), so recursive types terminate.
+    fn common_supertype_at(&self, types: &[Type], depth: usize) -> Result<Type, String> {
+        let candidates: Vec<&Type> = types
+            .iter()
+            .filter(|ty| !is_nothing(ty) && !matches!(ty, Type::Error))
+            .collect();
+        let nullable = types.iter().any(|ty| ty.is_marked_nullable());
+        let Some(first) = candidates.first() else {
+            return Ok(match types.iter().find(|ty| is_nothing(ty)) {
+                Some(nothing) if nullable => nothing.clone().with_nullable(true),
+                Some(nothing) => nothing.clone(),
+                None => Type::Error,
+            });
+        };
+        let plain: Vec<Type> = candidates
+            .iter()
+            .map(|ty| (*ty).clone().with_nullable(false))
+            .collect();
+        if plain.iter().all(|ty| ty == &plain[0]) {
+            let result = (*first).clone();
+            return Ok(if nullable {
+                result.with_nullable(true)
+            } else {
+                result
+            });
+        }
+        // A type that all others are subtypes of.
+        for candidate in &plain {
+            let mut all = true;
+            for other in &plain {
+                if !self.is_subtype(other, candidate)? {
+                    all = false;
+                    break;
+                }
+            }
+            if all {
+                return Ok(candidate.clone().with_nullable(nullable));
+            }
+        }
+        // The nearest supertype class of the first that the others are subtypes of.
+        let mut queue = vec![plain[0].clone()];
+        let mut index = 0;
+        while index < queue.len() && index < 256 {
+            let current = queue[index].clone();
+            index += 1;
+            if let Type::Class { id, .. } = &current {
+                let mut all = true;
+                let mut args: Vec<Vec<TypeArg>> = Vec::new();
+                for other in &plain[1..] {
+                    match self.supertype_of_class(other, id)? {
+                        Some(found) => args.push(found.args().to_vec()),
+                        None => {
+                            all = false;
+                            break;
+                        }
+                    }
+                }
+                if all {
+                    let mut merged = Vec::new();
+                    for (position, arg) in current.args().iter().enumerate() {
+                        if args.iter().all(|other| other.get(position) == Some(arg)) {
+                            merged.push(arg.clone());
+                        } else {
+                            let mut all_types = vec![];
+                            if let TypeArg::Type(_, ty) = arg {
+                                all_types.push(ty.clone());
+                            }
+                            for other in &args {
+                                if let Some(TypeArg::Type(_, ty)) = other.get(position) {
+                                    all_types.push(ty.clone());
+                                }
+                            }
+                            if depth >= COMMON_SUPERTYPE_DEPTH {
+                                merged.push(TypeArg::Star);
+                            } else {
+                                merged.push(TypeArg::Type(
+                                    Variance::Out,
+                                    self.common_supertype_at(&all_types, depth + 1)?,
+                                ));
+                            }
+                        }
+                    }
+                    let Type::Class { id, extension, .. } = current else {
+                        unreachable!()
+                    };
+                    return Ok(Type::Class {
+                        id,
+                        args: merged,
+                        nullable,
+                        extension,
+                    });
+                }
+            }
+            queue.extend(self.direct_supertypes(&current)?);
+        }
+        Ok(Type::any().with_nullable(nullable))
+    }
+}
+
+/// How deep type arguments of a common supertype are computed before they become `*`.
+const COMMON_SUPERTYPE_DEPTH: usize = 3;
+
+pub fn is_nothing(ty: &Type) -> bool {
+    matches!(ty, Type::Class { id, .. } if id.package == "kotlin" && id.relative == "Nothing")
+}

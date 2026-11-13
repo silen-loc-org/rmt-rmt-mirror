@@ -75,6 +75,7 @@ pub struct Session<'a> {
     aliases: RefCell<HashMap<AliasKey, Option<Rc<Alias>>>>,
     packages: RefCell<HashMap<String, Rc<PackageScope<'a>>>>,
     pub diagnostics: RefCell<Vec<Diagnostic>>,
+    inferred: RefCell<HashMap<usize, Type>>,
 }
 
 /// Type-parameter ids of a metadata declaration and its containers, by metadata id and by name.
@@ -95,6 +96,7 @@ impl<'a> Session<'a> {
             aliases: RefCell::new(HashMap::new()),
             packages: RefCell::new(HashMap::new()),
             diagnostics: RefCell::new(Vec::new()),
+            inferred: RefCell::new(HashMap::new()),
         }
     }
 
@@ -123,6 +125,37 @@ impl<'a> Session<'a> {
 
     fn set_bounds(&self, id: TypeParamId, bounds: Vec<Type>) {
         self.params.borrow_mut()[id.0 as usize].bounds = bounds;
+    }
+
+    /// A new type parameter with the name, variance and bounds of `data` (a type variable of
+    /// inference, or the copy of a parameter).
+    pub fn fresh_param(&self, data: &TypeParamData) -> TypeParamId {
+        let id = self.new_param(&data.name, data.variance, data.reified);
+        self.set_bounds(id, data.bounds.clone());
+        id
+    }
+
+    pub fn set_param_bounds(&self, id: TypeParamId, bounds: Vec<Type>) {
+        self.set_bounds(id, bounds);
+    }
+
+    /// A type inferred for a declaration without a written type (an expression body or an
+    /// initializer), keyed by the declaration's address.
+    pub fn inferred_type(&self, key: usize) -> Option<Type> {
+        self.inferred.borrow().get(&key).cloned()
+    }
+
+    pub fn set_inferred_type(&self, key: usize, ty: Type) {
+        self.inferred.borrow_mut().insert(key, ty);
+    }
+
+    /// Allocates the type parameters of a local declaration in a context.
+    pub fn declare_type_params(
+        &self,
+        parameters: &[TypeParameter],
+        context: &mut TypeContext,
+    ) -> Result<Vec<TypeParamId>, String> {
+        self.source_type_params(parameters, context)
     }
 
     // ---- written types ----
@@ -680,6 +713,19 @@ impl<'a> Session<'a> {
                 })
             })
             .collect();
+        let mut functions: Vec<Rc<FunctionSymbol<'a>>> = class
+            .functions
+            .iter()
+            .map(|f| Rc::new(self.meta_function(f, owner.clone(), &scope, origin)))
+            .collect();
+        let mut properties: Vec<Rc<PropertySymbol<'a>>> = class
+            .properties
+            .iter()
+            .map(|p| Rc::new(self.meta_property(p, owner.clone(), &scope, origin)))
+            .collect();
+        if kind == ClassKind::Enum {
+            self.add_enum_members(id, &owner, &mut functions, &mut properties, origin);
+        }
         ClassSymbol {
             id: id.clone(),
             kind,
@@ -699,19 +745,155 @@ impl<'a> Session<'a> {
             nested: class.nested_classes.clone(),
             enum_entries: class.enum_entries.clone(),
             constructors,
-            functions: class
-                .functions
-                .iter()
-                .map(|f| Rc::new(self.meta_function(f, owner.clone(), &scope, origin)))
-                .collect(),
-            properties: class
-                .properties
-                .iter()
-                .map(|p| Rc::new(self.meta_property(p, owner.clone(), &scope, origin)))
-                .collect(),
+            functions,
+            properties,
             origin,
             jvm_name: id.internal_name(),
         }
+    }
+
+    /// The members kotlinc generates for a data class: `componentN` for each property of the
+    /// primary constructor, and `copy` with those properties as defaulted parameters.
+    fn add_data_members(
+        &self,
+        owner: &Owner,
+        class_type: &Type,
+        properties: &[Rc<PropertySymbol<'a>>],
+        functions: &mut Vec<Rc<FunctionSymbol<'a>>>,
+        origin: Origin,
+    ) {
+        let constructor_properties: Vec<&Rc<PropertySymbol<'a>>> = properties
+            .iter()
+            .filter(|p| p.constructor_parameter.is_some())
+            .collect();
+        let synthesized = |name: String,
+                           params: Vec<ValueParam>,
+                           return_type: Type,
+                           operator: bool| FunctionSymbol {
+            name,
+            owner: owner.clone(),
+            type_params: Vec::new(),
+            receiver: None,
+            params,
+            return_type,
+            visibility: Visibility::Public,
+            modality: Modality::Final,
+            flags: FunctionFlags {
+                operator,
+                ..FunctionFlags::default()
+            },
+            jvm_name: None,
+            jvm_descriptor: None,
+            origin,
+            declaration: None,
+        };
+        for (index, property) in constructor_properties.iter().enumerate() {
+            functions.push(Rc::new(synthesized(
+                format!("component{}", index + 1),
+                Vec::new(),
+                property.ty.clone(),
+                true,
+            )));
+        }
+        let params = constructor_properties
+            .iter()
+            .map(|property| ValueParam {
+                name: property.name.clone(),
+                ty: property.ty.clone(),
+                vararg_element: None,
+                has_default: true,
+                crossinline: false,
+                noinline: false,
+            })
+            .collect();
+        functions.push(Rc::new(synthesized(
+            "copy".to_owned(),
+            params,
+            class_type.clone(),
+            false,
+        )));
+    }
+
+    /// The static members of an enum class: `values()`, `valueOf(String)` and `entries`.
+    fn add_enum_members(
+        &self,
+        id: &ClassId,
+        owner: &Owner,
+        functions: &mut Vec<Rc<FunctionSymbol<'a>>>,
+        properties: &mut Vec<Rc<PropertySymbol<'a>>>,
+        origin: Origin,
+    ) {
+        let entry = Type::simple(id.clone());
+        let statics = |name: &str, params: Vec<ValueParam>, return_type: Type| FunctionSymbol {
+            name: name.to_owned(),
+            owner: owner.clone(),
+            type_params: Vec::new(),
+            receiver: None,
+            params,
+            return_type,
+            visibility: Visibility::Public,
+            modality: Modality::Final,
+            flags: FunctionFlags {
+                is_static: true,
+                ..FunctionFlags::default()
+            },
+            jvm_name: None,
+            jvm_descriptor: None,
+            origin,
+            declaration: None,
+        };
+        functions.push(Rc::new(statics(
+            "values",
+            Vec::new(),
+            Type::class(
+                kotlin("Array"),
+                vec![TypeArg::Type(Variance::Invariant, entry.clone())],
+            ),
+        )));
+        functions.push(Rc::new(statics(
+            "valueOf",
+            vec![ValueParam {
+                name: "value".to_owned(),
+                ty: Type::string(),
+                vararg_element: None,
+                has_default: false,
+                crossinline: false,
+                noinline: false,
+            }],
+            entry.clone(),
+        )));
+        properties.push(Rc::new(PropertySymbol {
+            name: "entries".to_owned(),
+            owner: owner.clone(),
+            type_params: Vec::new(),
+            receiver: None,
+            ty: Type::class(
+                ClassId::new("kotlin.enums", "EnumEntries"),
+                vec![TypeArg::Type(Variance::Invariant, entry)],
+            ),
+            is_var: false,
+            is_const: false,
+            is_lateinit: false,
+            visibility: Visibility::Public,
+            modality: Modality::Final,
+            java_field: false,
+            is_static: true,
+            getter_jvm: None,
+            setter_jvm: None,
+            field_jvm: None,
+            origin,
+            declaration: None,
+            constructor_parameter: None,
+        }));
+    }
+
+    /// Registers a class that the checker builds (an object expression's anonymous class).
+    pub fn register_class(&self, class: ClassSymbol<'a>) -> Rc<ClassSymbol<'a>> {
+        let class = Rc::new(class);
+        self.classes
+            .borrow_mut()
+            .insert(class.id.clone(), Some(Rc::clone(&class)));
+        class
     }
 
     fn java_type(&self, ty: &JType, params: &[(String, TypeParamId)]) -> Type {
@@ -1305,6 +1487,12 @@ impl<'a> Session<'a> {
                 origin,
                 declaration: None,
             }));
+        }
+        if modifiers.has("data") {
+            self.add_data_members(&owner, &class_type, &properties, &mut functions, origin);
+        }
+        if kind == ClassKind::Enum {
+            self.add_enum_members(id, &owner, &mut functions, &mut properties, origin);
         }
         let skeleton = self
             .classes

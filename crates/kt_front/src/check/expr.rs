@@ -1,0 +1,3034 @@
+//! Checking expressions and statements.
+
+use std::collections::HashMap;
+use std::rc::Rc;
+
+use kt_parse::ast;
+
+use super::call::{Explicit, function_type_parts, retype};
+use super::lookup;
+use super::{Checker, FlowKey, LocalScope, Receiver, ReceiverValue, ReturnTarget, TowerElement};
+use crate::fir::{
+    Argument, Catch, ComparisonOperator, Constant, EqualityOperator, Expr, Lambda, LocalId,
+    LocalKind, PropertyTarget, Statement, ThisTarget, TypeOperator, WhenBranch,
+};
+use crate::names::ClassId;
+use crate::relations::is_nothing;
+use crate::resolve::Classifier;
+use crate::session::substitute;
+use crate::symbols::{ClassKind, FunctionSymbol, Origin, Owner};
+use crate::types::{Type, TypeArg, Variance, kotlin};
+
+/// What a name in receiver position refers to: a value, a class (for its statics, nested classes,
+/// companion and enum entries), or a package.
+enum Qualifier<'a> {
+    Value(Expr<'a>),
+    Class(ClassId),
+    Package(String),
+}
+
+impl<'s, 'a> Checker<'s, 'a> {
+    pub fn local_type(&self, id: LocalId) -> Type {
+        self.locals[id as usize].ty.clone()
+    }
+
+    pub fn narrowed(&self, key: &FlowKey) -> Option<Type> {
+        self.flow
+            .iter()
+            .rev()
+            .find_map(|level| level.get(key).cloned())
+    }
+
+    /// A read of a local, with its smart cast if it has one.
+    pub fn read_local(&self, id: LocalId, line: u32) -> Expr<'a> {
+        let declared = self.local_type(id);
+        let read = Expr::GetLocal {
+            id,
+            ty: declared.clone(),
+            line,
+        };
+        match self.narrowed(&FlowKey::Local(id)) {
+            Some(narrowed) if narrowed != declared => Expr::TypeOp {
+                operator: TypeOperator::SmartCast,
+                operand: Box::new(read),
+                target: narrowed.clone(),
+                ty: narrowed,
+                line,
+            },
+            _ => read,
+        }
+    }
+
+    fn lookup_local(&self, name: &str) -> Option<LocalId> {
+        self.scopes
+            .iter()
+            .rev()
+            .find_map(|scope| scope.values.get(name).copied())
+    }
+
+    fn set_flow(&mut self, key: FlowKey, ty: Type) {
+        if let Some(level) = self.flow.last_mut() {
+            level.insert(key, ty);
+        }
+    }
+
+    fn forget_flow(&mut self, key: &FlowKey) {
+        for level in &mut self.flow {
+            level.remove(key);
+        }
+    }
+
+    /// Checks an expression, with the type the context expects if there is one.
+    pub fn expr(
+        &mut self,
+        expr: &'a ast::Expr,
+        expected: Option<&Type>,
+    ) -> Result<Expr<'a>, String> {
+        let line = expr.line();
+        Ok(match expr {
+            ast::Expr::Integer { text, line } => integer_literal(text, expected, *line, false),
+            ast::Expr::Real { text, line } => {
+                if text.ends_with('f') || text.ends_with('F') {
+                    let value: f32 = text
+                        .trim_end_matches(['f', 'F'])
+                        .replace('_', "")
+                        .parse()
+                        .unwrap_or(0.0);
+                    Expr::Const {
+                        value: Constant::Float(value),
+                        ty: Type::simple(kotlin("Float")),
+                        line: *line,
+                    }
+                } else {
+                    let value: f64 = text.replace('_', "").parse().unwrap_or(0.0);
+                    Expr::Const {
+                        value: Constant::Double(value),
+                        ty: Type::simple(kotlin("Double")),
+                        line: *line,
+                    }
+                }
+            }
+            ast::Expr::Char { value, line } => Expr::Const {
+                value: Constant::Char(*value),
+                ty: Type::simple(kotlin("Char")),
+                line: *line,
+            },
+            ast::Expr::Boolean { value, line } => Expr::Const {
+                value: Constant::Boolean(*value),
+                ty: Type::boolean(),
+                line: *line,
+            },
+            ast::Expr::Null { line } => Expr::Const {
+                value: Constant::Null,
+                ty: Type::nothing().with_nullable(true),
+                line: *line,
+            },
+            ast::Expr::String { parts, line, .. } => {
+                let mut checked = Vec::with_capacity(parts.len());
+                for part in parts {
+                    checked.push(match part {
+                        ast::StringPart::Text(text) => Expr::Const {
+                            value: Constant::String(text.clone()),
+                            ty: Type::string(),
+                            line: *line,
+                        },
+                        ast::StringPart::Expression(value) => self.expr(value, None)?,
+                    });
+                }
+                if checked.len() == 1 && matches!(&checked[0], Expr::Const { .. }) {
+                    checked.remove(0)
+                } else if checked.is_empty() {
+                    Expr::Const {
+                        value: Constant::String(String::new()),
+                        ty: Type::string(),
+                        line: *line,
+                    }
+                } else {
+                    Expr::Template {
+                        parts: checked,
+                        line: *line,
+                    }
+                }
+            }
+            ast::Expr::Name { name, line } => self.name(name, *line, expected)?,
+            ast::Expr::This { label, line } => self.this(label.as_deref(), *line),
+            ast::Expr::Super { line, ty, .. } => {
+                let class = self
+                    .enclosing_class()
+                    .unwrap_or_else(|| ClassId::new("", "?"));
+                let supertype = match ty {
+                    Some(ty) => self.written_type(ty),
+                    None => match self.session.class(&class)? {
+                        Some(symbol) => {
+                            let mut chosen =
+                                symbol.supertypes.first().cloned().unwrap_or_else(Type::any);
+                            for supertype in &symbol.supertypes {
+                                if let Some(id) = supertype.class_id()
+                                    && let Some(s) = self.session.class(id)?
+                                    && s.kind != ClassKind::Interface
+                                {
+                                    chosen = supertype.clone();
+                                }
+                            }
+                            chosen
+                        }
+                        None => Type::any(),
+                    },
+                };
+                Expr::Super {
+                    class,
+                    ty: supertype,
+                    line: *line,
+                }
+            }
+            ast::Expr::Parenthesized(inner) => self.expr(inner, expected)?,
+            ast::Expr::Call {
+                callee,
+                type_arguments,
+                arguments,
+                trailing_lambda,
+                line,
+                ..
+            } => self.call(
+                callee,
+                type_arguments,
+                arguments,
+                trailing_lambda.as_deref(),
+                expected,
+                *line,
+            )?,
+            ast::Expr::Index {
+                receiver,
+                indices,
+                line,
+            } => {
+                let receiver = self.expr(receiver, None)?;
+                self.operator_call(receiver, "get", indices.iter().collect(), expected, *line)?
+            }
+            ast::Expr::Member {
+                receiver,
+                name,
+                safe,
+                line,
+            } => self.member(receiver, name, *safe, expected, *line)?,
+            ast::Expr::Prefix {
+                operator,
+                operand,
+                line,
+            } => self.prefix(operator, operand, expected, *line)?,
+            ast::Expr::Postfix {
+                operator,
+                operand,
+                line,
+            } => match operator.as_str() {
+                "!!" => {
+                    let value = self.expr(
+                        operand,
+                        expected.map(|t| t.clone().with_nullable(true)).as_ref(),
+                    )?;
+                    let ty = value.ty().with_nullable(false);
+                    if let Some(key) = flow_key(&value) {
+                        self.set_flow(key, ty.clone());
+                    }
+                    Expr::NotNull {
+                        operand: Box::new(value),
+                        ty,
+                        line: *line,
+                    }
+                }
+                _ => self.increment(operand, operator, false, *line)?,
+            },
+            ast::Expr::Binary {
+                operator,
+                left,
+                right,
+                line,
+            } => self.binary(operator, left, right, expected, *line)?,
+            ast::Expr::Is {
+                value,
+                negated,
+                ty,
+                line,
+            } => {
+                let value = self.expr(value, None)?;
+                let target = self.written_type(ty);
+                let target = self.complete_star_arguments(&target, &value.ty())?;
+                Expr::TypeOp {
+                    operator: if *negated {
+                        TypeOperator::NotIs
+                    } else {
+                        TypeOperator::Is
+                    },
+                    operand: Box::new(value),
+                    target,
+                    ty: Type::boolean(),
+                    line: *line,
+                }
+            }
+            ast::Expr::As {
+                value,
+                safe,
+                ty,
+                line,
+            } => {
+                let value = self.expr(value, None)?;
+                let target = self.written_type(ty);
+                let target = self.complete_star_arguments(&target, &value.ty())?;
+                if !*safe && let Some(key) = flow_key(&value) {
+                    self.set_flow(key, target.clone());
+                }
+                Expr::TypeOp {
+                    operator: if *safe {
+                        TypeOperator::SafeAs
+                    } else {
+                        TypeOperator::As
+                    },
+                    operand: Box::new(value),
+                    target: target.clone(),
+                    ty: if *safe {
+                        target.with_nullable(true)
+                    } else {
+                        target
+                    },
+                    line: *line,
+                }
+            }
+            ast::Expr::Lambda(lambda) => self.lambda(lambda, expected, lambda.label.clone())?,
+            ast::Expr::AnonymousFunction(function) => {
+                self.anonymous_function(function, expected)?
+            }
+            ast::Expr::Object {
+                supertypes,
+                body,
+                line,
+            } => self.object_expression(supertypes, body.as_ref(), *line)?,
+            ast::Expr::If {
+                condition,
+                then,
+                otherwise,
+                line,
+            } => self.if_expr(condition, then, otherwise.as_deref(), expected, *line)?,
+            ast::Expr::When {
+                subject,
+                entries,
+                line,
+                ..
+            } => self.when_expr(subject.as_deref(), entries, expected, *line)?,
+            ast::Expr::Try {
+                body,
+                catches,
+                finally,
+                line,
+            } => {
+                let body = self.block(body, expected, false)?;
+                let mut checked = Vec::new();
+                let mut types = vec![body.ty()];
+                for catch in catches {
+                    self.scopes.push(LocalScope::default());
+                    let ty = self.written_type(&catch.ty);
+                    let parameter = self.declare_local(
+                        &catch.name,
+                        ty.clone(),
+                        LocalKind::CatchParameter,
+                        catch.line,
+                    );
+                    let body = self.block(&catch.body, expected, false)?;
+                    types.push(body.ty());
+                    self.scopes.pop();
+                    checked.push(Catch {
+                        parameter,
+                        ty,
+                        body,
+                        line: catch.line,
+                    });
+                }
+                let finally = match finally {
+                    Some(block) => Some(Box::new(self.block(block, Some(&Type::unit()), false)?)),
+                    None => None,
+                };
+                let ty = match expected {
+                    Some(expected) if !matches!(expected, Type::Error) => expected.clone(),
+                    _ => self.session.common_supertype(&types)?,
+                };
+                Expr::Try {
+                    body: Box::new(body),
+                    catches: checked,
+                    finally,
+                    ty,
+                    line: *line,
+                }
+            }
+            ast::Expr::Throw { value, line } => {
+                let value = self.expr(value, None)?;
+                Expr::Throw {
+                    value: Box::new(value),
+                    line: *line,
+                }
+            }
+            ast::Expr::Return { label, value, line } => {
+                let index = match label {
+                    Some(label) => self
+                        .targets
+                        .iter()
+                        .rposition(|t| t.label.as_deref() == Some(label.as_str())),
+                    None => {
+                        // A plain `return` leaves the innermost function, not a lambda.
+                        self.targets
+                            .iter()
+                            .rposition(|t| t.key != 0 && !self.lambda_keys_contains(t.key))
+                    }
+                };
+                let Some(index) = index else {
+                    self.error(*line, "`return` outside a function");
+                    return Ok(Checker::error_expr(*line));
+                };
+                let target_key = self.targets[index].key;
+                let expected = self.targets[index].expected.clone();
+                let value = match value {
+                    Some(value) => {
+                        let checked = self.expr(value, expected.as_ref())?;
+                        self.targets[index].returned.push(checked.ty());
+                        Some(Box::new(checked))
+                    }
+                    None => {
+                        self.targets[index].returned.push(Type::unit());
+                        None
+                    }
+                };
+                Expr::Return {
+                    target: target_key,
+                    value,
+                    line: *line,
+                }
+            }
+            ast::Expr::Break { label, line } | ast::Expr::Continue { label, line } => {
+                let found = match label {
+                    Some(label) => self
+                        .loops
+                        .iter()
+                        .rev()
+                        .find(|(_, l)| l.as_deref() == Some(label.as_str())),
+                    None => self.loops.last(),
+                };
+                let Some((loop_key, _)) = found.cloned() else {
+                    self.error(*line, "`break` or `continue` outside a loop");
+                    return Ok(Checker::error_expr(*line));
+                };
+                if matches!(expr, ast::Expr::Break { .. }) {
+                    Expr::Break {
+                        loop_key,
+                        line: *line,
+                    }
+                } else {
+                    Expr::Continue {
+                        loop_key,
+                        line: *line,
+                    }
+                }
+            }
+            ast::Expr::CallableReference {
+                receiver,
+                name,
+                line,
+            } => self.callable_reference(receiver.as_deref(), name, expected, *line)?,
+            ast::Expr::ClassLiteral { receiver, line } => {
+                let (class, bound) = match self.qualifier(receiver)? {
+                    Qualifier::Class(id) => {
+                        let class = self.session.class(&id)?;
+                        let args = class
+                            .map(|c| c.type_params.iter().map(|_| TypeArg::Star).collect())
+                            .unwrap_or_default();
+                        (Type::class(id, args), None)
+                    }
+                    Qualifier::Value(value) => {
+                        (value.ty().with_nullable(false), Some(Box::new(value)))
+                    }
+                    Qualifier::Package(name) => {
+                        self.error(*line, format!("class literal of package {name}"));
+                        (Type::Error, None)
+                    }
+                };
+                let ty = Type::class(
+                    ClassId::new("kotlin.reflect", "KClass"),
+                    vec![TypeArg::Type(
+                        if bound.is_some() {
+                            Variance::Out
+                        } else {
+                            Variance::Invariant
+                        },
+                        class.clone(),
+                    )],
+                );
+                Expr::ClassLiteral {
+                    class,
+                    bound,
+                    ty,
+                    line: *line,
+                }
+            }
+            ast::Expr::Labeled { label, value, line } => match value.as_ref() {
+                ast::Expr::Lambda(lambda) => self.lambda(lambda, expected, Some(label.clone()))?,
+                ast::Expr::Statement(statement) => {
+                    let statement = self.statement(statement, Some(label.clone()))?;
+                    Expr::Block {
+                        statements: vec![statement],
+                        ty: Type::unit(),
+                        line: *line,
+                        end_line: *line,
+                    }
+                }
+                other => self.expr(other, expected)?,
+            },
+            ast::Expr::Annotated { value, .. } => self.expr(value, expected)?,
+            ast::Expr::Block(block) => self.block(block, expected, false)?,
+            ast::Expr::Statement(statement) => {
+                let statement = self.statement(statement, None)?;
+                match statement {
+                    Statement::Expr(expr) => expr,
+                    other => Expr::Block {
+                        statements: vec![other],
+                        ty: Type::unit(),
+                        line,
+                        end_line: line,
+                    },
+                }
+            }
+        })
+    }
+
+    fn lambda_keys_contains(&self, key: u32) -> bool {
+        self.lambda_keys.contains(&key)
+    }
+
+    /// For `x is List<*>` style checks where the written type has fewer arguments than the class,
+    /// nothing changes; a written type is used as is.
+    fn complete_star_arguments(&self, target: &Type, _value: &Type) -> Result<Type, String> {
+        Ok(target.clone())
+    }
+
+    fn enclosing_class(&self) -> Option<ClassId> {
+        self.tower.iter().rev().find_map(|element| match element {
+            TowerElement::Receiver(Receiver {
+                value: ReceiverValue::This(ThisTarget::Class(id)),
+                ..
+            }) => Some(id.clone()),
+            TowerElement::Receiver(Receiver {
+                value: ReceiverValue::Object(id),
+                label: Some(_),
+                ..
+            }) => Some(id.clone()),
+            _ => None,
+        })
+    }
+
+    fn this(&mut self, label: Option<&str>, line: u32) -> Expr<'a> {
+        for receiver in self.tower.clone().iter().rev() {
+            let TowerElement::Receiver(receiver) = receiver else {
+                continue;
+            };
+            if receiver.label.is_none() && label.is_some() {
+                continue;
+            }
+            if let Some(label) = label
+                && receiver.label.as_deref() != Some(label)
+            {
+                continue;
+            }
+            // Companions are not `this` unless named.
+            if label.is_none()
+                && let ReceiverValue::Object(_) = receiver.value
+                && receiver.label.is_none()
+            {
+                continue;
+            }
+            return self.receiver_expr(receiver, line);
+        }
+        self.error(line, "`this` with no receiver");
+        Checker::error_expr(line)
+    }
+
+    // ---- names ----
+
+    fn name(&mut self, name: &str, line: u32, expected: Option<&Type>) -> Result<Expr<'a>, String> {
+        if let Some(local) = self.lookup_local(name) {
+            return Ok(self.read_local(local, line));
+        }
+        if let Some(found) = self.property_in_tower(name, None, line)? {
+            return Ok(found);
+        }
+        match self.qualifier_of_name(name)? {
+            Some(Qualifier::Class(id)) => {
+                if let Some(value) = self.class_as_value(&id, line)? {
+                    return Ok(value);
+                }
+                self.error(line, format!("class {id} used as a value"));
+            }
+            Some(Qualifier::Package(package)) => {
+                self.error(line, format!("package {package} used as a value"))
+            }
+            Some(Qualifier::Value(value)) => return Ok(value),
+            None => {
+                let _ = expected;
+                self.error(line, format!("unresolved name `{name}`"));
+            }
+        }
+        Ok(Checker::error_expr(line))
+    }
+
+    /// An object, or the companion object of a class, used as a value.
+    fn class_as_value(&mut self, id: &ClassId, line: u32) -> Result<Option<Expr<'a>>, String> {
+        let Some(class) = self.session.class(id)? else {
+            return Ok(None);
+        };
+        if matches!(class.kind, ClassKind::Object | ClassKind::Companion) {
+            return Ok(Some(Expr::Object {
+                class: id.clone(),
+                ty: Type::simple(id.clone()),
+                line,
+            }));
+        }
+        if let Some(companion) = &class.companion {
+            return Ok(Some(Expr::Object {
+                class: companion.clone(),
+                ty: Type::simple(companion.clone()),
+                line,
+            }));
+        }
+        Ok(None)
+    }
+
+    /// A property named `name` found through the tower: of an implicit receiver, an extension on
+    /// one, or a top-level property; or an enum entry or Java static field of an enclosing class.
+    fn property_in_tower(
+        &mut self,
+        name: &str,
+        _expected: Option<&Type>,
+        line: u32,
+    ) -> Result<Option<Expr<'a>>, String> {
+        let tower = self.tower.clone();
+        for element in tower.iter().rev() {
+            match element {
+                TowerElement::Receiver(receiver) => {
+                    let value = self.receiver_expr(receiver, line);
+                    if let Some(found) = self.member_property(value.clone(), name, false, line)? {
+                        return Ok(Some(found));
+                    }
+                    if let Some(found) = self.extension_property(value, name, false, line)? {
+                        return Ok(Some(found));
+                    }
+                }
+                TowerElement::Static(class) => {
+                    if let Some(found) = self.static_member(class, name, line)? {
+                        return Ok(Some(found));
+                    }
+                }
+                TowerElement::Importing(kind) => {
+                    let found =
+                        lookup::importing_scope_callables(self.session, self.file, *kind, name)?;
+                    if let Some(property) =
+                        found.properties.into_iter().find(|p| p.receiver.is_none())
+                    {
+                        let ty = self.property_type(&property)?;
+                        return Ok(Some(Expr::GetProperty {
+                            property: PropertyTarget::Property(property),
+                            dispatch: None,
+                            extension: None,
+                            safe: false,
+                            ty,
+                            line,
+                        }));
+                    }
+                    if *kind == lookup::ImportKind::ExplicitSimple {
+                        for (object, found) in
+                            lookup::imported_object_members(self.session, self.file, name)?
+                        {
+                            if let Some(property) = found.properties.into_iter().next() {
+                                let ty = self.property_type(&property)?;
+                                return Ok(Some(Expr::GetProperty {
+                                    property: PropertyTarget::Property(property),
+                                    dispatch: Some(Box::new(Expr::Object {
+                                        class: object.clone(),
+                                        ty: Type::simple(object),
+                                        line,
+                                    })),
+                                    extension: None,
+                                    safe: false,
+                                    ty,
+                                    line,
+                                }));
+                            }
+                            // An imported enum entry or nested object.
+                            if let Some(entry) = self.static_member(&object, name, line)? {
+                                return Ok(Some(entry));
+                            }
+                        }
+                        // `import a.B.C` of an enum entry `C`.
+                        for import in self.session.module.files[self.file]
+                            .file
+                            .imports
+                            .iter()
+                            .filter(|i| !i.star)
+                        {
+                            let visible = import.alias.as_deref().unwrap_or_else(|| {
+                                import.path.last().map(String::as_str).unwrap_or_default()
+                            });
+                            if visible != name {
+                                continue;
+                            }
+                            let (member, prefix) =
+                                import.path.split_last().expect("an import has a name");
+                            let parts: Vec<ast::TypePart> = prefix
+                                .iter()
+                                .map(|p| ast::TypePart {
+                                    name: p.clone(),
+                                    arguments: Vec::new(),
+                                })
+                                .collect();
+                            if parts.is_empty() {
+                                continue;
+                            }
+                            if let Some(Classifier::Class(owner)) = self
+                                .session
+                                .resolver
+                                .classifier_in(&parts, self.file, &[], &[])?
+                                && let Some(found) = self.static_member(&owner, member, line)?
+                            {
+                                return Ok(Some(found));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    /// An enum entry, Java static field, or nested object of a class.
+    fn static_member(
+        &mut self,
+        class: &ClassId,
+        name: &str,
+        line: u32,
+    ) -> Result<Option<Expr<'a>>, String> {
+        let Some(symbol) = self.session.class(class)? else {
+            return Ok(None);
+        };
+        if symbol.enum_entries.iter().any(|e| e == name) {
+            return Ok(Some(Expr::EnumEntry {
+                class: class.clone(),
+                name: name.to_owned(),
+                ty: Type::simple(class.clone()),
+                line,
+            }));
+        }
+        if let Some(field) = lookup::static_properties(self.session, class, name)?
+            .into_iter()
+            .next()
+        {
+            let ty = field.ty.clone();
+            return Ok(Some(Expr::GetProperty {
+                property: PropertyTarget::Property(field),
+                dispatch: None,
+                extension: None,
+                safe: false,
+                ty,
+                line,
+            }));
+        }
+        Ok(None)
+    }
+
+    /// A member property (or Java getter) of a value.
+    fn member_property(
+        &mut self,
+        value: Expr<'a>,
+        name: &str,
+        safe: bool,
+        line: u32,
+    ) -> Result<Option<Expr<'a>>, String> {
+        let ty = value.ty();
+        if matches!(ty, Type::Error) {
+            return Ok(None);
+        }
+        if let Some(member) = lookup::member_properties(self.session, &ty, name)?
+            .into_iter()
+            .next()
+            && member.symbol.receiver.is_none()
+        {
+            let declared = self.property_type(&member.symbol)?;
+            let ty = substitute(&declared, &member.substitution);
+            return Ok(Some(Expr::GetProperty {
+                property: PropertyTarget::Property(member.symbol),
+                dispatch: Some(Box::new(value)),
+                extension: None,
+                safe,
+                ty: if safe { ty.with_nullable(true) } else { ty },
+                line,
+            }));
+        }
+        if let Some((getter, setter)) = lookup::java_accessor(self.session, &ty, name)? {
+            let ty = substitute(&getter.symbol.return_type, &getter.substitution);
+            return Ok(Some(Expr::GetProperty {
+                property: PropertyTarget::JavaAccessor {
+                    getter: getter.symbol,
+                    setter: setter.map(|s| s.symbol),
+                },
+                dispatch: Some(Box::new(value)),
+                extension: None,
+                safe,
+                ty: if safe { ty.with_nullable(true) } else { ty },
+                line,
+            }));
+        }
+        Ok(None)
+    }
+
+    /// An extension property on a value, from the local and non-local scopes.
+    fn extension_property(
+        &mut self,
+        value: Expr<'a>,
+        name: &str,
+        safe: bool,
+        line: u32,
+    ) -> Result<Option<Expr<'a>>, String> {
+        let value_type = value.ty();
+        if matches!(value_type, Type::Error) {
+            return Ok(None);
+        }
+        for element in self.tower.clone().iter().rev() {
+            let candidates = match element {
+                TowerElement::Importing(kind) => {
+                    lookup::importing_scope_callables(self.session, self.file, *kind, name)?
+                        .properties
+                }
+                TowerElement::Receiver(owner) => {
+                    // Member extension properties.
+                    lookup::member_properties(self.session, &owner.ty, name)?
+                        .into_iter()
+                        .filter(|m| m.symbol.receiver.is_some())
+                        .map(|m| m.symbol)
+                        .collect()
+                }
+                TowerElement::Static(_) => Vec::new(),
+            };
+            for property in candidates {
+                let Some(receiver) = &property.receiver else {
+                    continue;
+                };
+                let mut inference = super::infer::Inference::new(self.session);
+                let map = inference.fresh(&property.type_params);
+                let receiver = substitute(receiver, &map);
+                if !inference.add_subtype(&value_type, &receiver)? {
+                    continue;
+                }
+                inference.fix_all()?;
+                let declared = self.property_type(&property)?;
+                let ty = inference.apply(&substitute(&declared, &map));
+                return Ok(Some(Expr::GetProperty {
+                    property: PropertyTarget::Property(property),
+                    dispatch: None,
+                    extension: Some(Box::new(value)),
+                    safe,
+                    ty: if safe { ty.with_nullable(true) } else { ty },
+                    line,
+                }));
+            }
+        }
+        Ok(None)
+    }
+
+    /// What a receiver expression is: a value, or a class or package qualifier.
+    fn qualifier(&mut self, expr: &'a ast::Expr) -> Result<Qualifier<'a>, String> {
+        match expr {
+            ast::Expr::Name { name, line } => {
+                if let Some(local) = self.lookup_local(name) {
+                    return Ok(Qualifier::Value(self.read_local(local, *line)));
+                }
+                if let Some(found) = self.property_in_tower(name, None, *line)? {
+                    return Ok(Qualifier::Value(found));
+                }
+                match self.qualifier_of_name(name)? {
+                    Some(qualifier) => Ok(qualifier),
+                    None => {
+                        self.error(*line, format!("unresolved name `{name}`"));
+                        Ok(Qualifier::Value(Checker::error_expr(*line)))
+                    }
+                }
+            }
+            ast::Expr::Member {
+                receiver,
+                name,
+                safe: false,
+                line,
+            } => match self.qualifier(receiver)? {
+                Qualifier::Value(value) => Ok(Qualifier::Value(
+                    self.member_access(value, name, false, *line)?,
+                )),
+                Qualifier::Class(id) => {
+                    let nested = id.nested(name);
+                    if self.session.class(&nested)?.is_some() {
+                        return Ok(Qualifier::Class(nested));
+                    }
+                    Ok(Qualifier::Value(self.class_member(&id, name, *line)?))
+                }
+                Qualifier::Package(package) => {
+                    let id = ClassId::new(package.clone(), name.clone());
+                    if self.session.class(&id)?.is_some() {
+                        return Ok(Qualifier::Class(id));
+                    }
+                    let path = format!("{package}.{name}");
+                    if self.session.module.packages.contains(&path)
+                        || self.session.classpath.has_package(&path)
+                    {
+                        return Ok(Qualifier::Package(path));
+                    }
+                    // A top-level property of the package.
+                    let scope = self.session.package(&package)?;
+                    if let Some(property) =
+                        scope.properties.get(name).and_then(|p| p.first()).cloned()
+                    {
+                        let ty = self.property_type(&property)?;
+                        return Ok(Qualifier::Value(Expr::GetProperty {
+                            property: PropertyTarget::Property(property),
+                            dispatch: None,
+                            extension: None,
+                            safe: false,
+                            ty,
+                            line: *line,
+                        }));
+                    }
+                    self.error(*line, format!("unresolved `{name}` in package {package}"));
+                    Ok(Qualifier::Value(Checker::error_expr(*line)))
+                }
+            },
+            ast::Expr::Call {
+                callee,
+                type_arguments,
+                trailing_lambda: None,
+                parenthesized: false,
+                ..
+            } if !type_arguments.is_empty() => {
+                // `List<String>::class`: a class with type arguments.
+                match self.qualifier(callee)? {
+                    Qualifier::Class(id) => Ok(Qualifier::Class(id)),
+                    other => Ok(other),
+                }
+            }
+            other => Ok(Qualifier::Value(self.expr(other, None)?)),
+        }
+    }
+
+    /// A simple name as a class or package.
+    fn qualifier_of_name(&mut self, name: &str) -> Result<Option<Qualifier<'a>>, String> {
+        for scope in self.scopes.iter().rev() {
+            if let Some(class) = scope.classes.get(name) {
+                return Ok(Some(Qualifier::Class(class.clone())));
+            }
+        }
+        let names: Vec<String> = self.context.params.iter().map(|(n, _)| n.clone()).collect();
+        let parts = [ast::TypePart {
+            name: name.to_owned(),
+            arguments: Vec::new(),
+        }];
+        match self.session.resolver.classifier_in(
+            &parts,
+            self.file,
+            &names,
+            &self.context.classes,
+        )? {
+            Some(Classifier::Class(id)) => return Ok(Some(Qualifier::Class(id))),
+            Some(Classifier::TypeAlias(package, alias)) => {
+                let ty = self.session.type_of(
+                    &ast::TypeRef::Named {
+                        parts: vec![ast::TypePart {
+                            name: alias.clone(),
+                            arguments: Vec::new(),
+                        }],
+                        nullable: false,
+                        line: 0,
+                    },
+                    &self.context,
+                )?;
+                let _ = package;
+                if let Some(id) = ty.class_id() {
+                    return Ok(Some(Qualifier::Class(id.clone())));
+                }
+            }
+            Some(Classifier::TypeParameter(_)) => {
+                // A reified type parameter used as `T::class`.
+                if let Some((_, id)) = self.context.params.iter().rev().find(|(n, _)| n == name) {
+                    return Ok(Some(Qualifier::Value(Expr::Const {
+                        value: Constant::Null,
+                        ty: Type::Param {
+                            id: *id,
+                            nullable: false,
+                        },
+                        line: 0,
+                    })));
+                }
+            }
+            None => {}
+        }
+        if self.session.module.packages.contains(name) || self.session.classpath.has_package(name) {
+            return Ok(Some(Qualifier::Package(name.to_owned())));
+        }
+        Ok(None)
+    }
+
+    /// `Class.name`: an enum entry, a static, a member of the companion, or a nested object.
+    fn class_member(&mut self, class: &ClassId, name: &str, line: u32) -> Result<Expr<'a>, String> {
+        if let Some(found) = self.static_member(class, name, line)? {
+            return Ok(found);
+        }
+        if let Some(symbol) = self.session.class(class)? {
+            let companion = if matches!(symbol.kind, ClassKind::Object | ClassKind::Companion) {
+                Some(class.clone())
+            } else {
+                symbol.companion.clone()
+            };
+            if let Some(companion) = companion {
+                let value = Expr::Object {
+                    class: companion.clone(),
+                    ty: Type::simple(companion),
+                    line,
+                };
+                if let Some(found) = self.member_property(value.clone(), name, false, line)? {
+                    return Ok(found);
+                }
+                if let Some(found) = self.extension_property(value, name, false, line)? {
+                    return Ok(found);
+                }
+            }
+        }
+        let nested = class.nested(name);
+        if let Some(value) = self.class_as_value(&nested, line)? {
+            return Ok(value);
+        }
+        self.error(line, format!("unresolved `{name}` in {class}"));
+        Ok(Checker::error_expr(line))
+    }
+
+    /// `value.name`: a member or extension property.
+    fn member_access(
+        &mut self,
+        value: Expr<'a>,
+        name: &str,
+        safe: bool,
+        line: u32,
+    ) -> Result<Expr<'a>, String> {
+        let receiver = if safe {
+            retype(value.clone(), value.ty().with_nullable(false))
+        } else {
+            value.clone()
+        };
+        if let Some(found) = self.member_property(receiver.clone(), name, safe, line)? {
+            return Ok(found);
+        }
+        if let Some(found) = self.extension_property(receiver, name, safe, line)? {
+            return Ok(found);
+        }
+        if matches!(value.ty(), Type::Error) {
+            return Ok(Checker::error_expr(line));
+        }
+        let ty = self.describe(&value.ty());
+        self.error(line, format!("unresolved property `{name}` on {ty}"));
+        Ok(Checker::error_expr(line))
+    }
+
+    fn member(
+        &mut self,
+        receiver: &'a ast::Expr,
+        name: &str,
+        safe: bool,
+        _expected: Option<&Type>,
+        line: u32,
+    ) -> Result<Expr<'a>, String> {
+        if safe {
+            let value = self.expr(receiver, None)?;
+            return self.member_access(value, name, true, line);
+        }
+        match self.qualifier(receiver)? {
+            Qualifier::Value(value) => self.member_access(value, name, false, line),
+            Qualifier::Class(id) => {
+                let nested = id.nested(name);
+                if let Some(value) = self.class_as_value(&nested, line)?
+                    && self
+                        .session
+                        .class(&nested)?
+                        .is_some_and(|c| matches!(c.kind, ClassKind::Object | ClassKind::Companion))
+                {
+                    return Ok(value);
+                }
+                self.class_member(&id, name, line)
+            }
+            Qualifier::Package(package) => {
+                let id = ClassId::new(package.clone(), name);
+                if let Some(value) = self.class_as_value(&id, line)? {
+                    return Ok(value);
+                }
+                let scope = self.session.package(&package)?;
+                if let Some(property) = scope.properties.get(name).and_then(|p| p.first()).cloned()
+                {
+                    let ty = self.property_type(&property)?;
+                    return Ok(Expr::GetProperty {
+                        property: PropertyTarget::Property(property),
+                        dispatch: None,
+                        extension: None,
+                        safe: false,
+                        ty,
+                        line,
+                    });
+                }
+                self.error(line, format!("unresolved `{name}` in package {package}"));
+                Ok(Checker::error_expr(line))
+            }
+        }
+    }
+
+    // ---- calls ----
+
+    fn call(
+        &mut self,
+        callee: &'a ast::Expr,
+        type_arguments: &'a [ast::TypeArgument],
+        arguments: &'a [ast::Argument],
+        trailing: Option<&'a ast::Lambda>,
+        expected: Option<&Type>,
+        line: u32,
+    ) -> Result<Expr<'a>, String> {
+        match callee {
+            ast::Expr::Name { name, .. } => self.resolve_call(
+                name,
+                Explicit::None,
+                arguments,
+                trailing,
+                type_arguments,
+                expected,
+                line,
+            ),
+            ast::Expr::Member {
+                receiver,
+                name,
+                safe,
+                ..
+            } => {
+                if *safe {
+                    let value = self.expr(receiver, None)?;
+                    return self.resolve_call(
+                        name,
+                        Explicit::Value { value, safe: true },
+                        arguments,
+                        trailing,
+                        type_arguments,
+                        expected,
+                        line,
+                    );
+                }
+                if let ast::Expr::Super { .. } = receiver.as_ref() {
+                    let value = self.expr(receiver, None)?;
+                    return self.resolve_call(
+                        name,
+                        Explicit::Super(value),
+                        arguments,
+                        trailing,
+                        type_arguments,
+                        expected,
+                        line,
+                    );
+                }
+                match self.qualifier(receiver)? {
+                    Qualifier::Value(value) => self.resolve_call(
+                        name,
+                        Explicit::Value { value, safe: false },
+                        arguments,
+                        trailing,
+                        type_arguments,
+                        expected,
+                        line,
+                    ),
+                    Qualifier::Class(id) => self.qualified_call(
+                        &id,
+                        name,
+                        arguments,
+                        trailing,
+                        type_arguments,
+                        expected,
+                        line,
+                    ),
+                    Qualifier::Package(package) => {
+                        let id = ClassId::new(package.clone(), name.clone());
+                        if let Some(class) = self.session.class(&id)? {
+                            let ty = Type::class(
+                                id.clone(),
+                                class
+                                    .type_params
+                                    .iter()
+                                    .map(|p| {
+                                        TypeArg::Type(
+                                            Variance::Invariant,
+                                            Type::Param {
+                                                id: *p,
+                                                nullable: false,
+                                            },
+                                        )
+                                    })
+                                    .collect(),
+                            );
+                            let constructors = class.constructors.clone();
+                            return self.resolve_constructor_call(
+                                &constructors,
+                                &ty,
+                                arguments,
+                                trailing,
+                                line,
+                            );
+                        }
+                        // A function of the package, called by its qualified name.
+                        let scope = self.session.package(&package)?;
+                        let Some(functions) = scope.functions.get(name.as_str()).cloned() else {
+                            self.error(line, format!("unresolved `{name}` in package {package}"));
+                            return Ok(Checker::error_expr(line));
+                        };
+                        self.resolve_among(
+                            functions,
+                            None,
+                            arguments,
+                            trailing,
+                            type_arguments,
+                            expected,
+                            line,
+                            name,
+                        )
+                    }
+                }
+            }
+            other => {
+                let value = self.expr(other, None)?;
+                self.resolve_invoke(value, arguments, trailing, expected, line)
+            }
+        }
+    }
+
+    /// `Class.name(args)`: a constructor of a nested class, a Java static, a companion member, or
+    /// an enum entry's `invoke`.
+    #[allow(clippy::too_many_arguments)]
+    fn qualified_call(
+        &mut self,
+        class: &ClassId,
+        name: &str,
+        arguments: &'a [ast::Argument],
+        trailing: Option<&'a ast::Lambda>,
+        type_arguments: &'a [ast::TypeArgument],
+        expected: Option<&Type>,
+        line: u32,
+    ) -> Result<Expr<'a>, String> {
+        let nested = class.nested(name);
+        if let Some(symbol) = self.session.class(&nested)?
+            && !matches!(symbol.kind, ClassKind::Object | ClassKind::Companion)
+        {
+            let ty = Type::class(
+                nested.clone(),
+                symbol
+                    .type_params
+                    .iter()
+                    .map(|p| {
+                        TypeArg::Type(
+                            Variance::Invariant,
+                            Type::Param {
+                                id: *p,
+                                nullable: false,
+                            },
+                        )
+                    })
+                    .collect(),
+            );
+            if symbol.kind == ClassKind::Interface {
+                // A SAM constructor of a nested functional interface.
+                return self.resolve_call(
+                    name,
+                    Explicit::None,
+                    arguments,
+                    trailing,
+                    type_arguments,
+                    expected,
+                    line,
+                );
+            }
+            let constructors = symbol.constructors.clone();
+            return self.resolve_constructor_call(&constructors, &ty, arguments, trailing, line);
+        }
+        let statics = lookup::static_functions(self.session, class, name)?;
+        if !statics.is_empty() {
+            return self.resolve_among(
+                statics,
+                None,
+                arguments,
+                trailing,
+                type_arguments,
+                expected,
+                line,
+                name,
+            );
+        }
+        let Some(symbol) = self.session.class(class)? else {
+            self.error(line, format!("unresolved class {class}"));
+            return Ok(Checker::error_expr(line));
+        };
+        let object = if matches!(symbol.kind, ClassKind::Object | ClassKind::Companion) {
+            Some(class.clone())
+        } else {
+            symbol.companion.clone()
+        };
+        if let Some(object) = object {
+            let value = Expr::Object {
+                class: object.clone(),
+                ty: Type::simple(object),
+                line,
+            };
+            return self.resolve_call(
+                name,
+                Explicit::Value { value, safe: false },
+                arguments,
+                trailing,
+                type_arguments,
+                expected,
+                line,
+            );
+        }
+        if let Some(entry) = self.static_member(class, name, line)? {
+            return self.resolve_invoke(entry, arguments, trailing, expected, line);
+        }
+        self.error(line, format!("unresolved call `{name}` on {class}"));
+        Ok(Checker::error_expr(line))
+    }
+
+    /// Resolves a call among given functions (statics, a package's functions).
+    #[allow(clippy::too_many_arguments)]
+    fn resolve_among(
+        &mut self,
+        functions: Vec<Rc<FunctionSymbol<'a>>>,
+        dispatch: Option<Expr<'a>>,
+        arguments: &'a [ast::Argument],
+        trailing: Option<&'a ast::Lambda>,
+        type_arguments: &'a [ast::TypeArgument],
+        expected: Option<&Type>,
+        line: u32,
+        name: &str,
+    ) -> Result<Expr<'a>, String> {
+        // Put the functions in a temporary local scope and resolve as an unqualified call.
+        let _ = dispatch;
+        let saved_tower = std::mem::take(&mut self.tower);
+        let saved_scopes = std::mem::take(&mut self.scopes);
+        let mut scope = LocalScope::default();
+        scope.functions.insert(name.to_owned(), functions);
+        self.scopes.push(scope);
+        // Arguments are checked in the caller's scopes.
+        let mut arguments_scope = saved_scopes.clone();
+        arguments_scope.push(self.scopes.pop().expect("pushed above"));
+        self.scopes = arguments_scope;
+        self.tower = saved_tower.clone();
+        // The local-function level is the innermost: it is found first.
+        let result = self.resolve_call(
+            name,
+            Explicit::None,
+            arguments,
+            trailing,
+            type_arguments,
+            expected,
+            line,
+        );
+        self.tower = saved_tower;
+        self.scopes = saved_scopes;
+        result
+    }
+
+    /// `receiver.op(args)` for an operator convention (`get`, `contains`, `plus`, ...).
+    pub fn operator_call(
+        &mut self,
+        receiver: Expr<'a>,
+        name: &str,
+        arguments: Vec<&'a ast::Expr>,
+        expected: Option<&Type>,
+        line: u32,
+    ) -> Result<Expr<'a>, String> {
+        let arguments: Vec<ast::Argument> = arguments
+            .into_iter()
+            .map(|value| ast::Argument {
+                name: None,
+                spread: false,
+                value: value.clone(),
+            })
+            .collect();
+        // The synthesized arguments live as long as the session's arena of checked bodies.
+        let arguments: &'a [ast::Argument] = Box::leak(arguments.into_boxed_slice());
+        self.resolve_call(
+            name,
+            Explicit::Value {
+                value: receiver,
+                safe: false,
+            },
+            arguments,
+            None,
+            &[],
+            expected,
+            line,
+        )
+    }
+
+    fn prefix(
+        &mut self,
+        operator: &str,
+        operand: &'a ast::Expr,
+        expected: Option<&Type>,
+        line: u32,
+    ) -> Result<Expr<'a>, String> {
+        match operator {
+            "-" if matches!(operand, ast::Expr::Integer { .. }) => {
+                let ast::Expr::Integer { text, .. } = operand else {
+                    unreachable!()
+                };
+                Ok(integer_literal(text, expected, line, true))
+            }
+            "-" | "+" | "!" => {
+                let name = match operator {
+                    "-" => "unaryMinus",
+                    "+" => "unaryPlus",
+                    _ => "not",
+                };
+                let value = self.expr(operand, None)?;
+                self.operator_call(value, name, Vec::new(), None, line)
+            }
+            _ => self.increment(operand, operator, true, line),
+        }
+    }
+
+    fn increment(
+        &mut self,
+        operand: &'a ast::Expr,
+        operator: &str,
+        prefix: bool,
+        line: u32,
+    ) -> Result<Expr<'a>, String> {
+        let target = self.expr(operand, None)?;
+        let name = if operator == "++" { "inc" } else { "dec" };
+        let call = self.operator_call(target.clone(), name, Vec::new(), None, line)?;
+        let Expr::Call { function, ty, .. } = call else {
+            return Ok(call);
+        };
+        if let Some(key) = flow_key(&target) {
+            self.forget_flow(&key);
+        }
+        Ok(Expr::IncDec {
+            target: Box::new(target),
+            function,
+            prefix,
+            ty,
+            line,
+        })
+    }
+
+    fn binary(
+        &mut self,
+        operator: &str,
+        left: &'a ast::Expr,
+        right: &'a ast::Expr,
+        expected: Option<&Type>,
+        line: u32,
+    ) -> Result<Expr<'a>, String> {
+        Ok(match operator {
+            "&&" | "||" => {
+                let left_checked = self.expr(left, Some(&Type::boolean()))?;
+                let (on_true, on_false) = self.condition_info(&left_checked);
+                self.flow
+                    .push(if operator == "&&" { on_true } else { on_false });
+                let right_checked = self.expr(right, Some(&Type::boolean()));
+                self.flow.pop();
+                let right_checked = right_checked?;
+                if operator == "&&" {
+                    Expr::And {
+                        left: Box::new(left_checked),
+                        right: Box::new(right_checked),
+                        line,
+                    }
+                } else {
+                    Expr::Or {
+                        left: Box::new(left_checked),
+                        right: Box::new(right_checked),
+                        line,
+                    }
+                }
+            }
+            "==" | "!=" | "===" | "!==" => {
+                let left = self.expr(left, None)?;
+                let right = self.expr(right, None)?;
+                Expr::Equality {
+                    operator: match operator {
+                        "==" => EqualityOperator::Equals,
+                        "!=" => EqualityOperator::NotEquals,
+                        "===" => EqualityOperator::Identity,
+                        _ => EqualityOperator::NotIdentity,
+                    },
+                    left: Box::new(left),
+                    right: Box::new(right),
+                    line,
+                }
+            }
+            "<" | ">" | "<=" | ">=" => {
+                let left_checked = self.expr(left, None)?;
+                let call =
+                    self.operator_call(left_checked.clone(), "compareTo", vec![right], None, line)?;
+                let (right_checked, compare_to) = match call {
+                    Expr::Call {
+                        function, mut args, ..
+                    } => {
+                        let right = match args.pop() {
+                            Some(Argument::Value(value)) => value,
+                            _ => Checker::error_expr(line),
+                        };
+                        (right, Some(function))
+                    }
+                    other => (other, None),
+                };
+                Expr::Comparison {
+                    operator: match operator {
+                        "<" => ComparisonOperator::Less,
+                        ">" => ComparisonOperator::Greater,
+                        "<=" => ComparisonOperator::LessOrEqual,
+                        _ => ComparisonOperator::GreaterOrEqual,
+                    },
+                    left: Box::new(left_checked),
+                    right: Box::new(right_checked),
+                    compare_to,
+                    line,
+                }
+            }
+            "?:" => {
+                let left = self.expr(
+                    left,
+                    expected.map(|t| t.clone().with_nullable(true)).as_ref(),
+                )?;
+                let left_type = left.ty();
+                let right = self.expr(
+                    right,
+                    expected.or(Some(&left_type.clone().with_nullable(false))),
+                )?;
+                let right_type = right.ty();
+                let ty = if is_nothing(&right_type) && !right_type.is_marked_nullable() {
+                    if let Some(key) = flow_key(&left) {
+                        self.set_flow(key, left_type.clone().with_nullable(false));
+                    }
+                    left_type.with_nullable(false)
+                } else {
+                    self.session
+                        .common_supertype(&[left_type.with_nullable(false), right_type])?
+                };
+                Expr::Elvis {
+                    left: Box::new(left),
+                    right: Box::new(right),
+                    ty,
+                    line,
+                }
+            }
+            "in" | "!in" => {
+                let collection = self.expr(right, None)?;
+                let call = self.operator_call(collection, "contains", vec![left], None, line)?;
+                if operator == "!in" {
+                    self.not(call, line)?
+                } else {
+                    call
+                }
+            }
+            "+" | "-" | "*" | "/" | "%" | ".." | "..<" => {
+                let name = match operator {
+                    "+" => "plus",
+                    "-" => "minus",
+                    "*" => "times",
+                    "/" => "div",
+                    "%" => "rem",
+                    ".." => "rangeTo",
+                    _ => "rangeUntil",
+                };
+                let left = self.expr(left, None)?;
+                self.operator_call(left, name, vec![right], None, line)?
+            }
+            infix => {
+                let left = self.expr(left, None)?;
+                let arguments: &'a [ast::Argument] = Box::leak(
+                    vec![ast::Argument {
+                        name: None,
+                        spread: false,
+                        value: right.clone(),
+                    }]
+                    .into_boxed_slice(),
+                );
+                self.resolve_call(
+                    infix,
+                    Explicit::Value {
+                        value: left,
+                        safe: false,
+                    },
+                    arguments,
+                    None,
+                    &[],
+                    expected,
+                    line,
+                )?
+            }
+        })
+    }
+
+    /// `!value`, as the call of `Boolean.not`.
+    fn not(&mut self, value: Expr<'a>, line: u32) -> Result<Expr<'a>, String> {
+        let not = lookup::member_functions(self.session, &Type::boolean(), "not")?
+            .into_iter()
+            .next()
+            .map(|m| m.symbol);
+        Ok(match not {
+            Some(function) => Expr::Call {
+                function,
+                dispatch: Some(Box::new(value)),
+                extension: None,
+                type_args: Vec::new(),
+                args: Vec::new(),
+                safe: false,
+                ty: Type::boolean(),
+                line,
+            },
+            None => value,
+        })
+    }
+
+    // ---- smart casts ----
+
+    /// What a condition tells when it is true and when it is false.
+    pub fn condition_info(
+        &self,
+        condition: &Expr<'a>,
+    ) -> (HashMap<FlowKey, Type>, HashMap<FlowKey, Type>) {
+        let mut on_true = HashMap::new();
+        let mut on_false = HashMap::new();
+        match condition {
+            Expr::TypeOp {
+                operator: operator @ (TypeOperator::Is | TypeOperator::NotIs),
+                operand,
+                target,
+                ..
+            } => {
+                if let Some(key) = flow_key(operand) {
+                    let narrowed = target.clone();
+                    if *operator == TypeOperator::Is {
+                        on_true.insert(key, narrowed);
+                    } else {
+                        on_false.insert(key, narrowed);
+                    }
+                }
+            }
+            Expr::Equality {
+                operator:
+                    operator @ (EqualityOperator::Equals
+                    | EqualityOperator::NotEquals
+                    | EqualityOperator::Identity
+                    | EqualityOperator::NotIdentity),
+                left,
+                right,
+                ..
+            } => {
+                let null_check = |value: &Expr<'a>, other: &Expr<'a>| -> Option<(FlowKey, Type)> {
+                    let is_null = matches!(
+                        other,
+                        Expr::Const {
+                            value: Constant::Null,
+                            ..
+                        }
+                    );
+                    if !is_null {
+                        return None;
+                    }
+                    flow_key(value).map(|key| (key, value.ty().with_nullable(false)))
+                };
+                let found = null_check(left, right).or_else(|| null_check(right, left));
+                if let Some((key, ty)) = found {
+                    if matches!(
+                        operator,
+                        EqualityOperator::NotEquals | EqualityOperator::NotIdentity
+                    ) {
+                        on_true.insert(key, ty);
+                    } else {
+                        on_false.insert(key, ty);
+                    }
+                }
+            }
+            Expr::And { left, right, .. } => {
+                let (left_true, _) = self.condition_info(left);
+                let (right_true, _) = self.condition_info(right);
+                on_true.extend(left_true);
+                on_true.extend(right_true);
+            }
+            Expr::Or { left, right, .. } => {
+                let (_, left_false) = self.condition_info(left);
+                let (_, right_false) = self.condition_info(right);
+                on_false.extend(left_false);
+                on_false.extend(right_false);
+            }
+            Expr::Call {
+                function,
+                dispatch: Some(value),
+                args,
+                ..
+            } if function.name == "not" && args.is_empty() => {
+                let (inner_true, inner_false) = self.condition_info(value);
+                on_true = inner_false;
+                on_false = inner_true;
+            }
+            _ => {}
+        }
+        (on_true, on_false)
+    }
+
+    // ---- control flow ----
+
+    fn if_expr(
+        &mut self,
+        condition: &'a ast::Expr,
+        then: &'a ast::Expr,
+        otherwise: Option<&'a ast::Expr>,
+        expected: Option<&Type>,
+        line: u32,
+    ) -> Result<Expr<'a>, String> {
+        let condition = self.expr(condition, Some(&Type::boolean()))?;
+        let (on_true, on_false) = self.condition_info(&condition);
+        self.flow.push(on_true);
+        let then_checked = self.branch(then, expected);
+        self.flow.pop();
+        let then_checked = then_checked?;
+        self.flow.push(on_false.clone());
+        let otherwise_checked = otherwise.map(|otherwise| self.branch(otherwise, expected));
+        self.flow.pop();
+        let otherwise_checked = otherwise_checked.transpose()?;
+        // A branch whose generic call had nothing to infer from takes the other branch's type
+        // (FIR completes `if` as one call over its branches).
+        let (then_checked, otherwise_checked) = match (&otherwise_checked, otherwise) {
+            (Some(other), Some(other_ast)) if expected.is_none() => {
+                if self.is_unconstrained(&then_checked) && !self.is_unconstrained(other) {
+                    let wanted = other.ty();
+                    let rechecked = self.branch(then, Some(&wanted))?;
+                    (rechecked, otherwise_checked)
+                } else if self.is_unconstrained(other) && !self.is_unconstrained(&then_checked) {
+                    let wanted = then_checked.ty();
+                    let rechecked = self.branch(other_ast, Some(&wanted))?;
+                    (then_checked, Some(rechecked))
+                } else {
+                    (then_checked, otherwise_checked)
+                }
+            }
+            _ => (then_checked, otherwise_checked),
+        };
+        let then_jumps = is_nothing(&then_checked.ty()) && !then_checked.ty().is_marked_nullable();
+        let else_jumps = otherwise_checked
+            .as_ref()
+            .is_some_and(|e| is_nothing(&e.ty()) && !e.ty().is_marked_nullable());
+        // After an `if` whose branch always jumps, the other branch's knowledge holds.
+        if then_jumps && !else_jumps {
+            for (key, ty) in on_false {
+                self.set_flow(key, ty);
+            }
+        }
+        let ty = match &otherwise_checked {
+            None => Type::unit(),
+            Some(otherwise) => match expected {
+                Some(expected)
+                    if !matches!(expected, Type::Error) && !expected.is_class(&kotlin("Unit")) =>
+                {
+                    self.session
+                        .common_supertype(&[then_checked.ty(), otherwise.ty()])?
+                }
+                _ => self
+                    .session
+                    .common_supertype(&[then_checked.ty(), otherwise.ty()])?,
+            },
+        };
+        Ok(Expr::If {
+            condition: Box::new(condition),
+            then: Box::new(then_checked),
+            otherwise: otherwise_checked.map(Box::new),
+            ty,
+            line,
+        })
+    }
+
+    /// A branch of `if` or `when`: a block (whose last expression is the value) or an expression.
+    fn branch(&mut self, body: &'a ast::Expr, expected: Option<&Type>) -> Result<Expr<'a>, String> {
+        match body {
+            ast::Expr::Block(block) => self.block(block, expected, false),
+            other => self.expr(other, expected),
+        }
+    }
+
+    fn when_expr(
+        &mut self,
+        subject: Option<&'a ast::WhenSubject>,
+        entries: &'a [ast::WhenEntry],
+        expected: Option<&Type>,
+        line: u32,
+    ) -> Result<Expr<'a>, String> {
+        self.scopes.push(LocalScope::default());
+        let subject_checked = match subject {
+            Some(ast::WhenSubject::Expression(value)) => {
+                let value = self.expr(value, None)?;
+                let key = flow_key(&value);
+                let id = self.declare_local("<subject>", value.ty(), LocalKind::Temporary, line);
+                Some((id, value, key))
+            }
+            Some(ast::WhenSubject::Variable { name, ty, value }) => {
+                let declared = ty.as_ref().map(|t| self.written_type(t));
+                let value = self.expr(value, declared.as_ref())?;
+                let ty = declared.unwrap_or_else(|| value.ty());
+                let id = self.declare_local(name, ty, LocalKind::Val, line);
+                Some((id, value, Some(FlowKey::Local(id))))
+            }
+            None => None,
+        };
+        let mut branches = Vec::new();
+        let mut types = Vec::new();
+        let mut has_else = false;
+        let mut accumulated_false: Vec<HashMap<FlowKey, Type>> = Vec::new();
+        for entry in entries {
+            let mut conditions = Vec::new();
+            let mut on_true = HashMap::new();
+            for condition in &entry.conditions {
+                let checked = match (condition, &subject_checked) {
+                    (ast::WhenCondition::Expression(value), Some((id, _, _))) => {
+                        let value = self.expr(value, None)?;
+                        let subject = Expr::GetLocal {
+                            id: *id,
+                            ty: self.local_type(*id),
+                            line: entry.line,
+                        };
+                        Expr::Equality {
+                            operator: EqualityOperator::Equals,
+                            left: Box::new(subject),
+                            right: Box::new(value),
+                            line: entry.line,
+                        }
+                    }
+                    (ast::WhenCondition::Expression(value), None) => {
+                        self.expr(value, Some(&Type::boolean()))?
+                    }
+                    (ast::WhenCondition::In { negated, range }, Some((id, _, _))) => {
+                        let collection = self.expr(range, None)?;
+                        let subject: &'a ast::Expr = Box::leak(Box::new(ast::Expr::Name {
+                            name: "<subject>".to_owned(),
+                            line: entry.line,
+                        }));
+                        // The subject is passed as the temporary.
+                        let _ = subject;
+                        let subject_value = Expr::GetLocal {
+                            id: *id,
+                            ty: self.local_type(*id),
+                            line: entry.line,
+                        };
+                        let call = self.contains_call(collection, subject_value, entry.line)?;
+                        if *negated {
+                            self.not(call, entry.line)?
+                        } else {
+                            call
+                        }
+                    }
+                    (ast::WhenCondition::Is { negated, ty }, Some((id, _, key))) => {
+                        let target = self.written_type(ty);
+                        if !*negated {
+                            on_true.insert(FlowKey::Local(*id), target.clone());
+                            if let Some(key) = key {
+                                on_true.insert(key.clone(), target.clone());
+                            }
+                        }
+                        Expr::TypeOp {
+                            operator: if *negated {
+                                TypeOperator::NotIs
+                            } else {
+                                TypeOperator::Is
+                            },
+                            operand: Box::new(Expr::GetLocal {
+                                id: *id,
+                                ty: self.local_type(*id),
+                                line: entry.line,
+                            }),
+                            target,
+                            ty: Type::boolean(),
+                            line: entry.line,
+                        }
+                    }
+                    (_, None) => {
+                        self.error(entry.line, "a `when` condition without a subject");
+                        Checker::error_expr(entry.line)
+                    }
+                };
+                if subject_checked.is_none() {
+                    let (cond_true, _) = self.condition_info(&checked);
+                    if entry.conditions.len() == 1 {
+                        on_true.extend(cond_true);
+                    }
+                }
+                conditions.push(checked);
+            }
+            if entry.conditions.is_empty() {
+                has_else = true;
+            }
+            let mut level: HashMap<FlowKey, Type> = HashMap::new();
+            for falses in &accumulated_false {
+                level.extend(falses.clone());
+            }
+            level.extend(on_true);
+            self.flow.push(level);
+            let body = self.branch(&entry.body, expected);
+            self.flow.pop();
+            let body = body?;
+            if subject_checked.is_none() && conditions.len() == 1 {
+                let (_, cond_false) = self.condition_info(&conditions[0]);
+                accumulated_false.push(cond_false);
+            }
+            types.push(body.ty());
+            branches.push(WhenBranch {
+                conditions,
+                body,
+                line: entry.line,
+            });
+        }
+        if expected.is_none() {
+            let settled: Vec<Type> = branches
+                .iter()
+                .filter(|b| !self.is_unconstrained(&b.body))
+                .map(|b| b.body.ty())
+                .collect();
+            if !settled.is_empty() && settled.len() < branches.len() {
+                let wanted = self.session.common_supertype(&settled)?;
+                for (index, entry) in entries.iter().enumerate() {
+                    if self.is_unconstrained(&branches[index].body) {
+                        let rechecked = self.branch(&entry.body, Some(&wanted))?;
+                        types[index] = rechecked.ty();
+                        branches[index].body = rechecked;
+                    }
+                }
+            }
+        }
+        self.scopes.pop();
+        let exhaustive = has_else || self.when_is_exhaustive(&subject_checked, &branches)?;
+        let ty = if exhaustive {
+            self.session.common_supertype(&types)?
+        } else {
+            Type::unit()
+        };
+        Ok(Expr::When {
+            subject: subject_checked.map(|(id, value, _)| (id, Box::new(value))),
+            branches,
+            ty,
+            exhaustive: exhaustive && !has_else,
+            line,
+        })
+    }
+
+    /// Whether a `when` without `else` covers every case: all entries of an enum, all subclasses of
+    /// a sealed class, or both Boolean values.
+    fn when_is_exhaustive(
+        &self,
+        subject: &Option<(LocalId, Expr<'a>, Option<FlowKey>)>,
+        branches: &[WhenBranch<'a>],
+    ) -> Result<bool, String> {
+        let Some((id, _, _)) = subject else {
+            return Ok(false);
+        };
+        let ty = self.local_type(*id);
+        let Some(class_id) = ty.class_id() else {
+            return Ok(false);
+        };
+        let Some(class) = self.session.class(class_id)? else {
+            return Ok(false);
+        };
+        if class.kind == ClassKind::Enum {
+            let mut covered = Vec::new();
+            for branch in branches {
+                for condition in &branch.conditions {
+                    if let Expr::Equality { right, .. } = condition
+                        && let Expr::EnumEntry { name, .. } = right.as_ref()
+                    {
+                        covered.push(name.clone());
+                    }
+                }
+            }
+            return Ok(class
+                .enum_entries
+                .iter()
+                .all(|entry| covered.contains(entry)));
+        }
+        if class.modality == crate::symbols::Modality::Sealed {
+            return Ok(true);
+        }
+        if class_id.package == "kotlin" && class_id.relative == "Boolean" {
+            return Ok(branches.len() >= 2);
+        }
+        Ok(false)
+    }
+
+    fn contains_call(
+        &mut self,
+        collection: Expr<'a>,
+        element: Expr<'a>,
+        line: u32,
+    ) -> Result<Expr<'a>, String> {
+        // Resolve `collection.contains(element)` with an already checked argument.
+        let id = self.declare_local("<element>", element.ty(), LocalKind::Temporary, line);
+        let name: &'a ast::Expr = Box::leak(Box::new(ast::Expr::Name {
+            name: "<element>".to_owned(),
+            line,
+        }));
+        let _ = id;
+        let call = self.operator_call(collection, "contains", vec![name], None, line)?;
+        // Replace the temporary read with the element itself.
+        Ok(replace_local(call, id, element))
+    }
+
+    // ---- blocks and statements ----
+
+    /// A block; its value is its last expression (`Unit` if it has none or it is not an expression).
+    pub fn block(
+        &mut self,
+        block: &'a ast::Block,
+        expected: Option<&Type>,
+        function_body: bool,
+    ) -> Result<Expr<'a>, String> {
+        self.scopes.push(LocalScope::default());
+        self.flow.push(HashMap::new());
+        let mut statements = Vec::new();
+        let count = block.statements.len();
+        for (index, statement) in block.statements.iter().enumerate() {
+            let last = index + 1 == count;
+            let checked = if last && !function_body {
+                match statement {
+                    ast::Statement::Expression(value) => {
+                        Statement::Expr(self.expr(value, expected)?)
+                    }
+                    other => self.statement(other, None)?,
+                }
+            } else {
+                self.statement(statement, None)?
+            };
+            statements.push(checked);
+        }
+        self.flow.pop();
+        self.scopes.pop();
+        let ty = if function_body {
+            Type::unit()
+        } else {
+            match statements.last() {
+                Some(Statement::Expr(value)) => value.ty(),
+                _ => Type::unit(),
+            }
+        };
+        Ok(Expr::Block {
+            statements,
+            ty,
+            line: block.line,
+            end_line: block.end_line,
+        })
+    }
+
+    pub fn statement(
+        &mut self,
+        statement: &'a ast::Statement,
+        label: Option<String>,
+    ) -> Result<Statement<'a>, String> {
+        Ok(match statement {
+            ast::Statement::Expression(value) => Statement::Expr(self.expr(value, None)?),
+            ast::Statement::Declaration(ast::Declaration::Property(property)) => {
+                let declared = property.ty.as_ref().map(|t| self.written_type(t));
+                let value = match (&property.initializer, &property.delegate) {
+                    (Some(value), _) => Some(self.expr(value, declared.as_ref())?),
+                    (None, Some(delegate)) => {
+                        let checked = self.expr(delegate, None)?;
+                        let value_type = self.delegate_value_type(&checked.ty(), property.line)?;
+                        let id = self.declare_local(
+                            &property.name,
+                            declared.clone().unwrap_or(value_type),
+                            LocalKind::Val,
+                            property.line,
+                        );
+                        return Ok(Statement::Local {
+                            id,
+                            value: Some(checked),
+                        });
+                    }
+                    (None, None) => None,
+                };
+                let ty = declared
+                    .unwrap_or_else(|| value.as_ref().map(|v| v.ty()).unwrap_or(Type::Error));
+                let id = self.declare_local(
+                    &property.name,
+                    ty,
+                    if property.mutable {
+                        LocalKind::Var
+                    } else {
+                        LocalKind::Val
+                    },
+                    property.line,
+                );
+                // A `val` initialized with a smart-cast value keeps the cast type.
+                Statement::Local { id, value }
+            }
+            ast::Statement::Declaration(ast::Declaration::Function(function)) => {
+                let key = self.key();
+                let symbol = self.session.source_function(
+                    function,
+                    Owner::Local(key),
+                    &self.context,
+                    Origin::Source { file: self.file },
+                )?;
+                let symbol = Rc::new(symbol);
+                if let Some(name) = &function.name
+                    && let Some(scope) = self.scopes.last_mut()
+                {
+                    scope
+                        .functions
+                        .entry(name.clone())
+                        .or_default()
+                        .push(Rc::clone(&symbol));
+                }
+                let id = self.declare_local(
+                    function.name.as_deref().unwrap_or("<anonymous>"),
+                    Type::Error,
+                    LocalKind::Val,
+                    function.line,
+                );
+                let saved_scopes = self.scopes.clone();
+                let saved_locals = self.locals.clone();
+                let (body, _) = self.check_local_function(&symbol)?;
+                self.scopes = saved_scopes;
+                self.locals = saved_locals;
+                Statement::Function {
+                    id,
+                    function: symbol,
+                    body,
+                }
+            }
+            ast::Statement::Declaration(ast::Declaration::Class(class)) => {
+                self.error(class.line, "local classes are not supported yet");
+                Statement::Expr(Checker::error_expr(class.line))
+            }
+            ast::Statement::Declaration(ast::Declaration::TypeAlias(alias)) => {
+                self.error(alias.line, "local typealiases are not supported");
+                Statement::Expr(Checker::error_expr(alias.line))
+            }
+            ast::Statement::Destructuring {
+                names,
+                value,
+                line,
+                mutable,
+            } => {
+                let value = self.expr(value, None)?;
+                let temporary =
+                    self.declare_local("<destruct>", value.ty(), LocalKind::Temporary, *line);
+                let mut components = Vec::new();
+                for (index, name) in names.iter().enumerate() {
+                    let receiver = Expr::GetLocal {
+                        id: temporary,
+                        ty: value.ty(),
+                        line: *line,
+                    };
+                    let component = format!("component{}", index + 1);
+                    let call = self.resolve_call(
+                        &component,
+                        Explicit::Value {
+                            value: receiver,
+                            safe: false,
+                        },
+                        &[],
+                        None,
+                        &[],
+                        None,
+                        *line,
+                    )?;
+                    if let Some(name) = name {
+                        let id = self.declare_local(
+                            name,
+                            call.ty(),
+                            if *mutable {
+                                LocalKind::Var
+                            } else {
+                                LocalKind::Val
+                            },
+                            *line,
+                        );
+                        components.push((id, call));
+                    }
+                }
+                Statement::Destructuring {
+                    temporary,
+                    value,
+                    components,
+                }
+            }
+            ast::Statement::Assignment {
+                operator,
+                target,
+                value,
+                line,
+            } => Statement::Expr(self.assignment(operator, target, value, *line)?),
+            ast::Statement::For {
+                variable,
+                iterable,
+                body,
+                line,
+                label: _,
+            } => {
+                let iterable_checked = self.expr(iterable, None)?;
+                let iterator_call = self.resolve_call(
+                    "iterator",
+                    Explicit::Value {
+                        value: iterable_checked.clone(),
+                        safe: false,
+                    },
+                    &[],
+                    None,
+                    &[],
+                    None,
+                    *line,
+                )?;
+                let iterator_type = iterator_call.ty();
+                let Expr::Call {
+                    function: iterator, ..
+                } = iterator_call
+                else {
+                    return Ok(Statement::Expr(Checker::error_expr(*line)));
+                };
+                let iterator_value = Expr::Const {
+                    value: Constant::Null,
+                    ty: iterator_type.clone(),
+                    line: *line,
+                };
+                let has_next = self.resolve_call(
+                    "hasNext",
+                    Explicit::Value {
+                        value: iterator_value.clone(),
+                        safe: false,
+                    },
+                    &[],
+                    None,
+                    &[],
+                    None,
+                    *line,
+                )?;
+                let next = self.resolve_call(
+                    "next",
+                    Explicit::Value {
+                        value: iterator_value,
+                        safe: false,
+                    },
+                    &[],
+                    None,
+                    &[],
+                    None,
+                    *line,
+                )?;
+                let (
+                    Expr::Call {
+                        function: has_next, ..
+                    },
+                    Expr::Call {
+                        function: next,
+                        ty: element,
+                        ..
+                    },
+                ) = (has_next, next)
+                else {
+                    return Ok(Statement::Expr(Checker::error_expr(*line)));
+                };
+                self.scopes.push(LocalScope::default());
+                let loop_key = self.key();
+                let (variable_id, destructured) = match variable {
+                    ast::LoopVariable::Name { name, ty } => {
+                        let ty = ty
+                            .as_ref()
+                            .map(|t| self.written_type(t))
+                            .unwrap_or(element.clone());
+                        (
+                            self.declare_local(name, ty, LocalKind::LoopVariable, *line),
+                            Vec::new(),
+                        )
+                    }
+                    ast::LoopVariable::Destructuring(names) => {
+                        let id = self.declare_local(
+                            "<loop>",
+                            element.clone(),
+                            LocalKind::LoopVariable,
+                            *line,
+                        );
+                        let mut parts = Vec::new();
+                        for (index, name) in names.iter().enumerate() {
+                            let receiver = Expr::GetLocal {
+                                id,
+                                ty: element.clone(),
+                                line: *line,
+                            };
+                            let component = format!("component{}", index + 1);
+                            let call = self.resolve_call(
+                                &component,
+                                Explicit::Value {
+                                    value: receiver,
+                                    safe: false,
+                                },
+                                &[],
+                                None,
+                                &[],
+                                None,
+                                *line,
+                            )?;
+                            if let Some(name) = name {
+                                let local =
+                                    self.declare_local(name, call.ty(), LocalKind::Val, *line);
+                                parts.push((local, call));
+                            }
+                        }
+                        (id, parts)
+                    }
+                };
+                self.loops.push((loop_key, label));
+                let body = self.branch(body, None);
+                self.loops.pop();
+                self.scopes.pop();
+                Statement::For {
+                    loop_key,
+                    variable: variable_id,
+                    destructured,
+                    iterable: iterable_checked,
+                    iterator,
+                    has_next,
+                    next,
+                    body: body?,
+                    line: *line,
+                }
+            }
+            ast::Statement::While {
+                condition,
+                body,
+                line,
+                ..
+            } => {
+                let condition = self.expr(condition, Some(&Type::boolean()))?;
+                let loop_key = self.key();
+                self.loops.push((loop_key, label));
+                let (on_true, _) = self.condition_info(&condition);
+                self.flow.push(on_true);
+                let body = self.branch(body, None);
+                self.flow.pop();
+                self.loops.pop();
+                Statement::While {
+                    loop_key,
+                    condition,
+                    body: body?,
+                    line: *line,
+                }
+            }
+            ast::Statement::DoWhile {
+                body,
+                condition,
+                line,
+                ..
+            } => {
+                let loop_key = self.key();
+                self.loops.push((loop_key, label));
+                let body = self.branch(body, None);
+                self.loops.pop();
+                let condition = self.expr(condition, Some(&Type::boolean()))?;
+                Statement::DoWhile {
+                    loop_key,
+                    body: body?,
+                    condition,
+                    line: *line,
+                }
+            }
+        })
+    }
+
+    fn check_local_function(
+        &mut self,
+        symbol: &Rc<FunctionSymbol<'a>>,
+    ) -> Result<(crate::fir::Body<'a>, Type), String> {
+        // A local function sees the enclosing scopes: check it in place.
+        let saved_scopes = self.scopes.clone();
+        let saved_locals = self.locals.clone();
+        let result = self.check_function_in_place(symbol);
+        self.scopes = saved_scopes;
+        self.locals = saved_locals;
+        result
+    }
+
+    fn check_function_in_place(
+        &mut self,
+        symbol: &Rc<FunctionSymbol<'a>>,
+    ) -> Result<(crate::fir::Body<'a>, Type), String> {
+        let Some(declaration) = symbol.declaration else {
+            return Ok((
+                crate::fir::Body {
+                    locals: Vec::new(),
+                    parameters: Vec::new(),
+                    body: None,
+                },
+                symbol.return_type.clone(),
+            ));
+        };
+        let saved_tower = self.tower.clone();
+        let saved_context = self.context.clone();
+        for (parameter, id) in declaration.type_parameters.iter().zip(&symbol.type_params) {
+            self.context.params.push((parameter.name.clone(), *id));
+        }
+        self.scopes.push(LocalScope::default());
+        let key = self.key();
+        let mut parameters = Vec::new();
+        for (parameter, value) in declaration.parameters.iter().zip(&symbol.params) {
+            parameters.push(self.declare_local(
+                &parameter.name,
+                value.ty.clone(),
+                LocalKind::Parameter,
+                parameter.line,
+            ));
+        }
+        if let Some(receiver) = &symbol.receiver {
+            self.tower.push(TowerElement::Receiver(Receiver {
+                ty: receiver.clone(),
+                value: ReceiverValue::This(ThisTarget::Receiver(key)),
+                label: declaration.name.clone(),
+            }));
+        }
+        let implicit = declaration.return_type.is_none()
+            && matches!(declaration.body, Some(ast::FunctionBody::Expression(_)));
+        let expected = if implicit {
+            None
+        } else {
+            Some(symbol.return_type.clone())
+        };
+        self.targets.push(ReturnTarget {
+            key,
+            label: declaration.name.clone(),
+            expected: expected.clone(),
+            returned: Vec::new(),
+        });
+        let (body, ty) = match &declaration.body {
+            Some(ast::FunctionBody::Expression(value)) => {
+                let checked = self.expr(value, expected.as_ref())?;
+                let ty = if implicit {
+                    checked.ty()
+                } else {
+                    symbol.return_type.clone()
+                };
+                (Some(checked), ty)
+            }
+            Some(ast::FunctionBody::Block(block)) => (
+                Some(self.block(block, None, true)?),
+                symbol.return_type.clone(),
+            ),
+            None => (None, symbol.return_type.clone()),
+        };
+        self.targets.pop();
+        self.tower = saved_tower;
+        self.context = saved_context;
+        if implicit {
+            self.session
+                .set_inferred_type(declaration as *const _ as usize, ty.clone());
+        }
+        Ok((
+            crate::fir::Body {
+                locals: Vec::new(),
+                parameters,
+                body,
+            },
+            ty,
+        ))
+    }
+
+    fn assignment(
+        &mut self,
+        operator: &str,
+        target: &'a ast::Expr,
+        value: &'a ast::Expr,
+        line: u32,
+    ) -> Result<Expr<'a>, String> {
+        if operator != "=" {
+            // `a += b`: `plusAssign` if it exists, else `a = a + b`.
+            let name = match operator {
+                "+=" => "plus",
+                "-=" => "minus",
+                "*=" => "times",
+                "/=" => "div",
+                _ => "rem",
+            };
+            let target_value = self.expr(target, None)?;
+            let assign_name = format!("{name}Assign");
+            let members = lookup::member_functions(self.session, &target_value.ty(), &assign_name)?;
+            let local_var = matches!(target, ast::Expr::Name { name, .. } if self.lookup_local(name).is_some_and(|id| self.locals[id as usize].kind == LocalKind::Var));
+            if !members.is_empty() && !local_var {
+                return self.operator_call(target_value, &assign_name, vec![value], None, line);
+            }
+            let combined = self.operator_call(target_value, name, vec![value], None, line)?;
+            return self.store(target, combined, line);
+        }
+        let expected = match target {
+            ast::Expr::Name { name, .. } => self.lookup_local(name).map(|id| self.local_type(id)),
+            _ => None,
+        };
+        let value = self.expr(value, expected.as_ref())?;
+        self.store(target, value, line)
+    }
+
+    /// Stores a value into a local, a property, or an indexed element.
+    fn store(
+        &mut self,
+        target: &'a ast::Expr,
+        value: Expr<'a>,
+        line: u32,
+    ) -> Result<Expr<'a>, String> {
+        match target {
+            ast::Expr::Name { name, line } => {
+                if let Some(id) = self.lookup_local(name) {
+                    self.forget_flow(&FlowKey::Local(id));
+                    return Ok(Expr::SetLocal {
+                        id,
+                        value: Box::new(value),
+                        line: *line,
+                    });
+                }
+                match self.property_in_tower(name, None, *line)? {
+                    Some(Expr::GetProperty {
+                        property,
+                        dispatch,
+                        extension,
+                        ..
+                    }) => Ok(Expr::SetProperty {
+                        property,
+                        dispatch,
+                        extension,
+                        value: Box::new(value),
+                        line: *line,
+                    }),
+                    _ => {
+                        self.error(*line, format!("cannot assign to `{name}`"));
+                        Ok(Checker::error_expr(*line))
+                    }
+                }
+            }
+            ast::Expr::Member { .. } => match self.expr(target, None)? {
+                Expr::GetProperty {
+                    property,
+                    dispatch,
+                    extension,
+                    ..
+                } => Ok(Expr::SetProperty {
+                    property,
+                    dispatch,
+                    extension,
+                    value: Box::new(value),
+                    line,
+                }),
+                _ => {
+                    self.error(line, "cannot assign to this member");
+                    Ok(Checker::error_expr(line))
+                }
+            },
+            ast::Expr::Index {
+                receiver, indices, ..
+            } => {
+                let receiver = self.expr(receiver, None)?;
+                let id = self.declare_local("<value>", value.ty(), LocalKind::Temporary, line);
+                let name: &'a ast::Expr = Box::leak(Box::new(ast::Expr::Name {
+                    name: "<value>".to_owned(),
+                    line,
+                }));
+                let mut arguments: Vec<&'a ast::Expr> = indices.iter().collect();
+                arguments.push(name);
+                let scope_value = value.clone();
+                if let Some(scope) = self.scopes.last_mut() {
+                    scope.values.insert("<value>".to_owned(), id);
+                }
+                let call = self.operator_call(receiver, "set", arguments, None, line)?;
+                Ok(replace_local(call, id, scope_value))
+            }
+            ast::Expr::Parenthesized(inner) => self.store(inner, value, line),
+            _ => {
+                self.error(line, "cannot assign to this expression");
+                Ok(Checker::error_expr(line))
+            }
+        }
+    }
+
+    // ---- lambdas, functions, objects ----
+
+    /// A lambda, against the function type its context expects (which gives its parameter types).
+    pub fn lambda(
+        &mut self,
+        lambda: &'a ast::Lambda,
+        expected: Option<&Type>,
+        label: Option<String>,
+    ) -> Result<Expr<'a>, String> {
+        let expected = match expected {
+            Some(Type::Flexible(lower, _)) => Some(lower.as_ref().clone()),
+            other => other.cloned(),
+        };
+        let parts = match &expected {
+            Some(ty) => match function_type_parts(ty) {
+                Some(parts) => Some(parts),
+                None => self
+                    .sam_function_type(ty)?
+                    .and_then(|t| function_type_parts(&t)),
+            },
+            None => None,
+        };
+        let (receiver, expected_params, expected_result) = match parts {
+            Some((receiver, params, result)) => (receiver, params, Some(result)),
+            None => (None, Vec::new(), None),
+        };
+        self.scopes.push(LocalScope::default());
+        let key = self.key();
+        self.lambda_keys.push(key);
+        let mut parameters = Vec::new();
+        let mut parameter_types = Vec::new();
+        if lambda.has_arrow || !lambda.parameters.is_empty() {
+            for (index, parameter) in lambda.parameters.iter().enumerate() {
+                let expected_type = expected_params.get(index).cloned().unwrap_or(Type::Error);
+                match parameter {
+                    ast::LambdaParameter::Name { name, ty } => {
+                        let ty = ty
+                            .as_ref()
+                            .map(|t| self.written_type(t))
+                            .unwrap_or(expected_type);
+                        parameter_types.push(ty.clone());
+                        parameters.push(self.declare_local(
+                            name,
+                            ty,
+                            LocalKind::Parameter,
+                            lambda.line,
+                        ));
+                    }
+                    ast::LambdaParameter::Destructuring(names) => {
+                        parameter_types.push(expected_type.clone());
+                        let id = self.declare_local(
+                            "<destruct>",
+                            expected_type.clone(),
+                            LocalKind::Parameter,
+                            lambda.line,
+                        );
+                        parameters.push(id);
+                        for (index, name) in names.iter().enumerate() {
+                            let receiver = Expr::GetLocal {
+                                id,
+                                ty: expected_type.clone(),
+                                line: lambda.line,
+                            };
+                            let component = format!("component{}", index + 1);
+                            let call = self.resolve_call(
+                                &component,
+                                Explicit::Value {
+                                    value: receiver,
+                                    safe: false,
+                                },
+                                &[],
+                                None,
+                                &[],
+                                None,
+                                lambda.line,
+                            )?;
+                            if let Some(name) = name {
+                                self.declare_local(name, call.ty(), LocalKind::Val, lambda.line);
+                            }
+                        }
+                    }
+                }
+            }
+        } else if expected_params.len() == 1 {
+            parameter_types.push(expected_params[0].clone());
+            parameters.push(self.declare_local(
+                "it",
+                expected_params[0].clone(),
+                LocalKind::Parameter,
+                lambda.line,
+            ));
+        }
+        let saved_tower = self.tower.clone();
+        if let Some(receiver) = &receiver {
+            self.tower.push(TowerElement::Receiver(Receiver {
+                ty: receiver.clone(),
+                value: ReceiverValue::This(ThisTarget::Receiver(key)),
+                label: label.clone(),
+            }));
+        }
+        let unit_result = expected_result
+            .as_ref()
+            .is_some_and(|r| r.is_class(&kotlin("Unit")));
+        let expected_body = expected_result.clone().filter(|r| {
+            !unit_result && !matches!(r, Type::Param { .. }) && !matches!(r, Type::Error)
+        });
+        self.targets.push(ReturnTarget {
+            key,
+            label: label.clone(),
+            expected: expected_body.clone(),
+            returned: Vec::new(),
+        });
+        let body = self.block(&lambda.body, expected_body.as_ref(), false)?;
+        let target = self.targets.pop().expect("pushed above");
+        self.tower = saved_tower;
+        self.scopes.pop();
+        let result = if unit_result {
+            Type::unit()
+        } else {
+            let mut types: Vec<Type> = target.returned;
+            if !lambda.body.statements.is_empty() {
+                let last_is_expression = matches!(
+                    lambda.body.statements.last(),
+                    Some(ast::Statement::Expression(_))
+                );
+                types.push(if last_is_expression {
+                    body.ty()
+                } else {
+                    Type::unit()
+                });
+            } else {
+                types.push(Type::unit());
+            }
+            self.session.common_supertype(&types)?
+        };
+        // A lambda for a functional interface keeps the function type; the call converts it.
+        let ty = Type::function(receiver.clone(), parameter_types.clone(), result.clone());
+        Ok(Expr::Lambda(Rc::new(Lambda {
+            key,
+            parameters,
+            receiver,
+            return_type: result,
+            ty,
+            body: Box::new(body),
+            line: lambda.line,
+        })))
+    }
+
+    fn anonymous_function(
+        &mut self,
+        function: &'a ast::FunctionDeclaration,
+        expected: Option<&Type>,
+    ) -> Result<Expr<'a>, String> {
+        let key = self.key();
+        let symbol = Rc::new(self.session.source_function(
+            function,
+            Owner::Local(key),
+            &self.context,
+            Origin::Source { file: self.file },
+        )?);
+        let (body, ty) = self.check_local_function(&symbol)?;
+        let params: Vec<Type> = symbol.params.iter().map(|p| p.ty.clone()).collect();
+        let function_type = Type::function(symbol.receiver.clone(), params, ty.clone());
+        let _ = expected;
+        Ok(Expr::Lambda(Rc::new(Lambda {
+            key,
+            parameters: body.parameters.clone(),
+            receiver: symbol.receiver.clone(),
+            return_type: ty,
+            ty: function_type,
+            body: Box::new(
+                body.body
+                    .unwrap_or_else(|| Checker::error_expr(function.line)),
+            ),
+            line: function.line,
+        })))
+    }
+
+    fn object_expression(
+        &mut self,
+        supertypes: &'a [ast::Supertype],
+        body: Option<&'a ast::ClassBody>,
+        line: u32,
+    ) -> Result<Expr<'a>, String> {
+        let mut types = Vec::new();
+        for supertype in supertypes {
+            let ty = self.written_type(&supertype.ty);
+            if let Some(arguments) = &supertype.arguments
+                && let Some(id) = ty.class_id().cloned()
+                && let Some(class) = self.session.class(&id)?
+            {
+                let constructors = class.constructors.clone();
+                self.resolve_constructor_call(&constructors, &ty, arguments, None, supertype.line)?;
+            }
+            types.push(ty);
+        }
+        let empty = ast::ClassBody::default();
+        let body: &'a ast::ClassBody = match body {
+            Some(body) => body,
+            None => Box::leak(Box::new(empty)),
+        };
+        let (id, _) = self.check_anonymous_members(body, types)?;
+        Ok(Expr::AnonymousObject {
+            class: id.clone(),
+            ty: Type::simple(id),
+            line,
+        })
+    }
+
+    fn callable_reference(
+        &mut self,
+        receiver: Option<&'a ast::Expr>,
+        name: &str,
+        expected: Option<&Type>,
+        line: u32,
+    ) -> Result<Expr<'a>, String> {
+        let expected_parts = expected.and_then(function_type_parts);
+        let (bound, receiver_type) = match receiver {
+            None => (None, None),
+            Some(receiver) => match self.qualifier(receiver)? {
+                Qualifier::Value(value) => {
+                    let ty = value.ty();
+                    (Some(Box::new(value)), Some(ty))
+                }
+                Qualifier::Class(id) => (None, Some(Type::simple(id))),
+                Qualifier::Package(_) => (None, None),
+            },
+        };
+        // Candidates: members of the receiver type, top-level functions, constructors.
+        let mut functions: Vec<Rc<FunctionSymbol<'a>>> = Vec::new();
+        if let Some(ty) = &receiver_type {
+            functions.extend(
+                lookup::member_functions(self.session, ty, name)?
+                    .into_iter()
+                    .map(|m| m.symbol),
+            );
+            if functions.is_empty() {
+                for kind in lookup::IMPORT_KINDS.iter().rev() {
+                    let found =
+                        lookup::importing_scope_callables(self.session, self.file, *kind, name)?;
+                    functions.extend(found.functions.into_iter().filter(|f| f.receiver.is_some()));
+                }
+            }
+            if functions.is_empty()
+                && let Some(member) = lookup::member_properties(self.session, ty, name)?
+                    .into_iter()
+                    .next()
+            {
+                let ty = Type::class(
+                    ClassId::new("kotlin.reflect", "KProperty1"),
+                    vec![
+                        TypeArg::Type(
+                            Variance::Invariant,
+                            receiver_type.clone().unwrap_or(Type::Error),
+                        ),
+                        TypeArg::Type(Variance::Out, member.symbol.ty.clone()),
+                    ],
+                );
+                return Ok(Expr::CallableReference {
+                    target: crate::fir::CallableTarget::Property(member.symbol),
+                    bound,
+                    ty,
+                    line,
+                });
+            }
+        } else {
+            for scope in self.scopes.iter().rev() {
+                if let Some(found) = scope.functions.get(name) {
+                    functions.extend(found.iter().cloned());
+                }
+            }
+            for kind in lookup::IMPORT_KINDS.iter().rev() {
+                if !functions.is_empty() {
+                    break;
+                }
+                let found =
+                    lookup::importing_scope_callables(self.session, self.file, *kind, name)?;
+                functions.extend(found.functions);
+            }
+            if functions.is_empty()
+                && let Some(Qualifier::Class(id)) = self.qualifier_of_name(name)?
+                && let Some(class) = self.session.class(&id)?
+            {
+                let constructor = class.constructors.first().cloned();
+                if let Some(constructor) = constructor {
+                    let params: Vec<Type> =
+                        constructor.params.iter().map(|p| p.ty.clone()).collect();
+                    let mut args: Vec<TypeArg> = params
+                        .into_iter()
+                        .map(|p| TypeArg::Type(Variance::Invariant, p))
+                        .collect();
+                    let arity = args.len();
+                    args.push(TypeArg::Type(Variance::Invariant, Type::simple(id)));
+                    let ty = Type::class(
+                        ClassId::new("kotlin.reflect", format!("KFunction{arity}")),
+                        args,
+                    );
+                    return Ok(Expr::CallableReference {
+                        target: crate::fir::CallableTarget::Constructor(constructor),
+                        bound: None,
+                        ty,
+                        line,
+                    });
+                }
+            }
+        }
+        let chosen = match &expected_parts {
+            Some((expected_receiver, params, _)) => {
+                // The arity of a reference: its parameters, plus the receiver when it is not bound.
+                let wanted = params.len() + usize::from(expected_receiver.is_some());
+                let unbound = receiver_type.is_some() && bound.is_none();
+                functions
+                    .iter()
+                    .find(|f| {
+                        f.params.len()
+                            + usize::from(
+                                unbound
+                                    || (f.receiver.is_some()
+                                        && bound.is_none()
+                                        && receiver_type.is_none()),
+                            )
+                            == wanted
+                    })
+                    .or_else(|| functions.first())
+                    .cloned()
+            }
+            None => functions.first().cloned(),
+        };
+        let Some(function) = chosen else {
+            self.error(line, format!("unresolved callable reference `{name}`"));
+            return Ok(Checker::error_expr(line));
+        };
+        // The reference's type is the referenced function's own signature, as a `KFunctionN`; the
+        // receiver's type arguments are substituted, and an unbound receiver comes first.
+        let substitution = match &receiver_type {
+            Some(ty) => self.member_substitution(ty, &function)?,
+            None => HashMap::new(),
+        };
+        let return_type = substitute(&self.function_return_type(&function)?, &substitution);
+        let mut params: Vec<Type> = Vec::new();
+        if bound.is_none() {
+            if let Some(receiver) = &function.receiver {
+                params.push(substitute(receiver, &substitution));
+            } else if let Some(ty) = &receiver_type {
+                params.push(ty.clone());
+            }
+        }
+        params.extend(
+            function
+                .params
+                .iter()
+                .map(|p| substitute(&p.ty, &substitution)),
+        );
+        let ty = Type::class(
+            ClassId::new("kotlin.reflect", format!("KFunction{}", params.len())),
+            {
+                let mut args: Vec<TypeArg> = params
+                    .into_iter()
+                    .map(|p| TypeArg::Type(Variance::Invariant, p))
+                    .collect();
+                args.push(TypeArg::Type(Variance::Invariant, return_type));
+                args
+            },
+        );
+        Ok(Expr::CallableReference {
+            target: crate::fir::CallableTarget::Function(function),
+            bound,
+            ty,
+            line,
+        })
+    }
+}
+
+/// The smart-cast key of an expression: a local or `this` (through casts).
+pub fn flow_key(expr: &Expr<'_>) -> Option<FlowKey> {
+    match expr {
+        Expr::GetLocal { id, .. } => Some(FlowKey::Local(*id)),
+        Expr::This { target, .. } => Some(FlowKey::This(target.clone())),
+        Expr::TypeOp {
+            operator: TypeOperator::SmartCast,
+            operand,
+            ..
+        } => flow_key(operand),
+        _ => None,
+    }
+}
+
+/// An integer literal, typed by its suffix and by the type its context expects.
+fn integer_literal<'a>(text: &str, expected: Option<&Type>, line: u32, negative: bool) -> Expr<'a> {
+    let clean = text.replace('_', "");
+    let (digits, long_suffix) = match clean.strip_suffix('L') {
+        Some(digits) => (digits.to_owned(), true),
+        None => (clean.clone(), false),
+    };
+    let digits = digits.trim_end_matches(['u', 'U']).to_owned();
+    let value: i128 = if let Some(hex) = digits
+        .strip_prefix("0x")
+        .or_else(|| digits.strip_prefix("0X"))
+    {
+        i128::from_str_radix(hex, 16).unwrap_or(0)
+    } else if let Some(binary) = digits
+        .strip_prefix("0b")
+        .or_else(|| digits.strip_prefix("0B"))
+    {
+        i128::from_str_radix(binary, 2).unwrap_or(0)
+    } else {
+        digits.parse().unwrap_or(0)
+    };
+    let value = if negative { -value } else { value };
+    let expected_class = expected
+        .and_then(|t| t.class_id())
+        .map(|id| id.relative.clone());
+    let (constant, name) = match expected_class.as_deref() {
+        _ if long_suffix => (Constant::Long(value as i64), "Long"),
+        Some("Long") => (Constant::Long(value as i64), "Long"),
+        Some("Short") => (Constant::Short(value as i16), "Short"),
+        Some("Byte") => (Constant::Byte(value as i8), "Byte"),
+        _ if value > i128::from(i32::MAX) || value < i128::from(i32::MIN) => {
+            (Constant::Long(value as i64), "Long")
+        }
+        _ => (Constant::Int(value as i32), "Int"),
+    };
+    Expr::Const {
+        value: constant,
+        ty: Type::simple(kotlin(name)),
+        line,
+    }
+}
+
+/// Replaces reads of a temporary local with an expression (an argument checked before the call).
+fn replace_local<'a>(expr: Expr<'a>, id: LocalId, value: Expr<'a>) -> Expr<'a> {
+    match expr {
+        Expr::GetLocal { id: found, .. } if found == id => value,
+        Expr::Call {
+            function,
+            dispatch,
+            extension,
+            type_args,
+            args,
+            safe,
+            ty,
+            line,
+        } => Expr::Call {
+            function,
+            dispatch: dispatch.map(|d| Box::new(replace_local(*d, id, value.clone()))),
+            extension: extension.map(|e| Box::new(replace_local(*e, id, value.clone()))),
+            type_args,
+            args: args
+                .into_iter()
+                .map(|arg| match arg {
+                    Argument::Value(v) => Argument::Value(replace_local(v, id, value.clone())),
+                    other => other,
+                })
+                .collect(),
+            safe,
+            ty,
+            line,
+        },
+        Expr::TypeOp {
+            operator,
+            operand,
+            target,
+            ty,
+            line,
+        } => Expr::TypeOp {
+            operator,
+            operand: Box::new(replace_local(*operand, id, value)),
+            target,
+            ty,
+            line,
+        },
+        other => other,
+    }
+}

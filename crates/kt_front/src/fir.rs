@@ -1,0 +1,429 @@
+//! The typed tree: the result of checking a body. Every call is bound to its symbol, every
+//! expression has its type, and implicit receivers and smart casts are explicit. It plays the role
+//! of FIR after body resolution; `fir2ir`'s shapes (temporaries for safe calls, `for` loops over
+//! iterators, ...) are built from it in the next layer.
+
+use std::rc::Rc;
+
+use crate::names::ClassId;
+use crate::symbols::{FunctionSymbol, PropertySymbol};
+use crate::types::Type;
+
+/// A local variable, parameter or temporary, by index in its function's table.
+pub type LocalId = u32;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LocalKind {
+    Val,
+    Var,
+    Parameter,
+    /// The value of a `when` subject, `val` in `when (val x = ...)`, or a temporary.
+    Temporary,
+    CatchParameter,
+    LoopVariable,
+}
+
+#[derive(Debug, Clone)]
+pub struct Local {
+    pub name: String,
+    pub ty: Type,
+    pub kind: LocalKind,
+    pub line: u32,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Constant {
+    Int(i32),
+    Long(i64),
+    Short(i16),
+    Byte(i8),
+    Double(f64),
+    Float(f32),
+    Char(u16),
+    String(String),
+    Boolean(bool),
+    Null,
+}
+
+/// What `this` refers to: the instance of a class, or the extension receiver of a function or
+/// lambda (by its key in the checker).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum ThisTarget {
+    Class(ClassId),
+    /// The extension receiver of the function or lambda with this key.
+    Receiver(u32),
+}
+
+/// A property access target.
+#[derive(Clone)]
+pub enum PropertyTarget<'a> {
+    Property(Rc<PropertySymbol<'a>>),
+    /// A Java getter seen as a property (`uri.path` for `getPath()`), with its setter if any.
+    JavaAccessor {
+        getter: Rc<FunctionSymbol<'a>>,
+        setter: Option<Rc<FunctionSymbol<'a>>>,
+    },
+}
+
+#[derive(Clone)]
+pub enum Argument<'a> {
+    Value(Expr<'a>),
+    /// The arguments of a `vararg` parameter; spread arguments are marked.
+    Vararg(Vec<(bool, Expr<'a>)>),
+    /// A parameter left to its default value.
+    Default,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TypeOperator {
+    Is,
+    NotIs,
+    As,
+    SafeAs,
+    /// A smart cast: the value is known to have the type.
+    SmartCast,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EqualityOperator {
+    Equals,
+    NotEquals,
+    Identity,
+    NotIdentity,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ComparisonOperator {
+    Less,
+    Greater,
+    LessOrEqual,
+    GreaterOrEqual,
+}
+
+#[derive(Clone)]
+pub struct WhenBranch<'a> {
+    /// The conditions as Boolean expressions (a subject's `is`/`in`/value conditions are already
+    /// expressed on the subject's temporary). Empty for `else`.
+    pub conditions: Vec<Expr<'a>>,
+    pub body: Expr<'a>,
+    pub line: u32,
+}
+
+#[derive(Clone)]
+pub struct Catch<'a> {
+    pub parameter: LocalId,
+    pub ty: Type,
+    pub body: Expr<'a>,
+    pub line: u32,
+}
+
+/// A function body, lambda or anonymous function after checking.
+#[derive(Clone)]
+pub struct Body<'a> {
+    pub locals: Vec<Local>,
+    pub parameters: Vec<LocalId>,
+    pub body: Option<Expr<'a>>,
+}
+
+#[derive(Clone)]
+pub struct Lambda<'a> {
+    /// The key that `ThisTarget::Receiver` and returns to this lambda refer to.
+    pub key: u32,
+    pub parameters: Vec<LocalId>,
+    pub receiver: Option<Type>,
+    pub return_type: Type,
+    /// The function type of the lambda.
+    pub ty: Type,
+    pub body: Box<Expr<'a>>,
+    pub line: u32,
+}
+
+#[derive(Clone)]
+pub enum CallableTarget<'a> {
+    Function(Rc<FunctionSymbol<'a>>),
+    Property(Rc<PropertySymbol<'a>>),
+    Constructor(Rc<FunctionSymbol<'a>>),
+}
+
+#[derive(Clone)]
+pub enum Expr<'a> {
+    Const {
+        value: Constant,
+        ty: Type,
+        line: u32,
+    },
+    /// A string template: the parts in order (text parts are string constants).
+    Template {
+        parts: Vec<Expr<'a>>,
+        line: u32,
+    },
+    GetLocal {
+        id: LocalId,
+        ty: Type,
+        line: u32,
+    },
+    SetLocal {
+        id: LocalId,
+        value: Box<Expr<'a>>,
+        line: u32,
+    },
+    This {
+        target: ThisTarget,
+        ty: Type,
+        line: u32,
+    },
+    /// `super` as a dispatch receiver: `this` seen as the supertype, called non-virtually.
+    Super {
+        class: ClassId,
+        ty: Type,
+        line: u32,
+    },
+    /// The instance of an `object` or companion object.
+    Object {
+        class: ClassId,
+        ty: Type,
+        line: u32,
+    },
+    EnumEntry {
+        class: ClassId,
+        name: String,
+        ty: Type,
+        line: u32,
+    },
+    Call {
+        function: Rc<FunctionSymbol<'a>>,
+        dispatch: Option<Box<Expr<'a>>>,
+        extension: Option<Box<Expr<'a>>>,
+        type_args: Vec<Type>,
+        args: Vec<Argument<'a>>,
+        /// `?.`: the call is skipped when the explicit receiver is `null`.
+        safe: bool,
+        ty: Type,
+        line: u32,
+    },
+    New {
+        constructor: Rc<FunctionSymbol<'a>>,
+        type_args: Vec<Type>,
+        args: Vec<Argument<'a>>,
+        ty: Type,
+        line: u32,
+    },
+    GetProperty {
+        property: PropertyTarget<'a>,
+        dispatch: Option<Box<Expr<'a>>>,
+        extension: Option<Box<Expr<'a>>>,
+        safe: bool,
+        ty: Type,
+        line: u32,
+    },
+    SetProperty {
+        property: PropertyTarget<'a>,
+        dispatch: Option<Box<Expr<'a>>>,
+        extension: Option<Box<Expr<'a>>>,
+        value: Box<Expr<'a>>,
+        line: u32,
+    },
+    TypeOp {
+        operator: TypeOperator,
+        operand: Box<Expr<'a>>,
+        target: Type,
+        ty: Type,
+        line: u32,
+    },
+    NotNull {
+        operand: Box<Expr<'a>>,
+        ty: Type,
+        line: u32,
+    },
+    Elvis {
+        left: Box<Expr<'a>>,
+        right: Box<Expr<'a>>,
+        ty: Type,
+        line: u32,
+    },
+    Equality {
+        operator: EqualityOperator,
+        left: Box<Expr<'a>>,
+        right: Box<Expr<'a>>,
+        line: u32,
+    },
+    /// `a < b`: the `compareTo` call (or the operands of a primitive comparison) and the operator.
+    Comparison {
+        operator: ComparisonOperator,
+        left: Box<Expr<'a>>,
+        right: Box<Expr<'a>>,
+        /// The `compareTo` function, when the operands are not primitives of the same type.
+        compare_to: Option<Rc<FunctionSymbol<'a>>>,
+        line: u32,
+    },
+    And {
+        left: Box<Expr<'a>>,
+        right: Box<Expr<'a>>,
+        line: u32,
+    },
+    Or {
+        left: Box<Expr<'a>>,
+        right: Box<Expr<'a>>,
+        line: u32,
+    },
+    If {
+        condition: Box<Expr<'a>>,
+        then: Box<Expr<'a>>,
+        otherwise: Option<Box<Expr<'a>>>,
+        ty: Type,
+        line: u32,
+    },
+    When {
+        /// The subject's temporary and its value.
+        subject: Option<(LocalId, Box<Expr<'a>>)>,
+        branches: Vec<WhenBranch<'a>>,
+        ty: Type,
+        /// Whether all cases are covered without `else` (sealed classes, enums, `Boolean`).
+        exhaustive: bool,
+        line: u32,
+    },
+    Try {
+        body: Box<Expr<'a>>,
+        catches: Vec<Catch<'a>>,
+        finally: Option<Box<Expr<'a>>>,
+        ty: Type,
+        line: u32,
+    },
+    Throw {
+        value: Box<Expr<'a>>,
+        line: u32,
+    },
+    /// A return from the function or lambda with this key.
+    Return {
+        target: u32,
+        value: Option<Box<Expr<'a>>>,
+        line: u32,
+    },
+    Break {
+        loop_key: u32,
+        line: u32,
+    },
+    Continue {
+        loop_key: u32,
+        line: u32,
+    },
+    Block {
+        statements: Vec<Statement<'a>>,
+        ty: Type,
+        line: u32,
+        end_line: u32,
+    },
+    Lambda(Rc<Lambda<'a>>),
+    CallableReference {
+        target: CallableTarget<'a>,
+        bound: Option<Box<Expr<'a>>>,
+        ty: Type,
+        line: u32,
+    },
+    /// `T::class`: the class, or the class of a bound value.
+    ClassLiteral {
+        class: Type,
+        bound: Option<Box<Expr<'a>>>,
+        ty: Type,
+        line: u32,
+    },
+    /// An object expression: an anonymous class and its instance.
+    AnonymousObject {
+        class: ClassId,
+        ty: Type,
+        line: u32,
+    },
+    /// `x++`, `--x`: the variable or property, the `inc`/`dec` function, and whether it is a prefix.
+    IncDec {
+        target: Box<Expr<'a>>,
+        function: Rc<FunctionSymbol<'a>>,
+        prefix: bool,
+        ty: Type,
+        line: u32,
+    },
+}
+
+#[derive(Clone)]
+pub enum Statement<'a> {
+    Expr(Expr<'a>),
+    /// `val`/`var` with its initializer.
+    Local {
+        id: LocalId,
+        value: Option<Expr<'a>>,
+    },
+    /// `val (a, b) = value`: the temporary holding the value and the `componentN` calls on it.
+    Destructuring {
+        temporary: LocalId,
+        value: Expr<'a>,
+        components: Vec<(LocalId, Expr<'a>)>,
+    },
+    While {
+        loop_key: u32,
+        condition: Expr<'a>,
+        body: Expr<'a>,
+        line: u32,
+    },
+    DoWhile {
+        loop_key: u32,
+        body: Expr<'a>,
+        condition: Expr<'a>,
+        line: u32,
+    },
+    /// `for (x in iterable)`: the loop variable(s), and the `iterator`, `hasNext` and `next` calls.
+    For {
+        loop_key: u32,
+        variable: LocalId,
+        destructured: Vec<(LocalId, Expr<'a>)>,
+        iterable: Expr<'a>,
+        iterator: Rc<FunctionSymbol<'a>>,
+        has_next: Rc<FunctionSymbol<'a>>,
+        next: Rc<FunctionSymbol<'a>>,
+        body: Expr<'a>,
+        line: u32,
+    },
+    /// A local function.
+    Function {
+        id: LocalId,
+        function: Rc<FunctionSymbol<'a>>,
+        body: Body<'a>,
+    },
+}
+
+impl Expr<'_> {
+    /// The type of the expression.
+    pub fn ty(&self) -> Type {
+        match self {
+            Expr::Const { ty, .. }
+            | Expr::GetLocal { ty, .. }
+            | Expr::This { ty, .. }
+            | Expr::Super { ty, .. }
+            | Expr::Object { ty, .. }
+            | Expr::EnumEntry { ty, .. }
+            | Expr::Call { ty, .. }
+            | Expr::New { ty, .. }
+            | Expr::GetProperty { ty, .. }
+            | Expr::TypeOp { ty, .. }
+            | Expr::NotNull { ty, .. }
+            | Expr::Elvis { ty, .. }
+            | Expr::If { ty, .. }
+            | Expr::When { ty, .. }
+            | Expr::Try { ty, .. }
+            | Expr::Block { ty, .. }
+            | Expr::CallableReference { ty, .. }
+            | Expr::ClassLiteral { ty, .. }
+            | Expr::AnonymousObject { ty, .. }
+            | Expr::IncDec { ty, .. } => ty.clone(),
+            Expr::Template { .. } => Type::string(),
+            Expr::SetLocal { .. } | Expr::SetProperty { .. } => Type::unit(),
+            Expr::Equality { .. }
+            | Expr::Comparison { .. }
+            | Expr::And { .. }
+            | Expr::Or { .. } => Type::boolean(),
+            Expr::Throw { .. }
+            | Expr::Return { .. }
+            | Expr::Break { .. }
+            | Expr::Continue { .. } => Type::nothing(),
+            Expr::Lambda(lambda) => lambda.ty.clone(),
+        }
+    }
+}

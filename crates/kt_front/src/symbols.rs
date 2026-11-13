@@ -78,6 +78,8 @@ pub enum Owner {
         /// The facade's internal name, such as `kotlin/collections/CollectionsKt`.
         facade: Option<String>,
     },
+    /// A local function or a member of a local or anonymous class, by the checker's key.
+    Local(u32),
 }
 
 #[derive(Debug, Clone, Default)]

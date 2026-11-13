@@ -1,0 +1,1051 @@
+//! The body checker: resolves every name and call in function bodies, property initializers and
+//! class headers, and infers the types that the sources leave out.
+//!
+//! Resolution follows FIR's tower (compiler/fir/resolve/src/org/jetbrains/kotlin/fir/resolve/calls/
+//! tower/FirTowerResolveTask.kt, TowerGroup.kt): local scopes first, then the non-local tower
+//! elements from the innermost (the implicit receivers and static scopes of the enclosing classes,
+//! then the file's importing scopes). A receiver contributes its members, then the extensions on it
+//! from the local scopes, the non-local scopes and the member extensions of other receivers. The
+//! class elements follow `BodyResolveContext.withRegularClass` and
+//! `collectTowerDataElementsForClass` (ImplicitReceiverUtils.kt).
+
+mod call;
+mod expr;
+pub mod infer;
+pub mod lookup;
+
+use std::collections::HashMap;
+use std::rc::Rc;
+
+use kt_parse::ast::{
+    self, ClassDeclaration, ClassKind as AstClassKind, Declaration, FunctionBody, Member,
+};
+
+use crate::fir::{self, Body, Expr, Local, LocalId, LocalKind, ThisTarget};
+use crate::module::class_name;
+use crate::names::ClassId;
+use crate::session::{Session, TypeContext};
+use crate::symbols::{ClassKind, ClassSymbol, FunctionSymbol, Origin, Owner, PropertySymbol};
+use crate::types::{Type, TypeArg, Variance};
+use lookup::{IMPORT_KINDS, ImportKind};
+
+/// A problem found while checking: the file, the line, and what could not be resolved.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CheckError {
+    pub file: usize,
+    pub line: u32,
+    pub message: String,
+}
+
+/// An implicit receiver: its type, how to load it, and its label (`this@Label`).
+#[derive(Clone)]
+pub struct Receiver {
+    pub ty: Type,
+    pub value: ReceiverValue,
+    pub label: Option<String>,
+}
+
+#[derive(Clone)]
+pub enum ReceiverValue {
+    This(ThisTarget),
+    Object(ClassId),
+}
+
+/// A non-local element of the tower.
+#[derive(Clone)]
+pub enum TowerElement {
+    Importing(ImportKind),
+    /// The static scope of a class: its nested classes and Java statics.
+    Static(ClassId),
+    Receiver(Receiver),
+}
+
+/// A lexical scope inside a body: locals, local functions and local classes by name.
+#[derive(Default, Clone)]
+pub struct LocalScope<'a> {
+    pub values: HashMap<String, LocalId>,
+    pub functions: HashMap<String, Vec<Rc<FunctionSymbol<'a>>>>,
+    pub classes: HashMap<String, ClassId>,
+}
+
+/// Where a `return` goes: the function or lambda, its label, and its return type (`None` while it
+/// is being inferred, when the returned types are collected).
+pub struct ReturnTarget {
+    pub key: u32,
+    pub label: Option<String>,
+    pub expected: Option<Type>,
+    pub returned: Vec<Type>,
+}
+
+/// What smart casts track: locals and `this`.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum FlowKey {
+    Local(LocalId),
+    This(ThisTarget),
+}
+
+pub struct Checker<'s, 'a> {
+    pub session: &'s Session<'a>,
+    pub file: usize,
+    pub context: TypeContext,
+    pub locals: Vec<Local>,
+    pub scopes: Vec<LocalScope<'a>>,
+    pub tower: Vec<TowerElement>,
+    pub flow: Vec<HashMap<FlowKey, Type>>,
+    pub targets: Vec<ReturnTarget>,
+    pub loops: Vec<(u32, Option<String>)>,
+    pub next_key: u32,
+    pub errors: Vec<CheckError>,
+    /// The keys of lambdas, whose bodies a plain `return` does not leave.
+    pub lambda_keys: Vec<u32>,
+    /// Calls whose type variables were fixed without constraints: (callee address, line).
+    pub unconstrained: std::collections::HashSet<(usize, u32)>,
+    /// How deep inference of implicit types has nested, to stop cycles.
+    depth: usize,
+}
+
+/// The checked body of a declaration.
+pub struct CheckedBody<'a> {
+    pub owner: String,
+    pub body: Body<'a>,
+}
+
+/// What checking the module found, per file.
+#[derive(Default)]
+pub struct ModuleCheck {
+    /// The errors of each file.
+    pub errors: Vec<Vec<CheckError>>,
+    /// How many bodies each file had.
+    pub bodies: Vec<usize>,
+}
+
+/// Checks every body of the module.
+pub fn check_module(session: &Session<'_>) -> Result<ModuleCheck, String> {
+    let mut result = ModuleCheck::default();
+    for file in 0..session.module.files.len() {
+        let mut checker = Checker::new(
+            session,
+            file,
+            TypeContext {
+                file,
+                ..TypeContext::default()
+            },
+        );
+        let bodies = checker.check_file()?;
+        result.errors.push(checker.errors);
+        result.bodies.push(bodies);
+    }
+    Ok(result)
+}
+
+impl<'s, 'a> Checker<'s, 'a> {
+    pub fn new(session: &'s Session<'a>, file: usize, context: TypeContext) -> Self {
+        let tower = IMPORT_KINDS
+            .iter()
+            .map(|kind| TowerElement::Importing(*kind))
+            .collect();
+        Checker {
+            session,
+            file,
+            context,
+            locals: Vec::new(),
+            scopes: Vec::new(),
+            tower,
+            flow: vec![HashMap::new()],
+            targets: Vec::new(),
+            loops: Vec::new(),
+            next_key: 1,
+            errors: Vec::new(),
+            lambda_keys: Vec::new(),
+            unconstrained: std::collections::HashSet::new(),
+            depth: 0,
+        }
+    }
+
+    pub fn error(&mut self, line: u32, message: impl Into<String>) {
+        self.errors.push(CheckError {
+            file: self.file,
+            line,
+            message: message.into(),
+        });
+    }
+
+    pub fn key(&mut self) -> u32 {
+        let key = self.next_key;
+        self.next_key += 1;
+        key
+    }
+
+    pub fn declare_local(&mut self, name: &str, ty: Type, kind: LocalKind, line: u32) -> LocalId {
+        let id = LocalId::try_from(self.locals.len()).expect("too many locals");
+        self.locals.push(Local {
+            name: name.to_owned(),
+            ty,
+            kind,
+            line,
+        });
+        if name != "_"
+            && let Some(scope) = self.scopes.last_mut()
+        {
+            scope.values.insert(name.to_owned(), id);
+        }
+        id
+    }
+
+    /// The type of a written type in the current context; unresolved names are errors.
+    pub fn written_type(&mut self, ty: &ast::TypeRef) -> Type {
+        let before = self.session.diagnostics.borrow().len();
+        let result = match self.session.type_of(ty, &self.context) {
+            Ok(ty) => ty,
+            Err(error) => {
+                self.error(type_line(ty), error);
+                Type::Error
+            }
+        };
+        let new: Vec<_> = self.session.diagnostics.borrow()[before..].to_vec();
+        for diagnostic in new {
+            self.error(diagnostic.line, diagnostic.message);
+        }
+        result
+    }
+
+    // ---- files and classes ----
+
+    fn check_file(&mut self) -> Result<usize, String> {
+        let source = &self.session.module.files[self.file];
+        let package = source.package();
+        let scope = self.session.package(&package)?;
+        let mut bodies = 0;
+        for declaration in &source.file.declarations {
+            match declaration {
+                Declaration::Function(function) => {
+                    let symbol = scope
+                        .functions
+                        .values()
+                        .flatten()
+                        .find(|f| {
+                            f.declaration
+                                .is_some_and(|d| std::ptr::eq(d, function.as_ref()))
+                        })
+                        .cloned();
+                    if let Some(symbol) = symbol {
+                        bodies += 1;
+                        self.check_function(&symbol)?;
+                    }
+                }
+                Declaration::Property(property) => {
+                    let symbol = scope
+                        .properties
+                        .values()
+                        .flatten()
+                        .find(|p| {
+                            p.declaration
+                                .is_some_and(|d| std::ptr::eq(d, property.as_ref()))
+                        })
+                        .cloned();
+                    if let Some(symbol) = symbol {
+                        bodies += 1;
+                        self.check_property(&symbol)?;
+                    }
+                }
+                Declaration::Class(class) => {
+                    let id = ClassId::new(package.clone(), class_name(class));
+                    bodies += self.check_class(&id)?;
+                }
+                Declaration::TypeAlias(_) => {}
+            }
+        }
+        Ok(bodies)
+    }
+
+    /// The tower elements a class adds for its members, outermost first: the statics and
+    /// companions of its superclasses, its companion, its static scope, and `this`.
+    fn class_elements(
+        &mut self,
+        class: &ClassSymbol<'a>,
+        with_this: bool,
+    ) -> Result<Vec<TowerElement>, String> {
+        let mut elements = Vec::new();
+        // Superclasses (not interfaces), the nearest first, then reversed.
+        let mut supers = Vec::new();
+        let mut current = class.supertypes.clone();
+        let mut guard = 0;
+        while guard < 32 {
+            guard += 1;
+            let mut next = None;
+            for supertype in &current {
+                let Some(id) = supertype.class_id() else {
+                    continue;
+                };
+                let Some(symbol) = self.session.class(id)? else {
+                    continue;
+                };
+                if symbol.kind != ClassKind::Interface {
+                    next = Some(symbol);
+                    break;
+                }
+            }
+            let Some(symbol) = next else {
+                break;
+            };
+            supers.push(Rc::clone(&symbol));
+            current = symbol.supertypes.clone();
+        }
+        for symbol in supers.iter().rev() {
+            elements.push(TowerElement::Static(symbol.id.clone()));
+            if let Some(companion) = &symbol.companion {
+                elements.push(TowerElement::Receiver(Receiver {
+                    ty: Type::simple(companion.clone()),
+                    value: ReceiverValue::Object(companion.clone()),
+                    label: None,
+                }));
+            }
+        }
+        if let Some(companion) = &class.companion {
+            elements.push(TowerElement::Receiver(Receiver {
+                ty: Type::simple(companion.clone()),
+                value: ReceiverValue::Object(companion.clone()),
+                label: None,
+            }));
+        }
+        elements.push(TowerElement::Static(class.id.clone()));
+        if with_this {
+            let ty = Type::class(
+                class.id.clone(),
+                class
+                    .type_params
+                    .iter()
+                    .map(|p| {
+                        TypeArg::Type(
+                            Variance::Invariant,
+                            Type::Param {
+                                id: *p,
+                                nullable: false,
+                            },
+                        )
+                    })
+                    .collect(),
+            );
+            let value = if matches!(class.kind, ClassKind::Object | ClassKind::Companion) {
+                ReceiverValue::Object(class.id.clone())
+            } else {
+                ReceiverValue::This(ThisTarget::Class(class.id.clone()))
+            };
+            elements.push(TowerElement::Receiver(Receiver {
+                ty,
+                value,
+                label: Some(class.id.short_name().to_owned()),
+            }));
+        }
+        Ok(elements)
+    }
+
+    fn check_class(&mut self, id: &ClassId) -> Result<usize, String> {
+        let Some(class) = self.session.class(id)? else {
+            return Ok(0);
+        };
+        let declaration: &'a ClassDeclaration = self.session.module.classes[id].declaration;
+        let saved_tower = self.tower.clone();
+        let saved_context = self.context.clone();
+        self.context = self.session.class_context(id)?;
+        let mut bodies = 0;
+        // The supertype list's constructor arguments and delegates see the class's header scope
+        // with the primary constructor's parameters.
+        let elements = self.class_elements(&class, false)?;
+        self.tower.extend(elements);
+        self.with_constructor_parameters(&class, declaration, |checker| {
+            for (supertype, ty) in declaration.supertypes.iter().zip(&class.supertypes) {
+                if let Some(arguments) = &supertype.arguments {
+                    checker.check_super_call(ty, arguments, supertype.line)?;
+                }
+                if let Some(delegate) = &supertype.delegate {
+                    checker.expr(delegate, Some(ty))?;
+                }
+            }
+            if let Some(body) = &declaration.body {
+                for entry in &body.enum_entries {
+                    if let Some(arguments) = &entry.arguments {
+                        let class_type = Type::simple(id.clone());
+                        checker.check_super_call(&class_type, arguments, entry.line)?;
+                    }
+                }
+            }
+            Ok(())
+        })?;
+        self.tower = saved_tower.clone();
+        let elements = self.class_elements(&class, true)?;
+        self.tower.extend(elements);
+        if let Some(body) = &declaration.body {
+            // Property initializers and `init` blocks see the primary constructor's parameters.
+            for member in &body.members {
+                match member {
+                    Member::Declaration(Declaration::Function(function)) => {
+                        if let Some(symbol) = class
+                            .functions
+                            .iter()
+                            .find(|f| {
+                                f.declaration
+                                    .is_some_and(|d| std::ptr::eq(d, function.as_ref()))
+                            })
+                            .cloned()
+                        {
+                            bodies += 1;
+                            self.check_function(&symbol)?;
+                        }
+                    }
+                    Member::Declaration(Declaration::Property(property)) => {
+                        if let Some(symbol) = class
+                            .properties
+                            .iter()
+                            .find(|p| {
+                                p.declaration
+                                    .is_some_and(|d| std::ptr::eq(d, property.as_ref()))
+                            })
+                            .cloned()
+                        {
+                            bodies += 1;
+                            self.with_constructor_parameters(&class, declaration, |checker| {
+                                checker.check_property(&symbol).map(|_| ())
+                            })?;
+                        }
+                    }
+                    Member::Initializer(block) => {
+                        bodies += 1;
+                        self.with_constructor_parameters(&class, declaration, |checker| {
+                            checker.check_initializer(block)
+                        })?;
+                    }
+                    Member::SecondaryConstructor(constructor) => {
+                        bodies += 1;
+                        self.check_secondary_constructor(&class, constructor)?;
+                    }
+                    Member::Declaration(Declaration::Class(nested)) => {
+                        let nested_id = id.nested(class_name(nested));
+                        // A nested class that is not inner does not see the outer `this`.
+                        let tower = self.tower.clone();
+                        // A nested class that is not inner does not see the outer `this`, except
+                        // that of an object (`newTowerDataContextForStaticNestedClasses`).
+                        let singleton =
+                            matches!(class.kind, ClassKind::Object | ClassKind::Companion);
+                        if !nested.modifiers.has("inner") && !singleton {
+                            self.tower = saved_tower.clone();
+                            let outer = self.class_elements(&class, false)?;
+                            self.tower.extend(outer);
+                        }
+                        bodies += self.check_class(&nested_id)?;
+                        self.tower = tower;
+                    }
+                    Member::Declaration(Declaration::TypeAlias(_)) => {}
+                }
+            }
+            for entry in &body.enum_entries {
+                if let Some(entry_body) = &entry.body {
+                    bodies += self
+                        .check_anonymous_members(entry_body, vec![Type::simple(id.clone())])?
+                        .1;
+                }
+            }
+        }
+        self.tower = saved_tower;
+        self.context = saved_context;
+        Ok(bodies)
+    }
+
+    /// Runs `f` with the primary constructor's parameters in a local scope.
+    fn with_constructor_parameters(
+        &mut self,
+        class: &ClassSymbol<'a>,
+        declaration: &'a ClassDeclaration,
+        f: impl FnOnce(&mut Self) -> Result<(), String>,
+    ) -> Result<(), String> {
+        let saved_locals = std::mem::take(&mut self.locals);
+        let saved_scopes = std::mem::take(&mut self.scopes);
+        self.scopes.push(LocalScope::default());
+        if let (Some(primary), Some(constructor)) =
+            (&declaration.primary_constructor, class.constructors.first())
+        {
+            for (parameter, value) in primary.parameters.iter().zip(&constructor.params) {
+                self.declare_local(
+                    &parameter.name,
+                    value.ty.clone(),
+                    LocalKind::Parameter,
+                    parameter.line,
+                );
+            }
+        }
+        let result = f(self);
+        self.locals = saved_locals;
+        self.scopes = saved_scopes;
+        result
+    }
+
+    fn check_super_call(
+        &mut self,
+        ty: &Type,
+        arguments: &'a [ast::Argument],
+        line: u32,
+    ) -> Result<(), String> {
+        let Some(id) = ty.class_id().cloned() else {
+            return Ok(());
+        };
+        let Some(class) = self.session.class(&id)? else {
+            return Ok(());
+        };
+        let constructors = class.constructors.clone();
+        self.resolve_constructor_call(&constructors, ty, arguments, None, line)?;
+        Ok(())
+    }
+
+    fn check_initializer(&mut self, block: &'a ast::Block) -> Result<(), String> {
+        let key = self.key();
+        self.targets.push(ReturnTarget {
+            key,
+            label: None,
+            expected: Some(Type::unit()),
+            returned: Vec::new(),
+        });
+        self.block(block, None, true)?;
+        self.targets.pop();
+        Ok(())
+    }
+
+    fn check_secondary_constructor(
+        &mut self,
+        class: &ClassSymbol<'a>,
+        constructor: &'a ast::SecondaryConstructor,
+    ) -> Result<(), String> {
+        let saved_locals = std::mem::take(&mut self.locals);
+        let saved_scopes = std::mem::take(&mut self.scopes);
+        self.scopes.push(LocalScope::default());
+        let symbol = class
+            .constructors
+            .iter()
+            .find(|c| c.params.len() == constructor.parameters.len())
+            .cloned();
+        for (index, parameter) in constructor.parameters.iter().enumerate() {
+            let ty = symbol
+                .as_ref()
+                .and_then(|s| s.params.get(index))
+                .map(|p| p.ty.clone())
+                .unwrap_or(Type::Error);
+            self.declare_local(&parameter.name, ty, LocalKind::Parameter, parameter.line);
+            if let Some(default) = &parameter.default {
+                self.expr(default, None)?;
+            }
+        }
+        if let Some(delegation) = &constructor.delegation {
+            let target = if delegation.this {
+                Some(Type::simple(class.id.clone()))
+            } else {
+                class.supertypes.first().cloned()
+            };
+            if let Some(target) = target {
+                let constructors = match target.class_id() {
+                    Some(id) => self
+                        .session
+                        .class(id)?
+                        .map(|c| c.constructors.clone())
+                        .unwrap_or_default(),
+                    None => Vec::new(),
+                };
+                self.resolve_constructor_call(
+                    &constructors,
+                    &target,
+                    &delegation.arguments,
+                    None,
+                    delegation.line,
+                )?;
+            }
+        }
+        if let Some(body) = &constructor.body {
+            self.check_initializer(body)?;
+        }
+        self.locals = saved_locals;
+        self.scopes = saved_scopes;
+        Ok(())
+    }
+
+    /// The anonymous class of an enum entry's body or an object expression: registered with its
+    /// members, then its member bodies are checked with it as `this`.
+    pub fn check_anonymous_members(
+        &mut self,
+        body: &'a ast::ClassBody,
+        supertypes: Vec<Type>,
+    ) -> Result<(ClassId, usize), String> {
+        let key = self.key();
+        let id = ClassId::new("<anonymous>", key.to_string());
+        let owner = Owner::Class(id.clone());
+        let origin = Origin::Source { file: self.file };
+        let mut functions = Vec::new();
+        let mut properties = Vec::new();
+        for member in &body.members {
+            match member {
+                Member::Declaration(Declaration::Function(function)) => {
+                    functions.push(Rc::new(self.session.source_function(
+                        function,
+                        owner.clone(),
+                        &self.context,
+                        origin,
+                    )?));
+                }
+                Member::Declaration(Declaration::Property(property)) => {
+                    properties.push(Rc::new(self.session.source_property(
+                        property,
+                        owner.clone(),
+                        &self.context,
+                        origin,
+                        ClassKind::Class,
+                    )?));
+                }
+                _ => {}
+            }
+        }
+        let class = self.session.register_class(ClassSymbol {
+            id: id.clone(),
+            kind: ClassKind::Class,
+            modality: crate::symbols::Modality::Final,
+            visibility: crate::symbols::Visibility::Local,
+            is_data: false,
+            is_inner: false,
+            is_value: false,
+            is_fun_interface: false,
+            type_params: Vec::new(),
+            supertypes: if supertypes.is_empty() {
+                vec![Type::any()]
+            } else {
+                supertypes
+            },
+            companion: None,
+            nested: Vec::new(),
+            enum_entries: Vec::new(),
+            constructors: Vec::new(),
+            functions,
+            properties,
+            origin,
+            jvm_name: String::new(),
+        });
+        let saved_tower = self.tower.clone();
+        self.tower.push(TowerElement::Receiver(Receiver {
+            ty: Type::simple(id.clone()),
+            value: ReceiverValue::This(ThisTarget::Class(id.clone())),
+            label: None,
+        }));
+        let mut bodies = 0;
+        for member in &body.members {
+            match member {
+                Member::Declaration(Declaration::Function(function)) => {
+                    if let Some(symbol) = class
+                        .functions
+                        .iter()
+                        .find(|f| {
+                            f.declaration
+                                .is_some_and(|d| std::ptr::eq(d, function.as_ref()))
+                        })
+                        .cloned()
+                    {
+                        bodies += 1;
+                        self.check_function(&symbol)?;
+                    }
+                }
+                Member::Declaration(Declaration::Property(property)) => {
+                    if let Some(symbol) = class
+                        .properties
+                        .iter()
+                        .find(|p| {
+                            p.declaration
+                                .is_some_and(|d| std::ptr::eq(d, property.as_ref()))
+                        })
+                        .cloned()
+                    {
+                        bodies += 1;
+                        self.check_property(&symbol)?;
+                    }
+                }
+                Member::Initializer(block) => {
+                    bodies += 1;
+                    self.check_initializer(block)?;
+                }
+                _ => {}
+            }
+        }
+        self.tower = saved_tower;
+        Ok((id, bodies))
+    }
+
+    // ---- functions and properties ----
+
+    /// Checks a function's body, and returns the checked body and its inferred return type.
+    pub fn check_function(
+        &mut self,
+        symbol: &Rc<FunctionSymbol<'a>>,
+    ) -> Result<(Body<'a>, Type), String> {
+        let Some(declaration) = symbol.declaration else {
+            return Ok((
+                Body {
+                    locals: Vec::new(),
+                    parameters: Vec::new(),
+                    body: None,
+                },
+                symbol.return_type.clone(),
+            ));
+        };
+        // Members of anonymous and local classes see the enclosing function's locals.
+        let nested_in_body = matches!(&symbol.owner, Owner::Class(id) if id.package == "<anonymous>")
+            || matches!(symbol.owner, Owner::Local(_));
+        let saved_locals = if nested_in_body {
+            self.locals.clone()
+        } else {
+            std::mem::take(&mut self.locals)
+        };
+        let saved_scopes = if nested_in_body {
+            self.scopes.clone()
+        } else {
+            std::mem::take(&mut self.scopes)
+        };
+        let saved_tower = self.tower.clone();
+        let saved_context = self.context.clone();
+        let saved_flow = std::mem::replace(&mut self.flow, vec![HashMap::new()]);
+        for (parameter, id) in declaration.type_parameters.iter().zip(&symbol.type_params) {
+            self.context.params.push((parameter.name.clone(), *id));
+        }
+        self.scopes.push(LocalScope::default());
+        let key = self.key();
+        let mut parameters = Vec::new();
+        for (parameter, value) in declaration.parameters.iter().zip(&symbol.params) {
+            parameters.push(self.declare_local(
+                &parameter.name,
+                value.ty.clone(),
+                LocalKind::Parameter,
+                parameter.line,
+            ));
+        }
+        if let Some(receiver) = &symbol.receiver {
+            self.tower.push(TowerElement::Receiver(Receiver {
+                ty: receiver.clone(),
+                value: ReceiverValue::This(ThisTarget::Receiver(key)),
+                label: symbol.name.clone().into(),
+            }));
+        }
+        for (parameter, value) in declaration.parameters.iter().zip(&symbol.params) {
+            if let Some(default) = &parameter.default {
+                self.expr(default, Some(&value.ty))?;
+            }
+        }
+        let implicit = declaration.return_type.is_none()
+            && matches!(declaration.body, Some(FunctionBody::Expression(_)));
+        let expected = if implicit {
+            None
+        } else {
+            Some(symbol.return_type.clone())
+        };
+        self.targets.push(ReturnTarget {
+            key,
+            label: declaration.name.clone(),
+            expected: expected.clone(),
+            returned: Vec::new(),
+        });
+        let (body, ty) = match &declaration.body {
+            Some(FunctionBody::Expression(value)) => {
+                let checked = self.expr(value, expected.as_ref())?;
+                let ty = if implicit {
+                    checked.ty()
+                } else {
+                    symbol.return_type.clone()
+                };
+                (Some(checked), ty)
+            }
+            Some(FunctionBody::Block(block)) => {
+                let checked = self.block(block, None, true)?;
+                (Some(checked), symbol.return_type.clone())
+            }
+            None => (None, symbol.return_type.clone()),
+        };
+        self.targets.pop();
+        let result = Body {
+            locals: std::mem::take(&mut self.locals),
+            parameters,
+            body,
+        };
+        self.locals = saved_locals;
+        self.scopes = saved_scopes;
+        self.tower = saved_tower;
+        self.context = saved_context;
+        self.flow = saved_flow;
+        if implicit {
+            self.session
+                .set_inferred_type(declaration as *const _ as usize, ty.clone());
+        }
+        if std::env::var_os("RMT_DEBUG_TYPES").is_some() {
+            eprintln!("type fun {} : {}", symbol.name, self.describe(&ty));
+        }
+        Ok((result, ty))
+    }
+
+    pub fn check_property(&mut self, symbol: &Rc<PropertySymbol<'a>>) -> Result<Type, String> {
+        let Some(declaration) = symbol.declaration else {
+            return Ok(symbol.ty.clone());
+        };
+        let saved_context = self.context.clone();
+        let saved_tower = self.tower.clone();
+        for (parameter, id) in declaration.type_parameters.iter().zip(&symbol.type_params) {
+            self.context.params.push((parameter.name.clone(), *id));
+        }
+        let key = self.key();
+        if let Some(receiver) = &symbol.receiver {
+            self.tower.push(TowerElement::Receiver(Receiver {
+                ty: receiver.clone(),
+                value: ReceiverValue::This(ThisTarget::Receiver(key)),
+                label: Some(symbol.name.clone()),
+            }));
+        }
+        let declared = declaration.ty.is_some();
+        let expected = declared.then(|| symbol.ty.clone());
+        let mut ty = symbol.ty.clone();
+        self.scopes.push(LocalScope::default());
+        if let Some(value) = &declaration.initializer {
+            self.targets.push(ReturnTarget {
+                key,
+                label: None,
+                expected: None,
+                returned: Vec::new(),
+            });
+            let checked = self.expr(value, expected.as_ref())?;
+            self.targets.pop();
+            if !declared {
+                ty = checked.ty();
+            }
+        }
+        if let Some(delegate) = &declaration.delegate {
+            let checked = self.expr(delegate, None)?;
+            let delegate_type = checked.ty();
+            let value = self.delegate_value_type(&delegate_type, declaration.line)?;
+            if !declared {
+                ty = value;
+            }
+        }
+        for accessor in [&declaration.getter, &declaration.setter]
+            .into_iter()
+            .flatten()
+        {
+            if let Some(body) = &accessor.body {
+                self.scopes.push(LocalScope::default());
+                if let Some(parameter) = &accessor.parameter {
+                    self.declare_local(
+                        &parameter.name,
+                        ty.clone(),
+                        LocalKind::Parameter,
+                        parameter.line,
+                    );
+                } else if accessor.parameter.is_none()
+                    && std::ptr::eq(accessor, declaration.setter.as_ref().unwrap_or(accessor))
+                    && declaration.setter.is_some()
+                    && declaration
+                        .getter
+                        .as_ref()
+                        .is_none_or(|g| !std::ptr::eq(g, accessor))
+                {
+                    self.declare_local("value", ty.clone(), LocalKind::Parameter, accessor.line);
+                }
+                let getter = declaration
+                    .getter
+                    .as_ref()
+                    .is_some_and(|g| std::ptr::eq(g, accessor));
+                let accessor_key = self.key();
+                self.targets.push(ReturnTarget {
+                    key: accessor_key,
+                    label: Some(if getter {
+                        "get".to_owned()
+                    } else {
+                        "set".to_owned()
+                    }),
+                    expected: if getter {
+                        (declared).then(|| ty.clone())
+                    } else {
+                        Some(Type::unit())
+                    },
+                    returned: Vec::new(),
+                });
+                let field = self.declare_local("field", ty.clone(), LocalKind::Var, accessor.line);
+                let _ = field;
+                match body {
+                    FunctionBody::Expression(value) => {
+                        let expected = if getter && declared {
+                            Some(ty.clone())
+                        } else {
+                            None
+                        };
+                        let checked = self.expr(value, expected.as_ref())?;
+                        if getter && !declared && declaration.initializer.is_none() {
+                            ty = checked.ty();
+                        }
+                    }
+                    FunctionBody::Block(block) => {
+                        self.block(block, None, true)?;
+                    }
+                }
+                self.targets.pop();
+                self.scopes.pop();
+            }
+        }
+        self.scopes.pop();
+        self.tower = saved_tower;
+        self.context = saved_context;
+        if !declared {
+            self.session
+                .set_inferred_type(declaration as *const _ as usize, ty.clone());
+        }
+        if std::env::var_os("RMT_DEBUG_TYPES").is_some() {
+            eprintln!("type val {} : {}", symbol.name, self.describe(&ty));
+        }
+        Ok(ty)
+    }
+
+    /// The type of a delegated property's value: the result of the delegate's `getValue`.
+    fn delegate_value_type(&mut self, delegate: &Type, line: u32) -> Result<Type, String> {
+        // `lazy { ... }` is a `Lazy<T>` whose `getValue` extension returns `T`.
+        if let Some(id) = delegate.class_id()
+            && id.package == "kotlin"
+            && id.relative == "Lazy"
+            && let Some(TypeArg::Type(_, value)) = delegate.args().first()
+        {
+            return Ok(value.clone());
+        }
+        self.error(line, "a property delegate other than `lazy`");
+        Ok(Type::Error)
+    }
+
+    /// The return type of a function, inferring it from its body when it has no written type.
+    pub fn function_return_type(
+        &mut self,
+        symbol: &Rc<FunctionSymbol<'a>>,
+    ) -> Result<Type, String> {
+        if !matches!(symbol.return_type, Type::Error) {
+            return Ok(symbol.return_type.clone());
+        }
+        let Some(declaration) = symbol.declaration else {
+            return Ok(Type::Error);
+        };
+        let key = declaration as *const _ as usize;
+        if let Some(ty) = self.session.inferred_type(key) {
+            return Ok(ty);
+        }
+        if self.depth > 24 {
+            return Ok(Type::Error);
+        }
+        self.session.set_inferred_type(key, Type::Error);
+        let mut checker = self.checker_for(&symbol.owner, symbol.origin)?;
+        checker.depth = self.depth + 1;
+        if let Some(scope) = self.local_owner_scope(symbol) {
+            checker.scopes = scope;
+            checker.tower = self.tower.clone();
+            checker.context = self.context.clone();
+            checker.locals = self.locals.clone();
+        }
+        let (_, ty) = checker.check_function(symbol)?;
+        self.session.set_inferred_type(key, ty.clone());
+        Ok(ty)
+    }
+
+    /// For a local function, the scopes it sees.
+    fn local_owner_scope(&self, symbol: &FunctionSymbol<'a>) -> Option<Vec<LocalScope<'a>>> {
+        matches!(symbol.owner, Owner::Local(_)).then(|| self.scopes.clone())
+    }
+
+    /// The type of a property, inferring it from its initializer or getter when it has no
+    /// written type.
+    pub fn property_type(&mut self, symbol: &Rc<PropertySymbol<'a>>) -> Result<Type, String> {
+        if !matches!(symbol.ty, Type::Error) {
+            return Ok(symbol.ty.clone());
+        }
+        let Some(declaration) = symbol.declaration else {
+            return Ok(Type::Error);
+        };
+        let key = declaration as *const _ as usize;
+        if let Some(ty) = self.session.inferred_type(key) {
+            return Ok(ty);
+        }
+        if self.depth > 24 {
+            return Ok(Type::Error);
+        }
+        self.session.set_inferred_type(key, Type::Error);
+        let mut checker = self.checker_for(&symbol.owner, symbol.origin)?;
+        checker.depth = self.depth + 1;
+        if matches!(symbol.owner, Owner::Local(_)) {
+            checker.scopes = self.scopes.clone();
+            checker.tower = self.tower.clone();
+            checker.context = self.context.clone();
+            checker.locals = self.locals.clone();
+        }
+        let ty = checker.check_property(symbol)?;
+        self.session.set_inferred_type(key, ty.clone());
+        Ok(ty)
+    }
+
+    /// A checker positioned to check a declaration of this owner.
+    fn checker_for(&self, owner: &Owner, origin: Origin) -> Result<Checker<'s, 'a>, String> {
+        let file = match origin {
+            Origin::Source { file } => file,
+            _ => self.file,
+        };
+        let mut checker = Checker::new(
+            self.session,
+            file,
+            TypeContext {
+                file,
+                ..TypeContext::default()
+            },
+        );
+        checker.next_key = self.next_key + 100_000;
+        if let Owner::Class(id) = owner
+            && self.session.module.classes.contains_key(id)
+        {
+            checker.context = self.session.class_context(id)?;
+            // The tower of the class and its outer classes.
+            let mut chain = checker.context.classes.clone();
+            let last = chain.pop();
+            for outer in chain {
+                if let Some(class) = self.session.class(&outer)? {
+                    let inner = self
+                        .session
+                        .module
+                        .classes
+                        .get(&outer)
+                        .is_some_and(|c| c.declaration.modifiers.has("inner"));
+                    let elements = checker.class_elements(&class, inner || true)?;
+                    checker.tower.extend(elements);
+                }
+            }
+            if let Some(last) = last
+                && let Some(class) = self.session.class(&last)?
+            {
+                let elements = checker.class_elements(&class, true)?;
+                checker.tower.extend(elements);
+            }
+        }
+        Ok(checker)
+    }
+}
+
+fn type_line(ty: &ast::TypeRef) -> u32 {
+    match ty {
+        ast::TypeRef::Named { line, .. } | ast::TypeRef::Function { line, .. } => *line,
+    }
+}
+
+/// Whether a class declaration is an interface (for the modality of its members).
+pub fn is_interface(declaration: &ClassDeclaration) -> bool {
+    declaration.kind == AstClassKind::Interface
+}
+
+pub use fir::Expr as CheckedExpr;
+
+impl<'a> Checker<'_, 'a> {
+    /// A placeholder expression of a type, for an expression that could not be checked.
+    pub fn error_expr(line: u32) -> Expr<'a> {
+        Expr::Const {
+            value: fir::Constant::Null,
+            ty: Type::Error,
+            line,
+        }
+    }
+}

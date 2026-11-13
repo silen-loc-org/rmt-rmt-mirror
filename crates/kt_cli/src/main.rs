@@ -29,6 +29,8 @@ struct Arguments {
     /// `-Xrmt-load-symbols`: load the symbols of the module and of the classes its declarations
     /// name, report what is missing, and write nothing.
     load_symbols: bool,
+    /// `-Xrmt-check`: check every body with the new front end, report each file, write nothing.
+    check: bool,
 }
 
 fn parse_arguments(args: &[String]) -> Result<Arguments, String> {
@@ -41,6 +43,7 @@ fn parse_arguments(args: &[String]) -> Result<Arguments, String> {
             "-Xrmt-parse-only" => parsed.parse_only = true,
             "-Xrmt-resolve-types" => parsed.resolve_types = true,
             "-Xrmt-load-symbols" => parsed.load_symbols = true,
+            "-Xrmt-check" => parsed.check = true,
             "-classpath" | "-cp" => {
                 let value = value_of(&mut iter, arg)?;
                 parsed.classpath.extend(
@@ -140,6 +143,37 @@ fn parse_sources(arguments: &Arguments) -> Result<Vec<kt_front::SourceFile>, Str
     Ok(files)
 }
 
+/// Checks every body of the module with the new front end and prints each file's errors.
+fn check(arguments: &Arguments) -> Result<(), String> {
+    let files = parse_sources(arguments)?;
+    let stdlib = stdlib_path();
+    let jdk = jdk_home();
+    let classpath =
+        kt_front::Classpath::open(stdlib.as_deref(), &arguments.classpath, jdk.as_deref())?;
+    let module = kt_front::SourceModule::new(&files);
+    let session = kt_front::Session::new(&module, &classpath);
+    let result = kt_front::check::check_module(&session)?;
+    let mut clean = 0;
+    for (index, errors) in result.errors.iter().enumerate() {
+        if errors.is_empty() {
+            clean += 1;
+            println!("ok {}", files[index].path);
+        }
+        for error in errors {
+            println!(
+                "error {}:{}: {}",
+                files[index].path, error.line, error.message
+            );
+        }
+    }
+    println!("check: {clean}/{}", files.len());
+    if clean == files.len() {
+        Ok(())
+    } else {
+        Err(format!("{} files with errors", files.len() - clean))
+    }
+}
+
 /// Loads the symbols of the module with the new front end and prints what it found.
 fn load_symbols(arguments: &Arguments) -> Result<(), String> {
     let files = parse_sources(arguments)?;
@@ -231,6 +265,9 @@ fn run(args: &[String]) -> Result<(), String> {
     }
     if parsed.load_symbols {
         return load_symbols(&parsed);
+    }
+    if parsed.check {
+        return check(&parsed);
     }
     let destination = parsed
         .destination

@@ -431,6 +431,8 @@ pub enum Expr {
         arguments: Vec<Argument>,
         /// The lambda written after the parentheses, or instead of them.
         trailing_lambda: Option<Box<Lambda>>,
+        /// Whether the call has parentheses: `Foo<Bar>` alone (as in `Foo<Bar>::class`) has none.
+        parenthesized: bool,
         line: u32,
     },
     Index {

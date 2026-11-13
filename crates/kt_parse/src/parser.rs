@@ -1502,6 +1502,7 @@ impl Parser {
             type_arguments,
             arguments,
             trailing_lambda: trailing_lambda.map(Box::new),
+            parenthesized,
             line,
         }))
     }

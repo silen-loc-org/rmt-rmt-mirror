@@ -1,0 +1,357 @@
+//! Type inference for one call: the callee's type parameters become variables, argument and
+//! expected types add subtype constraints, and each variable is fixed to a type.
+//!
+//! Kotlin: compiler/resolution.common/src/org/jetbrains/kotlin/resolve/calls/inference/ (the
+//! constraint system). Fixation here takes the equality bound, else the common supertype of the
+//! lower bounds, else the upper bound, which is the result kotlinc reaches for the calls the
+//! subset meets; captured types and the variable fixation order heuristics are not ported.
+
+use std::collections::HashMap;
+
+use crate::relations::is_nothing;
+use crate::session::{Session, substitute};
+use crate::types::{Type, TypeArg, TypeParamId, Variance};
+
+#[derive(Debug, Clone, Default)]
+struct Variable {
+    original: Option<TypeParamId>,
+    lower: Vec<Type>,
+    upper: Vec<Type>,
+    equal: Vec<Type>,
+    fixed: Option<Type>,
+}
+
+pub struct Inference<'s, 'a> {
+    session: &'s Session<'a>,
+    variables: HashMap<TypeParamId, Variable>,
+    order: Vec<TypeParamId>,
+    /// Whether some variable had no constraint at all and took its declared bound.
+    fell_back: bool,
+}
+
+impl<'s, 'a> Inference<'s, 'a> {
+    pub fn new(session: &'s Session<'a>) -> Self {
+        Inference {
+            session,
+            variables: HashMap::new(),
+            order: Vec::new(),
+            fell_back: false,
+        }
+    }
+
+    /// Fresh variables for the type parameters, and the substitution that replaces each parameter
+    /// with its variable.
+    pub fn fresh(&mut self, params: &[TypeParamId]) -> HashMap<TypeParamId, TypeArg> {
+        let mut map = HashMap::new();
+        for param in params {
+            let data = self.session.type_param(*param).clone();
+            let fresh = self.session.fresh_param(&data);
+            self.variables.insert(
+                fresh,
+                Variable {
+                    original: Some(*param),
+                    ..Variable::default()
+                },
+            );
+            self.order.push(fresh);
+            map.insert(
+                *param,
+                TypeArg::Type(
+                    Variance::Invariant,
+                    Type::Param {
+                        id: fresh,
+                        nullable: false,
+                    },
+                ),
+            );
+        }
+        // The bounds of the variables refer to the variables.
+        for (original, arg) in &map {
+            let TypeArg::Type(_, Type::Param { id: fresh, .. }) = arg else {
+                continue;
+            };
+            let bounds: Vec<Type> = self
+                .session
+                .type_param(*original)
+                .bounds
+                .iter()
+                .map(|bound| substitute(bound, &map))
+                .collect();
+            self.session.set_param_bounds(*fresh, bounds);
+        }
+        map
+    }
+
+    pub fn is_variable(&self, ty: &Type) -> Option<TypeParamId> {
+        match ty {
+            Type::Param { id, .. } if self.variables.contains_key(id) => Some(*id),
+            _ => None,
+        }
+    }
+
+    /// Whether the type mentions a variable that is not fixed yet.
+    pub fn mentions_unfixed(&self, ty: &Type) -> bool {
+        match ty {
+            Type::Param { id, .. } => self.variables.get(id).is_some_and(|v| v.fixed.is_none()),
+            Type::Class { args, .. } => args.iter().any(|arg| match arg {
+                TypeArg::Type(_, inner) => self.mentions_unfixed(inner),
+                TypeArg::Star => false,
+            }),
+            Type::Flexible(lower, upper) => {
+                self.mentions_unfixed(lower) || self.mentions_unfixed(upper)
+            }
+            Type::Error => false,
+        }
+    }
+
+    /// The variables mentioned by a type.
+    pub fn variables_in(&self, ty: &Type, out: &mut Vec<TypeParamId>) {
+        match ty {
+            Type::Param { id, .. } if self.variables.contains_key(id) => {
+                if !out.contains(id) {
+                    out.push(*id);
+                }
+            }
+            Type::Class { args, .. } => {
+                for arg in args {
+                    if let TypeArg::Type(_, inner) = arg {
+                        self.variables_in(inner, out);
+                    }
+                }
+            }
+            Type::Flexible(lower, upper) => {
+                self.variables_in(lower, out);
+                self.variables_in(upper, out);
+            }
+            _ => {}
+        }
+    }
+
+    /// Adds `sub <: sup`; `false` if it cannot hold.
+    pub fn add_subtype(&mut self, sub: &Type, sup: &Type) -> Result<bool, String> {
+        let sub = self.apply(sub);
+        let sup = self.apply(sup);
+        if matches!(sub, Type::Error) || matches!(sup, Type::Error) {
+            return Ok(true);
+        }
+        if let Some(variable) = self.is_variable(&sup) {
+            let bound = if sup.is_marked_nullable() {
+                sub.clone().with_nullable(false)
+            } else {
+                sub.clone()
+            };
+            if !(is_nothing(&bound) && !bound.is_marked_nullable()) {
+                let entry = self.variables.get_mut(&variable).expect("a variable");
+                if !entry.lower.contains(&bound) {
+                    entry.lower.push(bound);
+                }
+            }
+            return Ok(true);
+        }
+        if let Some(variable) = self.is_variable(&sub) {
+            if sub.is_marked_nullable()
+                && !sup.is_marked_nullable()
+                && !matches!(sup, Type::Flexible(..))
+            {
+                return Ok(false);
+            }
+            let entry = self.variables.get_mut(&variable).expect("a variable");
+            let bound = sup.clone();
+            if !entry.upper.contains(&bound) {
+                entry.upper.push(bound);
+            }
+            return Ok(true);
+        }
+        match (&sub, &sup) {
+            (Type::Flexible(lower, _), _) => return self.add_subtype(&lower.clone(), &sup),
+            (_, Type::Flexible(_, upper)) => return self.add_subtype(&sub, &upper.clone()),
+            _ => {}
+        }
+        if is_nothing(&sub) {
+            return Ok(!sub.is_marked_nullable() || sup.is_marked_nullable());
+        }
+        if sub.is_marked_nullable() && !sup.is_marked_nullable() {
+            return Ok(false);
+        }
+        let Type::Class { id, args, .. } = &sup else {
+            if !self.mentions_unfixed(&sub) && !self.mentions_unfixed(&sup) {
+                return self.session.is_subtype(&sub, &sup);
+            }
+            return Ok(sub.clone().with_nullable(false) == sup.clone().with_nullable(false));
+        };
+        if id.package == "kotlin" && id.relative == "Any" {
+            return Ok(true);
+        }
+        let Some(found) = self
+            .session
+            .supertype_of_class(&sub.clone().with_nullable(false), id)?
+        else {
+            return Ok(false);
+        };
+        let Some(class) = self.session.class(id)? else {
+            return Ok(true);
+        };
+        let found_args = found.args().to_vec();
+        for (index, (have, want)) in found_args.iter().zip(args).enumerate() {
+            let declared = class
+                .type_params
+                .get(index)
+                .map(|p| self.session.type_param(*p).variance)
+                .unwrap_or(Variance::Invariant);
+            let (want_variance, want_type) = match want {
+                TypeArg::Star => continue,
+                TypeArg::Type(variance, ty) => (*variance, ty.clone()),
+            };
+            let (have_variance, have_type) = match have {
+                TypeArg::Star => (Variance::Out, Type::nullable_any()),
+                TypeArg::Type(variance, ty) => (*variance, ty.clone()),
+            };
+            let variance = if declared == Variance::Invariant {
+                want_variance
+            } else {
+                declared
+            };
+            let ok = match variance {
+                Variance::Out => self.add_subtype(&have_type, &want_type)?,
+                Variance::In => self.add_subtype(&want_type, &have_type)?,
+                Variance::Invariant => {
+                    if have_variance != Variance::Invariant && declared == Variance::Invariant {
+                        // A projected argument only fits a projection.
+                        self.add_subtype(&have_type, &want_type)?
+                    } else {
+                        self.add_equal(&have_type, &want_type)?
+                    }
+                }
+            };
+            if !ok {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    fn add_equal(&mut self, left: &Type, right: &Type) -> Result<bool, String> {
+        let left = self.apply(left);
+        let right = self.apply(right);
+        if let Some(variable) = self.is_variable(&right) {
+            let entry = self.variables.get_mut(&variable).expect("a variable");
+            if !entry.equal.contains(&left) {
+                entry.equal.push(left.clone());
+            }
+            return Ok(true);
+        }
+        if let Some(variable) = self.is_variable(&left) {
+            let entry = self.variables.get_mut(&variable).expect("a variable");
+            if !entry.equal.contains(&right) {
+                entry.equal.push(right.clone());
+            }
+            return Ok(true);
+        }
+        Ok(self.add_subtype(&left, &right)? && self.add_subtype(&right, &left)?)
+    }
+
+    /// The type with the fixed variables replaced by their types.
+    pub fn apply(&self, ty: &Type) -> Type {
+        let map: HashMap<TypeParamId, TypeArg> = self
+            .variables
+            .iter()
+            .filter_map(|(id, variable)| {
+                variable
+                    .fixed
+                    .as_ref()
+                    .map(|fixed| (*id, TypeArg::Type(Variance::Invariant, fixed.clone())))
+            })
+            .collect();
+        if map.is_empty() {
+            ty.clone()
+        } else {
+            substitute(ty, &map)
+        }
+    }
+
+    /// Fixes a variable from its bounds.
+    pub fn fix(&mut self, variable: TypeParamId) -> Result<Type, String> {
+        if let Some(fixed) = self.variables.get(&variable).and_then(|v| v.fixed.clone()) {
+            return Ok(fixed);
+        }
+        let state = self.variables.get(&variable).cloned().unwrap_or_default();
+        let concrete = |types: &[Type], this: &Self| -> Vec<Type> {
+            types
+                .iter()
+                .map(|ty| this.apply(ty))
+                .filter(|ty| !this.mentions_unfixed(ty))
+                .collect()
+        };
+        let equal = concrete(&state.equal, self);
+        let lower = concrete(&state.lower, self);
+        let upper = concrete(&state.upper, self);
+        let result = if let Some(first) = equal.first() {
+            first.clone()
+        } else if !lower.is_empty() {
+            self.session.common_supertype(&lower)?
+        } else if let Some(first) = upper
+            .iter()
+            .find(|ty| !ty.is_class(&crate::types::kotlin("Any")))
+        {
+            first.clone()
+        } else if let Some(first) = upper.first() {
+            first.clone()
+        } else {
+            self.fell_back = true;
+            let bound = state
+                .original
+                .and_then(|original| self.session.type_param(original).bounds.first().cloned())
+                .unwrap_or_else(Type::nullable_any);
+            self.apply(&bound)
+        };
+        if let Some(entry) = self.variables.get_mut(&variable) {
+            entry.fixed = Some(result.clone());
+        }
+        Ok(result)
+    }
+
+    /// Whether a variable was fixed without any constraint (to its declared bound): the call's type
+    /// then depends on a context the call was checked without.
+    pub fn fell_back(&self) -> bool {
+        self.fell_back
+    }
+
+    /// Fixes every variable that is not fixed yet, in the order they were made.
+    pub fn fix_all(&mut self) -> Result<(), String> {
+        for variable in self.order.clone() {
+            self.fix(variable)?;
+        }
+        Ok(())
+    }
+
+    /// The fixed type of each variable, for substitution into the callee's signature.
+    pub fn solution(&self) -> HashMap<TypeParamId, TypeArg> {
+        self.variables
+            .iter()
+            .map(|(id, variable)| {
+                (
+                    *id,
+                    TypeArg::Type(
+                        Variance::Invariant,
+                        variable.fixed.clone().unwrap_or(Type::Error),
+                    ),
+                )
+            })
+            .collect()
+    }
+
+    /// The fixed types of the callee's type parameters, in order.
+    pub fn type_arguments(
+        &self,
+        params: &[TypeParamId],
+        map: &HashMap<TypeParamId, TypeArg>,
+    ) -> Vec<Type> {
+        params
+            .iter()
+            .map(|param| match map.get(param) {
+                Some(TypeArg::Type(_, ty)) => self.apply(ty),
+                _ => Type::Error,
+            })
+            .collect()
+    }
+}

@@ -1,10 +1,13 @@
 //! The front end of the new pipeline (step 15g): the module's declarations, the classpath, and
 //! resolution of the names the sources use.
 
+pub mod check;
 pub mod classpath;
+pub mod fir;
 pub mod java;
 pub mod module;
 pub mod names;
+pub mod relations;
 pub mod report;
 pub mod resolve;
 pub mod session;

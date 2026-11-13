@@ -86,6 +86,22 @@ corpus is still byte-identical.
 Rows for these phases replace the earlier 15g1 to 15g7 split in `docs/ROADMAP.md`. Narrow phases
 add their open items as new rows, as the working rules require.
 
+## Pipeline of the new front and back end
+
+The new pipeline follows kotlinc's own layers, so that each layer's rules can be ported from the
+corresponding upstream code and byte identity is decided in one place per concern:
+
+| rmt | kotlinc | Role |
+| --- | --- | --- |
+| `kt_parse` | PSI parser | syntax tree |
+| `kt_front` (resolve, session) | FIR providers, scopes, `ImportingScopes.kt` | names, symbols, types |
+| `kt_front::check` | FIR body resolution (tower resolver, inference, data flow) | a resolved, typed tree: every call bound to a symbol, every expression typed, smart casts and implicit receivers explicit |
+| `kt_ir` (15g4) | `fir2ir` | the IR shapes kotlinc builds (safe calls, elvis, `for` loops, string concatenations, temporaries) |
+| `kt_backend` (15g4, 15g5) | `backend.jvm` lowerings, `ExpressionCodegen`, metadata serializer | class files |
+
+The subset pipeline (`kt_syntax`, `kt_codegen`) keeps the fixtures green until the new pipeline
+reproduces them; then it is removed.
+
 ## Order and dependencies
 
 15g0 first (measurement), then 15g1 (the parser is independent of the rest and moves `parse`

@@ -1,0 +1,1789 @@
+//! Call resolution: candidates by tower level, applicability with inference, the most specific
+//! candidate, and completion (lambdas, then the remaining type variables).
+//!
+//! Kotlin: compiler/fir/resolve/src/org/jetbrains/kotlin/fir/resolve/calls/tower/
+//! FirTowerResolveTask.kt (levels), compiler/fir/resolve/src/org/jetbrains/kotlin/fir/resolve/
+//! calls/ (argument mapping in FirCallArgumentsProcessor/`mapArguments`, applicability in
+//! ResolutionStages.kt), and ConeOverloadConflictResolver.kt (the most specific candidate).
+
+use std::collections::HashMap;
+use std::rc::Rc;
+
+use kt_parse::ast;
+
+use super::infer::Inference;
+use super::lookup::{self, ImportKind, Member};
+use super::{Checker, ReceiverValue, TowerElement};
+use crate::fir::{Argument, Expr};
+use crate::names::ClassId;
+use crate::relations::is_nothing;
+use crate::session::substitute;
+use crate::symbols::{ClassKind, FunctionSymbol, Origin, Owner, ValueParam};
+use crate::types::{Type, TypeArg, TypeParamId, Variance, kotlin};
+
+/// An argument before a candidate is chosen.
+#[derive(Clone)]
+pub enum PreValue<'a> {
+    Checked(Expr<'a>),
+    /// A generic call whose type variables had no constraints of their own (`emptyMap()`): it is
+    /// matched by class, then checked again against the parameter's type.
+    Generic(&'a ast::Expr, Expr<'a>),
+    /// An integer literal: its value, typed once the parameter is known.
+    Integer(&'a ast::Expr),
+    /// A lambda, with its label.
+    Lambda(&'a ast::Lambda, Option<String>),
+    /// A callable reference or anonymous function, checked against the parameter's type.
+    Deferred(&'a ast::Expr),
+}
+
+#[derive(Clone)]
+pub struct PreArg<'a> {
+    pub name: Option<String>,
+    pub spread: bool,
+    pub value: PreValue<'a>,
+}
+
+/// The receiver a call was written with.
+#[derive(Clone)]
+pub enum Explicit<'a> {
+    None,
+    Value { value: Expr<'a>, safe: bool },
+    Super(Expr<'a>),
+}
+
+/// A candidate: the function and its receivers.
+#[derive(Clone)]
+pub struct Candidate<'a> {
+    pub function: Rc<FunctionSymbol<'a>>,
+    /// The substitution of the declaring class as seen from the dispatch receiver's type.
+    pub substitution: HashMap<TypeParamId, TypeArg>,
+    pub dispatch: Option<Expr<'a>>,
+    pub extension: Option<Expr<'a>>,
+    /// A constructor: the class type to construct (its parameters are inferred).
+    pub constructor_class: Option<Type>,
+    /// A SAM constructor (`Filter { ... }`): the interface type.
+    pub sam: Option<Type>,
+    /// A call of `invoke` on a value of function type: the value is the dispatch receiver.
+    pub invoke: bool,
+}
+
+/// How each parameter of a candidate gets its value.
+#[derive(Clone, Debug)]
+enum Mapped {
+    Single(usize),
+    Vararg(Vec<usize>),
+    Default,
+}
+
+/// An applicable candidate with its inference.
+struct Applicable<'s, 'a> {
+    candidate: Candidate<'a>,
+    mapping: Vec<Mapped>,
+    inference: Inference<'s, 'a>,
+    /// The candidate's parameters with its type parameters replaced by variables.
+    params: Vec<ValueParam>,
+    return_type: Type,
+    type_args: Vec<Type>,
+    receiver: Option<Type>,
+}
+
+impl<'s, 'a> Checker<'s, 'a> {
+    /// Checks the arguments that do not depend on the candidate.
+    pub fn pre_arguments(
+        &mut self,
+        arguments: &'a [ast::Argument],
+        trailing: Option<&'a ast::Lambda>,
+    ) -> Result<Vec<PreArg<'a>>, String> {
+        let mut out = Vec::with_capacity(arguments.len() + 1);
+        for argument in arguments {
+            out.push(PreArg {
+                name: argument.name.clone(),
+                spread: argument.spread,
+                value: self.pre_value(&argument.value)?,
+            });
+        }
+        if let Some(lambda) = trailing {
+            out.push(PreArg {
+                name: None,
+                spread: false,
+                value: PreValue::Lambda(lambda, lambda.label.clone()),
+            });
+        }
+        Ok(out)
+    }
+
+    fn pre_value(&mut self, value: &'a ast::Expr) -> Result<PreValue<'a>, String> {
+        Ok(match value {
+            ast::Expr::Lambda(lambda) => PreValue::Lambda(lambda, lambda.label.clone()),
+            ast::Expr::Labeled { label, value, .. }
+                if matches!(value.as_ref(), ast::Expr::Lambda(_)) =>
+            {
+                let ast::Expr::Lambda(lambda) = value.as_ref() else {
+                    unreachable!()
+                };
+                PreValue::Lambda(lambda, Some(label.clone()))
+            }
+            ast::Expr::Parenthesized(inner) if matches!(inner.as_ref(), ast::Expr::Lambda(_)) => {
+                self.pre_value(inner)?
+            }
+            ast::Expr::Integer { .. } => PreValue::Integer(value),
+            ast::Expr::Prefix {
+                operator, operand, ..
+            } if operator == "-" && matches!(operand.as_ref(), ast::Expr::Integer { .. }) => {
+                PreValue::Integer(value)
+            }
+            ast::Expr::CallableReference { .. } | ast::Expr::AnonymousFunction(_) => {
+                PreValue::Deferred(value)
+            }
+            other => {
+                let checked = self.expr(other, None)?;
+                if self.is_unconstrained(&checked) {
+                    PreValue::Generic(other, checked)
+                } else {
+                    PreValue::Checked(checked)
+                }
+            }
+        })
+    }
+
+    /// Records a call whose type variables were fixed without constraints.
+    fn mark_unconstrained(&mut self, call: &Expr<'a>) {
+        if let Some(key) = call_key(call) {
+            self.unconstrained.insert(key);
+        }
+    }
+
+    pub fn is_unconstrained(&self, expr: &Expr<'a>) -> bool {
+        call_key(expr).is_some_and(|key| self.unconstrained.contains(&key))
+    }
+
+    /// The implicit receivers in the tower, innermost first, with their depth.
+    pub fn implicit_receivers(&self) -> Vec<(usize, super::Receiver)> {
+        self.tower
+            .iter()
+            .rev()
+            .enumerate()
+            .filter_map(|(depth, element)| match element {
+                TowerElement::Receiver(receiver) => Some((depth, receiver.clone())),
+                _ => None,
+            })
+            .collect()
+    }
+
+    pub fn receiver_expr(&self, receiver: &super::Receiver, line: u32) -> Expr<'a> {
+        match &receiver.value {
+            ReceiverValue::This(target) => Expr::This {
+                target: target.clone(),
+                ty: self
+                    .narrowed(&super::FlowKey::This(target.clone()))
+                    .unwrap_or_else(|| receiver.ty.clone()),
+                line,
+            },
+            ReceiverValue::Object(id) => Expr::Object {
+                class: id.clone(),
+                ty: receiver.ty.clone(),
+                line,
+            },
+        }
+    }
+
+    /// Candidates for `name(...)` in the levels of the tower, in priority order.
+    fn candidate_levels(
+        &mut self,
+        name: &str,
+        explicit: &Explicit<'a>,
+        line: u32,
+    ) -> Result<Vec<Vec<Candidate<'a>>>, String> {
+        let mut levels: Vec<Vec<Candidate<'a>>> = Vec::new();
+        let plain = |function: Rc<FunctionSymbol<'a>>| Candidate {
+            function,
+            substitution: HashMap::new(),
+            dispatch: None,
+            extension: None,
+            constructor_class: None,
+            sam: None,
+            invoke: false,
+        };
+        match explicit {
+            Explicit::Super(value) => {
+                let members = lookup::member_functions(self.session, &value.ty(), name)?;
+                levels.push(
+                    members
+                        .into_iter()
+                        .map(|member| Candidate {
+                            substitution: member.substitution,
+                            dispatch: Some(value.clone()),
+                            ..plain(member.symbol)
+                        })
+                        .collect(),
+                );
+            }
+            Explicit::Value { value, .. } => {
+                let receiver_type = value.ty();
+                if name == "forEach" || name == "addSuppressed" {
+                    // Extensions that hide members (`@HidesMembers`) come first.
+                    for kind in super::lookup::IMPORT_KINDS.iter().rev() {
+                        let found = lookup::importing_scope_callables(
+                            self.session,
+                            self.file,
+                            *kind,
+                            name,
+                        )?;
+                        levels.push(
+                            found
+                                .functions
+                                .into_iter()
+                                .filter(|f| f.receiver.is_some() && f.origin != Origin::Java)
+                                .map(|f| Candidate {
+                                    extension: Some(value.clone()),
+                                    ..plain(f)
+                                })
+                                .collect(),
+                        );
+                    }
+                }
+                let members = lookup::member_functions(self.session, &receiver_type, name)?;
+                levels.push(
+                    members
+                        .into_iter()
+                        .map(|member| Candidate {
+                            substitution: member.substitution,
+                            dispatch: Some(value.clone()),
+                            ..plain(member.symbol)
+                        })
+                        .collect(),
+                );
+                // A member property of function type: `value.property(args)`.
+                let mut invokes = Vec::new();
+                for member in lookup::member_properties(self.session, &receiver_type, name)? {
+                    let ty = substitute(&member.symbol.ty, &member.substitution);
+                    let getter = Expr::GetProperty {
+                        property: crate::fir::PropertyTarget::Property(Rc::clone(&member.symbol)),
+                        dispatch: Some(Box::new(value.clone())),
+                        extension: None,
+                        safe: false,
+                        ty: ty.clone(),
+                        line,
+                    };
+                    invokes.extend(self.invoke_candidates(getter, None)?);
+                }
+                levels.push(invokes);
+                for scope in self.scopes.iter().rev() {
+                    let found: Vec<Candidate<'a>> = scope
+                        .functions
+                        .get(name)
+                        .into_iter()
+                        .flatten()
+                        .filter(|f| f.receiver.is_some())
+                        .map(|f| Candidate {
+                            extension: Some(value.clone()),
+                            ..plain(Rc::clone(f))
+                        })
+                        .collect();
+                    levels.push(found);
+                }
+                for element in self.tower.clone().iter().rev() {
+                    match element {
+                        TowerElement::Importing(kind) => {
+                            let found = lookup::importing_scope_callables(
+                                self.session,
+                                self.file,
+                                *kind,
+                                name,
+                            )?;
+                            let mut level: Vec<Candidate<'a>> = found
+                                .functions
+                                .into_iter()
+                                .filter(|f| f.receiver.is_some())
+                                .map(|f| Candidate {
+                                    extension: Some(value.clone()),
+                                    ..plain(f)
+                                })
+                                .collect();
+                            // Extension properties of function type.
+                            for property in found
+                                .properties
+                                .into_iter()
+                                .filter(|p| p.receiver.is_some())
+                            {
+                                let getter = Expr::GetProperty {
+                                    property: crate::fir::PropertyTarget::Property(Rc::clone(
+                                        &property,
+                                    )),
+                                    dispatch: None,
+                                    extension: Some(Box::new(value.clone())),
+                                    safe: false,
+                                    ty: property.ty.clone(),
+                                    line,
+                                };
+                                level.extend(self.invoke_candidates(getter, None)?);
+                            }
+                            levels.push(level);
+                        }
+                        TowerElement::Static(_) => {}
+                        TowerElement::Receiver(receiver) => {
+                            // Member extensions of an implicit receiver.
+                            let members =
+                                lookup::member_functions(self.session, &receiver.ty, name)?;
+                            let dispatch = self.receiver_expr(receiver, line);
+                            levels.push(
+                                members
+                                    .into_iter()
+                                    .filter(|m| m.symbol.receiver.is_some())
+                                    .map(|member| Candidate {
+                                        substitution: member.substitution,
+                                        dispatch: Some(dispatch.clone()),
+                                        extension: Some(value.clone()),
+                                        ..plain(member.symbol)
+                                    })
+                                    .collect(),
+                            );
+                        }
+                    }
+                }
+            }
+            Explicit::None => {
+                // Local functions, innermost scope first, and locals of function type.
+                for index in (0..self.scopes.len()).rev() {
+                    let mut level: Vec<Candidate<'a>> = self.scopes[index]
+                        .functions
+                        .get(name)
+                        .into_iter()
+                        .flatten()
+                        .filter(|f| f.receiver.is_none())
+                        .map(|f| plain(Rc::clone(f)))
+                        .collect();
+                    if let Some(local) = self.scopes[index].values.get(name).copied() {
+                        let ty = self.local_type(local);
+                        let value = self.read_local(local, line);
+                        let _ = ty;
+                        level.extend(self.invoke_candidates(value, None)?);
+                    }
+                    if let Some(class) = self.scopes[index].classes.get(name).cloned()
+                        && let Some(symbol) = self.session.class(&class)?
+                    {
+                        level.extend(symbol.constructors.iter().map(|c| Candidate {
+                            constructor_class: Some(Type::simple(class.clone())),
+                            ..plain(Rc::clone(c))
+                        }));
+                    }
+                    levels.push(level);
+                }
+                let tower = self.tower.clone();
+                let receivers: Vec<(usize, super::Receiver)> = self.implicit_receivers();
+                for (depth, element) in tower.iter().rev().enumerate() {
+                    match element {
+                        TowerElement::Importing(kind) => {
+                            let found = lookup::importing_scope_callables(
+                                self.session,
+                                self.file,
+                                *kind,
+                                name,
+                            )?;
+                            let mut level: Vec<Candidate<'a>> = found
+                                .functions
+                                .into_iter()
+                                .filter(|f| f.receiver.is_none())
+                                .map(plain)
+                                .collect();
+                            for property in found
+                                .properties
+                                .into_iter()
+                                .filter(|p| p.receiver.is_none())
+                            {
+                                let getter = Expr::GetProperty {
+                                    property: crate::fir::PropertyTarget::Property(Rc::clone(
+                                        &property,
+                                    )),
+                                    dispatch: None,
+                                    extension: None,
+                                    safe: false,
+                                    ty: property.ty.clone(),
+                                    line,
+                                };
+                                level.extend(self.invoke_candidates(getter, None)?);
+                            }
+                            if *kind == ImportKind::ExplicitSimple {
+                                for (object, found) in
+                                    lookup::imported_object_members(self.session, self.file, name)?
+                                {
+                                    let receiver = Expr::Object {
+                                        class: object.clone(),
+                                        ty: Type::simple(object.clone()),
+                                        line,
+                                    };
+                                    level.extend(found.functions.into_iter().map(|f| Candidate {
+                                        dispatch: Some(receiver.clone()),
+                                        ..plain(f)
+                                    }));
+                                }
+                            }
+                            level.extend(self.classifier_constructors(name, Some(*kind), None)?);
+                            levels.push(level);
+                            let invokes = self.classifier_invokes(name, Some(*kind), None, line)?;
+                            levels.push(invokes);
+                        }
+                        TowerElement::Static(class) => {
+                            let mut level: Vec<Candidate<'a>> =
+                                lookup::static_functions(self.session, class, name)?
+                                    .into_iter()
+                                    .map(plain)
+                                    .collect();
+                            level.extend(self.classifier_constructors(name, None, Some(class))?);
+                            levels.push(level);
+                            let invokes = self.classifier_invokes(name, None, Some(class), line)?;
+                            levels.push(invokes);
+                        }
+                        TowerElement::Receiver(receiver) => {
+                            let dispatch = self.receiver_expr(receiver, line);
+                            let receiver_type = dispatch.ty();
+                            let members =
+                                lookup::member_functions(self.session, &receiver_type, name)?;
+                            let mut level: Vec<Candidate<'a>> = members
+                                .into_iter()
+                                .filter(|m| m.symbol.receiver.is_none())
+                                .map(|member| Candidate {
+                                    substitution: member.substitution,
+                                    dispatch: Some(dispatch.clone()),
+                                    ..plain(member.symbol)
+                                })
+                                .collect();
+                            for member in
+                                lookup::member_properties(self.session, &receiver_type, name)?
+                            {
+                                if member.symbol.receiver.is_some() {
+                                    continue;
+                                }
+                                let ty = substitute(&member.symbol.ty, &member.substitution);
+                                let getter = Expr::GetProperty {
+                                    property: crate::fir::PropertyTarget::Property(Rc::clone(
+                                        &member.symbol,
+                                    )),
+                                    dispatch: Some(Box::new(dispatch.clone())),
+                                    extension: None,
+                                    safe: false,
+                                    ty,
+                                    line,
+                                };
+                                level.extend(self.invoke_candidates(getter, None)?);
+                            }
+                            levels.push(level);
+                            // Extensions with this receiver: local, then non-local scopes and
+                            // member extensions of other receivers.
+                            for scope in self.scopes.iter().rev() {
+                                levels.push(
+                                    scope
+                                        .functions
+                                        .get(name)
+                                        .into_iter()
+                                        .flatten()
+                                        .filter(|f| f.receiver.is_some())
+                                        .map(|f| Candidate {
+                                            extension: Some(dispatch.clone()),
+                                            ..plain(Rc::clone(f))
+                                        })
+                                        .collect(),
+                                );
+                            }
+                            for other in tower.iter().rev() {
+                                match other {
+                                    TowerElement::Importing(kind) => {
+                                        let found = lookup::importing_scope_callables(
+                                            self.session,
+                                            self.file,
+                                            *kind,
+                                            name,
+                                        )?;
+                                        levels.push(
+                                            found
+                                                .functions
+                                                .into_iter()
+                                                .filter(|f| f.receiver.is_some())
+                                                .map(|f| Candidate {
+                                                    extension: Some(dispatch.clone()),
+                                                    ..plain(f)
+                                                })
+                                                .collect(),
+                                        );
+                                    }
+                                    TowerElement::Static(_) => {}
+                                    TowerElement::Receiver(owner) => {
+                                        let owner_value = self.receiver_expr(owner, line);
+                                        let members = lookup::member_functions(
+                                            self.session,
+                                            &owner.ty,
+                                            name,
+                                        )?;
+                                        levels.push(
+                                            members
+                                                .into_iter()
+                                                .filter(|m| m.symbol.receiver.is_some())
+                                                .map(|member| Candidate {
+                                                    substitution: member.substitution,
+                                                    dispatch: Some(owner_value.clone()),
+                                                    extension: Some(dispatch.clone()),
+                                                    ..plain(member.symbol)
+                                                })
+                                                .collect(),
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    let _ = depth;
+                }
+                let _ = receivers;
+            }
+        }
+        Ok(levels)
+    }
+
+    /// The constructors (and SAM constructor) of the classifier `name`, as seen from an importing
+    /// scope or the static scope of a class.
+    fn classifier_constructors(
+        &mut self,
+        name: &str,
+        kind: Option<ImportKind>,
+        static_owner: Option<&ClassId>,
+    ) -> Result<Vec<Candidate<'a>>, String> {
+        let id = match (kind, static_owner) {
+            (_, Some(owner)) => {
+                let nested = owner.nested(name);
+                if self.session.class(&nested)?.is_none() {
+                    return Ok(Vec::new());
+                }
+                nested
+            }
+            (Some(kind), None) => match self.classifier_in_import_scope(name, kind)? {
+                Some(id) => id,
+                None => return Ok(Vec::new()),
+            },
+            (None, None) => return Ok(Vec::new()),
+        };
+        let Some(class) = self.session.class(&id)? else {
+            return Ok(Vec::new());
+        };
+        let class_type = Type::class(
+            id.clone(),
+            class
+                .type_params
+                .iter()
+                .map(|p| {
+                    TypeArg::Type(
+                        Variance::Invariant,
+                        Type::Param {
+                            id: *p,
+                            nullable: false,
+                        },
+                    )
+                })
+                .collect(),
+        );
+        if class.kind == ClassKind::Interface {
+            // A SAM constructor for a functional interface.
+            if let Some(sam) = self.sam_method(&class_type)? {
+                return Ok(vec![Candidate {
+                    function: sam,
+                    substitution: HashMap::new(),
+                    dispatch: None,
+                    extension: None,
+                    constructor_class: None,
+                    sam: Some(class_type),
+                    invoke: false,
+                }]);
+            }
+            return Ok(Vec::new());
+        }
+        if matches!(
+            class.kind,
+            ClassKind::Object | ClassKind::Companion | ClassKind::Enum | ClassKind::EnumEntry
+        ) {
+            return Ok(Vec::new());
+        }
+        Ok(class
+            .constructors
+            .iter()
+            .map(|constructor| Candidate {
+                function: Rc::clone(constructor),
+                substitution: HashMap::new(),
+                dispatch: None,
+                extension: None,
+                constructor_class: Some(class_type.clone()),
+                sam: None,
+                invoke: false,
+            })
+            .collect())
+    }
+
+    /// `Name(args)` as the `invoke` operator of the object `Name` or of the companion of class
+    /// `Name`.
+    fn classifier_invokes(
+        &mut self,
+        name: &str,
+        kind: Option<ImportKind>,
+        static_owner: Option<&ClassId>,
+        line: u32,
+    ) -> Result<Vec<Candidate<'a>>, String> {
+        let id = match (kind, static_owner) {
+            (_, Some(owner)) => owner.nested(name),
+            (Some(kind), None) => match self.classifier_in_import_scope(name, kind)? {
+                Some(id) => id,
+                None => return Ok(Vec::new()),
+            },
+            (None, None) => return Ok(Vec::new()),
+        };
+        let Some(class) = self.session.class(&id)? else {
+            return Ok(Vec::new());
+        };
+        let object = if matches!(class.kind, ClassKind::Object | ClassKind::Companion) {
+            id.clone()
+        } else if let Some(companion) = &class.companion {
+            companion.clone()
+        } else {
+            return Ok(Vec::new());
+        };
+        let value = Expr::Object {
+            class: object.clone(),
+            ty: Type::simple(object),
+            line,
+        };
+        self.invoke_candidates(value, None)
+    }
+
+    /// The class named `name` in one importing scope of the file.
+    fn classifier_in_import_scope(
+        &self,
+        name: &str,
+        kind: ImportKind,
+    ) -> Result<Option<ClassId>, String> {
+        let source = &self.session.module.files[self.file];
+        let candidates: Vec<ClassId> = match kind {
+            ImportKind::ExplicitSimple => source
+                .file
+                .imports
+                .iter()
+                .filter(|i| {
+                    !i.star
+                        && i.alias.as_deref().unwrap_or_else(|| {
+                            i.path.last().map(String::as_str).unwrap_or_default()
+                        }) == name
+                })
+                .filter_map(|i| {
+                    let parts: Vec<ast::TypePart> = i
+                        .path
+                        .iter()
+                        .map(|p| ast::TypePart {
+                            name: p.clone(),
+                            arguments: Vec::new(),
+                        })
+                        .collect();
+                    match self
+                        .session
+                        .resolver
+                        .classifier_in(&parts, self.file, &[], &[])
+                    {
+                        Ok(Some(crate::resolve::Classifier::Class(id))) => Some(id),
+                        _ => None,
+                    }
+                })
+                .collect(),
+            ImportKind::Package => vec![ClassId::new(source.package(), name)],
+            ImportKind::DefaultSimple => [
+                "kotlin",
+                "kotlin.collections",
+                "kotlin.ranges",
+                "kotlin.annotation",
+            ]
+            .iter()
+            .map(|p| ClassId::new(*p, name))
+            .filter(|id| self.session.classpath.is_builtin(id))
+            .collect(),
+            ImportKind::ExplicitStar => source
+                .file
+                .imports
+                .iter()
+                .filter(|i| i.star)
+                .map(|i| ClassId::new(i.path.join("."), name))
+                .collect(),
+            ImportKind::DefaultStar => lookup::DEFAULT_STAR_PACKAGES
+                .iter()
+                .chain(["java.lang"].iter())
+                .map(|p| ClassId::new(*p, name))
+                .collect(),
+        };
+        for id in candidates {
+            if self.session.module.classes.contains_key(&id)
+                || self.session.classpath.has_class(&id)
+            {
+                return Ok(Some(id));
+            }
+            // A typealias to a class: its constructors.
+            if let Ok(Some(crate::resolve::Classifier::TypeAlias(package, alias))) =
+                self.session.resolver.classifier_in(
+                    &[ast::TypePart {
+                        name: name.to_owned(),
+                        arguments: Vec::new(),
+                    }],
+                    self.file,
+                    &[],
+                    &[],
+                )
+                && package == id.package
+            {
+                let alias_type = self.session.type_of(
+                    &ast::TypeRef::Named {
+                        parts: vec![ast::TypePart {
+                            name: alias.clone(),
+                            arguments: Vec::new(),
+                        }],
+                        nullable: false,
+                        line: 0,
+                    },
+                    &crate::session::TypeContext {
+                        file: self.file,
+                        ..Default::default()
+                    },
+                )?;
+                if let Some(target) = alias_type.class_id() {
+                    return Ok(Some(target.clone()));
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    /// The single abstract method of a functional interface (a Kotlin `fun interface`, or a Java
+    /// interface with one abstract method), if the type is one.
+    pub fn sam_method(&self, ty: &Type) -> Result<Option<Rc<FunctionSymbol<'a>>>, String> {
+        let Some(id) = ty.class_id() else {
+            return Ok(None);
+        };
+        let Some(class) = self.session.class(id)? else {
+            return Ok(None);
+        };
+        if class.kind != ClassKind::Interface
+            || !(class.is_fun_interface || class.origin == Origin::Java)
+        {
+            return Ok(None);
+        }
+        let mut abstract_methods = Vec::new();
+        for (class_id, _) in lookup::hierarchy(self.session, ty)? {
+            let Some(symbol) = self.session.class(&class_id)? else {
+                continue;
+            };
+            for function in &symbol.functions {
+                if function.modality == crate::symbols::Modality::Abstract
+                    && !matches!(function.name.as_str(), "equals" | "hashCode" | "toString")
+                    && !abstract_methods
+                        .iter()
+                        .any(|f: &Rc<FunctionSymbol<'a>>| f.name == function.name)
+                {
+                    abstract_methods.push(Rc::clone(function));
+                }
+            }
+        }
+        // Function-type supertypes contribute their `invoke`.
+        if abstract_methods.is_empty() {
+            for supertype in &class.supertypes {
+                if let Some(super_id) = supertype.class_id()
+                    && super_id.package == "kotlin"
+                    && super_id.relative.starts_with("Function")
+                    && let Some(function_class) = self.session.class(super_id)?
+                {
+                    abstract_methods.extend(function_class.functions.iter().cloned());
+                }
+            }
+        }
+        Ok((abstract_methods.len() == 1).then(|| abstract_methods.remove(0)))
+    }
+
+    /// The function type that a lambda for a functional interface type gets.
+    pub fn sam_function_type(&self, ty: &Type) -> Result<Option<Type>, String> {
+        let Some(method) = self.sam_method(ty)? else {
+            return Ok(None);
+        };
+        let map = self.member_substitution(ty, &method)?;
+        let params: Vec<Type> = method
+            .params
+            .iter()
+            .map(|p| substitute(&p.ty, &map))
+            .collect();
+        let result = substitute(&method.return_type, &map);
+        let receiver = method.receiver.as_ref().map(|r| substitute(r, &map));
+        Ok(Some(Type::function(receiver, params, result)))
+    }
+
+    /// The substitution that a member of `owner_type`'s hierarchy is seen with.
+    pub fn member_substitution(
+        &self,
+        owner_type: &Type,
+        function: &FunctionSymbol<'a>,
+    ) -> Result<HashMap<TypeParamId, TypeArg>, String> {
+        let Owner::Class(declaring) = &function.owner else {
+            return Ok(HashMap::new());
+        };
+        for (id, map) in lookup::hierarchy(self.session, owner_type)? {
+            if &id == declaring {
+                return Ok(map);
+            }
+        }
+        Ok(HashMap::new())
+    }
+
+    /// The `invoke` candidates of a value of function type (or with an `invoke` operator).
+    fn invoke_candidates(
+        &mut self,
+        value: Expr<'a>,
+        extension: Option<Expr<'a>>,
+    ) -> Result<Vec<Candidate<'a>>, String> {
+        let ty = value.ty();
+        if matches!(ty, Type::Error) {
+            return Ok(Vec::new());
+        }
+        let members = lookup::member_functions(self.session, &ty, "invoke")?;
+        Ok(members
+            .into_iter()
+            .filter(|m| m.symbol.flags.operator || m.symbol.origin == Origin::Builtin)
+            .map(|member: Member<FunctionSymbol<'a>>| Candidate {
+                function: member.symbol,
+                substitution: member.substitution,
+                dispatch: Some(value.clone()),
+                extension: extension.clone(),
+                constructor_class: None,
+                sam: None,
+                invoke: true,
+            })
+            .collect())
+    }
+
+    /// Resolves `name(args)` with an explicit receiver or none.
+    #[allow(clippy::too_many_arguments)]
+    pub fn resolve_call(
+        &mut self,
+        name: &str,
+        explicit: Explicit<'a>,
+        arguments: &'a [ast::Argument],
+        trailing: Option<&'a ast::Lambda>,
+        type_arguments: &'a [ast::TypeArgument],
+        expected: Option<&Type>,
+        line: u32,
+    ) -> Result<Expr<'a>, String> {
+        let args = self.pre_arguments(arguments, trailing)?;
+        let explicit_type_args: Vec<Type> = type_arguments
+            .iter()
+            .map(|argument| match argument {
+                ast::TypeArgument::Star => Type::nullable_any(),
+                ast::TypeArgument::Type { ty, .. } => self.written_type(ty),
+            })
+            .collect();
+        let safe = matches!(explicit, Explicit::Value { safe: true, .. });
+        // A safe call sees the receiver as non-null.
+        let explicit = match explicit {
+            Explicit::Value { value, safe: true } => {
+                let ty = value.ty().with_nullable(false);
+                Explicit::Value {
+                    value: retype(value, ty),
+                    safe: true,
+                }
+            }
+            other => other,
+        };
+        let levels = self.candidate_levels(name, &explicit, line)?;
+        for level in levels {
+            if level.is_empty() {
+                continue;
+            }
+            let mut applicable = Vec::new();
+            for candidate in level {
+                if let Some(found) =
+                    self.applicable(candidate, &args, &explicit_type_args, expected)?
+                {
+                    applicable.push(found);
+                }
+            }
+            if applicable.is_empty() {
+                continue;
+            }
+            let chosen = self.most_specific(applicable)?;
+            let mut call = self.complete(chosen, args, expected, line, name)?;
+            if safe {
+                call = make_safe(call);
+            }
+            return Ok(call);
+        }
+        let receiver = match &explicit {
+            Explicit::Value { value, .. } | Explicit::Super(value) => {
+                format!(" on {}", self.describe(&value.ty()))
+            }
+            Explicit::None => String::new(),
+        };
+        self.error(line, format!("unresolved call `{name}`{receiver}"));
+        // Check the deferred arguments anyway, for their own errors.
+        for arg in args {
+            match arg.value {
+                PreValue::Lambda(lambda, _) => {
+                    self.lambda(lambda, None, None)?;
+                }
+                PreValue::Deferred(value) | PreValue::Integer(value) => {
+                    self.expr(value, None)?;
+                }
+                PreValue::Checked(_) | PreValue::Generic(..) => {}
+            }
+        }
+        Ok(Checker::error_expr(line))
+    }
+
+    /// Resolves a constructor call against a class's constructors.
+    pub fn resolve_constructor_call(
+        &mut self,
+        constructors: &[Rc<FunctionSymbol<'a>>],
+        class_type: &Type,
+        arguments: &'a [ast::Argument],
+        trailing: Option<&'a ast::Lambda>,
+        line: u32,
+    ) -> Result<Expr<'a>, String> {
+        let args = self.pre_arguments(arguments, trailing)?;
+        let mut applicable = Vec::new();
+        let id = class_type.class_id().cloned();
+        let generic = match &id {
+            Some(id) => Type::class(
+                id.clone(),
+                self.session
+                    .class(id)?
+                    .map(|c| {
+                        c.type_params
+                            .iter()
+                            .map(|p| {
+                                TypeArg::Type(
+                                    Variance::Invariant,
+                                    Type::Param {
+                                        id: *p,
+                                        nullable: false,
+                                    },
+                                )
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default(),
+            ),
+            None => class_type.clone(),
+        };
+        for constructor in constructors {
+            let candidate = Candidate {
+                function: Rc::clone(constructor),
+                substitution: HashMap::new(),
+                dispatch: None,
+                extension: None,
+                constructor_class: Some(generic.clone()),
+                sam: None,
+                invoke: false,
+            };
+            let expected = (!class_type.args().is_empty()).then_some(class_type);
+            if let Some(found) = self.applicable(candidate, &args, &[], expected)? {
+                applicable.push(found);
+            }
+        }
+        if applicable.is_empty() {
+            self.error(
+                line,
+                format!(
+                    "no constructor of {} for these arguments",
+                    self.describe(class_type)
+                ),
+            );
+            return Ok(Checker::error_expr(line));
+        }
+        let chosen = self.most_specific(applicable)?;
+        let expected = (!class_type.args().is_empty()).then_some(class_type);
+        self.complete(chosen, args, expected, line, "<init>")
+    }
+
+    /// Calls `invoke` on a value: `value(args)`.
+    pub fn resolve_invoke(
+        &mut self,
+        value: Expr<'a>,
+        arguments: &'a [ast::Argument],
+        trailing: Option<&'a ast::Lambda>,
+        expected: Option<&Type>,
+        line: u32,
+    ) -> Result<Expr<'a>, String> {
+        let args = self.pre_arguments(arguments, trailing)?;
+        let candidates = self.invoke_candidates(value.clone(), None)?;
+        let mut applicable = Vec::new();
+        for candidate in candidates {
+            if let Some(found) = self.applicable(candidate, &args, &[], expected)? {
+                applicable.push(found);
+            }
+        }
+        if applicable.is_empty() {
+            // `invoke` extensions on the value.
+            return self.resolve_call(
+                "invoke",
+                Explicit::Value { value, safe: false },
+                arguments,
+                trailing,
+                &[],
+                expected,
+                line,
+            );
+        }
+        let chosen = self.most_specific(applicable)?;
+        self.complete(chosen, args, expected, line, "invoke")
+    }
+
+    /// Maps arguments to parameters and runs inference; `None` if the candidate does not apply.
+    fn applicable(
+        &mut self,
+        candidate: Candidate<'a>,
+        args: &[PreArg<'a>],
+        explicit_type_args: &[Type],
+        expected: Option<&Type>,
+    ) -> Result<Option<Applicable<'s, 'a>>, String> {
+        let function = Rc::clone(&candidate.function);
+        let mut inference = Inference::new(self.session);
+        // The class's type parameters, as seen from the receiver, are already substituted.
+        let mut map = candidate.substitution.clone();
+        let mut type_params = function.type_params.clone();
+        if let Some(class_type) = &candidate.constructor_class
+            && let Some(id) = class_type.class_id()
+            && let Some(class) = self.session.class(id)?
+        {
+            type_params = class.type_params.clone();
+        }
+        if let Some(sam) = &candidate.sam
+            && let Some(id) = sam.class_id()
+            && let Some(class) = self.session.class(id)?
+        {
+            type_params = class.type_params.clone();
+        }
+        let fresh = inference.fresh(&type_params);
+        if !explicit_type_args.is_empty() {
+            if explicit_type_args.len() != type_params.len() {
+                return Ok(None);
+            }
+            for (param, ty) in type_params.iter().zip(explicit_type_args) {
+                if let Some(TypeArg::Type(_, var)) = fresh.get(param)
+                    && !inference.add_subtype(ty, var)?
+                {
+                    return Ok(None);
+                }
+                if let Some(TypeArg::Type(_, var)) = fresh.get(param)
+                    && !inference.add_subtype(var, ty)?
+                {
+                    return Ok(None);
+                }
+            }
+        }
+        map.extend(fresh.clone());
+        let params: Vec<ValueParam>;
+        let return_type: Type;
+        if let Some(sam) = &candidate.sam {
+            // A SAM constructor takes the function type of the interface's method.
+            let sam_type = substitute(sam, &fresh);
+            let Some(function_type) = self.sam_function_type(&sam_type)? else {
+                return Ok(None);
+            };
+            params = vec![ValueParam {
+                name: "function".to_owned(),
+                ty: function_type,
+                vararg_element: None,
+                has_default: false,
+                crossinline: false,
+                noinline: false,
+            }];
+            return_type = sam_type;
+        } else {
+            params = function
+                .params
+                .iter()
+                .map(|p| ValueParam {
+                    ty: substitute(&p.ty, &map),
+                    vararg_element: p.vararg_element.as_ref().map(|e| substitute(e, &map)),
+                    ..p.clone()
+                })
+                .collect();
+            return_type = match &candidate.constructor_class {
+                Some(class_type) => substitute(class_type, &map),
+                None => substitute(&function.return_type, &map),
+            };
+        }
+        let receiver = function.receiver.as_ref().map(|r| substitute(r, &map));
+        if let (Some(receiver_type), Some(value)) = (&receiver, &candidate.extension) {
+            if !inference.add_subtype(&value.ty(), receiver_type)? {
+                return Ok(None);
+            }
+        } else if receiver.is_some() != candidate.extension.is_some() && !candidate.invoke {
+            return Ok(None);
+        }
+        let Some(mapping) = map_arguments(&params, args, function.origin == Origin::Java) else {
+            return Ok(None);
+        };
+        for (param, mapped) in params.iter().zip(&mapping) {
+            let indices: Vec<usize> = match mapped {
+                Mapped::Single(index) => vec![*index],
+                Mapped::Vararg(indices) => indices.clone(),
+                Mapped::Default => Vec::new(),
+            };
+            for index in indices {
+                let arg = &args[index];
+                let target = match (mapped, &param.vararg_element) {
+                    (Mapped::Vararg(_), Some(element)) if !arg.spread => element.clone(),
+                    _ => param.ty.clone(),
+                };
+                let ok = match &arg.value {
+                    PreValue::Checked(value) => {
+                        let ty = value.ty();
+                        inference.add_subtype(&ty, &target)? || self.sam_accepts(&ty, &target)?
+                    }
+                    PreValue::Generic(_, provisional) => {
+                        self.class_fits(&provisional.ty(), &inference.apply(&target))?
+                    }
+                    PreValue::Integer(_) => integer_fits(&inference.apply(&target)),
+                    PreValue::Lambda(lambda, _) => {
+                        self.lambda_fits(lambda, &inference.apply(&target))?
+                    }
+                    PreValue::Deferred(_) => true,
+                };
+                if !ok {
+                    return Ok(None);
+                }
+            }
+        }
+        if let Some(expected) = expected
+            && !matches!(expected, Type::Error)
+            && !expected.is_class(&kotlin("Unit"))
+            && inference.mentions_unfixed(&return_type)
+        {
+            // The expected type guides inference but does not rule a candidate out.
+            let mut probe = Inference::new(self.session);
+            let _ = &mut probe;
+            inference.add_subtype(&return_type, expected)?;
+        }
+        let type_args_params = type_params.clone();
+        let type_args = type_args_params
+            .iter()
+            .map(|p| match fresh.get(p) {
+                Some(TypeArg::Type(_, ty)) => ty.clone(),
+                _ => Type::Error,
+            })
+            .collect();
+        Ok(Some(Applicable {
+            candidate,
+            mapping,
+            inference,
+            params,
+            return_type,
+            type_args,
+            receiver,
+        }))
+    }
+
+    /// Whether a value of type `ty` fits a functional interface parameter by SAM conversion.
+    fn sam_accepts(&self, ty: &Type, target: &Type) -> Result<bool, String> {
+        let Some(function_type) = self.sam_function_type(target)? else {
+            return Ok(false);
+        };
+        let Some(id) = ty.class_id() else {
+            return Ok(false);
+        };
+        Ok(id.package == "kotlin"
+            && id.relative.starts_with("Function")
+            && function_type.args().len() == ty.args().len())
+    }
+
+    /// Whether a lambda can be passed for a parameter of this type: a function type (or a
+    /// functional interface, or a type variable) with a matching number of parameters.
+    fn lambda_fits(&self, lambda: &ast::Lambda, target: &Type) -> Result<bool, String> {
+        let target = match target {
+            Type::Flexible(lower, _) => lower.as_ref(),
+            other => other,
+        };
+        if matches!(target, Type::Param { .. } | Type::Error) {
+            return Ok(true);
+        }
+        let function_type = match function_type_parts(target) {
+            Some(parts) => Some(parts),
+            None => match self.sam_function_type(target)? {
+                Some(ty) => function_type_parts(&ty),
+                None => None,
+            },
+        };
+        let Some((receiver, params, _)) = function_type else {
+            return Ok(target.class_id().is_some_and(|id| {
+                id.package == "kotlin" && (id.relative == "Function" || id.relative == "Any")
+            }));
+        };
+        let declared = lambda.parameters.len();
+        Ok(if lambda.has_arrow {
+            declared == params.len()
+        } else {
+            params.len() <= 1 || (receiver.is_some() && params.is_empty())
+        })
+    }
+
+    /// The most specific of several applicable candidates.
+    fn most_specific(
+        &self,
+        mut applicable: Vec<Applicable<'s, 'a>>,
+    ) -> Result<Applicable<'s, 'a>, String> {
+        if applicable.len() == 1 {
+            return Ok(applicable.remove(0));
+        }
+        let mut best = 0;
+        for index in 1..applicable.len() {
+            if self.more_specific(&applicable[index], &applicable[best])?
+                && !self.more_specific(&applicable[best], &applicable[index])?
+            {
+                best = index;
+            }
+        }
+        Ok(applicable.swap_remove(best))
+    }
+
+    /// Whether `a` is at least as specific as `b`: each argument's parameter type of `a` is a
+    /// subtype of `b`'s; a candidate without `vararg` or defaults wins a tie.
+    fn more_specific(
+        &self,
+        a: &Applicable<'s, 'a>,
+        b: &Applicable<'s, 'a>,
+    ) -> Result<bool, String> {
+        let mut a_types = Vec::new();
+        let mut b_types = Vec::new();
+        for (index, mapped) in a.mapping.iter().enumerate() {
+            if let Mapped::Single(arg) = mapped
+                && let Some(b_index) = b
+                    .mapping
+                    .iter()
+                    .position(|m| matches!(m, Mapped::Single(other) if other == arg))
+            {
+                a_types.push(original_param_type(a, index));
+                b_types.push(original_param_type(b, b_index));
+            }
+        }
+        if let (Some(ra), Some(rb)) = (
+            &a.candidate.function.receiver,
+            &b.candidate.function.receiver,
+        ) {
+            a_types.push(ra.clone());
+            b_types.push(rb.clone());
+        }
+        let mut all = true;
+        let mut strict = false;
+        for (ta, tb) in a_types.iter().zip(&b_types) {
+            let forward = self.session.is_subtype(ta, tb)?;
+            if !forward {
+                all = false;
+                break;
+            }
+            if !self.session.is_subtype(tb, ta)? {
+                strict = true;
+            }
+        }
+        if !all {
+            return Ok(false);
+        }
+        if strict {
+            return Ok(true);
+        }
+        let uses = |x: &Applicable<'s, 'a>| {
+            x.mapping
+                .iter()
+                .filter(|m| matches!(m, Mapped::Default | Mapped::Vararg(_)))
+                .count()
+        };
+        let a_generic = !a.candidate.function.type_params.is_empty();
+        let b_generic = !b.candidate.function.type_params.is_empty();
+        if a_generic != b_generic {
+            return Ok(!a_generic);
+        }
+        // Kotlin prefers a function whose parameters are all used to one with defaults or varargs;
+        // and between a Java and a Kotlin member with the same signature, either works.
+        Ok(uses(a) <= uses(b)
+            && a.candidate.function.params.len() <= b.candidate.function.params.len())
+    }
+
+    /// Completes a chosen candidate: checks its lambdas and deferred arguments with the inferred
+    /// parameter types, fixes the type variables, and builds the call.
+    fn complete(
+        &mut self,
+        chosen: Applicable<'s, 'a>,
+        args: Vec<PreArg<'a>>,
+        expected: Option<&Type>,
+        line: u32,
+        name: &str,
+    ) -> Result<Expr<'a>, String> {
+        let Applicable {
+            candidate,
+            mapping,
+            mut inference,
+            params,
+            return_type,
+            type_args,
+            receiver,
+        } = chosen;
+        let _ = receiver;
+        // Integer literals and deferred arguments first, then lambdas, after fixing the variables
+        // their parameter types mention.
+        let mut checked: Vec<Option<Expr<'a>>> = vec![None; args.len()];
+        for (param, mapped) in params.iter().zip(&mapping) {
+            let indices: Vec<usize> = match mapped {
+                Mapped::Single(index) => vec![*index],
+                Mapped::Vararg(indices) => indices.clone(),
+                Mapped::Default => Vec::new(),
+            };
+            for index in indices {
+                let target = match (mapped, &param.vararg_element) {
+                    (Mapped::Vararg(_), Some(element)) if !args[index].spread => element.clone(),
+                    _ => param.ty.clone(),
+                };
+                match &args[index].value {
+                    PreValue::Checked(value) => checked[index] = Some(value.clone()),
+                    PreValue::Integer(value) | PreValue::Generic(value, _) => {
+                        let target = inference.apply(&target);
+                        let expected =
+                            (!inference.mentions_unfixed(&target)).then_some(target.clone());
+                        let value = self.expr(value, expected.as_ref())?;
+                        inference.add_subtype(&value.ty(), &target)?;
+                        checked[index] = Some(value);
+                    }
+                    PreValue::Deferred(_) | PreValue::Lambda(..) => {}
+                }
+            }
+        }
+        // Callable references before lambdas: a reference's signature can fix a lambda's
+        // parameter types (FIR analyzes postponed arguments once their inputs are ready).
+        for pass in 0..2 {
+            for (param, mapped) in params.iter().zip(&mapping) {
+                let indices: Vec<usize> = match mapped {
+                    Mapped::Single(index) => vec![*index],
+                    Mapped::Vararg(indices) => indices.clone(),
+                    Mapped::Default => Vec::new(),
+                };
+                for index in indices {
+                    let target = match (mapped, &param.vararg_element) {
+                        (Mapped::Vararg(_), Some(element)) if !args[index].spread => {
+                            element.clone()
+                        }
+                        _ => param.ty.clone(),
+                    };
+                    match &args[index].value {
+                        PreValue::Lambda(lambda, label) if pass == 1 => {
+                            // Fix the variables of the lambda's input types.
+                            let target = inference.apply(&target);
+                            let function_type = match function_type_parts(&target) {
+                                Some(_) => Some(target.clone()),
+                                None => self.sam_function_type(&target)?,
+                            };
+                            if let Some(function_type) = &function_type
+                                && let Some((receiver, inputs, _)) =
+                                    function_type_parts(function_type)
+                            {
+                                let mut variables = Vec::new();
+                                for input in receiver.iter().chain(inputs.iter()) {
+                                    inference.variables_in(input, &mut variables);
+                                }
+                                for variable in variables {
+                                    inference.fix(variable)?;
+                                }
+                            }
+                            let target = inference.apply(&function_type.unwrap_or(target));
+                            let label = label.clone().or_else(|| Some(name.to_owned()));
+                            let lambda_expr = self.lambda(lambda, Some(&target), label)?;
+                            if let Some((_, _, result)) = function_type_parts(&target)
+                                && let Some((_, _, lambda_result)) =
+                                    function_type_parts(&lambda_expr.ty())
+                                && !result.is_class(&kotlin("Unit"))
+                            {
+                                inference.add_subtype(&lambda_result, &result)?;
+                            }
+                            checked[index] = Some(lambda_expr);
+                        }
+                        PreValue::Deferred(value) if pass == 0 => {
+                            let target = inference.apply(&target);
+                            let expected =
+                                (!inference.mentions_unfixed(&target)).then_some(target.clone());
+                            let value = self.expr(value, expected.as_ref().or(Some(&target)))?;
+                            inference.add_subtype(&value.ty(), &target)?;
+                            checked[index] = Some(value);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        let return_type = if candidate.constructor_class.is_none()
+            && candidate.sam.is_none()
+            && matches!(candidate.function.return_type, Type::Error)
+        {
+            let inferred = self.function_return_type(&candidate.function)?;
+            let map: HashMap<TypeParamId, TypeArg> = candidate
+                .function
+                .type_params
+                .iter()
+                .copied()
+                .zip(
+                    type_args
+                        .iter()
+                        .cloned()
+                        .map(|t| TypeArg::Type(Variance::Invariant, t)),
+                )
+                .collect();
+            substitute(&substitute(&inferred, &candidate.substitution), &map)
+        } else {
+            return_type
+        };
+        if let Some(expected) = expected
+            && !matches!(expected, Type::Error)
+            && !expected.is_class(&kotlin("Unit"))
+        {
+            inference.add_subtype(&return_type, expected)?;
+        }
+        inference.fix_all()?;
+        let fell_back = inference.fell_back();
+        let return_type = inference.apply(&return_type);
+        let type_args: Vec<Type> = type_args.iter().map(|t| inference.apply(t)).collect();
+        let mut call_args = Vec::with_capacity(params.len());
+        for (param, mapped) in params.iter().zip(&mapping) {
+            call_args.push(match mapped {
+                Mapped::Single(index) => {
+                    let value = checked[*index]
+                        .take()
+                        .unwrap_or_else(|| Checker::error_expr(line));
+                    if param.vararg_element.is_some() {
+                        Argument::Vararg(vec![(args[*index].spread, value)])
+                    } else {
+                        Argument::Value(value)
+                    }
+                }
+                Mapped::Vararg(indices) => Argument::Vararg(
+                    indices
+                        .iter()
+                        .map(|index| {
+                            (
+                                args[*index].spread,
+                                checked[*index]
+                                    .take()
+                                    .unwrap_or_else(|| Checker::error_expr(line)),
+                            )
+                        })
+                        .collect(),
+                ),
+                Mapped::Default => Argument::Default,
+            });
+        }
+        if candidate.constructor_class.is_some() {
+            let call = Expr::New {
+                constructor: candidate.function,
+                type_args,
+                args: call_args,
+                ty: return_type,
+                line,
+            };
+            if fell_back {
+                self.mark_unconstrained(&call);
+            }
+            return Ok(call);
+        }
+        if candidate.sam.is_some() {
+            // `Filter { ... }`: the lambda converted to the interface.
+            let value = match call_args.pop() {
+                Some(Argument::Value(value)) => value,
+                _ => Checker::error_expr(line),
+            };
+            return Ok(Expr::TypeOp {
+                operator: crate::fir::TypeOperator::SmartCast,
+                operand: Box::new(value),
+                target: return_type.clone(),
+                ty: return_type,
+                line,
+            });
+        }
+        let call = Expr::Call {
+            function: candidate.function,
+            dispatch: candidate.dispatch.map(Box::new),
+            extension: candidate.extension.map(Box::new),
+            type_args,
+            args: call_args,
+            safe: false,
+            ty: return_type,
+            line,
+        };
+        if fell_back {
+            self.mark_unconstrained(&call);
+        }
+        Ok(call)
+    }
+
+    /// Whether a value of type `have` can be passed for `want` when only the classes count (the
+    /// value's own type arguments are not settled yet).
+    fn class_fits(&self, have: &Type, want: &Type) -> Result<bool, String> {
+        let want = match want {
+            Type::Flexible(lower, _) => lower.as_ref().clone(),
+            other => other.clone(),
+        };
+        let Some(id) = want.class_id() else {
+            return Ok(true);
+        };
+        if have.is_marked_nullable() && !want.is_marked_nullable() {
+            return Ok(false);
+        }
+        Ok(self
+            .session
+            .supertype_of_class(&have.clone().with_nullable(false), id)?
+            .is_some())
+    }
+
+    pub fn describe(&self, ty: &Type) -> String {
+        match ty {
+            Type::Class {
+                id, args, nullable, ..
+            } => {
+                let mut text = id.fq_name();
+                if !args.is_empty() {
+                    let parts: Vec<String> = args
+                        .iter()
+                        .map(|arg| match arg {
+                            TypeArg::Star => "*".to_owned(),
+                            TypeArg::Type(Variance::Out, ty) => {
+                                format!("out {}", self.describe(ty))
+                            }
+                            TypeArg::Type(Variance::In, ty) => format!("in {}", self.describe(ty)),
+                            TypeArg::Type(_, ty) => self.describe(ty),
+                        })
+                        .collect();
+                    text.push_str(&format!("<{}>", parts.join(", ")));
+                }
+                if *nullable {
+                    text.push('?');
+                }
+                text
+            }
+            Type::Param { id, nullable } => {
+                format!(
+                    "{}{}",
+                    self.session.type_param(*id).name,
+                    if *nullable { "?" } else { "" }
+                )
+            }
+            Type::Flexible(lower, _) => format!("{}!", self.describe(lower)),
+            Type::Error => "<error>".to_owned(),
+        }
+    }
+}
+
+/// The key under which a call is recorded as unconstrained: the callee's address and the line.
+fn call_key(expr: &Expr<'_>) -> Option<(usize, u32)> {
+    match expr {
+        Expr::Call { function, line, .. } => Some((Rc::as_ptr(function) as usize, *line)),
+        Expr::New {
+            constructor, line, ..
+        } => Some((Rc::as_ptr(constructor) as usize, *line)),
+        _ => None,
+    }
+}
+
+/// The receiver, parameters and result of a function type, if the type is one.
+pub fn function_type_parts(ty: &Type) -> Option<(Option<Type>, Vec<Type>, Type)> {
+    let ty = match ty {
+        Type::Flexible(lower, _) => lower.as_ref(),
+        other => other,
+    };
+    let Type::Class {
+        id,
+        args,
+        extension,
+        ..
+    } = ty
+    else {
+        return None;
+    };
+    if id.package != "kotlin" || !id.relative.starts_with("Function") || id.relative == "Function" {
+        return None;
+    }
+    let mut types: Vec<Type> = args
+        .iter()
+        .map(|arg| match arg {
+            TypeArg::Type(_, ty) => ty.clone(),
+            TypeArg::Star => Type::nullable_any(),
+        })
+        .collect();
+    let result = types.pop()?;
+    let receiver = if *extension && !types.is_empty() {
+        Some(types.remove(0))
+    } else {
+        None
+    };
+    Some((receiver, types, result))
+}
+
+/// The parameter type of a candidate before its type parameters became variables.
+fn original_param_type(applicable: &Applicable<'_, '_>, index: usize) -> Type {
+    applicable
+        .candidate
+        .function
+        .params
+        .get(index)
+        .map(|p| substitute(&p.ty, &applicable.candidate.substitution))
+        .unwrap_or(Type::Error)
+}
+
+/// Whether an integer literal can be passed for this type.
+fn integer_fits(target: &Type) -> bool {
+    let target = match target {
+        Type::Flexible(lower, _) => lower.as_ref().clone(),
+        other => other.clone(),
+    };
+    match &target {
+        Type::Class { id, .. } => {
+            id.package == "kotlin"
+                && matches!(
+                    id.relative.as_str(),
+                    "Int"
+                        | "Long"
+                        | "Short"
+                        | "Byte"
+                        | "Any"
+                        | "Number"
+                        | "Comparable"
+                        | "Double"
+                        | "Float"
+                )
+                || (id.package == "java.io" && id.relative == "Serializable")
+        }
+        Type::Param { .. } | Type::Error => true,
+        Type::Flexible(..) => true,
+    }
+}
+
+/// Maps arguments to parameters: positional ones in order (a `vararg` takes all that follow),
+/// named ones by name, the trailing lambda to the last parameter, the rest to their defaults.
+fn map_arguments(params: &[ValueParam], args: &[PreArg<'_>], java: bool) -> Option<Vec<Mapped>> {
+    let mut mapping: Vec<Option<Mapped>> = vec![None; params.len()];
+    let mut position = 0;
+    let mut named_seen = false;
+    for (index, arg) in args.iter().enumerate() {
+        if let Some(name) = &arg.name {
+            if java {
+                return None;
+            }
+            named_seen = true;
+            let param = params.iter().position(|p| &p.name == name)?;
+            if mapping[param].is_some() {
+                return None;
+            }
+            mapping[param] = Some(if params[param].vararg_element.is_some() {
+                Mapped::Vararg(vec![index])
+            } else {
+                Mapped::Single(index)
+            });
+            continue;
+        }
+        let trailing_lambda =
+            index + 1 == args.len() && matches!(arg.value, PreValue::Lambda(..)) && !named_seen;
+        if named_seen && !trailing_lambda {
+            return None;
+        }
+        // A trailing lambda goes to the last parameter when the positional ones are done.
+        if trailing_lambda
+            && position < params.len()
+            && position + 1 < params.len()
+            && !matches!(&mapping[position], Some(Mapped::Vararg(_)))
+            && params[position].vararg_element.is_none()
+        {
+            let last = params.len() - 1;
+            if mapping[last].is_none() {
+                // Parameters between take their defaults.
+                mapping[last] = Some(Mapped::Single(index));
+                continue;
+            }
+        }
+        while position < params.len()
+            && mapping[position].is_some()
+            && !matches!(mapping[position], Some(Mapped::Vararg(_)))
+        {
+            position += 1;
+        }
+        if position >= params.len() {
+            return None;
+        }
+        if params[position].vararg_element.is_some()
+            && !(trailing_lambda && position + 1 < params.len())
+        {
+            match &mut mapping[position] {
+                Some(Mapped::Vararg(indices)) => indices.push(index),
+                slot => *slot = Some(Mapped::Vararg(vec![index])),
+            }
+            continue;
+        }
+        if trailing_lambda && params[position].vararg_element.is_some() {
+            position += 1;
+        }
+        if position >= params.len() {
+            return None;
+        }
+        mapping[position] = Some(Mapped::Single(index));
+        position += 1;
+    }
+    let mut out = Vec::with_capacity(params.len());
+    for (param, mapped) in params.iter().zip(mapping) {
+        match mapped {
+            Some(mapped) => out.push(mapped),
+            None if param.vararg_element.is_some() => out.push(Mapped::Vararg(Vec::new())),
+            None if param.has_default => out.push(Mapped::Default),
+            None => return None,
+        }
+    }
+    Some(out)
+}
+
+/// The expression with another type (a non-null view of a safe call's receiver).
+pub fn retype<'a>(expr: Expr<'a>, ty: Type) -> Expr<'a> {
+    if expr.ty() == ty {
+        return expr;
+    }
+    match expr {
+        Expr::GetLocal { id, line, .. } => Expr::GetLocal { id, ty, line },
+        Expr::This { target, line, .. } => Expr::This { target, ty, line },
+        other => {
+            let line = 0;
+            Expr::TypeOp {
+                operator: crate::fir::TypeOperator::SmartCast,
+                target: ty.clone(),
+                ty,
+                operand: Box::new(other),
+                line,
+            }
+        }
+    }
+}
+
+/// Marks a call as a safe call (`?.`): its type becomes nullable.
+pub fn make_safe(call: Expr<'_>) -> Expr<'_> {
+    match call {
+        Expr::Call {
+            function,
+            dispatch,
+            extension,
+            type_args,
+            args,
+            ty,
+            line,
+            ..
+        } => Expr::Call {
+            function,
+            dispatch,
+            extension,
+            type_args,
+            args,
+            safe: true,
+            ty: if is_nothing(&ty) {
+                ty
+            } else {
+                ty.with_nullable(true)
+            },
+            line,
+        },
+        other => other,
+    }
+}
