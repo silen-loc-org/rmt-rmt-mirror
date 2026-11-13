@@ -629,12 +629,16 @@ impl<'s, 'a> Checker<'s, 'a> {
         for element in tower.iter().rev() {
             match element {
                 TowerElement::Receiver(receiver) => {
-                    let value = self.receiver_expr(receiver, line);
-                    if let Some(found) = self.member_property(value.clone(), name, false, line)? {
-                        return Ok(Some(found));
-                    }
-                    if let Some(found) = self.extension_property(value, name, false, line)? {
-                        return Ok(Some(found));
+                    // A smart-cast receiver has both its cast and its declared type.
+                    for value in self.receiver_views(receiver, line) {
+                        if let Some(found) =
+                            self.member_property(value.clone(), name, false, line)?
+                        {
+                            return Ok(Some(found));
+                        }
+                        if let Some(found) = self.extension_property(value, name, false, line)? {
+                            return Ok(Some(found));
+                        }
                     }
                 }
                 TowerElement::Static(class) => {
@@ -839,13 +843,6 @@ impl<'s, 'a> Checker<'s, 'a> {
                 let mut inference = super::infer::Inference::new(self.session);
                 let map = inference.fresh(&property.type_params);
                 let receiver = substitute(receiver, &map);
-                if std::env::var_os("RMT_DEBUG_CALLS").is_some() {
-                    eprintln!(
-                        "ext prop {name}: {} vs {}",
-                        self.describe(&value_type),
-                        self.describe(&receiver)
-                    );
-                }
                 if !inference.add_subtype(&value_type, &receiver)? {
                     continue;
                 }
@@ -1054,6 +1051,21 @@ impl<'s, 'a> Checker<'s, 'a> {
         }
         if let Some(found) = self.extension_property(receiver, name, safe, line)? {
             return Ok(found);
+        }
+        // A smart-cast value also has its declared type (the cast is an intersection).
+        if let Expr::TypeOp {
+            operator: TypeOperator::SmartCast,
+            operand,
+            ..
+        } = &value
+        {
+            let declared = operand.as_ref().clone();
+            if let Some(found) = self.member_property(declared.clone(), name, safe, line)? {
+                return Ok(found);
+            }
+            if let Some(found) = self.extension_property(declared, name, safe, line)? {
+                return Ok(found);
+            }
         }
         if matches!(value.ty(), Type::Error) {
             return Ok(Checker::error_expr(line));
@@ -2006,6 +2018,21 @@ impl<'s, 'a> Checker<'s, 'a> {
             if subject_checked.is_none() && conditions.len() == 1 {
                 let (_, cond_false) = self.condition_info(&conditions[0]);
                 accumulated_false.push(cond_false);
+            }
+            // `null ->` on a subject: the later branches see the subject as non-null.
+            if let Some((id, _, key)) = &subject_checked
+                && entry.conditions.len() == 1
+                && matches!(
+                    &entry.conditions[0],
+                    ast::WhenCondition::Expression(ast::Expr::Null { .. })
+                )
+            {
+                let non_null = self.local_type(*id).with_nullable(false);
+                let mut facts = HashMap::from([(FlowKey::Local(*id), non_null.clone())]);
+                if let Some(key) = key {
+                    facts.insert(key.clone(), non_null);
+                }
+                accumulated_false.push(facts);
             }
             types.push(body.ty());
             branches.push(WhenBranch {
@@ -3085,11 +3112,19 @@ impl<'s, 'a> Checker<'s, 'a> {
                     .constructors
                     .iter()
                     .find(|c| wanted.is_none_or(|w| c.params.len() == w))
+                    .or_else(|| {
+                        class
+                            .constructors
+                            .iter()
+                            .find(|c| wanted.is_some_and(|w| adapts_to(&c.params, w)))
+                    })
                     .cloned();
                 if let Some(constructor) = constructor {
+                    let used = wanted.unwrap_or(constructor.params.len());
                     let mut args: Vec<TypeArg> = constructor
                         .params
                         .iter()
+                        .take(used)
                         .map(|p| TypeArg::Type(Variance::Invariant, p.ty.clone()))
                         .collect();
                     let arity = args.len();
@@ -3115,6 +3150,13 @@ impl<'s, 'a> Checker<'s, 'a> {
                     .find(|(f, takes_receiver)| {
                         f.params.len() + usize::from(*takes_receiver) == wanted
                     })
+                    .or_else(|| {
+                        candidates.iter().find(|(f, takes_receiver)| {
+                            wanted
+                                .checked_sub(usize::from(*takes_receiver))
+                                .is_some_and(|w| adapts_to(&f.params, w))
+                        })
+                    })
                     .or_else(|| candidates.first())
                     .cloned()
             }
@@ -3138,10 +3180,19 @@ impl<'s, 'a> Checker<'s, 'a> {
                 None => params.push(receiver_type.clone().unwrap_or(Type::Error)),
             }
         }
+        // A reference adapted to fewer arguments leaves the rest to their defaults.
+        let used = match &expected_parts {
+            Some((expected_receiver, expected_params, _)) => (expected_params.len()
+                + usize::from(expected_receiver.is_some()))
+            .saturating_sub(usize::from(takes_receiver))
+            .min(function.params.len()),
+            None => function.params.len(),
+        };
         params.extend(
             function
                 .params
                 .iter()
+                .take(used)
                 .map(|p| substitute(&p.ty, &substitution)),
         );
         let ty = Type::class(
@@ -3162,6 +3213,12 @@ impl<'s, 'a> Checker<'s, 'a> {
             line,
         })
     }
+}
+
+/// Whether a callable reference to a function with these parameters can be adapted to `wanted`
+/// arguments: the parameters after them have defaults (callable reference adaptation).
+fn adapts_to(params: &[crate::symbols::ValueParam], wanted: usize) -> bool {
+    wanted <= params.len() && params[wanted..].iter().all(|p| p.has_default)
 }
 
 /// The smart-cast key of an expression: a local, `this`, or a stable property of a stable value

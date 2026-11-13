@@ -182,6 +182,23 @@ impl<'s, 'a> Checker<'s, 'a> {
             .collect()
     }
 
+    /// An implicit receiver as values to look members up on: with its smart cast, and, when it has
+    /// one, with its declared type too (a smart cast keeps the declared type: an intersection).
+    pub fn receiver_views(&self, receiver: &super::Receiver, line: u32) -> Vec<Expr<'a>> {
+        let value = self.receiver_expr(receiver, line);
+        match &value {
+            Expr::This { target, ty, .. } if *ty != receiver.ty => {
+                let declared = Expr::This {
+                    target: target.clone(),
+                    ty: receiver.ty.clone(),
+                    line,
+                };
+                vec![value, declared]
+            }
+            _ => vec![value],
+        }
+    }
+
     pub fn receiver_expr(&self, receiver: &super::Receiver, line: u32) -> Expr<'a> {
         match &receiver.value {
             ReceiverValue::This(target) => Expr::This {
@@ -514,6 +531,21 @@ impl<'s, 'a> Checker<'s, 'a> {
                                     line,
                                 };
                                 level.extend(self.invoke_candidates(getter, None)?);
+                            }
+                            // A smart-cast receiver keeps the members of its declared type.
+                            if let Some(declared) = self.receiver_views(receiver, line).get(1) {
+                                let members =
+                                    lookup::member_functions(self.session, &declared.ty(), name)?;
+                                level.extend(
+                                    members
+                                        .into_iter()
+                                        .filter(|m| m.symbol.receiver.is_none())
+                                        .map(|member| Candidate {
+                                            substitution: member.substitution,
+                                            dispatch: Some(declared.clone()),
+                                            ..plain(member.symbol)
+                                        }),
+                                );
                             }
                             levels.push(level);
                             // Extensions with this receiver: local, then non-local scopes and
@@ -1540,6 +1572,7 @@ impl<'s, 'a> Checker<'s, 'a> {
         }
         // Callable references before lambdas: a reference's signature can fix a lambda's
         // parameter types (FIR analyzes postponed arguments once their inputs are ready).
+        let mut pending: Vec<(usize, Type)> = Vec::new();
         for pass in 0..2 {
             for (param, mapped) in params.iter().zip(&mapping) {
                 let indices: Vec<usize> = match mapped {
@@ -1555,57 +1588,7 @@ impl<'s, 'a> Checker<'s, 'a> {
                         _ => param.ty.clone(),
                     };
                     match &args[index].value {
-                        PreValue::Lambda(lambda, label) if pass == 1 => {
-                            // Fix the variables of the lambda's input types.
-                            let target = inference.apply(&target);
-                            let function_type = match function_type_parts(&target) {
-                                Some(_) => Some(target.clone()),
-                                None => self.sam_function_type(&target)?,
-                            };
-                            if let Some(function_type) = &function_type
-                                && let Some((receiver, inputs, _)) =
-                                    function_type_parts(function_type)
-                            {
-                                // Parameter types written in the lambda bound the expected ones:
-                                // `(T) -> R` fits `(P) -> R` when `P` is a subtype of `T`.
-                                for (parameter, input) in lambda.parameters.iter().zip(&inputs) {
-                                    if let ast::LambdaParameter::Name {
-                                        ty: Some(written), ..
-                                    } = parameter
-                                    {
-                                        let written = self.written_type(written);
-                                        inference.add_subtype(input, &written)?;
-                                    }
-                                }
-                                let mut variables = Vec::new();
-                                for input in receiver.iter().chain(inputs.iter()) {
-                                    inference.variables_in(input, &mut variables);
-                                }
-                                for variable in variables {
-                                    inference.fix(variable)?;
-                                }
-                            }
-                            let target = inference.apply(&function_type.unwrap_or(target));
-                            let label = label.clone().or_else(|| Some(name.to_owned()));
-                            let lambda_expr = self.lambda(lambda, Some(&target), label)?;
-                            if let Some((_, _, result)) = function_type_parts(&target)
-                                && let Some((_, _, lambda_result)) =
-                                    function_type_parts(&lambda_expr.ty())
-                                && !result.is_class(&kotlin("Unit"))
-                            {
-                                if std::env::var_os("RMT_DEBUG_CALLS").is_some() {
-                                    eprintln!(
-                                        "lambda {name}: result {} into {}",
-                                        self.describe(&lambda_result),
-                                        self.describe(&result)
-                                    );
-                                }
-                                if !inference.add_subtype(&lambda_result, &result)? {
-                                    self.lambda_mismatch = true;
-                                }
-                            }
-                            checked[index] = Some(lambda_expr);
-                        }
+                        PreValue::Lambda(..) if pass == 1 => pending.push((index, target)),
                         PreValue::Deferred(value) if pass == 0 => {
                             let target = inference.apply(&target);
                             let expected =
@@ -1618,6 +1601,57 @@ impl<'s, 'a> Checker<'s, 'a> {
                     }
                 }
             }
+        }
+        // Lambdas whose input types are known go first; a lambda waits while its inputs depend on
+        // another lambda's result (FIR postpones such arguments until their inputs are ready).
+        while !pending.is_empty() {
+            let ready = pending
+                .iter()
+                .position(|(_, target)| self.lambda_inputs_ready(&inference, target))
+                .unwrap_or(0);
+            let (index, target) = pending.remove(ready);
+            let PreValue::Lambda(lambda, label) = &args[index].value else {
+                continue;
+            };
+            // Fix the variables of the lambda's input types.
+            let target = inference.apply(&target);
+            let function_type = match function_type_parts(&target) {
+                Some(_) => Some(target.clone()),
+                None => self.sam_function_type(&target)?,
+            };
+            if let Some(function_type) = &function_type
+                && let Some((receiver, inputs, _)) = function_type_parts(function_type)
+            {
+                // Parameter types written in the lambda bound the expected ones:
+                // `(T) -> R` fits `(P) -> R` when `P` is a subtype of `T`.
+                for (parameter, input) in lambda.parameters.iter().zip(&inputs) {
+                    if let ast::LambdaParameter::Name {
+                        ty: Some(written), ..
+                    } = parameter
+                    {
+                        let written = self.written_type(written);
+                        inference.add_subtype(input, &written)?;
+                    }
+                }
+                let mut variables = Vec::new();
+                for input in receiver.iter().chain(inputs.iter()) {
+                    inference.variables_in(input, &mut variables);
+                }
+                for variable in variables {
+                    inference.fix(variable)?;
+                }
+            }
+            let target = inference.apply(&function_type.unwrap_or(target));
+            let label = label.clone().or_else(|| Some(name.to_owned()));
+            let lambda_expr = self.lambda(lambda, Some(&target), label)?;
+            if let Some((_, _, result)) = function_type_parts(&target)
+                && let Some((_, _, lambda_result)) = function_type_parts(&lambda_expr.ty())
+                && !result.is_class(&kotlin("Unit"))
+                && !inference.add_subtype(&lambda_result, &result)?
+            {
+                self.lambda_mismatch = true;
+            }
+            checked[index] = Some(lambda_expr);
         }
         let return_type = if candidate.constructor_class.is_none()
             && candidate.sam.is_none()
@@ -1720,6 +1754,30 @@ impl<'s, 'a> Checker<'s, 'a> {
             self.mark_unconstrained(&call);
         }
         Ok(call)
+    }
+
+    /// Whether the input types of a lambda for this parameter type are known: each of their type
+    /// variables is fixed or has a bound.
+    fn lambda_inputs_ready(&self, inference: &Inference<'s, 'a>, target: &Type) -> bool {
+        let target = inference.apply(target);
+        let function_type = match function_type_parts(&target) {
+            Some(parts) => Some(parts),
+            None => self
+                .sam_function_type(&target)
+                .ok()
+                .flatten()
+                .and_then(|ty| function_type_parts(&ty)),
+        };
+        let Some((receiver, inputs, _)) = function_type else {
+            return true;
+        };
+        let mut variables = Vec::new();
+        for input in receiver.iter().chain(inputs.iter()) {
+            inference.variables_in(input, &mut variables);
+        }
+        variables
+            .into_iter()
+            .all(|variable| inference.has_bounds(variable))
     }
 
     /// Whether a value of type `have` can be passed for `want` when only the classes count (the

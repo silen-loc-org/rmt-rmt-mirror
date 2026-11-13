@@ -30,6 +30,8 @@ pub struct Classpath {
     /// The packages (slash-separated) that hold a class in some jar.
     packages: HashSet<String>,
     jdk: Option<JImage>,
+    /// The Java classes of the module's own `.java` sources, by internal name.
+    java_sources: HashMap<String, kt_classfile::JavaClass>,
     /// The classes of the `.kotlin_builtins` files, such as `kotlin.String`.
     builtins: HashMap<ClassId, Rc<MClass>>,
     /// The package members of the `.kotlin_builtins` files, by package (dot-separated).
@@ -117,11 +119,27 @@ impl Classpath {
             entries,
             packages,
             jdk,
+            java_sources: HashMap::new(),
             builtins,
             builtin_packages,
             package_parts,
             facades: RefCell::new(HashMap::new()),
         })
+    }
+
+    /// Adds the classes declared by the module's Java sources, which Kotlin sources can use.
+    pub fn add_java_sources(&mut self, classes: Vec<kt_classfile::JavaClass>) {
+        for class in classes {
+            if let Some((package, _)) = class.name.rsplit_once('/') {
+                self.packages.insert(package.to_owned());
+            }
+            self.java_sources.insert(class.name.clone(), class);
+        }
+    }
+
+    /// A class of the module's Java sources, by internal name.
+    pub fn java_source(&self, internal: &str) -> Option<&kt_classfile::JavaClass> {
+        self.java_sources.get(internal)
     }
 
     /// Whether a library declares this class: a class file in a jar or the JDK, or a built-in class.
@@ -130,6 +148,9 @@ impl Classpath {
             return true;
         }
         let internal = id.internal_name();
+        if self.java_sources.contains_key(&internal) {
+            return true;
+        }
         let file = format!("{internal}.class");
         self.entries.iter().any(|names| names.contains(&file))
             || self.jdk.as_ref().is_some_and(|jdk| jdk.contains(&internal))

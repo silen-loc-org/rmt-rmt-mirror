@@ -320,6 +320,34 @@ impl<'a> Session<'a> {
         Ok(ids)
     }
 
+    /// Adds the bounds of `where` clauses to the type parameters they name; a parameter without a
+    /// written bound loses its implicit `Any?`.
+    fn apply_constraints(
+        &self,
+        ids: &[TypeParamId],
+        parameters: &[TypeParameter],
+        constraints: &[kt_parse::ast::TypeConstraint],
+        context: &TypeContext,
+    ) -> Result<(), String> {
+        for (index, parameter) in parameters.iter().enumerate() {
+            let mut added = Vec::new();
+            for constraint in constraints.iter().filter(|c| c.name == parameter.name) {
+                added.push(self.type_of(&constraint.bound, context)?);
+            }
+            if added.is_empty() {
+                continue;
+            }
+            let mut bounds = if parameter.bound.is_some() {
+                self.type_param(ids[index]).bounds.clone()
+            } else {
+                Vec::new()
+            };
+            bounds.extend(added);
+            self.set_bounds(ids[index], bounds);
+        }
+        Ok(())
+    }
+
     // ---- metadata types ----
 
     fn meta_type_params(
@@ -585,6 +613,8 @@ impl<'a> Session<'a> {
             Some(Rc::new(class))
         } else if let Some(builtin) = self.classpath.builtin_class(id) {
             Some(Rc::new(self.metadata_class(id, &builtin, Origin::Builtin)))
+        } else if let Some(java) = self.classpath.java_source(&id.internal_name()) {
+            Some(Rc::new(self.java_class(id, java)?))
         } else {
             match self.classpath.class_file(&id.internal_name())? {
                 Some(bytes) => {
@@ -1361,6 +1391,12 @@ impl<'a> Session<'a> {
             },
         };
         let type_params = self.source_type_params(&declaration.type_parameters, &mut header)?;
+        self.apply_constraints(
+            &type_params,
+            &declaration.type_parameters,
+            &declaration.constraints,
+            &header,
+        )?;
         let mut supertypes = Vec::new();
         for supertype in &declaration.supertypes {
             supertypes.push(self.type_of(&supertype.ty, &header)?);
@@ -1640,6 +1676,12 @@ impl<'a> Session<'a> {
     ) -> Result<FunctionSymbol<'a>, String> {
         let mut context = context.clone();
         let type_params = self.source_type_params(&function.type_parameters, &mut context)?;
+        self.apply_constraints(
+            &type_params,
+            &function.type_parameters,
+            &function.constraints,
+            &context,
+        )?;
         let receiver = match &function.receiver {
             Some(receiver) => Some(self.type_of(receiver, &context)?),
             None => None,
@@ -1698,6 +1740,12 @@ impl<'a> Session<'a> {
     ) -> Result<PropertySymbol<'a>, String> {
         let mut context = context.clone();
         let type_params = self.source_type_params(&property.type_parameters, &mut context)?;
+        self.apply_constraints(
+            &type_params,
+            &property.type_parameters,
+            &property.constraints,
+            &context,
+        )?;
         let receiver = match &property.receiver {
             Some(receiver) => Some(self.type_of(receiver, &context)?),
             None => None,

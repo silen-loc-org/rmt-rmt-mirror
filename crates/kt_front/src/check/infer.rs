@@ -317,6 +317,13 @@ impl<'s, 'a> Inference<'s, 'a> {
         self.fell_back
     }
 
+    /// Whether a variable is fixed or has some bound.
+    pub fn has_bounds(&self, variable: TypeParamId) -> bool {
+        self.variables.get(&variable).is_some_and(|v| {
+            v.fixed.is_some() || !v.lower.is_empty() || !v.upper.is_empty() || !v.equal.is_empty()
+        })
+    }
+
     /// Fixes a variable if it has some bound; a variable without any is left open.
     pub fn fix_if_constrained(&mut self, variable: TypeParamId) -> Result<(), String> {
         let constrained = self

@@ -960,7 +960,7 @@ impl<'s, 'a> Checker<'s, 'a> {
 
     /// For a local function, the scopes it sees.
     fn local_owner_scope(&self, symbol: &FunctionSymbol<'a>) -> Option<Vec<LocalScope<'a>>> {
-        matches!(symbol.owner, Owner::Local(_)).then(|| self.scopes.clone())
+        is_in_body(&symbol.owner).then(|| self.scopes.clone())
     }
 
     /// The type of a property, inferring it from its initializer or getter when it has no
@@ -982,7 +982,7 @@ impl<'s, 'a> Checker<'s, 'a> {
         self.session.set_inferred_type(key, Type::Error);
         let mut checker = self.checker_for(&symbol.owner, symbol.origin)?;
         checker.depth = self.depth + 1;
-        if matches!(symbol.owner, Owner::Local(_)) {
+        if is_in_body(&symbol.owner) {
             checker.scopes = self.scopes.clone();
             checker.tower = self.tower.clone();
             checker.context = self.context.clone();
@@ -1035,6 +1035,16 @@ impl<'s, 'a> Checker<'s, 'a> {
             }
         }
         Ok(checker)
+    }
+}
+
+/// Whether a declaration lives inside a body (a local function, or a member of an anonymous or
+/// local class): it sees the enclosing function's scopes and type parameters.
+fn is_in_body(owner: &Owner) -> bool {
+    match owner {
+        Owner::Local(_) => true,
+        Owner::Class(id) => id.package == "<anonymous>",
+        Owner::Package { .. } => false,
     }
 }
 

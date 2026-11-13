@@ -10,6 +10,7 @@ path = "src/main.rs"
 
 [dependencies]
 kt_codegen = { path = "../kt_codegen" }
+kt_classfile = { path = "../kt_classfile" }
 kt_java = { path = "../kt_java" }
 kt_library = { path = "../kt_library" }
 kt_front = { path = "../kt_front" }

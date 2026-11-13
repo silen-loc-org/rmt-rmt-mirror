@@ -143,13 +143,64 @@ fn parse_sources(arguments: &Arguments) -> Result<Vec<kt_front::SourceFile>, Str
     Ok(files)
 }
 
+/// The classpath of the new front end, with the classes of the module's Java sources.
+fn open_front_classpath(
+    arguments: &Arguments,
+    stdlib: Option<&std::path::Path>,
+    jdk: Option<&std::path::Path>,
+) -> Result<kt_front::Classpath, String> {
+    let mut classpath = kt_front::Classpath::open(stdlib, &arguments.classpath, jdk)?;
+    let mut classes = Vec::new();
+    for source in arguments
+        .sources
+        .iter()
+        .filter(|source| source.extension().and_then(|ext| ext.to_str()) == Some("java"))
+    {
+        let text = fs::read_to_string(source)
+            .map_err(|error| format!("cannot read {}: {error}", source.display()))?;
+        let declared = kt_java::parse_declarations(&text).map_err(|error| {
+            format!(
+                "{}: line {}: {}",
+                source.display(),
+                error.line,
+                error.message
+            )
+        })?;
+        for class in declared {
+            classes.push(kt_classfile::JavaClass {
+                access: class.access,
+                name: class.name,
+                super_name: Some("java/lang/Object".to_owned()),
+                interfaces: Vec::new(),
+                signature: None,
+                fields: Vec::new(),
+                methods: class
+                    .methods
+                    .into_iter()
+                    .map(|method| kt_classfile::JavaMember {
+                        access: method.access,
+                        name: method.name,
+                        descriptor: method.descriptor,
+                        signature: None,
+                        annotations: Vec::new(),
+                        parameter_annotations: Vec::new(),
+                    })
+                    .collect(),
+                inner_classes: Vec::new(),
+                metadata: None,
+            });
+        }
+    }
+    classpath.add_java_sources(classes);
+    Ok(classpath)
+}
+
 /// Checks every body of the module with the new front end and prints each file's errors.
 fn check(arguments: &Arguments) -> Result<(), String> {
     let files = parse_sources(arguments)?;
     let stdlib = stdlib_path();
     let jdk = jdk_home();
-    let classpath =
-        kt_front::Classpath::open(stdlib.as_deref(), &arguments.classpath, jdk.as_deref())?;
+    let classpath = open_front_classpath(arguments, stdlib.as_deref(), jdk.as_deref())?;
     let module = kt_front::SourceModule::new(&files);
     let session = kt_front::Session::new(&module, &classpath);
     let result = kt_front::check::check_module(&session)?;
@@ -179,8 +230,7 @@ fn load_symbols(arguments: &Arguments) -> Result<(), String> {
     let files = parse_sources(arguments)?;
     let stdlib = stdlib_path();
     let jdk = jdk_home();
-    let classpath =
-        kt_front::Classpath::open(stdlib.as_deref(), &arguments.classpath, jdk.as_deref())?;
+    let classpath = open_front_classpath(arguments, stdlib.as_deref(), jdk.as_deref())?;
     let module = kt_front::SourceModule::new(&files);
     let session = kt_front::Session::new(&module, &classpath);
     let report = kt_front::report::load_symbols(&session)?;
@@ -238,8 +288,7 @@ fn resolve_types(arguments: &Arguments) -> Result<(), String> {
     }
     let stdlib = stdlib_path();
     let jdk = jdk_home();
-    let classpath =
-        kt_front::Classpath::open(stdlib.as_deref(), &arguments.classpath, jdk.as_deref())?;
+    let classpath = open_front_classpath(arguments, stdlib.as_deref(), jdk.as_deref())?;
     let module = kt_front::SourceModule::new(&files);
     let unresolved = kt_front::Resolver::new(&module, &classpath).unresolved()?;
     for entry in &unresolved {

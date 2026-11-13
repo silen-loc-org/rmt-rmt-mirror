@@ -10,6 +10,7 @@ version = "0.1.0"
 name = "kt_cli"
 version = "0.1.0"
 dependencies = [
+ "kt_classfile",
  "kt_codegen",
  "kt_front",
  "kt_java",

@@ -251,3 +251,123 @@ fn every_stdlib_class_and_the_jdk_classes_http4k_uses_load() {
         names.len()
     );
 }
+
+/// The `.kt` files under a directory, recursively and sorted, leaving out kotlinc's `expected`.
+fn kotlin_sources(dir: &std::path::Path, out: &mut Vec<PathBuf>) {
+    let mut entries: Vec<PathBuf> = std::fs::read_dir(dir)
+        .expect("readable directory")
+        .map(|entry| entry.expect("readable entry").path())
+        .collect();
+    entries.sort();
+    for path in entries {
+        if path.is_dir() && !path.ends_with("expected") {
+            kotlin_sources(&path, out);
+        } else if path.extension().is_some_and(|ext| ext == "kt") {
+            out.push(path);
+        }
+    }
+}
+
+/// The standard library, the JDK and extra jars, if the first two are found.
+fn classpath_with(jars: &[PathBuf]) -> Option<Classpath> {
+    let stdlib = match std::env::var_os("RMT_STDLIB") {
+        Some(path) => PathBuf::from(path),
+        None => tool_home("KOTLIN_HOME", "kotlinc")?.join("lib/kotlin-stdlib.jar"),
+    };
+    let jdk = tool_home("JAVA_HOME", "java")?;
+    if !stdlib.is_file() || !jdk.join("lib/modules").is_file() {
+        return None;
+    }
+    Some(Classpath::open(Some(&stdlib), jars, Some(&jdk)).expect("classpath opens"))
+}
+
+/// Checks a module's sources and returns the errors found.
+fn check_sources(paths: &[PathBuf], classpath: &Classpath) -> Vec<String> {
+    let sources: Vec<SourceFile> = paths
+        .iter()
+        .map(|path| SourceFile {
+            path: path.display().to_string(),
+            file: kt_parse::parse(&std::fs::read_to_string(path).expect("readable"))
+                .expect("parses"),
+        })
+        .collect();
+    let module = SourceModule::new(&sources);
+    let session = crate::Session::new(&module, classpath);
+    let result = crate::check::check_module(&session).expect("checks");
+    result
+        .errors
+        .iter()
+        .enumerate()
+        .flat_map(|(file, errors)| {
+            errors
+                .iter()
+                .map(move |e| format!("{}:{}: {}", paths[file].display(), e.line, e.message))
+        })
+        .collect()
+}
+
+#[test]
+fn http4k_core_checks_without_errors() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests");
+    let mut paths = Vec::new();
+    kotlin_sources(&root.join("projects/http4k-core/src"), &mut paths);
+    assert_eq!(paths.len(), 106);
+    let jars: Vec<PathBuf> = ["result4k-3.0.0.0.jar", "values4k-3.0.0.0.jar"]
+        .iter()
+        .map(|jar| root.join("libraries/forkhandles").join(jar))
+        .collect();
+    let Some(classpath) = classpath_with(&jars) else {
+        eprintln!("skipped: no standard library or JDK found");
+        return;
+    };
+    let errors = check_sources(&paths, &classpath);
+    assert!(errors.is_empty(), "{errors:#?}");
+}
+
+#[test]
+fn kotlin_only_fixtures_check_without_errors() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures");
+    let mut dirs: Vec<PathBuf> = std::fs::read_dir(&root)
+        .expect("fixtures")
+        .map(|entry| entry.expect("entry").path())
+        .collect();
+    dirs.sort();
+    let Some(shared) = classpath_with(&[]) else {
+        eprintln!("skipped: no standard library or JDK found");
+        return;
+    };
+    let repository = root.join("../..");
+    let mut failures = Vec::new();
+    let mut checked = 0;
+    for dir in dirs {
+        let has_java = std::fs::read_dir(&dir).expect("fixture").any(|entry| {
+            entry
+                .expect("entry")
+                .path()
+                .extension()
+                .is_some_and(|e| e == "java")
+        });
+        if has_java {
+            continue;
+        }
+        let mut paths = Vec::new();
+        kotlin_sources(&dir, &mut paths);
+        // A fixture's `classpath` file names jars relative to the repository root.
+        let errors = match std::fs::read_to_string(dir.join("classpath")) {
+            Ok(list) => {
+                let jars: Vec<PathBuf> = list
+                    .lines()
+                    .filter(|line| !line.trim().is_empty())
+                    .map(|line| repository.join(line.trim()))
+                    .collect();
+                let own = classpath_with(&jars).expect("found above");
+                check_sources(&paths, &own)
+            }
+            Err(_) => check_sources(&paths, &shared),
+        };
+        checked += 1;
+        failures.extend(errors);
+    }
+    assert!(checked >= 80, "{checked} fixtures");
+    assert!(failures.is_empty(), "{failures:#?}");
+}
