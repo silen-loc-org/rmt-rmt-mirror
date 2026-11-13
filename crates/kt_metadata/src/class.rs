@@ -10,7 +10,9 @@ use crate::string_table::StringTable;
 
 const FIELD_CLASS_FLAGS: u32 = 1;
 const FIELD_CLASS_FQ_NAME: u32 = 3;
+const FIELD_CLASS_COMPANION_OBJECT_NAME: u32 = 4;
 const FIELD_CLASS_SUPERTYPE: u32 = 6;
+const FIELD_CLASS_NESTED_CLASS_NAME: u32 = 7;
 const FIELD_CLASS_CONSTRUCTOR: u32 = 8;
 const FIELD_CLASS_FUNCTION: u32 = 9;
 const FIELD_CLASS_PROPERTY: u32 = 10;
@@ -54,6 +56,9 @@ pub const OBJECT_KIND: i32 = 5 << 6;
 /// The class kind of an `enum class`, in the flags of its class.
 pub const ENUM_KIND: i32 = 2 << 6;
 
+/// The class kind of a companion object, in the flags of its class.
+pub const COMPANION_KIND: i32 = 6 << 6;
+
 /// The class kind of an interface, in the flags of its class.
 pub const INTERFACE_KIND: i32 = 1 << 6;
 
@@ -91,7 +96,8 @@ pub struct PropertySignature {
 /// class that extends nothing. Returns the `d1` and `d2` strings of `kotlin.Metadata`.
 ///
 /// Strings are numbered in the order kotlinc requests them: the constructor, then the properties,
-/// then the functions. The messages themselves are written in field-number order.
+/// then the functions, then the companion object's name. The messages themselves are written in
+/// field-number order.
 #[allow(clippy::too_many_arguments)]
 pub fn encode_class(
     internal_name: &str,
@@ -103,6 +109,7 @@ pub fn encode_class(
     functions: &[FunctionSignature],
     sealed_subclasses: &[String],
     enum_entries: &[String],
+    companion_object: Option<&str>,
     module_name: Option<&str>,
     jvm_class_flags: i32,
 ) -> (Vec<String>, Vec<String>) {
@@ -192,6 +199,11 @@ pub fn encode_class(
         let mut message = Message::new();
         message.int32(FIELD_ENUM_ENTRY_NAME, strings.string_index(entry));
         class.message(FIELD_CLASS_ENUM_ENTRY, message);
+    }
+    if let Some(name) = companion_object {
+        let index = strings.string_index(name);
+        class.int32(FIELD_CLASS_COMPANION_OBJECT_NAME, index);
+        class.packed_int32s(FIELD_CLASS_NESTED_CLASS_NAME, &[index]);
     }
     if !sealed_subclasses.is_empty() {
         let indices: Vec<i32> = sealed_subclasses

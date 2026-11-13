@@ -36,6 +36,10 @@ pub struct Class {
     pub abstract_class: bool,
     /// Declared with `object`: a class with one instance, which is `INSTANCE`.
     pub object: bool,
+    /// The `companion object` of the class, which is a class of its own named `Outer$Companion`.
+    pub companion_object: Option<Box<Class>>,
+    /// Declared as a `companion object`, whose name is `Outer$Companion`.
+    pub companion: bool,
     /// The entries of an `enum class`, in order. `None` for other classes.
     pub enum_entries: Option<Vec<String>>,
     /// Declared with `open`, so that other classes may extend it.

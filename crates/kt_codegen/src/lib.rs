@@ -14,9 +14,9 @@ use kt_classfile::{
 };
 use kt_library::{Jdk, Library};
 use kt_metadata::{
-    ABSTRACT_MODALITY, ConstructorSignature, DATA_CLASS, DEFAULT_FLAGS, ENUM_HAS_ENTRIES,
-    ENUM_KIND, FUNCTION_FLAG_INLINE, FunctionSignature, INTERFACE_JVM_FLAGS, INTERFACE_KIND,
-    LibraryType, METADATA_VERSION, OBJECT_KIND, OPEN_MODALITY, OPERATOR_FUNCTION,
+    ABSTRACT_MODALITY, COMPANION_KIND, ConstructorSignature, DATA_CLASS, DEFAULT_FLAGS,
+    ENUM_HAS_ENTRIES, ENUM_KIND, FUNCTION_FLAG_INLINE, FunctionSignature, INTERFACE_JVM_FLAGS,
+    INTERFACE_KIND, LibraryType, METADATA_VERSION, OBJECT_KIND, OPEN_MODALITY, OPERATOR_FUNCTION,
     PARAMETER_DECLARES_DEFAULT, PRIVATE_VISIBILITY, PROTECTED_VISIBILITY, PropertySignature,
     RETURN_VALUE_STATUS, SEALED_MODALITY, SYNTHESIZED_MEMBER, TypeAliasSignature, ValueParameter,
     encode_class, encode_file_facade, serialize_module,
@@ -47,6 +47,9 @@ const FILE_FACADE_EXTRA_FLAGS: i32 = 48;
 const CLASS_KIND: i32 = 1;
 /// The module name kotlinc uses when none is given. Metadata names only other modules.
 const DEFAULT_MODULE_NAME: &str = "main";
+
+/// The simple name of a companion object, which its class and the `Companion` field are named by.
+const COMPANION_NAME: &str = "Companion";
 
 const INTRINSICS: &str = "kotlin/jvm/internal/Intrinsics";
 const NOT_NULL_ANNOTATION: &str = "Lorg/jetbrains/annotations/NotNull;";
@@ -379,6 +382,9 @@ struct Context<'a> {
     jdk: Option<&'a Jdk>,
     /// The classes of the Java sources compiled with the file, which are visible by their names.
     java: Vec<Rc<ClassInfo>>,
+    /// The companion objects that the class being lowered refers to, in order of first reference.
+    /// The `InnerClasses` attribute lists them.
+    inner_classes: RefCell<Vec<usize>>,
 }
 
 /// A source file: its package, its facade and the top-level functions it declares.
@@ -422,11 +428,47 @@ fn check_data_class(class: &Class, classes: &[&'static ClassType]) -> Result<(),
     Ok(())
 }
 
+/// A companion object is a class of its own, whose functions are members. Only a plain class with
+/// a companion is supported, and the companion's functions are plain (not open, override or inline).
+fn check_companion(class: &Class) -> Result<(), CodegenError> {
+    let Some(companion) = class.companion_object.as_deref() else {
+        return Ok(());
+    };
+    if class.object
+        || class.interface
+        || class.abstract_class
+        || class.open
+        || class.sealed
+        || class.data
+        || class.enum_entries.is_some()
+        || class.superclass.is_some()
+        || !class.parameters.is_empty()
+    {
+        return Err(unsupported(
+            companion.line,
+            "a companion object of this kind of class",
+        ));
+    }
+    for method in &companion.methods {
+        if method.open || method.overrides || method.inline {
+            return Err(unsupported(
+                method.line,
+                "an open, override or inline function in a companion object",
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// A class: its primary constructor, its properties and its member functions.
 struct ClassSignature {
     name: String,
     /// Declared with `object`: a class with one instance, read from its `INSTANCE` field.
     object: bool,
+    /// The companion object of the class, as an index in `Context::classes`.
+    companion: Option<usize>,
+    /// The class that declares this class as its companion object, as an index in `Context::classes`.
+    companion_of: Option<usize>,
     /// The entries of an `enum class`, in order. `None` for other classes.
     enum_entries: Option<Vec<String>>,
     /// Declared with `interface`: abstract, without a constructor.
@@ -704,6 +746,10 @@ pub fn compile(
                 return Err(unsupported(class.line, "classes in a package"));
             }
             declarations.push((file_index, class));
+            if let Some(companion) = class.companion_object.as_deref() {
+                check_companion(class)?;
+                declarations.push((file_index, companion));
+            }
         }
     }
     let superclasses = superclasses(&declarations)?;
@@ -790,6 +836,8 @@ pub fn compile(
         classes.push(ClassSignature {
             name: class.name.clone(),
             object: class.object,
+            companion: class.companion_object.is_some().then_some(index + 1),
+            companion_of: class.companion.then(|| index - 1),
             enum_entries: class.enum_entries.clone(),
             interface: class.interface,
             abstract_class: class.abstract_class,
@@ -811,6 +859,7 @@ pub fn compile(
         libraries,
         jdk,
         java: java.iter().map(|class| Rc::new(class.clone())).collect(),
+        inner_classes: RefCell::new(Vec::new()),
         lambdas: RefCell::new(Lambdas::default()),
         smap: RefCell::new(Smap::new(0)),
     };
@@ -845,6 +894,7 @@ pub fn compile(
         );
         *context.lambdas.borrow_mut() = Lambdas::default();
         *context.smap.borrow_mut() = Smap::new(source.lines);
+        *context.inner_classes.borrow_mut() = Vec::new();
         for function in &source.file.functions {
             lower_function(&mut class, &context, file_index, function);
         }
@@ -866,6 +916,8 @@ pub fn compile(
                 ("d2", AnnotationValue::Strings(d2)),
             ],
         );
+        let companions = std::mem::take(&mut *context.inner_classes.borrow_mut());
+        visit_inner_classes(&mut class, &context, &companions);
         class.visit_source(&info.name);
         let ranges = std::mem::take(&mut context.smap.borrow_mut().ranges);
         if !ranges.is_empty() {
@@ -1031,6 +1083,10 @@ fn check_member(
 /// Lowers a class: its constructor, a getter for each property, and its member functions.
 fn lower_class(context: &Context, index: usize, class: &Class, source_file: &str) -> Output {
     let class_signature = &context.classes[index];
+    *context.inner_classes.borrow_mut() = Vec::new();
+    if class_signature.companion_of.is_some() {
+        refer_to_companion(context, index);
+    }
     let descriptor_of_this = format!("L{};", class.name);
     let super_name = class_signature
         .superclass
@@ -1102,11 +1158,15 @@ fn lower_class(context: &Context, index: usize, class: &Class, source_file: &str
             &descriptor_of_this,
         );
     }
-    if class_signature.sealed {
-        lower_sealed_constructor(&mut writer, &class.name, &descriptor_of_this);
+    if class_signature.sealed || class_signature.companion_of.is_some() {
+        lower_marker_constructor(&mut writer, &class.name, &descriptor_of_this);
     }
     if class_signature.object {
         lower_object_instance(&mut writer, &class.name, &descriptor_of_this);
+    }
+    if let Some(companion) = class_signature.companion {
+        refer_to_companion(context, companion);
+        lower_companion_instance(&mut writer, &class.name, &context.classes[companion].name);
     }
     let constructor_metadata = (!class_signature.interface).then(|| ConstructorSignature {
         parameters: value_parameters(&class_signature.constructor),
@@ -1117,7 +1177,10 @@ fn lower_class(context: &Context, index: usize, class: &Class, source_file: &str
         },
         flags: if class_signature.sealed {
             PROTECTED_VISIBILITY
-        } else if class_signature.object || class_signature.enum_entries.is_some() {
+        } else if class_signature.object
+            || class_signature.enum_entries.is_some()
+            || class_signature.companion_of.is_some()
+        {
             PRIVATE_VISIBILITY
         } else {
             DEFAULT_FLAGS
@@ -1157,6 +1220,7 @@ fn lower_class(context: &Context, index: usize, class: &Class, source_file: &str
             DEFAULT_FLAGS + INTERFACE_KIND + ABSTRACT_MODALITY
         }
         (_, _, _, _, _) if class_signature.abstract_class => DEFAULT_FLAGS + ABSTRACT_MODALITY,
+        (_, _, _, _, _) if class_signature.companion_of.is_some() => DEFAULT_FLAGS + COMPANION_KIND,
         (true, _, _, _, _) => DEFAULT_FLAGS + SEALED_MODALITY,
         (false, true, _, _, _) => DEFAULT_FLAGS + DATA_CLASS,
         (false, false, true, _, _) => DEFAULT_FLAGS + OPEN_MODALITY,
@@ -1188,8 +1252,10 @@ fn lower_class(context: &Context, index: usize, class: &Class, source_file: &str
     } else {
         Vec::new()
     };
+    // The metadata names a nested class with a dot, such as `Counter.Companion`.
+    let metadata_name = class.name.replace('$', ".");
     let (d1, d2) = encode_class(
-        &class.name,
+        &metadata_name,
         class_flags,
         supertype,
         &supertype_arguments,
@@ -1198,6 +1264,7 @@ fn lower_class(context: &Context, index: usize, class: &Class, source_file: &str
         &signatures,
         &sealed_subclasses,
         class_signature.enum_entries.as_deref().unwrap_or(&[]),
+        class_signature.companion.map(|_| COMPANION_NAME),
         context.module.as_deref(),
         if class_signature.interface {
             INTERFACE_JVM_FLAGS
@@ -1215,6 +1282,8 @@ fn lower_class(context: &Context, index: usize, class: &Class, source_file: &str
             ("d2", AnnotationValue::Strings(d2)),
         ],
     );
+    let companions = std::mem::take(&mut *context.inner_classes.borrow_mut());
+    visit_inner_classes(&mut writer, context, &companions);
     writer.visit_source(source_file);
     Output {
         path: format!("{}.class", class.name),
@@ -1239,7 +1308,10 @@ fn lower_constructor(
     let constructor = &class_signature.constructor;
     let parameters = parameters_of(constructor);
     let descriptor = function_descriptor(&constructor.parameters, Ty::Unit);
-    let access = if class_signature.sealed || class_signature.object {
+    let access = if class_signature.sealed
+        || class_signature.object
+        || class_signature.companion_of.is_some()
+    {
         ACC_PRIVATE
     } else {
         ACC_PUBLIC
@@ -1994,7 +2066,54 @@ fn lower_object_instance(writer: &mut ClassWriter, class_name: &str, descriptor_
     );
 }
 
-fn lower_sealed_constructor(writer: &mut ClassWriter, class_name: &str, descriptor_of_this: &str) {
+/// The `Companion` field of the class that declares a companion object, which the static
+/// initializer creates with the companion's synthetic constructor and a `null` marker.
+fn lower_companion_instance(writer: &mut ClassWriter, class_name: &str, companion: &str) {
+    let companion_descriptor = format!("L{companion};");
+    let mut method = writer.method(ACC_STATIC, "<clinit>", "()V");
+    method.new_object(companion);
+    method.dup();
+    method.push_null();
+    method.invoke_special(companion, "<init>", SEALED_CONSTRUCTOR_DESCRIPTOR);
+    method.put_static(class_name, COMPANION_NAME, &companion_descriptor);
+    method.return_void();
+    let finished = method.finish();
+    writer.add_method(finished);
+    writer.add_field(
+        ACC_PUBLIC | ACC_STATIC | ACC_FINAL,
+        COMPANION_NAME,
+        &companion_descriptor,
+        &["Lorg/jetbrains/annotations/NotNull;"],
+    );
+}
+
+/// Lists the companion objects that the class being written refers to, in `InnerClasses`.
+fn visit_inner_classes(writer: &mut ClassWriter, context: &Context, companions: &[usize]) {
+    for &index in companions {
+        let companion = &context.classes[index];
+        let outer = &context.classes[companion
+            .companion_of
+            .expect("a companion has an outer class")];
+        writer.visit_inner_class(
+            &companion.name,
+            &outer.name,
+            COMPANION_NAME,
+            ACC_PUBLIC | ACC_STATIC | ACC_FINAL,
+        );
+    }
+}
+
+/// Records that the class being lowered refers to a companion object, once and in order.
+fn refer_to_companion(context: &Context, index: usize) {
+    let mut referenced = context.inner_classes.borrow_mut();
+    if !referenced.contains(&index) {
+        referenced.push(index);
+    }
+}
+
+/// The synthetic constructor that takes a marker, which a sealed class's subclasses and a companion
+/// object's static initializer call. It calls the constructor without parameters.
+fn lower_marker_constructor(writer: &mut ClassWriter, class_name: &str, descriptor_of_this: &str) {
     let mut method = writer.method(
         ACC_PUBLIC | ACC_SYNTHETIC,
         "<init>",
@@ -4584,10 +4703,7 @@ fn push_value(method: &mut MethodWriter<'_>, context: &Context, scope: &Scope, v
         ) {
             Ty::Class(class_type) => {
                 match object_receiver(context, scope, receiver) {
-                    Some(index) => {
-                        let class = &context.classes[index];
-                        method.get_static(&class.name, "INSTANCE", &format!("L{};", class.name));
-                    }
+                    Some(index) => push_singleton(method, context, index),
                     None => push_receiver(method, context, scope, receiver),
                 }
                 let class = &context.classes[class_type.index];
@@ -5485,8 +5601,10 @@ fn enum_entry_of(context: &Context, scope: &Scope, receiver: &Expr, name: &str) 
     })
 }
 
-/// The object that a receiver names, such as `Greeter` in `Greeter.greet()`: a name that no local or
-/// parameter binds, and that is an `object` declared in the file. Its index in `Context::classes`.
+/// The object or companion object that a receiver names, such as `Greeter` in `Greeter.greet()`: a
+/// name that no local or parameter binds, and that is an `object` declared in the file, or a class
+/// declared in the file with a companion object. Its index in `Context::classes`, which is the
+/// object or the companion.
 fn object_receiver(context: &Context, scope: &Scope, receiver: &Expr) -> Option<usize> {
     let Expr::Name(name) = receiver else {
         return None;
@@ -5494,11 +5612,37 @@ fn object_receiver(context: &Context, scope: &Scope, receiver: &Expr) -> Option<
     if scope.resolve(name).is_some() {
         return None;
     }
-    context.classes.iter().position(|class| {
-        class.object
-            && class.file == scope.file
-            && class.name.rsplit('/').next() == Some(name.as_str())
-    })
+    context
+        .classes
+        .iter()
+        .position(|class| {
+            class.object
+                && class.file == scope.file
+                && class.name.rsplit('/').next() == Some(name.as_str())
+        })
+        .or_else(|| {
+            let outer = context.classes.iter().position(|class| {
+                class.companion.is_some() && class.file == scope.file && class.name == *name
+            })?;
+            context.classes[outer].companion
+        })
+}
+
+/// Pushes the instance of an object or companion object: its `INSTANCE` field, or the `Companion`
+/// field of the class that declares it.
+fn push_singleton(method: &mut MethodWriter<'_>, context: &Context, index: usize) {
+    let class = &context.classes[index];
+    match class.companion_of {
+        Some(outer) => {
+            refer_to_companion(context, index);
+            method.get_static(
+                &context.classes[outer].name,
+                COMPANION_NAME,
+                &format!("L{};", class.name),
+            );
+        }
+        None => method.get_static(&class.name, "INSTANCE", &format!("L{};", class.name)),
+    }
 }
 
 /// The descriptor of `Iterable.all`, the inline library function that kotlinc expands in place.

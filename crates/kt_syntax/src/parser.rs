@@ -31,6 +31,9 @@ pub fn parse(source: &str) -> Result<File, ParseError> {
             continue;
         }
         let modifiers = parser.modifiers()?;
+        if modifiers.companion {
+            return Err(parser.error("a companion object outside a class".to_owned()));
+        }
         let object = parser.is_word("object") && matches!(parser.peek_next(), Token::Ident(_));
         let interface =
             parser.is_word("interface") && matches!(parser.peek_next(), Token::Ident(_));
@@ -111,6 +114,7 @@ struct Modifiers {
     inline: bool,
     sealed: bool,
     is_abstract: bool,
+    companion: bool,
     visibility: Visibility,
 }
 
@@ -219,6 +223,7 @@ impl Parser {
                             | "inline"
                             | "sealed"
                             | "abstract"
+                            | "companion"
                             | "private"
                             | "internal"
                             | "public"
@@ -241,6 +246,7 @@ impl Parser {
                 "data" => modifiers.data = true,
                 "sealed" => modifiers.sealed = true,
                 "abstract" => modifiers.is_abstract = true,
+                "companion" => modifiers.companion = true,
                 "inline" => modifiers.inline = true,
                 "private" => modifiers.visibility = Visibility::Private,
                 "internal" => modifiers.visibility = Visibility::Internal,
@@ -312,6 +318,8 @@ impl Parser {
                 interface: false,
                 abstract_class: false,
                 object,
+                companion_object: None,
+                companion: false,
                 enum_entries: enum_declaration.then(Vec::new),
                 open,
                 data,
@@ -340,11 +348,19 @@ impl Parser {
             }
         }
         let mut methods = Vec::new();
+        let mut companion_object = None;
         while self.peek().token != Token::RBrace {
             if self.at_end() {
                 return Err(self.error("unexpected end of file, missing `}`".to_owned()));
             }
             let modifiers = self.modifiers()?;
+            if modifiers.companion {
+                if companion_object.is_some() {
+                    return Err(self.error("more than one companion object".to_owned()));
+                }
+                companion_object = Some(Box::new(self.companion_object(&name)?));
+                continue;
+            }
             if self.peek().token != Token::Fun {
                 return Err(self.error("expected a member function".to_owned()));
             }
@@ -356,12 +372,62 @@ impl Parser {
             interface: false,
             abstract_class: false,
             object,
+            companion_object,
+            companion: false,
             enum_entries,
             open,
             data,
             sealed,
             parameters,
             superclass,
+            methods,
+            line: start.line,
+            end_line: end.line,
+        })
+    }
+
+    /// The `companion object { ... }` of the class `outer`, which is a class named `outer$Companion`
+    /// with the functions of its body. A name, a superclass or other members are refused.
+    fn companion_object(&mut self, outer: &str) -> Result<Class, ParseError> {
+        if !self.is_word("object") {
+            return Err(self.error("expected `object` after `companion`".to_owned()));
+        }
+        let start = self.advance();
+        if let Token::Ident(_) = self.peek().token {
+            return Err(self.error("a named companion object".to_owned()));
+        }
+        if self.peek().token == Token::Colon {
+            return Err(self.error("a companion object with a superclass".to_owned()));
+        }
+        self.expect(Token::LBrace, "`{`")?;
+        let mut methods = Vec::new();
+        while self.peek().token != Token::RBrace {
+            if self.at_end() {
+                return Err(self.error("unexpected end of file, missing `}`".to_owned()));
+            }
+            let modifiers = self.modifiers()?;
+            if modifiers.companion {
+                return Err(self.error("a companion object inside a companion object".to_owned()));
+            }
+            if self.peek().token != Token::Fun {
+                return Err(self.error("expected a member function".to_owned()));
+            }
+            methods.push(self.function(modifiers)?);
+        }
+        let end = self.advance();
+        Ok(Class {
+            name: format!("{outer}$Companion"),
+            interface: false,
+            abstract_class: false,
+            object: false,
+            companion_object: None,
+            companion: true,
+            enum_entries: None,
+            open: false,
+            data: false,
+            sealed: false,
+            parameters: Vec::new(),
+            superclass: None,
             methods,
             line: start.line,
             end_line: end.line,
@@ -1317,5 +1383,29 @@ mod tests {
     fn rejects_var_properties() {
         let error = parse("class Box(var n: Int) {\n}\n").unwrap_err();
         assert_eq!(error.message, "`var` properties are not supported yet");
+    }
+
+    #[test]
+    fn parses_companion_object_as_a_class_named_after_its_outer_class() {
+        let file = parse("class Counter {\n    companion object {\n        fun make(): String = \"c\"\n    }\n}\n").unwrap();
+        let outer = &file.classes[0];
+        assert!(outer.methods.is_empty());
+        let companion = outer
+            .companion_object
+            .as_deref()
+            .expect("a companion object");
+        assert_eq!(companion.name, "Counter$Companion");
+        assert!(companion.companion);
+        assert_eq!(companion.line, 2);
+        assert_eq!(companion.methods[0].name, "make");
+    }
+
+    #[test]
+    fn rejects_named_companion_objects_and_properties_in_them() {
+        let error = parse("class Counter {\n    companion object Named {\n    }\n}\n").unwrap_err();
+        assert_eq!(error.message, "a named companion object");
+        let error = parse("class Counter {\n    companion object {\n        val n = 1\n    }\n}\n")
+            .unwrap_err();
+        assert_eq!(error.message, "expected a member function");
     }
 }

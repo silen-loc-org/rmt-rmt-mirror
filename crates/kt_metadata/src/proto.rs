@@ -2,7 +2,8 @@
 /// supported: varint (int32) and length-delimited (strings and messages).
 #[derive(Default)]
 pub(crate) struct Message {
-    bytes: Vec<u8>,
+    /// The encoded fields with their numbers, in the order they were added.
+    fields: Vec<(u32, Vec<u8>)>,
 }
 
 impl Message {
@@ -11,8 +12,9 @@ impl Message {
     }
 
     pub fn int32(&mut self, field: u32, value: i32) {
-        self.tag(field, 0);
-        write_varint(&mut self.bytes, i64::from(value) as u64);
+        let mut encoded = tag(field, 0);
+        write_varint(&mut encoded, i64::from(value) as u64);
+        self.fields.push((field, encoded));
     }
 
     /// A packed repeated int32 field.
@@ -25,22 +27,30 @@ impl Message {
     }
 
     pub fn bytes(&mut self, field: u32, value: &[u8]) {
-        self.tag(field, 2);
-        write_varint(&mut self.bytes, value.len() as u64);
-        self.bytes.extend_from_slice(value);
+        let mut encoded = tag(field, 2);
+        write_varint(&mut encoded, value.len() as u64);
+        encoded.extend_from_slice(value);
+        self.fields.push((field, encoded));
     }
 
     pub fn message(&mut self, field: u32, message: Message) {
-        self.bytes(field, &message.bytes);
+        self.bytes(field, &message.into_bytes());
     }
 
-    pub fn into_bytes(self) -> Vec<u8> {
-        self.bytes
+    /// The fields in field-number order. Fields with the same number keep the order they were added.
+    pub fn into_bytes(mut self) -> Vec<u8> {
+        self.fields.sort_by_key(|(field, _)| *field);
+        self.fields
+            .into_iter()
+            .flat_map(|(_, encoded)| encoded)
+            .collect()
     }
+}
 
-    fn tag(&mut self, field: u32, wire_type: u64) {
-        write_varint(&mut self.bytes, (u64::from(field) << 3) | wire_type);
-    }
+fn tag(field: u32, wire_type: u64) -> Vec<u8> {
+    let mut out = Vec::new();
+    write_varint(&mut out, (u64::from(field) << 3) | wire_type);
+    out
 }
 
 fn write_varint(out: &mut Vec<u8>, mut value: u64) {

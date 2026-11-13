@@ -59,6 +59,8 @@ pub struct ClassWriter {
     source_debug: Option<String>,
     /// The generic signature of the class, which the `Signature` attribute holds.
     class_signature: Option<u16>,
+    /// The nested classes that the `InnerClasses` attribute lists: inner, outer, simple name and flags.
+    inner_classes: Vec<(u16, u16, u16, u16)>,
 }
 
 impl ClassWriter {
@@ -100,6 +102,7 @@ impl ClassWriter {
             source_file: None,
             source_debug: None,
             class_signature: None,
+            inner_classes: Vec::new(),
         }
     }
 
@@ -165,6 +168,15 @@ impl ClassWriter {
         self.source_file = Some(self.pool.utf8(file));
     }
 
+    /// Lists a nested class in the `InnerClasses` attribute. Its constant pool entries are created
+    /// now: the inner class, then the outer class, then the simple name.
+    pub fn visit_inner_class(&mut self, inner: &str, outer: &str, name: &str, access: u16) {
+        let inner = self.pool.class(inner);
+        let outer = self.pool.class(outer);
+        let name = self.pool.utf8(name);
+        self.inner_classes.push((inner, outer, name, access));
+    }
+
     pub fn to_bytes(mut self) -> Vec<u8> {
         let field_annotations_name = self
             .fields
@@ -205,6 +217,8 @@ impl ClassWriter {
             });
         }
         let class_signature_name = self.class_signature.map(|_| self.pool.utf8("Signature"));
+        let inner_classes_name =
+            (!self.inner_classes.is_empty()).then(|| self.pool.utf8("InnerClasses"));
         let source_name = self.source_file.map(|_| self.pool.utf8("SourceFile"));
         let debug_name = self
             .source_debug
@@ -236,6 +250,7 @@ impl ClassWriter {
         }
 
         let attribute_count = u16::from(class_signature_name.is_some())
+            + u16::from(inner_classes_name.is_some())
             + u16::from(source_name.is_some())
             + u16::from(debug_name.is_some())
             + u16::from(annotations_name.is_some())
@@ -244,6 +259,10 @@ impl ClassWriter {
         push_u16(&mut out, attribute_count);
         if let (Some(name), Some(index)) = (class_signature_name, self.class_signature) {
             push_attribute(&mut out, name, &index.to_be_bytes());
+        }
+        if let Some(name) = inner_classes_name {
+            let body = inner_classes_body(&self.inner_classes);
+            push_attribute(&mut out, name, &body);
         }
         if let (Some(name), Some(file)) = (source_name, self.source_file) {
             push_attribute(&mut out, name, &file.to_be_bytes());
@@ -511,6 +530,18 @@ fn annotations_body(annotations: &[Annotation]) -> Vec<u8> {
             push_u16(&mut body, *name);
             write_element(&mut body, element);
         }
+    }
+    body
+}
+
+fn inner_classes_body(classes: &[(u16, u16, u16, u16)]) -> Vec<u8> {
+    let mut body = Vec::new();
+    push_u16(&mut body, count(classes.len()));
+    for &(inner, outer, name, access) in classes {
+        push_u16(&mut body, inner);
+        push_u16(&mut body, outer);
+        push_u16(&mut body, name);
+        push_u16(&mut body, access);
     }
     body
 }
