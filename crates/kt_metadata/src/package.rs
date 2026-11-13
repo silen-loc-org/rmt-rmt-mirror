@@ -1,4 +1,5 @@
 use crate::bit_encoding::encode_bytes;
+use crate::class::type_message;
 use crate::proto::Message;
 use crate::string_table::StringTable;
 
@@ -18,6 +19,12 @@ const FIELD_TYPE_CLASS_NAME: u32 = 6;
 pub(crate) const FIELD_TYPE_ARGUMENT: u32 = 2;
 pub(crate) const FIELD_ARGUMENT_TYPE: u32 = 2;
 const FIELD_TYPE_NULLABLE: u32 = 3;
+pub(crate) const FIELD_TYPE_ABBREVIATED_TYPE: u32 = 13;
+const FIELD_TYPE_ALIAS_NAME: u32 = 12;
+const FIELD_PACKAGE_TYPE_ALIAS: u32 = 5;
+const FIELD_TYPE_ALIAS_NAME_FIELD: u32 = 2;
+const FIELD_TYPE_ALIAS_UNDERLYING_TYPE: u32 = 4;
+const FIELD_TYPE_ALIAS_EXPANDED_TYPE: u32 = 6;
 const FIELD_FUNCTION_FLAGS: u32 = 9;
 const FIELD_FUNCTION_VERSION_REQUIREMENT: u32 = 31;
 const FIELD_PACKAGE_VERSION_TABLE: u32 = 32;
@@ -68,6 +75,8 @@ pub struct FunctionSignature {
     pub return_arguments: Vec<String>,
     /// The type parameter that the return type is, if it is one.
     pub return_type_parameter: Option<String>,
+    /// The typealias that the return type is written as, if any.
+    pub return_alias: Option<String>,
     /// The JVM descriptor of a generic function, which the metadata states because it cannot be
     /// derived from the types.
     pub jvm_descriptor: Option<String>,
@@ -92,6 +101,16 @@ pub struct ValueParameter {
     pub arguments: Vec<String>,
     /// Whether the parameter declares a default value.
     pub declares_default: bool,
+    /// The typealias that the parameter's type is written as, if any.
+    pub alias: Option<String>,
+}
+
+/// A top-level typealias of a file facade: its name and the JVM internal name of the class it stands
+/// for, such as `kotlin/String`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TypeAliasSignature {
+    pub name: String,
+    pub class_name: String,
 }
 
 /// The version requirement table that kotlinc writes for inline functions with a function-typed
@@ -108,12 +127,37 @@ fn version_requirement_table() -> Message {
 
 /// Encodes the `Package` message of a file facade. Returns the `d1` and `d2` strings of
 /// `kotlin.Metadata`.
+/// The abbreviation of a type that a typealias names: the alias's name in the string table.
+pub(crate) fn abbreviated_type(strings: &mut StringTable, alias: &str) -> Message {
+    let mut message = Message::new();
+    message.int32(FIELD_TYPE_ALIAS_NAME, strings.string_index(alias));
+    message
+}
+
 pub fn encode_file_facade(
     functions: &[FunctionSignature],
+    type_aliases: &[TypeAliasSignature],
     module_name: Option<&str>,
 ) -> (Vec<String>, Vec<String>) {
     let mut strings = StringTable::default();
     let mut package = Message::new();
+    let mut alias_messages = Vec::with_capacity(type_aliases.len());
+    for alias in type_aliases {
+        let mut message = Message::new();
+        message.int32(
+            FIELD_TYPE_ALIAS_NAME_FIELD,
+            strings.string_index(&alias.name),
+        );
+        message.message(
+            FIELD_TYPE_ALIAS_UNDERLYING_TYPE,
+            type_message(&mut strings, false, &alias.class_name),
+        );
+        message.message(
+            FIELD_TYPE_ALIAS_EXPANDED_TYPE,
+            type_message(&mut strings, false, &alias.class_name),
+        );
+        alias_messages.push(message);
+    }
     for function in functions {
         // The strings are numbered in the order they are first used here; the fields are written in
         // field-number order.
@@ -146,6 +190,12 @@ pub fn encode_file_facade(
                     return_type.message(FIELD_TYPE_ARGUMENT, type_argument);
                 }
                 return_type.int32(FIELD_TYPE_CLASS_NAME, class_index);
+                if let Some(alias) = &function.return_alias {
+                    return_type.message(
+                        FIELD_TYPE_ABBREVIATED_TYPE,
+                        abbreviated_type(&mut strings, alias),
+                    );
+                }
             }
         }
         let mut parameters = Vec::with_capacity(function.parameters.len());
@@ -178,6 +228,12 @@ pub fn encode_file_facade(
                         parameter_type.message(FIELD_TYPE_ARGUMENT, type_argument);
                     }
                     parameter_type.int32(FIELD_TYPE_CLASS_NAME, class_index);
+                    if let Some(alias) = &parameter.alias {
+                        parameter_type.message(
+                            FIELD_TYPE_ABBREVIATED_TYPE,
+                            abbreviated_type(&mut strings, alias),
+                        );
+                    }
                 }
             }
             value.message(FIELD_VALUE_PARAMETER_TYPE, parameter_type);
@@ -210,6 +266,9 @@ pub fn encode_file_facade(
         }
         package.message(FIELD_PACKAGE_FUNCTION, message);
     }
+    for message in alias_messages {
+        package.message(FIELD_PACKAGE_TYPE_ALIAS, message);
+    }
     if functions
         .iter()
         .any(|function| function.version_requirement)
@@ -237,6 +296,7 @@ mod tests {
             return_nullable: false,
             return_arguments: Vec::new(),
             return_type_parameter: None,
+            return_alias: None,
             jvm_descriptor: None,
             version_requirement: false,
             flags: DEFAULT_FLAGS,
@@ -245,7 +305,7 @@ mod tests {
 
     #[test]
     fn single_unit_function_matches_kotlinc() {
-        let (d1, d2) = encode_file_facade(&[unit_function("main")], None);
+        let (d1, d2) = encode_file_facade(&[unit_function("main")], &[], None);
         assert_eq!(d2, vec!["main".to_owned(), String::new()]);
         assert_eq!(d1.len(), 1);
         let bytes: Vec<u32> = d1[0].chars().map(u32::from).collect();

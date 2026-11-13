@@ -1,7 +1,7 @@
 use crate::bit_encoding::encode_bytes;
 use crate::package::{
-    DECLARES_DEFAULT_VALUE, DEFAULT_FLAGS, FIELD_ARGUMENT_TYPE, FIELD_TYPE_ARGUMENT,
-    FunctionSignature, ValueParameter,
+    DECLARES_DEFAULT_VALUE, DEFAULT_FLAGS, FIELD_ARGUMENT_TYPE, FIELD_TYPE_ABBREVIATED_TYPE,
+    FIELD_TYPE_ARGUMENT, FunctionSignature, ValueParameter, abbreviated_type,
 };
 use crate::proto::Message;
 use crate::string_table::StringTable;
@@ -220,12 +220,18 @@ fn value_parameter(strings: &mut StringTable, parameter: &ValueParameter) -> Mes
         FIELD_VALUE_PARAMETER_NAME,
         strings.string_index(&parameter.name),
     );
-    let parameter_type = type_message(strings, parameter.nullable, &parameter.class_name);
+    let mut parameter_type = type_message(strings, parameter.nullable, &parameter.class_name);
+    if let Some(alias) = &parameter.alias {
+        parameter_type.message(
+            FIELD_TYPE_ABBREVIATED_TYPE,
+            abbreviated_type(strings, alias),
+        );
+    }
     value.message(FIELD_VALUE_PARAMETER_TYPE, parameter_type);
     value
 }
 
-fn type_message(strings: &mut StringTable, nullable: bool, class_name: &str) -> Message {
+pub(crate) fn type_message(strings: &mut StringTable, nullable: bool, class_name: &str) -> Message {
     let mut message = Message::new();
     if nullable {
         message.int32(FIELD_TYPE_NULLABLE, 1);

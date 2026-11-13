@@ -6,6 +6,15 @@ pub struct File {
     pub imports: Vec<Import>,
     pub functions: Vec<Function>,
     pub classes: Vec<Class>,
+    pub type_aliases: Vec<TypeAlias>,
+}
+
+/// A top-level `typealias name = target`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TypeAlias {
+    pub name: String,
+    pub target: String,
+    pub line: u32,
 }
 
 /// An `import` line. `name` is `None` for a star import, which brings every declaration of the
@@ -70,6 +79,8 @@ pub struct Function {
     pub abstract_member: bool,
     pub parameters: Vec<Parameter>,
     pub return_type: Option<String>,
+    /// The typealias that the declared return type names, if any. `return_type` is then its target.
+    pub return_alias: Option<String>,
     pub body: Vec<Statement>,
     /// Line of the `fun` keyword.
     pub line: u32,
@@ -89,6 +100,8 @@ pub enum Visibility {
 pub struct Parameter {
     pub name: String,
     pub type_name: String,
+    /// The typealias that the declared type names, if any. `type_name` is then its target.
+    pub alias: Option<String>,
     /// A `val` parameter of a primary constructor, which is also a property.
     pub property: bool,
     pub line: u32,

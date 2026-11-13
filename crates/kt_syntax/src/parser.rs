@@ -1,7 +1,7 @@
 use crate::ParseError;
 use crate::ast::{
     BinaryOp, Call, Class, CompareOp, Comparison, Condition, Expr, File, Function, Import,
-    Parameter, Part, Statement, SuperCall, Visibility, When, WhenBranch,
+    Parameter, Part, Statement, SuperCall, TypeAlias, Visibility, When, WhenBranch,
 };
 use crate::lexer::{Spanned, Token, tokenize};
 
@@ -20,9 +20,14 @@ pub fn parse(source: &str) -> Result<File, ParseError> {
     let mut imports = Vec::new();
     let mut functions = Vec::new();
     let mut classes = Vec::new();
+    let mut type_aliases = Vec::new();
     while !parser.at_end() {
         if parser.is_word("import") {
             imports.push(parser.import()?);
+            continue;
+        }
+        if parser.is_word("typealias") && matches!(parser.peek_next(), Token::Ident(_)) {
+            type_aliases.push(parser.type_alias()?);
             continue;
         }
         let modifiers = parser.modifiers()?;
@@ -52,12 +57,35 @@ pub fn parse(source: &str) -> Result<File, ParseError> {
             functions.push(parser.function(modifiers)?);
         }
     }
+    resolve_aliases(&mut functions, &type_aliases);
     Ok(File {
         package,
         imports,
         functions,
         classes,
+        type_aliases,
     })
+}
+
+/// Replaces the uses of typealiases in the signatures of top-level functions by their targets,
+/// and keeps the alias names, which the metadata writes as abbreviations.
+fn resolve_aliases(functions: &mut [Function], aliases: &[TypeAlias]) {
+    let target_of = |name: &str| {
+        aliases
+            .iter()
+            .find(|alias| alias.name == name)
+            .map(|alias| alias.target.clone())
+    };
+    for function in functions {
+        for parameter in &mut function.parameters {
+            if let Some(target) = target_of(&parameter.type_name) {
+                parameter.alias = Some(std::mem::replace(&mut parameter.type_name, target));
+            }
+        }
+        if let Some(target) = function.return_type.as_deref().and_then(target_of) {
+            function.return_alias = function.return_type.replace(target);
+        }
+    }
 }
 
 struct Parser {
@@ -233,6 +261,18 @@ impl Parser {
         Ok(())
     }
 
+    fn type_alias(&mut self) -> Result<TypeAlias, ParseError> {
+        let start = self.advance();
+        let name = self.identifier("typealias name")?;
+        self.expect(Token::Assign, "`=`")?;
+        let target = self.type_name("the type of a typealias")?;
+        Ok(TypeAlias {
+            name,
+            target,
+            line: start.line,
+        })
+    }
+
     fn class(
         &mut self,
         open: bool,
@@ -338,6 +378,7 @@ impl Parser {
             parameters.push(Parameter {
                 name,
                 type_name,
+                alias: None,
                 property,
                 line,
             });
@@ -444,6 +485,7 @@ impl Parser {
                 abstract_member: false,
                 parameters,
                 return_type,
+                return_alias: None,
                 body: vec![Statement::Return {
                     value: Some(value),
                     line,
@@ -464,6 +506,7 @@ impl Parser {
                 abstract_member: true,
                 parameters,
                 return_type,
+                return_alias: None,
                 body: Vec::new(),
                 line: start.line,
                 end_line: self.last_line(),
@@ -480,6 +523,7 @@ impl Parser {
             abstract_member: false,
             parameters,
             return_type,
+            return_alias: None,
             body,
             line: start.line,
             end_line,

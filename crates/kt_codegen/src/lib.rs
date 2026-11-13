@@ -18,8 +18,8 @@ use kt_metadata::{
     ENUM_KIND, FUNCTION_FLAG_INLINE, FunctionSignature, INTERFACE_JVM_FLAGS, INTERFACE_KIND,
     LibraryType, METADATA_VERSION, OBJECT_KIND, OPEN_MODALITY, OPERATOR_FUNCTION,
     PARAMETER_DECLARES_DEFAULT, PRIVATE_VISIBILITY, PROTECTED_VISIBILITY, PropertySignature,
-    RETURN_VALUE_STATUS, SEALED_MODALITY, SYNTHESIZED_MEMBER, ValueParameter, encode_class,
-    encode_file_facade, serialize_module,
+    RETURN_VALUE_STATUS, SEALED_MODALITY, SYNTHESIZED_MEMBER, TypeAliasSignature, ValueParameter,
+    encode_class, encode_file_facade, serialize_module,
 };
 use kt_syntax::{
     BinaryOp, Call, Class, CompareOp, Comparison, Condition, Expr, File, Function, Import,
@@ -395,6 +395,8 @@ struct FileInfo {
     functions: Vec<Signature>,
     /// The functions declared `inline`, whose calls with a lambda literal are expanded in place.
     inline_functions: Vec<Function>,
+    /// The top-level typealiases of the file, which the metadata of its facade records.
+    type_aliases: Vec<TypeAliasSignature>,
 }
 
 /// A data class needs properties of type `Int` or `String`, which the generated members support.
@@ -464,6 +466,10 @@ struct Signature {
     visibility: Visibility,
     /// A member of an interface without a body, which is abstract.
     abstract_member: bool,
+    /// The typealias that each parameter's declared type names, if any, which the metadata records.
+    parameter_aliases: Vec<Option<String>>,
+    /// The typealias that the declared return type names, if any.
+    return_alias: Option<String>,
     /// Generated for a data class. Its code comes from `lower_data_members`, and its metadata from
     /// `data_metadata`, so it is not lowered or described as a declared member.
     synthetic: bool,
@@ -716,6 +722,16 @@ pub fn compile(
             }
             functions.push(signature_of(function, &class_types)?);
         }
+        let mut type_aliases = Vec::with_capacity(source.file.type_aliases.len());
+        for alias in &source.file.type_aliases {
+            let ty = type_named(&alias.target, &[], &class_types)
+                .filter(|ty| alias_type_supported(*ty))
+                .ok_or_else(|| unsupported(alias.line, "typealias of this type"))?;
+            type_aliases.push(TypeAliasSignature {
+                name: alias.name.clone(),
+                class_name: ty.metadata_class().to_owned(),
+            });
+        }
         let facade_name = facade_class_name(&source.name);
         let package_path = source.file.package.replace('.', "/");
         let facade = if package_path.is_empty() {
@@ -730,6 +746,7 @@ pub fn compile(
             facade,
             imports: source.file.imports.clone(),
             functions,
+            type_aliases,
             inline_functions: source
                 .file
                 .functions
@@ -835,7 +852,7 @@ pub fn compile(
 
         let metadata: Vec<FunctionSignature> =
             info.functions.iter().map(metadata_signature).collect();
-        let (d1, d2) = encode_file_facade(&metadata, context.module.as_deref());
+        let (d1, d2) = encode_file_facade(&metadata, &info.type_aliases, context.module.as_deref());
         class.visit_annotation(
             "Lkotlin/Metadata;",
             vec![
@@ -1629,6 +1646,8 @@ fn data_signatures(
     let mut signatures = Vec::new();
     for (index, property) in properties.iter().enumerate() {
         signatures.push(Signature {
+            parameter_aliases: Vec::new(),
+            return_alias: None,
             name: format!("component{}", index + 1),
             type_parameters: Vec::new(),
             open: false,
@@ -1642,6 +1661,8 @@ fn data_signatures(
         });
     }
     signatures.push(Signature {
+        parameter_aliases: Vec::new(),
+        return_alias: None,
         name: "hashCode".to_owned(),
         type_parameters: Vec::new(),
         open: true,
@@ -1654,6 +1675,8 @@ fn data_signatures(
         return_type: Ty::Int,
     });
     signatures.push(Signature {
+        parameter_aliases: Vec::new(),
+        return_alias: None,
         name: "toString".to_owned(),
         type_parameters: Vec::new(),
         open: true,
@@ -1675,6 +1698,7 @@ fn data_metadata(class_signature: &ClassSignature) -> Vec<FunctionSignature> {
     let mut functions = Vec::new();
     for (index, property) in class_signature.properties.iter().enumerate() {
         functions.push(FunctionSignature {
+            return_alias: None,
             type_parameters: Vec::new(),
             name: format!("component{}", index + 1),
             parameters: Vec::new(),
@@ -1688,12 +1712,14 @@ fn data_metadata(class_signature: &ClassSignature) -> Vec<FunctionSignature> {
         });
     }
     functions.push(FunctionSignature {
+        return_alias: None,
         type_parameters: Vec::new(),
         name: "copy".to_owned(),
         parameters: class_signature
             .properties
             .iter()
             .map(|property| ValueParameter {
+                alias: None,
                 name: property.name.clone(),
                 class_name: property.ty.metadata_class().to_owned(),
                 nullable: property.ty.is_nullable(),
@@ -1712,9 +1738,11 @@ fn data_metadata(class_signature: &ClassSignature) -> Vec<FunctionSignature> {
     });
     let overriding = member + OPEN_MODALITY + RETURN_VALUE_STATUS;
     functions.push(FunctionSignature {
+        return_alias: None,
         type_parameters: Vec::new(),
         name: "equals".to_owned(),
         parameters: vec![ValueParameter {
+            alias: None,
             name: "other".to_owned(),
             class_name: "kotlin/Any".to_owned(),
             nullable: true,
@@ -1731,6 +1759,7 @@ fn data_metadata(class_signature: &ClassSignature) -> Vec<FunctionSignature> {
         flags: overriding + OPERATOR_FUNCTION,
     });
     functions.push(FunctionSignature {
+        return_alias: None,
         type_parameters: Vec::new(),
         name: "hashCode".to_owned(),
         parameters: Vec::new(),
@@ -1743,6 +1772,7 @@ fn data_metadata(class_signature: &ClassSignature) -> Vec<FunctionSignature> {
         flags: overriding,
     });
     functions.push(FunctionSignature {
+        return_alias: None,
         type_parameters: Vec::new(),
         name: "toString".to_owned(),
         parameters: Vec::new(),
@@ -2144,6 +2174,15 @@ fn check_super_constructor(
     Ok(())
 }
 
+/// Whether a typealias may stand for this type: a plain `String`, `Int`, `Boolean`, `Char` or
+/// `CharSequence`, which the metadata writes as the class's abbreviation.
+fn alias_type_supported(ty: Ty) -> bool {
+    matches!(
+        ty,
+        Ty::String | Ty::Int | Ty::Boolean | Ty::Char | Ty::CharSequence
+    )
+}
+
 /// The type named `name` in a function with these type parameters.
 fn type_named(name: &str, type_params: &[String], classes: &[&'static ClassType]) -> Option<Ty> {
     match type_params.iter().position(|param| param == name) {
@@ -2171,6 +2210,9 @@ fn signature_of(
             Some(Ty::Class(_)) => {
                 return Err(unsupported(function.line, "class types as return types"));
             }
+            Some(ty) if function.return_alias.is_some() && !alias_type_supported(ty) => {
+                return Err(unsupported(function.line, "typealias of this type"));
+            }
             Some(ty) => ty,
             None => return Err(unsupported(function.line, format!("return type `{name}`"))),
         },
@@ -2181,7 +2223,11 @@ fn signature_of(
     let mut parameters = Vec::with_capacity(function.parameters.len());
     let parameter_names = function.parameters.iter().map(|p| p.name.clone()).collect();
     for parameter in &function.parameters {
-        parameters.push(parameter_type(parameter, type_params, classes)?);
+        let ty = parameter_type(parameter, type_params, classes)?;
+        if parameter.alias.is_some() && !alias_type_supported(ty) {
+            return Err(unsupported(parameter.line, "typealias of this type"));
+        }
+        parameters.push(ty);
     }
     Ok(Signature {
         name: function.name.clone(),
@@ -2192,6 +2238,12 @@ fn signature_of(
         visibility: function.visibility,
         abstract_member: function.abstract_member,
         parameter_names,
+        parameter_aliases: function
+            .parameters
+            .iter()
+            .map(|p| p.alias.clone())
+            .collect(),
+        return_alias: function.return_alias.clone(),
         parameters,
         return_type,
     })
@@ -2214,6 +2266,8 @@ fn constructor_signature(
         parameters.push(parameter_type(parameter, &[], classes)?);
     }
     Ok(Signature {
+        parameter_aliases: Vec::new(),
+        return_alias: None,
         name: "<init>".to_owned(),
         type_parameters: Vec::new(),
         open: false,
@@ -2265,6 +2319,7 @@ fn metadata_signature(signature: &Signature) -> FunctionSignature {
     let jvm_descriptor = (!signature.type_parameters.is_empty())
         .then(|| function_descriptor(&signature.parameters, signature.return_type));
     FunctionSignature {
+        return_alias: signature.return_alias.clone(),
         name: signature.name.clone(),
         type_parameters: signature.type_parameters.clone(),
         parameters: value_parameters(signature),
@@ -2327,13 +2382,15 @@ fn value_parameters(signature: &Signature) -> Vec<ValueParameter> {
         .parameters
         .iter()
         .zip(&signature.parameter_names)
-        .map(|(ty, name)| ValueParameter {
+        .enumerate()
+        .map(|(index, (ty, name))| ValueParameter {
             name: name.clone(),
             class_name: ty.metadata_class().to_owned(),
             nullable: ty.is_nullable(),
             type_parameter: type_parameter_of(signature, *ty),
             arguments: type_arguments_of(*ty),
             declares_default: false,
+            alias: signature.parameter_aliases.get(index).cloned().flatten(),
         })
         .collect()
 }
@@ -2826,6 +2883,8 @@ fn check_inline_call(
 /// The signature of a function that returns `Unit` and takes nothing, for checking a body.
 fn unit_signature() -> Signature {
     Signature {
+        parameter_aliases: Vec::new(),
+        return_alias: None,
         name: "body".to_owned(),
         type_parameters: Vec::new(),
         open: false,
@@ -2865,6 +2924,8 @@ fn check_lambda(
             }
         }
         let unit = Signature {
+            parameter_aliases: Vec::new(),
+            return_alias: None,
             name: "lambda".to_owned(),
             type_parameters: Vec::new(),
             open: false,
