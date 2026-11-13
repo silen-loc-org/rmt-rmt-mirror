@@ -18,6 +18,9 @@ pub struct LibraryFunction {
     /// JVM internal name of the facade, such as `kotlin/text/StringsKt`. Calls are `invokestatic`
     /// on it.
     pub owner: String,
+    /// JVM internal name of the class that holds the function's bytecode: the facade itself, or
+    /// the multifile part that declares it, such as `kotlin/collections/CollectionsKt___CollectionsKt`.
+    pub part: String,
     pub function: PackageFunction,
 }
 
@@ -36,6 +39,13 @@ impl Library {
             jar,
             packages: RefCell::new(HashMap::new()),
         })
+    }
+
+    /// The bytes of a class of the library, such as the multifile part `kotlin/text/StringsKt__StringsKt`.
+    pub fn class_bytes(&self, class: &str) -> Result<Option<Vec<u8>>, String> {
+        self.jar
+            .read(&format!("{class}.class"))
+            .map_err(|e| e.to_string())
     }
 
     /// The top-level functions named `name` in `package`, such as `kotlin/text`. The package is
@@ -100,6 +110,7 @@ impl Library {
                     .or_default()
                     .push(LibraryFunction {
                         owner: owner.clone(),
+                        part: class.trim_end_matches(".class").to_owned(),
                         function,
                     });
             }
@@ -204,5 +215,53 @@ mod tests {
                 .any(|m| m.name == "max" && m.descriptor == "(II)I")
         );
         assert!(jdk.class("no/such/Class").unwrap().is_none());
+    }
+}
+
+#[cfg(test)]
+mod inline_body_tests {
+    use super::Library;
+    use kt_classfile::{Op, read_method_code};
+
+    /// Reads the body of `Iterable.all` from the stdlib named by `RMT_STDLIB`.
+    #[test]
+    fn reads_the_inline_body_of_iterable_all() {
+        let Some(path) = std::env::var_os("RMT_STDLIB") else {
+            return;
+        };
+        let library = Library::open(std::path::Path::new(&path)).expect("a jar");
+        let functions = library
+            .functions("kotlin/collections", "all")
+            .expect("an index");
+        let all = functions
+            .iter()
+            .find(|candidate| {
+                candidate.function.flags & kt_metadata::FUNCTION_FLAG_INLINE != 0
+                    && candidate
+                        .function
+                        .receiver
+                        .as_ref()
+                        .and_then(|receiver| receiver.class_name.as_deref())
+                        == Some("kotlin/collections/Iterable")
+            })
+            .expect("the inline all");
+        let bytes = library
+            .class_bytes(&all.part)
+            .expect("readable")
+            .expect("the part class");
+        let code = read_method_code(
+            &bytes,
+            "all",
+            "(Ljava/lang/Iterable;Lkotlin/jvm/functions/Function1;)Z",
+        )
+        .expect("decoded")
+        .expect("all has code");
+        assert_eq!(all.part, "kotlin/collections/CollectionsKt___CollectionsKt");
+        assert!(matches!(
+            code.instructions.last().map(|i| &i.op),
+            Some(Op::Simple(0xac))
+        ));
+        let names: Vec<&str> = code.locals.iter().map(|l| l.name.as_str()).collect();
+        assert!(names.contains(&"element"), "{names:?}");
     }
 }

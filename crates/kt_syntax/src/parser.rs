@@ -762,11 +762,22 @@ impl Parser {
                     let name = self.identifier("member name")?;
                     if self.peek().token == Token::LParen {
                         self.advance();
-                        let args = self.arguments()?;
+                        let mut args = self.arguments()?;
+                        if self.peek().token == Token::LBrace {
+                            args.push(self.lambda()?);
+                        }
                         expr = Expr::Member {
                             receiver: Box::new(expr),
                             name,
                             args,
+                            line,
+                        };
+                    } else if self.peek().token == Token::LBrace {
+                        let lambda = self.lambda()?;
+                        expr = Expr::Member {
+                            receiver: Box::new(expr),
+                            name,
+                            args: vec![lambda],
                             line,
                         };
                     } else {
@@ -952,10 +963,13 @@ impl Parser {
             | Token::Val
             | Token::Var => self.statement(),
             Token::Ident(_) if *self.peek_next() == Token::Assign => self.statement(),
-            _ => Ok(Statement::Expr {
-                expr: self.expression()?,
-                line,
-            }),
+            _ => {
+                let expr = match self.comparison()? {
+                    Condition::Truth { value, .. } => value,
+                    condition => Expr::Test(Box::new(condition)),
+                };
+                Ok(Statement::Expr { expr, line })
+            }
         }
     }
 

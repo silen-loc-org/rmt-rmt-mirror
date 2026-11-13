@@ -136,6 +136,16 @@ enum Constant {
     Utf8(String),
     Integer(i32),
     Class(u16),
+    Str(u16),
+    /// A field, method or interface method reference: its class, and its name and type.
+    Member {
+        class: u16,
+        name_and_type: u16,
+    },
+    NameAndType {
+        name: u16,
+        descriptor: u16,
+    },
     Other,
 }
 
@@ -155,6 +165,291 @@ impl Pool {
             _ => Err(format!("constant {index} is not a Class entry")),
         }
     }
+
+    fn string(&self, index: u16) -> Result<String, String> {
+        match self.0.get(usize::from(index)) {
+            Some(Constant::Str(text)) => self.utf8(*text),
+            _ => Err(format!("constant {index} is not a String entry")),
+        }
+    }
+
+    /// The class, name and descriptor of a member reference.
+    fn member(&self, index: u16) -> Result<(String, String, String), String> {
+        match self.0.get(usize::from(index)) {
+            Some(Constant::Member {
+                class,
+                name_and_type,
+            }) => {
+                let owner = self.class_name(*class)?;
+                match self.0.get(usize::from(*name_and_type)) {
+                    Some(Constant::NameAndType { name, descriptor }) => {
+                        Ok((owner, self.utf8(*name)?, self.utf8(*descriptor)?))
+                    }
+                    _ => Err(format!(
+                        "constant {name_and_type} is not a NameAndType entry"
+                    )),
+                }
+            }
+            _ => Err(format!("constant {index} is not a member reference")),
+        }
+    }
+}
+
+/// A field or method reference, resolved to its owner, name and descriptor.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Member {
+    pub owner: String,
+    pub name: String,
+    pub descriptor: String,
+}
+
+/// A local variable of a method, from its `LocalVariableTable`: its name and descriptor, the slot
+/// it lives in, and the range of code in which it is live.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LocalVariable {
+    pub name: String,
+    pub descriptor: String,
+    pub slot: u16,
+    pub start: u16,
+    pub length: u16,
+}
+
+/// One decoded instruction: `pc` is its offset in the code.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Instruction {
+    pub pc: u32,
+    pub op: Op,
+}
+
+/// The decoded instructions that a library inline body uses. An opcode outside this set is an
+/// error rather than being skipped, since a splice that misses an instruction is not
+/// byte-identical.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Op {
+    /// An instruction without operands, by opcode.
+    Simple(u8),
+    PushInt(i32),
+    /// `ldc` of a string, by its text.
+    PushString(String),
+    /// `iload` or `aload`, by opcode and slot.
+    Load(u8, u16),
+    /// `istore` or `astore`, by opcode and slot.
+    Store(u8, u16),
+    Iinc(u16, i8),
+    /// A branch by opcode, with its target offset.
+    Branch(u8, u32),
+    /// `invokevirtual`, `invokespecial`, `invokestatic` or `invokeinterface`, by opcode.
+    Invoke(u8, Member),
+    /// A field instruction by opcode.
+    Field(u8, Member),
+    /// `new`, `anewarray`, `checkcast` or `instanceof`, by opcode and class.
+    Type(u8, String),
+}
+
+/// The code of one method: its instructions, and its named locals from the `LocalVariableTable`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MethodCode {
+    pub instructions: Vec<Instruction>,
+    /// The length of the code in bytes: the end of the last instruction.
+    pub code_length: u32,
+    pub locals: Vec<LocalVariable>,
+    /// The `LineNumberTable` as `(pc, line)` pairs, in order.
+    pub lines: Vec<(u32, u32)>,
+}
+
+/// Reads the name of the source file that a class was compiled from, from its `SourceFile`
+/// attribute, such as `_Collections.kt`.
+pub fn read_source_file(bytes: &[u8]) -> Result<Option<String>, String> {
+    let mut reader = Reader { bytes, position: 0 };
+    if reader.u32()? != 0xCAFE_BABE {
+        return Err("not a class file".to_owned());
+    }
+    reader.skip(4)?;
+    let pool = reader.constant_pool()?;
+    reader.skip(6)?;
+    let interfaces = usize::from(reader.u16()?);
+    reader.skip(2 * interfaces)?;
+    reader.members()?;
+    reader.members_with_names(&pool)?;
+    let attributes = reader.u16()?;
+    for _ in 0..attributes {
+        let attribute = pool.utf8(reader.u16()?)?;
+        let length = reader.u32()? as usize;
+        let body = reader.take(length)?;
+        if attribute == "SourceFile" {
+            let index = u16::from_be_bytes([body[0], body[1]]);
+            return pool.utf8(index).map(Some);
+        }
+    }
+    Ok(None)
+}
+
+/// Reads and decodes the code of the method `name` with `descriptor`. `None` when the class has
+/// no such method with code.
+pub fn read_method_code(
+    bytes: &[u8],
+    name: &str,
+    descriptor: &str,
+) -> Result<Option<MethodCode>, String> {
+    let mut reader = Reader { bytes, position: 0 };
+    if reader.u32()? != 0xCAFE_BABE {
+        return Err("not a class file".to_owned());
+    }
+    reader.skip(4)?;
+    let pool = reader.constant_pool()?;
+    reader.skip(6)?;
+    let interfaces = usize::from(reader.u16()?);
+    reader.skip(2 * interfaces)?;
+    reader.members()?;
+    let count = reader.u16()?;
+    for _ in 0..count {
+        reader.skip(2)?;
+        let method_name = pool.utf8(reader.u16()?)?;
+        let method_descriptor = pool.utf8(reader.u16()?)?;
+        let attributes = reader.u16()?;
+        for _ in 0..attributes {
+            let attribute = pool.utf8(reader.u16()?)?;
+            let length = reader.u32()? as usize;
+            let body = reader.take(length)?;
+            if attribute == "Code" && method_name == name && method_descriptor == descriptor {
+                return code_attribute(body, &pool).map(Some);
+            }
+        }
+    }
+    Ok(None)
+}
+
+/// Decodes a `Code` attribute: its instructions, and the locals of its `LocalVariableTable`.
+fn code_attribute(body: &[u8], pool: &Pool) -> Result<MethodCode, String> {
+    let mut reader = Reader {
+        bytes: body,
+        position: 0,
+    };
+    reader.skip(4)?;
+    let code_length = reader.u32()? as usize;
+    let code = reader.take(code_length)?.to_vec();
+    if reader.u16()? != 0 {
+        return Err("exception handlers are not supported yet".to_owned());
+    }
+    let mut locals = Vec::new();
+    let mut lines = Vec::new();
+    let attributes = reader.u16()?;
+    for _ in 0..attributes {
+        let attribute = pool.utf8(reader.u16()?)?;
+        let length = reader.u32()? as usize;
+        let table = reader.take(length)?;
+        if attribute == "LineNumberTable" {
+            let mut table = Reader {
+                bytes: table,
+                position: 0,
+            };
+            for _ in 0..table.u16()? {
+                let pc = u32::from(table.u16()?);
+                let line = u32::from(table.u16()?);
+                lines.push((pc, line));
+            }
+            continue;
+        }
+        if attribute != "LocalVariableTable" {
+            continue;
+        }
+        let mut table = Reader {
+            bytes: table,
+            position: 0,
+        };
+        for _ in 0..table.u16()? {
+            let start = table.u16()?;
+            let length = table.u16()?;
+            let name = pool.utf8(table.u16()?)?;
+            let descriptor = pool.utf8(table.u16()?)?;
+            let slot = table.u16()?;
+            locals.push(LocalVariable {
+                name,
+                descriptor,
+                slot,
+                start,
+                length,
+            });
+        }
+    }
+    Ok(MethodCode {
+        instructions: decode(&code, pool)?,
+        code_length: code.len() as u32,
+        locals,
+        lines,
+    })
+}
+
+fn decode(code: &[u8], pool: &Pool) -> Result<Vec<Instruction>, String> {
+    let byte = |at: usize| -> Result<u8, String> {
+        code.get(at)
+            .copied()
+            .ok_or_else(|| format!("truncated instruction at {at}"))
+    };
+    let short =
+        |at: usize| -> Result<u16, String> { Ok(u16::from_be_bytes([byte(at)?, byte(at + 1)?])) };
+    let mut instructions = Vec::new();
+    let mut pc = 0usize;
+    while pc < code.len() {
+        let opcode = code[pc];
+        let (op, width) = match opcode {
+            0x00 | 0x01 | 0x57 | 0x59 | 0x5f | 0xac | 0xb0 | 0xb1 | 0xbe | 0xbf => {
+                (Op::Simple(opcode), 1)
+            }
+            0x02..=0x08 => (Op::PushInt(i32::from(opcode) - 3), 1),
+            0x10 => (Op::PushInt(i32::from(byte(pc + 1)? as i8)), 2),
+            0x11 => (Op::PushInt(i32::from(short(pc + 1)? as i16)), 3),
+            0x12 => {
+                let index = u16::from(byte(pc + 1)?);
+                (Op::PushString(pool.string(index)?), 2)
+            }
+            0x15 | 0x19 => (Op::Load(opcode, u16::from(byte(pc + 1)?)), 2),
+            0x1a..=0x1d => (Op::Load(0x15, u16::from(opcode - 0x1a)), 1),
+            0x2a..=0x2d => (Op::Load(0x19, u16::from(opcode - 0x2a)), 1),
+            0x36 | 0x3a => (Op::Store(opcode, u16::from(byte(pc + 1)?)), 2),
+            0x3b..=0x3e => (Op::Store(0x36, u16::from(opcode - 0x3b)), 1),
+            0x4b..=0x4e => (Op::Store(0x3a, u16::from(opcode - 0x4b)), 1),
+            0x84 => (Op::Iinc(u16::from(byte(pc + 1)?), byte(pc + 2)? as i8), 3),
+            0x99..=0xa7 | 0xc6 | 0xc7 => {
+                let target = pc as i64 + i64::from(short(pc + 1)? as i16);
+                (Op::Branch(opcode, target as u32), 3)
+            }
+            0xb2..=0xb5 => {
+                let (owner, name, descriptor) = pool.member(short(pc + 1)?)?;
+                (
+                    Op::Field(
+                        opcode,
+                        Member {
+                            owner,
+                            name,
+                            descriptor,
+                        },
+                    ),
+                    3,
+                )
+            }
+            0xb6..=0xb9 => {
+                let (owner, name, descriptor) = pool.member(short(pc + 1)?)?;
+                let width = if opcode == 0xb9 { 5 } else { 3 };
+                (
+                    Op::Invoke(
+                        opcode,
+                        Member {
+                            owner,
+                            name,
+                            descriptor,
+                        },
+                    ),
+                    width,
+                )
+            }
+            0xbb | 0xbd | 0xc0 | 0xc1 => (Op::Type(opcode, pool.class_name(short(pc + 1)?)?), 3),
+            other => return Err(format!("opcode 0x{other:02x} is not supported yet")),
+        };
+        instructions.push(Instruction { pc: pc as u32, op });
+        pc += width;
+    }
+    Ok(instructions)
 }
 
 struct Reader<'a> {
@@ -220,11 +515,28 @@ impl Reader<'_> {
                     let name = self.u16()?;
                     entries.push(Constant::Class(name));
                 }
-                8 | 16 | 19 | 20 => {
+                8 => {
+                    let text = self.u16()?;
+                    entries.push(Constant::Str(text));
+                }
+                16 | 19 | 20 => {
                     self.skip(2)?;
                     entries.push(Constant::Other);
                 }
-                9..=12 | 17 | 18 => {
+                9..=11 => {
+                    let class = self.u16()?;
+                    let name_and_type = self.u16()?;
+                    entries.push(Constant::Member {
+                        class,
+                        name_and_type,
+                    });
+                }
+                12 => {
+                    let name = self.u16()?;
+                    let descriptor = self.u16()?;
+                    entries.push(Constant::NameAndType { name, descriptor });
+                }
+                17 | 18 => {
                     self.skip(4)?;
                     entries.push(Constant::Other);
                 }
@@ -335,4 +647,37 @@ fn modified_utf8(bytes: &[u8]) -> String {
         i += width;
     }
     text
+}
+
+#[cfg(test)]
+mod method_code_tests {
+    use super::{Member, Op, read_method_code};
+
+    #[test]
+    fn decodes_a_method_with_a_checked_parameter() {
+        let bytes = include_bytes!("../../../tests/fixtures/list15e2/expected/MainKt.class");
+        let code = read_method_code(bytes, "keep", "(Ljava/util/List;)Ljava/util/List;")
+            .expect("a readable class")
+            .expect("keep has code");
+        let ops: Vec<Op> = code.instructions.iter().map(|i| i.op.clone()).collect();
+        assert_eq!(
+            ops,
+            vec![
+                Op::Load(0x19, 0),
+                Op::PushString("items".to_owned()),
+                Op::Invoke(
+                    0xb8,
+                    Member {
+                        owner: "kotlin/jvm/internal/Intrinsics".to_owned(),
+                        name: "checkNotNullParameter".to_owned(),
+                        descriptor: "(Ljava/lang/Object;Ljava/lang/String;)V".to_owned(),
+                    },
+                ),
+                Op::Load(0x19, 0),
+                Op::Simple(0xb0),
+            ]
+        );
+        let names: Vec<&str> = code.locals.iter().map(|l| l.name.as_str()).collect();
+        assert_eq!(names, vec!["items"]);
+    }
 }

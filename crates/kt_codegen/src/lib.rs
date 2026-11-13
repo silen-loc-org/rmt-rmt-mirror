@@ -8,8 +8,9 @@ use std::collections::HashSet;
 use std::rc::Rc;
 
 use kt_classfile::{
-    AnnotationValue, Bootstrap, BootstrapArgument, ClassInfo, ClassWriter, IntCompare, IntOp,
-    Label, MethodWriter, VerificationType,
+    AnnotationValue, Bootstrap, BootstrapArgument, ClassInfo, ClassWriter, Instruction, IntCompare,
+    IntOp, Label, LocalVariable, MethodCode, MethodWriter, Op, VerificationType, read_method_code,
+    read_source_file,
 };
 use kt_library::{Jdk, Library};
 use kt_metadata::{
@@ -304,6 +305,9 @@ struct SmapRange {
     /// The number of lines of the range.
     count: u32,
     output: u32,
+    /// The stdlib file and class of a range copied from a library body, such as `_Collections.kt`
+    /// and `kotlin/collections/CollectionsKt___CollectionsKt`. `None` for the file's own lines.
+    library: Option<(String, String)>,
 }
 
 impl Smap {
@@ -323,7 +327,24 @@ impl Smap {
             first_line,
             count,
             output,
+            library: None,
         });
+        output
+    }
+
+    /// Adds a range copied from a stdlib body, numbered in the stdlib file's own lines.
+    fn add_library(
+        &mut self,
+        call_line: u32,
+        first_line: u32,
+        count: u32,
+        file: String,
+        class: String,
+    ) -> u32 {
+        let output = self.add(call_line, first_line, count);
+        if let Some(range) = self.ranges.last_mut() {
+            range.library = Some((file, class));
+        }
         output
     }
 }
@@ -2569,6 +2590,10 @@ fn check_value(
         Expr::String(_) => Ok(Ty::String),
         Expr::Int(_) => Ok(Ty::Int),
         Expr::Bool(_) => Ok(Ty::Boolean),
+        Expr::Test(condition) => {
+            check_condition(context, scope, condition)?;
+            Ok(Ty::Boolean)
+        }
         Expr::Char(_) => Ok(Ty::Char),
         Expr::Null => Ok(Ty::NullableString),
         Expr::Template(parts) => {
@@ -2630,6 +2655,9 @@ fn check_value(
                     Some(call) => Ok(call.return_type),
                     None => Err(unsupported(*line, format!("member `{name}` of `{owner}`"))),
                 };
+            }
+            if is_inline_all(context, scope, receiver, name, args) {
+                return check_inline_all(context, scope, &args[0], *line);
             }
             let Ty::Class(class_type) = check_value(context, scope, receiver, *line)? else {
                 let call = resolve_library_call(
@@ -3503,11 +3531,17 @@ fn smap_text(file: &str, facade: &str, lines: u32, ranges: &[SmapRange]) -> Stri
             format!(",{count}")
         }
     };
-    let mut out =
-        format!("SMAP\n{file}\nKotlin\n*S Kotlin\n*F\n+ 1 {file}\n{facade}\n*L\n1#1,{lines}:1\n");
+    let mut out = format!("SMAP\n{file}\nKotlin\n*S Kotlin\n*F\n+ 1 {file}\n{facade}\n");
+    let library = ranges.iter().find_map(|range| range.library.clone());
+    if let Some((source, class)) = &library {
+        out.push_str(&format!("+ 2 {source}\n{class}\n"));
+    }
+    out.push_str("*L\n");
+    out.push_str(&format!("1#1,{lines}:1\n"));
     for range in ranges {
+        let id = if range.library.is_some() { 2 } else { 1 };
         out.push_str(&format!(
-            "{}#1{}:{}\n",
+            "{}#{id}{}:{}\n",
             range.first_line,
             count(range.count),
             range.output
@@ -4034,6 +4068,17 @@ fn push_value(method: &mut MethodWriter<'_>, context: &Context, scope: &Scope, v
             method.push_int(i32::from(*value));
             Ty::Boolean
         }
+        Expr::Test(condition) => {
+            let false_label = method.new_label();
+            let end = method.new_label();
+            jump_unless(method, context, scope, condition, false_label);
+            method.push_int(1);
+            method.goto(end);
+            method.place(false_label);
+            method.push_int(0);
+            method.place(end);
+            Ty::Boolean
+        }
         Expr::Char(value) => {
             method.push_int(*value as i32);
             Ty::Char
@@ -4097,6 +4142,14 @@ fn push_value(method: &mut MethodWriter<'_>, context: &Context, scope: &Scope, v
                 .expect("checked before lowering")
                 .expect("checked before lowering");
             push_java_call(method, context, scope, args, &call)
+        }
+        Expr::Member {
+            receiver,
+            name,
+            args,
+            line,
+        } if is_inline_all(context, scope, receiver, name, args) => {
+            push_inline_all(method, context, scope, receiver, &args[0], *line)
         }
         Expr::Member {
             receiver,
@@ -4970,6 +5023,432 @@ fn unsupported(line: u32, what: impl Into<String>) -> CodegenError {
     CodegenError {
         line,
         message: format!("{} is not supported yet", what.into()),
+    }
+}
+
+/// The descriptor of `Iterable.all`, the inline library function that kotlinc expands in place.
+const ALL_DESCRIPTOR: &str = "(Ljava/lang/Iterable;Lkotlin/jvm/functions/Function1;)Z";
+const ITERABLE_CLASS: &str = "java/lang/Iterable";
+const INTRINSICS_CLASS: &str = "kotlin/jvm/internal/Intrinsics";
+
+/// Whether a call is `all` with a lambda literal on a `List<String>`. kotlinc expands such a call in
+/// place, from the bytecode of the stdlib's inline `Iterable.all`.
+fn is_inline_all(
+    context: &Context,
+    scope: &Scope,
+    receiver: &Expr,
+    name: &str,
+    args: &[Expr],
+) -> bool {
+    let [Expr::Lambda { line, .. }] = args else {
+        return false;
+    };
+    name == "all"
+        && matches!(
+            check_value(context, scope, receiver, *line),
+            Ok(Ty::StringList)
+        )
+}
+
+/// The parameter and the expression of a lambda that `all` expands, such as `{ it.length > 2 }`.
+fn inline_all_predicate(lambda: &Expr, line: u32) -> Result<(&str, &Expr), CodegenError> {
+    let Expr::Lambda {
+        parameter: Some(parameter),
+        body,
+        ..
+    } = lambda
+    else {
+        return Err(unsupported(line, "`all` with a lambda without a parameter"));
+    };
+    let [Statement::Expr { expr, .. }] = body.as_slice() else {
+        return Err(unsupported(
+            line,
+            "`all` with a lambda of several statements",
+        ));
+    };
+    Ok((parameter, expr))
+}
+
+fn check_inline_all(
+    context: &Context,
+    scope: &Scope,
+    lambda: &Expr,
+    line: u32,
+) -> Result<Ty, CodegenError> {
+    let (parameter, predicate) = inline_all_predicate(lambda, line)?;
+    let inner = Scope::new(scope.file, &[(parameter.to_owned(), Ty::String)]);
+    if check_value(context, &inner, predicate, line)? != Ty::Boolean {
+        return Err(unsupported(
+            line,
+            "a predicate of `all` that is not Boolean",
+        ));
+    }
+    Ok(Ty::Boolean)
+}
+
+/// The body of the stdlib's `Iterable.all`, decoded from the jar that declares it, with the class
+/// that holds it and the source file it was compiled from.
+struct LibraryBody {
+    code: MethodCode,
+    part: String,
+    source: String,
+}
+
+fn library_all_body(context: &Context, line: u32) -> Result<LibraryBody, CodegenError> {
+    for library in context.libraries {
+        let candidates = library
+            .functions("kotlin/collections", "all")
+            .map_err(|error| unsupported(line, error))?;
+        for candidate in candidates {
+            let function = &candidate.function;
+            let on_iterable = function
+                .receiver
+                .as_ref()
+                .and_then(|receiver| receiver.class_name.as_deref())
+                == Some("kotlin/collections/Iterable");
+            if !on_iterable || function.flags & FUNCTION_FLAG_INLINE == 0 {
+                continue;
+            }
+            let bytes = library
+                .class_bytes(&candidate.part)
+                .map_err(|error| unsupported(line, error))?
+                .ok_or_else(|| unsupported(line, format!("class `{}`", candidate.part)))?;
+            let source = read_source_file(&bytes)
+                .map_err(|error| unsupported(line, error))?
+                .ok_or_else(|| unsupported(line, "a stdlib class without a source file"))?;
+            let code = read_method_code(&bytes, "all", ALL_DESCRIPTOR)
+                .map_err(|error| unsupported(line, error))?
+                .ok_or_else(|| unsupported(line, "the body of `all`"))?;
+            return Ok(LibraryBody {
+                code,
+                part: candidate.part.clone(),
+                source,
+            });
+        }
+    }
+    Err(unsupported(line, "the inline library function `all`"))
+}
+
+/// A local of the spliced body whose scope is still open, and the `LocalVariableTable` mark that
+/// closes it. The locals of a splice close last declared first, as kotlinc's table lists them.
+struct OpenLocal {
+    end: u32,
+    mark: usize,
+}
+
+fn open_local(
+    method: &mut MethodWriter<'_>,
+    open: &mut Vec<OpenLocal>,
+    name: &str,
+    descriptor: &str,
+    slot: u8,
+    end: u32,
+) {
+    let mark = method.scope_mark();
+    method.declare_local(name, descriptor, u16::from(slot));
+    open.push(OpenLocal { end, mark });
+}
+
+/// Closes the locals whose scope ends at `pc`, last declared first.
+fn close_ended(method: &mut MethodWriter<'_>, open: &mut Vec<OpenLocal>, pc: u32) {
+    while open.last().is_some_and(|local| local.end <= pc) {
+        let local = open.pop().expect("checked by the guard");
+        method.close_scope(local.mark);
+    }
+}
+
+/// The name of a local of an inlined body in the caller: kotlinc adds `$iv` to the locals of an
+/// inline function, and keeps the markers of the inlining as they are.
+fn inline_local_name(name: &str) -> String {
+    if name.starts_with("$i$") {
+        name.to_owned()
+    } else {
+        format!("{name}$iv")
+    }
+}
+
+/// The class a reference on the stack has after `instruction`, for the verification type of the
+/// local it is stored in.
+fn stored_reference_class(instruction: &Instruction) -> String {
+    match &instruction.op {
+        Op::Invoke(_, member) => member
+            .descriptor
+            .rsplit(')')
+            .next()
+            .and_then(|returned| returned.strip_prefix('L'))
+            .and_then(|returned| returned.strip_suffix(';'))
+            .map_or_else(|| OBJECT_CLASS.to_owned(), str::to_owned),
+        Op::Type(_, class) => class.clone(),
+        _ => OBJECT_CLASS.to_owned(),
+    }
+}
+
+/// Pushes `receiver.all { predicate }` on a `List<String>`, expanded in place from the stdlib's
+/// bytecode for `Iterable.all`: the receiver is checked and stored in a local, the body's
+/// instructions are copied with its locals renumbered and its returns turned into jumps to the
+/// end, and the call of the lambda is replaced by the lambda's own body, with its marker local.
+fn push_inline_all(
+    method: &mut MethodWriter<'_>,
+    context: &Context,
+    scope: &Scope,
+    receiver: &Expr,
+    lambda: &Expr,
+    line: u32,
+) -> Ty {
+    let (parameter, predicate) =
+        inline_all_predicate(lambda, line).expect("checked before lowering");
+    let lambda_line = match lambda {
+        Expr::Lambda { line, .. } => *line,
+        _ => line,
+    };
+    let LibraryBody { code, part, source } =
+        library_all_body(context, line).expect("checked before lowering");
+    let body_lines = code.lines.clone();
+    let first_line = body_lines
+        .iter()
+        .map(|(_, source)| *source)
+        .min()
+        .unwrap_or(line);
+    let last_line = body_lines
+        .iter()
+        .map(|(_, source)| *source)
+        .max()
+        .unwrap_or(line);
+    let output = context.smap.borrow_mut().add_library(
+        line,
+        first_line,
+        last_line - first_line + 1,
+        source,
+        part,
+    );
+    let output_line = |source_line: u32| output + source_line - first_line;
+    let line_at = |pc: u32| -> Option<u32> {
+        body_lines
+            .iter()
+            .rev()
+            .find(|(start, _)| *start <= pc)
+            .map(|(_, source_line)| *source_line)
+    };
+    let instructions = &code.instructions;
+    let last = instructions.len() - 1;
+    let mut named: Vec<&LocalVariable> = code
+        .locals
+        .iter()
+        .filter(|local| local.slot != 0 && local.slot != 1)
+        .collect();
+    named.sort_by_key(|local| local.start);
+    method.line(line);
+    push_value(method, context, scope, receiver);
+    method.check_cast(ITERABLE_CLASS);
+    let mut inner = scope.clone();
+    let this_slot = inner.temporary_slot();
+    method.store_reference(this_slot, ITERABLE_CLASS);
+    let mut slots: std::collections::HashMap<u16, (u8, String)> = std::collections::HashMap::new();
+    slots.insert(0, (this_slot, ITERABLE_CLASS.to_owned()));
+    let mut open: Vec<OpenLocal> = Vec::new();
+    open_local(
+        method,
+        &mut open,
+        &inline_local_name("$this$all"),
+        "Ljava/lang/Iterable;",
+        this_slot,
+        code.code_length,
+    );
+    let mut labels: std::collections::HashMap<u32, Label> = std::collections::HashMap::new();
+    let mut loop_heads: HashSet<u32> = HashSet::new();
+    for instruction in instructions {
+        if let Op::Branch(_, target) = instruction.op {
+            labels.entry(target).or_insert_with(|| method.new_label());
+            if target <= instruction.pc {
+                loop_heads.insert(target);
+            }
+        }
+    }
+    let end = method.new_label();
+    let facade = context.files[scope.file].facade_name.clone();
+    let mut index = 0;
+    while index < instructions.len() {
+        let pc = instructions[index].pc;
+        if let Some(label) = labels.get(&pc).copied() {
+            if loop_heads.contains(&pc) {
+                method.place_loop_head(label);
+            } else {
+                method.place(label);
+            }
+        }
+        close_ended(method, &mut open, pc);
+        if let Some(source_line) =
+            line_at(pc).filter(|_| body_lines.iter().any(|(start, _)| *start == pc))
+        {
+            method.line(output_line(source_line));
+        }
+        for local in named.iter().filter(|local| local.start as u32 == pc) {
+            let (slot, _) = slots[&local.slot].clone();
+            open_local(
+                method,
+                &mut open,
+                &inline_local_name(&local.name),
+                &local.descriptor,
+                slot,
+                u32::from(local.start) + u32::from(local.length),
+            );
+        }
+        let instruction = &instructions[index];
+        if let Some(width) = intrinsic_check_at(instructions, index) {
+            index += width;
+            continue;
+        }
+        if let Some(element) = predicate_call_at(instructions, index) {
+            let (element_slot, _) = slots[&element].clone();
+            method.load_reference(element_slot);
+            method.check_cast("java/lang/String");
+            let mark_parameter = method.scope_mark();
+            let parameter_slot = inner.declare(parameter, Ty::String, false);
+            method.store_reference(parameter_slot, "java/lang/String");
+            method.declare_local(parameter, "Ljava/lang/String;", u16::from(parameter_slot));
+            let mark_marker = method.scope_mark();
+            let marker_slot = inner.temporary_slot();
+            let (number, enclosing) = {
+                let mut lambdas = context.lambdas.borrow_mut();
+                lambdas.next += 1;
+                (lambdas.next, lambdas.function.clone())
+            };
+            method.push_int(0);
+            method.store_int(marker_slot);
+            method.declare_local(
+                &format!("$i$a$-all-{facade}${enclosing}${number}"),
+                "I",
+                u16::from(marker_slot),
+            );
+            method.line(lambda_line);
+            push_value(method, context, &inner, predicate);
+            method.close_scope(mark_marker);
+            method.close_scope(mark_parameter);
+            index += 5;
+            if let Some(source_line) = instructions.get(index).and_then(|next| line_at(next.pc)) {
+                method.line(output_line(source_line));
+            }
+            continue;
+        }
+        match &instruction.op {
+            Op::Load(opcode, slot) => {
+                let (caller, _) = slots[slot].clone();
+                if *opcode == 0x19 {
+                    method.load_reference(caller);
+                } else {
+                    method.load_int(caller);
+                }
+            }
+            Op::Store(opcode, slot) => {
+                let class = stored_reference_class(&instructions[index.saturating_sub(1)]);
+                let caller = match slots.get(slot) {
+                    Some((caller, _)) => *caller,
+                    None => {
+                        let caller = inner.temporary_slot();
+                        slots.insert(*slot, (caller, class.clone()));
+                        caller
+                    }
+                };
+                if *opcode == 0x3a {
+                    method.store_reference(caller, &class);
+                } else {
+                    method.store_int(caller);
+                }
+            }
+            Op::PushInt(value) => method.push_int(*value),
+            Op::PushString(text) => method.ldc_string(text),
+            Op::Branch(opcode, target) => {
+                let label = labels[target];
+                match opcode {
+                    0x99 => method.jump_if_zero(IntCompare::Eq, label),
+                    0x9a => method.jump_if_zero(IntCompare::Ne, label),
+                    0xa7 => method.goto(label),
+                    other => unreachable!("branch 0x{other:02x} is not in `all`"),
+                }
+            }
+            Op::Invoke(opcode, member) => match opcode {
+                0xb6 => method.invoke_virtual(&member.owner, &member.name, &member.descriptor),
+                0xb8 => method.invoke_static(&member.owner, &member.name, &member.descriptor),
+                0xb9 => method.invoke_interface(&member.owner, &member.name, &member.descriptor),
+                other => unreachable!("invoke 0x{other:02x} is not in `all`"),
+            },
+            Op::Type(opcode, class) => match opcode {
+                0xc0 => method.check_cast(class),
+                0xc1 => method.instance_of(class),
+                other => unreachable!("type 0x{other:02x} is not in `all`"),
+            },
+            Op::Simple(0xac) => {
+                if index != last {
+                    method.goto(end);
+                }
+            }
+            Op::Simple(0x01) => method.push_null(),
+            Op::Simple(other) => unreachable!("opcode 0x{other:02x} is not in `all`"),
+            other => unreachable!("{other:?} is not in `all`"),
+        }
+        index += 1;
+    }
+    method.place(end);
+    close_ended(method, &mut open, u32::MAX);
+    method.set_max_locals(u16::from(inner.max_slot));
+    Ty::Boolean
+}
+
+/// The number of instructions of the `checkNotNullParameter` check at `index`, which an inlined
+/// body does not repeat: `aload; ldc name; invokestatic Intrinsics.checkNotNullParameter`.
+fn intrinsic_check_at(instructions: &[Instruction], index: usize) -> Option<usize> {
+    match instructions.get(index..index + 3)? {
+        [
+            Instruction {
+                op: Op::Load(0x19, _),
+                ..
+            },
+            Instruction {
+                op: Op::PushString(_),
+                ..
+            },
+            Instruction {
+                op: Op::Invoke(0xb8, member),
+                ..
+            },
+        ] if member.owner == INTRINSICS_CLASS && member.name == "checkNotNullParameter" => Some(3),
+        _ => None,
+    }
+}
+
+/// The element slot of the predicate call at `index`: `aload predicate; aload element;
+/// Function1.invoke; checkcast Boolean; Boolean.booleanValue()`, which becomes the lambda's body.
+fn predicate_call_at(instructions: &[Instruction], index: usize) -> Option<u16> {
+    match instructions.get(index..index + 5)? {
+        [
+            Instruction {
+                op: Op::Load(0x19, 1),
+                ..
+            },
+            Instruction {
+                op: Op::Load(0x19, element),
+                ..
+            },
+            Instruction {
+                op: Op::Invoke(0xb9, function),
+                ..
+            },
+            Instruction {
+                op: Op::Type(0xc0, boolean),
+                ..
+            },
+            Instruction {
+                op: Op::Invoke(0xb6, unboxing),
+                ..
+            },
+        ] if function.name == "invoke"
+            && function.owner == "kotlin/jvm/functions/Function1"
+            && boolean == "java/lang/Boolean"
+            && unboxing.name == "booleanValue" =>
+        {
+            Some(*element)
+        }
+        _ => None,
     }
 }
 
