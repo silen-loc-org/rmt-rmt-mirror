@@ -51,6 +51,8 @@ pub(crate) enum Token {
     Star,
     Slash,
     Percent,
+    /// `@` in front of an annotation.
+    At,
     Eof,
 }
 
@@ -175,6 +177,7 @@ pub(crate) fn tokenize(source: &str) -> Result<Vec<Spanned>, ParseError> {
             '*' => Token::Star,
             '/' => Token::Slash,
             '%' => Token::Percent,
+            '@' => Token::At,
             '"' => {
                 let (parts, next) = read_string(&chars, i, line)?;
                 tokens.push(Spanned {

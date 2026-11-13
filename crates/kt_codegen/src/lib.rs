@@ -20,7 +20,7 @@ use kt_metadata::{
 };
 use kt_syntax::{
     BinaryOp, Call, Class, CompareOp, Comparison, Condition, Expr, File, Function, Import,
-    Parameter, Part, Statement, SuperCall, When, WhenBranch,
+    Parameter, Part, Statement, SuperCall, Visibility, When, WhenBranch,
 };
 
 const ACC_PUBLIC: u16 = 0x0001;
@@ -397,6 +397,8 @@ struct Signature {
     open: bool,
     /// Declared `inline`, which the metadata records.
     inline: bool,
+    /// Declared `private` or `internal`. A private top-level function is a private static method.
+    visibility: Visibility,
     /// Generated for a data class. Its code comes from `lower_data_members`, and its metadata from
     /// `data_metadata`, so it is not lowered or described as a declared member.
     synthetic: bool,
@@ -886,6 +888,12 @@ fn check_member(
     function: &Function,
 ) -> Result<(), CodegenError> {
     let class = &context.classes[class_index];
+    if function.visibility != Visibility::Public {
+        return Err(unsupported(
+            function.line,
+            "private or internal member functions",
+        ));
+    }
     if function.overrides
         && !class
             .superclass
@@ -1476,6 +1484,7 @@ fn data_signatures(
             open: false,
             synthetic: true,
             inline: false,
+            visibility: Visibility::Public,
             parameter_names: Vec::new(),
             parameters: Vec::new(),
             return_type: property.ty,
@@ -1487,6 +1496,7 @@ fn data_signatures(
         open: true,
         synthetic: true,
         inline: false,
+        visibility: Visibility::Public,
         parameter_names: Vec::new(),
         parameters: Vec::new(),
         return_type: Ty::Int,
@@ -1497,6 +1507,7 @@ fn data_signatures(
         open: true,
         synthetic: true,
         inline: false,
+        visibility: Visibility::Public,
         parameter_names: Vec::new(),
         parameters: Vec::new(),
         return_type: Ty::String,
@@ -1822,6 +1833,7 @@ fn signature_of(
         open: function.open || function.overrides,
         synthetic: false,
         inline: function.inline,
+        visibility: function.visibility,
         parameter_names,
         parameters,
         return_type,
@@ -1850,6 +1862,7 @@ fn constructor_signature(
         open: false,
         synthetic: false,
         inline: false,
+        visibility: Visibility::Public,
         parameter_names: class.parameters.iter().map(|p| p.name.clone()).collect(),
         parameters,
         return_type: Ty::Unit,
@@ -1906,13 +1919,22 @@ fn metadata_signature(signature: &Signature) -> FunctionSignature {
                 .parameters
                 .iter()
                 .any(|ty| matches!(ty, Ty::Function0 | Ty::Function1Int)),
-        flags: DEFAULT_FLAGS
+        flags: visibility_flags(signature.visibility)
             + if signature.open { OPEN_MODALITY } else { 0 }
             + if signature.inline {
                 FUNCTION_FLAG_INLINE as i32
             } else {
                 0
             },
+    }
+}
+
+/// The metadata flags of a visibility: the default, `DEFAULT_FLAGS`, is public.
+fn visibility_flags(visibility: Visibility) -> i32 {
+    match visibility {
+        Visibility::Public => DEFAULT_FLAGS,
+        Visibility::Internal => 0,
+        Visibility::Private => 2,
     }
 }
 
@@ -2420,6 +2442,7 @@ fn unit_signature() -> Signature {
         type_parameters: Vec::new(),
         open: false,
         inline: false,
+        visibility: Visibility::Public,
         synthetic: false,
         parameter_names: Vec::new(),
         parameters: Vec::new(),
@@ -2458,6 +2481,7 @@ fn check_lambda(
             open: false,
             synthetic: false,
             inline: false,
+            visibility: Visibility::Public,
             parameter_names: Vec::new(),
             parameters: Vec::new(),
             return_type: Ty::Unit,
@@ -3173,7 +3197,11 @@ fn lower_function(class: &mut ClassWriter, context: &Context, file: usize, funct
     let descriptor = function_descriptor(&signature.parameters, signature.return_type);
     let parameters = parameters_of(signature);
     let mut method = class.method(
-        ACC_PUBLIC | ACC_STATIC | ACC_FINAL,
+        match signature.visibility {
+            Visibility::Private => ACC_PRIVATE,
+            Visibility::Public | Visibility::Internal => ACC_PUBLIC,
+        } | ACC_STATIC
+            | ACC_FINAL,
         &function.name,
         &descriptor,
     );
@@ -3186,11 +3214,12 @@ fn lower_function(class: &mut ClassWriter, context: &Context, file: usize, funct
             .map(|(_, ty)| ty.verification_type())
             .collect(),
     );
-    if signature.return_type == Ty::String {
+    let exposed = signature.visibility != Visibility::Private;
+    if exposed && signature.return_type == Ty::String {
         method.method_annotation(NOT_NULL_ANNOTATION);
     }
     method.reserve_parameters(parameters.len());
-    for (index, (_, ty)) in parameters.iter().enumerate() {
+    for (index, (_, ty)) in parameters.iter().enumerate().filter(|_| exposed) {
         match ty {
             Ty::String | Ty::Function0 | Ty::Function1Int | Ty::Class(_) => {
                 method.parameter_annotation(index, NOT_NULL_ANNOTATION)
@@ -3200,10 +3229,12 @@ fn lower_function(class: &mut ClassWriter, context: &Context, file: usize, funct
         }
     }
     for (slot, (name, ty)) in parameters.iter().enumerate() {
-        if matches!(
-            ty,
-            Ty::String | Ty::Function0 | Ty::Function1Int | Ty::Class(_)
-        ) {
+        if exposed
+            && matches!(
+                ty,
+                Ty::String | Ty::Function0 | Ty::Function1Int | Ty::Class(_)
+            )
+        {
             let slot = u8::try_from(slot).expect("too many parameters");
             method.load_reference(slot);
             method.ldc_string(name);

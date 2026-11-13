@@ -1,7 +1,7 @@
 use crate::ParseError;
 use crate::ast::{
     BinaryOp, Call, Class, CompareOp, Comparison, Condition, Expr, File, Function, Import,
-    Parameter, Part, Statement, SuperCall, When, WhenBranch,
+    Parameter, Part, Statement, SuperCall, Visibility, When, WhenBranch,
 };
 use crate::lexer::{Spanned, Token, tokenize};
 
@@ -24,8 +24,11 @@ pub fn parse(source: &str) -> Result<File, ParseError> {
             imports.push(parser.import()?);
             continue;
         }
-        let modifiers = parser.modifiers();
+        let modifiers = parser.modifiers()?;
         if parser.peek().token == Token::Class {
+            if modifiers.visibility != Visibility::Public {
+                return Err(parser.error("visibility of classes is not supported yet".to_owned()));
+            }
             classes.push(parser.class(modifiers.open, modifiers.data, modifiers.sealed)?);
         } else {
             functions.push(parser.function(modifiers)?);
@@ -55,6 +58,7 @@ struct Modifiers {
     data: bool,
     inline: bool,
     sealed: bool,
+    visibility: Visibility,
 }
 
 impl Parser {
@@ -145,26 +149,37 @@ impl Parser {
         })
     }
 
-    fn modifiers(&mut self) -> Modifiers {
+    fn modifiers(&mut self) -> Result<Modifiers, ParseError> {
         let mut modifiers = Modifiers::default();
         loop {
+            if self.peek().token == Token::At {
+                self.annotation()?;
+                continue;
+            }
             let name = match &self.peek().token {
                 Token::Ident(name)
                     if matches!(
                         name.as_str(),
-                        "open" | "override" | "data" | "inline" | "sealed"
+                        "open"
+                            | "override"
+                            | "data"
+                            | "inline"
+                            | "sealed"
+                            | "private"
+                            | "internal"
+                            | "public"
                     ) =>
                 {
                     name.clone()
                 }
-                _ => return modifiers,
+                _ => return Ok(modifiers),
             };
             let followed = matches!(
                 self.peek_next(),
                 Token::Class | Token::Fun | Token::Ident(_)
             );
             if !followed {
-                return modifiers;
+                return Ok(modifiers);
             }
             self.advance();
             match name.as_str() {
@@ -172,9 +187,30 @@ impl Parser {
                 "data" => modifiers.data = true,
                 "sealed" => modifiers.sealed = true,
                 "inline" => modifiers.inline = true,
+                "private" => modifiers.visibility = Visibility::Private,
+                "internal" => modifiers.visibility = Visibility::Internal,
+                "public" => modifiers.visibility = Visibility::Public,
                 _ => modifiers.overrides = true,
             }
         }
+    }
+
+    /// An annotation before a declaration. `@Suppress(...)` only silences warnings, so it has no
+    /// effect on the output; any other annotation changes the class file and is not supported yet.
+    fn annotation(&mut self) -> Result<(), ParseError> {
+        let line = self.advance().line;
+        let name = self.identifier("annotation name")?;
+        if name != "Suppress" {
+            return Err(ParseError {
+                line,
+                message: format!("annotation `@{name}` is not supported yet"),
+            });
+        }
+        if self.peek().token == Token::LParen {
+            self.advance();
+            self.arguments()?;
+        }
+        Ok(())
     }
 
     fn class(&mut self, open: bool, data: bool, sealed: bool) -> Result<Class, ParseError> {
@@ -215,7 +251,7 @@ impl Parser {
             if self.at_end() {
                 return Err(self.error("unexpected end of file, missing `}`".to_owned()));
             }
-            let modifiers = self.modifiers();
+            let modifiers = self.modifiers()?;
             if self.peek().token != Token::Fun {
                 return Err(self.error("expected a member function".to_owned()));
             }
@@ -342,6 +378,7 @@ impl Parser {
                 open: modifiers.open,
                 overrides: modifiers.overrides,
                 inline: modifiers.inline,
+                visibility: modifiers.visibility,
                 parameters,
                 return_type,
                 body: vec![Statement::Return {
@@ -360,6 +397,7 @@ impl Parser {
             open: modifiers.open,
             overrides: modifiers.overrides,
             inline: modifiers.inline,
+            visibility: modifiers.visibility,
             parameters,
             return_type,
             body,

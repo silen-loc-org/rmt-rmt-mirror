@@ -58,6 +58,8 @@ pub struct Function {
     pub overrides: bool,
     /// Declared with `inline`, so that calls with a lambda literal are expanded in place.
     pub inline: bool,
+    /// Declared `private` or `internal`, or neither, which is public.
+    pub visibility: Visibility,
     pub parameters: Vec<Parameter>,
     pub return_type: Option<String>,
     pub body: Vec<Statement>,
@@ -65,6 +67,14 @@ pub struct Function {
     pub line: u32,
     /// Line of the closing brace.
     pub end_line: u32,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Visibility {
+    #[default]
+    Public,
+    Internal,
+    Private,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
