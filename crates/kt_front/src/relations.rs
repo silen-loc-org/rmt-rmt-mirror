@@ -91,6 +91,16 @@ impl Session<'_> {
                 let sup_plain = sup.clone().with_nullable(false);
                 match (&sub, &sup_plain) {
                     (Type::Param { id: a, .. }, Type::Param { id: b, .. }) if a == b => Ok(true),
+                    // A type parameter is below what its bounds are below.
+                    (Type::Param { id, .. }, Type::Param { .. }) => {
+                        let bounds = self.type_param(*id).bounds.clone();
+                        for bound in bounds {
+                            if self.is_subtype(&bound, &sup_plain)? {
+                                return Ok(true);
+                            }
+                        }
+                        Ok(false)
+                    }
                     (_, Type::Param { .. }) => Ok(false),
                     (_, Type::Class { id, args, .. }) => {
                         if id == &kotlin("Any") {

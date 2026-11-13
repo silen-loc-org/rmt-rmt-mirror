@@ -82,6 +82,9 @@ pub struct ReturnTarget {
 pub enum FlowKey {
     Local(LocalId),
     This(ThisTarget),
+    /// A stable property (a final `val` with the default getter) read from a stable receiver,
+    /// by the property symbol's address.
+    Member(Box<FlowKey>, usize),
 }
 
 pub struct Checker<'s, 'a> {
@@ -349,6 +352,7 @@ impl<'s, 'a> Checker<'s, 'a> {
         let saved_context = self.context.clone();
         self.context = self.session.class_context(id)?;
         let mut bodies = 0;
+        let mut secondary_index = 0;
         // The supertype list's constructor arguments and delegates see the class's header scope
         // with the primary constructor's parameters.
         let elements = self.class_elements(&class, false)?;
@@ -417,7 +421,13 @@ impl<'s, 'a> Checker<'s, 'a> {
                     }
                     Member::SecondaryConstructor(constructor) => {
                         bodies += 1;
-                        self.check_secondary_constructor(&class, constructor)?;
+                        let offset = usize::from(declaration.primary_constructor.is_some());
+                        self.check_secondary_constructor(
+                            &class,
+                            constructor,
+                            offset + secondary_index,
+                        )?;
+                        secondary_index += 1;
                     }
                     Member::Declaration(Declaration::Class(nested)) => {
                         let nested_id = id.nested(class_name(nested));
@@ -513,15 +523,13 @@ impl<'s, 'a> Checker<'s, 'a> {
         &mut self,
         class: &ClassSymbol<'a>,
         constructor: &'a ast::SecondaryConstructor,
+        index: usize,
     ) -> Result<(), String> {
         let saved_locals = std::mem::take(&mut self.locals);
         let saved_scopes = std::mem::take(&mut self.scopes);
         self.scopes.push(LocalScope::default());
-        let symbol = class
-            .constructors
-            .iter()
-            .find(|c| c.params.len() == constructor.parameters.len())
-            .cloned();
+        // Constructors are stored primary first, then the secondary ones in source order.
+        let symbol = class.constructors.get(index).cloned();
         for (index, parameter) in constructor.parameters.iter().enumerate() {
             let ty = symbol
                 .as_ref()

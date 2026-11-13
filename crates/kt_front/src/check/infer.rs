@@ -316,6 +316,18 @@ impl<'s, 'a> Inference<'s, 'a> {
         self.fell_back
     }
 
+    /// Fixes a variable if it has some bound; a variable without any is left open.
+    pub fn fix_if_constrained(&mut self, variable: TypeParamId) -> Result<(), String> {
+        let constrained = self
+            .variables
+            .get(&variable)
+            .is_some_and(|v| !v.lower.is_empty() || !v.upper.is_empty() || !v.equal.is_empty());
+        if constrained {
+            self.fix(variable)?;
+        }
+        Ok(())
+    }
+
     /// Fixes every variable that is not fixed yet, in the order they were made.
     pub fn fix_all(&mut self) -> Result<(), String> {
         for variable in self.order.clone() {

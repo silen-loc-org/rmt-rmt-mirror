@@ -41,6 +41,8 @@ pub struct PreArg<'a> {
     pub name: Option<String>,
     pub spread: bool,
     pub value: PreValue<'a>,
+    /// The lambda written after the parentheses, which goes to the last parameter.
+    pub trailing: bool,
 }
 
 /// The receiver a call was written with.
@@ -85,6 +87,9 @@ struct Applicable<'s, 'a> {
     return_type: Type,
     type_args: Vec<Type>,
     receiver: Option<Type>,
+    /// How many arguments need a SAM conversion: such a candidate is less specific than one that
+    /// takes the arguments as they are (ConeOverloadConflictResolver's SAM discrimination).
+    sam_conversions: usize,
 }
 
 impl<'s, 'a> Checker<'s, 'a> {
@@ -100,6 +105,7 @@ impl<'s, 'a> Checker<'s, 'a> {
                 name: argument.name.clone(),
                 spread: argument.spread,
                 value: self.pre_value(&argument.value)?,
+                trailing: false,
             });
         }
         if let Some(lambda) = trailing {
@@ -107,6 +113,7 @@ impl<'s, 'a> Checker<'s, 'a> {
                 name: None,
                 spread: false,
                 value: PreValue::Lambda(lambda, lambda.label.clone()),
+                trailing: true,
             });
         }
         Ok(out)
@@ -136,8 +143,12 @@ impl<'s, 'a> Checker<'s, 'a> {
                 PreValue::Deferred(value)
             }
             other => {
+                let before = self.errors.len();
                 let checked = self.expr(other, None)?;
                 if self.is_unconstrained(&checked) {
+                    // It is checked again with the parameter's type; the errors of this first,
+                    // context-free check do not count.
+                    self.errors.truncate(before);
                     PreValue::Generic(other, checked)
                 } else {
                     PreValue::Checked(checked)
@@ -256,7 +267,8 @@ impl<'s, 'a> Checker<'s, 'a> {
                 // A member property of function type: `value.property(args)`.
                 let mut invokes = Vec::new();
                 for member in lookup::member_properties(self.session, &receiver_type, name)? {
-                    let ty = substitute(&member.symbol.ty, &member.substitution);
+                    let declared = self.property_type(&member.symbol)?;
+                    let ty = substitute(&declared, &member.substitution);
                     let getter = Expr::GetProperty {
                         property: crate::fir::PropertyTarget::Property(Rc::clone(&member.symbol)),
                         dispatch: Some(Box::new(value.clone())),
@@ -306,6 +318,7 @@ impl<'s, 'a> Checker<'s, 'a> {
                                 .into_iter()
                                 .filter(|p| p.receiver.is_some())
                             {
+                                let property_type = self.property_type(&property)?;
                                 let getter = Expr::GetProperty {
                                     property: crate::fir::PropertyTarget::Property(Rc::clone(
                                         &property,
@@ -313,7 +326,7 @@ impl<'s, 'a> Checker<'s, 'a> {
                                     dispatch: None,
                                     extension: Some(Box::new(value.clone())),
                                     safe: false,
-                                    ty: property.ty.clone(),
+                                    ty: property_type.clone(),
                                     line,
                                 };
                                 level.extend(self.invoke_candidates(getter, None)?);
@@ -391,6 +404,7 @@ impl<'s, 'a> Checker<'s, 'a> {
                                 .into_iter()
                                 .filter(|p| p.receiver.is_none())
                             {
+                                let property_type = self.property_type(&property)?;
                                 let getter = Expr::GetProperty {
                                     property: crate::fir::PropertyTarget::Property(Rc::clone(
                                         &property,
@@ -398,7 +412,7 @@ impl<'s, 'a> Checker<'s, 'a> {
                                     dispatch: None,
                                     extension: None,
                                     safe: false,
-                                    ty: property.ty.clone(),
+                                    ty: property_type.clone(),
                                     line,
                                 };
                                 level.extend(self.invoke_candidates(getter, None)?);
@@ -416,6 +430,20 @@ impl<'s, 'a> Checker<'s, 'a> {
                                         dispatch: Some(receiver.clone()),
                                         ..plain(f)
                                     }));
+                                    for property in found.properties {
+                                        let property_type = self.property_type(&property)?;
+                                        let getter = Expr::GetProperty {
+                                            property: crate::fir::PropertyTarget::Property(
+                                                property,
+                                            ),
+                                            dispatch: Some(Box::new(receiver.clone())),
+                                            extension: None,
+                                            safe: false,
+                                            ty: property_type,
+                                            line,
+                                        };
+                                        level.extend(self.invoke_candidates(getter, None)?);
+                                    }
                                 }
                             }
                             level.extend(self.classifier_constructors(name, Some(*kind), None)?);
@@ -454,7 +482,8 @@ impl<'s, 'a> Checker<'s, 'a> {
                                 if member.symbol.receiver.is_some() {
                                     continue;
                                 }
-                                let ty = substitute(&member.symbol.ty, &member.substitution);
+                                let declared = self.property_type(&member.symbol)?;
+                                let ty = substitute(&declared, &member.substitution);
                                 let getter = Expr::GetProperty {
                                     property: crate::fir::PropertyTarget::Property(Rc::clone(
                                         &member.symbol,
@@ -844,7 +873,12 @@ impl<'s, 'a> Checker<'s, 'a> {
         let members = lookup::member_functions(self.session, &ty, "invoke")?;
         Ok(members
             .into_iter()
-            .filter(|m| m.symbol.flags.operator || m.symbol.origin == Origin::Builtin)
+            .filter(|m| {
+                // An override is an operator if what it overrides is one.
+                m.symbol.flags.operator
+                    || m.symbol.flags.is_override
+                    || m.symbol.origin == Origin::Builtin
+            })
             .map(|member: Member<FunctionSymbol<'a>>| Candidate {
                 function: member.symbol,
                 substitution: member.substitution,
@@ -1119,6 +1153,7 @@ impl<'s, 'a> Checker<'s, 'a> {
         let Some(mapping) = map_arguments(&params, args, function.origin == Origin::Java) else {
             return Ok(None);
         };
+        let mut sam_conversions = 0;
         for (param, mapped) in params.iter().zip(&mapping) {
             let indices: Vec<usize> = match mapped {
                 Mapped::Single(index) => vec![*index],
@@ -1134,14 +1169,27 @@ impl<'s, 'a> Checker<'s, 'a> {
                 let ok = match &arg.value {
                     PreValue::Checked(value) => {
                         let ty = value.ty();
-                        inference.add_subtype(&ty, &target)? || self.sam_accepts(&ty, &target)?
+                        if inference.add_subtype(&ty, &target)? {
+                            true
+                        } else if self.sam_accepts(&ty, &target)? {
+                            sam_conversions += 1;
+                            true
+                        } else {
+                            false
+                        }
                     }
                     PreValue::Generic(_, provisional) => {
                         self.class_fits(&provisional.ty(), &inference.apply(&target))?
                     }
                     PreValue::Integer(_) => integer_fits(&inference.apply(&target)),
                     PreValue::Lambda(lambda, _) => {
-                        self.lambda_fits(lambda, &inference.apply(&target))?
+                        let target = inference.apply(&target);
+                        if function_type_parts(&target).is_none()
+                            && self.sam_method(&target)?.is_some()
+                        {
+                            sam_conversions += 1;
+                        }
+                        self.lambda_fits(lambda, &target)?
                     }
                     PreValue::Deferred(_) => true,
                 };
@@ -1176,6 +1224,7 @@ impl<'s, 'a> Checker<'s, 'a> {
             return_type,
             type_args,
             receiver,
+            sam_conversions,
         }))
     }
 
@@ -1248,6 +1297,9 @@ impl<'s, 'a> Checker<'s, 'a> {
         a: &Applicable<'s, 'a>,
         b: &Applicable<'s, 'a>,
     ) -> Result<bool, String> {
+        if a.sam_conversions != b.sam_conversions {
+            return Ok(a.sam_conversions < b.sam_conversions);
+        }
         let mut a_types = Vec::new();
         let mut b_types = Vec::new();
         for (index, mapped) in a.mapping.iter().enumerate() {
@@ -1268,11 +1320,15 @@ impl<'s, 'a> Checker<'s, 'a> {
             a_types.push(ra.clone());
             b_types.push(rb.clone());
         }
+        // `a` is at least as specific as `b` when `b`'s parameters accept `a`'s, with `b`'s type
+        // parameters free (ConeOverloadConflictResolver's `isMoreSpecific`).
+        let mut inference = super::infer::Inference::new(self.session);
+        let free = inference.fresh(&b.candidate.function.type_params);
         let mut all = true;
         let mut strict = false;
         for (ta, tb) in a_types.iter().zip(&b_types) {
-            let forward = self.session.is_subtype(ta, tb)?;
-            if !forward {
+            let tb_free = substitute(tb, &free);
+            if !inference.add_subtype(ta, &tb_free)? {
                 all = false;
                 break;
             }
@@ -1321,6 +1377,7 @@ impl<'s, 'a> Checker<'s, 'a> {
             return_type,
             type_args,
             receiver,
+            ..
         } = chosen;
         let _ = receiver;
         // Integer literals and deferred arguments first, then lambdas, after fixing the variables
@@ -1340,6 +1397,13 @@ impl<'s, 'a> Checker<'s, 'a> {
                 match &args[index].value {
                     PreValue::Checked(value) => checked[index] = Some(value.clone()),
                     PreValue::Integer(value) | PreValue::Generic(value, _) => {
+                        // The variables of the parameter's type that the call already constrains
+                        // (by other arguments or the expected type) are fixed first.
+                        let mut variables = Vec::new();
+                        inference.variables_in(&inference.apply(&target), &mut variables);
+                        for variable in variables {
+                            inference.fix_if_constrained(variable)?;
+                        }
                         let target = inference.apply(&target);
                         let expected =
                             (!inference.mentions_unfixed(&target)).then_some(target.clone());
@@ -1379,6 +1443,17 @@ impl<'s, 'a> Checker<'s, 'a> {
                                 && let Some((receiver, inputs, _)) =
                                     function_type_parts(function_type)
                             {
+                                // Parameter types written in the lambda bound the expected ones:
+                                // `(T) -> R` fits `(P) -> R` when `P` is a subtype of `T`.
+                                for (parameter, input) in lambda.parameters.iter().zip(&inputs) {
+                                    if let ast::LambdaParameter::Name {
+                                        ty: Some(written), ..
+                                    } = parameter
+                                    {
+                                        let written = self.written_type(written);
+                                        inference.add_subtype(input, &written)?;
+                                    }
+                                }
                                 let mut variables = Vec::new();
                                 for input in receiver.iter().chain(inputs.iter()) {
                                     inference.variables_in(input, &mut variables);
@@ -1657,17 +1732,25 @@ fn integer_fits(target: &Type) -> bool {
 }
 
 /// Maps arguments to parameters: positional ones in order (a `vararg` takes all that follow),
-/// named ones by name, the trailing lambda to the last parameter, the rest to their defaults.
+/// named ones by name (a named argument in its own position lets positional ones follow), the
+/// trailing lambda to the last parameter, and the rest to their defaults.
 fn map_arguments(params: &[ValueParam], args: &[PreArg<'_>], java: bool) -> Option<Vec<Mapped>> {
     let mut mapping: Vec<Option<Mapped>> = vec![None; params.len()];
     let mut position = 0;
-    let mut named_seen = false;
+    let mut out_of_place = false;
     for (index, arg) in args.iter().enumerate() {
+        if arg.trailing {
+            let last = params.len().checked_sub(1)?;
+            if mapping[last].is_some() {
+                return None;
+            }
+            mapping[last] = Some(Mapped::Single(index));
+            continue;
+        }
         if let Some(name) = &arg.name {
             if java {
                 return None;
             }
-            named_seen = true;
             let param = params.iter().position(|p| &p.name == name)?;
             if mapping[param].is_some() {
                 return None;
@@ -1677,26 +1760,15 @@ fn map_arguments(params: &[ValueParam], args: &[PreArg<'_>], java: bool) -> Opti
             } else {
                 Mapped::Single(index)
             });
+            if param == position && !out_of_place {
+                position += 1;
+            } else {
+                out_of_place = true;
+            }
             continue;
         }
-        let trailing_lambda =
-            index + 1 == args.len() && matches!(arg.value, PreValue::Lambda(..)) && !named_seen;
-        if named_seen && !trailing_lambda {
+        if out_of_place {
             return None;
-        }
-        // A trailing lambda goes to the last parameter when the positional ones are done.
-        if trailing_lambda
-            && position < params.len()
-            && position + 1 < params.len()
-            && !matches!(&mapping[position], Some(Mapped::Vararg(_)))
-            && params[position].vararg_element.is_none()
-        {
-            let last = params.len() - 1;
-            if mapping[last].is_none() {
-                // Parameters between take their defaults.
-                mapping[last] = Some(Mapped::Single(index));
-                continue;
-            }
         }
         while position < params.len()
             && mapping[position].is_some()
@@ -1707,20 +1779,12 @@ fn map_arguments(params: &[ValueParam], args: &[PreArg<'_>], java: bool) -> Opti
         if position >= params.len() {
             return None;
         }
-        if params[position].vararg_element.is_some()
-            && !(trailing_lambda && position + 1 < params.len())
-        {
+        if params[position].vararg_element.is_some() {
             match &mut mapping[position] {
                 Some(Mapped::Vararg(indices)) => indices.push(index),
                 slot => *slot = Some(Mapped::Vararg(vec![index])),
             }
             continue;
-        }
-        if trailing_lambda && params[position].vararg_element.is_some() {
-            position += 1;
-        }
-        if position >= params.len() {
-            return None;
         }
         mapping[position] = Some(Mapped::Single(index));
         position += 1;

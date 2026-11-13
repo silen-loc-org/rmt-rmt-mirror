@@ -88,6 +88,12 @@ pub fn hierarchy(session: &Session<'_>, ty: &Type) -> Result<Vec<(ClassId, Subst
                     queue.push_back(substitute(supertype, &map));
                 }
                 out.push((id.clone(), map));
+                // A Kotlin class mapped to a Java class also shows the Java class's members
+                // (JvmMappedScope): `Throwable.getLocalizedMessage()`, `String.codePoints()`.
+                if let Some(java) = crate::types::kotlin_to_java(id) {
+                    let java_id = crate::session::class_id_of_internal_name(java);
+                    queue.push_back(Type::class(java_id, args.clone()));
+                }
             }
             Type::Param { id, .. } => {
                 for bound in session.type_param(*id).bounds.clone() {
@@ -112,7 +118,7 @@ pub fn member_functions<'a>(
     name: &str,
 ) -> Result<Vec<Member<FunctionSymbol<'a>>>, String> {
     let mut found: Vec<Member<FunctionSymbol<'a>>> = Vec::new();
-    let mut signatures: HashSet<String> = HashSet::new();
+    let mut signatures: HashMap<String, usize> = HashMap::new();
     for (id, map) in hierarchy(session, ty)? {
         let Some(class) = session.class(&id)? else {
             continue;
@@ -123,11 +129,44 @@ pub fn member_functions<'a>(
             .filter(|f| f.name == name && !f.flags.is_static)
         {
             let key = signature_key(session, function, &map);
-            if signatures.insert(key) {
-                found.push(Member {
-                    symbol: Rc::clone(function),
-                    substitution: map.clone(),
-                });
+            match signatures.get(&key) {
+                None => {
+                    signatures.insert(key, found.len());
+                    found.push(Member {
+                        symbol: Rc::clone(function),
+                        substitution: map.clone(),
+                    });
+                }
+                Some(&index) => {
+                    // An override inherits the default values of what it overrides.
+                    let nearest = &found[index].symbol;
+                    let inherits = nearest
+                        .params
+                        .iter()
+                        .zip(&function.params)
+                        .any(|(mine, theirs)| !mine.has_default && theirs.has_default);
+                    if inherits {
+                        let mut params = nearest.params.clone();
+                        for (mine, theirs) in params.iter_mut().zip(&function.params) {
+                            mine.has_default |= theirs.has_default;
+                        }
+                        found[index].symbol = Rc::new(FunctionSymbol {
+                            name: nearest.name.clone(),
+                            owner: nearest.owner.clone(),
+                            type_params: nearest.type_params.clone(),
+                            receiver: nearest.receiver.clone(),
+                            params,
+                            return_type: nearest.return_type.clone(),
+                            visibility: nearest.visibility,
+                            modality: nearest.modality,
+                            flags: nearest.flags.clone(),
+                            jvm_name: nearest.jvm_name.clone(),
+                            jvm_descriptor: nearest.jvm_descriptor.clone(),
+                            origin: nearest.origin,
+                            declaration: nearest.declaration,
+                        });
+                    }
+                }
             }
         }
     }

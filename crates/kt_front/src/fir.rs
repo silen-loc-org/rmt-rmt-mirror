@@ -390,6 +390,44 @@ pub enum Statement<'a> {
 }
 
 impl Expr<'_> {
+    /// The line the expression starts on.
+    pub fn line(&self) -> u32 {
+        match self {
+            Expr::Const { line, .. }
+            | Expr::Template { line, .. }
+            | Expr::GetLocal { line, .. }
+            | Expr::SetLocal { line, .. }
+            | Expr::This { line, .. }
+            | Expr::Super { line, .. }
+            | Expr::Object { line, .. }
+            | Expr::EnumEntry { line, .. }
+            | Expr::Call { line, .. }
+            | Expr::New { line, .. }
+            | Expr::GetProperty { line, .. }
+            | Expr::SetProperty { line, .. }
+            | Expr::TypeOp { line, .. }
+            | Expr::NotNull { line, .. }
+            | Expr::Elvis { line, .. }
+            | Expr::Equality { line, .. }
+            | Expr::Comparison { line, .. }
+            | Expr::And { line, .. }
+            | Expr::Or { line, .. }
+            | Expr::If { line, .. }
+            | Expr::When { line, .. }
+            | Expr::Try { line, .. }
+            | Expr::Throw { line, .. }
+            | Expr::Return { line, .. }
+            | Expr::Break { line, .. }
+            | Expr::Continue { line, .. }
+            | Expr::Block { line, .. }
+            | Expr::CallableReference { line, .. }
+            | Expr::ClassLiteral { line, .. }
+            | Expr::AnonymousObject { line, .. }
+            | Expr::IncDec { line, .. } => *line,
+            Expr::Lambda(lambda) => lambda.line,
+        }
+    }
+
     /// The type of the expression.
     pub fn ty(&self) -> Type {
         match self {

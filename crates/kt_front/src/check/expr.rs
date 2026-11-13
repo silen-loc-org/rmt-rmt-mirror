@@ -59,6 +59,26 @@ impl<'s, 'a> Checker<'s, 'a> {
         }
     }
 
+    /// A read of a stable value with the type a smart cast narrowed it to.
+    fn with_smart_cast(&self, read: Expr<'a>) -> Expr<'a> {
+        let Some(key) = flow_key(&read) else {
+            return read;
+        };
+        match self.narrowed(&key) {
+            Some(narrowed) if narrowed != read.ty() => {
+                let line = read.line();
+                Expr::TypeOp {
+                    operator: TypeOperator::SmartCast,
+                    operand: Box::new(read),
+                    target: narrowed.clone(),
+                    ty: narrowed,
+                    line,
+                }
+            }
+            _ => read,
+        }
+    }
+
     fn lookup_local(&self, name: &str) -> Option<LocalId> {
         self.scopes
             .iter()
@@ -757,14 +777,15 @@ impl<'s, 'a> Checker<'s, 'a> {
         {
             let declared = self.property_type(&member.symbol)?;
             let ty = substitute(&declared, &member.substitution);
-            return Ok(Some(Expr::GetProperty {
+            let read = Expr::GetProperty {
                 property: PropertyTarget::Property(member.symbol),
                 dispatch: Some(Box::new(value)),
                 extension: None,
                 safe,
                 ty: if safe { ty.with_nullable(true) } else { ty },
                 line,
-            }));
+            };
+            return Ok(Some(self.with_smart_cast(read)));
         }
         if let Some((getter, setter)) = lookup::java_accessor(self.session, &ty, name)? {
             let ty = substitute(&getter.symbol.return_type, &getter.substitution);
@@ -1223,6 +1244,17 @@ impl<'s, 'a> Checker<'s, 'a> {
         line: u32,
     ) -> Result<Expr<'a>, String> {
         let nested = class.nested(name);
+        // A nested object called as a function: its `invoke` operator.
+        if let Some(symbol) = self.session.class(&nested)?
+            && matches!(symbol.kind, ClassKind::Object | ClassKind::Companion)
+        {
+            let value = Expr::Object {
+                class: nested.clone(),
+                ty: Type::simple(nested.clone()),
+                line,
+            };
+            return self.resolve_invoke(value, arguments, trailing, expected, line);
+        }
         if let Some(symbol) = self.session.class(&nested)?
             && !matches!(symbol.kind, ClassKind::Object | ClassKind::Companion)
         {
@@ -1697,10 +1729,12 @@ impl<'s, 'a> Checker<'s, 'a> {
     ) -> Result<Expr<'a>, String> {
         let condition = self.expr(condition, Some(&Type::boolean()))?;
         let (on_true, on_false) = self.condition_info(&condition);
-        self.flow.push(on_true);
+        let then_start = self.errors.len();
+        self.flow.push(on_true.clone());
         let then_checked = self.branch(then, expected);
         self.flow.pop();
         let then_checked = then_checked?;
+        let else_start = self.errors.len();
         self.flow.push(on_false.clone());
         let otherwise_checked = otherwise.map(|otherwise| self.branch(otherwise, expected));
         self.flow.pop();
@@ -1711,12 +1745,18 @@ impl<'s, 'a> Checker<'s, 'a> {
             (Some(other), Some(other_ast)) if expected.is_none() => {
                 if self.is_unconstrained(&then_checked) && !self.is_unconstrained(other) {
                     let wanted = other.ty();
-                    let rechecked = self.branch(then, Some(&wanted))?;
-                    (rechecked, otherwise_checked)
+                    self.errors.drain(then_start..else_start);
+                    self.flow.push(on_true);
+                    let rechecked = self.branch(then, Some(&wanted));
+                    self.flow.pop();
+                    (rechecked?, otherwise_checked)
                 } else if self.is_unconstrained(other) && !self.is_unconstrained(&then_checked) {
                     let wanted = then_checked.ty();
-                    let rechecked = self.branch(other_ast, Some(&wanted))?;
-                    (then_checked, Some(rechecked))
+                    self.errors.truncate(else_start);
+                    self.flow.push(on_false.clone());
+                    let rechecked = self.branch(other_ast, Some(&wanted));
+                    self.flow.pop();
+                    (then_checked, Some(rechecked?))
                 } else {
                     (then_checked, otherwise_checked)
                 }
@@ -2775,46 +2815,127 @@ impl<'s, 'a> Checker<'s, 'a> {
         line: u32,
     ) -> Result<Expr<'a>, String> {
         let expected_parts = expected.and_then(function_type_parts);
-        let (bound, receiver_type) = match receiver {
+        let mut class_qualifier = None;
+        let (mut bound, receiver_type) = match receiver {
             None => (None, None),
             Some(receiver) => match self.qualifier(receiver)? {
                 Qualifier::Value(value) => {
                     let ty = value.ty();
                     (Some(Box::new(value)), Some(ty))
                 }
-                Qualifier::Class(id) => (None, Some(Type::simple(id))),
+                Qualifier::Class(id) => {
+                    let ty = match self.session.class(&id)? {
+                        Some(class) => Type::class(
+                            id.clone(),
+                            class.type_params.iter().map(|_| TypeArg::Star).collect(),
+                        ),
+                        None => Type::simple(id.clone()),
+                    };
+                    class_qualifier = Some(id);
+                    (None, Some(ty))
+                }
                 Qualifier::Package(_) => (None, None),
             },
         };
-        // Candidates: members of the receiver type, top-level functions, constructors.
-        let mut functions: Vec<Rc<FunctionSymbol<'a>>> = Vec::new();
+        // Candidates, each with whether it takes the receiver as a parameter: members of the
+        // receiver type, Java statics of a class, extensions on the receiver (the most specific
+        // receiver first), members of a class's companion, or top-level functions and constructors.
+        let mut candidates: Vec<(Rc<FunctionSymbol<'a>>, bool)> = Vec::new();
         if let Some(ty) = &receiver_type {
-            functions.extend(
-                lookup::member_functions(self.session, ty, name)?
-                    .into_iter()
-                    .map(|m| m.symbol),
-            );
-            if functions.is_empty() {
+            let unbound = bound.is_none();
+            for member in lookup::member_functions(self.session, ty, name)? {
+                if member.symbol.receiver.is_none() {
+                    candidates.push((member.symbol, unbound));
+                }
+            }
+            if let Some(class) = &class_qualifier {
+                for function in lookup::static_functions(self.session, class, name)? {
+                    candidates.push((function, false));
+                }
+            }
+            if candidates.is_empty() {
+                let mut extensions: Vec<Rc<FunctionSymbol<'a>>> = Vec::new();
+                for scope in self.scopes.iter().rev() {
+                    if let Some(found) = scope.functions.get(name) {
+                        extensions.extend(found.iter().filter(|f| f.receiver.is_some()).cloned());
+                    }
+                }
                 for kind in lookup::IMPORT_KINDS.iter().rev() {
                     let found =
                         lookup::importing_scope_callables(self.session, self.file, *kind, name)?;
-                    functions.extend(found.functions.into_iter().filter(|f| f.receiver.is_some()));
+                    extensions.extend(found.functions.into_iter().filter(|f| f.receiver.is_some()));
+                }
+                let mut accepted = Vec::new();
+                for function in extensions {
+                    let mut inference = super::infer::Inference::new(self.session);
+                    let map = inference.fresh(&function.type_params);
+                    let receiver =
+                        substitute(function.receiver.as_ref().expect("an extension"), &map);
+                    if inference.add_subtype(ty, &receiver)? {
+                        accepted.push(function);
+                    }
+                }
+                // The most specific receiver first: `String::trim` before `CharSequence::trim`.
+                let mut ordered: Vec<Rc<FunctionSymbol<'a>>> = Vec::new();
+                for function in accepted {
+                    let receiver = function.receiver.clone().expect("an extension");
+                    let position = ordered.iter().position(|other| {
+                        let other_receiver = other.receiver.clone().expect("an extension");
+                        self.session
+                            .is_subtype(&receiver, &other_receiver)
+                            .unwrap_or(false)
+                            && !self
+                                .session
+                                .is_subtype(&other_receiver, &receiver)
+                                .unwrap_or(false)
+                    });
+                    match position {
+                        Some(index) => ordered.insert(index, function),
+                        None => ordered.push(function),
+                    }
+                }
+                candidates.extend(ordered.into_iter().map(|f| (f, unbound)));
+            }
+            if candidates.is_empty()
+                && let Some(class) = &class_qualifier
+                && let Some(symbol) = self.session.class(class)?
+                && let Some(companion) = symbol.companion.clone()
+            {
+                let companion_type = Type::simple(companion.clone());
+                for member in lookup::member_functions(self.session, &companion_type, name)? {
+                    candidates.push((member.symbol, false));
+                }
+                if !candidates.is_empty() {
+                    bound = Some(Box::new(Expr::Object {
+                        class: companion.clone(),
+                        ty: companion_type,
+                        line,
+                    }));
                 }
             }
-            if functions.is_empty()
+            if candidates.is_empty()
                 && let Some(member) = lookup::member_properties(self.session, ty, name)?
                     .into_iter()
                     .next()
             {
+                let property_type = self.property_type(&member.symbol)?;
                 let ty = Type::class(
-                    ClassId::new("kotlin.reflect", "KProperty1"),
-                    vec![
-                        TypeArg::Type(
-                            Variance::Invariant,
-                            receiver_type.clone().unwrap_or(Type::Error),
-                        ),
-                        TypeArg::Type(Variance::Out, member.symbol.ty.clone()),
-                    ],
+                    ClassId::new(
+                        "kotlin.reflect",
+                        if bound.is_some() {
+                            "KProperty0"
+                        } else {
+                            "KProperty1"
+                        },
+                    ),
+                    if bound.is_some() {
+                        vec![TypeArg::Type(Variance::Out, property_type)]
+                    } else {
+                        vec![
+                            TypeArg::Type(Variance::Invariant, ty.clone()),
+                            TypeArg::Type(Variance::Out, property_type),
+                        ]
+                    },
                 );
                 return Ok(Expr::CallableReference {
                     target: crate::fir::CallableTarget::Property(member.symbol),
@@ -2826,31 +2947,65 @@ impl<'s, 'a> Checker<'s, 'a> {
         } else {
             for scope in self.scopes.iter().rev() {
                 if let Some(found) = scope.functions.get(name) {
-                    functions.extend(found.iter().cloned());
+                    candidates.extend(found.iter().map(|f| (Rc::clone(f), f.receiver.is_some())));
+                }
+            }
+            // `::member` inside a class refers to a member of an implicit receiver, bound to it.
+            if candidates.is_empty() {
+                for (_, receiver) in self.implicit_receivers() {
+                    let members = lookup::member_functions(self.session, &receiver.ty, name)?;
+                    if !members.is_empty() {
+                        bound = Some(Box::new(self.receiver_expr(&receiver, line)));
+                        candidates.extend(members.into_iter().map(|m| (m.symbol, false)));
+                        break;
+                    }
                 }
             }
             for kind in lookup::IMPORT_KINDS.iter().rev() {
-                if !functions.is_empty() {
+                if !candidates.is_empty() {
                     break;
                 }
                 let found =
                     lookup::importing_scope_callables(self.session, self.file, *kind, name)?;
-                functions.extend(found.functions);
+                candidates.extend(found.functions.into_iter().map(|f| {
+                    let extension = f.receiver.is_some();
+                    (f, extension)
+                }));
             }
-            if functions.is_empty()
+            if candidates.is_empty()
                 && let Some(Qualifier::Class(id)) = self.qualifier_of_name(name)?
                 && let Some(class) = self.session.class(&id)?
             {
-                let constructor = class.constructors.first().cloned();
+                let class_type = Type::class(
+                    id.clone(),
+                    class
+                        .type_params
+                        .iter()
+                        .map(|p| {
+                            TypeArg::Type(
+                                Variance::Invariant,
+                                Type::Param {
+                                    id: *p,
+                                    nullable: false,
+                                },
+                            )
+                        })
+                        .collect(),
+                );
+                let wanted = expected_parts.as_ref().map(|(_, params, _)| params.len());
+                let constructor = class
+                    .constructors
+                    .iter()
+                    .find(|c| wanted.is_none_or(|w| c.params.len() == w))
+                    .cloned();
                 if let Some(constructor) = constructor {
-                    let params: Vec<Type> =
-                        constructor.params.iter().map(|p| p.ty.clone()).collect();
-                    let mut args: Vec<TypeArg> = params
-                        .into_iter()
-                        .map(|p| TypeArg::Type(Variance::Invariant, p))
+                    let mut args: Vec<TypeArg> = constructor
+                        .params
+                        .iter()
+                        .map(|p| TypeArg::Type(Variance::Invariant, p.ty.clone()))
                         .collect();
                     let arity = args.len();
-                    args.push(TypeArg::Type(Variance::Invariant, Type::simple(id)));
+                    args.push(TypeArg::Type(Variance::Invariant, class_type));
                     let ty = Type::class(
                         ClassId::new("kotlin.reflect", format!("KFunction{arity}")),
                         args,
@@ -2866,43 +3021,33 @@ impl<'s, 'a> Checker<'s, 'a> {
         }
         let chosen = match &expected_parts {
             Some((expected_receiver, params, _)) => {
-                // The arity of a reference: its parameters, plus the receiver when it is not bound.
                 let wanted = params.len() + usize::from(expected_receiver.is_some());
-                let unbound = receiver_type.is_some() && bound.is_none();
-                functions
+                candidates
                     .iter()
-                    .find(|f| {
-                        f.params.len()
-                            + usize::from(
-                                unbound
-                                    || (f.receiver.is_some()
-                                        && bound.is_none()
-                                        && receiver_type.is_none()),
-                            )
-                            == wanted
+                    .find(|(f, takes_receiver)| {
+                        f.params.len() + usize::from(*takes_receiver) == wanted
                     })
-                    .or_else(|| functions.first())
+                    .or_else(|| candidates.first())
                     .cloned()
             }
-            None => functions.first().cloned(),
+            None => candidates.first().cloned(),
         };
-        let Some(function) = chosen else {
+        let Some((function, takes_receiver)) = chosen else {
             self.error(line, format!("unresolved callable reference `{name}`"));
             return Ok(Checker::error_expr(line));
         };
         // The reference's type is the referenced function's own signature, as a `KFunctionN`; the
-        // receiver's type arguments are substituted, and an unbound receiver comes first.
+        // receiver's type arguments are substituted, and a receiver that is not bound comes first.
         let substitution = match &receiver_type {
-            Some(ty) => self.member_substitution(ty, &function)?,
-            None => HashMap::new(),
+            Some(ty) if function.receiver.is_none() => self.member_substitution(ty, &function)?,
+            _ => HashMap::new(),
         };
         let return_type = substitute(&self.function_return_type(&function)?, &substitution);
         let mut params: Vec<Type> = Vec::new();
-        if bound.is_none() {
-            if let Some(receiver) = &function.receiver {
-                params.push(substitute(receiver, &substitution));
-            } else if let Some(ty) = &receiver_type {
-                params.push(ty.clone());
+        if takes_receiver {
+            match &function.receiver {
+                Some(receiver) => params.push(substitute(receiver, &substitution)),
+                None => params.push(receiver_type.clone().unwrap_or(Type::Error)),
             }
         }
         params.extend(
@@ -2941,7 +3086,41 @@ pub fn flow_key(expr: &Expr<'_>) -> Option<FlowKey> {
             operand,
             ..
         } => flow_key(operand),
+        Expr::GetProperty {
+            property: PropertyTarget::Property(property),
+            dispatch,
+            extension: None,
+            safe: false,
+            ..
+        } if is_stable(property) => {
+            let receiver = match dispatch {
+                Some(dispatch) => flow_key(dispatch)?,
+                None => FlowKey::This(ThisTarget::Receiver(0)),
+            };
+            Some(FlowKey::Member(
+                Box::new(receiver),
+                Rc::as_ptr(property) as usize,
+            ))
+        }
         _ => None,
+    }
+}
+
+/// Whether smart casts apply to a property: a `val` that is final, with the default getter and no
+/// delegate, declared in the sources (FIR's stability rules for the same module).
+fn is_stable(property: &crate::symbols::PropertySymbol<'_>) -> bool {
+    if property.is_var || property.modality != crate::symbols::Modality::Final {
+        return false;
+    }
+    if property.constructor_parameter.is_some() {
+        return true;
+    }
+    match property.declaration {
+        Some(declaration) => {
+            declaration.delegate.is_none()
+                && declaration.getter.as_ref().is_none_or(|g| g.body.is_none())
+        }
+        None => false,
     }
 }
 
