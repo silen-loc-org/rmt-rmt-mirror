@@ -15,6 +15,10 @@ const FIELD_FUNCTION_RETURN_TYPE: u32 = 3;
 const FIELD_FUNCTION_VALUE_PARAMETER: u32 = 6;
 const FIELD_VALUE_PARAMETER_NAME: u32 = 2;
 const FIELD_VALUE_PARAMETER_TYPE: u32 = 3;
+const FIELD_VALUE_PARAMETER_VARARG_ELEMENT_TYPE: u32 = 4;
+const FIELD_ARGUMENT_PROJECTION: u32 = 1;
+/// The `out` projection of the element type of a `vararg` parameter, which is `Array<out T>`.
+const PROJECTION_OUT: i32 = 1;
 const FIELD_TYPE_CLASS_NAME: u32 = 6;
 pub(crate) const FIELD_TYPE_ARGUMENT: u32 = 2;
 pub(crate) const FIELD_ARGUMENT_TYPE: u32 = 2;
@@ -103,6 +107,8 @@ pub struct ValueParameter {
     pub declares_default: bool,
     /// The typealias that the parameter's type is written as, if any.
     pub alias: Option<String>,
+    /// The JVM internal name of the element class of a `vararg` parameter, such as `kotlin/String`.
+    pub vararg_element: Option<String>,
 }
 
 /// A top-level typealias of a file facade: its name and the JVM internal name of the class it stands
@@ -224,6 +230,9 @@ pub fn encode_file_facade(
                         argument_type
                             .int32(FIELD_TYPE_CLASS_NAME, strings.class_name_index(argument));
                         let mut type_argument = Message::new();
+                        if parameter.vararg_element.is_some() {
+                            type_argument.int32(FIELD_ARGUMENT_PROJECTION, PROJECTION_OUT);
+                        }
                         type_argument.message(FIELD_ARGUMENT_TYPE, argument_type);
                         parameter_type.message(FIELD_TYPE_ARGUMENT, type_argument);
                     }
@@ -237,6 +246,11 @@ pub fn encode_file_facade(
                 }
             }
             value.message(FIELD_VALUE_PARAMETER_TYPE, parameter_type);
+            if let Some(element) = &parameter.vararg_element {
+                let mut element_type = Message::new();
+                element_type.int32(FIELD_TYPE_CLASS_NAME, strings.class_name_index(element));
+                value.message(FIELD_VALUE_PARAMETER_VARARG_ELEMENT_TYPE, element_type);
+            }
             parameters.push(value);
         }
         let jvm_signature = function

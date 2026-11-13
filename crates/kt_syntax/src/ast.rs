@@ -108,6 +108,8 @@ pub struct Parameter {
     pub type_name: String,
     /// The typealias that the declared type names, if any. `type_name` is then its target.
     pub alias: Option<String>,
+    /// Declared `vararg`: the parameter is an array of the declared type, which is `String` here.
+    pub vararg: bool,
     /// A `val` parameter of a primary constructor, which is also a property.
     pub property: bool,
     /// The literal after `=` that the parameter takes when a call leaves it out.

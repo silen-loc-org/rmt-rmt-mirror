@@ -74,6 +74,7 @@ const STRING_DESCRIPTOR: &str = "Ljava/lang/String;";
 /// The descriptor of the constructor of an enum class: the name and the ordinal, which `Enum` takes.
 const ENUM_CONSTRUCTOR_DESCRIPTOR: &str = "(Ljava/lang/String;I)V";
 const ACC_ENUM: u16 = 0x4000;
+const ACC_VARARGS: u16 = 0x0080;
 const FUNCTION0_CLASS: &str = "kotlin/jvm/functions/Function0";
 const FUNCTION0_DESCRIPTOR: &str = "Lkotlin/jvm/functions/Function0;";
 const FUNCTION0_SIGNATURE: &str = "Lkotlin/jvm/functions/Function0<Lkotlin/Unit;>;";
@@ -177,6 +178,8 @@ enum Ty {
     IntList,
     /// The `Object[]` that a `vararg` parameter of a generic library function takes.
     ObjectArray,
+    /// The `String[]` that a `vararg` parameter of `String` takes, which is `Array<out String>`.
+    StringArray,
 }
 
 impl Ty {
@@ -210,6 +213,7 @@ impl Ty {
             Ty::StringList => LIST_DESCRIPTOR,
             Ty::IntList => LIST_DESCRIPTOR,
             Ty::ObjectArray => "[Ljava/lang/Object;",
+            Ty::StringArray => "[Ljava/lang/String;",
             Ty::Generic(_) | Ty::Erased => OBJECT_DESCRIPTOR,
             Ty::Class(class) => &class.descriptor,
         }
@@ -225,6 +229,7 @@ impl Ty {
             Ty::StringList => LIST_CLASS,
             Ty::IntList => LIST_CLASS,
             Ty::ObjectArray => "[Ljava/lang/Object;",
+            Ty::StringArray => "[Ljava/lang/String;",
             Ty::Generic(_) | Ty::Erased => OBJECT_CLASS,
             Ty::Class(class) => &class.name,
             _ => unreachable!("only references are stored as a reference class"),
@@ -244,7 +249,7 @@ impl Ty {
             Ty::Function1Int => "kotlin/Function1",
             Ty::StringList => "kotlin/collections/List",
             Ty::IntList => "kotlin/collections/List",
-            Ty::ObjectArray => "kotlin/Array",
+            Ty::ObjectArray | Ty::StringArray => "kotlin/Array",
             Ty::Generic(_) | Ty::Erased => "kotlin/Any",
             Ty::Class(class) => &class.name,
         }
@@ -265,6 +270,7 @@ impl Ty {
             Ty::Function1Int => VerificationType::Object(FUNCTION1_CLASS.to_owned()),
             Ty::StringList => VerificationType::Object(LIST_CLASS.to_owned()),
             Ty::IntList => VerificationType::Object(LIST_CLASS.to_owned()),
+            Ty::StringArray => VerificationType::Object("[Ljava/lang/String;".to_owned()),
             Ty::ObjectArray => VerificationType::Object("[Ljava/lang/Object;".to_owned()),
             Ty::Generic(_) | Ty::Erased => VerificationType::Object(OBJECT_CLASS.to_owned()),
             Ty::Class(class) => VerificationType::Object(class.name.clone()),
@@ -1059,6 +1065,9 @@ fn check_member(
             "private or internal member functions",
         ));
     }
+    if function.parameters.iter().any(|parameter| parameter.vararg) {
+        return Err(unsupported(function.line, "vararg member functions"));
+    }
     if function.abstract_member && !(class.interface || class.abstract_class) {
         return Err(unsupported(
             function.line,
@@ -1345,13 +1354,14 @@ fn lower_constructor(
             | Ty::Function1Int
             | Ty::StringList
             | Ty::IntList
+            | Ty::StringArray
             | Ty::Class(_) => method.parameter_annotation(index, NOT_NULL_ANNOTATION),
             Ty::NullableString => method.parameter_annotation(index, NULLABLE_ANNOTATION),
             _ => {}
         }
     }
     for (index, (name, ty)) in parameters.iter().enumerate() {
-        if matches!(ty, Ty::String | Ty::Class(_)) {
+        if matches!(ty, Ty::String | Ty::StringArray | Ty::Class(_)) {
             let slot = u8::try_from(index + 1).expect("too many parameters");
             method.load_reference(slot);
             method.ldc_string(name);
@@ -1825,6 +1835,7 @@ fn data_metadata(class_signature: &ClassSignature) -> Vec<FunctionSignature> {
             .iter()
             .map(|property| ValueParameter {
                 alias: None,
+                vararg_element: None,
                 name: property.name.clone(),
                 class_name: property.ty.metadata_class().to_owned(),
                 nullable: property.ty.is_nullable(),
@@ -1848,6 +1859,7 @@ fn data_metadata(class_signature: &ClassSignature) -> Vec<FunctionSignature> {
         name: "equals".to_owned(),
         parameters: vec![ValueParameter {
             alias: None,
+            vararg_element: None,
             name: "other".to_owned(),
             class_name: "kotlin/Any".to_owned(),
             nullable: true,
@@ -1937,6 +1949,7 @@ fn lower_abstract_member(writer: &mut ClassWriter, signature: &Signature) {
             | Ty::Function1Int
             | Ty::StringList
             | Ty::IntList
+            | Ty::StringArray
             | Ty::Class(_) => method.parameter_annotation(index, NOT_NULL_ANNOTATION),
             Ty::NullableString => method.parameter_annotation(index, NULLABLE_ANNOTATION),
             _ => {}
@@ -2229,13 +2242,14 @@ fn lower_member(
             | Ty::Function1Int
             | Ty::StringList
             | Ty::IntList
+            | Ty::StringArray
             | Ty::Class(_) => method.parameter_annotation(index, NOT_NULL_ANNOTATION),
             Ty::NullableString => method.parameter_annotation(index, NULLABLE_ANNOTATION),
             _ => {}
         }
     }
     for (index, (name, ty)) in parameters.iter().enumerate() {
-        if matches!(ty, Ty::String | Ty::Class(_)) {
+        if matches!(ty, Ty::String | Ty::StringArray | Ty::Class(_)) {
             let slot = u8::try_from(index + 1).expect("too many parameters");
             method.load_reference(slot);
             method.ldc_string(name);
@@ -2381,6 +2395,24 @@ fn signature_of(
         }
         parameters.push(ty);
     }
+    if let Some(index) = function
+        .parameters
+        .iter()
+        .position(|parameter| parameter.vararg)
+    {
+        if index + 1 != function.parameters.len() {
+            return Err(unsupported(
+                function.line,
+                "a vararg parameter that is not the last",
+            ));
+        }
+        if !type_params.is_empty() || function.inline || function.name == "main" {
+            return Err(unsupported(
+                function.line,
+                "a vararg parameter in this function",
+            ));
+        }
+    }
     Ok(Signature {
         name: function.name.clone(),
         type_parameters: type_params.clone(),
@@ -2475,12 +2507,17 @@ fn parameter_type(
             parameter.line,
             format!("parameter type `{}`", parameter.type_name),
         )),
+        Some(Ty::String) if parameter.vararg => Ok(Ty::StringArray),
+        Some(_) if parameter.vararg => Err(unsupported(
+            parameter.line,
+            "vararg of a type other than String",
+        )),
         Some(ty) => Ok(ty),
     }
 }
 
 fn metadata_signature(signature: &Signature) -> FunctionSignature {
-    let jvm_descriptor = (!signature.type_parameters.is_empty())
+    let jvm_descriptor = (!signature.type_parameters.is_empty() || is_vararg(signature))
         .then(|| function_descriptor(&signature.parameters, signature.return_type));
     FunctionSignature {
         return_alias: signature.return_alias.clone(),
@@ -2533,6 +2570,7 @@ fn type_parameter_of(signature: &Signature, ty: Ty) -> Option<String> {
 /// The type arguments that the metadata writes for a type: `kotlin/Unit` for `() -> Unit`.
 fn type_arguments_of(ty: Ty) -> Vec<String> {
     match ty {
+        Ty::StringArray => vec!["kotlin/String".to_owned()],
         Ty::Function0 => vec![UNIT_CLASS.to_owned()],
         Ty::Function1Int => vec!["kotlin/Int".to_owned(), "kotlin/Int".to_owned()],
         Ty::StringList => vec!["kotlin/String".to_owned()],
@@ -2555,6 +2593,7 @@ fn value_parameters(signature: &Signature) -> Vec<ValueParameter> {
             arguments: type_arguments_of(*ty),
             declares_default: signature.defaults.get(index).is_some_and(Option::is_some),
             alias: signature.parameter_aliases.get(index).cloned().flatten(),
+            vararg_element: (*ty == Ty::StringArray).then(|| "kotlin/String".to_owned()),
         })
         .collect()
 }
@@ -2691,6 +2730,12 @@ fn parameters_of(signature: &Signature) -> Vec<(String, Ty)> {
 fn check_defaults(function: &Function, signature: &Signature) -> Result<(), CodegenError> {
     if signature.defaults.iter().all(Option::is_none) {
         return Ok(());
+    }
+    if is_vararg(signature) {
+        return Err(unsupported(
+            function.line,
+            "default values with a vararg parameter",
+        ));
     }
     if function.name == "main" {
         return Err(unsupported(function.line, "default values in main"));
@@ -2978,9 +3023,12 @@ fn check_println(
             | Ty::Class(_)
             | Ty::Generic(_)
             | Ty::Erased => Ok(()),
-            Ty::Unit | Ty::CharSequence | Ty::Function0 | Ty::Function1Int | Ty::ObjectArray => {
-                Err(unsupported(line, "printing a value of this type"))
-            }
+            Ty::Unit
+            | Ty::CharSequence
+            | Ty::Function0
+            | Ty::Function1Int
+            | Ty::ObjectArray
+            | Ty::StringArray => Err(unsupported(line, "printing a value of this type")),
         },
         _ => Err(unsupported(line, "println with other than one argument")),
     }
@@ -3362,6 +3410,10 @@ fn check_value(
             if let Some((_, callee)) =
                 resolve_function(context, scope.file, &call.callee, call.line)?
             {
+                if is_vararg(callee) {
+                    check_vararg_call(context, scope, callee, call)?;
+                    return Ok(callee.return_type);
+                }
                 omitted_mask(callee, &call.callee, call.args.len(), call.line)?;
                 let mut arguments = Vec::with_capacity(call.args.len());
                 for arg in &call.args {
@@ -3894,7 +3946,8 @@ fn lower_function(class: &mut ClassWriter, context: &Context, file: usize, funct
             Visibility::Private => ACC_PRIVATE,
             Visibility::Public | Visibility::Internal => ACC_PUBLIC,
         } | ACC_STATIC
-            | ACC_FINAL,
+            | ACC_FINAL
+            | if is_vararg(signature) { ACC_VARARGS } else { 0 },
         &function.name,
         &descriptor,
     );
@@ -3924,6 +3977,7 @@ fn lower_function(class: &mut ClassWriter, context: &Context, file: usize, funct
             | Ty::Function1Int
             | Ty::StringList
             | Ty::IntList
+            | Ty::StringArray
             | Ty::Class(_) => method.parameter_annotation(index, NOT_NULL_ANNOTATION),
             Ty::NullableString => method.parameter_annotation(index, NULLABLE_ANNOTATION),
             _ => {}
@@ -3938,6 +3992,7 @@ fn lower_function(class: &mut ClassWriter, context: &Context, file: usize, funct
                     | Ty::Function1Int
                     | Ty::StringList
                     | Ty::IntList
+                    | Ty::StringArray
                     | Ty::Class(_)
             )
         {
@@ -4304,7 +4359,9 @@ fn lower_statement(
             if call.callee == "println" {
                 lower_println(method, context, scope, &call.args[0], *line);
             } else {
-                method.line(*line);
+                if !is_empty_vararg_call(context, scope.file, call) {
+                    method.line(*line);
+                }
                 if let Some(entry) = scope.inlined_lambda(&call.callee).cloned() {
                     lower_inlined_invocation(method, context, scope, &entry, *line);
                 } else if let Some(function) = inline_function(context, scope.file, &call.callee) {
@@ -5036,6 +5093,19 @@ fn push_value(method: &mut MethodWriter<'_>, context: &Context, scope: &Scope, v
             .expect("checked before lowering")
         {
             Some((file, callee)) => {
+                if is_vararg(callee) {
+                    let fixed = callee.parameters.len() - 1;
+                    for (arg, expected) in call.args[..fixed].iter().zip(&callee.parameters) {
+                        push_argument(method, context, scope, arg, *expected);
+                    }
+                    push_vararg_array(method, context, scope, &call.args[fixed..]);
+                    if fixed == 0 && call.args.is_empty() {
+                        method.line(call.line);
+                    }
+                    let descriptor = function_descriptor(&callee.parameters, callee.return_type);
+                    method.invoke_static(&context.files[file].facade, &callee.name, &descriptor);
+                    return callee.return_type;
+                }
                 let mask = omitted_mask(callee, &call.callee, call.args.len(), call.line)
                     .expect("checked before lowering");
                 let arguments: Vec<Ty> = call
@@ -5183,6 +5253,12 @@ fn omitted_mask(
         ));
     }
     Ok(omitted.fold(0, |mask, index| mask | (1 << index)))
+}
+
+/// Whether the last parameter of a function is a `vararg`, which takes the arguments from its
+/// position on as an array.
+fn is_vararg(callee: &Signature) -> bool {
+    callee.parameters.last() == Some(&Ty::StringArray)
 }
 
 /// The literal default value of a parameter of `callee`, if it has one.
@@ -5512,6 +5588,48 @@ fn push_library_call(
     call.return_type
 }
 
+/// Whether a statement calls a function whose only parameter is a `vararg`, with no argument. kotlinc
+/// marks such a statement's line at the call instruction, after the empty array, rather than at the
+/// start of the statement; with a fixed argument before the `vararg` the start is marked (measured).
+fn is_empty_vararg_call(context: &Context, file: usize, call: &Call) -> bool {
+    matches!(
+        resolve_function(context, file, &call.callee, call.line),
+        Ok(Some((_, callee))) if is_vararg(callee) && callee.parameters.len() == 1 && call.args.is_empty()
+    )
+}
+
+/// Checks a call of a function whose last parameter is a `vararg` of `String`: the arguments before
+/// it against their parameters, and the rest against `String`.
+fn check_vararg_call(
+    context: &Context,
+    scope: &Scope,
+    callee: &Signature,
+    call: &Call,
+) -> Result<(), CodegenError> {
+    let fixed = callee.parameters.len() - 1;
+    if call.args.len() < fixed {
+        return Err(unsupported(
+            call.line,
+            format!(
+                "call to `{}` with {} arguments",
+                call.callee,
+                call.args.len()
+            ),
+        ));
+    }
+    for (index, arg) in call.args.iter().enumerate() {
+        let expected = if index < fixed {
+            callee.parameters[index]
+        } else {
+            Ty::String
+        };
+        if !check_value(context, scope, arg, call.line)?.assignable_to(expected) {
+            return Err(unsupported(call.line, "argument of another type"));
+        }
+    }
+    Ok(())
+}
+
 /// Packs the arguments of a `vararg` parameter into an array of `String`s, as kotlinc does: the
 /// array is built in a temporary local that is free again after the call, each element is stored
 /// in order, and the array is loaded for the call.
@@ -5521,6 +5639,11 @@ fn push_vararg_array(
     scope: &Scope,
     elements: &[Expr],
 ) {
+    if elements.is_empty() {
+        method.push_int(0);
+        method.new_reference_array(STRING_CLASS);
+        return;
+    }
     let slot = scope.next_temporary();
     method.set_max_locals(u16::from(slot) + 1);
     method.push_int(i32::try_from(elements.len()).expect("too many arguments"));

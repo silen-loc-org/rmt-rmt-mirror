@@ -447,6 +447,15 @@ impl Parser {
             } else if self.peek().token == Token::Var {
                 return Err(self.error("`var` properties are not supported yet".to_owned()));
             }
+            let vararg = self.is_word("vararg") && matches!(self.peek_next(), Token::Ident(_));
+            if vararg {
+                if constructor {
+                    return Err(self.error(
+                        "vararg parameters of a constructor are not supported yet".to_owned(),
+                    ));
+                }
+                self.advance();
+            }
             let name = self.identifier("parameter name")?;
             self.expect(Token::Colon, "`:`")?;
             let type_name = self.type_name("parameter type")?;
@@ -460,6 +469,7 @@ impl Parser {
                 name,
                 type_name,
                 alias: None,
+                vararg,
                 property,
                 default,
                 line,
