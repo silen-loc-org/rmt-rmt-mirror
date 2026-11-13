@@ -1,0 +1,75 @@
+#!/usr/bin/env bash
+# Measure how far rmt is on a project fixture (step 15g): how many files parse, whether the module
+# compiles, and how many of kotlinc's class files rmt writes byte for byte.
+#
+# kotlinc's output is cached under the work directory, keyed by a hash of the sources, the
+# classpath and the module name, so a run after a change to rmt only runs rmt.
+#
+# usage: scripts/project-status.sh [project-dir] [work-dir]
+set -euo pipefail
+
+project=${1:-tests/projects/http4k-core}
+work=${2:-target/project/$(basename "$project")}
+rmt=${RMT:-target/release/rmt}
+
+if [[ ! -x "$rmt" ]]; then
+  echo "project-status: rmt binary not found at $rmt (run 'mise run build' first)" >&2
+  exit 2
+fi
+
+mapfile -t sources < <(find "$project" -name '*.kt' | sort)
+module_args=()
+if [[ -f "$project/module-name" ]]; then
+  module_args=(-module-name "$(tr -d '[:space:]' < "$project/module-name")")
+fi
+classpath_args=()
+classpath_files=()
+if [[ -f "$project/classpath" ]]; then
+  mapfile -t classpath_files < <(grep -v '^[[:space:]]*$' "$project/classpath")
+  classpath_args=(-classpath "$(printf '%s\n' "${classpath_files[@]}" | paste -sd: -)")
+fi
+
+mkdir -p "$work"
+key=$( { cat "${sources[@]}" "${classpath_files[@]}"; echo "${module_args[*]}"; kotlinc -version 2>&1; } | sha256sum | cut -d' ' -f1)
+if [[ ! -f "$work/kotlinc.key" || "$(cat "$work/kotlinc.key")" != "$key" ]]; then
+  rm -rf "$work/kotlinc"
+  mkdir -p "$work/kotlinc"
+  kotlinc "${sources[@]}" "${module_args[@]}" "${classpath_args[@]}" -d "$work/kotlinc" \
+    > "$work/kotlinc.log" 2>&1
+  echo "$key" > "$work/kotlinc.key"
+fi
+
+parse_log="$work/parse.log"
+"$rmt" -Xrmt-parse-only "${sources[@]}" > "$parse_log" 2>&1 || true
+parsed=$(grep -c '^ok ' "$parse_log" || true)
+
+rm -rf "$work/rmt"
+mkdir -p "$work/rmt"
+compile_log="$work/rmt.log"
+if "$rmt" "${sources[@]}" "${module_args[@]}" "${classpath_args[@]}" -d "$work/rmt" \
+  > "$compile_log" 2>&1; then
+  compiled=yes
+else
+  compiled=no
+fi
+
+total=0
+identical=0
+while IFS= read -r class; do
+  total=$((total + 1))
+  if cmp -s "$work/kotlinc/$class" "$work/rmt/$class"; then
+    identical=$((identical + 1))
+  fi
+done < <(cd "$work/kotlinc" && find . -name '*.class' | sort)
+
+if diff -r "$work/kotlinc" "$work/rmt" > /dev/null 2>&1; then
+  module=yes
+else
+  module=no
+fi
+
+echo "project:  $project"
+echo "parse:    $parsed/${#sources[@]}"
+echo "compile:  $compiled$([[ $compiled == no ]] && echo " ($(head -n 1 "$compile_log"))")"
+echo "classes:  $identical/$total"
+echo "module identical: $module"

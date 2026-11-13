@@ -12,5 +12,23 @@
   "jvm": {
     "java": "27.0.1+0",
     "gradle": "9.9.0"
+  },
+  "projects": {
+    "http4k-core": {
+      "source": "org.http4k:http4k-core:6.61.0.0 sources jar (Maven Central), .kt files and LICENSE unmodified",
+      "sha256": "c52cf89ae6173273dc5eccbb0503e7bbeff2cfbf45c85f07a0c65ba346bbdbb2",
+      "path": "tests/projects/http4k-core",
+      "license": "Apache-2.0 (core is outside pro/)",
+      "classpath": {
+        "dev.forkhandles:result4k:3.0.0.0": {
+          "path": "tests/libraries/forkhandles/result4k-3.0.0.0.jar",
+          "sha256": "39c45b380fd70512fe9d228f45aedfa3b005b187a883c0c65b219e307532d313"
+        },
+        "dev.forkhandles:values4k:3.0.0.0": {
+          "path": "tests/libraries/forkhandles/values4k-3.0.0.0.jar",
+          "sha256": "b017cb2c7341c9782b255939b88b7668deedaa41dc0774dc15f554ab25f504d9"
+        }
+      }
+    }
   }
 }

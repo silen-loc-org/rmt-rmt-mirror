@@ -21,6 +21,8 @@ struct Arguments {
     module_name: Option<String>,
     classpath: Vec<PathBuf>,
     sources: Vec<PathBuf>,
+    /// `-Xrmt-parse-only`: parse every source, report each file, and write nothing.
+    parse_only: bool,
 }
 
 fn parse_arguments(args: &[String]) -> Result<Arguments, String> {
@@ -30,6 +32,7 @@ fn parse_arguments(args: &[String]) -> Result<Arguments, String> {
         match arg.as_str() {
             "-d" => parsed.destination = Some(PathBuf::from(value_of(&mut iter, "-d")?)),
             "-module-name" => parsed.module_name = Some(value_of(&mut iter, "-module-name")?),
+            "-Xrmt-parse-only" => parsed.parse_only = true,
             "-classpath" | "-cp" => {
                 let value = value_of(&mut iter, arg)?;
                 parsed.classpath.extend(
@@ -84,8 +87,36 @@ fn jdk_home() -> Option<PathBuf> {
         .filter(|home| home.join("lib/modules").is_file())
 }
 
+/// Parses each Kotlin source on its own and prints `ok <path>` or `error <path>: <message>`. Fails
+/// when any file does not parse; the count of failures is the error.
+fn parse_only(sources: &[PathBuf]) -> Result<(), String> {
+    let mut failed = 0;
+    for source in sources
+        .iter()
+        .filter(|source| source.extension().and_then(|ext| ext.to_str()) == Some("kt"))
+    {
+        let text = fs::read_to_string(source)
+            .map_err(|error| format!("cannot read {}: {error}", source.display()))?;
+        match kt_syntax::parse(&text) {
+            Ok(_) => println!("ok {}", source.display()),
+            Err(error) => {
+                failed += 1;
+                println!("error {}: {error}", source.display());
+            }
+        }
+    }
+    if failed == 0 {
+        Ok(())
+    } else {
+        Err(format!("{failed} files do not parse"))
+    }
+}
+
 fn run(args: &[String]) -> Result<(), String> {
     let parsed = parse_arguments(args)?;
+    if parsed.parse_only {
+        return parse_only(&parsed.sources);
+    }
     let destination = parsed
         .destination
         .ok_or_else(|| "missing `-d <directory>`".to_owned())?;
