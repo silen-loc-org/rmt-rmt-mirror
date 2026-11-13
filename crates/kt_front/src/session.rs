@@ -462,6 +462,75 @@ impl<'a> Session<'a> {
             jvm_descriptor: function.jvm.as_ref().and_then(|s| s.descriptor.clone()),
             origin,
             declaration: None,
+            contract: Rc::new(
+                function
+                    .contract
+                    .iter()
+                    .filter_map(|effect| self.meta_effect(effect, &scope))
+                    .collect(),
+            ),
+        }
+    }
+
+    /// An effect of a contract that tells something when the function returns.
+    // Kotlin: core/metadata/src/metadata.proto (`Effect`, `Expression`) and
+    // core/deserialization/src/org/jetbrains/kotlin/serialization/deserialization/ContractDeserializer.kt
+    fn meta_effect(&self, effect: &m::MEffect, scope: &MetaScope) -> Option<ContractEffect> {
+        const RETURNS_CONSTANT: i32 = 0;
+        const RETURNS_NOT_NULL: i32 = 2;
+        let returns = match effect.effect_type {
+            RETURNS_CONSTANT => match effect.arguments.first().and_then(|a| a.constant) {
+                None => ContractReturn::Any,
+                Some(0) => ContractReturn::True,
+                Some(1) => ContractReturn::False,
+                Some(_) => ContractReturn::Null,
+            },
+            RETURNS_NOT_NULL => ContractReturn::NotNull,
+            _ => return None,
+        };
+        let condition = self.meta_condition(effect.conclusion.as_ref()?, scope);
+        Some(ContractEffect { returns, condition })
+    }
+
+    fn meta_condition(&self, expression: &m::MExpression, scope: &MetaScope) -> ContractCondition {
+        const NEGATED: i32 = 1;
+        const NULL_CHECK: i32 = 2;
+        let negated = expression.flags & NEGATED != 0;
+        if !expression.and.is_empty() {
+            return ContractCondition::And(
+                std::iter::once(m::MExpression {
+                    and: Vec::new(),
+                    ..expression.clone()
+                })
+                .chain(expression.and.iter().cloned())
+                .map(|e| self.meta_condition(&e, scope))
+                .collect(),
+            );
+        }
+        if !expression.or.is_empty() {
+            return ContractCondition::Or(
+                std::iter::once(m::MExpression {
+                    or: Vec::new(),
+                    ..expression.clone()
+                })
+                .chain(expression.or.iter().cloned())
+                .map(|e| self.meta_condition(&e, scope))
+                .collect(),
+            );
+        }
+        let Some(parameter) = expression.parameter.and_then(|p| usize::try_from(p).ok()) else {
+            return ContractCondition::Other;
+        };
+        if expression.flags & NULL_CHECK != 0 {
+            return ContractCondition::Null { parameter, negated };
+        }
+        match &expression.is_instance {
+            Some(ty) => ContractCondition::Is {
+                parameter,
+                negated,
+                ty: self.meta_type(ty, scope),
+            },
+            None => ContractCondition::Other,
         }
     }
 
@@ -603,6 +672,7 @@ impl<'a> Session<'a> {
             Vec::new()
         } else {
             vec![Rc::new(FunctionSymbol {
+                contract: Default::default(),
                 name: "invoke".to_owned(),
                 owner,
                 type_params: Vec::new(),
@@ -679,6 +749,7 @@ impl<'a> Session<'a> {
             .iter()
             .map(|constructor| {
                 Rc::new(FunctionSymbol {
+                    contract: Default::default(),
                     name: "<init>".to_owned(),
                     owner: owner.clone(),
                     type_params: Vec::new(),
@@ -770,6 +841,7 @@ impl<'a> Session<'a> {
                            params: Vec<ValueParam>,
                            return_type: Type,
                            operator: bool| FunctionSymbol {
+            contract: Default::default(),
             name,
             owner: owner.clone(),
             type_params: Vec::new(),
@@ -825,6 +897,7 @@ impl<'a> Session<'a> {
     ) {
         let entry = Type::simple(id.clone());
         let statics = |name: &str, params: Vec<ValueParam>, return_type: Type| FunctionSymbol {
+            contract: Default::default(),
             name: name.to_owned(),
             owner: owner.clone(),
             type_params: Vec::new(),
@@ -1101,6 +1174,7 @@ impl<'a> Session<'a> {
                 })
                 .collect();
             let symbol = FunctionSymbol {
+                contract: Default::default(),
                 name: method.name.clone(),
                 owner: owner.clone(),
                 type_params: method_params,
@@ -1396,6 +1470,7 @@ impl<'a> Session<'a> {
                 }
             }
             constructors.push(Rc::new(FunctionSymbol {
+                contract: Default::default(),
                 name: "<init>".to_owned(),
                 owner: owner.clone(),
                 type_params: Vec::new(),
@@ -1435,6 +1510,7 @@ impl<'a> Session<'a> {
                     Member::SecondaryConstructor(constructor) => {
                         has_secondary = true;
                         constructors.push(Rc::new(FunctionSymbol {
+                            contract: Default::default(),
                             name: "<init>".to_owned(),
                             owner: owner.clone(),
                             type_params: Vec::new(),
@@ -1469,6 +1545,7 @@ impl<'a> Session<'a> {
                 ClassKind::Object | ClassKind::Companion | ClassKind::Enum
             ) || modality == Modality::Sealed;
             constructors.push(Rc::new(FunctionSymbol {
+                contract: Default::default(),
                 name: "<init>".to_owned(),
                 owner: owner.clone(),
                 type_params: Vec::new(),
@@ -1576,6 +1653,7 @@ impl<'a> Session<'a> {
         let modifiers = &function.modifiers;
         let in_interface = matches!(&owner, Owner::Class(id) if self.module.classes.get(id).is_some_and(|c| c.declaration.kind == AstClassKind::Interface));
         Ok(FunctionSymbol {
+            contract: Default::default(),
             name: function.name.clone().unwrap_or_default(),
             owner,
             type_params,

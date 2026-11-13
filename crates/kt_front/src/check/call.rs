@@ -78,6 +78,7 @@ enum Mapped {
 }
 
 /// An applicable candidate with its inference.
+#[derive(Clone)]
 struct Applicable<'s, 'a> {
     candidate: Candidate<'a>,
     mapping: Vec<Mapped>,
@@ -280,8 +281,8 @@ impl<'s, 'a> Checker<'s, 'a> {
                     invokes.extend(self.invoke_candidates(getter, None)?);
                 }
                 levels.push(invokes);
-                for scope in self.scopes.iter().rev() {
-                    let found: Vec<Candidate<'a>> = scope
+                for index in (0..self.scopes.len()).rev() {
+                    let mut found: Vec<Candidate<'a>> = self.scopes[index]
                         .functions
                         .get(name)
                         .into_iter()
@@ -292,6 +293,13 @@ impl<'s, 'a> Checker<'s, 'a> {
                             ..plain(Rc::clone(f))
                         })
                         .collect();
+                    // A local of extension function type: `value.local(args)`.
+                    if let Some(local) = self.scopes[index].values.get(name).copied()
+                        && is_extension_function_type(&self.local_type(local))
+                    {
+                        let local_value = self.read_local(local, line);
+                        found.extend(self.invoke_candidates(local_value, Some(value.clone()))?);
+                    }
                     levels.push(found);
                 }
                 for element in self.tower.clone().iter().rev() {
@@ -367,10 +375,16 @@ impl<'s, 'a> Checker<'s, 'a> {
                         .map(|f| plain(Rc::clone(f)))
                         .collect();
                     if let Some(local) = self.scopes[index].values.get(name).copied() {
-                        let ty = self.local_type(local);
                         let value = self.read_local(local, line);
-                        let _ = ty;
-                        level.extend(self.invoke_candidates(value, None)?);
+                        level.extend(self.invoke_candidates(value.clone(), None)?);
+                        // A local of extension function type takes an implicit receiver.
+                        if is_extension_function_type(&value.ty()) {
+                            for (_, receiver) in self.implicit_receivers() {
+                                let receiver = self.receiver_expr(&receiver, line);
+                                level
+                                    .extend(self.invoke_candidates(value.clone(), Some(receiver))?);
+                            }
+                        }
                     }
                     if let Some(class) = self.scopes[index].classes.get(name).cloned()
                         && let Some(symbol) = self.session.class(&class)?
@@ -459,7 +473,12 @@ impl<'s, 'a> Checker<'s, 'a> {
                                     .collect();
                             level.extend(self.classifier_constructors(name, None, Some(class))?);
                             levels.push(level);
-                            let invokes = self.classifier_invokes(name, None, Some(class), line)?;
+                            let mut invokes =
+                                self.classifier_invokes(name, None, Some(class), line)?;
+                            // An enum entry or static field of the class, called with `invoke`.
+                            if let Some(value) = self.static_member(class, name, line)? {
+                                invokes.extend(self.invoke_candidates(value, None)?);
+                            }
                             levels.push(invokes);
                         }
                         TowerElement::Receiver(receiver) => {
@@ -903,6 +922,48 @@ impl<'s, 'a> Checker<'s, 'a> {
         expected: Option<&Type>,
         line: u32,
     ) -> Result<Expr<'a>, String> {
+        // After `x?.`, the arguments see a stable `x` as non-null.
+        let safe_receiver = match &explicit {
+            Explicit::Value { value, safe: true } => super::expr::flow_key(self.session, value)
+                .map(|key| (key, value.ty().with_nullable(false))),
+            _ => None,
+        };
+        if let Some((key, ty)) = safe_receiver {
+            self.flow.push(HashMap::from([(key, ty)]));
+            let result = self.resolve_call_in_flow(
+                name,
+                explicit,
+                arguments,
+                trailing,
+                type_arguments,
+                expected,
+                line,
+            );
+            self.flow.pop();
+            return result;
+        }
+        self.resolve_call_in_flow(
+            name,
+            explicit,
+            arguments,
+            trailing,
+            type_arguments,
+            expected,
+            line,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn resolve_call_in_flow(
+        &mut self,
+        name: &str,
+        explicit: Explicit<'a>,
+        arguments: &'a [ast::Argument],
+        trailing: Option<&'a ast::Lambda>,
+        type_arguments: &'a [ast::TypeArgument],
+        expected: Option<&Type>,
+        line: u32,
+    ) -> Result<Expr<'a>, String> {
         let args = self.pre_arguments(arguments, trailing)?;
         let explicit_type_args: Vec<Type> = type_arguments
             .iter()
@@ -939,8 +1000,8 @@ impl<'s, 'a> Checker<'s, 'a> {
             if applicable.is_empty() {
                 continue;
             }
-            let chosen = self.most_specific(applicable)?;
-            let mut call = self.complete(chosen, args, expected, line, name)?;
+            let mut call =
+                self.complete_by_lambda_results(applicable, args, expected, line, name)?;
             if safe {
                 call = make_safe(call);
             }
@@ -1110,7 +1171,7 @@ impl<'s, 'a> Checker<'s, 'a> {
             }
         }
         map.extend(fresh.clone());
-        let params: Vec<ValueParam>;
+        let mut params: Vec<ValueParam>;
         let return_type: Type;
         if let Some(sam) = &candidate.sam {
             // A SAM constructor takes the function type of the interface's method.
@@ -1143,6 +1204,16 @@ impl<'s, 'a> Checker<'s, 'a> {
             };
         }
         let receiver = function.receiver.as_ref().map(|r| substitute(r, &map));
+        // `invoke` of an extension function type with a receiver: the receiver is its first
+        // parameter.
+        if candidate.invoke
+            && let Some(value) = &candidate.extension
+        {
+            if params.is_empty() || !inference.add_subtype(&value.ty(), &params[0].ty)? {
+                return Ok(None);
+            }
+            params.remove(0);
+        }
         if let (Some(receiver_type), Some(value)) = (&receiver, &candidate.extension) {
             if !inference.add_subtype(&value.ty(), receiver_type)? {
                 return Ok(None);
@@ -1272,6 +1343,53 @@ impl<'s, 'a> Checker<'s, 'a> {
     }
 
     /// The most specific of several applicable candidates.
+    /// Completes the most specific candidate. When several apply and a lambda is passed, a
+    /// candidate whose lambda results do not fit its parameter types gives way to the next one
+    /// (`@OverloadResolutionByLambdaReturnType`, as for `flatMap` over `Iterable` or `Sequence`).
+    fn complete_by_lambda_results(
+        &mut self,
+        mut applicable: Vec<Applicable<'s, 'a>>,
+        args: Vec<PreArg<'a>>,
+        expected: Option<&Type>,
+        line: u32,
+        name: &str,
+    ) -> Result<Expr<'a>, String> {
+        let has_lambda = args.iter().any(|a| matches!(a.value, PreValue::Lambda(..)));
+        if applicable.len() < 2 || !has_lambda {
+            let chosen = self.most_specific(applicable)?;
+            return self.complete(chosen, args, expected, line, name);
+        }
+        let mut ordered = Vec::with_capacity(applicable.len());
+        while !applicable.is_empty() {
+            let best = self.most_specific_index(&applicable)?;
+            ordered.push(applicable.remove(best));
+        }
+        let first = ordered[0].clone();
+        for candidate in ordered {
+            let errors = self.errors.len();
+            let saved = std::mem::replace(&mut self.lambda_mismatch, false);
+            let call = self.complete(candidate, args.clone(), expected, line, name)?;
+            let mismatch = std::mem::replace(&mut self.lambda_mismatch, saved);
+            if !mismatch {
+                return Ok(call);
+            }
+            self.errors.truncate(errors);
+        }
+        self.complete(first, args, expected, line, name)
+    }
+
+    fn most_specific_index(&self, applicable: &[Applicable<'s, 'a>]) -> Result<usize, String> {
+        let mut best = 0;
+        for index in 1..applicable.len() {
+            if self.more_specific(&applicable[index], &applicable[best])?
+                && !self.more_specific(&applicable[best], &applicable[index])?
+            {
+                best = index;
+            }
+        }
+        Ok(best)
+    }
+
     fn most_specific(
         &self,
         mut applicable: Vec<Applicable<'s, 'a>>,
@@ -1405,8 +1523,13 @@ impl<'s, 'a> Checker<'s, 'a> {
                             inference.fix_if_constrained(variable)?;
                         }
                         let target = inference.apply(&target);
-                        let expected =
-                            (!inference.mentions_unfixed(&target)).then_some(target.clone());
+                        // A generic call is completed against the parameter's type even when that
+                        // still has open variables: they act as plain types there, which gives the
+                        // inner call's variables their bounds (FIR infers both calls in one
+                        // constraint system).
+                        let generic = matches!(args[index].value, PreValue::Generic(..));
+                        let expected = (generic || !inference.mentions_unfixed(&target))
+                            .then_some(target.clone());
                         let value = self.expr(value, expected.as_ref())?;
                         inference.add_subtype(&value.ty(), &target)?;
                         checked[index] = Some(value);
@@ -1470,7 +1593,16 @@ impl<'s, 'a> Checker<'s, 'a> {
                                     function_type_parts(&lambda_expr.ty())
                                 && !result.is_class(&kotlin("Unit"))
                             {
-                                inference.add_subtype(&lambda_result, &result)?;
+                                if std::env::var_os("RMT_DEBUG_CALLS").is_some() {
+                                    eprintln!(
+                                        "lambda {name}: result {} into {}",
+                                        self.describe(&lambda_result),
+                                        self.describe(&result)
+                                    );
+                                }
+                                if !inference.add_subtype(&lambda_result, &result)? {
+                                    self.lambda_mismatch = true;
+                                }
                             }
                             checked[index] = Some(lambda_expr);
                         }
@@ -1655,6 +1787,15 @@ fn call_key(expr: &Expr<'_>) -> Option<(usize, u32)> {
             constructor, line, ..
         } => Some((Rc::as_ptr(constructor) as usize, *line)),
         _ => None,
+    }
+}
+
+/// Whether a type is a function type with a receiver (`A.(B) -> C`).
+fn is_extension_function_type(ty: &Type) -> bool {
+    match ty {
+        Type::Flexible(lower, _) => is_extension_function_type(lower),
+        Type::Class { extension, .. } => *extension,
+        _ => false,
     }
 }
 

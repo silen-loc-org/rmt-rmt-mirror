@@ -15,8 +15,8 @@ use crate::fir::{
 use crate::names::ClassId;
 use crate::relations::is_nothing;
 use crate::resolve::Classifier;
-use crate::session::substitute;
-use crate::symbols::{ClassKind, FunctionSymbol, Origin, Owner};
+use crate::session::{Session, substitute};
+use crate::symbols::{ClassKind, ContractCondition, ContractReturn, FunctionSymbol, Origin, Owner};
 use crate::types::{Type, TypeArg, Variance, kotlin};
 
 /// What a name in receiver position refers to: a value, a class (for its statics, nested classes,
@@ -61,7 +61,7 @@ impl<'s, 'a> Checker<'s, 'a> {
 
     /// A read of a stable value with the type a smart cast narrowed it to.
     fn with_smart_cast(&self, read: Expr<'a>) -> Expr<'a> {
-        let Some(key) = flow_key(&read) else {
+        let Some(key) = flow_key(self.session, &read) else {
             return read;
         };
         match self.narrowed(&key) {
@@ -247,7 +247,7 @@ impl<'s, 'a> Checker<'s, 'a> {
                         expected.map(|t| t.clone().with_nullable(true)).as_ref(),
                     )?;
                     let ty = value.ty().with_nullable(false);
-                    if let Some(key) = flow_key(&value) {
+                    if let Some(key) = flow_key(self.session, &value) {
                         self.set_flow(key, ty.clone());
                     }
                     Expr::NotNull {
@@ -294,7 +294,7 @@ impl<'s, 'a> Checker<'s, 'a> {
                 let value = self.expr(value, None)?;
                 let target = self.written_type(ty);
                 let target = self.complete_star_arguments(&target, &value.ty())?;
-                if !*safe && let Some(key) = flow_key(&value) {
+                if !*safe && let Some(key) = flow_key(self.session, &value) {
                     self.set_flow(key, target.clone());
                 }
                 Expr::TypeOp {
@@ -724,7 +724,7 @@ impl<'s, 'a> Checker<'s, 'a> {
     }
 
     /// An enum entry, Java static field, or nested object of a class.
-    fn static_member(
+    pub(super) fn static_member(
         &mut self,
         class: &ClassId,
         name: &str,
@@ -839,6 +839,13 @@ impl<'s, 'a> Checker<'s, 'a> {
                 let mut inference = super::infer::Inference::new(self.session);
                 let map = inference.fresh(&property.type_params);
                 let receiver = substitute(receiver, &map);
+                if std::env::var_os("RMT_DEBUG_CALLS").is_some() {
+                    eprintln!(
+                        "ext prop {name}: {} vs {}",
+                        self.describe(&value_type),
+                        self.describe(&receiver)
+                    );
+                }
                 if !inference.add_subtype(&value_type, &receiver)? {
                     continue;
                 }
@@ -1447,7 +1454,7 @@ impl<'s, 'a> Checker<'s, 'a> {
         let Expr::Call { function, ty, .. } = call else {
             return Ok(call);
         };
-        if let Some(key) = flow_key(&target) {
+        if let Some(key) = flow_key(self.session, &target) {
             self.forget_flow(&key);
         }
         Ok(Expr::IncDec {
@@ -1546,7 +1553,7 @@ impl<'s, 'a> Checker<'s, 'a> {
                 )?;
                 let right_type = right.ty();
                 let ty = if is_nothing(&right_type) && !right_type.is_marked_nullable() {
-                    if let Some(key) = flow_key(&left) {
+                    if let Some(key) = flow_key(self.session, &left) {
                         self.set_flow(key, left_type.clone().with_nullable(false));
                     }
                     left_type.with_nullable(false)
@@ -1646,7 +1653,7 @@ impl<'s, 'a> Checker<'s, 'a> {
                 target,
                 ..
             } => {
-                if let Some(key) = flow_key(operand) {
+                if let Some(key) = flow_key(self.session, operand) {
                     let narrowed = target.clone();
                     if *operator == TypeOperator::Is {
                         on_true.insert(key, narrowed);
@@ -1676,7 +1683,7 @@ impl<'s, 'a> Checker<'s, 'a> {
                     if !is_null {
                         return None;
                     }
-                    flow_key(value).map(|key| (key, value.ty().with_nullable(false)))
+                    flow_key(self.session, value).map(|key| (key, value.ty().with_nullable(false)))
                 };
                 let found = null_check(left, right).or_else(|| null_check(right, left));
                 if let Some((key, ty)) = found {
@@ -1712,9 +1719,82 @@ impl<'s, 'a> Checker<'s, 'a> {
                 on_true = inner_false;
                 on_false = inner_true;
             }
+            Expr::Call { function, .. } if !function.contract.is_empty() => {
+                on_true = self.contract_facts(condition, ContractReturn::True);
+                on_false = self.contract_facts(condition, ContractReturn::False);
+            }
             _ => {}
         }
         (on_true, on_false)
+    }
+
+    /// What a call's contract tells when the call returns this way: the smart casts of its
+    /// arguments (`isNullOrBlank` returning `false` implies a non-null receiver).
+    pub fn contract_facts(
+        &self,
+        call: &Expr<'a>,
+        returns: ContractReturn,
+    ) -> HashMap<FlowKey, Type> {
+        let mut facts = HashMap::new();
+        let Expr::Call {
+            function,
+            dispatch,
+            extension,
+            args,
+            ..
+        } = call
+        else {
+            return facts;
+        };
+        let argument = |parameter: usize| -> Option<&Expr<'a>> {
+            if parameter == 0 {
+                return extension.as_deref().or(dispatch.as_deref());
+            }
+            match args.get(parameter - 1)? {
+                Argument::Value(value) => Some(value),
+                _ => None,
+            }
+        };
+        fn collect<'e, 'a: 'e>(
+            session: &Session<'_>,
+            condition: &ContractCondition,
+            argument: &dyn Fn(usize) -> Option<&'e Expr<'a>>,
+            facts: &mut HashMap<FlowKey, Type>,
+        ) {
+            match condition {
+                ContractCondition::Null {
+                    parameter,
+                    negated: true,
+                } => {
+                    if let Some(value) = argument(*parameter)
+                        && let Some(key) = flow_key(session, value)
+                    {
+                        facts.insert(key, value.ty().with_nullable(false));
+                    }
+                }
+                ContractCondition::Is {
+                    parameter,
+                    negated: false,
+                    ty,
+                } => {
+                    if let Some(value) = argument(*parameter)
+                        && let Some(key) = flow_key(session, value)
+                    {
+                        facts.insert(key, ty.clone());
+                    }
+                }
+                ContractCondition::And(parts) => {
+                    for part in parts {
+                        collect(session, part, argument, facts);
+                    }
+                }
+                _ => {}
+            }
+        }
+        for effect in function.contract.iter().filter(|e| e.returns == returns) {
+            collect(self.session, &effect.condition, &argument, &mut facts);
+        }
+        facts
     }
 
     // ---- control flow ----
@@ -1815,7 +1895,7 @@ impl<'s, 'a> Checker<'s, 'a> {
         let subject_checked = match subject {
             Some(ast::WhenSubject::Expression(value)) => {
                 let value = self.expr(value, None)?;
-                let key = flow_key(&value);
+                let key = flow_key(self.session, &value);
                 let id = self.declare_local("<subject>", value.ty(), LocalKind::Temporary, line);
                 Some((id, value, key))
             }
@@ -2052,6 +2132,14 @@ impl<'s, 'a> Checker<'s, 'a> {
             } else {
                 self.statement(statement, None)?
             };
+            // A call whose contract says what holds once it returns (`require(x != null)`).
+            if let Statement::Expr(call @ Expr::Call { function, .. }) = &checked
+                && !function.contract.is_empty()
+            {
+                for (key, ty) in self.contract_facts(call, ContractReturn::Any) {
+                    self.set_flow(key, ty);
+                }
+            }
             statements.push(checked);
         }
         self.flow.pop();
@@ -3076,8 +3164,9 @@ impl<'s, 'a> Checker<'s, 'a> {
     }
 }
 
-/// The smart-cast key of an expression: a local or `this` (through casts).
-pub fn flow_key(expr: &Expr<'_>) -> Option<FlowKey> {
+/// The smart-cast key of an expression: a local, `this`, or a stable property of a stable value
+/// (through casts).
+pub fn flow_key(session: &Session<'_>, expr: &Expr<'_>) -> Option<FlowKey> {
     match expr {
         Expr::GetLocal { id, .. } => Some(FlowKey::Local(*id)),
         Expr::This { target, .. } => Some(FlowKey::This(target.clone())),
@@ -3085,16 +3174,16 @@ pub fn flow_key(expr: &Expr<'_>) -> Option<FlowKey> {
             operator: TypeOperator::SmartCast,
             operand,
             ..
-        } => flow_key(operand),
+        } => flow_key(session, operand),
         Expr::GetProperty {
             property: PropertyTarget::Property(property),
             dispatch,
             extension: None,
             safe: false,
             ..
-        } if is_stable(property) => {
+        } if is_stable(session, property, dispatch.as_deref()) => {
             let receiver = match dispatch {
-                Some(dispatch) => flow_key(dispatch)?,
+                Some(dispatch) => flow_key(session, dispatch)?,
                 None => FlowKey::This(ThisTarget::Receiver(0)),
             };
             Some(FlowKey::Member(
@@ -3106,21 +3195,54 @@ pub fn flow_key(expr: &Expr<'_>) -> Option<FlowKey> {
     }
 }
 
-/// Whether smart casts apply to a property: a `val` that is final, with the default getter and no
-/// delegate, declared in the sources (FIR's stability rules for the same module).
-fn is_stable(property: &crate::symbols::PropertySymbol<'_>) -> bool {
-    if property.is_var || property.modality != crate::symbols::Modality::Final {
+/// Whether smart casts apply to a property read.
+// Kotlin: compiler/fir/semantics/src/org/jetbrains/kotlin/fir/resolve/dfa/DfaVariables.kt
+// (`propertyStability`, `getStability`): a `val` without a delegate or custom getter that is
+// private, or final, or open but read from a value of a final type; from this module only.
+fn is_stable(
+    session: &Session<'_>,
+    property: &crate::symbols::PropertySymbol<'_>,
+    dispatch: Option<&Expr<'_>>,
+) -> bool {
+    if property.is_var
+        || property.receiver.is_some()
+        || !matches!(property.origin, Origin::Source { .. })
+    {
         return false;
     }
-    if property.constructor_parameter.is_some() {
+    if let Some(declaration) = property.declaration
+        && (declaration.delegate.is_some()
+            || declaration
+                .getter
+                .as_ref()
+                .is_some_and(|g| g.body.is_some()))
+    {
+        return false;
+    }
+    if property.visibility == crate::symbols::Visibility::Private
+        || property.modality == crate::symbols::Modality::Final
+    {
         return true;
     }
-    match property.declaration {
-        Some(declaration) => {
-            declaration.delegate.is_none()
-                && declaration.getter.as_ref().is_none_or(|g| g.body.is_none())
-        }
-        None => false,
+    dispatch.is_some_and(|value| has_final_type(session, &value.ty()))
+}
+
+/// Whether a type's class is final (`ConeKotlinType.isFinal`).
+fn has_final_type(session: &Session<'_>, ty: &Type) -> bool {
+    match ty {
+        Type::Flexible(lower, _) => has_final_type(session, lower),
+        Type::Class { id, .. } => matches!(
+            session.class(id),
+            Ok(Some(class)) if class.modality == crate::symbols::Modality::Final
+                && !matches!(class.kind, ClassKind::Interface)
+        ),
+        Type::Param { id, .. } => session
+            .type_param(*id)
+            .bounds
+            .clone()
+            .iter()
+            .any(|bound| has_final_type(session, bound)),
+        Type::Error => false,
     }
 }
 

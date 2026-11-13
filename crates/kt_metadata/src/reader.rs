@@ -89,7 +89,23 @@ const RECORD_OPERATION: u32 = 3;
 const RECORD_SUBSTRING_INDEX: u32 = 4;
 const RECORD_REPLACE_CHAR: u32 = 5;
 const RECORD_STRING: u32 = 6;
+const OPERATION_INTERNAL_TO_CLASS_ID: i64 = 1;
 const OPERATION_DESC_TO_CLASS_ID: i64 = 2;
+
+/// The values of a repeated int field, packed or not.
+fn packed_varints(value: Value<'_>) -> Result<Vec<i64>, String> {
+    match value {
+        Value::Varint(single) => Ok(vec![single as i64]),
+        Value::Bytes(bytes) => {
+            let mut out = Vec::new();
+            let mut position = 0;
+            while position < bytes.len() {
+                out.push(varint(bytes, &mut position)? as i64);
+            }
+            Ok(out)
+        }
+    }
+}
 
 /// Reads the string table at the start of the decoded `d1` bytes and returns the strings with the
 /// position where the protobuf message begins.
@@ -113,14 +129,15 @@ pub fn read_string_table(data: &[u8], data2: &[String]) -> Result<(Vec<String>, 
         let mut predefined = None;
         let mut operation = 0i64;
         let mut text = None;
+        let mut substring: Vec<i64> = Vec::new();
+        let mut replace: Vec<i64> = Vec::new();
         for (field, value) in fields(message(value)?)? {
             match field {
                 RECORD_RANGE => range = int(value)?,
                 RECORD_PREDEFINED_INDEX => predefined = Some(int(value)?),
                 RECORD_OPERATION => operation = int(value)?,
-                RECORD_SUBSTRING_INDEX | RECORD_REPLACE_CHAR => {
-                    return Err("string table substrings are not supported yet".to_owned());
-                }
+                RECORD_SUBSTRING_INDEX => substring.extend(packed_varints(value)?),
+                RECORD_REPLACE_CHAR => replace.extend(packed_varints(value)?),
                 RECORD_STRING => {
                     text = Some(
                         String::from_utf8(message(value)?.to_vec())
@@ -146,11 +163,33 @@ pub fn read_string_table(data: &[u8], data2: &[String]) -> Result<(Vec<String>, 
                     .ok_or("string table is longer than d2")?
                     .clone(),
             };
-            if operation == OPERATION_DESC_TO_CLASS_ID
-                && string.starts_with('L')
-                && string.ends_with(';')
+            if let [begin, end, ..] = substring[..]
+                && 0 <= begin
+                && begin <= end
+                && let Ok(end) = usize::try_from(end)
+                && end <= string.chars().count()
             {
-                string = string[1..string.len() - 1].to_owned();
+                let begin = usize::try_from(begin).expect("checked above");
+                string = string.chars().skip(begin).take(end - begin).collect();
+            }
+            if let [from, to, ..] = replace[..]
+                && let (Some(from), Some(to)) = (
+                    u32::try_from(from).ok().and_then(char::from_u32),
+                    u32::try_from(to).ok().and_then(char::from_u32),
+                )
+            {
+                string = string.replace(from, &to.to_string());
+            }
+            match operation {
+                OPERATION_INTERNAL_TO_CLASS_ID => string = string.replace('$', "."),
+                OPERATION_DESC_TO_CLASS_ID => {
+                    let length = string.chars().count();
+                    if length >= 2 {
+                        string = string.chars().skip(1).take(length - 2).collect();
+                    }
+                    string = string.replace('$', ".");
+                }
+                _ => {}
             }
             strings.push(string);
         }

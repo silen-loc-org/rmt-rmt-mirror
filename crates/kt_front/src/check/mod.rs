@@ -13,6 +13,7 @@ mod call;
 mod expr;
 pub mod infer;
 pub mod lookup;
+mod mapped;
 
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -101,6 +102,8 @@ pub struct Checker<'s, 'a> {
     pub errors: Vec<CheckError>,
     /// The keys of lambdas, whose bodies a plain `return` does not leave.
     pub lambda_keys: Vec<u32>,
+    /// Set when a lambda's result did not fit the parameter type of the call being completed.
+    pub lambda_mismatch: bool,
     /// Calls whose type variables were fixed without constraints: (callee address, line).
     pub unconstrained: std::collections::HashSet<(usize, u32)>,
     /// How deep inference of implicit types has nested, to stop cycles.
@@ -160,6 +163,7 @@ impl<'s, 'a> Checker<'s, 'a> {
             next_key: 1,
             errors: Vec::new(),
             lambda_keys: Vec::new(),
+            lambda_mismatch: false,
             unconstrained: std::collections::HashSet::new(),
             depth: 0,
         }

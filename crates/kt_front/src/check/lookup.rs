@@ -59,6 +59,28 @@ pub type JavaAccessor<'a> = (
     Option<Member<FunctionSymbol<'a>>>,
 );
 
+/// Whether a class is a Java class that Kotlin maps to a built-in class (`java.lang.String`).
+fn is_mapped_java(class: &crate::symbols::ClassSymbol<'_>) -> bool {
+    class.origin == Origin::Java && crate::types::java_to_kotlin(&class.jvm_name).is_some()
+}
+
+/// Whether a member of a mapped Java class can be called on the Kotlin class (JvmMappedScope).
+fn mapped_visible(
+    class: &crate::symbols::ClassSymbol<'_>,
+    function: &FunctionSymbol<'_>,
+    mutable: bool,
+) -> bool {
+    let descriptor = function.jvm_descriptor.as_deref().unwrap_or_default();
+    super::mapped::is_visible(&class.jvm_name, &function.name, descriptor, mutable)
+}
+
+/// Whether a hierarchy is that of a mutable Kotlin collection (`MutableList`, ...).
+fn is_mutable_collection(classes: &[(ClassId, Substitution)]) -> bool {
+    classes
+        .iter()
+        .any(|(id, _)| id.package == "kotlin.collections" && id.relative.starts_with("Mutable"))
+}
+
 /// The classes of a type and its supertypes, nearest first, each with its substitution.
 pub fn hierarchy(session: &Session<'_>, ty: &Type) -> Result<Vec<(ClassId, Substitution)>, String> {
     let mut out = Vec::new();
@@ -119,14 +141,18 @@ pub fn member_functions<'a>(
 ) -> Result<Vec<Member<FunctionSymbol<'a>>>, String> {
     let mut found: Vec<Member<FunctionSymbol<'a>>> = Vec::new();
     let mut signatures: HashMap<String, usize> = HashMap::new();
-    for (id, map) in hierarchy(session, ty)? {
+    let classes = hierarchy(session, ty)?;
+    let mutable = is_mutable_collection(&classes);
+    for (id, map) in classes {
         let Some(class) = session.class(&id)? else {
             continue;
         };
+        let mapped = is_mapped_java(&class);
         for function in class
             .functions
             .iter()
             .filter(|f| f.name == name && !f.flags.is_static)
+            .filter(|f| !mapped || mapped_visible(&class, f, mutable))
         {
             let key = signature_key(session, function, &map);
             match signatures.get(&key) {
@@ -151,6 +177,7 @@ pub fn member_functions<'a>(
                             mine.has_default |= theirs.has_default;
                         }
                         found[index].symbol = Rc::new(FunctionSymbol {
+                            contract: Rc::clone(&nearest.contract),
                             name: nearest.name.clone(),
                             owner: nearest.owner.clone(),
                             type_params: nearest.type_params.clone(),
@@ -209,15 +236,19 @@ pub fn java_accessor<'a>(
 ) -> Result<Option<JavaAccessor<'a>>, String> {
     let capitalized = capitalize(name);
     let getter_names = [format!("get{capitalized}"), format!("is{capitalized}")];
-    for (id, map) in hierarchy(session, ty)? {
+    let classes = hierarchy(session, ty)?;
+    let mutable = is_mutable_collection(&classes);
+    for (id, map) in classes {
         let Some(class) = session.class(&id)? else {
             continue;
         };
         if class.origin != Origin::Java {
             continue;
         }
+        let mapped = is_mapped_java(&class);
         let getter = class.functions.iter().find(|f| {
-            !f.flags.is_static
+            (!mapped || mapped_visible(&class, f, mutable))
+                && !f.flags.is_static
                 && f.params.is_empty()
                 && f.type_params.is_empty()
                 && ((f.name == getter_names[0]

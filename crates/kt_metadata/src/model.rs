@@ -126,6 +126,31 @@ pub struct MJvmSignature {
     pub descriptor: Option<String>,
 }
 
+/// An expression of a contract (`Expression`): a parameter reference (0 is the receiver,
+/// `i + 1` the value parameter `i`) tested for `null` or for a type, a constant, or a conjunction
+/// or disjunction. Flags: bit 0 negated, bit 1 the `null` check.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct MExpression {
+    pub flags: i32,
+    pub parameter: Option<i32>,
+    /// `TRUE` 0, `FALSE` 1, `NULL` 2.
+    pub constant: Option<i32>,
+    pub is_instance: Option<MType>,
+    pub and: Vec<MExpression>,
+    pub or: Vec<MExpression>,
+}
+
+/// An effect of a contract (`Effect`): `returns(value) implies condition`, `returnsNotNull()`,
+/// or `callsInPlace(parameter, kind)`.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct MEffect {
+    /// `RETURNS_CONSTANT` 0, `CALLS` 1, `RETURNS_NOT_NULL` 2, `RETURNS_RESULT_OF` 3.
+    pub effect_type: i32,
+    pub arguments: Vec<MExpression>,
+    pub conclusion: Option<MExpression>,
+    pub kind: Option<i32>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MFunction {
     pub flags: i32,
@@ -136,6 +161,8 @@ pub struct MFunction {
     pub value_parameters: Vec<MValueParameter>,
     pub return_type: MType,
     pub jvm: Option<MJvmSignature>,
+    /// The function's contract (`Function.contract`, field 32).
+    pub contract: Vec<MEffect>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -563,6 +590,37 @@ impl Reader<'_> {
         Ok(parameter)
     }
 
+    fn effect(&self, bytes: &[u8]) -> Result<MEffect, String> {
+        let mut effect = MEffect::default();
+        for (field, value) in fields(bytes)? {
+            match field {
+                1 => effect.effect_type = int(value)? as i32,
+                2 => effect.arguments.push(self.expression(message(value)?)?),
+                3 => effect.conclusion = Some(self.expression(message(value)?)?),
+                4 => effect.kind = Some(int(value)? as i32),
+                _ => {}
+            }
+        }
+        Ok(effect)
+    }
+
+    fn expression(&self, bytes: &[u8]) -> Result<MExpression, String> {
+        let mut expression = MExpression::default();
+        for (field, value) in fields(bytes)? {
+            match field {
+                1 => expression.flags = int(value)? as i32,
+                2 => expression.parameter = Some(int(value)? as i32),
+                3 => expression.constant = Some(int(value)? as i32),
+                4 => expression.is_instance = Some(self.ty(message(value)?)?),
+                5 => expression.is_instance = Some(self.type_by_id(int(value)?)?),
+                6 => expression.and.push(self.expression(message(value)?)?),
+                7 => expression.or.push(self.expression(message(value)?)?),
+                _ => {}
+            }
+        }
+        Ok(expression)
+    }
+
     fn jvm_signature(&self, bytes: &[u8]) -> Result<MJvmSignature, String> {
         let mut signature = MJvmSignature::default();
         for (field, value) in fields(bytes)? {
@@ -587,6 +645,7 @@ impl Reader<'_> {
             value_parameters: Vec::new(),
             return_type: reader.ty(&[])?,
             jvm: None,
+            contract: Vec::new(),
         };
         let mut old_flags = None;
         let mut has_flags = false;
@@ -612,6 +671,13 @@ impl Reader<'_> {
                     .value_parameters
                     .push(reader.value_parameter(message(value)?)?),
                 JVM_SIGNATURE => function.jvm = Some(reader.jvm_signature(message(value)?)?),
+                32 => {
+                    for (field, effect) in fields(message(value)?)? {
+                        if field == 1 {
+                            function.contract.push(reader.effect(message(effect)?)?);
+                        }
+                    }
+                }
                 _ => {}
             }
         }

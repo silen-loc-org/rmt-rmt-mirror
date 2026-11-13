@@ -21,6 +21,7 @@ struct Variable {
     fixed: Option<Type>,
 }
 
+#[derive(Clone)]
 pub struct Inference<'s, 'a> {
     session: &'s Session<'a>,
     variables: HashMap<TypeParamId, Variable>,

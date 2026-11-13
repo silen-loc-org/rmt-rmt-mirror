@@ -95,6 +95,43 @@ pub struct FunctionFlags {
     pub is_override: bool,
 }
 
+/// What a function's call tells about its arguments when it returns (a Kotlin contract).
+#[derive(Debug, Clone)]
+pub struct ContractEffect {
+    pub returns: ContractReturn,
+    pub condition: ContractCondition,
+}
+
+/// The result an effect is conditioned on: `returns()`, `returns(true)`, `returns(false)`,
+/// `returns(null)`, or `returnsNotNull()`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ContractReturn {
+    Any,
+    True,
+    False,
+    Null,
+    NotNull,
+}
+
+#[derive(Debug, Clone)]
+pub enum ContractCondition {
+    /// A parameter (0 the receiver, `i + 1` value parameter `i`) is `null` or of a type; negated
+    /// when `!= null` or `!is`.
+    Null {
+        parameter: usize,
+        negated: bool,
+    },
+    Is {
+        parameter: usize,
+        negated: bool,
+        ty: Type,
+    },
+    And(Vec<ContractCondition>),
+    Or(Vec<ContractCondition>),
+    /// A condition rmt does not interpret.
+    Other,
+}
+
 pub struct FunctionSymbol<'a> {
     pub name: String,
     pub owner: Owner,
@@ -110,6 +147,8 @@ pub struct FunctionSymbol<'a> {
     pub jvm_descriptor: Option<String>,
     pub origin: Origin,
     pub declaration: Option<&'a FunctionDeclaration>,
+    /// The effects of the function's contract, from its metadata.
+    pub contract: Rc<Vec<ContractEffect>>,
 }
 
 pub struct PropertySymbol<'a> {
