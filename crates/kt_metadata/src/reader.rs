@@ -21,12 +21,12 @@ pub fn decode_bytes(strings: &[String]) -> Result<Vec<u8>, String> {
 
 /// A protobuf field value: a varint or a length-delimited payload.
 #[derive(Clone, Copy)]
-enum Value<'a> {
+pub(crate) enum Value<'a> {
     Varint(u64),
     Bytes(&'a [u8]),
 }
 
-fn fields(bytes: &[u8]) -> Result<Vec<(u32, Value<'_>)>, String> {
+pub(crate) fn fields(bytes: &[u8]) -> Result<Vec<(u32, Value<'_>)>, String> {
     let mut out = Vec::new();
     let mut position = 0;
     while position < bytes.len() {
@@ -50,7 +50,7 @@ fn fields(bytes: &[u8]) -> Result<Vec<(u32, Value<'_>)>, String> {
     Ok(out)
 }
 
-fn varint(bytes: &[u8], position: &mut usize) -> Result<u64, String> {
+pub(crate) fn varint(bytes: &[u8], position: &mut usize) -> Result<u64, String> {
     let mut value = 0u64;
     let mut shift = 0;
     loop {
@@ -67,14 +67,14 @@ fn varint(bytes: &[u8], position: &mut usize) -> Result<u64, String> {
     }
 }
 
-fn int(value: Value<'_>) -> Result<i64, String> {
+pub(crate) fn int(value: Value<'_>) -> Result<i64, String> {
     match value {
         Value::Varint(value) => Ok(value as i64),
         Value::Bytes(_) => Err("expected a varint field".to_owned()),
     }
 }
 
-fn message(value: Value<'_>) -> Result<&[u8], String> {
+pub(crate) fn message(value: Value<'_>) -> Result<&[u8], String> {
     match value {
         Value::Bytes(bytes) => Ok(bytes),
         Value::Varint(_) => Err("expected a message field".to_owned()),
@@ -102,6 +102,10 @@ pub fn read_string_table(data: &[u8], data2: &[String]) -> Result<(Vec<String>, 
         .ok_or("truncated string table")?;
     let mut strings = Vec::new();
     for (number, value) in fields(&data[position..end])? {
+        // `local_name` (field 5) marks which strings name local classes; it adds no strings.
+        if number == 5 {
+            continue;
+        }
         if number != 1 {
             return Err(format!("unexpected string table field {number}"));
         }

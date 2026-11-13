@@ -1,0 +1,1712 @@
+//! The session: symbols of the module and the classpath, loaded on demand, and the conversion of
+//! written, metadata and Java types into `Type`.
+
+use std::cell::{Ref, RefCell};
+use std::collections::HashMap;
+use std::rc::Rc;
+
+use kt_metadata::model::{
+    self as m, MClass, MClassKind, MClassifier, MFunction, MModality, MProperty, MType,
+    MTypeArgument, MTypeParameter, MValueParameter, MVariance, MVisibility,
+};
+use kt_parse::ast::{
+    ClassDeclaration, ClassKind as AstClassKind, Declaration, FunctionDeclaration, Member,
+    Modifiers, Parameter, PropertyDeclaration, TypeArgument, TypeParameter, TypeRef,
+};
+
+use crate::classpath::{Classpath, class_id_of_metadata_name};
+use crate::java::{
+    JArg, JType, JTypeParam, parse_class_signature, parse_field_signature, parse_method_signature,
+};
+use crate::module::{SourceModule, class_name};
+use crate::names::ClassId;
+use crate::resolve::{Classifier, Resolver};
+use crate::symbols::*;
+use crate::types::{Type, TypeArg, TypeParamId, Variance, java_to_kotlin, kotlin};
+
+/// What a written type can see: the file, the classes it is in (outermost first), and the type
+/// parameters in scope (innermost last).
+#[derive(Debug, Clone, Default)]
+pub struct TypeContext {
+    pub file: usize,
+    pub classes: Vec<ClassId>,
+    pub params: Vec<(String, TypeParamId)>,
+}
+
+impl TypeContext {
+    fn param(&self, name: &str) -> Option<TypeParamId> {
+        self.params
+            .iter()
+            .rev()
+            .find(|(param, _)| param == name)
+            .map(|(_, id)| *id)
+    }
+}
+
+/// A problem found while loading symbols: the file (if in the sources), the line, and the message.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Diagnostic {
+    pub file: Option<usize>,
+    pub line: u32,
+    pub message: String,
+}
+
+struct Alias {
+    params: Vec<TypeParamId>,
+    expanded: Type,
+}
+
+/// A typealias by package and name.
+type AliasKey = (String, String);
+
+/// The top-level functions and properties of a package, from the sources and the libraries.
+#[derive(Default)]
+pub struct PackageScope<'a> {
+    pub functions: HashMap<String, Vec<Rc<FunctionSymbol<'a>>>>,
+    pub properties: HashMap<String, Vec<Rc<PropertySymbol<'a>>>>,
+}
+
+pub struct Session<'a> {
+    pub module: &'a SourceModule<'a>,
+    pub classpath: &'a Classpath,
+    pub resolver: Resolver<'a>,
+    params: RefCell<Vec<TypeParamData>>,
+    classes: RefCell<HashMap<ClassId, Option<Rc<ClassSymbol<'a>>>>>,
+    aliases: RefCell<HashMap<AliasKey, Option<Rc<Alias>>>>,
+    packages: RefCell<HashMap<String, Rc<PackageScope<'a>>>>,
+    pub diagnostics: RefCell<Vec<Diagnostic>>,
+}
+
+/// Type-parameter ids of a metadata declaration and its containers, by metadata id and by name.
+#[derive(Default, Clone)]
+struct MetaScope {
+    by_id: Vec<(i32, TypeParamId)>,
+    by_name: Vec<(String, TypeParamId)>,
+}
+
+impl<'a> Session<'a> {
+    pub fn new(module: &'a SourceModule<'a>, classpath: &'a Classpath) -> Self {
+        Session {
+            module,
+            classpath,
+            resolver: Resolver::new(module, classpath),
+            params: RefCell::new(Vec::new()),
+            classes: RefCell::new(HashMap::new()),
+            aliases: RefCell::new(HashMap::new()),
+            packages: RefCell::new(HashMap::new()),
+            diagnostics: RefCell::new(Vec::new()),
+        }
+    }
+
+    fn report(&self, file: Option<usize>, line: u32, message: impl Into<String>) {
+        self.diagnostics.borrow_mut().push(Diagnostic {
+            file,
+            line,
+            message: message.into(),
+        });
+    }
+
+    pub fn type_param(&self, id: TypeParamId) -> Ref<'_, TypeParamData> {
+        Ref::map(self.params.borrow(), |params| &params[id.0 as usize])
+    }
+
+    fn new_param(&self, name: &str, variance: Variance, reified: bool) -> TypeParamId {
+        let mut params = self.params.borrow_mut();
+        params.push(TypeParamData {
+            name: name.to_owned(),
+            variance,
+            reified,
+            bounds: Vec::new(),
+        });
+        TypeParamId(u32::try_from(params.len() - 1).expect("too many type parameters"))
+    }
+
+    fn set_bounds(&self, id: TypeParamId, bounds: Vec<Type>) {
+        self.params.borrow_mut()[id.0 as usize].bounds = bounds;
+    }
+
+    // ---- written types ----
+
+    /// The type a written type denotes in a context. Names that resolve to nothing are reported
+    /// and become `Type::Error`.
+    pub fn type_of(&self, ty: &TypeRef, context: &TypeContext) -> Result<Type, String> {
+        match ty {
+            TypeRef::Function {
+                receiver,
+                parameters,
+                result,
+                nullable,
+                ..
+            } => {
+                let receiver = match receiver {
+                    Some(receiver) => Some(self.type_of(receiver, context)?),
+                    None => None,
+                };
+                let mut converted = Vec::with_capacity(parameters.len());
+                for parameter in parameters {
+                    converted.push(self.type_of(&parameter.ty, context)?);
+                }
+                let result = self.type_of(result, context)?;
+                Ok(Type::function(receiver, converted, result).with_nullable(*nullable))
+            }
+            TypeRef::Named {
+                parts,
+                nullable,
+                line,
+            } => {
+                let names: Vec<String> = context
+                    .params
+                    .iter()
+                    .map(|(name, _)| name.clone())
+                    .collect();
+                let classifier =
+                    self.resolver
+                        .classifier_in(parts, context.file, &names, &context.classes)?;
+                // Only the innermost part's arguments count for a class that is not inner.
+                let mut args = Vec::new();
+                for argument in parts
+                    .last()
+                    .map(|part| part.arguments.as_slice())
+                    .unwrap_or_default()
+                {
+                    args.push(match argument {
+                        TypeArgument::Star => TypeArg::Star,
+                        TypeArgument::Type { variance, ty } => {
+                            let variance = match variance.as_deref() {
+                                Some("in") => Variance::In,
+                                Some("out") => Variance::Out,
+                                _ => Variance::Invariant,
+                            };
+                            TypeArg::Type(variance, self.type_of(ty, context)?)
+                        }
+                    });
+                }
+                let ty = match classifier {
+                    Some(Classifier::TypeParameter(name)) => match context.param(&name) {
+                        Some(id) => Type::Param {
+                            id,
+                            nullable: false,
+                        },
+                        None => Type::Error,
+                    },
+                    Some(Classifier::Class(id)) => Type::class(id, args),
+                    Some(Classifier::TypeAlias(package, name)) => {
+                        match self.alias(&package, &name)? {
+                            Some(alias) => {
+                                let map: HashMap<TypeParamId, TypeArg> =
+                                    alias.params.iter().copied().zip(args).collect();
+                                substitute(&alias.expanded, &map)
+                            }
+                            None => {
+                                self.report(Some(context.file), *line, format!("typealias {name}"));
+                                Type::Error
+                            }
+                        }
+                    }
+                    None => {
+                        let name: Vec<&str> = parts.iter().map(|p| p.name.as_str()).collect();
+                        self.report(
+                            Some(context.file),
+                            *line,
+                            format!("unresolved type {}", name.join(".")),
+                        );
+                        Type::Error
+                    }
+                };
+                Ok(if *nullable {
+                    ty.with_nullable(true)
+                } else {
+                    ty
+                })
+            }
+        }
+    }
+
+    fn alias(&self, package: &str, name: &str) -> Result<Option<Rc<Alias>>, String> {
+        let key = (package.to_owned(), name.to_owned());
+        if let Some(found) = self.aliases.borrow().get(&key) {
+            return Ok(found.clone());
+        }
+        let alias = if let Some((file, declaration)) = self.module.typealias_declarations.get(&key)
+        {
+            let mut context = TypeContext {
+                file: *file,
+                ..TypeContext::default()
+            };
+            let params = self.source_type_params(&declaration.type_parameters, &mut context)?;
+            let expanded = self.type_of(&declaration.ty, &context)?;
+            Some(Rc::new(Alias { params, expanded }))
+        } else {
+            let mut found = None;
+            for facade in self.classpath.facades(package)?.iter() {
+                if let Some(alias) = facade.members.typealiases.iter().find(|a| a.name == name) {
+                    let mut scope = MetaScope::default();
+                    let params = self.meta_type_params(&alias.type_parameters, &mut scope);
+                    let expanded = self.meta_type(&alias.expanded, &scope);
+                    found = Some(Rc::new(Alias { params, expanded }));
+                    break;
+                }
+            }
+            found
+        };
+        self.aliases.borrow_mut().insert(key, alias.clone());
+        Ok(alias)
+    }
+
+    /// Allocates the type parameters of a source declaration, adds them to the context, and
+    /// converts their bounds.
+    fn source_type_params(
+        &self,
+        parameters: &[TypeParameter],
+        context: &mut TypeContext,
+    ) -> Result<Vec<TypeParamId>, String> {
+        let mut ids = Vec::with_capacity(parameters.len());
+        for parameter in parameters {
+            let variance = if parameter.modifiers.has("in") {
+                Variance::In
+            } else if parameter.modifiers.has("out") {
+                Variance::Out
+            } else {
+                Variance::Invariant
+            };
+            let id = self.new_param(
+                &parameter.name,
+                variance,
+                parameter.modifiers.has("reified"),
+            );
+            context.params.push((parameter.name.clone(), id));
+            ids.push(id);
+        }
+        for (parameter, id) in parameters.iter().zip(&ids) {
+            let bounds = match &parameter.bound {
+                Some(bound) => vec![self.type_of(bound, context)?],
+                None => vec![Type::nullable_any()],
+            };
+            self.set_bounds(*id, bounds);
+        }
+        Ok(ids)
+    }
+
+    // ---- metadata types ----
+
+    fn meta_type_params(
+        &self,
+        parameters: &[MTypeParameter],
+        scope: &mut MetaScope,
+    ) -> Vec<TypeParamId> {
+        let mut ids = Vec::with_capacity(parameters.len());
+        for parameter in parameters {
+            let variance = match parameter.variance {
+                MVariance::In => Variance::In,
+                MVariance::Out => Variance::Out,
+                MVariance::Invariant => Variance::Invariant,
+            };
+            let id = self.new_param(&parameter.name, variance, parameter.reified);
+            scope.by_id.push((parameter.id, id));
+            scope.by_name.push((parameter.name.clone(), id));
+            ids.push(id);
+        }
+        for (parameter, id) in parameters.iter().zip(&ids) {
+            let bounds = if parameter.upper_bounds.is_empty() {
+                vec![Type::nullable_any()]
+            } else {
+                parameter
+                    .upper_bounds
+                    .iter()
+                    .map(|bound| self.meta_type(bound, scope))
+                    .collect()
+            };
+            self.set_bounds(*id, bounds);
+        }
+        ids
+    }
+
+    fn meta_type(&self, ty: &MType, scope: &MetaScope) -> Type {
+        let lower = match &ty.classifier {
+            MClassifier::Class(name) => {
+                let mut args: Vec<TypeArg> = ty
+                    .arguments
+                    .iter()
+                    .map(|argument| match argument {
+                        MTypeArgument::Star => TypeArg::Star,
+                        MTypeArgument::Type { variance, ty } => TypeArg::Type(
+                            match variance {
+                                MVariance::In => Variance::In,
+                                MVariance::Out => Variance::Out,
+                                MVariance::Invariant => Variance::Invariant,
+                            },
+                            self.meta_type(ty, scope),
+                        ),
+                    })
+                    .collect();
+                if let Some(outer) = &ty.outer {
+                    args.extend(self.meta_type(outer, scope).args().iter().cloned());
+                }
+                Type::Class {
+                    id: class_id_of_metadata_name(name),
+                    args,
+                    nullable: ty.nullable,
+                    extension: ty.is_extension_function_type(),
+                }
+            }
+            MClassifier::TypeParameter(id) => {
+                match scope.by_id.iter().rev().find(|(meta, _)| meta == id) {
+                    Some((_, id)) => Type::Param {
+                        id: *id,
+                        nullable: ty.nullable,
+                    },
+                    None => Type::Error,
+                }
+            }
+            MClassifier::TypeParameterName(name) => {
+                match scope.by_name.iter().rev().find(|(param, _)| param == name) {
+                    Some((_, id)) => Type::Param {
+                        id: *id,
+                        nullable: ty.nullable,
+                    },
+                    None => Type::Error,
+                }
+            }
+            MClassifier::TypeAlias(_) => Type::Error,
+        };
+        match &ty.flexible_upper_bound {
+            Some(upper) => Type::Flexible(Box::new(lower), Box::new(self.meta_type(upper, scope))),
+            None => lower,
+        }
+    }
+
+    fn meta_value_param(&self, parameter: &MValueParameter, scope: &MetaScope) -> ValueParam {
+        ValueParam {
+            name: parameter.name.clone(),
+            ty: self.meta_type(&parameter.ty, scope),
+            vararg_element: parameter
+                .vararg_element
+                .as_ref()
+                .map(|element| self.meta_type(element, scope)),
+            has_default: parameter.declares_default(),
+            crossinline: parameter.is_crossinline(),
+            noinline: parameter.is_noinline(),
+        }
+    }
+
+    fn meta_function(
+        &self,
+        function: &MFunction,
+        owner: Owner,
+        scope: &MetaScope,
+        origin: Origin,
+    ) -> FunctionSymbol<'a> {
+        let mut scope = scope.clone();
+        let type_params = self.meta_type_params(&function.type_parameters, &mut scope);
+        let flags = function.flags;
+        FunctionSymbol {
+            name: function.name.clone(),
+            owner,
+            type_params,
+            receiver: function
+                .receiver
+                .as_ref()
+                .map(|r| self.meta_type(r, &scope)),
+            params: function
+                .value_parameters
+                .iter()
+                .map(|p| self.meta_value_param(p, &scope))
+                .collect(),
+            return_type: self.meta_type(&function.return_type, &scope),
+            visibility: visibility_of(m::visibility(flags)),
+            modality: modality_of(m::modality(flags)),
+            flags: FunctionFlags {
+                inline: m::function_flags::is_inline(flags),
+                operator: m::function_flags::is_operator(flags),
+                infix: m::function_flags::is_infix(flags),
+                suspend: m::function_flags::is_suspend(flags),
+                external: m::function_flags::is_external(flags),
+                tailrec: m::function_flags::is_tailrec(flags),
+                is_static: false,
+                is_override: m::function_flags::member_kind(flags) == 1,
+            },
+            jvm_name: function.jvm.as_ref().and_then(|s| s.name.clone()),
+            jvm_descriptor: function.jvm.as_ref().and_then(|s| s.descriptor.clone()),
+            origin,
+            declaration: None,
+        }
+    }
+
+    fn meta_property(
+        &self,
+        property: &MProperty,
+        owner: Owner,
+        scope: &MetaScope,
+        origin: Origin,
+    ) -> PropertySymbol<'a> {
+        let mut scope = scope.clone();
+        let type_params = self.meta_type_params(&property.type_parameters, &mut scope);
+        let flags = property.flags;
+        let pair = |s: &Option<m::MJvmSignature>| {
+            s.as_ref().map(|s| (s.name.clone(), s.descriptor.clone()))
+        };
+        PropertySymbol {
+            name: property.name.clone(),
+            owner,
+            type_params,
+            receiver: property
+                .receiver
+                .as_ref()
+                .map(|r| self.meta_type(r, &scope)),
+            ty: self.meta_type(&property.return_type, &scope),
+            is_var: m::property_flags::is_var(flags),
+            is_const: m::property_flags::is_const(flags),
+            is_lateinit: m::property_flags::is_lateinit(flags),
+            visibility: visibility_of(m::visibility(flags)),
+            modality: modality_of(m::modality(flags)),
+            java_field: false,
+            is_static: false,
+            getter_jvm: pair(&property.jvm.getter),
+            setter_jvm: pair(&property.jvm.setter),
+            field_jvm: pair(&property.jvm.field),
+            origin,
+            declaration: None,
+            constructor_parameter: None,
+        }
+    }
+
+    // ---- classes ----
+
+    /// The class with this id, from the sources or the classpath; `None` if there is none.
+    pub fn class(&self, id: &ClassId) -> Result<Option<Rc<ClassSymbol<'a>>>, String> {
+        if let Some(found) = self.classes.borrow().get(id) {
+            return Ok(found.clone());
+        }
+        let class = if self.module.classes.contains_key(id) {
+            Some(Rc::new(self.source_class(id)?))
+        } else if let Some(class) = self.synthetic_function_class(id) {
+            Some(Rc::new(class))
+        } else if let Some(builtin) = self.classpath.builtin_class(id) {
+            Some(Rc::new(self.metadata_class(id, &builtin, Origin::Builtin)))
+        } else {
+            match self.classpath.class_file(&id.internal_name())? {
+                Some(bytes) => {
+                    let java = kt_classfile::read_java_class(&bytes)
+                        .map_err(|error| format!("{}: {error}", id.internal_name()))?;
+                    match &java.metadata {
+                        Some(metadata) if metadata.kind == 1 => {
+                            let class = m::read_class_metadata(&metadata.data1, &metadata.data2)
+                                .map_err(|error| format!("{}: {error}", id.internal_name()))?;
+                            Some(Rc::new(self.metadata_class(id, &class, Origin::Kotlin)))
+                        }
+                        _ => Some(Rc::new(self.java_class(id, &java)?)),
+                    }
+                }
+                None => None,
+            }
+        };
+        self.classes.borrow_mut().insert(id.clone(), class.clone());
+        Ok(class)
+    }
+
+    /// `kotlin.FunctionN` and `kotlin.reflect.KFunctionN`, which no metadata declares: an interface
+    /// with `in P1 .. in PN, out R`, and for `FunctionN` an abstract operator `invoke`.
+    // Kotlin: compiler/fir/providers/src/org/jetbrains/kotlin/fir/resolve/providers/impl/FirExtensionSyntheticFunctionInterfaceProvider.kt
+    fn synthetic_function_class(&self, id: &ClassId) -> Option<ClassSymbol<'a>> {
+        let (reflect, arity) = match id.package.as_str() {
+            "kotlin" => (
+                false,
+                id.relative
+                    .strip_prefix("Function")?
+                    .parse::<usize>()
+                    .ok()?,
+            ),
+            "kotlin.reflect" => (
+                true,
+                id.relative
+                    .strip_prefix("KFunction")?
+                    .parse::<usize>()
+                    .ok()?,
+            ),
+            _ => return None,
+        };
+        let mut type_params: Vec<TypeParamId> = (1..=arity)
+            .map(|index| self.new_param(&format!("P{index}"), Variance::In, false))
+            .collect();
+        let result = self.new_param("R", Variance::Out, false);
+        type_params.push(result);
+        for param in &type_params {
+            self.set_bounds(*param, vec![Type::nullable_any()]);
+        }
+        let as_args = |params: &[TypeParamId]| -> Vec<TypeArg> {
+            params
+                .iter()
+                .map(|p| {
+                    TypeArg::Type(
+                        Variance::Invariant,
+                        Type::Param {
+                            id: *p,
+                            nullable: false,
+                        },
+                    )
+                })
+                .collect()
+        };
+        let result_type = Type::Param {
+            id: result,
+            nullable: false,
+        };
+        let supertypes = if reflect {
+            vec![
+                Type::class(
+                    ClassId::new("kotlin.reflect", "KFunction"),
+                    vec![TypeArg::Type(Variance::Invariant, result_type.clone())],
+                ),
+                Type::class(kotlin(&format!("Function{arity}")), as_args(&type_params)),
+            ]
+        } else {
+            vec![Type::class(
+                kotlin("Function"),
+                vec![TypeArg::Type(Variance::Invariant, result_type.clone())],
+            )]
+        };
+        let owner = Owner::Class(id.clone());
+        let functions = if reflect {
+            Vec::new()
+        } else {
+            vec![Rc::new(FunctionSymbol {
+                name: "invoke".to_owned(),
+                owner,
+                type_params: Vec::new(),
+                receiver: None,
+                params: type_params[..arity]
+                    .iter()
+                    .enumerate()
+                    .map(|(index, param)| ValueParam {
+                        name: format!("p{}", index + 1),
+                        ty: Type::Param {
+                            id: *param,
+                            nullable: false,
+                        },
+                        vararg_element: None,
+                        has_default: false,
+                        crossinline: false,
+                        noinline: false,
+                    })
+                    .collect(),
+                return_type: result_type,
+                visibility: Visibility::Public,
+                modality: Modality::Abstract,
+                flags: FunctionFlags {
+                    operator: true,
+                    ..FunctionFlags::default()
+                },
+                jvm_name: None,
+                jvm_descriptor: None,
+                origin: Origin::Builtin,
+                declaration: None,
+            })]
+        };
+        Some(ClassSymbol {
+            id: id.clone(),
+            kind: ClassKind::Interface,
+            modality: Modality::Abstract,
+            visibility: Visibility::Public,
+            is_data: false,
+            is_inner: false,
+            is_value: false,
+            is_fun_interface: false,
+            type_params,
+            supertypes,
+            companion: None,
+            nested: Vec::new(),
+            enum_entries: Vec::new(),
+            constructors: Vec::new(),
+            functions,
+            properties: Vec::new(),
+            origin: Origin::Builtin,
+            jvm_name: if reflect {
+                "kotlin/reflect/KFunction".to_owned()
+            } else {
+                format!("kotlin/jvm/functions/Function{arity}")
+            },
+        })
+    }
+
+    fn metadata_class(&self, id: &ClassId, class: &MClass, origin: Origin) -> ClassSymbol<'a> {
+        let mut scope = MetaScope::default();
+        let type_params = self.meta_type_params(&class.type_parameters, &mut scope);
+        let owner = Owner::Class(id.clone());
+        let kind = match class.kind() {
+            MClassKind::Class => ClassKind::Class,
+            MClassKind::Interface => ClassKind::Interface,
+            MClassKind::EnumClass => ClassKind::Enum,
+            MClassKind::EnumEntry => ClassKind::EnumEntry,
+            MClassKind::AnnotationClass => ClassKind::Annotation,
+            MClassKind::Object => ClassKind::Object,
+            MClassKind::CompanionObject => ClassKind::Companion,
+        };
+        let constructors = class
+            .constructors
+            .iter()
+            .map(|constructor| {
+                Rc::new(FunctionSymbol {
+                    name: "<init>".to_owned(),
+                    owner: owner.clone(),
+                    type_params: Vec::new(),
+                    receiver: None,
+                    params: constructor
+                        .value_parameters
+                        .iter()
+                        .map(|p| self.meta_value_param(p, &scope))
+                        .collect(),
+                    return_type: Type::class(
+                        id.clone(),
+                        type_params
+                            .iter()
+                            .map(|p| {
+                                TypeArg::Type(
+                                    Variance::Invariant,
+                                    Type::Param {
+                                        id: *p,
+                                        nullable: false,
+                                    },
+                                )
+                            })
+                            .collect(),
+                    ),
+                    visibility: visibility_of(m::visibility(constructor.flags)),
+                    modality: Modality::Final,
+                    flags: FunctionFlags::default(),
+                    jvm_name: None,
+                    jvm_descriptor: constructor.jvm.as_ref().and_then(|s| s.descriptor.clone()),
+                    origin,
+                    declaration: None,
+                })
+            })
+            .collect();
+        ClassSymbol {
+            id: id.clone(),
+            kind,
+            modality: modality_of(class.modality()),
+            visibility: visibility_of(class.visibility()),
+            is_data: class.is_data(),
+            is_inner: class.is_inner(),
+            is_value: class.is_value(),
+            is_fun_interface: class.is_fun_interface(),
+            supertypes: class
+                .supertypes
+                .iter()
+                .map(|ty| self.meta_type(ty, &scope))
+                .collect(),
+            type_params,
+            companion: class.companion_object.as_ref().map(|name| id.nested(name)),
+            nested: class.nested_classes.clone(),
+            enum_entries: class.enum_entries.clone(),
+            constructors,
+            functions: class
+                .functions
+                .iter()
+                .map(|f| Rc::new(self.meta_function(f, owner.clone(), &scope, origin)))
+                .collect(),
+            properties: class
+                .properties
+                .iter()
+                .map(|p| Rc::new(self.meta_property(p, owner.clone(), &scope, origin)))
+                .collect(),
+            origin,
+            jvm_name: id.internal_name(),
+        }
+    }
+
+    fn java_type(&self, ty: &JType, params: &[(String, TypeParamId)]) -> Type {
+        let flexible = |lower: Type, upper: Type| {
+            Type::Flexible(Box::new(lower), Box::new(upper.with_nullable(true)))
+        };
+        match ty {
+            JType::Primitive(code) => Type::simple(kotlin(match code {
+                'B' => "Byte",
+                'C' => "Char",
+                'D' => "Double",
+                'F' => "Float",
+                'I' => "Int",
+                'J' => "Long",
+                'S' => "Short",
+                'Z' => "Boolean",
+                _ => "Unit",
+            })),
+            JType::Var(name) => match params.iter().rev().find(|(param, _)| param == name) {
+                Some((_, id)) => {
+                    let param = Type::Param {
+                        id: *id,
+                        nullable: false,
+                    };
+                    flexible(param.clone(), param)
+                }
+                None => Type::Error,
+            },
+            JType::Array(element) => {
+                if let JType::Primitive(code) = element.as_ref() {
+                    let name = match code {
+                        'B' => "ByteArray",
+                        'C' => "CharArray",
+                        'D' => "DoubleArray",
+                        'F' => "FloatArray",
+                        'I' => "IntArray",
+                        'J' => "LongArray",
+                        'S' => "ShortArray",
+                        _ => "BooleanArray",
+                    };
+                    let array = Type::simple(kotlin(name));
+                    return flexible(array.clone(), array);
+                }
+                let element = self.java_type(element, params);
+                flexible(
+                    Type::class(
+                        kotlin("Array"),
+                        vec![TypeArg::Type(Variance::Invariant, element.clone())],
+                    ),
+                    Type::class(kotlin("Array"), vec![TypeArg::Type(Variance::Out, element)]),
+                )
+            }
+            JType::Class { name, args } => {
+                let args: Vec<TypeArg> = args
+                    .iter()
+                    .map(|arg| match arg {
+                        JArg::Star => TypeArg::Star,
+                        JArg::Exact(ty) => {
+                            TypeArg::Type(Variance::Invariant, self.java_type(ty, params))
+                        }
+                        JArg::Extends(ty) => {
+                            TypeArg::Type(Variance::Out, self.java_type(ty, params))
+                        }
+                        JArg::Super(ty) => TypeArg::Type(Variance::In, self.java_type(ty, params)),
+                    })
+                    .collect();
+                match java_to_kotlin(name) {
+                    Some((read_only, Some(mutable))) => flexible(
+                        Type::class(mutable, args.clone()),
+                        Type::class(read_only, args),
+                    ),
+                    Some((mapped, None)) => {
+                        let ty = Type::class(mapped, args);
+                        flexible(ty.clone(), ty)
+                    }
+                    None => {
+                        let ty = Type::class(class_id_of_internal_name(name), args);
+                        flexible(ty.clone(), ty)
+                    }
+                }
+            }
+        }
+    }
+
+    fn java_type_params(
+        &self,
+        params: &[JTypeParam],
+        scope: &mut Vec<(String, TypeParamId)>,
+    ) -> Vec<TypeParamId> {
+        let ids: Vec<TypeParamId> = params
+            .iter()
+            .map(|param| {
+                let id = self.new_param(&param.name, Variance::Invariant, false);
+                scope.push((param.name.clone(), id));
+                id
+            })
+            .collect();
+        for (param, id) in params.iter().zip(&ids) {
+            let bounds = if param.bounds.is_empty() {
+                vec![self.java_type(
+                    &JType::Class {
+                        name: "java/lang/Object".to_owned(),
+                        args: Vec::new(),
+                    },
+                    scope,
+                )]
+            } else {
+                param
+                    .bounds
+                    .iter()
+                    .map(|b| self.java_type(b, scope))
+                    .collect()
+            };
+            self.set_bounds(*id, bounds);
+        }
+        ids
+    }
+
+    fn java_class(
+        &self,
+        id: &ClassId,
+        class: &kt_classfile::JavaClass,
+    ) -> Result<ClassSymbol<'a>, String> {
+        const ACC_PUBLIC: u16 = 0x0001;
+        const ACC_PRIVATE: u16 = 0x0002;
+        const ACC_PROTECTED: u16 = 0x0004;
+        const ACC_STATIC: u16 = 0x0008;
+        const ACC_FINAL: u16 = 0x0010;
+        const ACC_BRIDGE: u16 = 0x0040;
+        const ACC_INTERFACE: u16 = 0x0200;
+        const ACC_ABSTRACT: u16 = 0x0400;
+        const ACC_SYNTHETIC: u16 = 0x1000;
+        const ACC_ANNOTATION: u16 = 0x2000;
+        const ACC_ENUM: u16 = 0x4000;
+        let visibility = |access: u16| {
+            if access & ACC_PUBLIC != 0 {
+                Visibility::Public
+            } else if access & ACC_PROTECTED != 0 {
+                Visibility::Protected
+            } else if access & ACC_PRIVATE != 0 {
+                Visibility::Private
+            } else {
+                Visibility::Internal
+            }
+        };
+        let mut scope = Vec::new();
+        let (type_params, superclass, interfaces) = match &class.signature {
+            Some(signature) => {
+                let parsed = parse_class_signature(signature)?;
+                let ids = self.java_type_params(&parsed.type_params, &mut scope);
+                (ids, parsed.superclass, parsed.interfaces)
+            }
+            None => (
+                Vec::new(),
+                class.super_name.as_ref().map(|name| JType::Class {
+                    name: name.clone(),
+                    args: Vec::new(),
+                }),
+                class
+                    .interfaces
+                    .iter()
+                    .map(|name| JType::Class {
+                        name: name.clone(),
+                        args: Vec::new(),
+                    })
+                    .collect(),
+            ),
+        };
+        let interface = class.access & ACC_INTERFACE != 0;
+        let mut supertypes = Vec::new();
+        for ty in superclass.iter().chain(&interfaces) {
+            if interface && matches!(ty, JType::Class { name, .. } if name == "java/lang/Object") {
+                continue;
+            }
+            // Supertypes are not flexible.
+            supertypes.push(self.java_type(ty, &scope).with_nullable(false));
+        }
+        if supertypes.is_empty() {
+            supertypes.push(Type::any());
+        }
+        let owner = Owner::Class(id.clone());
+        let mut constructors = Vec::new();
+        let mut functions = Vec::new();
+        for method in &class.methods {
+            if method.access & (ACC_SYNTHETIC | ACC_BRIDGE) != 0 || method.name == "<clinit>" {
+                continue;
+            }
+            let signature = method.signature.as_deref().unwrap_or(&method.descriptor);
+            let Ok(parsed) = parse_method_signature(signature) else {
+                continue;
+            };
+            let mut method_scope = scope.clone();
+            let method_params = self.java_type_params(&parsed.type_params, &mut method_scope);
+            let params: Vec<ValueParam> = parsed
+                .params
+                .iter()
+                .enumerate()
+                .map(|(index, ty)| ValueParam {
+                    name: format!("p{index}"),
+                    ty: self.java_type(ty, &method_scope),
+                    vararg_element: None,
+                    has_default: false,
+                    crossinline: false,
+                    noinline: false,
+                })
+                .collect();
+            let symbol = FunctionSymbol {
+                name: method.name.clone(),
+                owner: owner.clone(),
+                type_params: method_params,
+                receiver: None,
+                params,
+                return_type: self.java_type(&parsed.result, &method_scope),
+                visibility: visibility(method.access),
+                modality: if method.access & ACC_ABSTRACT != 0 {
+                    Modality::Abstract
+                } else if method.access & ACC_FINAL != 0 {
+                    Modality::Final
+                } else {
+                    Modality::Open
+                },
+                flags: FunctionFlags {
+                    is_static: method.access & ACC_STATIC != 0,
+                    ..FunctionFlags::default()
+                },
+                jvm_name: Some(method.name.clone()),
+                jvm_descriptor: Some(method.descriptor.clone()),
+                origin: Origin::Java,
+                declaration: None,
+            };
+            if method.name == "<init>" {
+                constructors.push(Rc::new(symbol));
+            } else {
+                functions.push(Rc::new(symbol));
+            }
+        }
+        let mut properties = Vec::new();
+        for field in &class.fields {
+            if field.access & ACC_SYNTHETIC != 0 {
+                continue;
+            }
+            let signature = field.signature.as_deref().unwrap_or(&field.descriptor);
+            let Ok(parsed) = parse_field_signature(signature) else {
+                continue;
+            };
+            let is_static = field.access & ACC_STATIC != 0;
+            let ty = if field.access & ACC_ENUM != 0 {
+                Type::simple(id.clone())
+            } else {
+                self.java_type(&parsed, &scope)
+            };
+            properties.push(Rc::new(PropertySymbol {
+                name: field.name.clone(),
+                owner: owner.clone(),
+                type_params: Vec::new(),
+                receiver: None,
+                ty,
+                is_var: field.access & ACC_FINAL == 0,
+                is_const: false,
+                is_lateinit: false,
+                visibility: visibility(field.access),
+                modality: Modality::Final,
+                java_field: true,
+                is_static,
+                getter_jvm: None,
+                setter_jvm: None,
+                field_jvm: Some((Some(field.name.clone()), Some(field.descriptor.clone()))),
+                origin: Origin::Java,
+                declaration: None,
+                constructor_parameter: None,
+            }));
+        }
+        let nested = class
+            .inner_classes
+            .iter()
+            .filter(|entry| entry.outer.as_deref() == Some(class.name.as_str()))
+            .filter_map(|entry| entry.simple_name.clone())
+            .collect();
+        let enum_entries = class
+            .fields
+            .iter()
+            .filter(|field| field.access & ACC_ENUM != 0)
+            .map(|field| field.name.clone())
+            .collect();
+        Ok(ClassSymbol {
+            id: id.clone(),
+            kind: if class.access & ACC_ANNOTATION != 0 {
+                ClassKind::Annotation
+            } else if interface {
+                ClassKind::Interface
+            } else if class.access & ACC_ENUM != 0 {
+                ClassKind::Enum
+            } else {
+                ClassKind::Class
+            },
+            modality: if interface || class.access & ACC_ABSTRACT != 0 {
+                Modality::Abstract
+            } else if class.access & ACC_FINAL != 0 {
+                Modality::Final
+            } else {
+                Modality::Open
+            },
+            visibility: visibility(class.access),
+            is_data: false,
+            is_inner: false,
+            is_value: false,
+            is_fun_interface: false,
+            type_params,
+            supertypes,
+            companion: None,
+            nested,
+            enum_entries,
+            constructors,
+            functions,
+            properties,
+            origin: Origin::Java,
+            jvm_name: class.name.clone(),
+        })
+    }
+
+    /// The type context of the body of a source class: its file, the class chain, and the type
+    /// parameters of the class (and of its outer classes, for an inner class).
+    pub fn class_context(&self, id: &ClassId) -> Result<TypeContext, String> {
+        let source = self
+            .module
+            .classes
+            .get(id)
+            .ok_or_else(|| format!("{id} is not a source class"))?;
+        let mut chain = vec![id.clone()];
+        let mut outer = source.outer.clone();
+        while let Some(outer_id) = outer {
+            outer = self
+                .module
+                .classes
+                .get(&outer_id)
+                .and_then(|c| c.outer.clone());
+            chain.insert(0, outer_id);
+        }
+        let mut context = TypeContext {
+            file: source.file,
+            classes: chain.clone(),
+            params: Vec::new(),
+        };
+        for (index, class_id) in chain.iter().enumerate() {
+            let inner_or_self = index + 1 == chain.len()
+                || chain[index + 1..].iter().all(|c| {
+                    self.module
+                        .classes
+                        .get(c)
+                        .is_some_and(|s| s.declaration.modifiers.has("inner"))
+                });
+            if !inner_or_self {
+                continue;
+            }
+            let symbol = self
+                .class(class_id)?
+                .ok_or_else(|| format!("{class_id} not loaded"))?;
+            let declaration = self.module.classes[class_id].declaration;
+            for (parameter, id) in declaration.type_parameters.iter().zip(&symbol.type_params) {
+                context.params.push((parameter.name.clone(), *id));
+            }
+        }
+        Ok(context)
+    }
+
+    fn source_class(&self, id: &ClassId) -> Result<ClassSymbol<'a>, String> {
+        let source = &self.module.classes[id];
+        let declaration: &'a ClassDeclaration = source.declaration;
+        let modifiers = &declaration.modifiers;
+        let kind = match declaration.kind {
+            AstClassKind::Interface => ClassKind::Interface,
+            AstClassKind::Object if modifiers.has("companion") => ClassKind::Companion,
+            AstClassKind::Object => ClassKind::Object,
+            AstClassKind::Class if modifiers.has("enum") => ClassKind::Enum,
+            AstClassKind::Class if modifiers.has("annotation") => ClassKind::Annotation,
+            AstClassKind::Class => ClassKind::Class,
+        };
+        // The header sees the outer classes and their type parameters (for an inner class), and its
+        // own type parameters, but not its own nested classes.
+        let mut header = match &source.outer {
+            Some(outer) => {
+                let mut context = self.class_context(outer)?;
+                if !modifiers.has("inner") {
+                    context.params.clear();
+                }
+                context
+            }
+            None => TypeContext {
+                file: source.file,
+                ..TypeContext::default()
+            },
+        };
+        let type_params = self.source_type_params(&declaration.type_parameters, &mut header)?;
+        let mut supertypes = Vec::new();
+        for supertype in &declaration.supertypes {
+            supertypes.push(self.type_of(&supertype.ty, &header)?);
+        }
+        if kind == ClassKind::Enum {
+            supertypes.insert(
+                0,
+                Type::class(
+                    kotlin("Enum"),
+                    vec![TypeArg::Type(Variance::Invariant, Type::simple(id.clone()))],
+                ),
+            );
+        }
+        if supertypes.is_empty() {
+            supertypes.push(Type::any());
+        }
+        // Register the class before its members, so that member types may refer to it.
+        let modality = if kind == ClassKind::Interface || modifiers.has("abstract") {
+            Modality::Abstract
+        } else if modifiers.has("sealed") {
+            Modality::Sealed
+        } else if modifiers.has("open") {
+            Modality::Open
+        } else {
+            Modality::Final
+        };
+        let class_type = Type::class(
+            id.clone(),
+            type_params
+                .iter()
+                .map(|p| {
+                    TypeArg::Type(
+                        Variance::Invariant,
+                        Type::Param {
+                            id: *p,
+                            nullable: false,
+                        },
+                    )
+                })
+                .collect(),
+        );
+        let skeleton = ClassSymbol {
+            id: id.clone(),
+            kind,
+            modality,
+            visibility: visibility_of_modifiers(modifiers, Visibility::Public),
+            is_data: modifiers.has("data"),
+            is_inner: modifiers.has("inner"),
+            is_value: modifiers.has("value"),
+            is_fun_interface: modifiers.has("fun"),
+            type_params: type_params.clone(),
+            supertypes,
+            companion: self.module.companion(id),
+            nested: self
+                .module
+                .nested_names(id)
+                .into_iter()
+                .map(str::to_owned)
+                .collect(),
+            enum_entries: declaration
+                .body
+                .as_ref()
+                .map(|body| body.enum_entries.iter().map(|e| e.name.clone()).collect())
+                .unwrap_or_default(),
+            constructors: Vec::new(),
+            functions: Vec::new(),
+            properties: Vec::new(),
+            origin: Origin::Source { file: source.file },
+            jvm_name: id.internal_name(),
+        };
+        self.classes
+            .borrow_mut()
+            .insert(id.clone(), Some(Rc::new(skeleton)));
+        let context = self.class_context(id)?;
+        let owner = Owner::Class(id.clone());
+        let origin = Origin::Source { file: source.file };
+        let mut constructors = Vec::new();
+        let mut properties = Vec::new();
+        let mut functions = Vec::new();
+        if let Some(primary) = &declaration.primary_constructor {
+            let params = self.source_params(&primary.parameters, &context)?;
+            for (parameter, value) in primary.parameters.iter().zip(&params) {
+                if parameter.property.is_some() {
+                    properties.push(Rc::new(PropertySymbol {
+                        name: parameter.name.clone(),
+                        owner: owner.clone(),
+                        type_params: Vec::new(),
+                        receiver: None,
+                        ty: value.ty.clone(),
+                        is_var: parameter.property == Some(true),
+                        is_const: false,
+                        is_lateinit: false,
+                        visibility: visibility_of_modifiers(
+                            &parameter.modifiers,
+                            Visibility::Public,
+                        ),
+                        modality: modality_of_modifiers(&parameter.modifiers, kind),
+                        java_field: false,
+                        is_static: false,
+                        getter_jvm: None,
+                        setter_jvm: None,
+                        field_jvm: None,
+                        origin,
+                        declaration: None,
+                        constructor_parameter: Some(parameter),
+                    }));
+                }
+            }
+            constructors.push(Rc::new(FunctionSymbol {
+                name: "<init>".to_owned(),
+                owner: owner.clone(),
+                type_params: Vec::new(),
+                receiver: None,
+                params,
+                return_type: class_type.clone(),
+                visibility: visibility_of_modifiers(&primary.modifiers, Visibility::Public),
+                modality: Modality::Final,
+                flags: FunctionFlags::default(),
+                jvm_name: None,
+                jvm_descriptor: None,
+                origin,
+                declaration: None,
+            }));
+        }
+        let mut has_secondary = false;
+        if let Some(body) = &declaration.body {
+            for member in &body.members {
+                match member {
+                    Member::Declaration(Declaration::Function(function)) => {
+                        functions.push(Rc::new(self.source_function(
+                            function,
+                            owner.clone(),
+                            &context,
+                            origin,
+                        )?));
+                    }
+                    Member::Declaration(Declaration::Property(property)) => {
+                        properties.push(Rc::new(self.source_property(
+                            property,
+                            owner.clone(),
+                            &context,
+                            origin,
+                            kind,
+                        )?));
+                    }
+                    Member::SecondaryConstructor(constructor) => {
+                        has_secondary = true;
+                        constructors.push(Rc::new(FunctionSymbol {
+                            name: "<init>".to_owned(),
+                            owner: owner.clone(),
+                            type_params: Vec::new(),
+                            receiver: None,
+                            params: self.source_params(&constructor.parameters, &context)?,
+                            return_type: class_type.clone(),
+                            visibility: visibility_of_modifiers(
+                                &constructor.modifiers,
+                                Visibility::Public,
+                            ),
+                            modality: Modality::Final,
+                            flags: FunctionFlags::default(),
+                            jvm_name: None,
+                            jvm_descriptor: None,
+                            origin,
+                            declaration: None,
+                        }));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if declaration.primary_constructor.is_none()
+            && !has_secondary
+            && matches!(
+                kind,
+                ClassKind::Class | ClassKind::Enum | ClassKind::Object | ClassKind::Companion
+            )
+        {
+            let private = matches!(
+                kind,
+                ClassKind::Object | ClassKind::Companion | ClassKind::Enum
+            ) || modality == Modality::Sealed;
+            constructors.push(Rc::new(FunctionSymbol {
+                name: "<init>".to_owned(),
+                owner: owner.clone(),
+                type_params: Vec::new(),
+                receiver: None,
+                params: Vec::new(),
+                return_type: class_type.clone(),
+                visibility: if private {
+                    Visibility::Private
+                } else {
+                    Visibility::Public
+                },
+                modality: Modality::Final,
+                flags: FunctionFlags::default(),
+                jvm_name: None,
+                jvm_descriptor: None,
+                origin,
+                declaration: None,
+            }));
+        }
+        let skeleton = self
+            .classes
+            .borrow()
+            .get(id)
+            .cloned()
+            .flatten()
+            .expect("registered above");
+        Ok(ClassSymbol {
+            id: id.clone(),
+            kind,
+            modality,
+            visibility: skeleton.visibility,
+            is_data: skeleton.is_data,
+            is_inner: skeleton.is_inner,
+            is_value: skeleton.is_value,
+            is_fun_interface: skeleton.is_fun_interface,
+            type_params,
+            supertypes: skeleton.supertypes.clone(),
+            companion: skeleton.companion.clone(),
+            nested: skeleton.nested.clone(),
+            enum_entries: skeleton.enum_entries.clone(),
+            constructors,
+            functions,
+            properties,
+            origin,
+            jvm_name: id.internal_name(),
+        })
+    }
+
+    fn source_params(
+        &self,
+        parameters: &'a [Parameter],
+        context: &TypeContext,
+    ) -> Result<Vec<ValueParam>, String> {
+        let mut params = Vec::with_capacity(parameters.len());
+        for parameter in parameters {
+            let declared = match &parameter.ty {
+                Some(ty) => self.type_of(ty, context)?,
+                None => Type::Error,
+            };
+            let vararg = parameter.modifiers.has("vararg");
+            let ty = if vararg {
+                array_of(&declared)
+            } else {
+                declared.clone()
+            };
+            params.push(ValueParam {
+                name: parameter.name.clone(),
+                ty,
+                vararg_element: vararg.then_some(declared),
+                has_default: parameter.default.is_some(),
+                crossinline: parameter.modifiers.has("crossinline"),
+                noinline: parameter.modifiers.has("noinline"),
+            });
+        }
+        Ok(params)
+    }
+
+    /// A source function. Its return type is the declared one, `Unit` for a block body without
+    /// one, and `Type::Error` for an expression body without one until the checker infers it.
+    pub fn source_function(
+        &self,
+        function: &'a FunctionDeclaration,
+        owner: Owner,
+        context: &TypeContext,
+        origin: Origin,
+    ) -> Result<FunctionSymbol<'a>, String> {
+        let mut context = context.clone();
+        let type_params = self.source_type_params(&function.type_parameters, &mut context)?;
+        let receiver = match &function.receiver {
+            Some(receiver) => Some(self.type_of(receiver, &context)?),
+            None => None,
+        };
+        let params = self.source_params(&function.parameters, &context)?;
+        let return_type = match (&function.return_type, &function.body) {
+            (Some(ty), _) => self.type_of(ty, &context)?,
+            (None, Some(kt_parse::ast::FunctionBody::Expression(_))) => Type::Error,
+            (None, _) => Type::unit(),
+        };
+        let modifiers = &function.modifiers;
+        let in_interface = matches!(&owner, Owner::Class(id) if self.module.classes.get(id).is_some_and(|c| c.declaration.kind == AstClassKind::Interface));
+        Ok(FunctionSymbol {
+            name: function.name.clone().unwrap_or_default(),
+            owner,
+            type_params,
+            receiver,
+            params,
+            return_type,
+            visibility: visibility_of_modifiers(modifiers, Visibility::Public),
+            modality: if modifiers.has("abstract") || (in_interface && function.body.is_none()) {
+                Modality::Abstract
+            } else if modifiers.has("open")
+                || (modifiers.has("override") && !modifiers.has("final"))
+                || in_interface
+            {
+                Modality::Open
+            } else {
+                Modality::Final
+            },
+            flags: FunctionFlags {
+                inline: modifiers.has("inline"),
+                operator: modifiers.has("operator"),
+                infix: modifiers.has("infix"),
+                suspend: modifiers.has("suspend"),
+                external: modifiers.has("external"),
+                tailrec: modifiers.has("tailrec"),
+                is_static: false,
+                is_override: modifiers.has("override"),
+            },
+            jvm_name: None,
+            jvm_descriptor: None,
+            origin,
+            declaration: Some(function),
+        })
+    }
+
+    pub fn source_property(
+        &self,
+        property: &'a PropertyDeclaration,
+        owner: Owner,
+        context: &TypeContext,
+        origin: Origin,
+        class_kind: ClassKind,
+    ) -> Result<PropertySymbol<'a>, String> {
+        let mut context = context.clone();
+        let type_params = self.source_type_params(&property.type_parameters, &mut context)?;
+        let receiver = match &property.receiver {
+            Some(receiver) => Some(self.type_of(receiver, &context)?),
+            None => None,
+        };
+        let ty = match &property.ty {
+            Some(ty) => self.type_of(ty, &context)?,
+            None => Type::Error,
+        };
+        let modifiers = &property.modifiers;
+        Ok(PropertySymbol {
+            name: property.name.clone(),
+            owner,
+            type_params,
+            receiver,
+            ty,
+            is_var: property.mutable,
+            is_const: modifiers.has("const"),
+            is_lateinit: modifiers.has("lateinit"),
+            visibility: visibility_of_modifiers(modifiers, Visibility::Public),
+            modality: modality_of_modifiers(modifiers, class_kind),
+            java_field: false,
+            is_static: false,
+            getter_jvm: None,
+            setter_jvm: None,
+            field_jvm: None,
+            origin,
+            declaration: Some(property),
+            constructor_parameter: None,
+        })
+    }
+
+    // ---- packages ----
+
+    /// The top-level functions and properties of a package, from the sources and the libraries.
+    pub fn package(&self, package: &str) -> Result<Rc<PackageScope<'a>>, String> {
+        if let Some(found) = self.packages.borrow().get(package) {
+            return Ok(Rc::clone(found));
+        }
+        let mut scope = PackageScope::default();
+        for (file, function) in self.module.functions.get(package).into_iter().flatten() {
+            let context = TypeContext {
+                file: *file,
+                ..TypeContext::default()
+            };
+            let owner = Owner::Package {
+                package: package.to_owned(),
+                facade: None,
+            };
+            let symbol =
+                self.source_function(function, owner, &context, Origin::Source { file: *file })?;
+            scope
+                .functions
+                .entry(symbol.name.clone())
+                .or_default()
+                .push(Rc::new(symbol));
+        }
+        for (file, property) in self.module.properties.get(package).into_iter().flatten() {
+            let context = TypeContext {
+                file: *file,
+                ..TypeContext::default()
+            };
+            let owner = Owner::Package {
+                package: package.to_owned(),
+                facade: None,
+            };
+            let symbol = self.source_property(
+                property,
+                owner,
+                &context,
+                Origin::Source { file: *file },
+                ClassKind::Class,
+            )?;
+            scope
+                .properties
+                .entry(symbol.name.clone())
+                .or_default()
+                .push(Rc::new(symbol));
+        }
+        let owner = |facade: Option<String>| Owner::Package {
+            package: package.to_owned(),
+            facade,
+        };
+        if let Some(builtins) = self.classpath.builtin_package(package) {
+            for function in &builtins.functions {
+                let symbol = self.meta_function(
+                    function,
+                    owner(None),
+                    &MetaScope::default(),
+                    Origin::Builtin,
+                );
+                scope
+                    .functions
+                    .entry(symbol.name.clone())
+                    .or_default()
+                    .push(Rc::new(symbol));
+            }
+            for property in &builtins.properties {
+                let symbol = self.meta_property(
+                    property,
+                    owner(None),
+                    &MetaScope::default(),
+                    Origin::Builtin,
+                );
+                scope
+                    .properties
+                    .entry(symbol.name.clone())
+                    .or_default()
+                    .push(Rc::new(symbol));
+            }
+        }
+        for facade in self.classpath.facades(package)?.iter() {
+            for function in &facade.members.functions {
+                let symbol = self.meta_function(
+                    function,
+                    owner(Some(facade.facade.clone())),
+                    &MetaScope::default(),
+                    Origin::Kotlin,
+                );
+                scope
+                    .functions
+                    .entry(symbol.name.clone())
+                    .or_default()
+                    .push(Rc::new(symbol));
+            }
+            for property in &facade.members.properties {
+                let symbol = self.meta_property(
+                    property,
+                    owner(Some(facade.facade.clone())),
+                    &MetaScope::default(),
+                    Origin::Kotlin,
+                );
+                scope
+                    .properties
+                    .entry(symbol.name.clone())
+                    .or_default()
+                    .push(Rc::new(symbol));
+            }
+        }
+        let scope = Rc::new(scope);
+        self.packages
+            .borrow_mut()
+            .insert(package.to_owned(), Rc::clone(&scope));
+        Ok(scope)
+    }
+}
+
+/// `Array<T>` for a `vararg` of `T`, or the primitive array of a primitive `T`.
+pub fn array_of(element: &Type) -> Type {
+    if let Type::Class {
+        id,
+        nullable: false,
+        ..
+    } = element
+        && id.package == "kotlin"
+    {
+        let primitive = match id.relative.as_str() {
+            "Int" => Some("IntArray"),
+            "Long" => Some("LongArray"),
+            "Char" => Some("CharArray"),
+            "Byte" => Some("ByteArray"),
+            "Short" => Some("ShortArray"),
+            "Boolean" => Some("BooleanArray"),
+            "Float" => Some("FloatArray"),
+            "Double" => Some("DoubleArray"),
+            _ => None,
+        };
+        if let Some(name) = primitive {
+            return Type::simple(kotlin(name));
+        }
+    }
+    Type::class(
+        kotlin("Array"),
+        vec![TypeArg::Type(Variance::Out, element.clone())],
+    )
+}
+
+/// A class id from a JVM internal name: `java/util/Map$Entry` is `java.util` + `Map.Entry`.
+pub fn class_id_of_internal_name(name: &str) -> ClassId {
+    match name.rsplit_once('/') {
+        Some((package, relative)) => {
+            ClassId::new(package.replace('/', "."), relative.replace('$', "."))
+        }
+        None => ClassId::new("", name.replace('$', ".")),
+    }
+}
+
+/// Replaces type parameters with the arguments they stand for.
+pub fn substitute(ty: &Type, map: &HashMap<TypeParamId, TypeArg>) -> Type {
+    match ty {
+        Type::Param { id, nullable } => match map.get(id) {
+            Some(TypeArg::Type(_, arg)) => {
+                if *nullable {
+                    arg.clone().with_nullable(true)
+                } else {
+                    arg.clone()
+                }
+            }
+            Some(TypeArg::Star) => Type::nullable_any(),
+            None => ty.clone(),
+        },
+        Type::Class {
+            id,
+            args,
+            nullable,
+            extension,
+        } => Type::Class {
+            id: id.clone(),
+            args: args
+                .iter()
+                .map(|arg| match arg {
+                    TypeArg::Star => TypeArg::Star,
+                    TypeArg::Type(variance, inner) => {
+                        TypeArg::Type(*variance, substitute(inner, map))
+                    }
+                })
+                .collect(),
+            nullable: *nullable,
+            extension: *extension,
+        },
+        Type::Flexible(lower, upper) => Type::Flexible(
+            Box::new(substitute(lower, map)),
+            Box::new(substitute(upper, map)),
+        ),
+        Type::Error => Type::Error,
+    }
+}
+
+fn visibility_of(visibility: MVisibility) -> Visibility {
+    match visibility {
+        MVisibility::Internal => Visibility::Internal,
+        MVisibility::Private => Visibility::Private,
+        MVisibility::Protected => Visibility::Protected,
+        MVisibility::Public => Visibility::Public,
+        MVisibility::PrivateToThis => Visibility::PrivateToThis,
+        MVisibility::Local => Visibility::Local,
+    }
+}
+
+fn modality_of(modality: MModality) -> Modality {
+    match modality {
+        MModality::Final => Modality::Final,
+        MModality::Open => Modality::Open,
+        MModality::Abstract => Modality::Abstract,
+        MModality::Sealed => Modality::Sealed,
+    }
+}
+
+fn visibility_of_modifiers(modifiers: &Modifiers, default: Visibility) -> Visibility {
+    if modifiers.has("private") {
+        Visibility::Private
+    } else if modifiers.has("protected") {
+        Visibility::Protected
+    } else if modifiers.has("internal") {
+        Visibility::Internal
+    } else if modifiers.has("public") {
+        Visibility::Public
+    } else {
+        default
+    }
+}
+
+fn modality_of_modifiers(modifiers: &Modifiers, class_kind: ClassKind) -> Modality {
+    if modifiers.has("abstract") {
+        Modality::Abstract
+    } else if modifiers.has("open")
+        || (class_kind == ClassKind::Interface && !modifiers.has("final"))
+        || (modifiers.has("override") && !modifiers.has("final"))
+    {
+        Modality::Open
+    } else {
+        Modality::Final
+    }
+}
+
+/// The class a declaration name refers to: `Companion` for an unnamed companion object.
+pub fn declared_class_name(declaration: &ClassDeclaration) -> &str {
+    class_name(declaration)
+}

@@ -2,7 +2,10 @@
 
 use std::collections::{HashMap, HashSet};
 
-use kt_parse::ast::{ClassDeclaration, ClassKind, Declaration, File, Member};
+use kt_parse::ast::{
+    ClassDeclaration, ClassKind, Declaration, File, FunctionDeclaration, Member,
+    PropertyDeclaration, TypeAliasDeclaration,
+};
 
 use crate::names::ClassId;
 
@@ -34,6 +37,12 @@ pub struct SourceModule<'a> {
     /// Top-level functions and properties by package.
     pub callables: HashSet<(String, String)>,
     pub packages: HashSet<String>,
+    /// Top-level typealiases by package and name, with their files.
+    pub typealias_declarations: HashMap<(String, String), (usize, &'a TypeAliasDeclaration)>,
+    /// Top-level functions by package, with their files.
+    pub functions: HashMap<String, Vec<(usize, &'a FunctionDeclaration)>>,
+    /// Top-level properties by package, with their files.
+    pub properties: HashMap<String, Vec<(usize, &'a PropertyDeclaration)>>,
 }
 
 /// The name kotlinc gives an unnamed `companion object`.
@@ -52,6 +61,9 @@ impl<'a> SourceModule<'a> {
             typealiases: HashSet::new(),
             callables: HashSet::new(),
             packages: HashSet::new(),
+            typealias_declarations: HashMap::new(),
+            functions: HashMap::new(),
+            properties: HashMap::new(),
         };
         for (index, source) in files.iter().enumerate() {
             let package = source.package();
@@ -74,16 +86,29 @@ impl<'a> SourceModule<'a> {
                         module
                             .typealiases
                             .insert((package.clone(), alias.name.clone()));
+                        module
+                            .typealias_declarations
+                            .insert((package.clone(), alias.name.clone()), (index, alias));
                     }
                     Declaration::Function(function) => {
                         if let Some(name) = &function.name {
                             module.callables.insert((package.clone(), name.clone()));
                         }
+                        module
+                            .functions
+                            .entry(package.clone())
+                            .or_default()
+                            .push((index, function));
                     }
                     Declaration::Property(property) => {
                         module
                             .callables
                             .insert((package.clone(), property.name.clone()));
+                        module
+                            .properties
+                            .entry(package.clone())
+                            .or_default()
+                            .push((index, property));
                     }
                 }
             }

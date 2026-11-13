@@ -680,6 +680,16 @@ impl Reader<'_> {
                 self.skip(4)?;
                 Ok(Value::Other)
             }
+            // A nested annotation: its type and its element-value pairs (JVMS 4.7.16.1).
+            b'@' => {
+                self.skip(2)?;
+                let pairs = self.u16()?;
+                for _ in 0..pairs {
+                    self.skip(2)?;
+                    self.element(pool)?;
+                }
+                Ok(Value::Other)
+            }
             _ => Err(format!(
                 "unsupported annotation element tag {}",
                 char::from(tag)
@@ -747,5 +757,194 @@ mod method_code_tests {
         );
         let names: Vec<&str> = code.locals.iter().map(|l| l.name.as_str()).collect();
         assert_eq!(names, vec!["items"]);
+    }
+}
+
+/// A field or method of a Java class, with its generic signature and the annotation types on it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JavaMember {
+    pub access: u16,
+    pub name: String,
+    pub descriptor: String,
+    /// The `Signature` attribute: the generic type of a field or method.
+    pub signature: Option<String>,
+    /// The descriptors of the annotations on the member, visible and invisible.
+    pub annotations: Vec<String>,
+    /// For a method: the descriptors of the annotations on each parameter.
+    pub parameter_annotations: Vec<Vec<String>>,
+}
+
+/// An `InnerClasses` entry: a nested class and the class it is declared in.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InnerClassEntry {
+    pub inner: String,
+    pub outer: Option<String>,
+    pub simple_name: Option<String>,
+    pub access: u16,
+}
+
+/// What a compiler needs of a Java class to type calls into it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JavaClass {
+    pub access: u16,
+    pub name: String,
+    pub super_name: Option<String>,
+    pub interfaces: Vec<String>,
+    /// The class's generic `Signature` attribute.
+    pub signature: Option<String>,
+    pub fields: Vec<JavaMember>,
+    pub methods: Vec<JavaMember>,
+    pub inner_classes: Vec<InnerClassEntry>,
+    pub metadata: Option<KotlinMetadata>,
+}
+
+/// Reads a class file for its Java declarations: supertypes, fields, methods, generic signatures,
+/// nested classes and annotations.
+pub fn read_java_class(bytes: &[u8]) -> Result<JavaClass, String> {
+    let mut reader = Reader { bytes, position: 0 };
+    if reader.u32()? != 0xCAFE_BABE {
+        return Err("not a class file".to_owned());
+    }
+    reader.skip(4)?;
+    let pool = reader.constant_pool()?;
+    let access = reader.u16()?;
+    let name = pool.class_name(reader.u16()?)?;
+    let super_index = reader.u16()?;
+    let super_name = if super_index == 0 {
+        None
+    } else {
+        Some(pool.class_name(super_index)?)
+    };
+    let interface_count = reader.u16()?;
+    let mut interfaces = Vec::with_capacity(usize::from(interface_count));
+    for _ in 0..interface_count {
+        interfaces.push(pool.class_name(reader.u16()?)?);
+    }
+    let fields = reader.java_members(&pool)?;
+    let methods = reader.java_members(&pool)?;
+    let mut class = JavaClass {
+        access,
+        name,
+        super_name,
+        interfaces,
+        signature: None,
+        fields,
+        methods,
+        inner_classes: Vec::new(),
+        metadata: None,
+    };
+    let attributes = reader.u16()?;
+    for _ in 0..attributes {
+        let attribute = pool.utf8(reader.u16()?)?;
+        let length = reader.u32()? as usize;
+        let body = reader.take(length)?;
+        match attribute.as_str() {
+            "Signature" => {
+                let mut body = Reader {
+                    bytes: body,
+                    position: 0,
+                };
+                class.signature = Some(pool.utf8(body.u16()?)?);
+            }
+            "InnerClasses" => {
+                let mut body = Reader {
+                    bytes: body,
+                    position: 0,
+                };
+                let count = body.u16()?;
+                for _ in 0..count {
+                    let inner = pool.class_name(body.u16()?)?;
+                    let outer_index = body.u16()?;
+                    let name_index = body.u16()?;
+                    let access = body.u16()?;
+                    class.inner_classes.push(InnerClassEntry {
+                        inner,
+                        outer: if outer_index == 0 {
+                            None
+                        } else {
+                            Some(pool.class_name(outer_index)?)
+                        },
+                        simple_name: if name_index == 0 {
+                            None
+                        } else {
+                            Some(pool.utf8(name_index)?)
+                        },
+                        access,
+                    });
+                }
+            }
+            "RuntimeVisibleAnnotations" => {
+                if let Some(found) = kotlin_metadata_in(body, &pool)? {
+                    class.metadata = Some(found);
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(class)
+}
+
+impl Reader<'_> {
+    fn java_members(&mut self, pool: &Pool) -> Result<Vec<JavaMember>, String> {
+        let count = self.u16()?;
+        let mut members = Vec::with_capacity(usize::from(count));
+        for _ in 0..count {
+            let access = self.u16()?;
+            let name = pool.utf8(self.u16()?)?;
+            let descriptor = pool.utf8(self.u16()?)?;
+            let mut member = JavaMember {
+                access,
+                name,
+                descriptor,
+                signature: None,
+                annotations: Vec::new(),
+                parameter_annotations: Vec::new(),
+            };
+            let attributes = self.u16()?;
+            for _ in 0..attributes {
+                let attribute = pool.utf8(self.u16()?)?;
+                let length = self.u32()? as usize;
+                let body = self.take(length)?;
+                let mut body = Reader {
+                    bytes: body,
+                    position: 0,
+                };
+                match attribute.as_str() {
+                    "Signature" => member.signature = Some(pool.utf8(body.u16()?)?),
+                    "RuntimeVisibleAnnotations" | "RuntimeInvisibleAnnotations" => {
+                        member.annotations.extend(body.annotation_types(pool)?);
+                    }
+                    "RuntimeVisibleParameterAnnotations"
+                    | "RuntimeInvisibleParameterAnnotations" => {
+                        let parameters = usize::from(body.u8()?);
+                        if member.parameter_annotations.len() < parameters {
+                            member.parameter_annotations.resize(parameters, Vec::new());
+                        }
+                        for index in 0..parameters {
+                            let types = body.annotation_types(pool)?;
+                            member.parameter_annotations[index].extend(types);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            members.push(member);
+        }
+        Ok(members)
+    }
+
+    /// The descriptors of a list of annotations, skipping their values.
+    fn annotation_types(&mut self, pool: &Pool) -> Result<Vec<String>, String> {
+        let count = self.u16()?;
+        let mut types = Vec::with_capacity(usize::from(count));
+        for _ in 0..count {
+            types.push(pool.utf8(self.u16()?)?);
+            let pairs = self.u16()?;
+            for _ in 0..pairs {
+                self.u16()?;
+                self.element(pool)?;
+            }
+        }
+        Ok(types)
     }
 }

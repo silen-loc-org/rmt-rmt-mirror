@@ -308,6 +308,23 @@ impl<'a> Resolver<'a> {
         self.classpath.has_callable(package, name)
     }
 
+    /// The classifier a type name refers to, seen from inside `classes` (outermost first) with
+    /// these type parameters in scope.
+    pub fn classifier_in(
+        &self,
+        parts: &[TypePart],
+        file: usize,
+        type_parameters: &[String],
+        classes: &[ClassId],
+    ) -> Result<Option<Classifier>, String> {
+        let scope = Scope {
+            type_parameters: type_parameters.to_vec(),
+            local_classes: Vec::new(),
+            classes: classes.to_vec(),
+        };
+        self.resolve_parts(parts, file, &scope, 0)
+    }
+
     /// The classifier a (possibly qualified) type name refers to at the top level of a file.
     pub fn classifier_at_top_level(
         &self,

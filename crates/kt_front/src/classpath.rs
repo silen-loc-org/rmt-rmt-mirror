@@ -8,8 +8,19 @@ use std::rc::Rc;
 
 use kt_jar::Jar;
 use kt_jimage::JImage;
+use kt_metadata::model::{MClass, MPackage, read_builtins_fragment, read_package_metadata};
 
 use crate::names::ClassId;
+
+/// The members of one facade or multifile part: its JVM facade class and what it declares.
+pub struct Facade {
+    /// The class that holds the members at run time: the file facade, or the multifile facade of a
+    /// part (`kotlin/collections/CollectionsKt` for `CollectionsKt__CollectionsKt`).
+    pub facade: String,
+    /// The class file the metadata was read from.
+    pub part: String,
+    pub members: MPackage,
+}
 
 pub struct Classpath {
     /// The standard library first, then the jars of `-classpath`, in order.
@@ -19,27 +30,28 @@ pub struct Classpath {
     /// The packages (slash-separated) that hold a class in some jar.
     packages: HashSet<String>,
     jdk: Option<JImage>,
-    /// The classes of the `.kotlin_builtins` files, such as `kotlin.String` or `kotlin.collections.List`.
-    builtins: HashSet<ClassId>,
-    /// The top-level functions and properties of the built-in packages, by package (dot-separated).
-    builtin_callables: HashSet<(String, String)>,
+    /// The classes of the `.kotlin_builtins` files, such as `kotlin.String`.
+    builtins: HashMap<ClassId, Rc<MClass>>,
+    /// The package members of the `.kotlin_builtins` files, by package (dot-separated).
+    builtin_packages: HashMap<String, Rc<MPackage>>,
     /// The facade and multifile-part classes of each Kotlin package (dot-separated), from the jars'
     /// `.kotlin_module` files: the jar's index and the class's internal name.
     package_parts: HashMap<String, Vec<(usize, String)>>,
-    /// The members of each package (dot-separated), read from its facades on first use.
-    package_members: RefCell<HashMap<String, Rc<PackageMembers>>>,
-}
-
-/// The top-level names a package declares in library facades.
-#[derive(Default)]
-struct PackageMembers {
-    callables: HashSet<String>,
-    typealiases: HashSet<String>,
+    /// The facades of each package (dot-separated), read on first use.
+    facades: RefCell<HashMap<String, Rc<Vec<Facade>>>>,
 }
 
 /// Kotlin metadata kinds of classes whose metadata is a `Package`: a file facade and a multifile part.
 const FILE_FACADE: i32 = 2;
 const MULTIFILE_PART: i32 = 5;
+
+/// A class name as metadata writes it (`kotlin/collections/Map.Entry`) as a class id.
+pub fn class_id_of_metadata_name(name: &str) -> ClassId {
+    match name.rsplit_once('/') {
+        Some((package, relative)) => ClassId::new(package.replace('/', "."), relative),
+        None => ClassId::new("", name),
+    }
+}
 
 impl Classpath {
     /// Opens the standard library, the classpath jars and the JDK image (`<home>/lib/modules`).
@@ -57,8 +69,8 @@ impl Classpath {
         }
         let mut entries = Vec::with_capacity(jars.len());
         let mut packages = HashSet::new();
-        let mut builtins = HashSet::new();
-        let mut builtin_callables = HashSet::new();
+        let mut builtins = HashMap::new();
+        let mut builtin_packages = HashMap::new();
         let mut package_parts: HashMap<String, Vec<(usize, String)>> = HashMap::new();
         for (jar_index, jar) in jars.iter().enumerate() {
             let names: HashSet<String> = jar.names().map(str::to_owned).collect();
@@ -69,10 +81,7 @@ impl Classpath {
                     packages.insert(package.to_owned());
                 }
                 if name.starts_with("META-INF/") && name.ends_with(".kotlin_module") {
-                    let bytes = jar
-                        .read(name)
-                        .map_err(|error| error.to_string())?
-                        .ok_or_else(|| format!("{name}: missing"))?;
+                    let bytes = read_entry(jar, name)?;
                     for (package, classes) in kt_metadata::read_module_package_parts(&bytes)
                         .map_err(|error| format!("{name}: {error}"))?
                     {
@@ -82,22 +91,18 @@ impl Classpath {
                     }
                 }
                 if name.ends_with(".kotlin_builtins") {
-                    let bytes = jar
-                        .read(name)
-                        .map_err(|error| error.to_string())?
-                        .ok_or_else(|| format!("{name}: missing"))?;
-                    let declared = kt_metadata::read_builtins(&bytes)
+                    let bytes = read_entry(jar, name)?;
+                    let (classes, members) = read_builtins_fragment(&bytes)
                         .map_err(|error| format!("{name}: {error}"))?;
                     let package = name
                         .rsplit_once('/')
                         .map(|(package, _)| package.replace('/', "."))
                         .unwrap_or_default();
-                    for callable in declared.callables {
-                        builtin_callables.insert((package.clone(), callable));
-                    }
-                    for class in declared.classes {
-                        packages.insert(class.package.replace('.', "/"));
-                        builtins.insert(ClassId::new(class.package, class.relative_name));
+                    builtin_packages.insert(package, Rc::new(members));
+                    for class in classes {
+                        let id = class_id_of_metadata_name(&class.name);
+                        packages.insert(id.package.replace('.', "/"));
+                        builtins.insert(id, Rc::new(class));
                     }
                 }
             }
@@ -113,15 +118,15 @@ impl Classpath {
             packages,
             jdk,
             builtins,
-            builtin_callables,
+            builtin_packages,
             package_parts,
-            package_members: RefCell::new(HashMap::new()),
+            facades: RefCell::new(HashMap::new()),
         })
     }
 
     /// Whether a library declares this class: a class file in a jar or the JDK, or a built-in class.
     pub fn has_class(&self, id: &ClassId) -> bool {
-        if self.builtins.contains(id) {
+        if self.builtins.contains_key(id) {
             return true;
         }
         let internal = id.internal_name();
@@ -132,7 +137,31 @@ impl Classpath {
 
     /// Whether this is a built-in class (declared in a `.kotlin_builtins` file).
     pub fn is_builtin(&self, id: &ClassId) -> bool {
-        self.builtins.contains(id)
+        self.builtins.contains_key(id)
+    }
+
+    /// The metadata of a built-in class.
+    pub fn builtin_class(&self, id: &ClassId) -> Option<Rc<MClass>> {
+        self.builtins.get(id).cloned()
+    }
+
+    /// The package members of a built-in package, such as `kotlin`.
+    pub fn builtin_package(&self, package: &str) -> Option<Rc<MPackage>> {
+        self.builtin_packages.get(package).cloned()
+    }
+
+    /// The bytes of a class file by its internal name, from the jars or the JDK.
+    pub fn class_file(&self, internal: &str) -> Result<Option<Vec<u8>>, String> {
+        let file = format!("{internal}.class");
+        for (jar, names) in self.jars.iter().zip(&self.entries) {
+            if names.contains(&file) {
+                return Ok(Some(read_entry(jar, &file)?));
+            }
+        }
+        match &self.jdk {
+            Some(jdk) => jdk.read_class(internal),
+            None => Ok(None),
+        }
     }
 
     /// Whether a library has a class in this package (dot-separated).
@@ -147,31 +176,39 @@ impl Classpath {
 
     /// Whether a library declares a typealias `name` in this package (dot-separated).
     pub fn has_typealias(&self, package: &str, name: &str) -> Result<bool, String> {
-        Ok(self.package_members(package)?.typealiases.contains(name))
+        Ok(self.facades(package)?.iter().any(|facade| {
+            facade
+                .members
+                .typealiases
+                .iter()
+                .any(|alias| alias.name == name)
+        }))
     }
 
     /// Whether a library declares a top-level function or property `name` in this package.
     pub fn has_callable(&self, package: &str, name: &str) -> Result<bool, String> {
-        if self
-            .builtin_callables
-            .contains(&(package.to_owned(), name.to_owned()))
+        if let Some(members) = self.builtin_packages.get(package)
+            && (members.functions.iter().any(|f| f.name == name)
+                || members.properties.iter().any(|p| p.name == name))
         {
             return Ok(true);
         }
-        Ok(self.package_members(package)?.callables.contains(name))
+        Ok(self.facades(package)?.iter().any(|facade| {
+            facade.members.functions.iter().any(|f| f.name == name)
+                || facade.members.properties.iter().any(|p| p.name == name)
+        }))
     }
 
-    /// The members of a package, read from the facades and multifile parts its `.kotlin_module`
-    /// entries list (which may live in another JVM package, as `@file:JvmPackageName` allows).
-    fn package_members(&self, package: &str) -> Result<Rc<PackageMembers>, String> {
-        if let Some(members) = self.package_members.borrow().get(package) {
-            return Ok(Rc::clone(members));
+    /// The facades and multifile parts of a package, as its `.kotlin_module` entries list them
+    /// (they may live in another JVM package, as `@file:JvmPackageName` allows).
+    pub fn facades(&self, package: &str) -> Result<Rc<Vec<Facade>>, String> {
+        if let Some(facades) = self.facades.borrow().get(package) {
+            return Ok(Rc::clone(facades));
         }
-        let mut members = PackageMembers::default();
+        let mut facades = Vec::new();
         for (jar, class) in self.package_parts.get(package).into_iter().flatten() {
-            let entry = format!("{class}.class");
             let Some(bytes) = self.jars[*jar]
-                .read(&entry)
+                .read(&format!("{class}.class"))
                 .map_err(|error| error.to_string())?
             else {
                 continue;
@@ -179,17 +216,32 @@ impl Classpath {
             let Some(metadata) = kt_classfile::read_kotlin_metadata(&bytes)? else {
                 continue;
             };
-            if metadata.kind == FILE_FACADE || metadata.kind == MULTIFILE_PART {
-                let names =
-                    kt_metadata::read_package_member_names(&metadata.data1, &metadata.data2)?;
-                members.callables.extend(names.callables);
-                members.typealiases.extend(names.typealiases);
-            }
+            let facade = match metadata.kind {
+                FILE_FACADE => class.clone(),
+                MULTIFILE_PART => match &metadata.extra_string {
+                    Some(facade) => facade.clone(),
+                    None => continue,
+                },
+                _ => continue,
+            };
+            let members = read_package_metadata(&metadata.data1, &metadata.data2)
+                .map_err(|error| format!("{class}: {error}"))?;
+            facades.push(Facade {
+                facade,
+                part: class.clone(),
+                members,
+            });
         }
-        let members = Rc::new(members);
-        self.package_members
+        let facades = Rc::new(facades);
+        self.facades
             .borrow_mut()
-            .insert(package.to_owned(), Rc::clone(&members));
-        Ok(members)
+            .insert(package.to_owned(), Rc::clone(&facades));
+        Ok(facades)
     }
+}
+
+fn read_entry(jar: &Jar, name: &str) -> Result<Vec<u8>, String> {
+    jar.read(name)
+        .map_err(|error| error.to_string())?
+        .ok_or_else(|| format!("{name}: missing"))
 }

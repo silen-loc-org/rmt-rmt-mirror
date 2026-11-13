@@ -113,3 +113,141 @@ fn unknown_imports_and_types_are_reported() {
         ]
     );
 }
+
+fn stdlib_jar() -> Option<kt_jar::Jar> {
+    let stdlib = match std::env::var_os("RMT_STDLIB") {
+        Some(path) => PathBuf::from(path),
+        None => tool_home("KOTLIN_HOME", "kotlinc")?.join("lib/kotlin-stdlib.jar"),
+    };
+    stdlib
+        .is_file()
+        .then(|| kt_jar::Jar::open(&stdlib).expect("stdlib opens"))
+}
+
+#[test]
+fn metadata_reader_reads_builtins_classes_and_facades() {
+    use kt_metadata::model::*;
+    let Some(jar) = stdlib_jar() else {
+        eprintln!("skipped: no standard library found");
+        return;
+    };
+    let builtins = jar
+        .read("kotlin/collections/collections.kotlin_builtins")
+        .expect("reads")
+        .expect("present");
+    let (classes, _) = read_builtins_fragment(&builtins).expect("decodes");
+    let list = classes
+        .iter()
+        .find(|class| class.name == "kotlin/collections/List")
+        .expect("List is a builtin");
+    assert_eq!(list.kind(), MClassKind::Interface);
+    assert_eq!(list.type_parameters.len(), 1);
+    assert_eq!(list.type_parameters[0].name, "E");
+    assert_eq!(list.type_parameters[0].variance, MVariance::Out);
+    let get = list
+        .functions
+        .iter()
+        .find(|function| function.name == "get")
+        .expect("List.get");
+    assert_eq!(
+        get.return_type.classifier,
+        MClassifier::TypeParameter(list.type_parameters[0].id)
+    );
+    assert!(function_flags::is_operator(get.flags));
+    assert!(
+        list.supertypes
+            .iter()
+            .any(|ty| ty.classifier
+                == MClassifier::Class("kotlin/collections/Collection".to_owned()))
+    );
+
+    let regex = jar
+        .read("kotlin/text/Regex.class")
+        .expect("reads")
+        .expect("present");
+    let metadata = kt_classfile::read_kotlin_metadata(&regex)
+        .expect("reads")
+        .expect("has metadata");
+    let class = read_class_metadata(&metadata.data1, &metadata.data2).expect("decodes");
+    assert_eq!(class.name, "kotlin/text/Regex");
+    let find = class
+        .functions
+        .iter()
+        .find(|function| function.name == "find")
+        .expect("Regex.find");
+    assert!(find.return_type.nullable);
+    assert_eq!(
+        find.return_type.classifier,
+        MClassifier::Class("kotlin/text/MatchResult".to_owned())
+    );
+    assert!(
+        class
+            .constructors
+            .iter()
+            .any(|c| c.value_parameters.len() == 1)
+    );
+
+    let part = jar
+        .read("kotlin/collections/CollectionsKt__CollectionsKt.class")
+        .expect("reads")
+        .expect("present");
+    let metadata = kt_classfile::read_kotlin_metadata(&part)
+        .expect("reads")
+        .expect("has metadata");
+    let package = read_package_metadata(&metadata.data1, &metadata.data2).expect("decodes");
+    let list_of: Vec<&MFunction> = package
+        .functions
+        .iter()
+        .filter(|function| function.name == "listOf")
+        .collect();
+    assert!(list_of.len() >= 2, "listOf overloads: {}", list_of.len());
+    assert!(list_of.iter().any(|function| {
+        function
+            .value_parameters
+            .first()
+            .is_some_and(|p| p.vararg_element.is_some())
+    }));
+}
+
+#[test]
+fn every_stdlib_class_and_the_jdk_classes_http4k_uses_load() {
+    let Some(classpath) = classpath() else {
+        eprintln!("skipped: no standard library or JDK found");
+        return;
+    };
+    let Some(jar) = stdlib_jar() else {
+        return;
+    };
+    let sources = files(&[]);
+    let module = SourceModule::new(&sources);
+    let session = crate::Session::new(&module, &classpath);
+    let mut names: Vec<String> = jar
+        .names()
+        .filter_map(|name| name.strip_suffix(".class"))
+        .filter(|name| !name.ends_with("module-info") && !name.starts_with("META-INF"))
+        .map(str::to_owned)
+        .collect();
+    let stdlib_count = names.len();
+    // The JDK classes that kotlinc's output for http4k core refers to (from `javap`).
+    names.extend(
+        include_str!("jdk_classes_used_by_http4k_core.txt")
+            .lines()
+            .map(str::to_owned),
+    );
+    let mut failures = Vec::new();
+    for name in &names {
+        let id = crate::session::class_id_of_internal_name(name);
+        match session.class(&id) {
+            Ok(Some(_)) => {}
+            Ok(None) => failures.push(format!("{name}: not found")),
+            Err(error) => failures.push(format!("{name}: {error}")),
+        }
+    }
+    assert!(stdlib_count > 900, "{stdlib_count} stdlib classes");
+    assert!(
+        failures.is_empty(),
+        "{} of {}: {failures:#?}",
+        failures.len(),
+        names.len()
+    );
+}

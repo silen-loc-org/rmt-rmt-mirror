@@ -1,0 +1,156 @@
+//! Symbols of classes and their members, whichever their origin: the sources, Kotlin metadata of a
+//! class file or of the built-ins, or a Java class file.
+
+use std::rc::Rc;
+
+use kt_parse::ast::{FunctionDeclaration, Parameter, PropertyDeclaration};
+
+use crate::names::ClassId;
+use crate::types::{Type, TypeParamId, Variance};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClassKind {
+    Class,
+    Interface,
+    Enum,
+    EnumEntry,
+    Annotation,
+    Object,
+    Companion,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Modality {
+    Final,
+    Open,
+    Abstract,
+    Sealed,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Visibility {
+    Public,
+    Internal,
+    Protected,
+    Private,
+    PrivateToThis,
+    Local,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Origin {
+    /// Declared in source file `file`.
+    Source { file: usize },
+    /// Read from the Kotlin metadata of a library class file.
+    Kotlin,
+    /// A built-in class or package member of a `.kotlin_builtins` file.
+    Builtin,
+    /// A Java class file.
+    Java,
+}
+
+#[derive(Debug, Clone)]
+pub struct TypeParamData {
+    pub name: String,
+    pub variance: Variance,
+    pub reified: bool,
+    pub bounds: Vec<Type>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ValueParam {
+    pub name: String,
+    /// The parameter's type; for a `vararg`, the array type.
+    pub ty: Type,
+    pub vararg_element: Option<Type>,
+    pub has_default: bool,
+    pub crossinline: bool,
+    pub noinline: bool,
+}
+
+/// Where a member is declared: in a class, or at the top level of a package (with the JVM class
+/// that holds it, when known).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Owner {
+    Class(ClassId),
+    Package {
+        package: String,
+        /// The facade's internal name, such as `kotlin/collections/CollectionsKt`.
+        facade: Option<String>,
+    },
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct FunctionFlags {
+    pub inline: bool,
+    pub operator: bool,
+    pub infix: bool,
+    pub suspend: bool,
+    pub external: bool,
+    pub tailrec: bool,
+    /// A static method (Java static, or `@JvmStatic`).
+    pub is_static: bool,
+    pub is_override: bool,
+}
+
+pub struct FunctionSymbol<'a> {
+    pub name: String,
+    pub owner: Owner,
+    pub type_params: Vec<TypeParamId>,
+    pub receiver: Option<Type>,
+    pub params: Vec<ValueParam>,
+    pub return_type: Type,
+    pub visibility: Visibility,
+    pub modality: Modality,
+    pub flags: FunctionFlags,
+    /// The JVM method name and descriptor stated by the metadata or the class file, if any.
+    pub jvm_name: Option<String>,
+    pub jvm_descriptor: Option<String>,
+    pub origin: Origin,
+    pub declaration: Option<&'a FunctionDeclaration>,
+}
+
+pub struct PropertySymbol<'a> {
+    pub name: String,
+    pub owner: Owner,
+    pub type_params: Vec<TypeParamId>,
+    pub receiver: Option<Type>,
+    pub ty: Type,
+    pub is_var: bool,
+    pub is_const: bool,
+    pub is_lateinit: bool,
+    pub visibility: Visibility,
+    pub modality: Modality,
+    /// A Java field rather than a Kotlin property.
+    pub java_field: bool,
+    pub is_static: bool,
+    pub getter_jvm: Option<(Option<String>, Option<String>)>,
+    pub setter_jvm: Option<(Option<String>, Option<String>)>,
+    pub field_jvm: Option<(Option<String>, Option<String>)>,
+    pub origin: Origin,
+    pub declaration: Option<&'a PropertyDeclaration>,
+    /// A `val`/`var` parameter of a primary constructor.
+    pub constructor_parameter: Option<&'a Parameter>,
+}
+
+pub struct ClassSymbol<'a> {
+    pub id: ClassId,
+    pub kind: ClassKind,
+    pub modality: Modality,
+    pub visibility: Visibility,
+    pub is_data: bool,
+    pub is_inner: bool,
+    pub is_value: bool,
+    pub is_fun_interface: bool,
+    pub type_params: Vec<TypeParamId>,
+    pub supertypes: Vec<Type>,
+    pub companion: Option<ClassId>,
+    pub nested: Vec<String>,
+    pub enum_entries: Vec<String>,
+    pub constructors: Vec<Rc<FunctionSymbol<'a>>>,
+    pub functions: Vec<Rc<FunctionSymbol<'a>>>,
+    pub properties: Vec<Rc<PropertySymbol<'a>>>,
+    pub origin: Origin,
+    /// The internal name of the class file, such as `java/util/Map$Entry`.
+    pub jvm_name: String,
+}

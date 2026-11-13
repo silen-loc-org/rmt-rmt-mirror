@@ -2,14 +2,21 @@
 //! resolution of the names the sources use.
 
 pub mod classpath;
+pub mod java;
 pub mod module;
 pub mod names;
+pub mod report;
 pub mod resolve;
+pub mod session;
+pub mod symbols;
+pub mod types;
 
 pub use classpath::Classpath;
 pub use module::{SourceFile, SourceModule};
 pub use names::ClassId;
 pub use resolve::{Classifier, Resolver, Unresolved};
+pub use session::{Session, TypeContext};
+pub use types::{Type, TypeArg, TypeParamId, Variance};
 
 #[cfg(test)]
 mod tests;

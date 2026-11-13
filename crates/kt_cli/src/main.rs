@@ -26,6 +26,9 @@ struct Arguments {
     /// `-Xrmt-resolve-types`: resolve every import and written type, report the ones that name
     /// nothing, and write nothing.
     resolve_types: bool,
+    /// `-Xrmt-load-symbols`: load the symbols of the module and of the classes its declarations
+    /// name, report what is missing, and write nothing.
+    load_symbols: bool,
 }
 
 fn parse_arguments(args: &[String]) -> Result<Arguments, String> {
@@ -37,6 +40,7 @@ fn parse_arguments(args: &[String]) -> Result<Arguments, String> {
             "-module-name" => parsed.module_name = Some(value_of(&mut iter, "-module-name")?),
             "-Xrmt-parse-only" => parsed.parse_only = true,
             "-Xrmt-resolve-types" => parsed.resolve_types = true,
+            "-Xrmt-load-symbols" => parsed.load_symbols = true,
             "-classpath" | "-cp" => {
                 let value = value_of(&mut iter, arg)?;
                 parsed.classpath.extend(
@@ -116,6 +120,70 @@ fn parse_only(sources: &[PathBuf]) -> Result<(), String> {
     }
 }
 
+/// Parses the Kotlin sources with the full parser.
+fn parse_sources(arguments: &Arguments) -> Result<Vec<kt_front::SourceFile>, String> {
+    let mut files = Vec::new();
+    for source in arguments
+        .sources
+        .iter()
+        .filter(|source| source.extension().and_then(|ext| ext.to_str()) == Some("kt"))
+    {
+        let text = fs::read_to_string(source)
+            .map_err(|error| format!("cannot read {}: {error}", source.display()))?;
+        let file =
+            kt_parse::parse(&text).map_err(|error| format!("{}: {error}", source.display()))?;
+        files.push(kt_front::SourceFile {
+            path: source.display().to_string(),
+            file,
+        });
+    }
+    Ok(files)
+}
+
+/// Loads the symbols of the module with the new front end and prints what it found.
+fn load_symbols(arguments: &Arguments) -> Result<(), String> {
+    let files = parse_sources(arguments)?;
+    let stdlib = stdlib_path();
+    let jdk = jdk_home();
+    let classpath =
+        kt_front::Classpath::open(stdlib.as_deref(), &arguments.classpath, jdk.as_deref())?;
+    let module = kt_front::SourceModule::new(&files);
+    let session = kt_front::Session::new(&module, &classpath);
+    let report = kt_front::report::load_symbols(&session)?;
+    println!(
+        "symbols: {} source classes, {} Kotlin library classes, {} built-in classes, {} Java classes, {} top-level functions, {} top-level properties",
+        report.source_classes,
+        report.library_classes,
+        report.builtin_classes,
+        report.java_classes,
+        report.package_functions,
+        report.package_properties
+    );
+    for missing in &report.missing_classes {
+        println!("missing class {missing}");
+    }
+    for error in &report.errors {
+        println!("error {error}");
+    }
+    let diagnostics = session.diagnostics.borrow();
+    for diagnostic in diagnostics.iter() {
+        let file = diagnostic
+            .file
+            .map(|file| files[file].path.as_str())
+            .unwrap_or("<library>");
+        println!(
+            "diagnostic {file}:{}: {}",
+            diagnostic.line, diagnostic.message
+        );
+    }
+    let problems = report.missing_classes.len() + report.errors.len() + diagnostics.len();
+    if problems == 0 {
+        Ok(())
+    } else {
+        Err(format!("{problems} problems loading symbols"))
+    }
+}
+
 /// Resolves the imports and written types of the sources with the new front end (`kt_front`) and
 /// prints `unresolved <path>:<line>: <name>` for each that names nothing.
 fn resolve_types(arguments: &Arguments) -> Result<(), String> {
@@ -160,6 +228,9 @@ fn run(args: &[String]) -> Result<(), String> {
     }
     if parsed.resolve_types {
         return resolve_types(&parsed);
+    }
+    if parsed.load_symbols {
+        return load_symbols(&parsed);
     }
     let destination = parsed
         .destination

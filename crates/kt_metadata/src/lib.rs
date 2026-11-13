@@ -1,5 +1,6 @@
 mod bit_encoding;
 mod class;
+pub mod model;
 mod module;
 mod package;
 mod proto;
