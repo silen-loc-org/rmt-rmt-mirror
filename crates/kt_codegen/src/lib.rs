@@ -14,9 +14,9 @@ use kt_classfile::{
 use kt_library::{Jdk, Library};
 use kt_metadata::{
     ConstructorSignature, DATA_CLASS, DEFAULT_FLAGS, FUNCTION_FLAG_INLINE, FunctionSignature,
-    LibraryType, METADATA_VERSION, OPEN_MODALITY, OPERATOR_FUNCTION, PROTECTED_VISIBILITY,
-    PropertySignature, RETURN_VALUE_STATUS, SEALED_MODALITY, SYNTHESIZED_MEMBER, ValueParameter,
-    encode_class, encode_file_facade, serialize_module,
+    LibraryType, METADATA_VERSION, OPEN_MODALITY, OPERATOR_FUNCTION, PARAMETER_DECLARES_DEFAULT,
+    PROTECTED_VISIBILITY, PropertySignature, RETURN_VALUE_STATUS, SEALED_MODALITY,
+    SYNTHESIZED_MEMBER, ValueParameter, encode_class, encode_file_facade, serialize_module,
 };
 use kt_syntax::{
     BinaryOp, Call, Class, CompareOp, Comparison, Condition, Expr, File, Function, Import,
@@ -4397,8 +4397,12 @@ fn find_property<'a>(context: &'a Context, index: usize, name: &str) -> Option<&
 struct LibraryCall {
     owner: String,
     name: String,
+    /// The JVM parameter types of the declared function, its receiver first.
     parameters: Vec<Ty>,
     return_type: Ty,
+    /// The bitmask of the value parameters that the call leaves out, which the `$default` method
+    /// takes. Zero when every parameter is given.
+    mask: i32,
 }
 
 /// The type of a library declaration. Types outside the subset are `None`.
@@ -4409,6 +4413,7 @@ fn library_type(ty: &LibraryType) -> Option<Ty> {
         ("kotlin/CharSequence", false) => Some(Ty::CharSequence),
         ("kotlin/Int", false) => Some(Ty::Int),
         ("kotlin/Boolean", false) => Some(Ty::Boolean),
+        ("kotlin/Char", false) => Some(Ty::Char),
         ("kotlin/Unit", false) => Some(Ty::Unit),
         _ => None,
     }
@@ -4450,7 +4455,23 @@ fn resolve_library_call(
     match matches.len() {
         0 => Ok(None),
         1 => Ok(matches.pop()),
-        _ => Err(unsupported(line, format!("ambiguous call of `{name}`"))),
+        _ => {
+            let mut actual: Vec<Ty> = receiver.into_iter().collect();
+            actual.extend(arguments.iter().copied());
+            let exact: Vec<usize> = (0..matches.len())
+                .filter(|&index| {
+                    matches[index]
+                        .parameters
+                        .iter()
+                        .take(actual.len())
+                        .eq(actual.iter())
+                })
+                .collect();
+            match exact.as_slice() {
+                [index] => Ok(Some(matches.swap_remove(*index))),
+                _ => Err(unsupported(line, format!("ambiguous call of `{name}`"))),
+            }
+        }
     }
 }
 
@@ -4474,7 +4495,7 @@ fn library_matches(
             for candidate in candidates {
                 let function = &candidate.function;
                 if function.receiver.is_some() != receiver.is_some()
-                    || function.parameters.len() != arity
+                    || function.parameters.len() < arity
                 {
                     continue;
                 }
@@ -4503,6 +4524,21 @@ fn library_matches(
                         }
                     }
                 }
+                let mut mask = 0;
+                for (index, parameter) in function.parameters.iter().enumerate().skip(arity) {
+                    match library_type(&parameter.ty) {
+                        Some(expected)
+                            if usable && parameter.flags & PARAMETER_DECLARES_DEFAULT != 0 =>
+                        {
+                            parameters.push(expected);
+                            mask |= 1 << index;
+                        }
+                        _ => {
+                            usable = false;
+                            break;
+                        }
+                    }
+                }
                 if usable && function.flags & FUNCTION_FLAG_INLINE != 0 {
                     return Err(unsupported(
                         line,
@@ -4515,6 +4551,7 @@ fn library_matches(
                         name: name.to_owned(),
                         parameters,
                         return_type,
+                        mask,
                     });
                 }
             }
@@ -4537,11 +4574,26 @@ fn push_library_call(
         let ty = expected.next().expect("a receiver parameter");
         push_argument(method, context, scope, receiver, ty);
     }
-    for (arg, ty) in args.iter().zip(expected) {
+    for (arg, ty) in args.iter().zip(expected.by_ref()) {
         push_argument(method, context, scope, arg, ty);
     }
-    let descriptor = function_descriptor(&call.parameters, call.return_type);
-    method.invoke_static(&call.owner, &call.name, &descriptor);
+    if call.mask == 0 {
+        let descriptor = function_descriptor(&call.parameters, call.return_type);
+        method.invoke_static(&call.owner, &call.name, &descriptor);
+        return call.return_type;
+    }
+    for ty in expected {
+        match ty {
+            Ty::Int | Ty::Boolean | Ty::Char => method.push_int(0),
+            _ => method.push_null(),
+        }
+    }
+    method.push_int(call.mask);
+    method.push_null();
+    let mut parameters = call.parameters.clone();
+    parameters.extend([Ty::Int, Ty::Erased]);
+    let descriptor = function_descriptor(&parameters, call.return_type);
+    method.invoke_static(&call.owner, &format!("{}$default", call.name), &descriptor);
     call.return_type
 }
 

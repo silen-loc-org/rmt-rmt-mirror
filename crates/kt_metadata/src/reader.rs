@@ -186,6 +186,9 @@ pub const DEFAULT_FUNCTION_FLAGS: i64 = 6;
 /// caller, so a call to one cannot be an ordinary `invokestatic`. Derived from the flags of the
 /// stdlib's functions: `substring` and `uppercase` have it, and `repeat` and `isBlank` do not.
 pub const FUNCTION_FLAG_INLINE: i64 = 1 << 10;
+/// The flag of a value parameter that declares a default value. Calls that leave such a parameter
+/// out go to the function's `$default` method, with a bitmask of the omitted parameters.
+pub const PARAMETER_DECLARES_DEFAULT: i64 = 2;
 
 /// Reads the functions of a `Package` message from the `d1` and `d2` strings of a file facade or
 /// multifile part.

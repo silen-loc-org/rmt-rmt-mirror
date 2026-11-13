@@ -18,6 +18,6 @@ pub use package::{
 };
 
 pub use reader::{
-    DEFAULT_FUNCTION_FLAGS, FUNCTION_FLAG_INLINE, PackageFunction, Parameter as LibraryParameter,
-    Type as LibraryType, decode_bytes, read_package_functions,
+    DEFAULT_FUNCTION_FLAGS, FUNCTION_FLAG_INLINE, PARAMETER_DECLARES_DEFAULT, PackageFunction,
+    Parameter as LibraryParameter, Type as LibraryType, decode_bytes, read_package_functions,
 };
