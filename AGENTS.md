@@ -4,6 +4,19 @@ rmt is a Rust port of the Kotlin/JVM compiler, modeled on
 [pingdotgg/ts-rust](https://github.com/pingdotgg/ts-rust). The goal and the ordered steps are in
 `docs/ROADMAP.md`. Read it first, then this file.
 
+## Work until the roadmap is done
+
+- An agent that works on rmt keeps going until every row of the roadmap table is done, including
+  step 16. Finishing one step or sub-step is not a stopping point: after its commit, the agent
+  takes the next open row in order and continues.
+- Stop only for a blocker: a decision that only the user can make (ask it with the question tool),
+  or a missing resource that cannot be worked around (a tool that is not installed, a source that
+  is not available at the pinned commit, no network). Explain the blocker and what was tried.
+- Narrow steps are allowed, but what they leave out becomes new rows in the roadmap, so
+  "done" still means the whole table is done.
+- Progress reports are measured (fixture counts, probe results), and they are given in the
+  course of the work. They do not end the turn.
+
 ## Source of truth
 
 - `UPSTREAM.json` pins the upstream revision: JetBrains/kotlin tag `v2.4.21`, commit
