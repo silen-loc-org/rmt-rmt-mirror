@@ -1,7 +1,7 @@
 //! Reads the class files of a JDK from its module image, `lib/modules` (the jimage format that the
 //! JDK's `jrt` file system uses). The index is read into memory; class bytes are read on demand.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::os::unix::fs::FileExt;
 use std::path::Path;
@@ -31,6 +31,8 @@ pub struct JImage {
     index_size: u64,
     /// Internal class name, such as `java/lang/Math`, to the location of its class file.
     classes: HashMap<String, Location>,
+    /// The packages that hold classes, such as `java/util`.
+    packages: HashSet<String>,
 }
 
 impl JImage {
@@ -66,6 +68,7 @@ impl JImage {
             .map_err(|e| format!("{}: {e}", path.display()))?;
 
         let mut classes = HashMap::new();
+        let mut packages = HashSet::new();
         for chunk in offsets.as_chunks::<4>().0 {
             let position = u32::from_le_bytes(*chunk) as usize;
             let attributes = decode_attributes(&locations, position)?;
@@ -94,13 +97,20 @@ impl JImage {
                     .copied()
                     .unwrap_or(0),
             };
+            packages.insert(parent.to_owned());
             classes.insert(name, location);
         }
         Ok(Self {
             file,
             index_size,
             classes,
+            packages,
         })
+    }
+
+    /// Whether the image has a class in this package, such as `java/util`.
+    pub fn has_package(&self, package: &str) -> bool {
+        self.packages.contains(package)
     }
 
     /// Whether the image has a class with this internal name, such as `java/lang/Math`.

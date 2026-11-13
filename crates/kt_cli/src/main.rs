@@ -23,6 +23,9 @@ struct Arguments {
     sources: Vec<PathBuf>,
     /// `-Xrmt-parse-only`: parse every source, report each file, and write nothing.
     parse_only: bool,
+    /// `-Xrmt-resolve-types`: resolve every import and written type, report the ones that name
+    /// nothing, and write nothing.
+    resolve_types: bool,
 }
 
 fn parse_arguments(args: &[String]) -> Result<Arguments, String> {
@@ -33,6 +36,7 @@ fn parse_arguments(args: &[String]) -> Result<Arguments, String> {
             "-d" => parsed.destination = Some(PathBuf::from(value_of(&mut iter, "-d")?)),
             "-module-name" => parsed.module_name = Some(value_of(&mut iter, "-module-name")?),
             "-Xrmt-parse-only" => parsed.parse_only = true,
+            "-Xrmt-resolve-types" => parsed.resolve_types = true,
             "-classpath" | "-cp" => {
                 let value = value_of(&mut iter, arg)?;
                 parsed.classpath.extend(
@@ -112,10 +116,50 @@ fn parse_only(sources: &[PathBuf]) -> Result<(), String> {
     }
 }
 
+/// Resolves the imports and written types of the sources with the new front end (`kt_front`) and
+/// prints `unresolved <path>:<line>: <name>` for each that names nothing.
+fn resolve_types(arguments: &Arguments) -> Result<(), String> {
+    let mut files = Vec::new();
+    for source in arguments
+        .sources
+        .iter()
+        .filter(|source| source.extension().and_then(|ext| ext.to_str()) == Some("kt"))
+    {
+        let text = fs::read_to_string(source)
+            .map_err(|error| format!("cannot read {}: {error}", source.display()))?;
+        let file =
+            kt_parse::parse(&text).map_err(|error| format!("{}: {error}", source.display()))?;
+        files.push(kt_front::SourceFile {
+            path: source.display().to_string(),
+            file,
+        });
+    }
+    let stdlib = stdlib_path();
+    let jdk = jdk_home();
+    let classpath =
+        kt_front::Classpath::open(stdlib.as_deref(), &arguments.classpath, jdk.as_deref())?;
+    let module = kt_front::SourceModule::new(&files);
+    let unresolved = kt_front::Resolver::new(&module, &classpath).unresolved()?;
+    for entry in &unresolved {
+        println!(
+            "unresolved {}:{}: {}",
+            files[entry.file].path, entry.line, entry.name
+        );
+    }
+    if unresolved.is_empty() {
+        Ok(())
+    } else {
+        Err(format!("{} unresolved names", unresolved.len()))
+    }
+}
+
 fn run(args: &[String]) -> Result<(), String> {
     let parsed = parse_arguments(args)?;
     if parsed.parse_only {
         return parse_only(&parsed.sources);
+    }
+    if parsed.resolve_types {
+        return resolve_types(&parsed);
     }
     let destination = parsed
         .destination

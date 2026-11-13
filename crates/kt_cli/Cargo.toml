@@ -12,6 +12,7 @@ path = "src/main.rs"
 kt_codegen = { path = "../kt_codegen" }
 kt_java = { path = "../kt_java" }
 kt_library = { path = "../kt_library" }
+kt_front = { path = "../kt_front" }
 kt_parse = { path = "../kt_parse" }
 kt_syntax = { path = "../kt_syntax" }
 

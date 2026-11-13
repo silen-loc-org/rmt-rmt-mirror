@@ -11,6 +11,7 @@ name = "kt_cli"
 version = "0.1.0"
 dependencies = [
  "kt_codegen",
+ "kt_front",
  "kt_java",
  "kt_library",
  "kt_parse",
@@ -25,6 +26,17 @@ dependencies = [
  "kt_library",
  "kt_metadata",
  "kt_syntax",
+]
+
+[[package]]
+name = "kt_front"
+version = "0.1.0"
+dependencies = [
+ "kt_classfile",
+ "kt_jar",
+ "kt_jimage",
+ "kt_metadata",
+ "kt_parse",
 ]
 
 [[package]]

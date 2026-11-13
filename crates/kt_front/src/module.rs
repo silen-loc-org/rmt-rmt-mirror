@@ -1,0 +1,149 @@
+//! The declarations of the sources being compiled, indexed by package and name.
+
+use std::collections::{HashMap, HashSet};
+
+use kt_parse::ast::{ClassDeclaration, ClassKind, Declaration, File, Member};
+
+use crate::names::ClassId;
+
+/// A parsed source file.
+pub struct SourceFile {
+    pub path: String,
+    pub file: File,
+}
+
+impl SourceFile {
+    pub fn package(&self) -> String {
+        self.file.package.join(".")
+    }
+}
+
+/// A class declared in the sources: where it is, and the declaration.
+pub struct SourceClass<'a> {
+    pub file: usize,
+    pub declaration: &'a ClassDeclaration,
+    /// The class it is nested in, if any.
+    pub outer: Option<ClassId>,
+}
+
+pub struct SourceModule<'a> {
+    pub files: &'a [SourceFile],
+    pub classes: HashMap<ClassId, SourceClass<'a>>,
+    /// Top-level typealiases by package.
+    pub typealiases: HashSet<(String, String)>,
+    /// Top-level functions and properties by package.
+    pub callables: HashSet<(String, String)>,
+    pub packages: HashSet<String>,
+}
+
+/// The name kotlinc gives an unnamed `companion object`.
+pub const DEFAULT_COMPANION: &str = "Companion";
+
+/// The name of a class declaration: its own, or `Companion` for an unnamed companion object.
+pub fn class_name(declaration: &ClassDeclaration) -> &str {
+    declaration.name.as_deref().unwrap_or(DEFAULT_COMPANION)
+}
+
+impl<'a> SourceModule<'a> {
+    pub fn new(files: &'a [SourceFile]) -> Self {
+        let mut module = SourceModule {
+            files,
+            classes: HashMap::new(),
+            typealiases: HashSet::new(),
+            callables: HashSet::new(),
+            packages: HashSet::new(),
+        };
+        for (index, source) in files.iter().enumerate() {
+            let package = source.package();
+            let mut prefix = String::new();
+            for part in &source.file.package {
+                if !prefix.is_empty() {
+                    prefix.push('.');
+                }
+                prefix.push_str(part);
+                module.packages.insert(prefix.clone());
+            }
+            module.packages.insert(package.clone());
+            for declaration in &source.file.declarations {
+                match declaration {
+                    Declaration::Class(class) => {
+                        let id = ClassId::new(package.clone(), class_name(class));
+                        module.add_class(index, class, id, None);
+                    }
+                    Declaration::TypeAlias(alias) => {
+                        module
+                            .typealiases
+                            .insert((package.clone(), alias.name.clone()));
+                    }
+                    Declaration::Function(function) => {
+                        if let Some(name) = &function.name {
+                            module.callables.insert((package.clone(), name.clone()));
+                        }
+                    }
+                    Declaration::Property(property) => {
+                        module
+                            .callables
+                            .insert((package.clone(), property.name.clone()));
+                    }
+                }
+            }
+        }
+        module
+    }
+
+    fn add_class(
+        &mut self,
+        file: usize,
+        declaration: &'a ClassDeclaration,
+        id: ClassId,
+        outer: Option<ClassId>,
+    ) {
+        if let Some(body) = &declaration.body {
+            for member in &body.members {
+                if let Member::Declaration(Declaration::Class(nested)) = member {
+                    let nested_id = id.nested(class_name(nested));
+                    self.add_class(file, nested, nested_id, Some(id.clone()));
+                }
+            }
+        }
+        self.classes.insert(
+            id,
+            SourceClass {
+                file,
+                declaration,
+                outer,
+            },
+        );
+    }
+
+    /// The names of the classes nested directly in a source class.
+    pub fn nested_names(&self, id: &ClassId) -> Vec<&'a str> {
+        let Some(class) = self.classes.get(id) else {
+            return Vec::new();
+        };
+        let Some(body) = &class.declaration.body else {
+            return Vec::new();
+        };
+        body.members
+            .iter()
+            .filter_map(|member| match member {
+                Member::Declaration(Declaration::Class(nested)) => Some(class_name(nested)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The companion object of a source class, if it has one.
+    pub fn companion(&self, id: &ClassId) -> Option<ClassId> {
+        let class = self.classes.get(id)?;
+        let body = class.declaration.body.as_ref()?;
+        body.members.iter().find_map(|member| match member {
+            Member::Declaration(Declaration::Class(nested))
+                if nested.kind == ClassKind::Object && nested.modifiers.has("companion") =>
+            {
+                Some(id.nested(class_name(nested)))
+            }
+            _ => None,
+        })
+    }
+}

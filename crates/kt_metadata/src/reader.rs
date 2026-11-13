@@ -279,3 +279,258 @@ fn read_parameter(bytes: &[u8], strings: &[String]) -> Result<Parameter, String>
     }
     Ok(parameter)
 }
+
+/// A class declared in a `.kotlin_builtins` file: its package and its name inside the package, both
+/// dot-separated (`kotlin.collections` and `Map.Entry`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BuiltinClass {
+    pub package: String,
+    pub relative_name: String,
+}
+
+const QUALIFIED_NAME_KIND_CLASS: i64 = 0;
+
+/// What a `.kotlin_builtins` file declares: its classes, and the names of its package's top-level
+/// functions and properties.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Builtins {
+    pub classes: Vec<BuiltinClass>,
+    pub callables: Vec<String>,
+}
+
+/// A `.kotlin_builtins` file: a version header (a big-endian int count, then that many ints) and a
+/// `PackageFragment`.
+// Kotlin: core/metadata/src/org/jetbrains/kotlin/metadata/builtins/BuiltInsBinaryVersion.kt:readFrom
+pub fn read_builtins(bytes: &[u8]) -> Result<Builtins, String> {
+    let read_int = |at: usize| -> Result<usize, String> {
+        let raw: [u8; 4] = bytes
+            .get(at..at + 4)
+            .and_then(|slice| slice.try_into().ok())
+            .ok_or("truncated builtins header")?;
+        usize::try_from(u32::from_be_bytes(raw)).map_err(|_| "builtins header too large".to_owned())
+    };
+    let count = read_int(0)?;
+    let start = 4 + 4 * count;
+    let fragment = bytes.get(start..).ok_or("truncated builtins header")?;
+    let mut strings = Vec::new();
+    // Each qualified name: parent index (-1 for none), short name index, and whether it is a class.
+    let mut names: Vec<(i64, usize, bool)> = Vec::new();
+    let mut class_names = Vec::new();
+    let mut callable_names = Vec::new();
+    for (number, value) in fields(fragment)? {
+        match number {
+            1 => {
+                for (field, string) in fields(message(value)?)? {
+                    if field == 1 {
+                        let bytes = message(string)?;
+                        strings.push(String::from_utf8(bytes.to_vec()).map_err(|e| e.to_string())?);
+                    }
+                }
+            }
+            2 => {
+                for (field, entry) in fields(message(value)?)? {
+                    if field != 1 {
+                        continue;
+                    }
+                    let mut parent = -1;
+                    let mut short_name = 0;
+                    let mut class = false;
+                    for (field, value) in fields(message(entry)?)? {
+                        match field {
+                            1 => parent = int(value)?,
+                            2 => {
+                                short_name =
+                                    usize::try_from(int(value)?).map_err(|e| e.to_string())?
+                            }
+                            3 => class = int(value)? == QUALIFIED_NAME_KIND_CLASS,
+                            _ => {}
+                        }
+                    }
+                    names.push((parent, short_name, class));
+                }
+            }
+            3 => {
+                for (field, member) in fields(message(value)?)? {
+                    if field == 3 || field == 4 {
+                        for (field, value) in fields(message(member)?)? {
+                            if field == 2 {
+                                callable_names
+                                    .push(usize::try_from(int(value)?).map_err(|e| e.to_string())?);
+                            }
+                        }
+                    }
+                }
+            }
+            4 => {
+                for (field, value) in fields(message(value)?)? {
+                    if field == 3 {
+                        class_names.push(usize::try_from(int(value)?).map_err(|e| e.to_string())?);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    let callables = callable_names
+        .into_iter()
+        .map(|index| {
+            strings
+                .get(index)
+                .cloned()
+                .ok_or("string index out of range")
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut classes = Vec::with_capacity(class_names.len());
+    for index in class_names {
+        let mut package = Vec::new();
+        let mut relative = Vec::new();
+        let mut current = i64::try_from(index).map_err(|e| e.to_string())?;
+        while current >= 0 {
+            let (parent, short_name, class) = *usize::try_from(current)
+                .ok()
+                .and_then(|at| names.get(at))
+                .ok_or("qualified name index out of range")?;
+            let name = strings
+                .get(short_name)
+                .cloned()
+                .ok_or("string index out of range")?;
+            if class {
+                relative.push(name);
+            } else {
+                package.push(name);
+            }
+            current = parent;
+        }
+        package.reverse();
+        relative.reverse();
+        classes.push(BuiltinClass {
+            package: package.join("."),
+            relative_name: relative.join("."),
+        });
+    }
+    Ok(Builtins { classes, callables })
+}
+
+/// The names a file facade or multifile part declares in its package metadata.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct PackageMemberNames {
+    /// Functions (`Package.function`, field 3) and properties (`Package.property`, field 4).
+    pub callables: Vec<String>,
+    /// Typealiases (`Package.type_alias`, field 5).
+    pub typealiases: Vec<String>,
+}
+
+/// The member names of the package metadata of a file facade or multifile part; each member's name
+/// is its field 2.
+pub fn read_package_member_names(
+    data1: &[String],
+    data2: &[String],
+) -> Result<PackageMemberNames, String> {
+    let data = decode_bytes(data1)?;
+    let (strings, start) = read_string_table(&data, data2)?;
+    let mut names = PackageMemberNames::default();
+    for (number, value) in fields(&data[start..])? {
+        let list = match number {
+            3 | 4 => &mut names.callables,
+            5 => &mut names.typealiases,
+            _ => continue,
+        };
+        for (field, value) in fields(message(value)?)? {
+            if field == 2 {
+                list.push(string_at(&strings, int(value)?)?);
+            }
+        }
+    }
+    Ok(names)
+}
+
+/// The facade and multifile-part classes of each package, from a `.kotlin_module` file: the Kotlin
+/// package (dot-separated) and the JVM internal names of its classes.
+// Kotlin: core/metadata.jvm/src/org/jetbrains/kotlin/metadata/jvm/deserialization/ModuleMapping.kt:loadModuleMapping
+pub fn read_module_package_parts(bytes: &[u8]) -> Result<Vec<(String, Vec<String>)>, String> {
+    let read_int = |at: usize| -> Result<usize, String> {
+        let raw: [u8; 4] = bytes
+            .get(at..at + 4)
+            .and_then(|slice| slice.try_into().ok())
+            .ok_or("truncated module header")?;
+        usize::try_from(u32::from_be_bytes(raw)).map_err(|_| "module header too large".to_owned())
+    };
+    let count = read_int(0)?;
+    let mut version = Vec::with_capacity(count);
+    for index in 0..count {
+        version.push(read_int(4 + 4 * index)?);
+    }
+    let mut start = 4 + 4 * count;
+    // Since Kotlin 1.4 an int of flags follows the version.
+    if version.first().copied().unwrap_or(0) > 1 || version.get(1).copied().unwrap_or(0) >= 4 {
+        start += 4;
+    }
+    let module = bytes.get(start..).ok_or("truncated module header")?;
+    let mut jvm_packages = Vec::new();
+    let mut entries = Vec::new();
+    for (number, value) in fields(module)? {
+        match number {
+            1 => entries.push(message(value)?),
+            3 => jvm_packages
+                .push(String::from_utf8(message(value)?.to_vec()).map_err(|e| e.to_string())?),
+            _ => {}
+        }
+    }
+    let text = |value: Value<'_>| -> Result<String, String> {
+        String::from_utf8(message(value)?.to_vec()).map_err(|e| e.to_string())
+    };
+    let mut packages = Vec::new();
+    for entry in entries {
+        let mut package = String::new();
+        let mut parts = Vec::new();
+        let mut moved = Vec::new();
+        let mut moved_packages: Vec<usize> = Vec::new();
+        for (field, value) in fields(entry)? {
+            match field {
+                1 => package = text(value)?,
+                2 => parts.push(text(value)?),
+                5 => moved.push(text(value)?),
+                6 => {
+                    for (_, id) in packed_ints(message(value)?)? {
+                        moved_packages.push(id);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let prefix = package.replace('.', "/");
+        let mut classes: Vec<String> = parts
+            .into_iter()
+            .map(|part| {
+                if prefix.is_empty() {
+                    part
+                } else {
+                    format!("{prefix}/{part}")
+                }
+            })
+            .collect();
+        for (index, part) in moved.into_iter().enumerate() {
+            let Some(id) = moved_packages.get(index).or(moved_packages.last()).copied() else {
+                continue;
+            };
+            let Some(jvm_package) = jvm_packages.get(id) else {
+                continue;
+            };
+            classes.push(format!("{}/{part}", jvm_package.replace('.', "/")));
+        }
+        packages.push((package, classes));
+    }
+    Ok(packages)
+}
+
+/// The varints of a packed repeated field, with their positions.
+fn packed_ints(bytes: &[u8]) -> Result<Vec<(usize, usize)>, String> {
+    let mut out = Vec::new();
+    let mut position = 0;
+    while position < bytes.len() {
+        let at = position;
+        let value = varint(bytes, &mut position)?;
+        out.push((at, usize::try_from(value).map_err(|e| e.to_string())?));
+    }
+    Ok(out)
+}

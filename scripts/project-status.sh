@@ -43,6 +43,10 @@ parse_log="$work/parse.log"
 "$rmt" -Xrmt-parse-only "${sources[@]}" > "$parse_log" 2>&1 || true
 parsed=$(grep -c '^ok ' "$parse_log" || true)
 
+types_log="$work/types.log"
+"$rmt" -Xrmt-resolve-types "${classpath_args[@]}" "${sources[@]}" > "$types_log" 2>&1 || true
+unresolved=$(grep -c '^unresolved ' "$types_log" || true)
+
 rm -rf "$work/rmt"
 mkdir -p "$work/rmt"
 compile_log="$work/rmt.log"
@@ -70,6 +74,7 @@ fi
 
 echo "project:  $project"
 echo "parse:    $parsed/${#sources[@]}"
+echo "types:    $unresolved unresolved"
 echo "compile:  $compiled$([[ $compiled == no ]] && echo " ($(head -n 1 "$compile_log"))")"
 echo "classes:  $identical/$total"
 echo "module identical: $module"

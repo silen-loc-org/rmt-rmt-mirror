@@ -1,0 +1,15 @@
+[package]
+name = "kt_front"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+kt_classfile = { path = "../kt_classfile" }
+kt_jar = { path = "../kt_jar" }
+kt_jimage = { path = "../kt_jimage" }
+kt_metadata = { path = "../kt_metadata" }
+kt_parse = { path = "../kt_parse" }
+
+[lints]
+workspace = true
