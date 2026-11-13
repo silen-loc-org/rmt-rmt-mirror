@@ -704,6 +704,20 @@ impl<'a> MethodWriter<'a> {
         }
     }
 
+    /// Ends the scope of the open local `name` in `slot`, out of the order of declaration: the
+    /// closed locals are listed in the order they are closed.
+    pub fn close_local(&mut self, name: &str, slot: u16) {
+        let end = u16::try_from(self.code.len()).expect("method code exceeds 65535 bytes");
+        let index = self
+            .open_locals
+            .iter()
+            .rposition(|local| local.name == name && local.slot == slot)
+            .expect("the local is open");
+        let mut local = self.open_locals.remove(index);
+        local.end = end;
+        self.closed_locals.push(local);
+    }
+
     /// Declares a parameter. Its scope covers the whole method.
     pub fn local_variable(&mut self, name: &str, descriptor: &str, slot: u16) {
         self.parameters.push(PendingLocal {

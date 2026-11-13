@@ -284,6 +284,74 @@ pub fn read_source_file(bytes: &[u8]) -> Result<Option<String>, String> {
     Ok(None)
 }
 
+/// Reads the `SourceDebugExtension` of a class, its source map text, if it has one.
+pub fn read_source_debug_extension(bytes: &[u8]) -> Result<Option<String>, String> {
+    let mut reader = Reader { bytes, position: 0 };
+    if reader.u32()? != 0xCAFE_BABE {
+        return Err("not a class file".to_owned());
+    }
+    reader.skip(4)?;
+    let pool = reader.constant_pool()?;
+    reader.skip(6)?;
+    let interfaces = usize::from(reader.u16()?);
+    reader.skip(2 * interfaces)?;
+    reader.members()?;
+    reader.members_with_names(&pool)?;
+    let attributes = reader.u16()?;
+    for _ in 0..attributes {
+        let attribute = pool.utf8(reader.u16()?)?;
+        let length = reader.u32()? as usize;
+        let body = reader.take(length)?;
+        if attribute == "SourceDebugExtension" {
+            return Ok(Some(modified_utf8(body)));
+        }
+    }
+    Ok(None)
+}
+
+/// One range of a source map's Kotlin stratum: `count` lines of file `file` from line `real`,
+/// which are the lines `output` onwards of the class's own (virtual) line numbers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SourceRange {
+    pub real: u32,
+    pub file: u32,
+    pub count: u32,
+    pub output: u32,
+}
+
+/// The ranges of the Kotlin stratum of a source map, in order: the `*L` section of `*S Kotlin`.
+pub fn kotlin_stratum_ranges(smap: &str) -> Result<Vec<SourceRange>, String> {
+    let mut ranges = Vec::new();
+    let mut in_kotlin = false;
+    let mut in_lines = false;
+    for line in smap.lines() {
+        match line {
+            "*S Kotlin" => in_kotlin = true,
+            "*S KotlinDebug" => break,
+            "*L" if in_kotlin => in_lines = true,
+            _ if in_lines => {
+                let malformed = || format!("malformed source map line `{line}`");
+                let (real, rest) = line.split_once('#').ok_or_else(malformed)?;
+                let (file, rest) = rest.split_once([',', ':']).ok_or_else(malformed)?;
+                let (count, output) = if line.contains(',') && line.find(',') < line.find(':') {
+                    let (count, output) = rest.split_once(':').ok_or_else(malformed)?;
+                    (count, output)
+                } else {
+                    ("1", rest)
+                };
+                ranges.push(SourceRange {
+                    real: real.parse().map_err(|_| malformed())?,
+                    file: file.parse().map_err(|_| malformed())?,
+                    count: count.parse().map_err(|_| malformed())?,
+                    output: output.parse().map_err(|_| malformed())?,
+                });
+            }
+            _ => {}
+        }
+    }
+    Ok(ranges)
+}
+
 /// Reads and decodes the code of the method `name` with `descriptor`. `None` when the class has
 /// no such method with code.
 pub fn read_method_code(
