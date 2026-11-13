@@ -450,11 +450,18 @@ impl Parser {
             let name = self.identifier("parameter name")?;
             self.expect(Token::Colon, "`:`")?;
             let type_name = self.type_name("parameter type")?;
+            let default = if self.peek().token == Token::Assign {
+                self.advance();
+                Some(self.default_value()?)
+            } else {
+                None
+            };
             parameters.push(Parameter {
                 name,
                 type_name,
                 alias: None,
                 property,
+                default,
                 line,
             });
             if self.peek().token == Token::Comma {
@@ -465,6 +472,26 @@ impl Parser {
         }
         self.expect(Token::RParen, "`)`")?;
         Ok(parameters)
+    }
+
+    /// The literal default value of a parameter: an `Int`, a `Boolean`, a `Char`, or a `String`
+    /// without templates. Any other expression is refused.
+    fn default_value(&mut self) -> Result<Expr, ParseError> {
+        let is_literal = match &self.peek().token {
+            Token::Minus => matches!(self.peek_next(), Token::Int(_)),
+            Token::Int(_) | Token::Str(_) | Token::Char(_) => true,
+            Token::Ident(name) => name == "true" || name == "false",
+            _ => false,
+        };
+        if is_literal {
+            let value = self.atom()?;
+            if !matches!(value, Expr::Template(_))
+                && matches!(self.peek().token, Token::Comma | Token::RParen)
+            {
+                return Ok(value);
+            }
+        }
+        Err(self.error("default values that are not literals are not supported yet".to_owned()))
     }
 
     /// A type name, with `?` when it is nullable. A function type such as `(Int) -> Int` is named
@@ -1164,6 +1191,9 @@ impl Parser {
     fn arguments(&mut self) -> Result<Vec<Expr>, ParseError> {
         let mut args = Vec::new();
         while self.peek().token != Token::RParen {
+            if matches!(self.peek().token, Token::Ident(_)) && *self.peek_next() == Token::Assign {
+                return Err(self.error("named arguments are not supported yet".to_owned()));
+            }
             args.push(self.expression()?);
             if self.peek().token == Token::Comma {
                 self.advance();
@@ -1383,6 +1413,35 @@ mod tests {
     fn rejects_var_properties() {
         let error = parse("class Box(var n: Int) {\n}\n").unwrap_err();
         assert_eq!(error.message, "`var` properties are not supported yet");
+    }
+
+    #[test]
+    fn parses_literal_default_values() {
+        let file = parse("fun f(a: Int = -1, b: String = \"x\", c: Boolean = true) {}\n").unwrap();
+        let parameters = &file.functions[0].parameters;
+        assert_eq!(parameters[0].default, Some(Expr::Int(-1)));
+        assert_eq!(parameters[1].default, Some(Expr::String("x".to_owned())));
+        assert_eq!(parameters[2].default, Some(Expr::Bool(true)));
+    }
+
+    #[test]
+    fn rejects_default_values_that_are_not_literals() {
+        let error = parse("fun f(a: Int = 1 + 2) {}\n").unwrap_err();
+        assert_eq!(
+            error.message,
+            "default values that are not literals are not supported yet"
+        );
+        let error = parse("fun f(a: String = \"$a\") {}\n").unwrap_err();
+        assert_eq!(
+            error.message,
+            "default values that are not literals are not supported yet"
+        );
+    }
+
+    #[test]
+    fn rejects_named_arguments() {
+        let error = parse("fun main() {\n    f(n = 1)\n}\n").unwrap_err();
+        assert_eq!(error.message, "named arguments are not supported yet");
     }
 
     #[test]

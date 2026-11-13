@@ -519,6 +519,8 @@ struct Signature {
     synthetic: bool,
     parameter_names: Vec<String>,
     parameters: Vec<Ty>,
+    /// The literal default value of each parameter, which a call that leaves it out takes.
+    defaults: Vec<Option<Expr>>,
     return_type: Ty,
 }
 
@@ -768,7 +770,9 @@ pub fn compile(
             if function.name == "main" && !packages_with_main.insert(source.file.package.clone()) {
                 return Err(unsupported(function.line, "conflicting overloads of main"));
             }
-            functions.push(signature_of(function, &class_types)?);
+            let signature = signature_of(function, &class_types)?;
+            check_defaults(function, &signature)?;
+            functions.push(signature);
         }
         let mut type_aliases = Vec::with_capacity(source.file.type_aliases.len());
         for alias in &source.file.type_aliases {
@@ -818,6 +822,12 @@ pub fn compile(
                 .any(|p| p.type_name.starts_with('('))
             {
                 return Err(unsupported(method.line, "function types in a class"));
+            }
+            if method.parameters.iter().any(|p| p.default.is_some()) {
+                return Err(unsupported(
+                    method.line,
+                    "default values of member functions",
+                ));
             }
             methods.push(signature_of(method, &class_types)?);
         }
@@ -897,6 +907,13 @@ pub fn compile(
         *context.inner_classes.borrow_mut() = Vec::new();
         for function in &source.file.functions {
             lower_function(&mut class, &context, file_index, function);
+            if signature_for(info, function)
+                .defaults
+                .iter()
+                .any(Option::is_some)
+            {
+                lower_default_function(&mut class, &context, file_index, function);
+            }
         }
         if source.file.functions.iter().any(|f| f.name == "main") {
             add_main_entry_point(&mut class, &info.facade);
@@ -1742,6 +1759,7 @@ fn data_signatures(
             abstract_member: false,
             parameter_names: Vec::new(),
             parameters: Vec::new(),
+            defaults: Vec::new(),
             return_type: property.ty,
         });
     }
@@ -1757,6 +1775,7 @@ fn data_signatures(
         abstract_member: false,
         parameter_names: Vec::new(),
         parameters: Vec::new(),
+        defaults: Vec::new(),
         return_type: Ty::Int,
     });
     signatures.push(Signature {
@@ -1771,6 +1790,7 @@ fn data_signatures(
         abstract_member: false,
         parameter_names: Vec::new(),
         parameters: Vec::new(),
+        defaults: Vec::new(),
         return_type: Ty::String,
     });
     Ok(signatures)
@@ -2377,6 +2397,11 @@ fn signature_of(
             .collect(),
         return_alias: function.return_alias.clone(),
         parameters,
+        defaults: function
+            .parameters
+            .iter()
+            .map(|p| p.default.clone())
+            .collect(),
         return_type,
     })
 }
@@ -2392,6 +2417,12 @@ fn constructor_signature(
         .any(|p| p.type_name.starts_with('('))
     {
         return Err(unsupported(class.line, "function types in a class"));
+    }
+    if class.parameters.iter().any(|p| p.default.is_some()) {
+        return Err(unsupported(
+            class.line,
+            "default values of constructor parameters",
+        ));
     }
     let mut parameters = Vec::with_capacity(class.parameters.len());
     for parameter in &class.parameters {
@@ -2409,6 +2440,7 @@ fn constructor_signature(
         abstract_member: false,
         parameter_names: class.parameters.iter().map(|p| p.name.clone()).collect(),
         parameters,
+        defaults: Vec::new(),
         return_type: Ty::Unit,
     })
 }
@@ -2521,7 +2553,7 @@ fn value_parameters(signature: &Signature) -> Vec<ValueParameter> {
             nullable: ty.is_nullable(),
             type_parameter: type_parameter_of(signature, *ty),
             arguments: type_arguments_of(*ty),
-            declares_default: false,
+            declares_default: signature.defaults.get(index).is_some_and(Option::is_some),
             alias: signature.parameter_aliases.get(index).cloned().flatten(),
         })
         .collect()
@@ -2651,6 +2683,68 @@ fn parameters_of(signature: &Signature) -> Vec<(String, Ty)> {
         .cloned()
         .zip(signature.parameters.iter().copied())
         .collect()
+}
+
+/// Checks the default values of a top-level function. Each is a literal of the type of its
+/// parameter, which is `Int`, `String` or `Boolean`, and a parameter without a default comes before
+/// those with one, so that calls leave out trailing arguments only.
+fn check_defaults(function: &Function, signature: &Signature) -> Result<(), CodegenError> {
+    if signature.defaults.iter().all(Option::is_none) {
+        return Ok(());
+    }
+    if function.name == "main" {
+        return Err(unsupported(function.line, "default values in main"));
+    }
+    if !function.type_params.is_empty() {
+        return Err(unsupported(
+            function.line,
+            "default values in generic functions",
+        ));
+    }
+    if function.inline {
+        return Err(unsupported(
+            function.line,
+            "default values in inline functions",
+        ));
+    }
+    if function.parameters.len() > 32 {
+        return Err(unsupported(
+            function.line,
+            "default values in functions with more than 32 parameters",
+        ));
+    }
+    if needs_signature(signature) {
+        return Err(unsupported(
+            function.line,
+            "default values beside parameters of function types or lists",
+        ));
+    }
+    let mut seen_default = false;
+    for (parameter, ty) in function.parameters.iter().zip(&signature.parameters) {
+        let Some(value) = &parameter.default else {
+            if seen_default {
+                return Err(unsupported(
+                    parameter.line,
+                    "a parameter without a default value after one with a default value",
+                ));
+            }
+            continue;
+        };
+        seen_default = true;
+        if parameter.alias.is_some() {
+            return Err(unsupported(
+                parameter.line,
+                "typealias parameters with default values",
+            ));
+        }
+        if !matches!(
+            (value, *ty),
+            (Expr::Int(_), Ty::Int) | (Expr::Bool(_), Ty::Boolean) | (Expr::String(_), Ty::String)
+        ) {
+            return Err(unsupported(parameter.line, "default values of this type"));
+        }
+    }
+    Ok(())
 }
 
 /// Checks a function's body, so that lowering never has to guess.
@@ -3026,6 +3120,7 @@ fn unit_signature() -> Signature {
         synthetic: false,
         parameter_names: Vec::new(),
         parameters: Vec::new(),
+        defaults: Vec::new(),
         return_type: Ty::Unit,
     }
 }
@@ -3067,6 +3162,7 @@ fn check_lambda(
             abstract_member: false,
             parameter_names: Vec::new(),
             parameters: Vec::new(),
+            defaults: Vec::new(),
             return_type: Ty::Unit,
         };
         let mut lambda = Scope::new(scope.file, &[]);
@@ -3266,16 +3362,7 @@ fn check_value(
             if let Some((_, callee)) =
                 resolve_function(context, scope.file, &call.callee, call.line)?
             {
-                if callee.parameters.len() != call.args.len() {
-                    return Err(unsupported(
-                        call.line,
-                        format!(
-                            "call to `{}` with {} arguments",
-                            call.callee,
-                            call.args.len()
-                        ),
-                    ));
-                }
+                omitted_mask(callee, &call.callee, call.args.len(), call.line)?;
                 let mut arguments = Vec::with_capacity(call.args.len());
                 for arg in &call.args {
                     arguments.push(check_value(context, scope, arg, call.line)?);
@@ -3890,6 +3977,85 @@ fn lower_function(class: &mut ClassWriter, context: &Context, file: usize, funct
     }
     let finished = method.finish();
     class.add_method(finished);
+}
+
+/// The `name$default` synthetic that a call leaving out trailing parameters goes to, as kotlinc writes
+/// it: it takes the parameters, the `int` mask of the omitted ones and a marker. Each omitted
+/// parameter whose bit is set gets its default value, then the function is called with all of them.
+fn lower_default_function(
+    class: &mut ClassWriter,
+    context: &Context,
+    file: usize,
+    function: &Function,
+) {
+    let signature = signature_for(&context.files[file], function);
+    let mask_slot = u8::try_from(signature.parameters.len()).expect("too many parameters");
+    let mut descriptor_parameters = signature.parameters.clone();
+    descriptor_parameters.extend([Ty::Int, Ty::Erased]);
+    let access = match signature.visibility {
+        Visibility::Private => 0,
+        Visibility::Public | Visibility::Internal => ACC_PUBLIC,
+    } | ACC_STATIC
+        | ACC_SYNTHETIC;
+    let mut method = class.method(
+        access,
+        &format!("{}$default", function.name),
+        &function_descriptor(&descriptor_parameters, signature.return_type),
+    );
+    let mut locals: Vec<VerificationType> = signature
+        .parameters
+        .iter()
+        .map(|ty| ty.verification_type())
+        .collect();
+    locals.extend([VerificationType::Integer, Ty::Erased.verification_type()]);
+    method.set_entry_locals(locals);
+    method.line(function.line);
+    for (index, default) in signature.defaults.iter().enumerate() {
+        let Some(value) = default else {
+            continue;
+        };
+        let skip = method.new_label();
+        method.load_int(mask_slot);
+        method.push_int(1 << index);
+        method.int_op(IntOp::And);
+        method.jump_if_zero(IntCompare::Eq, skip);
+        push_default(&mut method, value);
+        let slot = u8::try_from(index).expect("too many parameters");
+        store_value(&mut method, signature.parameters[index], slot);
+        method.place(skip);
+    }
+    for (slot, ty) in signature.parameters.iter().enumerate() {
+        let slot = u8::try_from(slot).expect("too many parameters");
+        load_parameter(&mut method, *ty, slot);
+    }
+    method.invoke_static(
+        &context.files[file].facade,
+        &function.name,
+        &function_descriptor(&signature.parameters, signature.return_type),
+    );
+    return_value(&mut method, signature.return_type);
+    method.set_max_locals(u16::from(mask_slot) + 2);
+    let finished = method.finish();
+    class.add_method(finished);
+}
+
+/// Pushes a literal default value, which `check_defaults` has checked against its parameter.
+fn push_default(method: &mut MethodWriter<'_>, value: &Expr) {
+    match value {
+        Expr::Int(value) => method.push_int(*value),
+        Expr::Bool(value) => method.push_int(i32::from(*value)),
+        Expr::String(value) => method.ldc_string(value),
+        _ => unreachable!("checked by check_defaults"),
+    }
+}
+
+/// Returns the value of type `ty` on top of the stack, or returns nothing for `Unit`.
+fn return_value(method: &mut MethodWriter<'_>, ty: Ty) {
+    match ty {
+        Ty::Unit => method.return_void(),
+        _ if ty.is_int_like() => method.return_int(),
+        _ => method.return_reference(),
+    }
 }
 
 /// The `public static void main(String[])` kotlinc adds for `fun main()`. It comes after all the
@@ -4870,6 +5036,8 @@ fn push_value(method: &mut MethodWriter<'_>, context: &Context, scope: &Scope, v
             .expect("checked before lowering")
         {
             Some((file, callee)) => {
+                let mask = omitted_mask(callee, &call.callee, call.args.len(), call.line)
+                    .expect("checked before lowering");
                 let arguments: Vec<Ty> = call
                     .args
                     .iter()
@@ -4880,8 +5048,21 @@ fn push_value(method: &mut MethodWriter<'_>, context: &Context, scope: &Scope, v
                     .collect();
                 let bindings = bind_type_arguments(callee, &arguments, call.line)
                     .expect("checked before lowering");
-                for (arg, expected) in call.args.iter().zip(&callee.parameters) {
-                    push_argument(method, context, scope, arg, *expected);
+                for (index, expected) in callee.parameters.iter().enumerate() {
+                    match call.args.get(index) {
+                        Some(arg) => push_argument(method, context, scope, arg, *expected),
+                        None => push_omitted(method, *expected),
+                    }
+                }
+                if mask != 0 {
+                    method.push_int(mask);
+                    method.push_null();
+                    let mut parameters = callee.parameters.clone();
+                    parameters.extend([Ty::Int, Ty::Erased]);
+                    let descriptor = function_descriptor(&parameters, callee.return_type);
+                    let name = format!("{}$default", callee.name);
+                    method.invoke_static(&context.files[file].facade, &name, &descriptor);
+                    return callee.return_type;
                 }
                 let descriptor = function_descriptor(&callee.parameters, callee.return_type);
                 method.invoke_static(&context.files[file].facade, &callee.name, &descriptor);
@@ -4969,6 +5150,44 @@ fn push_argument(
     if actual == Ty::Int && matches!(expected, Ty::Generic(_)) {
         method.invoke_static("java/lang/Integer", "valueOf", "(I)Ljava/lang/Integer;");
     }
+}
+
+/// Pushes the placeholder of an argument that a call leaves out: `0` for a value the JVM holds in an
+/// `int`, and `null` otherwise. The `$default` method replaces it with the default value.
+fn push_omitted(method: &mut MethodWriter<'_>, ty: Ty) {
+    if ty.is_int_like() {
+        method.push_int(0);
+    } else {
+        method.push_null();
+    }
+}
+
+/// The bitmask of the parameters that a call of `callee` with `given` arguments leaves out, which
+/// the `$default` method takes. Zero when the call gives every argument. Only trailing parameters
+/// may be left out, and each of them needs a default value.
+fn omitted_mask(
+    callee: &Signature,
+    name: &str,
+    given: usize,
+    line: u32,
+) -> Result<i32, CodegenError> {
+    let omitted = given..callee.parameters.len();
+    let refused = given > callee.parameters.len()
+        || omitted
+            .clone()
+            .any(|index| default_of(callee, index).is_none());
+    if refused {
+        return Err(unsupported(
+            line,
+            format!("call to `{name}` with {given} arguments"),
+        ));
+    }
+    Ok(omitted.fold(0, |mask, index| mask | (1 << index)))
+}
+
+/// The literal default value of a parameter of `callee`, if it has one.
+fn default_of(callee: &Signature, index: usize) -> Option<&Expr> {
+    callee.defaults.get(index).and_then(Option::as_ref)
 }
 
 /// The types that the type parameters of a generic function take in a call, bound from the argument
@@ -5282,10 +5501,7 @@ fn push_library_call(
         return call.return_type;
     }
     for ty in expected {
-        match ty {
-            Ty::Int | Ty::Boolean | Ty::Char => method.push_int(0),
-            _ => method.push_null(),
-        }
+        push_omitted(method, ty);
     }
     method.push_int(call.mask);
     method.push_null();

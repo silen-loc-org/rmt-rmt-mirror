@@ -110,6 +110,8 @@ pub struct Parameter {
     pub alias: Option<String>,
     /// A `val` parameter of a primary constructor, which is also a property.
     pub property: bool,
+    /// The literal after `=` that the parameter takes when a call leaves it out.
+    pub default: Option<Expr>,
     pub line: u32,
 }
 
