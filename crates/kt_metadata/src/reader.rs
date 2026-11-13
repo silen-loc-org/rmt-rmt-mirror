@@ -168,6 +168,8 @@ pub struct Parameter {
     pub ty: Type,
     /// The `flags` of the value parameter, which record whether it has a default value.
     pub flags: i64,
+    /// The element type of a `vararg` parameter, whose `ty` is absent. `None` for other parameters.
+    pub vararg: Option<Type>,
 }
 
 /// A top-level function of a library file facade or part.
@@ -264,12 +266,14 @@ fn read_parameter(bytes: &[u8], strings: &[String]) -> Result<Parameter, String>
             nullable: false,
         },
         flags: 0,
+        vararg: None,
     };
     for (number, value) in fields(bytes)? {
         match number {
             1 => parameter.flags = int(value)?,
             2 => parameter.name = string_at(strings, int(value)?)?,
             3 => parameter.ty = read_type(message(value)?, strings)?,
+            5 => parameter.vararg = Some(read_type(message(value)?, strings)?),
             _ => {}
         }
     }

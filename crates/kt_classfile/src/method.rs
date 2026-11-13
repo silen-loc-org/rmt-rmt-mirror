@@ -41,6 +41,8 @@ const INVOKEINTERFACE: u8 = 0xb9;
 const INVOKEDYNAMIC: u8 = 0xba;
 const NEW: u8 = 0xbb;
 const CHECKCAST: u8 = 0xc0;
+const ANEWARRAY: u8 = 0xbd;
+const AASTORE: u8 = 0x53;
 const INSTANCEOF: u8 = 0xc1;
 const ATHROW: u8 = 0xbf;
 const IF_ACMPEQ: u8 = 0xa5;
@@ -390,6 +392,21 @@ impl<'a> MethodWriter<'a> {
     pub fn jump_if_same(&mut self, equal: bool, target: Label) {
         self.drop_values(2);
         self.emit_jump(if equal { IF_ACMPEQ } else { IF_ACMPNE }, target);
+    }
+
+    /// Replaces the `int` length on top of the stack with a new array of `element` references.
+    pub fn new_reference_array(&mut self, element: &str) {
+        let index = self.pool.class(element);
+        self.emit_indexed(ANEWARRAY, index);
+        self.stack.pop();
+        self.push(VerificationType::Object(format!("[L{element};")));
+    }
+
+    /// Stores the reference on top of the stack into an array element: the array, the index and the
+    /// value are on the stack, in that order.
+    pub fn store_reference_element(&mut self) {
+        self.emit(&[AASTORE]);
+        self.drop_values(3);
     }
 
     /// Casts the reference on top of the stack to `class`, which it is known to be an instance of.

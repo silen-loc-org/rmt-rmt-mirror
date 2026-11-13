@@ -162,6 +162,8 @@ enum Ty {
     Function1Int,
     /// A `List<String>`, which is a `java.util.List` whose type argument is `String`.
     StringList,
+    /// The `Object[]` that a `vararg` parameter of a generic library function takes.
+    ObjectArray,
 }
 
 impl Ty {
@@ -192,6 +194,7 @@ impl Ty {
             Ty::Function0 => FUNCTION0_DESCRIPTOR,
             Ty::Function1Int => FUNCTION1_DESCRIPTOR,
             Ty::StringList => LIST_DESCRIPTOR,
+            Ty::ObjectArray => "[Ljava/lang/Object;",
             Ty::Generic(_) | Ty::Erased => OBJECT_DESCRIPTOR,
             Ty::Class(class) => &class.descriptor,
         }
@@ -205,6 +208,7 @@ impl Ty {
             Ty::Function0 => FUNCTION0_CLASS,
             Ty::Function1Int => FUNCTION1_CLASS,
             Ty::StringList => LIST_CLASS,
+            Ty::ObjectArray => "[Ljava/lang/Object;",
             Ty::Generic(_) | Ty::Erased => OBJECT_CLASS,
             Ty::Class(class) => &class.name,
             _ => unreachable!("only references are stored as a reference class"),
@@ -223,6 +227,7 @@ impl Ty {
             Ty::Function0 => "kotlin/Function0",
             Ty::Function1Int => "kotlin/Function1",
             Ty::StringList => "kotlin/collections/List",
+            Ty::ObjectArray => "kotlin/Array",
             Ty::Generic(_) | Ty::Erased => "kotlin/Any",
             Ty::Class(class) => &class.name,
         }
@@ -242,6 +247,7 @@ impl Ty {
             Ty::Function0 => VerificationType::Object(FUNCTION0_CLASS.to_owned()),
             Ty::Function1Int => VerificationType::Object(FUNCTION1_CLASS.to_owned()),
             Ty::StringList => VerificationType::Object(LIST_CLASS.to_owned()),
+            Ty::ObjectArray => VerificationType::Object("[Ljava/lang/Object;".to_owned()),
             Ty::Generic(_) | Ty::Erased => VerificationType::Object(OBJECT_CLASS.to_owned()),
             Ty::Class(class) => VerificationType::Object(class.name.clone()),
         }
@@ -602,6 +608,11 @@ impl Scope {
         self.next_slot += 1;
         self.max_slot = self.max_slot.max(self.next_slot);
         slot
+    }
+
+    /// The slot a temporary takes next, without reserving it.
+    fn next_temporary(&self) -> u8 {
+        self.next_slot
     }
 
     fn temporary(&mut self) -> u8 {
@@ -2342,9 +2353,12 @@ fn check_println(
             | Ty::StringList
             | Ty::Generic(_)
             | Ty::Erased => Ok(()),
-            Ty::Unit | Ty::CharSequence | Ty::Class(_) | Ty::Function0 | Ty::Function1Int => {
-                Err(unsupported(line, "printing a value of this type"))
-            }
+            Ty::Unit
+            | Ty::CharSequence
+            | Ty::Class(_)
+            | Ty::Function0
+            | Ty::Function1Int
+            | Ty::ObjectArray => Err(unsupported(line, "printing a value of this type")),
         },
         _ => Err(unsupported(line, "println with other than one argument")),
     }
@@ -4431,6 +4445,9 @@ struct LibraryCall {
     /// The bitmask of the value parameters that the call leaves out, which the `$default` method
     /// takes. Zero when every parameter is given.
     mask: i32,
+    /// The index of the first argument of a `vararg` parameter, which the call packs into an array
+    /// of `String`s. `None` when the call passes its arguments one by one.
+    vararg_from: Option<usize>,
 }
 
 /// The type of a library declaration. Types outside the subset are `None`.
@@ -4528,15 +4545,24 @@ fn library_matches(
                 .map_err(|error| unsupported(line, error))?;
             for candidate in candidates {
                 let function = &candidate.function;
+                let vararg = function.parameters.last().is_some_and(|parameter| {
+                    parameter.vararg.is_some()
+                        || parameter.ty.class_name.as_deref() == Some("kotlin/Array")
+                });
+                let fixed = function.parameters.len() - usize::from(vararg);
+                let inferred_strings = vararg
+                    && arity > fixed
+                    && arguments[fixed..].iter().all(|ty| *ty == Ty::String);
                 if function.receiver.is_some() != receiver.is_some()
-                    || function.parameters.len() < arity
+                    || (!vararg && function.parameters.len() < arity)
+                    || (vararg && (arity <= fixed || !inferred_strings))
                 {
                     continue;
                 }
                 let return_type = if function.return_type.class_name.as_deref()
                     == Some("kotlin/collections/List")
                 {
-                    if type_args != [String::from("String")] {
+                    if type_args != [String::from("String")] && !inferred_strings {
                         continue;
                     }
                     Ty::StringList
@@ -4557,7 +4583,7 @@ fn library_matches(
                     parameters.push(expected);
                 }
                 let mut usable = true;
-                for (parameter, actual) in function.parameters.iter().zip(arguments) {
+                for (parameter, actual) in function.parameters.iter().take(fixed).zip(arguments) {
                     match library_type(&parameter.ty) {
                         Some(expected) if actual.assignable_to(expected) => {
                             parameters.push(expected)
@@ -4567,6 +4593,20 @@ fn library_matches(
                             break;
                         }
                     }
+                }
+                let mut vararg_from = None;
+                if vararg {
+                    let element_is_generic = function.parameters.last().is_some_and(|parameter| {
+                        match &parameter.vararg {
+                            Some(element) => element.class_name.is_none(),
+                            None => true,
+                        }
+                    });
+                    if !element_is_generic {
+                        usable = false;
+                    }
+                    parameters.push(Ty::ObjectArray);
+                    vararg_from = Some(fixed);
                 }
                 let mut mask = 0;
                 for (index, parameter) in function.parameters.iter().enumerate().skip(arity) {
@@ -4596,6 +4636,7 @@ fn library_matches(
                         parameters,
                         return_type,
                         mask,
+                        vararg_from,
                     });
                 }
             }
@@ -4618,8 +4659,13 @@ fn push_library_call(
         let ty = expected.next().expect("a receiver parameter");
         push_argument(method, context, scope, receiver, ty);
     }
-    for (arg, ty) in args.iter().zip(expected.by_ref()) {
+    let fixed = call.vararg_from.unwrap_or(args.len());
+    for (arg, ty) in args[..fixed].iter().zip(expected.by_ref()) {
         push_argument(method, context, scope, arg, ty);
+    }
+    if let Some(from) = call.vararg_from {
+        push_vararg_array(method, context, scope, &args[from..]);
+        expected.next();
     }
     if call.mask == 0 {
         let descriptor = function_descriptor(&call.parameters, call.return_type);
@@ -4639,6 +4685,29 @@ fn push_library_call(
     let descriptor = function_descriptor(&parameters, call.return_type);
     method.invoke_static(&call.owner, &format!("{}$default", call.name), &descriptor);
     call.return_type
+}
+
+/// Packs the arguments of a `vararg` parameter into an array of `String`s, as kotlinc does: the
+/// array is built in a temporary local that is free again after the call, each element is stored
+/// in order, and the array is loaded for the call.
+fn push_vararg_array(
+    method: &mut MethodWriter<'_>,
+    context: &Context,
+    scope: &Scope,
+    elements: &[Expr],
+) {
+    let slot = scope.next_temporary();
+    method.set_max_locals(u16::from(slot) + 1);
+    method.push_int(i32::try_from(elements.len()).expect("too many arguments"));
+    method.new_reference_array(STRING_CLASS);
+    method.store_reference(slot, "[Ljava/lang/String;");
+    for (index, element) in elements.iter().enumerate() {
+        method.load_reference(slot);
+        method.push_int(i32::try_from(index).expect("too many arguments"));
+        push_argument(method, context, scope, element, Ty::String);
+        method.store_reference_element();
+    }
+    method.load_reference(slot);
 }
 
 /// The parameter descriptors and the return descriptor of a method descriptor. `None` when a
