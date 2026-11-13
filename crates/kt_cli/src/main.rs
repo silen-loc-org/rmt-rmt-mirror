@@ -19,6 +19,7 @@ fn main() -> ExitCode {
 struct Arguments {
     destination: Option<PathBuf>,
     module_name: Option<String>,
+    classpath: Vec<PathBuf>,
     sources: Vec<PathBuf>,
 }
 
@@ -29,6 +30,15 @@ fn parse_arguments(args: &[String]) -> Result<Arguments, String> {
         match arg.as_str() {
             "-d" => parsed.destination = Some(PathBuf::from(value_of(&mut iter, "-d")?)),
             "-module-name" => parsed.module_name = Some(value_of(&mut iter, "-module-name")?),
+            "-classpath" | "-cp" => {
+                let value = value_of(&mut iter, arg)?;
+                parsed.classpath.extend(
+                    value
+                        .split(':')
+                        .filter(|entry| !entry.is_empty())
+                        .map(PathBuf::from),
+                );
+            }
             flag if flag.starts_with('-') => return Err(format!("unsupported option `{flag}`")),
             path => parsed.sources.push(PathBuf::from(path)),
         }
@@ -119,13 +129,17 @@ fn run(args: &[String]) -> Result<(), String> {
             .clone()
             .unwrap_or_else(|| "main".to_owned()),
     };
-    let library = stdlib_path()
-        .map(|path| kt_library::Library::open(&path))
-        .transpose()?;
+    let mut libraries = Vec::new();
+    if let Some(path) = stdlib_path() {
+        libraries.push(kt_library::Library::open(&path)?);
+    }
+    for jar in &parsed.classpath {
+        libraries.push(kt_library::Library::open(jar)?);
+    }
     let jdk = jdk_home()
         .map(|home| kt_library::Jdk::open(&home))
         .transpose()?;
-    let outputs = kt_codegen::compile(&compiled, &options, library.as_ref(), jdk.as_ref(), &java)
+    let outputs = kt_codegen::compile(&compiled, &options, &libraries, jdk.as_ref(), &java)
         .map_err(|error| error.to_string())?;
 
     for output in outputs {

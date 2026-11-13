@@ -30,6 +30,18 @@ fn fixtures_match_kotlinc_output_byte_for_byte() {
         if let Ok(module) = fs::read_to_string(fixture.join("module-name")) {
             command.arg("-module-name").arg(module.trim());
         }
+        if let Ok(classpath) = fs::read_to_string(fixture.join("classpath")) {
+            let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+            let entries: Vec<PathBuf> = classpath
+                .lines()
+                .map(str::trim)
+                .filter(|line| !line.is_empty())
+                .map(|line| root.join(line))
+                .collect();
+            command
+                .arg("-classpath")
+                .arg(std::env::join_paths(entries).expect("classpath entries have no separators"));
+        }
         let status = command
             .arg("-d")
             .arg(&output)

@@ -321,8 +321,9 @@ struct Context<'a> {
     /// The source map of the facade being lowered.
     smap: RefCell<Smap>,
     classes: Vec<ClassSignature>,
-    /// The standard library, which calls that no file declares are resolved against.
-    library: Option<&'a Library>,
+    /// The libraries that calls that no file declares are resolved against: the standard library
+    /// first, then the jars of the classpath.
+    libraries: &'a [Library],
     /// The JDK, which names such as `Math` resolve to.
     jdk: Option<&'a Jdk>,
     /// The classes of the Java sources compiled with the file, which are visible by their names.
@@ -603,7 +604,7 @@ impl Scope {
 pub fn compile(
     sources: &[SourceFile],
     options: &Options,
-    library: Option<&Library>,
+    libraries: &[Library],
     jdk: Option<&Jdk>,
     java: &[ClassInfo],
 ) -> Result<Vec<Output>, CodegenError> {
@@ -720,7 +721,7 @@ pub fn compile(
         module: (options.module_name != DEFAULT_MODULE_NAME).then(|| options.module_name.clone()),
         files,
         classes,
-        library,
+        libraries,
         jdk,
         java: java.iter().map(|class| Rc::new(class.clone())).collect(),
         lambdas: RefCell::new(Lambdas::default()),
@@ -4423,69 +4424,103 @@ fn resolve_library_call(
     args: &[Expr],
     line: u32,
 ) -> Result<Option<LibraryCall>, CodegenError> {
-    let Some(library) = context.library else {
+    if context.libraries.is_empty() {
         return Ok(None);
-    };
+    }
     let mut arguments = Vec::with_capacity(args.len());
     for arg in args {
         arguments.push(check_value(context, scope, arg, line)?);
     }
-    let mut matches = Vec::new();
-    for package in DEFAULT_IMPORTS {
-        let candidates = library
-            .functions(package, name)
-            .map_err(|error| unsupported(line, error))?;
-        for candidate in candidates {
-            let function = &candidate.function;
-            if function.receiver.is_some() != receiver.is_some()
-                || function.parameters.len() != args.len()
-            {
-                continue;
-            }
-            let Some(return_type) = library_type(&function.return_type) else {
-                continue;
-            };
-            let mut parameters = Vec::with_capacity(args.len() + 1);
-            if let (Some(actual), Some(declared)) = (receiver, &function.receiver) {
-                let Some(expected) = library_type(declared) else {
-                    continue;
-                };
-                if !actual.assignable_to(expected) {
-                    continue;
-                }
-                parameters.push(expected);
-            }
-            let mut usable = true;
-            for (parameter, actual) in function.parameters.iter().zip(&arguments) {
-                match library_type(&parameter.ty) {
-                    Some(expected) if actual.assignable_to(expected) => parameters.push(expected),
-                    _ => {
-                        usable = false;
-                        break;
-                    }
-                }
-            }
-            if usable && function.flags & FUNCTION_FLAG_INLINE != 0 {
-                return Err(unsupported(
-                    line,
-                    format!("inline library function `{name}`"),
-                ));
-            }
-            if usable {
-                matches.push(LibraryCall {
-                    owner: candidate.owner.clone(),
-                    name: name.to_owned(),
-                    parameters,
-                    return_type,
-                });
-            }
-        }
+    let imports = &context.files[scope.file].imports;
+    let explicit: Vec<String> = imports
+        .iter()
+        .filter(|import| import.name.as_deref() == Some(name))
+        .map(|import| import.package.replace('.', "/"))
+        .collect();
+    let mut matches = library_matches(context, receiver, name, &arguments, &explicit, line)?;
+    if matches.is_empty() {
+        let mut packages: Vec<String> = imports
+            .iter()
+            .filter(|import| import.name.is_none())
+            .map(|import| import.package.replace('.', "/"))
+            .collect();
+        packages.extend(DEFAULT_IMPORTS.iter().map(|package| package.to_string()));
+        matches = library_matches(context, receiver, name, &arguments, &packages, line)?;
     }
     match matches.len() {
         0 => Ok(None),
         1 => Ok(matches.pop()),
         _ => Err(unsupported(line, format!("ambiguous call of `{name}`"))),
     }
+}
+
+/// The calls of the library functions named `name` in `packages`, in every library, that match the
+/// receiver and the argument types.
+fn library_matches(
+    context: &Context,
+    receiver: Option<Ty>,
+    name: &str,
+    arguments: &[Ty],
+    packages: &[String],
+    line: u32,
+) -> Result<Vec<LibraryCall>, CodegenError> {
+    let arity = arguments.len();
+    let mut matches = Vec::new();
+    for package in packages {
+        for library in context.libraries {
+            let candidates = library
+                .functions(package, name)
+                .map_err(|error| unsupported(line, error))?;
+            for candidate in candidates {
+                let function = &candidate.function;
+                if function.receiver.is_some() != receiver.is_some()
+                    || function.parameters.len() != arity
+                {
+                    continue;
+                }
+                let Some(return_type) = library_type(&function.return_type) else {
+                    continue;
+                };
+                let mut parameters = Vec::with_capacity(arity + 1);
+                if let (Some(actual), Some(declared)) = (receiver, &function.receiver) {
+                    let Some(expected) = library_type(declared) else {
+                        continue;
+                    };
+                    if !actual.assignable_to(expected) {
+                        continue;
+                    }
+                    parameters.push(expected);
+                }
+                let mut usable = true;
+                for (parameter, actual) in function.parameters.iter().zip(arguments) {
+                    match library_type(&parameter.ty) {
+                        Some(expected) if actual.assignable_to(expected) => {
+                            parameters.push(expected)
+                        }
+                        _ => {
+                            usable = false;
+                            break;
+                        }
+                    }
+                }
+                if usable && function.flags & FUNCTION_FLAG_INLINE != 0 {
+                    return Err(unsupported(
+                        line,
+                        format!("inline library function `{name}`"),
+                    ));
+                }
+                if usable {
+                    matches.push(LibraryCall {
+                        owner: candidate.owner.clone(),
+                        name: name.to_owned(),
+                        parameters,
+                        return_type,
+                    });
+                }
+            }
+        }
+    }
+    Ok(matches)
 }
 
 /// Pushes the receiver and arguments of a standard library call, then the call.

@@ -2,6 +2,9 @@
 # Compile one Kotlin source tree with kotlinc (the oracle) and with rmt, then
 # compare the outputs byte for byte.
 #
+# A `classpath` file in the source directory names jars, one per line, relative to the repository
+# root, as `-classpath` for both compilers.
+#
 # usage: scripts/oracle.sh <source-dir> [work-dir]
 set -euo pipefail
 
@@ -28,8 +31,13 @@ if [[ -f "$src/module-name" ]]; then
   module_args=(-module-name "$(tr -d '[:space:]' < "$src/module-name")")
 fi
 
-kotlinc "${sources[@]}" "${module_args[@]}" -d "$work/kotlinc"
-"$rmt" "${sources[@]}" "${module_args[@]}" -d "$work/rmt"
+classpath_args=()
+if [[ -f "$src/classpath" ]]; then
+  classpath_args=(-classpath "$(grep -v '^[[:space:]]*$' "$src/classpath" | paste -sd: -)")
+fi
+
+kotlinc "${sources[@]}" "${module_args[@]}" "${classpath_args[@]}" -d "$work/kotlinc"
+"$rmt" "${sources[@]}" "${module_args[@]}" "${classpath_args[@]}" -d "$work/rmt"
 
 if diff -r "$work/kotlinc" "$work/rmt"; then
   echo "oracle: byte-identical ($(find "$work/kotlinc" -type f | wc -l) files)"
