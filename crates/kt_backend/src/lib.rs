@@ -6,6 +6,7 @@ mod class;
 mod code;
 mod data;
 mod facade;
+mod lambda;
 
 use kt_front::check::ModuleCheck;
 

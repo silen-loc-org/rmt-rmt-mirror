@@ -50,10 +50,12 @@ pub fn class(
     module: Option<&str>,
 ) -> Result<ClassNode, String> {
     let mut methods = Vec::new();
+    let mut lambdas = Vec::new();
     let mut signatures = Vec::new();
     for function in functions {
-        let (method, signature) = lower_function(function, facades, None)?;
+        let (method, produced, signature) = lower_function(function, facades, None)?;
         methods.push(method);
+        lambdas.extend(produced);
         methods.extend(default_method(function, facades)?);
         signatures.push(signature);
     }
@@ -63,6 +65,7 @@ pub fn class(
     {
         methods.push(entry_point(facade));
     }
+    methods.extend(lambdas);
     let (d1, d2) = encode_file_facade(&signatures, &[], module);
     let metadata = metadata_annotation(FILE_FACADE_KIND, d1, d2);
     Ok(ClassNode {
@@ -264,11 +267,13 @@ fn generic_signature(symbol: &FunctionSymbol<'_>) -> Result<Option<String>, Stri
     Ok(Some(text))
 }
 
+/// A function's method, the lambda methods made by its body (which the class lists after its
+/// entry point), and its metadata signature.
 pub fn lower_function(
     function: &CheckedFunction<'_>,
     facades: &[String],
     instance: Option<&str>,
-) -> Result<(MethodNode, FunctionSignature), String> {
+) -> Result<(MethodNode, Vec<MethodNode>, FunctionSignature), String> {
     let symbol = &function.symbol;
     if !symbol.type_params.is_empty() || symbol.receiver.is_some() {
         return Err(format!(
@@ -288,6 +293,12 @@ pub fn lower_function(
 
     let mut code = Code::default();
     code.set_names(&function.body.locals);
+    code.owner = match (instance, &symbol.origin) {
+        (Some(class), _) => class.to_owned(),
+        (None, Origin::Source { file }) => facades.get(*file).cloned().unwrap_or_default(),
+        (None, _) => String::new(),
+    };
+    code.function_name = symbol.name.clone();
     let start = code.new_label();
     code.mark(start);
     if let Some(owner) = instance {
@@ -358,6 +369,7 @@ pub fn lower_function(
     }
     let end = code.new_label();
     code.mark(end);
+    let lambdas = std::mem::take(&mut code.lambdas);
     let code_node = code.finish(end);
 
     let return_annotations: Vec<AnnotationNode> = nullability(&symbol.return_type)
@@ -460,7 +472,7 @@ pub fn lower_function(
                 0
             },
     };
-    Ok((method, signature))
+    Ok((method, lambdas, signature))
 }
 
 /// `public static synthetic void main(String[] args) { FacadeKt.main(); }`, with the parameter as

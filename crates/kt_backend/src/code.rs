@@ -20,6 +20,13 @@ pub struct Code {
     slots: HashMap<LocalId, (u16, String)>,
     /// The source name of each local of the body, for the `LocalVariableTable`.
     names: HashMap<LocalId, String>,
+    /// The class that holds the method, and the name of the enclosing function (for the names of
+    /// its lambdas), which the lambdas of the method are numbered within.
+    pub owner: String,
+    pub function_name: String,
+    /// The lambda methods of the body, in the order they were made, and how many lambdas so far.
+    pub lambdas: Vec<kt_asm::tree::MethodNode>,
+    pub lambda_count: u32,
     /// The first slot that is free: locals and temporaries are allocated from it, and a scope frees
     /// the slots of its locals when it ends.
     next_slot: u16,
@@ -57,6 +64,13 @@ impl Code {
         let label = self.here();
         self.line_at(label, line);
         label
+    }
+
+    /// A line entry written even when it repeats the line before it: the implicit return of a lambda
+    /// has one of its own.
+    pub fn line_forced(&mut self, line: u32) {
+        let label = self.here();
+        self.lines.push((label, line));
     }
 
     /// A line that starts at an existing label, such as the increment of a loop. A line that is the
@@ -185,6 +199,16 @@ impl Code {
 
     pub fn free_temporaries(&mut self, saved: u16) {
         self.next_slot = saved;
+    }
+
+    /// The code of a lambda's method: the same owner and local names, and no slots or lambdas yet.
+    pub fn lambda_child(&self, name: &str) -> Code {
+        Code {
+            owner: self.owner.clone(),
+            function_name: name.to_owned(),
+            names: self.names.clone(),
+            ..Code::default()
+        }
     }
 
     /// Names a slot that was allocated with `temporary`: a local variable of the table, from `start`
@@ -392,6 +416,12 @@ pub fn expression(code: &mut Code, facades: &[String], expr: &Expr<'_>) -> Resul
             {
                 return int_operation(code, facades, receiver, args, opcode);
             }
+            if let (Some(receiver), "invoke") = (dispatch, function.name.as_str())
+                && matches!(&function.owner, Owner::Class(class) if class.package == "kotlin"
+                    && class.relative.starts_with("Function"))
+            {
+                return crate::lambda::invoke(code, facades, receiver, function, args);
+            }
             if let (None, Origin::Source { file }, Owner::Package { .. }) =
                 (dispatch, &function.origin, &function.owner)
             {
@@ -475,6 +505,7 @@ pub fn expression(code: &mut Code, facades: &[String], expr: &Expr<'_>) -> Resul
             }
             Ok(wanted)
         }
+        Expr::Lambda(lambda) => crate::lambda::lambda(code, facades, lambda),
         Expr::EnumEntry { class, name, .. } => {
             let owner = class.internal_name();
             let descriptor = format!("L{owner};");
@@ -879,6 +910,7 @@ fn is_empty_vararg_call(expr: &Expr<'_>) -> bool {
 /// The value that a call pushes for a parameter it leaves to its default: `0` for a primitive
 /// that is an `int` on the JVM, and `null` for a reference.
 const OBJECT_DESCRIPTOR: &str = "Ljava/lang/Object;";
+const UNIT_OBJECT: &str = "Lkotlin/Unit;";
 
 fn placeholder(code: &mut Code, descriptor: &str) -> Result<(), String> {
     match descriptor {
@@ -1939,11 +1971,16 @@ pub fn generic_descriptor(ty: &Type) -> Result<String, String> {
     match ty {
         Type::Class { args, .. } if !args.is_empty() => {
             let name = class_internal_name(ty)?;
+            // The input type arguments of a function type are contravariant (`-`).
+            let function = name.starts_with("kotlin/jvm/functions/Function");
             let mut text = format!("L{name}<");
-            for argument in args {
+            for (index, argument) in args.iter().enumerate() {
                 match argument {
                     TypeArg::Type(Variance::Invariant, argument) => {
-                        text.push_str(&generic_descriptor(argument)?)
+                        if function && index + 1 < args.len() {
+                            text.push('-');
+                        }
+                        text.push_str(&generic_argument(argument)?)
                     }
                     _ => return Err(format!("type argument {argument:?} is not lowered yet")),
                 }
@@ -1952,6 +1989,17 @@ pub fn generic_descriptor(ty: &Type) -> Result<String, String> {
             Ok(text)
         }
         other => descriptor(other),
+    }
+}
+
+/// A type argument in a `Signature`: a primitive is its wrapper class, and `Unit` is the object.
+fn generic_argument(ty: &Type) -> Result<String, String> {
+    match ty {
+        Type::Class { id, .. } if id.internal_name() == "kotlin/Unit" => Ok(UNIT_OBJECT.to_owned()),
+        other => {
+            let descriptor = generic_descriptor(other)?;
+            Ok(crate::lambda::boxed(&descriptor))
+        }
     }
 }
 
@@ -1970,7 +2018,12 @@ pub fn type_arguments(ty: &Type) -> Result<Vec<String>, String> {
 
 /// The JVM class of a Kotlin built-in class: the collection interfaces are the `java.util` ones.
 /// The metadata keeps the Kotlin name.
-pub fn jvm_name(internal: &str) -> &str {
+pub fn jvm_name(internal: &str) -> String {
+    if let Some(arity) = internal.strip_prefix("kotlin/Function")
+        && arity.parse::<u32>().is_ok()
+    {
+        return format!("kotlin/jvm/functions/Function{arity}");
+    }
     match internal {
         "kotlin/collections/List" | "kotlin/collections/MutableList" => "java/util/List",
         "kotlin/collections/Collection" | "kotlin/collections/MutableCollection" => {
@@ -1986,4 +2039,5 @@ pub fn jvm_name(internal: &str) -> &str {
         }
         other => other,
     }
+    .to_owned()
 }

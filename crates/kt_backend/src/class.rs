@@ -206,8 +206,9 @@ pub fn class(
 
     let mut signatures = Vec::new();
     for function in &checked.functions {
-        let (method, signature) = lower_function(function, facades, Some(&name))?;
+        let (method, produced, signature) = lower_function(function, facades, Some(&name))?;
         methods.push(method);
+        methods.extend(produced);
         methods.extend(crate::facade::default_method(function, facades)?);
         signatures.push(signature);
     }
@@ -561,8 +562,9 @@ fn interface_class(
                 "interface {name}: default methods are not lowered yet"
             ));
         }
-        let (method, signature) = lower_function(function, facades, Some(&name))?;
+        let (method, produced, signature) = lower_function(function, facades, Some(&name))?;
         methods.push(method);
+        methods.extend(produced);
         methods.extend(crate::facade::default_method(function, facades)?);
         signatures.push(signature);
     }
@@ -1129,8 +1131,9 @@ fn companion_class(
     )?];
     let mut signatures = Vec::new();
     for function in &checked.functions {
-        let (method, signature) = lower_function(function, facades, Some(&name))?;
+        let (method, produced, signature) = lower_function(function, facades, Some(&name))?;
         methods.push(method);
+        methods.extend(produced);
         methods.extend(crate::facade::default_method(function, facades)?);
         signatures.push(signature);
     }

@@ -1,0 +1,367 @@
+//! Lambdas and calls of function values, as kotlinc 2.4 compiles them for JVM 8. A lambda is a
+//! private static method of the enclosing class, named after the enclosing function
+//! (`main$lambda$0`), and its value is made by an `invokedynamic` through `LambdaMetafactory`. A
+//! call of a function value is an `invokeinterface` of `FunctionN.invoke`, with boxed arguments.
+
+use kt_asm::opcodes as op;
+use kt_asm::symbols::{Constant, Handle};
+use kt_asm::tree::{Insn, MethodNode};
+use kt_front::fir::{Argument, Expr, Lambda, Statement};
+use kt_front::symbols::FunctionSymbol;
+use kt_front::types::{Type, TypeArg};
+
+use crate::code::{self, Code, expression};
+
+const OBJECT: &str = "Ljava/lang/Object;";
+const UNIT: &str = "Lkotlin/Unit;";
+const METAFACTORY: &str = "(Ljava/lang/invoke/MethodHandles$Lookup;Ljava/lang/String;Ljava/lang/invoke/MethodType;Ljava/lang/invoke/MethodType;Ljava/lang/invoke/MethodHandle;Ljava/lang/invoke/MethodType;)Ljava/lang/invoke/CallSite;";
+
+/// Whether a type is a function type `FunctionN` of the standard library.
+fn is_function_type(ty: &Type) -> bool {
+    matches!(ty, Type::Class { id, .. } if id.package == "kotlin"
+        && id.relative.strip_prefix("Function").is_some_and(|rest| rest.parse::<u32>().is_ok()))
+}
+
+/// The parameter types and the return type of a function type.
+pub fn function_types(ty: &Type) -> Result<(Vec<Type>, Type), String> {
+    let Type::Class { args, .. } = ty else {
+        return Err(format!(
+            "a function value of type {ty:?} is not lowered yet"
+        ));
+    };
+    if !is_function_type(ty) {
+        return Err(format!(
+            "a function value of type {ty:?} is not lowered yet"
+        ));
+    }
+    let mut types = args
+        .iter()
+        .map(|argument| match argument {
+            TypeArg::Type(_, argument) => Ok(argument.clone()),
+            TypeArg::Star => Err("a star-projected function type is not lowered yet".to_owned()),
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let ret = types
+        .pop()
+        .ok_or_else(|| "a function type has no return type".to_owned())?;
+    Ok((types, ret))
+}
+
+/// The JVM interface of a function type, as its descriptor: `Lkotlin/jvm/functions/Function1;`.
+fn function_interface(ty: &Type) -> Result<String, String> {
+    code::descriptor(ty)
+}
+
+/// The return descriptor of a lambda: a `Unit` result is the `Unit` object, not `void`.
+fn lambda_return(ty: &Type) -> Result<String, String> {
+    match ty {
+        Type::Class { id, .. } if id.internal_name() == "kotlin/Unit" => Ok(UNIT.to_owned()),
+        other => code::descriptor(other),
+    }
+}
+
+/// The boxed descriptor of a value descriptor, as a generic type argument or a bootstrap type sees
+/// it: a primitive is its wrapper class.
+pub fn boxed(descriptor: &str) -> String {
+    match descriptor {
+        "I" => "Ljava/lang/Integer;",
+        "Z" => "Ljava/lang/Boolean;",
+        "C" => "Ljava/lang/Character;",
+        "J" => "Ljava/lang/Long;",
+        "D" => "Ljava/lang/Double;",
+        "F" => "Ljava/lang/Float;",
+        other => other,
+    }
+    .to_owned()
+}
+
+/// Boxes the value on the stack (`Integer.valueOf` and the like); references are left as they are.
+fn box_value(code: &mut Code, descriptor: &str) -> String {
+    let (owner, parameter) = match descriptor {
+        "I" => ("java/lang/Integer", "I"),
+        "Z" => ("java/lang/Boolean", "Z"),
+        "C" => ("java/lang/Character", "C"),
+        "J" => ("java/lang/Long", "J"),
+        "D" => ("java/lang/Double", "D"),
+        "F" => ("java/lang/Float", "F"),
+        _ => return descriptor.to_owned(),
+    };
+    code.insn(Insn::Method(
+        op::INVOKESTATIC,
+        owner.to_owned(),
+        "valueOf".to_owned(),
+        format!("({parameter})L{owner};"),
+        false,
+    ));
+    boxed(descriptor)
+}
+
+/// Turns the `Object` that `FunctionN.invoke` returns into the value of the call's return type.
+/// A `Unit` result is dropped, and a primitive is read from its wrapper with `Number` or the
+/// wrapper's own accessor, as kotlinc does.
+fn unbox_result(code: &mut Code, descriptor: &str) -> Result<String, String> {
+    let number = |code: &mut Code, method: &str, descriptor: &str| {
+        code.insn(Insn::Type(op::CHECKCAST, "java/lang/Number".to_owned()));
+        code.insn(Insn::Method(
+            op::INVOKEVIRTUAL,
+            "java/lang/Number".to_owned(),
+            method.to_owned(),
+            descriptor.to_owned(),
+            false,
+        ));
+    };
+    match descriptor {
+        "V" => code.op(op::POP),
+        "I" => number(code, "intValue", "()I"),
+        "J" => number(code, "longValue", "()J"),
+        "D" => number(code, "doubleValue", "()D"),
+        "F" => number(code, "floatValue", "()F"),
+        "Z" | "C" => {
+            let (wrapper, method, result) = if descriptor == "Z" {
+                ("java/lang/Boolean", "booleanValue", "()Z")
+            } else {
+                ("java/lang/Character", "charValue", "()C")
+            };
+            code.insn(Insn::Type(op::CHECKCAST, wrapper.to_owned()));
+            code.insn(Insn::Method(
+                op::INVOKEVIRTUAL,
+                wrapper.to_owned(),
+                method.to_owned(),
+                result.to_owned(),
+                false,
+            ));
+        }
+        d if d.starts_with('L') => {
+            if d != OBJECT {
+                code.insn(Insn::Type(op::CHECKCAST, d[1..d.len() - 1].to_owned()));
+            }
+        }
+        other => {
+            return Err(format!(
+                "a result of type {other} of a function value is not lowered yet"
+            ));
+        }
+    }
+    Ok(if descriptor == "V" {
+        "V".to_owned()
+    } else {
+        descriptor.to_owned()
+    })
+}
+
+/// Pops a value that nothing uses.
+fn discard(code: &mut Code, descriptor: &str) {
+    match descriptor {
+        "V" => {}
+        "J" | "D" => code.op(op::POP2),
+        _ => code.op(op::POP),
+    }
+}
+
+/// The body of a lambda method: its statements, or its expression, then the return. A `Unit`
+/// lambda returns the `Unit` object at the lambda's line.
+fn lower_body(
+    code: &mut Code,
+    facades: &[String],
+    body: &Expr<'_>,
+    return_descriptor: &str,
+    line: u32,
+) -> Result<(), String> {
+    match body {
+        Expr::Block {
+            statements,
+            end_line,
+            ..
+        } if return_descriptor == UNIT => {
+            for statement in statements {
+                code::statement(code, facades, statement)?;
+            }
+            code.line_forced(*end_line);
+            code.insn(Insn::Field(
+                op::GETSTATIC,
+                "kotlin/Unit".to_owned(),
+                "INSTANCE".to_owned(),
+                UNIT.to_owned(),
+            ));
+            code.return_value(UNIT);
+            Ok(())
+        }
+        Expr::Block { statements, .. } => {
+            // The last statement is the value of the lambda.
+            let Some((Statement::Expr(value), rest)) = statements.split_last() else {
+                return Err(
+                    "a lambda that returns a value needs a value as its last statement".to_owned(),
+                );
+            };
+            for statement in rest {
+                code::statement(code, facades, statement)?;
+            }
+            code.line(value.line());
+            let pushed = expression(code, facades, value)?;
+            if pushed != return_descriptor {
+                return Err("a lambda body does not have the type of its function type".to_owned());
+            }
+            code.return_value(return_descriptor);
+            Ok(())
+        }
+        expression_body => {
+            code.line(expression_body.line());
+            let pushed = expression(code, facades, expression_body)?;
+            if return_descriptor == UNIT {
+                discard(code, &pushed);
+                code.line_forced(line);
+                code.insn(Insn::Field(
+                    op::GETSTATIC,
+                    "kotlin/Unit".to_owned(),
+                    "INSTANCE".to_owned(),
+                    UNIT.to_owned(),
+                ));
+                code.return_value(UNIT);
+            } else {
+                if pushed != return_descriptor {
+                    return Err(
+                        "a lambda body does not have the type of its function type".to_owned()
+                    );
+                }
+                code.return_value(return_descriptor);
+            }
+            Ok(())
+        }
+    }
+}
+
+/// A lambda: its method is added to the code's lambdas, and the value is an `invokedynamic` that
+/// makes the function object from that method. Returns the descriptor of the function interface.
+pub fn lambda(code: &mut Code, facades: &[String], lambda: &Lambda<'_>) -> Result<String, String> {
+    if lambda.receiver.is_some() {
+        return Err("lambdas with a receiver are not lowered yet".to_owned());
+    }
+    let (params, ret) = function_types(&lambda.ty)?;
+    let name = format!("{}$lambda${}", code.function_name, code.lambda_count);
+    code.lambda_count += 1;
+    let mut body = code.lambda_child(&name);
+    let start = body.new_label();
+    body.mark(start);
+    let mut parameter_descriptors = Vec::new();
+    for (id, ty) in lambda.parameters.iter().zip(&params) {
+        let descriptor = code::descriptor(ty)?;
+        body.parameter(*id, &descriptor, start);
+        parameter_descriptors.push(descriptor);
+    }
+    let return_descriptor = lambda_return(&ret)?;
+    lower_body(
+        &mut body,
+        facades,
+        &lambda.body,
+        &return_descriptor,
+        lambda.line,
+    )?;
+    let end = body.new_label();
+    body.mark(end);
+    if !body.lambdas.is_empty() {
+        return Err("a lambda inside a lambda is not lowered yet".to_owned());
+    }
+    let method_descriptor = format!("({}){return_descriptor}", parameter_descriptors.concat());
+    code.lambdas.push(MethodNode {
+        access: op::ACC_PRIVATE | op::ACC_STATIC | op::ACC_FINAL,
+        name: name.clone(),
+        descriptor: method_descriptor.clone(),
+        signature: None,
+        exceptions: Vec::new(),
+        visible_annotations: Vec::new(),
+        invisible_annotations: Vec::new(),
+        visible_parameter_annotations: Vec::new(),
+        invisible_parameter_annotations: Vec::new(),
+        code: Some(body.finish(end)),
+    });
+    let interface = function_interface(&lambda.ty)?;
+    let erased = format!("({})Ljava/lang/Object;", OBJECT.repeat(params.len()));
+    let instantiated = format!(
+        "({})",
+        parameter_descriptors
+            .iter()
+            .map(|descriptor| boxed(descriptor))
+            .collect::<String>()
+    ) + &boxed(&return_descriptor);
+    let implementation = Handle {
+        tag: op::H_INVOKESTATIC,
+        owner: code.owner.clone(),
+        name,
+        descriptor: method_descriptor,
+        is_interface: false,
+    };
+    let bootstrap = Handle {
+        tag: op::H_INVOKESTATIC,
+        owner: "java/lang/invoke/LambdaMetafactory".to_owned(),
+        name: "metafactory".to_owned(),
+        descriptor: METAFACTORY.to_owned(),
+        is_interface: false,
+    };
+    code.insn(Insn::InvokeDynamic(
+        "invoke".to_owned(),
+        format!("(){interface}"),
+        bootstrap,
+        vec![
+            Constant::MethodType(erased),
+            Constant::Handle(implementation),
+            Constant::MethodType(instantiated),
+        ],
+    ));
+    Ok(interface)
+}
+
+/// A call of a function value, `f(a, b)`: the receiver, the arguments boxed, `FunctionN.invoke`, and
+/// the result read back from its box.
+pub fn invoke(
+    code: &mut Code,
+    facades: &[String],
+    receiver: &Expr<'_>,
+    function: &FunctionSymbol<'_>,
+    args: &[Argument<'_>],
+) -> Result<String, String> {
+    let receiver_type = receiver.ty();
+    let (params, ret) = function_types(&receiver_type)?;
+    if params.len() != args.len() {
+        return Err(format!(
+            "{}: the arguments of a function value do not match its type",
+            function.name
+        ));
+    }
+    let interface = function_interface(&receiver_type)?;
+    let receiver_descriptor = expression(code, facades, receiver)?;
+    if receiver_descriptor != interface {
+        return Err("a function value of another representation is not lowered yet".to_owned());
+    }
+    for (argument, parameter) in args.iter().zip(&params) {
+        let Argument::Value(value) = argument else {
+            return Err(format!(
+                "{}: only plain arguments are lowered yet",
+                function.name
+            ));
+        };
+        let pushed = expression(code, facades, value)?;
+        if pushed != code::descriptor(parameter)? {
+            return Err(format!(
+                "{}: an argument of a function value has another type",
+                function.name
+            ));
+        }
+        box_value(code, &pushed);
+    }
+    code.insn(Insn::Method(
+        op::INVOKEINTERFACE,
+        interface
+            .trim_start_matches('L')
+            .trim_end_matches(';')
+            .to_owned(),
+        "invoke".to_owned(),
+        format!("({})Ljava/lang/Object;", OBJECT.repeat(params.len())),
+        true,
+    ));
+    // A `Unit` result is the object that is dropped: it is popped without a cast.
+    let result = match &ret {
+        Type::Class { id, .. } if id.internal_name() == "kotlin/Unit" => "V".to_owned(),
+        other => code::descriptor(other)?,
+    };
+    unbox_result(code, &result)
+}
