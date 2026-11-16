@@ -185,6 +185,8 @@ pub struct ModuleCheck<'a> {
     pub functions: Vec<Vec<CheckedFunction<'a>>>,
     /// The checked top-level properties of each file, in declaration order.
     pub properties: Vec<Vec<CheckedProperty<'a>>>,
+    /// The type parameters of the module, by id: their names, variances and bounds.
+    pub type_params: Vec<crate::symbols::TypeParamData>,
 }
 
 /// A top-level property after checking: its symbol, its line and its initializer, which the file
@@ -220,6 +222,7 @@ pub fn check_module<'a>(session: &Session<'a>) -> Result<ModuleCheck<'a>, String
         bodies: Vec::new(),
         functions: Vec::new(),
         properties: Vec::new(),
+        type_params: Vec::new(),
     };
     for file in 0..session.module.files.len() {
         let mut checker = Checker::new(
@@ -249,6 +252,7 @@ pub fn check_module<'a>(session: &Session<'a>) -> Result<ModuleCheck<'a>, String
             .properties
             .push(std::mem::take(&mut checker.properties));
     }
+    result.type_params = session.type_params_table();
     Ok(result)
 }
 

@@ -1,6 +1,7 @@
 //! Code of one method: the instructions over labels, built from the checked tree. Each expression
 //! leaves its value on the stack and reports the JVM descriptor of the value (`V` for none).
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
 
@@ -500,23 +501,81 @@ fn store_opcode(descriptor: &str) -> i32 {
 }
 
 /// Whether the type admits `null`.
-pub fn is_nullable(ty: &Type) -> bool {
+/// Whether a type is nullable as the source writes it (a type parameter's `?`), which the metadata
+/// records.
+pub fn is_marked_nullable(ty: &Type) -> bool {
     match ty {
         Type::Class { nullable, .. } | Type::Param { nullable, .. } => *nullable,
         _ => true,
     }
 }
 
+pub fn is_nullable(ty: &Type) -> bool {
+    match ty {
+        Type::Class { nullable, .. } => *nullable,
+        // A type parameter is nullable unless its first bound is not (an absent bound is `Any?`).
+        Type::Param { id, nullable } => *nullable || type_parameter_nullable(*id),
+        _ => true,
+    }
+}
+
+/// Whether a type parameter's values may be null: its first bound may be.
+fn type_parameter_nullable(id: TypeParamId) -> bool {
+    let bound = TYPE_PARAM_BOUNDS.with(|table| {
+        table
+            .borrow()
+            .get(id.0 as usize)
+            .and_then(|bounds| bounds.first().cloned())
+    });
+    match bound {
+        Some(Type::Class { nullable, .. }) => nullable,
+        Some(Type::Param { id, nullable }) => nullable || type_parameter_nullable(id),
+        Some(_) => true,
+        None => true,
+    }
+}
+
+thread_local! {
+    /// The upper bounds of the type parameters of the module being lowered, by id. A type parameter
+    /// is erased to its first bound (`Object` for `Any` or none). Set by `set_type_param_bounds`.
+    static TYPE_PARAM_BOUNDS: RefCell<Vec<Vec<Type>>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Sets the upper bounds of the type parameters of the module, by id, for their erasure.
+pub fn set_type_param_bounds(params: &[kt_front::symbols::TypeParamData]) {
+    TYPE_PARAM_BOUNDS.with(|table| {
+        *table.borrow_mut() = params.iter().map(|param| param.bounds.clone()).collect();
+    });
+}
+
+/// The erasure of a type parameter: the descriptor of its first bound that is not `Any`.
+fn type_parameter_descriptor(id: TypeParamId) -> Result<String, String> {
+    let bound = TYPE_PARAM_BOUNDS.with(|table| {
+        table
+            .borrow()
+            .get(id.0 as usize)
+            .and_then(|bounds| bounds.first().cloned())
+    });
+    match bound {
+        Some(bound) if !matches!(&bound, Type::Class { id, .. } if id.internal_name() == "kotlin/Any") => {
+            descriptor(&bound)
+        }
+        _ => Ok(OBJECT_DESCRIPTOR.to_owned()),
+    }
+}
+
 /// The JVM descriptor of a value type, as far as the back end lowers types so far.
 pub fn descriptor(ty: &Type) -> Result<String, String> {
     match ty {
-        // A type parameter is erased to `Object` (its bound is `Any?` unless declared otherwise).
-        Type::Param { .. } => Ok(OBJECT_DESCRIPTOR.to_owned()),
+        // A type parameter is erased to its first bound (`Object` unless declared otherwise).
+        Type::Param { id, .. } => type_parameter_descriptor(*id),
         Type::Flexible(lower, _) => descriptor(lower),
         Type::Class { id, args, .. } if id.internal_name() == "kotlin/Array" => Ok(format!(
             "[{}",
             match args.first() {
-                Some(TypeArg::Type(Variance::Invariant, element)) => descriptor(element)?,
+                // An `in` projection erases to `Object`, as an unknown element type does.
+                Some(TypeArg::Type(Variance::In, _)) => OBJECT_DESCRIPTOR.to_owned(),
+                Some(TypeArg::Type(_, element)) => descriptor(element)?,
                 _ => OBJECT_DESCRIPTOR.to_owned(),
             }
         )),
@@ -1447,6 +1506,23 @@ fn set_java_property<'a>(
 
 /// The class of a receiver's static type, which kotlinc names in a call even for a member that the
 /// class inherits.
+/// The class that a type erases to: a class, or the first bound of a type parameter.
+fn erased_class(ty: &Type) -> Option<ClassId> {
+    match ty {
+        Type::Class { id, .. } => Some(id.clone()),
+        Type::Param { id, .. } => {
+            let bound = TYPE_PARAM_BOUNDS.with(|table| {
+                table
+                    .borrow()
+                    .get(id.0 as usize)
+                    .and_then(|bounds| bounds.first().cloned())
+            });
+            bound.and_then(|bound| erased_class(&bound))
+        }
+        _ => None,
+    }
+}
+
 fn receiver_class(receiver: &Expr<'_>) -> Option<ClassId> {
     match receiver.ty() {
         Type::Class { id, .. } => Some(id),
@@ -1610,8 +1686,9 @@ pub fn arguments<'a>(
         };
         let pushed = expression(code, facades, value)?;
         if let Some(parameter) = function.params.get(index) {
-            // A primitive passed for a type parameter is boxed, as the erased parameter takes an object.
-            if matches!(parameter.ty, Type::Param { .. }) {
+            // A primitive passed for a type parameter is boxed, as the erased parameter takes an object;
+            // a reference is cast to the erasure of the parameter (its first bound).
+            if matches!(parameter.ty, Type::Param { .. }) && !pushed.starts_with('L') {
                 crate::lambda::box_value(code, &pushed);
                 continue;
             }
@@ -1672,28 +1749,45 @@ fn vararg_array<'a>(
     } else {
         descriptor(element)?
     };
-    if !element_descriptor.starts_with('L') {
-        return Err(format!(
-            "{}: primitive vararg elements are not lowered yet",
-            function.name
-        ));
-    }
-    let element_name = element_descriptor[1..element_descriptor.len() - 1].to_owned();
+    // A primitive element is an array of its primitive type (`newarray`, then the typed store); a
+    // reference or array element is an `anewarray` of its class or array descriptor.
     let array = format!("[{element_descriptor}");
+    let (create, store) = match element_descriptor.as_str() {
+        "Z" => (Some(4), op::BASTORE),
+        "C" => (Some(5), op::CASTORE),
+        "F" => (Some(6), op::FASTORE),
+        "D" => (Some(7), op::DASTORE),
+        "B" => (Some(8), op::BASTORE),
+        "S" => (Some(9), op::SASTORE),
+        "I" => (Some(10), op::IASTORE),
+        "J" => (Some(11), op::LASTORE),
+        _ => (None, op::AASTORE),
+    };
+    let new_array = |code: &mut Code<'a>| match create {
+        Some(atype) => code.insn(Insn::IntOp(op::NEWARRAY, atype)),
+        None => {
+            let element_name = if element_descriptor.starts_with('L') {
+                element_descriptor[1..element_descriptor.len() - 1].to_owned()
+            } else {
+                element_descriptor.clone()
+            };
+            code.insn(Insn::Type(op::ANEWARRAY, element_name));
+        }
+    };
     if elements.is_empty() {
         code.push_int(0);
-        code.insn(Insn::Type(op::ANEWARRAY, element_name));
+        new_array(code);
         return Ok(());
     }
     let slot = code.temporary(&array);
     code.push_int(i32::try_from(elements.len()).expect("too many arguments"));
-    code.insn(Insn::Type(op::ANEWARRAY, element_name));
+    new_array(code);
     code.store(&array, slot);
     for (index, (_, value)) in elements.iter().enumerate() {
         code.load(&array, slot);
         code.push_int(i32::try_from(index).expect("too many arguments"));
         expression(code, facades, value)?;
-        code.op(op::AASTORE);
+        code.op(store);
     }
     code.load(&array, slot);
     Ok(())
@@ -1848,12 +1942,12 @@ fn call_member<'a>(
             ty: Type::Class { id, .. },
             ..
         } => (op::INVOKESPECIAL, id.internal_name()),
-        other => match other.ty() {
-            Type::Class { id, .. } if owner_is_interface(facades, &id) => {
+        other => match erased_class(&other.ty()) {
+            Some(id) if owner_is_interface(facades, &id) => {
                 (op::INVOKEINTERFACE, jvm_name(&id.internal_name()))
             }
-            Type::Class { id, .. } => (op::INVOKEVIRTUAL, jvm_name(&id.internal_name())),
-            _ => (op::INVOKEVIRTUAL, owner.to_owned()),
+            Some(id) => (op::INVOKEVIRTUAL, jvm_name(&id.internal_name())),
+            None => (op::INVOKEVIRTUAL, owner.to_owned()),
         },
     };
     if mask != 0 {
@@ -3490,20 +3584,21 @@ fn counted_loop<'a>(
     Ok(())
 }
 
-/// The generic form of a class type, as a `Signature` attribute writes it: its descriptor with the
-/// type arguments in angle brackets, such as `Ljava/util/List<Ljava/lang/String;>;`. Only invariant
-/// type arguments are lowered yet. A return type or a supertype has no wildcards.
-pub fn generic_descriptor(ty: &Type, scope: &[(TypeParamId, String)]) -> Result<String, String> {
-    generic_text(ty, false, scope)
-}
-
-/// The generic form of a parameter's type: as `generic_descriptor`, with the input type arguments of
-/// a function type as `-` (`? super`), except for `Any`, which kotlinc leaves plain.
-pub fn parameter_generic_descriptor(
-    ty: &Type,
-    scope: &[(TypeParamId, String)],
-) -> Result<String, String> {
-    generic_text(ty, true, scope)
+/// Whether a type has type arguments that a `Signature` writes: a class with type arguments, or an
+/// array whose element does (an array of a plain class has none).
+pub fn has_type_arguments(ty: &Type) -> bool {
+    match ty {
+        Type::Param { .. } => true,
+        Type::Class { id, args, .. } if id.internal_name() == "kotlin/Array" => {
+            args.first().is_some_and(|argument| match argument {
+                TypeArg::Type(Variance::In, _) => false,
+                TypeArg::Type(_, element) => has_type_arguments(element),
+                _ => false,
+            })
+        }
+        Type::Class { args, .. } => !args.is_empty(),
+        _ => false,
+    }
 }
 
 /// The metadata reference to a type parameter: a parameter of the class (in `class_scope`) by its
@@ -3533,9 +3628,52 @@ pub fn scoped_type_parameter(ty: &Type, scope: &[(TypeParamId, String)]) -> Opti
     }
 }
 
+/// The generic form of a class type, as a `Signature` attribute writes it: its descriptor with the
+/// type arguments in angle brackets, such as `Ljava/util/List<Ljava/lang/String;>;`. Only invariant
+/// type arguments are lowered yet. A return type or a supertype has no wildcards.
+pub fn generic_descriptor(ty: &Type, scope: &[(TypeParamId, String)]) -> Result<String, String> {
+    generic_text(ty, None, scope)
+}
+
+/// The generic form of a parameter's type: as `generic_descriptor`, with a wildcard for each type
+/// argument whose declared variance the use does not repeat (see `declaration_wildcard`).
+pub fn parameter_generic_descriptor(
+    ty: &Type,
+    scope: &[(TypeParamId, String)],
+    module: &Module<'_>,
+) -> Result<String, String> {
+    generic_text(ty, Some(module), scope)
+}
+
+/// The wildcard of a type argument of a parameter's type: its use-site variance, or else the
+/// declared variance of its class. `-` for an `in` argument (not `Any`), and `+` for an `out` one
+/// (not a final class), as kotlinc writes them.
+fn argument_wildcard(
+    use_site: Variance,
+    declared: Variance,
+    argument: &Type,
+    module: &Module<'_>,
+) -> &'static str {
+    let is_any = matches!(argument, Type::Class { id, .. } if id.internal_name() == "kotlin/Any");
+    let is_final = match argument {
+        Type::Class { id, .. } => module.class_variance(id).final_class,
+        _ => false,
+    };
+    let effective = if use_site == Variance::Invariant {
+        declared
+    } else {
+        use_site
+    };
+    match effective {
+        Variance::In if !is_any => "-",
+        Variance::Out if !is_final => "+",
+        _ => "",
+    }
+}
+
 fn generic_text(
     ty: &Type,
-    wildcards: bool,
+    module: Option<&Module<'_>>,
     scope: &[(TypeParamId, String)],
 ) -> Result<String, String> {
     if let Some(name) = scoped_type_parameter(ty, scope) {
@@ -3544,25 +3682,26 @@ fn generic_text(
     match ty {
         Type::Class { id, args, .. } if id.internal_name() == "kotlin/Array" => {
             match args.first() {
-                Some(TypeArg::Type(Variance::Invariant, element)) => {
-                    Ok(format!("[{}", generic_argument(element, wildcards, scope)?))
+                Some(TypeArg::Type(Variance::In, _)) => Ok(format!("[{OBJECT_DESCRIPTOR}")),
+                Some(TypeArg::Type(_, element)) => {
+                    Ok(format!("[{}", generic_argument(element, module, scope)?))
                 }
                 _ => Ok(format!("[{OBJECT_DESCRIPTOR}")),
             }
         }
-        Type::Class { args, .. } if !args.is_empty() => {
+        Type::Class { id, args, .. } if !args.is_empty() => {
             let name = class_internal_name(ty)?;
-            // The input type arguments of a function type are contravariant (`-`).
-            let function = name.starts_with("kotlin/jvm/functions/Function");
+            let declared = module.map(|module| module.class_variance(id).parameters);
             let mut text = format!("L{name}<");
             for (index, argument) in args.iter().enumerate() {
                 match argument {
-                    TypeArg::Type(Variance::Invariant, argument) => {
-                        let any = matches!(argument, Type::Class { id, .. } if id.internal_name() == "kotlin/Any");
-                        if wildcards && function && index + 1 < args.len() && !any {
-                            text.push('-');
+                    TypeArg::Type(use_site, argument) => {
+                        if let (Some(module), Some(declared)) = (module, &declared) {
+                            let variance =
+                                declared.get(index).copied().unwrap_or(Variance::Invariant);
+                            text.push_str(argument_wildcard(*use_site, variance, argument, module));
                         }
-                        text.push_str(&generic_argument(argument, wildcards, scope)?)
+                        text.push_str(&generic_argument(argument, module, scope)?)
                     }
                     _ => return Err(format!("type argument {argument:?} is not lowered yet")),
                 }
@@ -3574,16 +3713,15 @@ fn generic_text(
     }
 }
 
-/// A type argument in a `Signature`: a primitive is its wrapper class, and `Unit` is the object.
 fn generic_argument(
     ty: &Type,
-    wildcards: bool,
+    module: Option<&Module<'_>>,
     scope: &[(TypeParamId, String)],
 ) -> Result<String, String> {
     match ty {
         Type::Class { id, .. } if id.internal_name() == "kotlin/Unit" => Ok(UNIT_OBJECT.to_owned()),
         other => {
-            let descriptor = generic_text(other, wildcards, scope)?;
+            let descriptor = generic_text(other, module, scope)?;
             Ok(crate::lambda::boxed(&descriptor))
         }
     }
@@ -3598,7 +3736,7 @@ pub fn supertype_generic(ty: &Type, scope: &[(TypeParamId, String)]) -> Result<S
             for argument in args {
                 match argument {
                     TypeArg::Type(Variance::Invariant, argument) => {
-                        text.push_str(&generic_argument(argument, false, scope)?)
+                        text.push_str(&generic_argument(argument, None, scope)?)
                     }
                     other => return Err(format!("type argument {other:?} is not lowered yet")),
                 }
@@ -3622,11 +3760,22 @@ pub fn type_argument_refs(
     };
     args.iter()
         .map(|argument| match argument {
-            TypeArg::Type(Variance::Invariant, argument) => {
-                match type_parameter_reference(class_scope, scope, argument) {
-                    Some(reference) => Ok(kt_metadata::TypeArgRef::Param(reference)),
-                    None => metadata_class(argument).map(kt_metadata::TypeArgRef::Class),
-                }
+            TypeArg::Type(use_site, argument) => {
+                let plain = match type_parameter_reference(class_scope, scope, argument) {
+                    Some(reference) => kt_metadata::TypeArgRef::Param(reference),
+                    None => kt_metadata::TypeArgRef::Class(metadata_class(argument)?),
+                };
+                Ok(match use_site {
+                    Variance::Invariant => plain,
+                    Variance::In => kt_metadata::TypeArgRef::Projected {
+                        projection: kt_metadata::PROJECTION_IN,
+                        argument: Box::new(plain),
+                    },
+                    Variance::Out => kt_metadata::TypeArgRef::Projected {
+                        projection: kt_metadata::PROJECTION_OUT,
+                        argument: Box::new(plain),
+                    },
+                })
             }
             other => Err(format!("type argument {other:?} is not lowered yet")),
         })

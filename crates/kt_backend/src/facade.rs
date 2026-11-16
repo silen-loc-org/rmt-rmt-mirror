@@ -113,7 +113,7 @@ pub fn class<'a>(
                 ty: kt_metadata::ValueParameter {
                     name: String::new(),
                     class_name: code::metadata_class(&property.symbol.ty)?,
-                    nullable: code::is_nullable(&property.symbol.ty),
+                    nullable: code::is_marked_nullable(&property.symbol.ty),
                     type_parameter: None,
                     arguments: code::type_argument_refs(&[], &[], &property.symbol.ty)?,
                     declares_default: false,
@@ -334,9 +334,11 @@ const NULLABLE: &str = "Lorg/jetbrains/annotations/Nullable;";
 
 /// The annotation that kotlinc puts on a reference: `NotNull`, or `Nullable` when it admits `null`.
 pub fn nullability(ty: &kt_front::types::Type) -> Option<&'static str> {
-    if matches!(ty, kt_front::types::Type::Param { .. })
-        || !code::descriptor(ty).is_ok_and(|d| d.starts_with('L') || d.starts_with('['))
-    {
+    // A type parameter with a nullable bound has no annotation; one with a non-null bound is `NotNull`.
+    if matches!(ty, kt_front::types::Type::Param { .. }) {
+        return (!code::is_nullable(ty)).then_some(NOT_NULL);
+    }
+    if !code::descriptor(ty).is_ok_and(|d| d.starts_with('L') || d.starts_with('[')) {
         return None;
     }
     Some(if code::is_nullable(ty) {
@@ -783,10 +785,10 @@ fn generic_signature<'a>(
     symbol: &FunctionSymbol<'a>,
     names: &[String],
     scope: &[(kt_front::types::TypeParamId, String)],
+    module: &Module<'a>,
 ) -> Result<Option<String>, String> {
     let generic = |ty: &kt_front::types::Type| {
-        matches!(ty, kt_front::types::Type::Class { args, .. } if !args.is_empty())
-            || code::scoped_type_parameter(ty, scope).is_some()
+        code::has_type_arguments(ty) || code::scoped_type_parameter(ty, scope).is_some()
     };
     // A `vararg` is written as its plain array descriptor, without type arguments.
     let generic_parameter = |value: &kt_front::symbols::ValueParam| {
@@ -802,24 +804,29 @@ fn generic_signature<'a>(
     let mut text = String::new();
     if !names.is_empty() {
         text.push('<');
-        for name in names {
-            text.push_str(&format!("{name}:Ljava/lang/Object;"));
+        for (name, id) in names.iter().zip(&symbol.type_params) {
+            text.push_str(&type_parameter_signature(
+                name,
+                &module.type_param_bounds(*id),
+                scope,
+                module,
+            )?);
         }
         text.push('>');
     }
     text.push('(');
     if let Some(receiver) = &symbol.receiver {
-        text.push_str(&generic_type(scope, receiver, true)?);
+        text.push_str(&generic_type(scope, receiver, true, module)?);
     }
     for value in &symbol.params {
         text.push_str(&if value.vararg_element.is_some() {
             code::parameter_descriptor(value)?
         } else {
-            generic_type(scope, &value.ty, true)?
+            generic_type(scope, &value.ty, true, module)?
         });
     }
     text.push(')');
-    text.push_str(&generic_type(scope, &symbol.return_type, false)?);
+    text.push_str(&generic_type(scope, &symbol.return_type, false, module)?);
     Ok(Some(text))
 }
 
@@ -828,25 +835,27 @@ fn generic_type(
     scope: &[(kt_front::types::TypeParamId, String)],
     ty: &kt_front::types::Type,
     parameter: bool,
+    module: &Module<'_>,
 ) -> Result<String, String> {
     if parameter {
-        code::parameter_generic_descriptor(ty, scope)
+        code::parameter_generic_descriptor(ty, scope, module)
     } else {
         code::generic_descriptor(ty, scope)
     }
 }
 
-/// Whether a function's parameters or return type are type parameters, whose erasure the metadata
-/// writes as the JVM method descriptor.
+/// Whether the metadata writes the JVM method descriptor of a function: when a parameter or the
+/// return type is a type parameter (its erasure is not in the Kotlin type), or an array.
 fn erases_type_parameter(
     symbol: &FunctionSymbol<'_>,
     scope: &[(kt_front::types::TypeParamId, String)],
 ) -> bool {
+    let array = |ty: &kt_front::types::Type| matches!(ty, kt_front::types::Type::Class { id, .. } if id.internal_name() == "kotlin/Array");
     code::scoped_type_parameter(&symbol.return_type, scope).is_some()
-        || symbol
-            .params
-            .iter()
-            .any(|value| code::scoped_type_parameter(&value.ty, scope).is_some())
+        || array(&symbol.return_type)
+        || symbol.params.iter().any(|value| {
+            code::scoped_type_parameter(&value.ty, scope).is_some() || array(&value.ty)
+        })
 }
 
 /// The reference that the metadata makes to a type parameter: a parameter of the class by its
@@ -874,18 +883,62 @@ fn type_parameter_names<'a>(symbol: &FunctionSymbol<'a>) -> Result<Vec<String>, 
             symbol.name
         ));
     }
-    declaration
+    Ok(declaration
         .type_parameters
         .iter()
-        .map(|parameter| {
-            if parameter.bound.is_some() {
-                Err(format!(
-                    "{}: bounded type parameters are not lowered yet",
-                    symbol.name
-                ))
-            } else {
-                Ok(parameter.name.clone())
-            }
+        .map(|parameter| parameter.name.clone())
+        .collect())
+}
+
+/// Whether a bound is `Any` (or `Any?`), which kotlinc leaves out of the metadata and writes as
+/// `Ljava/lang/Object;` in a `Signature`.
+fn is_any_bound(bound: &kt_front::types::Type) -> bool {
+    matches!(bound, kt_front::types::Type::Class { id, .. } if id.internal_name() == "kotlin/Any")
+}
+
+/// A type parameter in a `Signature`: `T:Ljava/lang/Object;` without a bound, `T:LC;` for a class
+/// bound and `T::LI;` for an interface bound (kotlinc's two colons).
+fn type_parameter_signature(
+    name: &str,
+    bounds: &[kt_front::types::Type],
+    scope: &[(kt_front::types::TypeParamId, String)],
+    module: &Module<'_>,
+) -> Result<String, String> {
+    let bounds: Vec<_> = bounds.iter().filter(|bound| !is_any_bound(bound)).collect();
+    match bounds.as_slice() {
+        [] => Ok(format!("{name}:Ljava/lang/Object;")),
+        [bound] => {
+            let interface = matches!(bound, kt_front::types::Type::Class { id, .. } if module.is_interface(&id.internal_name()));
+            let colon = if interface { "::" } else { ":" };
+            Ok(format!(
+                "{name}{colon}{}",
+                code::parameter_generic_descriptor(bound, scope, module)?
+            ))
+        }
+        _ => Err(format!("{name}: several upper bounds are not lowered yet")),
+    }
+}
+
+/// The upper bounds of a type parameter as the metadata writes them, without `Any`.
+fn metadata_bounds(
+    bounds: &[kt_front::types::Type],
+    scope: &[(kt_front::types::TypeParamId, String)],
+) -> Result<Vec<kt_metadata::TypeSignature>, String> {
+    bounds
+        .iter()
+        .filter(|bound| !is_any_bound(bound))
+        .map(|bound| {
+            let type_parameter = code::type_parameter_reference(&[], scope, bound);
+            let class_name = match type_parameter {
+                Some(_) => String::new(),
+                None => code::metadata_class(bound)?,
+            };
+            Ok(kt_metadata::TypeSignature {
+                class_name,
+                nullable: code::is_marked_nullable(bound),
+                arguments: code::type_argument_refs(&[], scope, bound)?,
+                type_parameter,
+            })
         })
         .collect()
 }
@@ -1105,7 +1158,7 @@ pub fn lower_function<'a>(
             },
         name: symbol.name.clone(),
         descriptor,
-        signature: generic_signature(symbol, &names, &scope)?,
+        signature: generic_signature(symbol, &names, &scope, facades)?,
         exceptions: Vec::new(),
         visible_annotations: Vec::new(),
         invisible_annotations: return_annotations,
@@ -1131,7 +1184,7 @@ pub fn lower_function<'a>(
                 Ok(ValueParameter {
                     name: "<this>".to_owned(),
                     class_name: code::metadata_class(receiver)?,
-                    nullable: code::is_nullable(receiver),
+                    nullable: code::is_marked_nullable(receiver),
                     type_parameter: None,
                     arguments: code::type_argument_refs(&fields.type_params, &scope, receiver)?,
                     declares_default: false,
@@ -1141,7 +1194,16 @@ pub fn lower_function<'a>(
             })
             .transpose()?,
         name: symbol.name.clone(),
-        type_parameters: names.clone(),
+        type_parameters: names
+            .iter()
+            .zip(&symbol.type_params)
+            .map(|(name, id)| {
+                Ok(kt_metadata::TypeParameterSignature {
+                    name: name.clone(),
+                    upper_bounds: metadata_bounds(&facades.type_param_bounds(*id), &scope)?,
+                })
+            })
+            .collect::<Result<_, String>>()?,
         parameters: symbol
             .params
             .iter()
@@ -1153,7 +1215,7 @@ pub fn lower_function<'a>(
                         Some(_) => "kotlin/Array".to_owned(),
                         None => code::metadata_class(&value.ty)?,
                     },
-                    nullable: code::is_nullable(&value.ty),
+                    nullable: code::is_marked_nullable(&value.ty),
                     type_parameter: type_parameter_name(&fields.type_params, &scope, &value.ty),
                     arguments: match &value.vararg_element {
                         Some(element) => {
@@ -1178,14 +1240,14 @@ pub fn lower_function<'a>(
             &scope,
             &symbol.return_type,
         )?,
-        return_nullable: code::is_nullable(&symbol.return_type),
+        return_nullable: code::is_marked_nullable(&symbol.return_type),
         return_type_parameter: type_parameter_name(
             &fields.type_params,
             &scope,
             &symbol.return_type,
         ),
         return_alias: function.return_alias.clone(),
-        jvm_descriptor: (has_vararg || !names.is_empty() || erases_type_parameter(symbol, &scope))
+        jvm_descriptor: (has_vararg || erases_type_parameter(symbol, &scope))
             .then_some(jvm_descriptor),
         version_requirement: symbol.flags.inline
             && symbol.params.iter().any(|value| {

@@ -16,6 +16,7 @@ use kt_metadata::{
 
 use crate::code::{self, Code, TypeScope};
 use crate::facade::annotation;
+use crate::module::Module;
 
 const NOT_NULL: &str = "Lorg/jetbrains/annotations/NotNull;";
 const NULLABLE: &str = "Lorg/jetbrains/annotations/Nullable;";
@@ -62,8 +63,7 @@ fn may_be_null(ty: &Type) -> bool {
 /// The `Signature` of a member's type that is generic (a class with type arguments, or a type
 /// parameter), in the scope of the class.
 fn generic_member_signature(ty: &Type, scope: &TypeScope) -> Result<Option<String>, String> {
-    let generic = matches!(ty, Type::Class { args, .. } if !args.is_empty())
-        || code::scoped_type_parameter(ty, scope).is_some();
+    let generic = code::has_type_arguments(ty) || code::scoped_type_parameter(ty, scope).is_some();
     if generic {
         code::generic_descriptor(ty, scope).map(Some)
     } else {
@@ -108,6 +108,7 @@ pub fn members<'a>(
     class: &str,
     properties: &[Rc<PropertySymbol<'a>>],
     scope: &TypeScope,
+    module: &Module<'a>,
 ) -> Result<Vec<MethodNode>, String> {
     let descriptors = properties
         .iter()
@@ -125,7 +126,7 @@ pub fn members<'a>(
             signature,
         ));
     }
-    methods.push(copy(class, properties, &descriptors, scope)?);
+    methods.push(copy(class, properties, &descriptors, scope, module)?);
     methods.push(copy_default(class, properties, &descriptors));
     methods.push(to_string(class, properties, &descriptors));
     methods.push(hash_code(class, properties, &descriptors));
@@ -185,6 +186,7 @@ fn copy<'a>(
     properties: &[Rc<PropertySymbol<'a>>],
     descriptors: &[String],
     scope: &TypeScope,
+    module: &Module<'a>,
 ) -> Result<MethodNode, String> {
     let mut code = Code::default();
     let start = code.new_label();
@@ -237,7 +239,7 @@ fn copy<'a>(
         vec![annotation(NOT_NULL)],
         parameter_annotations,
     );
-    method.signature = copy_signature(class, properties, scope)?;
+    method.signature = copy_signature(class, properties, scope, module)?;
     Ok(method)
 }
 
@@ -247,6 +249,7 @@ fn copy_signature<'a>(
     class: &str,
     properties: &[Rc<PropertySymbol<'a>>],
     scope: &TypeScope,
+    module: &Module<'a>,
 ) -> Result<Option<String>, String> {
     let generic = !scope.is_empty()
         || properties
@@ -257,7 +260,11 @@ fn copy_signature<'a>(
     }
     let mut text = String::from("(");
     for property in properties {
-        text.push_str(&code::parameter_generic_descriptor(&property.ty, scope)?);
+        text.push_str(&code::parameter_generic_descriptor(
+            &property.ty,
+            scope,
+            module,
+        )?);
     }
     text.push_str(&format!(")L{class}"));
     if !scope.is_empty() {
@@ -700,7 +707,7 @@ fn value_parameter(name: &str, ty: &Type, scope: &TypeScope) -> Result<ValuePara
         vararg_element: None,
         name: name.to_owned(),
         class_name: code::metadata_class(ty)?,
-        nullable: code::is_nullable(ty),
+        nullable: code::is_marked_nullable(ty),
         type_parameter: code::type_parameter_reference(scope, scope, ty),
         arguments: code::type_argument_refs(scope, scope, ty)?,
         declares_default: false,
@@ -715,7 +722,7 @@ fn function(
 ) -> Result<FunctionSignature, String> {
     Ok(FunctionSignature {
         receiver: None,
-        return_nullable: code::is_nullable(return_type),
+        return_nullable: code::is_marked_nullable(return_type),
         ..function_named(name, parameters, &code::metadata_class(return_type)?, flags)
     })
 }

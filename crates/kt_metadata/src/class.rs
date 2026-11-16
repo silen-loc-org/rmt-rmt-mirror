@@ -1,8 +1,8 @@
 use crate::bit_encoding::encode_bytes;
 use crate::package::{
-    DECLARES_DEFAULT_VALUE, DEFAULT_FLAGS, FIELD_ARGUMENT_TYPE, FIELD_TYPE_ARGUMENT,
-    FIELD_TYPE_PARAMETER_ID, FIELD_TYPE_PARAMETER_NAME, FunctionSignature, TypeArgRef,
-    ValueParameter, return_type_message, type_parameter_message, value_type_message,
+    DECLARES_DEFAULT_VALUE, DEFAULT_FLAGS, FIELD_TYPE_ARGUMENT, FIELD_TYPE_PARAMETER_ID,
+    FIELD_TYPE_PARAMETER_NAME, FunctionSignature, TypeArgRef, ValueParameter, return_type_message,
+    type_argument_message, type_parameter_message, value_type_message,
 };
 use crate::proto::Message;
 use crate::string_table::StringTable;
@@ -159,10 +159,8 @@ pub fn encode_class(
     if superclass != "kotlin/Any" || interfaces.is_empty() {
         let mut supertype = Message::new();
         for argument in superclass_arguments {
-            let mut argument_type = Message::new();
-            argument_type.int32(FIELD_TYPE_CLASS_NAME, strings.class_name_index(argument));
-            let mut type_argument = Message::new();
-            type_argument.message(FIELD_ARGUMENT_TYPE, argument_type);
+            let type_argument =
+                type_argument_message(&mut strings, &TypeArgRef::Class(argument.clone()));
             supertype.message(FIELD_TYPE_ARGUMENT, type_argument);
         }
         supertype.int32(FIELD_TYPE_CLASS_NAME, strings.class_name_index(superclass));
@@ -172,17 +170,7 @@ pub fn encode_class(
         let mut supertype = Message::new();
         let interface_index = strings.class_name_index(interface);
         for argument in arguments {
-            let mut argument_type = Message::new();
-            match argument {
-                TypeArgRef::Class(name) => {
-                    argument_type.int32(FIELD_TYPE_CLASS_NAME, strings.class_name_index(name))
-                }
-                TypeArgRef::Param(reference) => {
-                    type_parameter_message(&mut argument_type, &mut strings, reference)
-                }
-            }
-            let mut type_argument = Message::new();
-            type_argument.message(FIELD_ARGUMENT_TYPE, argument_type);
+            let type_argument = type_argument_message(&mut strings, argument);
             supertype.message(FIELD_TYPE_ARGUMENT, type_argument);
         }
         supertype.int32(FIELD_TYPE_CLASS_NAME, interface_index);
@@ -222,16 +210,7 @@ pub fn encode_class(
                     ty.int32(FIELD_TYPE_NULLABLE, 1);
                 }
                 for argument in &property.arguments {
-                    let mut argument_type = Message::new();
-                    match argument {
-                        TypeArgRef::Class(name) => argument_type
-                            .int32(FIELD_TYPE_CLASS_NAME, strings.class_name_index(name)),
-                        TypeArgRef::Param(reference) => {
-                            type_parameter_message(&mut argument_type, &mut strings, reference)
-                        }
-                    }
-                    let mut type_argument = Message::new();
-                    type_argument.message(FIELD_ARGUMENT_TYPE, argument_type);
+                    let type_argument = type_argument_message(&mut strings, argument);
                     ty.message(FIELD_TYPE_ARGUMENT, type_argument);
                 }
                 ty.int32(

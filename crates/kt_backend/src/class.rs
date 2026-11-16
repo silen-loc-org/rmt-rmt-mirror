@@ -219,7 +219,7 @@ pub fn class<'a>(
             flags: if private { 514 } else { 0 },
             name: property.name.clone(),
             class_name: code::metadata_class(&property.ty)?,
-            nullable: code::is_nullable(&property.ty),
+            nullable: code::is_marked_nullable(&property.ty),
             getter_name: if private {
                 String::new()
             } else {
@@ -265,6 +265,7 @@ pub fn class<'a>(
             text.push_str(&code::parameter_generic_descriptor(
                 &parameter.ty,
                 &class_scope,
+                facades,
             )?);
         }
         text.push_str(")V");
@@ -314,7 +315,12 @@ pub fn class<'a>(
     }
     methods.extend(lambdas);
     if symbol.is_data {
-        methods.extend(data::members(&name, &constructor_properties, &class_scope)?);
+        methods.extend(data::members(
+            &name,
+            &constructor_properties,
+            &class_scope,
+            facades,
+        )?);
         signatures.extend(data::metadata(
             &name,
             &constructor_properties,
@@ -337,7 +343,7 @@ pub fn class<'a>(
             Ok(ValueParameter {
                 name: parameter.name.clone(),
                 class_name: code::metadata_class(&parameter.ty)?,
-                nullable: code::is_nullable(&parameter.ty),
+                nullable: code::is_marked_nullable(&parameter.ty),
                 type_parameter: code::type_parameter_reference(
                     &class_scope,
                     &class_scope,
@@ -1804,8 +1810,7 @@ fn generic_property_signature(
 
 /// Whether a type is written in a `Signature`: a class with type arguments, or a type parameter.
 fn generic_needed(ty: &Type, scope: &[(kt_front::types::TypeParamId, String)]) -> bool {
-    matches!(ty, Type::Class { args, .. } if !args.is_empty())
-        || code::scoped_type_parameter(ty, scope).is_some()
+    code::has_type_arguments(ty) || code::scoped_type_parameter(ty, scope).is_some()
 }
 
 /// The type parameters of a class, with their names. A bound is not lowered yet.

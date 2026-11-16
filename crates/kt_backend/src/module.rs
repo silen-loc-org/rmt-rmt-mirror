@@ -11,8 +11,10 @@ use std::rc::Rc;
 use kt_front::Classpath;
 use kt_front::check::{CheckedFunction, ModuleCheck};
 use kt_front::fir::{Expr, Local, LocalId, Statement};
+use kt_front::names::ClassId;
+use kt_front::symbols::TypeParamData;
 use kt_front::symbols::{ClassKind, FunctionSymbol, Modality};
-use kt_front::types::Type;
+use kt_front::types::{Type, TypeParamId, Variance};
 
 use crate::library::{self, LibraryMethod};
 
@@ -73,7 +75,38 @@ pub struct Module<'a> {
     interface_defaults: HashMap<String, Vec<(String, String)>>,
     /// The internal names of the anonymous objects of the module.
     anonymous: std::collections::HashSet<String>,
+    /// The type parameters of the module, by id, with their final bounds.
+    type_params: Vec<TypeParamData>,
+    /// The declared variance of the type parameters of each class of the module.
+    source_variance: HashMap<String, ClassVariance>,
+    /// The declared variance of each library class that is named, read once.
+    library_variance: RefCell<HashMap<String, ClassVariance>>,
 }
+
+/// The declared variance of a class's type parameters (`in`, `out` or invariant), and whether the
+/// class is final, which decides whether a type argument needs a wildcard.
+#[derive(Clone, Debug, Default)]
+pub struct ClassVariance {
+    pub parameters: Vec<Variance>,
+    pub final_class: bool,
+}
+
+/// The `Variance` of a type parameter as the Kotlin metadata declares it.
+fn metadata_variance(variance: kt_metadata::model::MVariance) -> Variance {
+    match variance {
+        kt_metadata::model::MVariance::In => Variance::In,
+        kt_metadata::model::MVariance::Out => Variance::Out,
+        kt_metadata::model::MVariance::Invariant => Variance::Invariant,
+    }
+}
+
+/// The class-file flag of a final class.
+const ACC_FINAL: i32 = 0x0010;
+
+/// The primitive classes of the standard library, which are final.
+const PRIMITIVES: [&str; 9] = [
+    "Int", "Long", "Short", "Byte", "Char", "Boolean", "Float", "Double", "Unit",
+];
 
 impl<'a> Module<'a> {
     /// The facades of the files, the inline functions of the checked module, and the line count of
@@ -84,6 +117,7 @@ impl<'a> Module<'a> {
         check: &ModuleCheck<'a>,
         classpath: &'a Classpath,
     ) -> Self {
+        crate::code::set_type_param_bounds(&check.type_params);
         let interfaces = check
             .classes
             .iter()
@@ -127,6 +161,28 @@ impl<'a> Module<'a> {
                 }
             }
         }
+        let source_variance = check
+            .classes
+            .iter()
+            .flatten()
+            .map(|class| {
+                let parameters = class
+                    .symbol
+                    .type_param_names
+                    .iter()
+                    .map(|(_, variance)| *variance)
+                    .collect();
+                let final_class = class.symbol.kind == ClassKind::Class
+                    && class.symbol.modality == Modality::Final;
+                (
+                    class.symbol.id.internal_name(),
+                    ClassVariance {
+                        parameters,
+                        final_class,
+                    },
+                )
+            })
+            .collect();
         Module {
             facades,
             inline,
@@ -146,6 +202,74 @@ impl<'a> Module<'a> {
             library_interfaces: RefCell::new(HashMap::new()),
             interface_defaults,
             anonymous,
+            source_variance,
+            library_variance: RefCell::new(HashMap::new()),
+            type_params: check.type_params.clone(),
+        }
+    }
+
+    /// The upper bounds of a type parameter, as the declaration and its `where` clauses give them
+    /// (an absent bound is `Any?`).
+    pub fn type_param_bounds(&self, id: TypeParamId) -> Vec<Type> {
+        self.type_params
+            .get(id.0 as usize)
+            .map(|param| param.bounds.clone())
+            .unwrap_or_default()
+    }
+
+    /// The declared variance of a class's type parameters, and whether it is final: from the module,
+    /// or from the library's class file (its Kotlin metadata, or the built-in declarations).
+    pub fn class_variance(&self, id: &ClassId) -> ClassVariance {
+        let internal = id.internal_name();
+        if let Some(variance) = self.source_variance.get(&internal) {
+            return variance.clone();
+        }
+        if let Some(variance) = self.library_variance.borrow().get(&internal) {
+            return variance.clone();
+        }
+        let variance = self.read_library_variance(id);
+        self.library_variance
+            .borrow_mut()
+            .insert(internal, variance.clone());
+        variance
+    }
+
+    fn read_library_variance(&self, id: &ClassId) -> ClassVariance {
+        let jvm = crate::code::jvm_name(&id.internal_name());
+        let file = self.classpath.class_file(&jvm).ok().flatten();
+        let final_class = match &file {
+            Some(bytes) => kt_asm::reader::read_class(bytes).access & ACC_FINAL != 0,
+            None => false,
+        } || (id.package == "kotlin"
+            && PRIMITIVES.contains(&id.relative.as_str()));
+        let parameters = if let Some(class) = self.classpath.builtin_class(id) {
+            class
+                .type_parameters
+                .iter()
+                .map(|parameter| metadata_variance(parameter.variance))
+                .collect()
+        } else {
+            match file.as_deref().map(kt_classfile::read_java_class) {
+                Some(Ok(java)) => match java.metadata {
+                    Some(metadata) if metadata.kind == 1 => {
+                        kt_metadata::model::read_class_metadata(&metadata.data1, &metadata.data2)
+                            .map(|class| {
+                                class
+                                    .type_parameters
+                                    .iter()
+                                    .map(|parameter| metadata_variance(parameter.variance))
+                                    .collect()
+                            })
+                            .unwrap_or_default()
+                    }
+                    _ => Vec::new(),
+                },
+                _ => Vec::new(),
+            }
+        };
+        ClassVariance {
+            parameters,
+            final_class,
         }
     }
 

@@ -30,7 +30,6 @@ const FIELD_VALUE_PARAMETER_TYPE: u32 = 3;
 const FIELD_VALUE_PARAMETER_VARARG_ELEMENT_TYPE: u32 = 4;
 const FIELD_ARGUMENT_PROJECTION: u32 = 1;
 /// The `out` projection of the element type of a `vararg` parameter, which is `Array<out T>`.
-const PROJECTION_OUT: i32 = 1;
 const FIELD_TYPE_CLASS_NAME: u32 = 6;
 pub(crate) const FIELD_TYPE_ARGUMENT: u32 = 2;
 pub(crate) const FIELD_ARGUMENT_TYPE: u32 = 2;
@@ -55,17 +54,53 @@ const FIELD_FUNCTION_TYPE_PARAMETER: u32 = 4;
 const FIELD_FUNCTION_JVM_SIGNATURE: u32 = 100;
 pub(crate) const FIELD_TYPE_PARAMETER_ID: u32 = 1;
 pub(crate) const FIELD_TYPE_PARAMETER_NAME: u32 = 2;
+const FIELD_TYPE_PARAMETER_UPPER_BOUND: u32 = 5;
 /// The name of the type parameter a `Type` refers to.
 pub(crate) const FIELD_TYPE_PARAMETER_NAME_REFERENCE: u32 = 9;
 /// The `Type` field of a type parameter of the class (its index), as opposed to a parameter of the
 /// function, which is referred to by name.
 const FIELD_TYPE_PARAMETER: u32 = 7;
 
-/// A type argument in a metadata type: a class by its name, or a type parameter.
+/// A type argument in a metadata type: a class by its name, or a type parameter, with the
+/// projection (`in` or `out`) that the use gives it, when it has one.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TypeArgRef {
     Class(String),
     Param(TypeParamRef),
+    Projected {
+        projection: i32,
+        argument: Box<TypeArgRef>,
+    },
+}
+
+/// The projection of a type argument as the metadata writes it: `in` is 0, `out` is 1.
+pub const PROJECTION_IN: i32 = 0;
+pub const PROJECTION_OUT: i32 = 1;
+
+/// The `TypeArgument` message of a type argument: its projection, when it has one, and its type.
+pub(crate) fn type_argument_message(strings: &mut StringTable, argument: &TypeArgRef) -> Message {
+    let mut type_argument = Message::new();
+    let mut plain = argument;
+    if let TypeArgRef::Projected {
+        projection,
+        argument,
+    } = argument
+    {
+        type_argument.int32(FIELD_ARGUMENT_PROJECTION, *projection);
+        plain = argument;
+    }
+    let mut argument_type = Message::new();
+    match plain {
+        TypeArgRef::Class(name) => {
+            argument_type.int32(FIELD_TYPE_CLASS_NAME, strings.class_name_index(name))
+        }
+        TypeArgRef::Param(reference) => {
+            type_parameter_message(&mut argument_type, strings, reference)
+        }
+        TypeArgRef::Projected { .. } => {}
+    }
+    type_argument.message(FIELD_ARGUMENT_TYPE, argument_type);
+    type_argument
 }
 
 /// A type parameter that a type is: a parameter of the function, by its name, or a parameter of the
@@ -109,12 +144,49 @@ pub const RETURN_VALUE_STATUS: i32 = 1 << 16;
 /// The flag of a value parameter that declares a default value.
 pub const DECLARES_DEFAULT_VALUE: i32 = 2;
 
+/// A type written in the metadata as a bound: a class with its type arguments and nullability, or a
+/// type parameter (then the class is not written).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TypeSignature {
+    /// The class name, such as `kotlin/Comparable`; empty for a type parameter.
+    pub class_name: String,
+    pub nullable: bool,
+    pub arguments: Vec<TypeArgRef>,
+    pub type_parameter: Option<TypeParamRef>,
+}
+
+/// A type parameter of a function, as the metadata describes it: its name and its upper bounds.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TypeParameterSignature {
+    pub name: String,
+    pub upper_bounds: Vec<TypeSignature>,
+}
+
+/// The `Type` message of a bound.
+pub(crate) fn bound_message(strings: &mut StringTable, bound: &TypeSignature) -> Message {
+    let mut ty = Message::new();
+    if let Some(reference) = &bound.type_parameter {
+        type_parameter_message(&mut ty, strings, reference);
+        return ty;
+    }
+    if bound.nullable {
+        ty.int32(FIELD_TYPE_NULLABLE, 1);
+    }
+    let class_index = strings.class_name_index(&bound.class_name);
+    for argument in &bound.arguments {
+        let type_argument = type_argument_message(strings, argument);
+        ty.message(FIELD_TYPE_ARGUMENT, type_argument);
+    }
+    ty.int32(FIELD_TYPE_CLASS_NAME, class_index);
+    ty
+}
+
 /// A top-level function of a file facade, as the metadata describes it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FunctionSignature {
     pub name: String,
-    /// The names of the type parameters, in declaration order.
-    pub type_parameters: Vec<String>,
+    /// The type parameters, in declaration order, with their upper bounds.
+    pub type_parameters: Vec<TypeParameterSignature>,
     pub parameters: Vec<ValueParameter>,
     /// JVM internal name of the return type, such as `kotlin/Unit` or `kotlin/Int`.
     /// The receiver of an extension function: its class, nullability and type arguments.
@@ -203,17 +275,7 @@ pub(crate) fn return_type_message(
             }
             let class_index = strings.class_name_index(&function.return_type);
             for argument in &function.return_arguments {
-                let mut argument_type = Message::new();
-                match argument {
-                    TypeArgRef::Class(name) => {
-                        argument_type.int32(FIELD_TYPE_CLASS_NAME, strings.class_name_index(name))
-                    }
-                    TypeArgRef::Param(reference) => {
-                        type_parameter_message(&mut argument_type, strings, reference)
-                    }
-                }
-                let mut type_argument = Message::new();
-                type_argument.message(FIELD_ARGUMENT_TYPE, argument_type);
+                let type_argument = type_argument_message(strings, argument);
                 return_type.message(FIELD_TYPE_ARGUMENT, type_argument);
             }
             return_type.int32(FIELD_TYPE_CLASS_NAME, class_index);
@@ -241,20 +303,10 @@ pub(crate) fn value_type_message(strings: &mut StringTable, parameter: &ValuePar
             }
             let class_index = strings.class_name_index(&parameter.class_name);
             for argument in &parameter.arguments {
-                let mut argument_type = Message::new();
-                match argument {
-                    TypeArgRef::Class(name) => {
-                        argument_type.int32(FIELD_TYPE_CLASS_NAME, strings.class_name_index(name))
-                    }
-                    TypeArgRef::Param(reference) => {
-                        type_parameter_message(&mut argument_type, strings, reference)
-                    }
-                }
-                let mut type_argument = Message::new();
+                let mut type_argument = type_argument_message(strings, argument);
                 if parameter.vararg_element.is_some() {
                     type_argument.int32(FIELD_ARGUMENT_PROJECTION, PROJECTION_OUT);
                 }
-                type_argument.message(FIELD_ARGUMENT_TYPE, argument_type);
                 parameter_type.message(FIELD_TYPE_ARGUMENT, type_argument);
             }
             parameter_type.int32(FIELD_TYPE_CLASS_NAME, class_index);
@@ -337,7 +389,14 @@ pub fn encode_file_facade(
         for (id, parameter) in function.type_parameters.iter().enumerate() {
             let mut message = Message::new();
             message.int32(FIELD_TYPE_PARAMETER_ID, id as i32);
-            message.int32(FIELD_TYPE_PARAMETER_NAME, strings.string_index(parameter));
+            message.int32(
+                FIELD_TYPE_PARAMETER_NAME,
+                strings.string_index(&parameter.name),
+            );
+            for bound in &parameter.upper_bounds {
+                let ty = bound_message(&mut strings, bound);
+                message.message(FIELD_TYPE_PARAMETER_UPPER_BOUND, ty);
+            }
             type_parameters.push(message);
         }
         let return_type = return_type_message(&mut strings, function);

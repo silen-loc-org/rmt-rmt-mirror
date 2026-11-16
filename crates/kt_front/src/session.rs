@@ -124,6 +124,11 @@ impl<'a> Session<'a> {
         Ref::map(self.params.borrow(), |params| &params[id.0 as usize])
     }
 
+    /// Every type parameter of the session, by id, with its final bounds.
+    pub fn type_params_table(&self) -> Vec<TypeParamData> {
+        self.params.borrow().clone()
+    }
+
     fn new_param(&self, name: &str, variance: Variance, reified: bool) -> TypeParamId {
         let mut params = self.params.borrow_mut();
         params.push(TypeParamData {
