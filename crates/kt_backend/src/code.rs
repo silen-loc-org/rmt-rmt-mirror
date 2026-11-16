@@ -1,10 +1,13 @@
 //! Code of one method: the instructions over labels, built from the checked tree. Each expression
 //! leaves its value on the stack and reports the JVM descriptor of the value (`V` for none).
 
+use std::collections::HashMap;
+
 use kt_asm::opcodes as op;
 use kt_asm::symbols::Constant;
-use kt_asm::tree::{CodeNode, Insn};
-use kt_front::fir::{Argument, Expr, Statement};
+use kt_asm::tree::{CodeNode, Insn, LocalVariableNode};
+use kt_front::fir::{Argument, Expr, LocalId, Statement};
+use kt_front::symbols::{FunctionSymbol, Origin, Owner};
 use kt_front::types::Type;
 
 /// The instructions of a method under construction.
@@ -13,7 +16,11 @@ pub struct Code {
     insns: Vec<Insn>,
     label_count: usize,
     lines: Vec<(usize, u32)>,
-    locals: Vec<kt_asm::tree::LocalVariableNode>,
+    locals: Vec<LocalVariableNode>,
+    /// The JVM slot and descriptor of each local of the body.
+    slots: HashMap<LocalId, (u16, String)>,
+    /// The first slot that is free: temporaries are allocated from it and freed after a statement.
+    next_slot: u16,
 }
 
 impl Code {
@@ -37,27 +44,131 @@ impl Code {
         self.insns.push(Insn::Op(opcode));
     }
 
-    pub fn finish(self) -> CodeNode {
+    pub fn insn(&mut self, insn: Insn) {
+        self.insns.push(insn);
+    }
+
+    /// Declares a parameter of the body in the next free slot. Its scope runs from `start` to the
+    /// end of the method (see `finish`).
+    pub fn parameter(&mut self, id: LocalId, name: &str, descriptor: &str, start: usize) {
+        let slot = self.next_slot;
+        self.slots.insert(id, (slot, descriptor.to_owned()));
+        self.locals.push(LocalVariableNode {
+            name: name.to_owned(),
+            descriptor: descriptor.to_owned(),
+            signature: None,
+            start,
+            end: usize::MAX,
+            index: i32::from(slot),
+        });
+        self.next_slot += width(descriptor);
+    }
+
+    /// The slot and descriptor of a local that has been declared.
+    pub fn slot_of(&self, id: LocalId) -> (u16, String) {
+        self.slots
+            .get(&id)
+            .cloned()
+            .expect("a parameter is declared before it is used")
+    }
+
+    /// Allocates a temporary of the given descriptor; it is freed by `free_temporaries`.
+    fn temporary(&mut self, descriptor: &str) -> u16 {
+        let slot = self.next_slot;
+        self.next_slot += width(descriptor);
+        slot
+    }
+
+    pub fn save_slots(&self) -> u16 {
+        self.next_slot
+    }
+
+    pub fn free_temporaries(&mut self, saved: u16) {
+        self.next_slot = saved;
+    }
+
+    /// The code, whose local variables end at the label `end`, which is the last one.
+    pub fn finish(self, end: usize) -> CodeNode {
+        let mut locals = self.locals;
+        for local in &mut locals {
+            local.end = end;
+        }
         CodeNode {
             label_count: self.label_count,
             insns: self.insns,
             handlers: Vec::new(),
             lines: self.lines,
-            locals: self.locals,
+            locals,
         }
-    }
-
-    pub fn insn(&mut self, insn: Insn) {
-        self.insns.push(insn);
     }
 
     fn push_int(&mut self, value: i32) {
         match value {
             -1..=5 => self.op(op::ICONST_0 + value),
-            -128..=127 => self.insns.push(Insn::IntOp(op::BIPUSH, value)),
-            -32768..=32767 => self.insns.push(Insn::IntOp(op::SIPUSH, value)),
-            _ => self.insns.push(Insn::Ldc(Constant::Int(value))),
+            -128..=127 => self.insn(Insn::IntOp(op::BIPUSH, value)),
+            -32768..=32767 => self.insn(Insn::IntOp(op::SIPUSH, value)),
+            _ => self.insn(Insn::Ldc(Constant::Int(value))),
         }
+    }
+
+    fn load(&mut self, descriptor: &str, slot: u16) {
+        self.insn(Insn::Var(load_opcode(descriptor), i32::from(slot)));
+    }
+
+    fn store(&mut self, descriptor: &str, slot: u16) {
+        self.insn(Insn::Var(store_opcode(descriptor), i32::from(slot)));
+    }
+
+    /// The return of a value of this descriptor (`RETURN` for `V`).
+    pub fn return_value(&mut self, descriptor: &str) {
+        self.op(match descriptor {
+            "V" => op::RETURN,
+            "J" => op::LRETURN,
+            "F" => op::FRETURN,
+            "D" => op::DRETURN,
+            d if is_primitive_int(d) => op::IRETURN,
+            _ => op::ARETURN,
+        });
+    }
+}
+
+fn width(descriptor: &str) -> u16 {
+    match descriptor {
+        "V" => 0,
+        "J" | "D" => 2,
+        _ => 1,
+    }
+}
+
+fn is_primitive_int(descriptor: &str) -> bool {
+    matches!(descriptor, "I" | "Z" | "C" | "B" | "S")
+}
+
+fn load_opcode(descriptor: &str) -> i32 {
+    match descriptor {
+        "J" => op::LLOAD,
+        "F" => op::FLOAD,
+        "D" => op::DLOAD,
+        d if is_primitive_int(d) => op::ILOAD,
+        _ => op::ALOAD,
+    }
+}
+
+fn store_opcode(descriptor: &str) -> i32 {
+    match descriptor {
+        "J" => op::LSTORE,
+        "F" => op::FSTORE,
+        "D" => op::DSTORE,
+        d if is_primitive_int(d) => op::ISTORE,
+        _ => op::ASTORE,
+    }
+}
+
+/// Whether the type admits `null`.
+pub fn is_nullable(ty: &Type) -> bool {
+    match ty {
+        Type::Class { nullable, .. } | Type::Param { nullable, .. } => *nullable,
+        _ => true,
     }
 }
 
@@ -89,23 +200,72 @@ pub fn metadata_class(ty: &Type) -> Result<String, String> {
     }
 }
 
-/// Whether the value is of a category-1 type (one stack slot).
-fn is_single_slot(descriptor: &str) -> bool {
-    !matches!(descriptor, "J" | "D")
+/// The descriptor of a function's parameters and return type, from its signature.
+pub fn function_descriptor(function: &FunctionSymbol<'_>) -> Result<String, String> {
+    let mut text = String::from("(");
+    for parameter in &function.params {
+        if parameter.vararg_element.is_some() {
+            return Err(format!(
+                "{}: vararg parameters are not lowered yet",
+                function.name
+            ));
+        }
+        text.push_str(&descriptor(&parameter.ty)?);
+    }
+    text.push(')');
+    text.push_str(&descriptor(&function.return_type)?);
+    Ok(text)
 }
 
 /// Lowers an expression. Returns the descriptor of the value it leaves on the stack, or `V`.
-pub fn expression(code: &mut Code, expr: &Expr) -> Result<String, String> {
+pub fn expression(code: &mut Code, facades: &[String], expr: &Expr<'_>) -> Result<String, String> {
     match expr {
         Expr::Const { value, .. } => constant(code, value),
+        Expr::GetLocal { id, .. } => {
+            let (slot, descriptor) = code
+                .slots
+                .get(id)
+                .cloned()
+                .ok_or_else(|| "a local variable is not lowered yet".to_owned())?;
+            code.load(&descriptor, slot);
+            Ok(descriptor)
+        }
         Expr::Call {
             function,
-            dispatch: None,
+            dispatch,
             extension: None,
             args,
             safe: false,
             ..
-        } if is_println(function) => println(code, args),
+        } => {
+            if dispatch.is_none() && is_println(function) {
+                return println(code, facades, args);
+            }
+            if let (Some(receiver), Owner::Class(class)) = (dispatch, &function.owner)
+                && class.internal_name() == "kotlin/Int"
+                && let Some(opcode) = int_operator(&function.name)
+            {
+                return int_operation(code, facades, receiver, args, opcode);
+            }
+            if let (None, Origin::Source { file }) = (dispatch, &function.origin) {
+                return call_source_function(code, facades, function, *file, args);
+            }
+            Err(format!(
+                "unsupported call of `{}` at line {}",
+                function.name,
+                expr.line()
+            ))
+        }
+        Expr::Return { value, .. } => {
+            match value {
+                Some(value) => {
+                    let descriptor = expression(code, facades, value)?;
+                    code.return_value(&descriptor);
+                }
+                None => code.op(op::RETURN),
+            }
+            Ok("V".to_owned())
+        }
         other => Err(format!("unsupported expression at line {}", other.line())),
     }
 }
@@ -129,18 +289,80 @@ fn constant(code: &mut Code, value: &kt_front::fir::Constant) -> Result<String, 
     }
 }
 
-fn is_println(function: &kt_front::symbols::FunctionSymbol<'_>) -> bool {
+fn is_println(function: &FunctionSymbol<'_>) -> bool {
     function.name == "println"
-        && matches!(&function.owner, kt_front::symbols::Owner::Package { package, .. } if package == "kotlin.io")
+        && matches!(&function.owner, Owner::Package { package, .. } if package == "kotlin.io")
 }
 
-/// `println(value)` on `System.out`: a parameter or local is loaded after `System.out`, any other
-/// value is computed first and `swap` puts the stream under it.
-fn println(code: &mut Code, args: &[Argument<'_>]) -> Result<String, String> {
+fn int_operator(name: &str) -> Option<i32> {
+    Some(match name {
+        "plus" => op::IADD,
+        "minus" => op::ISUB,
+        "times" => op::IMUL,
+        "div" => op::IDIV,
+        "rem" => op::IREM,
+        _ => return None,
+    })
+}
+
+fn int_operation(
+    code: &mut Code,
+    facades: &[String],
+    receiver: &Expr<'_>,
+    args: &[Argument<'_>],
+    opcode: i32,
+) -> Result<String, String> {
+    let [Argument::Value(argument)] = args else {
+        return Err("an Int operator takes one argument".to_owned());
+    };
+    if expression(code, facades, receiver)? != "I" || expression(code, facades, argument)? != "I" {
+        return Err("an Int operator over other types is not lowered yet".to_owned());
+    }
+    code.op(opcode);
+    Ok("I".to_owned())
+}
+
+fn call_source_function(
+    code: &mut Code,
+    facades: &[String],
+    function: &FunctionSymbol<'_>,
+    file: usize,
+    args: &[Argument<'_>],
+) -> Result<String, String> {
+    let facade = facades
+        .get(file)
+        .ok_or_else(|| format!("{}: the file of the function is unknown", function.name))?;
+    for argument in args {
+        let Argument::Value(value) = argument else {
+            return Err(format!(
+                "{}: only plain arguments are lowered yet",
+                function.name
+            ));
+        };
+        expression(code, facades, value)?;
+    }
+    let descriptor = function_descriptor(function)?;
+    code.insn(Insn::Method(
+        op::INVOKESTATIC,
+        facade.clone(),
+        function.name.clone(),
+        descriptor.clone(),
+        false,
+    ));
+    Ok(descriptor[descriptor
+        .rfind(')')
+        .expect("a descriptor has a closing parenthesis")
+        + 1..]
+        .to_owned())
+}
+
+/// `println(value)` on `System.out`. A parameter or local is loaded after `System.out`; an `Int`
+/// that is not one goes through a temporary local; any other value is computed first and `swap`
+/// puts the stream under it.
+fn println(code: &mut Code, facades: &[String], args: &[Argument<'_>]) -> Result<String, String> {
     let [Argument::Value(value)] = args else {
         return Err("println takes one argument in this back end".to_owned());
     };
-    let direct = matches!(value, Expr::GetLocal { .. });
     let out = |code: &mut Code| {
         code.insn(Insn::Field(
             op::GETSTATIC,
@@ -149,46 +371,70 @@ fn println(code: &mut Code, args: &[Argument<'_>]) -> Result<String, String> {
             "Ljava/io/PrintStream;".to_owned(),
         ));
     };
-    if direct {
+    let print = |code: &mut Code, parameter: &str| {
+        code.insn(Insn::Method(
+            op::INVOKEVIRTUAL,
+            "java/io/PrintStream".to_owned(),
+            "println".to_owned(),
+            format!("({parameter})V"),
+            false,
+        ));
+    };
+    if matches!(value, Expr::GetLocal { .. }) {
         out(code);
+        let pushed = expression(code, facades, value)?;
+        print(code, &print_parameter(&pushed)?);
+        return Ok("V".to_owned());
     }
-    let pushed = expression(code, value)?;
-    if !direct {
-        if !is_single_slot(&pushed) {
+    let saved = code.save_slots();
+    let pushed = expression(code, facades, value)?;
+    if pushed == "I" {
+        let temporary = code.temporary("I");
+        code.store("I", temporary);
+        out(code);
+        code.load("I", temporary);
+    } else {
+        if !width_one(&pushed) {
             return Err("println of a long or double is not lowered yet".to_owned());
         }
         out(code);
         code.op(op::SWAP);
     }
-    let parameter = match pushed.as_str() {
-        "I" | "Z" | "C" | "J" | "D" | "F" => pushed.clone(),
-        _ => "Ljava/lang/Object;".to_owned(),
-    };
-    code.insn(Insn::Method(
-        op::INVOKEVIRTUAL,
-        "java/io/PrintStream".to_owned(),
-        "println".to_owned(),
-        format!("({parameter})V"),
-        false,
-    ));
+    print(code, &print_parameter(&pushed)?);
+    code.free_temporaries(saved);
     Ok("V".to_owned())
 }
 
-/// A function body: each statement starts a line, the closing line is the block's end, and a
-/// function returning `Unit` ends with `return`.
-pub fn body(code: &mut Code, statements: &[Statement<'_>], end_line: u32) -> Result<(), String> {
-    for statement in statements {
-        match statement {
-            Statement::Expr(expr) => {
-                code.line(expr.line());
-                let pushed = expression(code, expr)?;
-                if pushed != "V" {
-                    return Err("discarded values are not lowered yet".to_owned());
-                }
+fn width_one(descriptor: &str) -> bool {
+    width(descriptor) == 1
+}
+
+/// The parameter type of `println` for a value: its primitive type, or `Object` for references.
+fn print_parameter(descriptor: &str) -> Result<String, String> {
+    Ok(match descriptor {
+        "I" | "Z" | "C" | "J" | "D" | "F" => descriptor.to_owned(),
+        "V" => return Err("println of a value without a type".to_owned()),
+        _ => "Ljava/lang/Object;".to_owned(),
+    })
+}
+
+/// A statement of a block. Each one starts a line; temporaries of a statement are freed after it.
+pub fn statement(
+    code: &mut Code,
+    facades: &[String],
+    statement: &Statement<'_>,
+) -> Result<(), String> {
+    match statement {
+        Statement::Expr(expr) => {
+            code.line(expr.line());
+            let saved = code.save_slots();
+            let pushed = expression(code, facades, expr)?;
+            if pushed != "V" {
+                return Err("discarded values are not lowered yet".to_owned());
             }
-            _ => return Err("this statement is not lowered yet".to_owned()),
+            code.free_temporaries(saved);
+            Ok(())
         }
+        _ => Err("this statement is not lowered yet".to_owned()),
     }
-    code.line(end_line);
-    Ok(())
 }

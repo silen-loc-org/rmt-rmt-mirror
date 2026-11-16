@@ -18,6 +18,16 @@ pub fn compile(
     files: &[kt_front::SourceFile],
     check: &ModuleCheck<'_>,
 ) -> Result<Vec<Output>, String> {
+    let facades: Vec<String> = files
+        .iter()
+        .map(|file| {
+            let source_file = std::path::Path::new(&file.path)
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or_default();
+            facade::facade_name(&file.package(), source_file)
+        })
+        .collect();
     let mut outputs = Vec::new();
     for (index, file) in files.iter().enumerate() {
         if let Some(errors) = check.errors.get(index).filter(|errors| !errors.is_empty()) {
@@ -33,8 +43,8 @@ pub fn compile(
             .and_then(|name| name.to_str())
             .ok_or_else(|| format!("{}: file name is not UTF-8", file.path))?
             .to_owned();
-        let facade = facade::facade_name(&file.package(), &source_file);
-        let class = facade::class(&facade, &source_file, functions)?;
+        let facade = &facades[index];
+        let class = facade::class(facade, &source_file, functions, &facades)?;
         outputs.push(Output {
             path: format!("{facade}.class"),
             bytes: class.to_bytes(),

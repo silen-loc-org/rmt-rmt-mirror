@@ -1477,6 +1477,16 @@ impl<'s, 'a> Checker<'s, 'a> {
         let mut all = true;
         let mut strict = false;
         for (ta, tb) in a_types.iter().zip(&b_types) {
+            if let (Some(ra), Some(rb)) = (integer_rank(ta), integer_rank(tb))
+                && ra != rb
+            {
+                if ra < rb {
+                    strict = true;
+                    continue;
+                }
+                all = false;
+                break;
+            }
             let tb_free = substitute(tb, &free);
             if !inference.add_subtype(ta, &tb_free)? {
                 all = false;
@@ -1900,6 +1910,20 @@ fn original_param_type(applicable: &Applicable<'_, '_>, index: usize) -> Type {
         .get(index)
         .map(|p| substitute(&p.ty, &applicable.candidate.substitution))
         .unwrap_or(Type::Error)
+}
+
+/// The preference between integer types for an integer literal: `Int` first, then `Long`, then
+/// `Short` and `Byte`. Overloads that differ only in these are ordered by it.
+fn integer_rank(ty: &Type) -> Option<u8> {
+    match ty {
+        Type::Class { id, .. } if id.package == "kotlin" => match id.relative.as_str() {
+            "Int" => Some(0),
+            "Long" => Some(1),
+            "Short" | "Byte" => Some(2),
+            _ => None,
+        },
+        _ => None,
+    }
 }
 
 /// Whether an integer literal can be passed for this type.

@@ -3,9 +3,13 @@
 
 use kt_asm::annotation::AnnotationValue;
 use kt_asm::opcodes as op;
+use kt_asm::symbols::Constant;
 use kt_asm::tree::{AnnotationNode, ClassNode, CodeNode, Insn, LocalVariableNode, MethodNode};
 use kt_front::check::CheckedFunction;
-use kt_metadata::{DEFAULT_FLAGS, FunctionSignature, METADATA_VERSION, encode_file_facade};
+use kt_front::fir::Expr;
+use kt_metadata::{
+    DEFAULT_FLAGS, FunctionSignature, METADATA_VERSION, ValueParameter, encode_file_facade,
+};
 
 use crate::code::{self, Code};
 
@@ -32,70 +36,20 @@ pub fn facade_name(package: &str, source_file: &str) -> String {
     }
 }
 
+/// The class of one file facade. `facades` holds the facade of every source file of the module,
+/// for the calls between files.
 pub fn class(
     facade: &str,
     source_file: &str,
     functions: &[CheckedFunction<'_>],
+    facades: &[String],
 ) -> Result<ClassNode, String> {
     let mut methods = Vec::new();
     let mut signatures = Vec::new();
     for function in functions {
-        let symbol = &function.symbol;
-        if !symbol.type_params.is_empty() || !symbol.params.is_empty() {
-            return Err(format!(
-                "{}: parameters and type parameters are not lowered yet",
-                symbol.name
-            ));
-        }
-        let descriptor = format!("(){}", code::descriptor(&symbol.return_type)?);
-        let Some(expr) = &function.body.body else {
-            return Err(format!("{}: a body is required", symbol.name));
-        };
-        let kt_front::fir::Expr::Block {
-            statements,
-            end_line,
-            ..
-        } = expr
-        else {
-            return Err(format!(
-                "{}: an expression body is not lowered yet",
-                symbol.name
-            ));
-        };
-        let mut code = Code::default();
-        code::body(&mut code, statements, *end_line)?;
-        if descriptor != "()V" {
-            return Err(format!(
-                "{}: only Unit functions are lowered yet",
-                symbol.name
-            ));
-        }
-        code.op(op::RETURN);
-        methods.push(MethodNode {
-            access: op::ACC_PUBLIC | op::ACC_STATIC | op::ACC_FINAL,
-            name: symbol.name.clone(),
-            descriptor,
-            signature: None,
-            exceptions: Vec::new(),
-            visible_annotations: Vec::new(),
-            invisible_annotations: Vec::new(),
-            visible_parameter_annotations: Vec::new(),
-            invisible_parameter_annotations: Vec::new(),
-            code: Some(code.finish()),
-        });
-        signatures.push(FunctionSignature {
-            name: symbol.name.clone(),
-            type_parameters: Vec::new(),
-            parameters: Vec::new(),
-            return_type: code::metadata_class(&symbol.return_type)?,
-            return_nullable: false,
-            return_arguments: Vec::new(),
-            return_type_parameter: None,
-            return_alias: None,
-            jvm_descriptor: None,
-            version_requirement: false,
-            flags: DEFAULT_FLAGS,
-        });
+        let (method, signature) = lower_function(function, facades)?;
+        methods.push(method);
+        signatures.push(signature);
     }
     if functions
         .iter()
@@ -145,6 +99,172 @@ pub fn class(
 
 fn strings(values: Vec<String>) -> AnnotationValue {
     AnnotationValue::Array(values.into_iter().map(AnnotationValue::String).collect())
+}
+
+const NOT_NULL: &str = "Lorg/jetbrains/annotations/NotNull;";
+const NULLABLE: &str = "Lorg/jetbrains/annotations/Nullable;";
+
+/// The annotation that kotlinc puts on a reference: `NotNull`, or `Nullable` when it admits `null`.
+fn nullability(ty: &kt_front::types::Type) -> Option<&'static str> {
+    if !code::descriptor(ty).is_ok_and(|d| d.starts_with('L')) {
+        return None;
+    }
+    Some(if code::is_nullable(ty) {
+        NULLABLE
+    } else {
+        NOT_NULL
+    })
+}
+
+fn annotation(descriptor: &str) -> AnnotationNode {
+    AnnotationNode {
+        descriptor: descriptor.to_owned(),
+        values: Vec::new(),
+    }
+}
+
+/// A top-level function: its parameters are checked for `null` (`Intrinsics.checkNotNullParameter`)
+/// and annotated, its body is lowered, and its metadata signature is returned.
+fn lower_function(
+    function: &CheckedFunction<'_>,
+    facades: &[String],
+) -> Result<(MethodNode, FunctionSignature), String> {
+    let symbol = &function.symbol;
+    if !symbol.type_params.is_empty() || symbol.receiver.is_some() {
+        return Err(format!(
+            "{}: type parameters and receivers are not lowered yet",
+            symbol.name
+        ));
+    }
+    if symbol
+        .params
+        .iter()
+        .any(|parameter| parameter.has_default || parameter.vararg_element.is_some())
+    {
+        return Err(format!(
+            "{}: default and vararg parameters are not lowered yet",
+            symbol.name
+        ));
+    }
+    let descriptor = code::function_descriptor(symbol)?;
+    let return_descriptor = &descriptor[descriptor
+        .rfind(')')
+        .expect("a descriptor has a closing parenthesis")
+        + 1..];
+
+    let mut code = Code::default();
+    let start = code.new_label();
+    code.mark(start);
+    let mut parameter_annotations = Vec::new();
+    for (value, id) in symbol.params.iter().zip(&function.body.parameters) {
+        let parameter_descriptor = code::descriptor(&value.ty)?;
+        code.parameter(*id, &value.name, &parameter_descriptor, start);
+        parameter_annotations.push(
+            nullability(&value.ty)
+                .map(annotation)
+                .into_iter()
+                .collect::<Vec<_>>(),
+        );
+    }
+    for (value, id) in symbol.params.iter().zip(&function.body.parameters) {
+        if nullability(&value.ty) == Some(NOT_NULL) {
+            let (slot, _) = code.slot_of(*id);
+            code.insn(Insn::Var(op::ALOAD, i32::from(slot)));
+            code.insn(Insn::Ldc(Constant::String(value.name.clone())));
+            code.insn(Insn::Method(
+                op::INVOKESTATIC,
+                "kotlin/jvm/internal/Intrinsics".to_owned(),
+                "checkNotNullParameter".to_owned(),
+                "(Ljava/lang/Object;Ljava/lang/String;)V".to_owned(),
+                false,
+            ));
+        }
+    }
+
+    match &function.body.body {
+        Some(Expr::Block {
+            statements,
+            end_line,
+            ..
+        }) => {
+            for statement in statements {
+                code::statement(&mut code, facades, statement)?;
+            }
+            if return_descriptor == "V" {
+                code.line(*end_line);
+                code.op(op::RETURN);
+            }
+        }
+        Some(expression) => {
+            code.line(expression.line());
+            let pushed = code::expression(&mut code, facades, expression)?;
+            if return_descriptor == "V" {
+                code.op(op::RETURN);
+            } else if pushed == return_descriptor {
+                code.return_value(return_descriptor);
+            } else {
+                return Err(format!(
+                    "{}: the body does not have the declared type",
+                    symbol.name
+                ));
+            }
+        }
+        None => return Err(format!("{}: a body is required", symbol.name)),
+    }
+    let end = code.new_label();
+    code.mark(end);
+    let code_node = code.finish(end);
+
+    let return_annotations: Vec<AnnotationNode> = nullability(&symbol.return_type)
+        .filter(|d| *d == NOT_NULL)
+        .map(annotation)
+        .into_iter()
+        .collect();
+    let method = MethodNode {
+        access: op::ACC_PUBLIC | op::ACC_STATIC | op::ACC_FINAL,
+        name: symbol.name.clone(),
+        descriptor,
+        signature: None,
+        exceptions: Vec::new(),
+        visible_annotations: Vec::new(),
+        invisible_annotations: return_annotations,
+        visible_parameter_annotations: Vec::new(),
+        invisible_parameter_annotations: if parameter_annotations.iter().any(|a| !a.is_empty()) {
+            parameter_annotations
+        } else {
+            Vec::new()
+        },
+        code: Some(code_node),
+    };
+    let signature = FunctionSignature {
+        name: symbol.name.clone(),
+        type_parameters: Vec::new(),
+        parameters: symbol
+            .params
+            .iter()
+            .map(|value| {
+                Ok(ValueParameter {
+                    name: value.name.clone(),
+                    class_name: code::metadata_class(&value.ty)?,
+                    nullable: code::is_nullable(&value.ty),
+                    type_parameter: None,
+                    arguments: Vec::new(),
+                    declares_default: false,
+                    alias: None,
+                    vararg_element: None,
+                })
+            })
+            .collect::<Result<_, String>>()?,
+        return_type: code::metadata_class(&symbol.return_type)?,
+        return_nullable: code::is_nullable(&symbol.return_type),
+        return_arguments: Vec::new(),
+        return_type_parameter: None,
+        return_alias: None,
+        jvm_descriptor: None,
+        version_requirement: false,
+        flags: DEFAULT_FLAGS,
+    };
+    Ok((method, signature))
 }
 
 /// `public static synthetic void main(String[] args) { FacadeKt.main(); }`, with the parameter as
