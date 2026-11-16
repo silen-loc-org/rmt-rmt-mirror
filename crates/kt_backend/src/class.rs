@@ -7,10 +7,12 @@ use kt_asm::opcodes as op;
 use kt_asm::symbols::Constant;
 use kt_asm::tree::{ClassNode, FieldNode, Insn, MethodNode};
 use kt_front::check::CheckedClass;
-use kt_front::symbols::{ClassKind, Modality, Visibility};
+use kt_front::fir::{Argument, Expr};
+use kt_front::symbols::{ClassKind, Modality, Owner, Visibility};
 use kt_front::types::Type;
 use kt_metadata::{
-    ConstructorSignature, DEFAULT_FLAGS, PropertySignature, ValueParameter, encode_class,
+    ConstructorSignature, DEFAULT_FLAGS, OPEN_MODALITY, PropertySignature, ValueParameter,
+    encode_class,
 };
 
 use crate::code::{self, Code};
@@ -19,6 +21,11 @@ use crate::facade::{
 };
 
 const NOT_NULL: &str = "Lorg/jetbrains/annotations/NotNull;";
+
+/// The id of the primary constructor's parameter at `index`: the checker declares them first.
+fn index_id(index: usize) -> u32 {
+    u32::try_from(index).expect("a constructor has fewer parameters than u32::MAX")
+}
 
 /// The class file of a source class, as a tree. `facades` names the facade of every source file.
 pub fn class(
@@ -29,12 +36,14 @@ pub fn class(
 ) -> Result<ClassNode, String> {
     let symbol = &checked.symbol;
     let name = symbol.id.internal_name();
-    let only_any = symbol
-        .supertypes
-        .iter()
-        .all(|ty| matches!(ty, Type::Class { id, .. } if id.internal_name() == "kotlin/Any"));
+    // The superclass is the supertype other than `Any`; its constructor call is the checked one.
+    let superclass = symbol.supertypes.iter().find_map(|ty| match ty {
+        Type::Class { id, .. } if id.internal_name() != "kotlin/Any" => Some(id.internal_name()),
+        _ => None,
+    });
+    let open = symbol.modality == Modality::Open;
     if symbol.kind != ClassKind::Class
-        || symbol.modality != Modality::Final
+        || !(symbol.modality == Modality::Final || open)
         || symbol.visibility != Visibility::Public
         || !symbol.type_params.is_empty()
         || !symbol.nested.is_empty()
@@ -42,12 +51,20 @@ pub fn class(
         || symbol.companion.is_some()
         || symbol.is_data
         || symbol.is_inner
-        || !only_any
+        || (superclass.is_some() && !matches!(checked.super_call, Some(Expr::New { .. })))
     {
         return Err(format!(
-            "class {name}: only public final classes without a superclass are lowered yet"
+            "class {name}: only public classes whose superclass is a source class with a checked constructor call are lowered yet"
         ));
     }
+    let super_name = superclass
+        .clone()
+        .unwrap_or_else(|| "java/lang/Object".to_owned());
+    let class_flags = if open {
+        DEFAULT_FLAGS + OPEN_MODALITY
+    } else {
+        DEFAULT_FLAGS
+    };
     let [constructor] = symbol.constructors.as_slice() else {
         return Err(format!("class {name}: one primary constructor is expected"));
     };
@@ -114,6 +131,8 @@ pub fn class(
         &parameters,
         &constructor_descriptor,
         symbol.properties.as_slice(),
+        checked.super_call.as_ref(),
+        facades,
     )?);
     for (property, getter, descriptor) in &getters {
         methods.push(getter_method(
@@ -147,10 +166,11 @@ pub fn class(
             })
         })
         .collect::<Result<Vec<_>, String>>()?;
+    let super_name_metadata = superclass.unwrap_or_else(|| "kotlin/Any".to_owned());
     let (d1, d2) = encode_class(
         &name,
-        DEFAULT_FLAGS,
-        "kotlin/Any",
+        class_flags,
+        &super_name_metadata,
         &[],
         Some(&ConstructorSignature {
             parameters: value_parameters,
@@ -167,10 +187,14 @@ pub fn class(
     );
     Ok(ClassNode {
         version: JAVA_8_MAJOR_VERSION,
-        access: op::ACC_PUBLIC | op::ACC_FINAL | op::ACC_SUPER,
+        access: if open {
+            op::ACC_PUBLIC | op::ACC_SUPER
+        } else {
+            op::ACC_PUBLIC | op::ACC_FINAL | op::ACC_SUPER
+        },
         name,
         signature: None,
-        super_name: Some("java/lang/Object".to_owned()),
+        super_name: Some(super_name),
         interfaces: Vec::new(),
         source_file: Some(source_file.to_owned()),
         source_debug: None,
@@ -192,6 +216,8 @@ fn constructor_method(
     parameters: &[&kt_front::symbols::ValueParam],
     descriptor: &str,
     properties: &[std::rc::Rc<kt_front::symbols::PropertySymbol<'_>>],
+    super_call: Option<&Expr<'_>>,
+    facades: &[String],
 ) -> Result<MethodNode, String> {
     let mut code = Code::default();
     let start = code.new_label();
@@ -201,7 +227,9 @@ fn constructor_method(
     let mut parameter_annotations = Vec::new();
     for parameter in parameters {
         let parameter_descriptor = code::descriptor(&parameter.ty)?;
-        slots.push(code.anonymous_parameter(&parameter.name, &parameter_descriptor, start));
+        let slot = code.anonymous_parameter(&parameter.name, &parameter_descriptor, start);
+        code.alias(index_id(slots.len()), slot, &parameter_descriptor);
+        slots.push(slot);
         parameter_annotations.push(
             nullability(&parameter.ty)
                 .map(annotation)
@@ -224,13 +252,41 @@ fn constructor_method(
     }
     code.line(line);
     code.insn(Insn::Var(op::ALOAD, 0));
-    code.insn(Insn::Method(
-        op::INVOKESPECIAL,
-        "java/lang/Object".to_owned(),
-        "<init>".to_owned(),
-        "()V".to_owned(),
-        false,
-    ));
+    match super_call {
+        Some(Expr::New {
+            constructor, args, ..
+        }) => {
+            for argument in args {
+                let Argument::Value(value) = argument else {
+                    return Err("only plain superclass arguments are lowered yet".to_owned());
+                };
+                code::expression(&mut code, facades, value)?;
+            }
+            let owner = match &constructor.owner {
+                Owner::Class(class) => class.internal_name(),
+                _ => return Err("a superclass constructor of a class is expected".to_owned()),
+            };
+            let super_descriptor = code::function_descriptor(constructor)?;
+            let parameters = &super_descriptor[..super_descriptor
+                .rfind(')')
+                .expect("a descriptor has a closing parenthesis")
+                + 1];
+            code.insn(Insn::Method(
+                op::INVOKESPECIAL,
+                owner,
+                "<init>".to_owned(),
+                format!("{parameters}V"),
+                false,
+            ));
+        }
+        _ => code.insn(Insn::Method(
+            op::INVOKESPECIAL,
+            "java/lang/Object".to_owned(),
+            "<init>".to_owned(),
+            "()V".to_owned(),
+            false,
+        )),
+    }
     for property in properties {
         let slot = parameters
             .iter()

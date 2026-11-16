@@ -417,6 +417,10 @@ pub fn expression(code: &mut Code, facades: &[String], expr: &Expr<'_>) -> Resul
             ty,
             ..
         } => new_instance(code, facades, constructor, args, ty),
+        Expr::Super { ty, .. } => {
+            code.insn(Insn::Var(op::ALOAD, 0));
+            descriptor(ty)
+        }
         Expr::GetProperty {
             property, dispatch, ..
         } => get_property(code, facades, property, dispatch.as_deref()),
@@ -715,9 +719,21 @@ fn call_member(
         expression(code, facades, value)?;
     }
     let descriptor = function_descriptor(function)?;
+    // A `super` call is not virtual; any other call goes to the receiver's static class, as kotlinc
+    // names it even for a member inherited from a superclass.
+    let (opcode, owner) = match receiver {
+        Expr::Super {
+            ty: Type::Class { id, .. },
+            ..
+        } => (op::INVOKESPECIAL, id.internal_name()),
+        other => match other.ty() {
+            Type::Class { id, .. } => (op::INVOKEVIRTUAL, id.internal_name()),
+            _ => (op::INVOKEVIRTUAL, owner.to_owned()),
+        },
+    };
     code.insn(Insn::Method(
-        op::INVOKEVIRTUAL,
-        owner.to_owned(),
+        opcode,
+        owner,
         function.name.clone(),
         descriptor.clone(),
         false,

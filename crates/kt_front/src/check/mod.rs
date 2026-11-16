@@ -93,6 +93,9 @@ pub struct CheckedClass<'a> {
     pub symbol: Rc<ClassSymbol<'a>>,
     /// The line of the class declaration.
     pub line: u32,
+    /// The superclass constructor call with the checked arguments, an `Expr::New` whose arguments
+    /// may name the primary constructor's parameters (ids `0..n`, in declaration order).
+    pub super_call: Option<Expr<'a>>,
     pub functions: Vec<CheckedFunction<'a>>,
 }
 
@@ -391,10 +394,11 @@ impl<'s, 'a> Checker<'s, 'a> {
         // with the primary constructor's parameters.
         let elements = self.class_elements(&class, false)?;
         self.tower.extend(elements);
+        let mut super_call = None;
         self.with_constructor_parameters(&class, declaration, |checker| {
             for (supertype, ty) in declaration.supertypes.iter().zip(&class.supertypes) {
                 if let Some(arguments) = &supertype.arguments {
-                    checker.check_super_call(ty, arguments, supertype.line)?;
+                    super_call = checker.check_super_call(ty, arguments, supertype.line)?;
                 }
                 if let Some(delegate) = &supertype.delegate {
                     checker.expr(delegate, Some(ty))?;
@@ -496,6 +500,7 @@ impl<'s, 'a> Checker<'s, 'a> {
         self.classes.push(CheckedClass {
             symbol: class,
             line: declaration.line,
+            super_call,
             functions: checked_functions,
         });
         Ok(bodies)
@@ -529,21 +534,28 @@ impl<'s, 'a> Checker<'s, 'a> {
         result
     }
 
+    /// Checks the arguments of a superclass constructor call and returns the call, which is an
+    /// `Expr::New` of the superclass's constructor.
     fn check_super_call(
         &mut self,
         ty: &Type,
         arguments: &'a [ast::Argument],
         line: u32,
-    ) -> Result<(), String> {
+    ) -> Result<Option<Expr<'a>>, String> {
         let Some(id) = ty.class_id().cloned() else {
-            return Ok(());
+            return Ok(None);
         };
         let Some(class) = self.session.class(&id)? else {
-            return Ok(());
+            return Ok(None);
         };
         let constructors = class.constructors.clone();
-        self.resolve_constructor_call(&constructors, ty, arguments, None, line)?;
-        Ok(())
+        Ok(Some(self.resolve_constructor_call(
+            &constructors,
+            ty,
+            arguments,
+            None,
+            line,
+        )?))
     }
 
     fn check_initializer(&mut self, block: &'a ast::Block) -> Result<(), String> {

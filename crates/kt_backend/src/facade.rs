@@ -7,8 +7,10 @@ use kt_asm::symbols::Constant;
 use kt_asm::tree::{AnnotationNode, ClassNode, CodeNode, Insn, LocalVariableNode, MethodNode};
 use kt_front::check::CheckedFunction;
 use kt_front::fir::Expr;
+use kt_front::symbols::Modality;
 use kt_metadata::{
-    DEFAULT_FLAGS, FunctionSignature, METADATA_VERSION, ValueParameter, encode_file_facade,
+    DEFAULT_FLAGS, FunctionSignature, METADATA_VERSION, OPEN_MODALITY, ValueParameter,
+    encode_file_facade,
 };
 
 use crate::code::{self, Code};
@@ -157,6 +159,7 @@ pub fn lower_function(
         ));
     }
     let descriptor = code::function_descriptor(symbol)?;
+    let open = instance.is_some() && symbol.modality == Modality::Open;
     let return_descriptor = &descriptor[descriptor
         .rfind(')')
         .expect("a descriptor has a closing parenthesis")
@@ -237,7 +240,11 @@ pub fn lower_function(
         .collect();
     let method = MethodNode {
         access: if instance.is_some() {
-            op::ACC_PUBLIC | op::ACC_FINAL
+            if open {
+                op::ACC_PUBLIC
+            } else {
+                op::ACC_PUBLIC | op::ACC_FINAL
+            }
         } else {
             op::ACC_PUBLIC | op::ACC_STATIC | op::ACC_FINAL
         },
@@ -281,7 +288,11 @@ pub fn lower_function(
         return_alias: None,
         jvm_descriptor: None,
         version_requirement: false,
-        flags: DEFAULT_FLAGS,
+        flags: if open {
+            DEFAULT_FLAGS + OPEN_MODALITY
+        } else {
+            DEFAULT_FLAGS
+        },
     };
     Ok((method, signature))
 }
