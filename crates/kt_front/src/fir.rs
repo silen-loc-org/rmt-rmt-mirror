@@ -281,6 +281,8 @@ pub enum Expr<'a> {
         /// Whether all cases are covered without `else` (sealed classes, enums, `Boolean`).
         exhaustive: bool,
         line: u32,
+        /// The line of the closing brace.
+        end_line: u32,
     },
     Try {
         body: Box<Expr<'a>>,

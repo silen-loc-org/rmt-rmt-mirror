@@ -153,12 +153,13 @@ fn lower_function(
         + 1..];
 
     let mut code = Code::default();
+    code.set_names(&function.body.locals);
     let start = code.new_label();
     code.mark(start);
     let mut parameter_annotations = Vec::new();
     for (value, id) in symbol.params.iter().zip(&function.body.parameters) {
         let parameter_descriptor = code::descriptor(&value.ty)?;
-        code.parameter(*id, &value.name, &parameter_descriptor, start);
+        code.parameter(*id, &parameter_descriptor, start);
         parameter_annotations.push(
             nullability(&value.ty)
                 .map(annotation)
@@ -198,6 +199,7 @@ fn lower_function(
         Some(expression) => {
             code.line(expression.line());
             let pushed = code::expression(&mut code, facades, expression)?;
+            code::closing_line_of(&mut code, expression);
             if return_descriptor == "V" {
                 code.op(op::RETURN);
             } else if pushed == return_descriptor {

@@ -16,11 +16,21 @@ pub struct Code {
     insns: Vec<Insn>,
     label_count: usize,
     lines: Vec<(usize, u32)>,
-    locals: Vec<LocalVariableNode>,
     /// The JVM slot and descriptor of each local of the body.
     slots: HashMap<LocalId, (u16, String)>,
-    /// The first slot that is free: temporaries are allocated from it and freed after a statement.
+    /// The source name of each local of the body, for the `LocalVariableTable`.
+    names: HashMap<LocalId, String>,
+    /// The first slot that is free: locals and temporaries are allocated from it, and a scope frees
+    /// the slots of its locals when it ends.
     next_slot: u16,
+    /// Variables whose scope has ended, in the order their scopes ended (the table's order).
+    closed: Vec<LocalVariableNode>,
+    /// Variables whose scope is open, in declaration order.
+    open: Vec<LocalVariableNode>,
+    /// The parameters, which the table lists last.
+    parameters: Vec<LocalVariableNode>,
+    /// The continue and break labels of each loop, by its key.
+    loops: HashMap<u32, (usize, usize)>,
 }
 
 impl Code {
@@ -33,10 +43,22 @@ impl Code {
         self.insns.push(Insn::Label(label));
     }
 
-    /// Starts a line: a label at the current position, with the line number.
-    pub fn line(&mut self, line: u32) {
+    /// A label at the current position.
+    pub fn here(&mut self) -> usize {
         let label = self.new_label();
         self.mark(label);
+        label
+    }
+
+    /// Starts a line: a label at the current position, with the line number. Returns the label.
+    pub fn line(&mut self, line: u32) -> usize {
+        let label = self.here();
+        self.lines.push((label, line));
+        label
+    }
+
+    /// A line that starts at an existing label, such as the increment of a loop.
+    pub fn line_at(&mut self, label: usize, line: u32) {
         self.lines.push((label, line));
     }
 
@@ -48,20 +70,42 @@ impl Code {
         self.insns.push(insn);
     }
 
-    /// Declares a parameter of the body in the next free slot. Its scope runs from `start` to the
-    /// end of the method (see `finish`).
-    pub fn parameter(&mut self, id: LocalId, name: &str, descriptor: &str, start: usize) {
+    pub fn set_names(&mut self, locals: &[kt_front::fir::Local]) {
+        self.names = locals
+            .iter()
+            .enumerate()
+            .map(|(index, local)| (index as LocalId, local.name.clone()))
+            .collect();
+    }
+
+    /// Declares a parameter in the next free slot, from the start of the method.
+    pub fn parameter(&mut self, id: LocalId, descriptor: &str, start: usize) {
+        self.declare(id, descriptor, start, true);
+    }
+
+    /// Declares a local whose value is in its slot, from `start` (after its store). Returns the slot.
+    pub fn declare(&mut self, id: LocalId, descriptor: &str, start: usize, parameter: bool) -> u16 {
         let slot = self.next_slot;
         self.slots.insert(id, (slot, descriptor.to_owned()));
-        self.locals.push(LocalVariableNode {
-            name: name.to_owned(),
+        let node = LocalVariableNode {
+            name: self
+                .names
+                .get(&id)
+                .cloned()
+                .unwrap_or_else(|| "<local>".to_owned()),
             descriptor: descriptor.to_owned(),
             signature: None,
             start,
             end: usize::MAX,
             index: i32::from(slot),
-        });
+        };
+        if parameter {
+            self.parameters.push(node);
+        } else {
+            self.open.push(node);
+        }
         self.next_slot += width(descriptor);
+        slot
     }
 
     /// The slot and descriptor of a local that has been declared.
@@ -69,14 +113,34 @@ impl Code {
         self.slots
             .get(&id)
             .cloned()
-            .expect("a parameter is declared before it is used")
+            .expect("a local is declared before it is used")
     }
 
-    /// Allocates a temporary of the given descriptor; it is freed by `free_temporaries`.
-    fn temporary(&mut self, descriptor: &str) -> u16 {
-        let slot = self.next_slot;
-        self.next_slot += width(descriptor);
-        slot
+    /// Makes a temporary read a slot that already holds its value (a `when` over a local).
+    pub fn alias(&mut self, id: LocalId, slot: u16, descriptor: &str) {
+        self.slots.insert(id, (slot, descriptor.to_owned()));
+    }
+
+    /// The slot that the next local or temporary gets.
+    pub fn next_slot(&self) -> u16 {
+        self.next_slot
+    }
+
+    /// Opens a scope: its locals end where it is closed, and its slots are freed then.
+    pub fn open_scope(&self) -> Scope {
+        Scope {
+            open: self.open.len(),
+            slot: self.next_slot,
+        }
+    }
+
+    /// Closes a scope at `label`: its variables end there, and its slots are free again.
+    pub fn close_scope(&mut self, scope: Scope, label: usize) {
+        for mut node in self.open.split_off(scope.open) {
+            node.end = label;
+            self.closed.push(node);
+        }
+        self.next_slot = scope.slot;
     }
 
     pub fn save_slots(&self) -> u16 {
@@ -87,11 +151,32 @@ impl Code {
         self.next_slot = saved;
     }
 
-    /// The code, whose local variables end at the label `end`, which is the last one.
+    /// Allocates a temporary of the given descriptor; it is freed by the enclosing scope.
+    pub fn temporary(&mut self, descriptor: &str) -> u16 {
+        let slot = self.next_slot;
+        self.next_slot += width(descriptor);
+        slot
+    }
+
+    pub fn set_loop(&mut self, key: u32, continue_label: usize, break_label: usize) {
+        self.loops.insert(key, (continue_label, break_label));
+    }
+
+    pub fn loop_labels(&self, key: u32) -> Result<(usize, usize), String> {
+        self.loops
+            .get(&key)
+            .copied()
+            .ok_or_else(|| "a jump out of a loop is not lowered yet".to_owned())
+    }
+
+    /// The code, whose variables end at the label `end` (the end of the method) unless their scope
+    /// closed before. The table lists the closed scopes first, then the open locals, then the
+    /// parameters, as kotlinc writes it.
     pub fn finish(self, end: usize) -> CodeNode {
-        let mut locals = self.locals;
-        for local in &mut locals {
-            local.end = end;
+        let mut locals = self.closed;
+        for mut node in self.open.into_iter().chain(self.parameters) {
+            node.end = end;
+            locals.push(node);
         }
         CodeNode {
             label_count: self.label_count,
@@ -111,11 +196,11 @@ impl Code {
         }
     }
 
-    fn load(&mut self, descriptor: &str, slot: u16) {
+    pub fn load(&mut self, descriptor: &str, slot: u16) {
         self.insn(Insn::Var(load_opcode(descriptor), i32::from(slot)));
     }
 
-    fn store(&mut self, descriptor: &str, slot: u16) {
+    pub fn store(&mut self, descriptor: &str, slot: u16) {
         self.insn(Insn::Var(store_opcode(descriptor), i32::from(slot)));
     }
 
@@ -130,6 +215,13 @@ impl Code {
             _ => op::ARETURN,
         });
     }
+}
+
+/// The state that a scope restores when it closes.
+#[derive(Clone, Copy)]
+pub struct Scope {
+    open: usize,
+    slot: u16,
 }
 
 fn width(descriptor: &str) -> u16 {
@@ -236,10 +328,11 @@ pub fn expression(code: &mut Code, facades: &[String], expr: &Expr<'_>) -> Resul
             extension: None,
             args,
             safe: false,
+            line,
             ..
         } => {
             if dispatch.is_none() && is_println(function) {
-                return println(code, facades, args);
+                return println(code, facades, args, *line);
             }
             if let (Some(receiver), Owner::Class(class)) = (dispatch, &function.owner)
                 && class.internal_name() == "kotlin/Int"
@@ -257,6 +350,33 @@ pub fn expression(code: &mut Code, facades: &[String], expr: &Expr<'_>) -> Resul
             ))
         }
         Expr::Template { parts, .. } => template(code, facades, parts),
+        Expr::When {
+            subject,
+            branches,
+            ty,
+            ..
+        } => {
+            let result = if is_unit(ty) || is_nothing(ty) {
+                None
+            } else {
+                Some(descriptor(ty)?)
+            };
+            when_expression(code, facades, subject.as_ref(), branches, result.as_deref())
+        }
+        Expr::SetLocal { id, value, .. } => {
+            set_local(code, facades, *id, value)?;
+            Ok("V".to_owned())
+        }
+        Expr::Break { loop_key, .. } => {
+            let (_, end) = code.loop_labels(*loop_key)?;
+            code.insn(Insn::Jump(op::GOTO, end));
+            Ok("V".to_owned())
+        }
+        Expr::Continue { loop_key, .. } => {
+            let (next, _) = code.loop_labels(*loop_key)?;
+            code.insn(Insn::Jump(op::GOTO, next));
+            Ok("V".to_owned())
+        }
         Expr::If {
             condition,
             then,
@@ -267,10 +387,13 @@ pub fn expression(code: &mut Code, facades: &[String], expr: &Expr<'_>) -> Resul
             if_statement(code, facades, condition, then, otherwise.as_deref())?;
             Ok("V".to_owned())
         }
-        Expr::Return { value, .. } => {
+        Expr::Return { value, line, .. } => {
             match value {
                 Some(value) => {
                     let descriptor = expression(code, facades, value)?;
+                    if is_control_flow(value) {
+                        code.line(*line);
+                    }
                     code.return_value(&descriptor);
                 }
                 None => code.op(op::RETURN),
@@ -443,7 +566,12 @@ fn call_source_function(
 /// `println(value)` on `System.out`. A parameter or local is loaded after `System.out`; an `Int`
 /// that is not one goes through a temporary local; any other value is computed first and `swap`
 /// puts the stream under it.
-fn println(code: &mut Code, facades: &[String], args: &[Argument<'_>]) -> Result<String, String> {
+fn println(
+    code: &mut Code,
+    facades: &[String],
+    args: &[Argument<'_>],
+    line: u32,
+) -> Result<String, String> {
     let [Argument::Value(value)] = args else {
         return Err("println takes one argument in this back end".to_owned());
     };
@@ -472,11 +600,14 @@ fn println(code: &mut Code, facades: &[String], args: &[Argument<'_>]) -> Result
     }
     let saved = code.save_slots();
     let pushed = expression(code, facades, value)?;
-    if pushed == "I" {
-        let temporary = code.temporary("I");
-        code.store("I", temporary);
+    if pushed == "I" || (is_control_flow(value) && width_one(&pushed)) {
+        let temporary = code.temporary(&pushed);
+        code.store(&pushed, temporary);
+        if is_control_flow(value) {
+            code.line(line);
+        }
         out(code);
-        code.load("I", temporary);
+        code.load(&pushed, temporary);
     } else {
         if !width_one(&pushed) {
             return Err("println of a long or double is not lowered yet".to_owned());
@@ -487,6 +618,20 @@ fn println(code: &mut Code, facades: &[String], args: &[Argument<'_>]) -> Result
     print(code, &print_parameter(&pushed)?);
     code.free_temporaries(saved);
     Ok("V".to_owned())
+}
+
+/// Whether a value comes from control flow (a `when` or an `if`), which kotlinc stores in a
+/// temporary before it is used as an argument.
+fn is_control_flow(expr: &Expr<'_>) -> bool {
+    matches!(expr, Expr::When { .. } | Expr::If { .. })
+}
+
+/// The closing brace of a `when` that is the value of an expression body: kotlinc's line for the
+/// return that follows it.
+pub fn closing_line_of(code: &mut Code, value: &Expr<'_>) {
+    if let Expr::When { end_line, .. } = value {
+        code.line(*end_line);
+    }
 }
 
 fn width_one(descriptor: &str) -> bool {
@@ -504,6 +649,194 @@ fn print_parameter(descriptor: &str) -> Result<String, String> {
 
 fn is_unit(ty: &Type) -> bool {
     matches!(ty, Type::Class { id, .. } if id.internal_name() == "kotlin/Unit")
+}
+
+fn is_nothing(ty: &Type) -> bool {
+    matches!(ty, Type::Class { id, .. } if id.internal_name() == "kotlin/Nothing")
+}
+
+/// The value of one `when` condition over the subject: `temporary == constant`.
+fn case_value(condition: &Expr<'_>, temporary: LocalId) -> Result<i32, String> {
+    match condition {
+        Expr::Equality {
+            operator: kt_front::fir::EqualityOperator::Equals,
+            left,
+            right,
+            ..
+        } => match (&**left, &**right) {
+            (
+                Expr::GetLocal { id, .. },
+                Expr::Const {
+                    value: kt_front::fir::Constant::Int(value),
+                    ..
+                },
+            ) if *id == temporary => Ok(*value),
+            _ => Err("a when condition other than a constant is not lowered yet".to_owned()),
+        },
+        _ => Err("a when condition other than a constant is not lowered yet".to_owned()),
+    }
+}
+
+/// One branch of a `when`: its value on the stack when the `when` has one, else its statements.
+fn when_branch(
+    code: &mut Code,
+    facades: &[String],
+    body: &Expr<'_>,
+    result: Option<&str>,
+) -> Result<(), String> {
+    match result {
+        Some(descriptor) => {
+            if expression(code, facades, body)? != descriptor {
+                return Err("the branches of a when have different types".to_owned());
+            }
+            Ok(())
+        }
+        None => branch(code, facades, body),
+    }
+}
+
+/// `when` over an `Int` subject. One constant is an `if`; two or more are a `tableswitch`, or a
+/// `lookupswitch` when the constants are sparse (the table would be more than twice the cases).
+/// Each branch leaves its value on the stack (with `result`) and jumps to the end, unless it returns
+/// or falls into the end.
+fn when_expression(
+    code: &mut Code,
+    facades: &[String],
+    subject: Option<&(LocalId, Box<Expr<'_>>)>,
+    branches: &[kt_front::fir::WhenBranch<'_>],
+    result: Option<&str>,
+) -> Result<String, String> {
+    let (temporary, value) =
+        subject.ok_or_else(|| "a when without subject is not lowered yet".to_owned())?;
+    let saved = code.save_slots();
+    let slot = match &**value {
+        Expr::GetLocal { id, .. } => {
+            let (slot, descriptor) = code.slot_of(*id);
+            if descriptor != "I" {
+                return Err("a when over other than Int is not lowered yet".to_owned());
+            }
+            slot
+        }
+        other => {
+            if expression(code, facades, other)? != "I" {
+                return Err("a when over other than Int is not lowered yet".to_owned());
+            }
+            let slot = code.temporary("I");
+            code.store("I", slot);
+            slot
+        }
+    };
+    code.alias(*temporary, slot, "I");
+
+    let mut cases: Vec<(i32, usize)> = Vec::new();
+    let mut else_index = None;
+    for (index, branch) in branches.iter().enumerate() {
+        if branch.conditions.is_empty() {
+            else_index = Some(index);
+        }
+        for condition in &branch.conditions {
+            let value = case_value(condition, *temporary)?;
+            if !cases.iter().any(|(case, _)| *case == value) {
+                cases.push((value, index));
+            }
+        }
+    }
+    let end = code.new_label();
+    let else_label = code.new_label();
+    let labels: Vec<usize> = branches.iter().map(|_| code.new_label()).collect();
+    let mut reachable = vec![false; branches.len()];
+    for (_, index) in &cases {
+        reachable[*index] = true;
+    }
+    let last_reachable = reachable.iter().rposition(|&reached| reached);
+    let exit_is_next = |index: usize| else_index.is_none() && Some(index) == last_reachable;
+
+    if cases.len() > 1 {
+        code.load("I", slot);
+        let mut sorted: Vec<(i32, usize)> = cases
+            .iter()
+            .map(|&(value, index)| (value, labels[index]))
+            .collect();
+        sorted.sort_by_key(|&(value, _)| value);
+        let low = sorted[0].0;
+        let high = sorted[sorted.len() - 1].0;
+        let range = i64::from(high) - i64::from(low) + 1;
+        if range > 2 * sorted.len() as i64 {
+            code.insn(Insn::LookupSwitch {
+                default: else_label,
+                keys: sorted.iter().map(|&(value, _)| value).collect(),
+                labels: sorted.iter().map(|&(_, label)| label).collect(),
+            });
+        } else {
+            let targets = (0..range)
+                .map(|offset| {
+                    let value = (i64::from(low) + offset) as i32;
+                    sorted
+                        .iter()
+                        .find(|(case, _)| *case == value)
+                        .map_or(else_label, |&(_, label)| label)
+                })
+                .collect();
+            code.insn(Insn::TableSwitch {
+                min: low,
+                max: high,
+                default: else_label,
+                labels: targets,
+            });
+        }
+        for (index, branch) in branches.iter().enumerate() {
+            if !reachable[index] {
+                continue;
+            }
+            code.mark(labels[index]);
+            if !matches!(branch.body, Expr::Block { .. }) {
+                code.line(branch.line);
+            }
+            when_branch(code, facades, &branch.body, result)?;
+            if !ends_with_return(&branch.body) && !exit_is_next(index) {
+                code.insn(Insn::Jump(op::GOTO, end));
+            }
+        }
+        code.mark(else_label);
+        if let Some(index) = else_index {
+            if !matches!(branches[index].body, Expr::Block { .. }) {
+                code.line(branches[index].line);
+            }
+            when_branch(code, facades, &branches[index].body, result)?;
+        }
+        code.mark(end);
+    } else if let Some(&(value, index)) = cases.first() {
+        code.load("I", slot);
+        if !matches!(branches[index].body, Expr::Block { .. }) {
+            code.line(branches[index].line);
+        }
+        if value == 0 {
+            code.insn(Insn::Jump(op::IFNE, else_label));
+        } else {
+            code.push_int(value);
+            code.insn(Insn::Jump(op::IF_ICMPNE, else_label));
+        }
+        when_branch(code, facades, &branches[index].body, result)?;
+        match else_index {
+            Some(else_at) => {
+                if !ends_with_return(&branches[index].body) {
+                    code.insn(Insn::Jump(op::GOTO, end));
+                }
+                code.mark(else_label);
+                if !matches!(branches[else_at].body, Expr::Block { .. }) {
+                    code.line(branches[else_at].line);
+                }
+                when_branch(code, facades, &branches[else_at].body, result)?;
+                code.mark(end);
+            }
+            None => code.mark(else_label),
+        }
+    } else if let Some(index) = else_index {
+        code.line(branches[index].line);
+        when_branch(code, facades, &branches[index].body, result)?;
+    }
+    code.free_temporaries(saved);
+    Ok(result.unwrap_or("V").to_owned())
 }
 
 /// `if (condition) then else otherwise` as a statement. The condition jumps to the `else` (or the
@@ -537,12 +870,28 @@ fn if_statement(
 fn branch(code: &mut Code, facades: &[String], expr: &Expr<'_>) -> Result<(), String> {
     match expr {
         Expr::Block { statements, .. } => {
+            let scope = code.open_scope();
             for statement_ in statements {
                 statement(code, facades, statement_)?;
             }
+            let end = code.here();
+            code.close_scope(scope, end);
             Ok(())
         }
-        other => statement(code, facades, &Statement::Expr(other.clone())),
+        other => {
+            let pushed = expression(code, facades, other)?;
+            discard(code, &pushed);
+            Ok(())
+        }
+    }
+}
+
+/// Drops a value that nothing uses: `pop`, or `pop2` for a long or double.
+fn discard(code: &mut Code, descriptor: &str) {
+    match descriptor {
+        "V" => {}
+        "J" | "D" => code.op(op::POP2),
+        _ => code.op(op::POP),
     }
 }
 
@@ -567,6 +916,37 @@ fn jump(
 ) -> Result<(), String> {
     use kt_front::fir::{ComparisonOperator as Cmp, EqualityOperator as Eq};
     match condition {
+        Expr::Comparison {
+            operator,
+            left,
+            right,
+            ..
+        } if is_int_zero(right) => {
+            expression(code, facades, left)?;
+            let opcode = match (operator, when_true) {
+                (Cmp::Less, true) | (Cmp::GreaterOrEqual, false) => op::IFLT,
+                (Cmp::Less, false) | (Cmp::GreaterOrEqual, true) => op::IFGE,
+                (Cmp::Greater, true) | (Cmp::LessOrEqual, false) => op::IFGT,
+                (Cmp::Greater, false) | (Cmp::LessOrEqual, true) => op::IFLE,
+            };
+            code.insn(Insn::Jump(opcode, label));
+            Ok(())
+        }
+        Expr::Equality {
+            operator,
+            left,
+            right,
+            ..
+        } if is_int_zero(right) => {
+            expression(code, facades, left)?;
+            let equal = matches!(operator, Eq::Equals | Eq::Identity);
+            let jump_when_zero = equal == when_true;
+            code.insn(Insn::Jump(
+                if jump_when_zero { op::IFEQ } else { op::IFNE },
+                label,
+            ));
+            Ok(())
+        }
         Expr::Comparison {
             operator,
             left,
@@ -638,6 +1018,16 @@ fn jump(
     }
 }
 
+fn is_int_zero(expr: &Expr<'_>) -> bool {
+    matches!(
+        expr,
+        Expr::Const {
+            value: kt_front::fir::Constant::Int(0),
+            ..
+        }
+    )
+}
+
 /// Pushes two `Int` (or `Boolean`) operands of a comparison.
 fn operands(
     code: &mut Code,
@@ -680,12 +1070,197 @@ pub fn statement(
             code.line(expr.line());
             let saved = code.save_slots();
             let pushed = expression(code, facades, expr)?;
-            if pushed != "V" {
-                return Err("discarded values are not lowered yet".to_owned());
-            }
+            discard(code, &pushed);
             code.free_temporaries(saved);
             Ok(())
         }
+        Statement::Local {
+            id,
+            value: Some(value),
+        } => {
+            code.line(value.line());
+            let descriptor = expression(code, facades, value)?;
+            if is_control_flow(value) {
+                code.line(value.line());
+            }
+            let slot = code.next_slot();
+            code.store(&descriptor, slot);
+            let start = code.here();
+            code.declare(*id, &descriptor, start, false);
+            Ok(())
+        }
+        Statement::While {
+            loop_key,
+            condition,
+            body,
+            line,
+        } => {
+            let head = code.line(*line);
+            let end = code.new_label();
+            code.set_loop(*loop_key, head, end);
+            jump(code, facades, condition, end, false)?;
+            branch(code, facades, body)?;
+            code.insn(Insn::Jump(op::GOTO, head));
+            code.mark(end);
+            Ok(())
+        }
+        Statement::For {
+            loop_key,
+            variable,
+            destructured,
+            iterable,
+            body,
+            line,
+            ..
+        } => {
+            if !destructured.is_empty() {
+                return Err("destructuring in a for loop is not lowered yet".to_owned());
+            }
+            let Some((start, last)) = int_range(iterable) else {
+                return Err("a for loop over this iterable is not lowered yet".to_owned());
+            };
+            counted_loop(
+                code, facades, *loop_key, *variable, start, last, body, *line,
+            )
+        }
         _ => Err("this statement is not lowered yet".to_owned()),
     }
+}
+
+/// `x = value`: `iinc` when it adds or subtracts a small constant to `x` itself, as kotlinc does.
+fn set_local(
+    code: &mut Code,
+    facades: &[String],
+    id: LocalId,
+    value: &Expr<'_>,
+) -> Result<(), String> {
+    let (slot, descriptor) = code.slot_of(id);
+    if let Expr::Call {
+        function,
+        dispatch: Some(receiver),
+        args,
+        ..
+    } = value
+        && let (Owner::Class(class), Expr::GetLocal { id: read, .. }) =
+            (&function.owner, &**receiver)
+        && *read == id
+        && class.internal_name() == "kotlin/Int"
+        && descriptor == "I"
+        && let [
+            Argument::Value(Expr::Const {
+                value: kt_front::fir::Constant::Int(amount),
+                ..
+            }),
+        ] = args.as_slice()
+        && (function.name == "plus" || function.name == "minus")
+    {
+        let delta = if function.name == "plus" {
+            *amount
+        } else {
+            -*amount
+        };
+        if (-128..=127).contains(&delta) {
+            code.insn(Insn::Iinc(i32::from(slot), delta));
+            return Ok(());
+        }
+    }
+    let pushed = expression(code, facades, value)?;
+    if pushed != descriptor {
+        return Err(format!(
+            "an assignment of {pushed} to {descriptor} is not lowered yet"
+        ));
+    }
+    code.store(&descriptor, slot);
+    Ok(())
+}
+
+/// The bounds of `first..last` over `Int`: the receiver and the argument of `rangeTo`.
+fn int_range<'e, 'a>(iterable: &'e Expr<'a>) -> Option<(&'e Expr<'a>, &'e Expr<'a>)> {
+    match iterable {
+        Expr::Call {
+            function,
+            dispatch: Some(first),
+            args,
+            ..
+        } if function.name == "rangeTo"
+            && matches!(&function.owner, Owner::Class(class) if class.internal_name() == "kotlin/Int") =>
+        {
+            match args.as_slice() {
+                [Argument::Value(last)] => Some((first, last)),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+/// `for (k in first..last)`: kotlinc's counted loop. With a constant `last` the test is
+/// `k < last + 1` at the head; otherwise the test is at the head and again before the increment,
+/// so the loop does not overflow at `Int.MAX_VALUE`. The `k` local ends at the loop's exit.
+#[allow(clippy::too_many_arguments)]
+fn counted_loop(
+    code: &mut Code,
+    facades: &[String],
+    loop_key: u32,
+    variable: LocalId,
+    first: &Expr<'_>,
+    last: &Expr<'_>,
+    body: &Expr<'_>,
+    line: u32,
+) -> Result<(), String> {
+    code.line(line);
+    let scope = code.open_scope();
+    if expression(code, facades, first)? != "I" {
+        return Err("a for loop over other than Int is not lowered yet".to_owned());
+    }
+    let counter = code.next_slot();
+    code.store("I", counter);
+    let after_init = code.here();
+    code.declare(variable, "I", after_init, false);
+    let finish = code.new_label();
+    let increment = code.new_label();
+    if let Expr::Const {
+        value: kt_front::fir::Constant::Int(constant),
+        ..
+    } = last
+    {
+        code.set_loop(loop_key, increment, finish);
+        let head = code.here();
+        code.load("I", counter);
+        code.push_int(constant + 1);
+        code.insn(Insn::Jump(op::IF_ICMPGE, finish));
+        branch(code, facades, body)?;
+        code.mark(increment);
+        code.line_at(increment, line);
+        code.insn(Insn::Iinc(i32::from(counter), 1));
+        code.insn(Insn::Jump(op::GOTO, head));
+    } else {
+        let bound = match last {
+            Expr::GetLocal { id, .. } => code.slot_of(*id).0,
+            other => {
+                if expression(code, facades, other)? != "I" {
+                    return Err("a for loop over other than Int is not lowered yet".to_owned());
+                }
+                let bound = code.temporary("I");
+                code.store("I", bound);
+                bound
+            }
+        };
+        code.load("I", counter);
+        code.load("I", bound);
+        code.insn(Insn::Jump(op::IF_ICMPGT, finish));
+        let body_start = code.here();
+        code.set_loop(loop_key, increment, finish);
+        branch(code, facades, body)?;
+        code.mark(increment);
+        code.line_at(increment, line);
+        code.load("I", counter);
+        code.load("I", bound);
+        code.insn(Insn::Jump(op::IF_ICMPEQ, finish));
+        code.insn(Insn::Iinc(i32::from(counter), 1));
+        code.insn(Insn::Jump(op::GOTO, body_start));
+    }
+    code.mark(finish);
+    code.close_scope(scope, finish);
+    Ok(())
 }

@@ -332,8 +332,8 @@ impl<'s, 'a> Checker<'s, 'a> {
                 subject,
                 entries,
                 line,
-                ..
-            } => self.when_expr(subject.as_deref(), entries, expected, *line)?,
+                end_line,
+            } => self.when_expr(subject.as_deref(), entries, expected, *line, *end_line)?,
             ast::Expr::Try {
                 body,
                 catches,
@@ -1902,6 +1902,7 @@ impl<'s, 'a> Checker<'s, 'a> {
         entries: &'a [ast::WhenEntry],
         expected: Option<&Type>,
         line: u32,
+        end_line: u32,
     ) -> Result<Expr<'a>, String> {
         self.scopes.push(LocalScope::default());
         let subject_checked = match subject {
@@ -2071,6 +2072,7 @@ impl<'s, 'a> Checker<'s, 'a> {
             ty,
             exhaustive: exhaustive && !has_else,
             line,
+            end_line,
         })
     }
 
