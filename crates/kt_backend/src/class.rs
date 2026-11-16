@@ -40,6 +40,12 @@ pub fn class<'a>(
 ) -> Result<ClassNode, String> {
     let symbol = &checked.symbol;
     let name = symbol.id.internal_name();
+    let class_scope = class_type_scope(symbol)?;
+    let class_fields = Fields {
+        type_params: class_scope.clone(),
+        ..Fields::default()
+    };
+    let class_names: Vec<String> = class_scope.iter().map(|(_, name)| name.clone()).collect();
     if symbol.kind == ClassKind::Interface {
         return interface_class(checked, source_file, facades, module, sealed_subclasses);
     }
@@ -73,7 +79,6 @@ pub fn class<'a>(
     if !matches!(symbol.kind, ClassKind::Class | ClassKind::Object)
         || !(symbol.modality == Modality::Final || open || abstract_class)
         || symbol.visibility != Visibility::Public
-        || !symbol.type_params.is_empty()
         || !symbol.enum_entries.is_empty()
         || symbol.is_inner
         || symbol
@@ -115,10 +120,13 @@ pub fn class<'a>(
         let custom_getter = property
             .declaration
             .is_some_and(|declaration| declaration.getter.is_some());
+        let getter_expression = checked.property_initializers.iter().any(|initialized| {
+            initialized.symbol.name == property.name && initialized.getter.is_some()
+        });
         if property.is_var
             || property.receiver.is_some()
-            || (property.constructor_parameter.is_none() && !initialized)
-            || (property.constructor_parameter.is_none() && custom_getter)
+            || (property.constructor_parameter.is_none() && !initialized && !getter_expression)
+            || (custom_getter && !getter_expression && property.constructor_parameter.is_none())
         {
             return Err(format!(
                 "class {name}: only `val` properties with an initializer or a constructor parameter are lowered yet"
@@ -173,18 +181,40 @@ pub fn class<'a>(
             .map(annotation)
             .into_iter()
             .collect();
-        fields.push(FieldNode {
-            access: op::ACC_PRIVATE | op::ACC_FINAL,
-            name: property.name.clone(),
-            descriptor: descriptor.clone(),
-            signature: None,
-            constant: None::<Constant>,
-            visible_annotations: Vec::new(),
-            invisible_annotations: invisible,
-        });
+        // A property with a getter expression and no initializer has no backing field.
+        let has_field = property.constructor_parameter.is_some()
+            || checked.property_initializers.iter().any(|initialized| {
+                initialized.symbol.name == property.name && initialized.initializer.is_some()
+            });
+        if has_field {
+            fields.push(FieldNode {
+                access: op::ACC_PRIVATE | op::ACC_FINAL,
+                name: property.name.clone(),
+                descriptor: descriptor.clone(),
+                signature: generic_property_signature(&property.ty, &class_scope)?,
+                constant: None::<Constant>,
+                visible_annotations: Vec::new(),
+                invisible_annotations: invisible,
+            });
+        }
         let getter = crate::code::getter_name(&property.name);
         let private = property.visibility == Visibility::Private;
         property_signatures.push(PropertySignature {
+            has_field,
+            // A written getter is not the default: its flags are that and its visibility.
+            getter_flags: if property.declaration.is_some_and(|d| d.getter.is_some()) {
+                0x40 | (visibility_bits(property.visibility) << 1)
+            } else {
+                0
+            },
+            type_parameter: code::type_parameter_reference(
+                &class_scope,
+                &class_scope,
+                &property.ty,
+            ),
+            field_descriptor: (has_field
+                && code::scoped_type_parameter(&property.ty, &class_scope).is_some())
+            .then(|| descriptor.clone()),
             flags: if private { 514 } else { 0 },
             name: property.name.clone(),
             class_name: code::metadata_class(&property.ty)?,
@@ -214,7 +244,7 @@ pub fn class<'a>(
         .filter(|property| property.constructor_parameter.is_some())
         .cloned()
         .collect();
-    methods.push(constructor_method(
+    let mut constructor = constructor_method(
         &name,
         checked.line,
         &parameters,
@@ -224,7 +254,22 @@ pub fn class<'a>(
         &checked.property_initializers,
         facades,
         private_constructor,
-    )?);
+    )?;
+    if parameters
+        .iter()
+        .any(|parameter| generic_needed(&parameter.ty, &class_scope))
+    {
+        let mut text = String::from("(");
+        for parameter in &parameters {
+            text.push_str(&code::parameter_generic_descriptor(
+                &parameter.ty,
+                &class_scope,
+            )?);
+        }
+        text.push_str(")V");
+        constructor.signature = Some(text);
+    }
+    methods.push(constructor);
     if checked.constructor_defaults.iter().any(Option::is_some) {
         methods.push(constructor_default_method(
             &name,
@@ -240,14 +285,22 @@ pub fn class<'a>(
             .declaration
             .filter(|_| property.constructor_parameter.is_none())
             .map_or(checked.line, |declaration| declaration.line);
-        methods.push(getter_method(&name, line, property, getter, descriptor));
+        let body = checked
+            .property_initializers
+            .iter()
+            .find(|initialized| initialized.symbol.name == property.name)
+            .and_then(|initialized| initialized.getter.as_ref());
+        let mut method = getter_method(&name, line, property, getter, descriptor, body, facades)?;
+        method.signature = generic_property_signature(&property.ty, &class_scope)?
+            .map(|signature| format!("(){signature}"));
+        methods.push(method);
     }
 
     let mut signatures = Vec::new();
     let mut lambdas = Vec::new();
     for function in &checked.functions {
         let (method, produced, signature) =
-            lower_function(function, facades, Some(&name), &Fields::default())?;
+            lower_function(function, facades, Some(&name), &class_fields)?;
         methods.push(method);
         lambdas.extend(produced);
         methods.extend(crate::facade::default_method(
@@ -280,7 +333,11 @@ pub fn class<'a>(
                 name: parameter.name.clone(),
                 class_name: code::metadata_class(&parameter.ty)?,
                 nullable: code::is_nullable(&parameter.ty),
-                type_parameter: None,
+                type_parameter: code::type_parameter_reference(
+                    &class_scope,
+                    &class_scope,
+                    &parameter.ty,
+                ),
                 arguments: Vec::new(),
                 declares_default: parameter.has_default,
                 alias: None,
@@ -290,7 +347,12 @@ pub fn class<'a>(
         .collect::<Result<Vec<_>, String>>()?;
     let super_name_metadata = superclass.unwrap_or_else(|| "kotlin/Any".to_owned());
     let (interfaces, interface_metadata) = interface_supertypes(&symbol.supertypes, facades);
-    let signature = supertype_signature("java/lang/Object", &symbol.supertypes, facades)?;
+    let signature = class_signature(
+        "java/lang/Object",
+        &symbol.supertypes,
+        facades,
+        &class_scope,
+    )?;
     for interface in &interfaces {
         for (method, descriptor) in facades.interface_defaults(interface) {
             let own = checked.functions.iter().any(|function| {
@@ -334,6 +396,7 @@ pub fn class<'a>(
         module,
         0,
         false,
+        &class_names,
     );
     let inner_classes = symbol
         .companion
@@ -587,27 +650,46 @@ fn getter_method<'a>(
     property: &kt_front::symbols::PropertySymbol<'a>,
     getter: &str,
     descriptor: &str,
-) -> MethodNode {
+    body: Option<&Expr<'a>>,
+    facades: &Module<'a>,
+) -> Result<MethodNode, String> {
     let mut code = Code::default();
     let start = code.new_label();
     code.mark(start);
     code.this_local(class, start);
-    code.line(line);
-    code.insn(Insn::Var(op::ALOAD, 0));
-    code.insn(Insn::Field(
-        op::GETFIELD,
-        class.to_owned(),
-        property.name.clone(),
-        descriptor.to_owned(),
-    ));
-    code.return_value(descriptor);
+    match body {
+        // A getter written as `get() = expr` returns the expression.
+        Some(expr) => {
+            code.line(line);
+            let pushed = code::expression(&mut code, facades, expr)?;
+            if pushed != descriptor && !(pushed.starts_with('L') && descriptor.starts_with('L')) {
+                return Err(format!(
+                    "{}: the getter does not have the type of the property",
+                    property.name
+                ));
+            }
+            code::closing_line_of(&mut code, expr);
+            code.return_value(descriptor);
+        }
+        None => {
+            code.line(line);
+            code.insn(Insn::Var(op::ALOAD, 0));
+            code.insn(Insn::Field(
+                op::GETFIELD,
+                class.to_owned(),
+                property.name.clone(),
+                descriptor.to_owned(),
+            ));
+            code.return_value(descriptor);
+        }
+    }
     let end = code.new_label();
     code.mark(end);
     let return_annotations = nullability(&property.ty)
         .map(annotation)
         .into_iter()
         .collect();
-    MethodNode {
+    Ok(MethodNode {
         access: op::ACC_PUBLIC | op::ACC_FINAL,
         name: getter.to_owned(),
         descriptor: format!("(){descriptor}"),
@@ -618,7 +700,7 @@ fn getter_method<'a>(
         visible_parameter_annotations: Vec::new(),
         invisible_parameter_annotations: Vec::new(),
         code: Some(code.finish(end)),
-    }
+    })
 }
 
 fn code_load_opcode(descriptor: &str) -> i32 {
@@ -648,7 +730,7 @@ fn interface_class<'a>(
         _ => false,
     });
     let (interfaces, interface_metadata) = interface_supertypes(&symbol.supertypes, facades);
-    let signature = supertype_signature("java/lang/Object", &symbol.supertypes, facades)?;
+    let signature = supertype_signature("java/lang/Object", &symbol.supertypes, facades, &[])?;
     if symbol.visibility != Visibility::Public
         || !symbol.type_params.is_empty()
         || !symbol.nested.is_empty()
@@ -717,6 +799,7 @@ fn interface_class<'a>(
         module,
         INTERFACE_JVM_FLAGS,
         false,
+        &[],
     );
     Ok(ClassNode {
         version: JAVA_8_MAJOR_VERSION,
@@ -881,6 +964,7 @@ fn enum_class<'a>(
         module,
         0,
         false,
+        &[],
     );
     Ok(ClassNode {
         version: JAVA_8_MAJOR_VERSION,
@@ -1308,6 +1392,7 @@ fn companion_class<'a>(
         module,
         0,
         false,
+        &[],
     );
     Ok(ClassNode {
         version: JAVA_8_MAJOR_VERSION,
@@ -1560,10 +1645,81 @@ fn interface_supertypes(
 
 /// The `Signature` of a class whose interface supertypes have type arguments: the superclass, then
 /// each interface in its generic form. None when no supertype is generic.
+/// The bits of a visibility in a metadata flag field: internal 0, private 1, protected 2, public 3.
+fn visibility_bits(visibility: Visibility) -> i32 {
+    match visibility {
+        Visibility::Internal => 0,
+        Visibility::Private => 1,
+        Visibility::Protected => 2,
+        _ => 3,
+    }
+}
+
+/// The `Signature` of a field or a getter of a property type that is generic, or a type parameter.
+fn generic_property_signature(
+    ty: &Type,
+    scope: &[(kt_front::types::TypeParamId, String)],
+) -> Result<Option<String>, String> {
+    if generic_needed(ty, scope) {
+        code::generic_descriptor(ty, scope).map(Some)
+    } else {
+        Ok(None)
+    }
+}
+
+/// Whether a type is written in a `Signature`: a class with type arguments, or a type parameter.
+fn generic_needed(ty: &Type, scope: &[(kt_front::types::TypeParamId, String)]) -> bool {
+    matches!(ty, Type::Class { args, .. } if !args.is_empty())
+        || code::scoped_type_parameter(ty, scope).is_some()
+}
+
+/// The type parameters of a class, with their names. A bound is not lowered yet.
+fn class_type_scope(
+    symbol: &kt_front::symbols::ClassSymbol<'_>,
+) -> Result<Vec<(kt_front::types::TypeParamId, String)>, String> {
+    if symbol.type_params_bounded {
+        return Err(format!(
+            "class {}: bounded type parameters are not lowered yet",
+            symbol.id.internal_name()
+        ));
+    }
+    Ok(symbol
+        .type_params
+        .iter()
+        .copied()
+        .zip(symbol.type_param_names.iter().cloned())
+        .collect())
+}
+
+/// The `Signature` of a class with its type parameters declared (`<T:Ljava/lang/Object;>`), then its
+/// supertypes. Without type parameters, it is the supertypes' signature alone.
+fn class_signature(
+    superclass: &str,
+    supertypes: &[Type],
+    facades: &Module<'_>,
+    scope: &[(kt_front::types::TypeParamId, String)],
+) -> Result<Option<String>, String> {
+    let base = supertype_signature(superclass, supertypes, facades, scope)?;
+    if scope.is_empty() {
+        return Ok(base);
+    }
+    let mut text = String::from("<");
+    for (_, name) in scope {
+        text.push_str(&format!("{name}:Ljava/lang/Object;"));
+    }
+    text.push('>');
+    match base {
+        Some(base) => text.push_str(&base),
+        None => text.push_str(&format!("L{superclass};")),
+    }
+    Ok(Some(text))
+}
+
 fn supertype_signature(
     superclass: &str,
     supertypes: &[Type],
     facades: &Module<'_>,
+    scope: &[(kt_front::types::TypeParamId, String)],
 ) -> Result<Option<String>, String> {
     let interfaces: Vec<&Type> = supertypes
         .iter()
@@ -1579,7 +1735,7 @@ fn supertype_signature(
     }
     let mut text = format!("L{superclass};");
     for ty in interfaces {
-        text.push_str(&code::supertype_generic(ty)?);
+        text.push_str(&code::supertype_generic(ty, scope)?);
     }
     Ok(Some(text))
 }
@@ -1595,7 +1751,7 @@ fn anonymous_class<'a>(
     let symbol = &checked.symbol;
     let name = symbol.id.internal_name();
     let (interfaces, interface_metadata) = interface_supertypes(&symbol.supertypes, facades);
-    let signature = supertype_signature("java/lang/Object", &symbol.supertypes, facades)?;
+    let signature = supertype_signature("java/lang/Object", &symbol.supertypes, facades, &[])?;
     let mut fields = Fields::default();
     let mut captured_values = Vec::new();
     let mut field_nodes = Vec::new();
@@ -1692,6 +1848,7 @@ fn anonymous_class<'a>(
         module,
         0,
         true,
+        &[],
     );
     let outer = match &checked.enclosing {
         Some(enclosing) => {

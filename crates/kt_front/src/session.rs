@@ -60,6 +60,14 @@ struct Alias {
 type AliasKey = (String, String);
 
 /// The top-level functions and properties of a package, from the sources and the libraries.
+/// The state a check leaves for the next one: inferred types, the type parameters, and the ids of
+/// the declared type parameters.
+pub type InferredTypes = (
+    HashMap<usize, Type>,
+    Vec<TypeParamData>,
+    HashMap<(usize, usize), TypeParamId>,
+);
+
 #[derive(Default)]
 pub struct PackageScope<'a> {
     pub functions: HashMap<String, Vec<Rc<FunctionSymbol<'a>>>>,
@@ -71,6 +79,9 @@ pub struct Session<'a> {
     pub classpath: &'a Classpath,
     pub resolver: Resolver<'a>,
     params: RefCell<Vec<TypeParamData>>,
+    /// The type parameters of each declared list, by the list's address and the index in it, so
+    /// that a second check of the same declarations keeps their ids.
+    declared_params: RefCell<HashMap<(usize, usize), TypeParamId>>,
     classes: RefCell<HashMap<ClassId, Option<Rc<ClassSymbol<'a>>>>>,
     aliases: RefCell<HashMap<AliasKey, Option<Rc<Alias>>>>,
     packages: RefCell<HashMap<String, Rc<PackageScope<'a>>>>,
@@ -92,6 +103,7 @@ impl<'a> Session<'a> {
             classpath,
             resolver: Resolver::new(module, classpath),
             params: RefCell::new(Vec::new()),
+            declared_params: RefCell::new(HashMap::new()),
             classes: RefCell::new(HashMap::new()),
             aliases: RefCell::new(HashMap::new()),
             packages: RefCell::new(HashMap::new()),
@@ -150,15 +162,25 @@ impl<'a> Session<'a> {
     }
 
     /// Every type inferred so far, by declaration, with the type parameters they refer to.
-    pub fn inferred_types(&self) -> (HashMap<usize, Type>, Vec<TypeParamData>) {
-        (self.inferred.borrow().clone(), self.params.borrow().clone())
+    pub fn inferred_types(&self) -> InferredTypes {
+        (
+            self.inferred.borrow().clone(),
+            self.params.borrow().clone(),
+            self.declared_params.borrow().clone(),
+        )
     }
 
     /// Sets the types inferred by an earlier check, and the type parameters they refer to, which
     /// the symbols of this session take.
-    pub fn preset_inferred(&self, types: HashMap<usize, Type>, params: Vec<TypeParamData>) {
+    pub fn preset_inferred(
+        &self,
+        types: HashMap<usize, Type>,
+        params: Vec<TypeParamData>,
+        declared: HashMap<(usize, usize), TypeParamId>,
+    ) {
         *self.inferred.borrow_mut() = types;
         *self.params.borrow_mut() = params;
+        *self.declared_params.borrow_mut() = declared;
     }
 
     /// Allocates the type parameters of a local declaration in a context.
@@ -313,7 +335,7 @@ impl<'a> Session<'a> {
         context: &mut TypeContext,
     ) -> Result<Vec<TypeParamId>, String> {
         let mut ids = Vec::with_capacity(parameters.len());
-        for parameter in parameters {
+        for (index, parameter) in parameters.iter().enumerate() {
             let variance = if parameter.modifiers.has("in") {
                 Variance::In
             } else if parameter.modifiers.has("out") {
@@ -321,11 +343,20 @@ impl<'a> Session<'a> {
             } else {
                 Variance::Invariant
             };
-            let id = self.new_param(
-                &parameter.name,
-                variance,
-                parameter.modifiers.has("reified"),
-            );
+            let key = (parameters.as_ptr() as usize, index);
+            let known = self.declared_params.borrow().get(&key).copied();
+            let id = match known {
+                Some(id) => id,
+                None => {
+                    let id = self.new_param(
+                        &parameter.name,
+                        variance,
+                        parameter.modifiers.has("reified"),
+                    );
+                    self.declared_params.borrow_mut().insert(key, id);
+                    id
+                }
+            };
             context.params.push((parameter.name.clone(), id));
             ids.push(id);
         }
@@ -767,6 +798,8 @@ impl<'a> Session<'a> {
             is_value: false,
             is_fun_interface: false,
             type_params,
+            type_param_names: Vec::new(),
+            type_params_bounded: false,
             supertypes,
             companion: None,
             nested: Vec::new(),
@@ -864,6 +897,8 @@ impl<'a> Session<'a> {
                 .map(|ty| self.meta_type(ty, &scope))
                 .collect(),
             type_params,
+            type_param_names: Vec::new(),
+            type_params_bounded: false,
             companion: class.companion_object.as_ref().map(|name| id.nested(name)),
             nested: class.nested_classes.clone(),
             enum_entries: class.enum_entries.clone(),
@@ -1328,6 +1363,8 @@ impl<'a> Session<'a> {
             is_value: false,
             is_fun_interface: false,
             type_params,
+            type_param_names: Vec::new(),
+            type_params_bounded: false,
             supertypes,
             companion: None,
             nested,
@@ -1470,6 +1507,8 @@ impl<'a> Session<'a> {
             is_value: modifiers.has("value"),
             is_fun_interface: modifiers.has("fun"),
             type_params: type_params.clone(),
+            type_param_names: Vec::new(),
+            type_params_bounded: false,
             supertypes,
             companion: self.module.companion(id),
             nested: self
@@ -1646,6 +1685,15 @@ impl<'a> Session<'a> {
             is_value: skeleton.is_value,
             is_fun_interface: skeleton.is_fun_interface,
             type_params,
+            type_param_names: declaration
+                .type_parameters
+                .iter()
+                .map(|p| p.name.clone())
+                .collect(),
+            type_params_bounded: declaration
+                .type_parameters
+                .iter()
+                .any(|p| p.bound.is_some()),
             supertypes: skeleton.supertypes.clone(),
             companion: skeleton.companion.clone(),
             nested: skeleton.nested.clone(),

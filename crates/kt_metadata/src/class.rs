@@ -1,7 +1,8 @@
 use crate::bit_encoding::encode_bytes;
 use crate::package::{
     DECLARES_DEFAULT_VALUE, DEFAULT_FLAGS, FIELD_ARGUMENT_TYPE, FIELD_TYPE_ARGUMENT,
-    FunctionSignature, ValueParameter, return_type_message, value_type_message,
+    FIELD_TYPE_PARAMETER_ID, FIELD_TYPE_PARAMETER_NAME, FunctionSignature, ValueParameter,
+    return_type_message, type_parameter_message, value_type_message,
 };
 use crate::proto::Message;
 use crate::string_table::StringTable;
@@ -10,6 +11,7 @@ use crate::string_table::StringTable;
 
 const FIELD_CLASS_FLAGS: u32 = 1;
 const FIELD_CLASS_FQ_NAME: u32 = 3;
+const FIELD_CLASS_TYPE_PARAMETER: u32 = 5;
 const FIELD_CLASS_COMPANION_OBJECT_NAME: u32 = 4;
 const FIELD_CLASS_SUPERTYPE: u32 = 6;
 const FIELD_CLASS_NESTED_CLASS_NAME: u32 = 7;
@@ -28,6 +30,7 @@ const FIELD_MODULE_NAME: u32 = 101;
 const FIELD_METHOD_SIGNATURE_NAME: u32 = 1;
 const FIELD_METHOD_SIGNATURE_DESC: u32 = 2;
 const FIELD_FUNCTION_NAME: u32 = 2;
+const FIELD_FUNCTION_JVM_SIGNATURE: u32 = 100;
 const FIELD_FUNCTION_RETURN_TYPE: u32 = 3;
 const FIELD_FUNCTION_VALUE_PARAMETER: u32 = 6;
 const FIELD_FUNCTION_FLAGS: u32 = 9;
@@ -36,6 +39,7 @@ const FIELD_PROPERTY_NAME: u32 = 2;
 const FIELD_PROPERTY_RETURN_TYPE: u32 = 3;
 const FIELD_PROPERTY_SIGNATURE: u32 = 100;
 const FIELD_PROPERTY_FLAGS: u32 = 11;
+const FIELD_PROPERTY_GETTER_FLAGS: u32 = 7;
 const FIELD_PROPERTY_SIGNATURE_FIELD: u32 = 1;
 const FIELD_PROPERTY_SIGNATURE_GETTER: u32 = 3;
 const FIELD_TYPE_CLASS_NAME: u32 = 6;
@@ -85,6 +89,16 @@ pub struct ConstructorSignature {
 /// A property with a backing field and a getter, as the metadata describes it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PropertySignature {
+    /// Whether the property has a backing field, which its JVM signature names.
+    pub has_field: bool,
+    /// The getter's flags when the getter is written (not the default), such as `70` for a public
+    /// getter that is not the default; 0 for the default getter.
+    pub getter_flags: i32,
+    /// The name of the type parameter that the property's type is, when it is one.
+    pub type_parameter: Option<crate::package::TypeParamRef>,
+    /// The JVM descriptor of the field, when it is not the one the type gives (a type parameter's
+    /// erasure, `Ljava/lang/Object;`).
+    pub field_descriptor: Option<String>,
     /// The flags of the property, when they are not the public default (`518`): a private property
     /// has `514`, and 0 means the default.
     pub flags: i32,
@@ -118,6 +132,7 @@ pub fn encode_class(
     module_name: Option<&str>,
     jvm_class_flags: i32,
     local: bool,
+    type_parameters: &[String],
 ) -> (Vec<String>, Vec<String>) {
     let mut strings = StringTable::default();
     let mut class = Message::new();
@@ -125,6 +140,12 @@ pub fn encode_class(
         class.int32(FIELD_CLASS_FLAGS, class_flags);
     }
     class.int32(FIELD_CLASS_FQ_NAME, strings.class_name_index(internal_name));
+    for (id, name) in type_parameters.iter().enumerate() {
+        let mut parameter = Message::new();
+        parameter.int32(FIELD_TYPE_PARAMETER_ID, id as i32);
+        parameter.int32(FIELD_TYPE_PARAMETER_NAME, strings.string_index(name));
+        class.message(FIELD_CLASS_TYPE_PARAMETER, parameter);
+    }
     // A class with interfaces and no superclass has no `Any` supertype: kotlinc lists the interfaces.
     if superclass != "kotlin/Any" || interfaces.is_empty() {
         let mut supertype = Message::new();
@@ -170,22 +191,50 @@ pub fn encode_class(
     for property in properties {
         let mut message = Message::new();
         message.int32(FIELD_PROPERTY_NAME, strings.string_index(&property.name));
-        message.message(
-            FIELD_PROPERTY_RETURN_TYPE,
-            type_message(&mut strings, property.nullable, &property.class_name),
-        );
+        let return_type = match &property.type_parameter {
+            Some(reference) => {
+                let mut ty = Message::new();
+                if property.nullable {
+                    ty.int32(FIELD_TYPE_NULLABLE, 1);
+                }
+                type_parameter_message(&mut ty, &mut strings, reference);
+                ty
+            }
+            None => type_message(&mut strings, property.nullable, &property.class_name),
+        };
+        message.message(FIELD_PROPERTY_RETURN_TYPE, return_type);
+        if property.getter_flags != 0 {
+            message.int32(FIELD_PROPERTY_GETTER_FLAGS, property.getter_flags);
+        }
         if property.flags != 0 {
             message.int32(FIELD_PROPERTY_FLAGS, property.flags);
         }
-        let mut jvm = Message::new();
-        jvm.message(FIELD_PROPERTY_SIGNATURE_FIELD, Message::new());
+        // The getter's names are numbered before the field's, as kotlinc numbers them.
         // A private property has no getter, which its metadata does not name.
-        if !property.getter_name.is_empty() {
-            let getter = method_signature(
+        let getter = (!property.getter_name.is_empty()).then(|| {
+            method_signature(
                 &mut strings,
                 &property.getter_name,
                 &property.getter_descriptor,
-            );
+            )
+        });
+        // The field's name is the property's, which kotlinc leaves out.
+        let field = match &property.field_descriptor {
+            Some(descriptor) => {
+                let mut field = Message::new();
+                field.int32(
+                    FIELD_METHOD_SIGNATURE_DESC,
+                    strings.string_index(descriptor),
+                );
+                field
+            }
+            None => Message::new(),
+        };
+        let mut jvm = Message::new();
+        if property.has_field {
+            jvm.message(FIELD_PROPERTY_SIGNATURE_FIELD, field);
+        }
+        if let Some(getter) = getter {
             jvm.message(FIELD_PROPERTY_SIGNATURE_GETTER, getter);
         }
         message.message(FIELD_PROPERTY_SIGNATURE, jvm);
@@ -206,6 +255,14 @@ pub fn encode_class(
         }
         if function.flags != DEFAULT_FLAGS {
             message.int32(FIELD_FUNCTION_FLAGS, function.flags);
+        }
+        if let Some(descriptor) = &function.jvm_descriptor {
+            let mut signature = Message::new();
+            signature.int32(
+                FIELD_METHOD_SIGNATURE_DESC,
+                strings.string_index(descriptor),
+            );
+            message.message(FIELD_FUNCTION_JVM_SIGNATURE, signature);
         }
         function_messages.push(message);
     }

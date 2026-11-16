@@ -67,7 +67,7 @@ pub fn class<'a>(
             access: op::ACC_PRIVATE | op::ACC_STATIC | op::ACC_FINAL,
             name: property.symbol.name.clone(),
             descriptor: descriptor.clone(),
-            signature: generic_property_signature(&property.symbol.ty)?,
+            signature: generic_property_signature(&property.symbol.ty, &[])?,
             constant: None,
             visible_annotations: Vec::new(),
             invisible_annotations: nullability(&property.symbol.ty)
@@ -173,7 +173,7 @@ fn property_getter<'a>(
         access: op::ACC_PUBLIC | op::ACC_STATIC | op::ACC_FINAL,
         name: code::getter_name(&property.symbol.name),
         descriptor: format!("(){descriptor}"),
-        signature: generic_property_signature(&property.symbol.ty)
+        signature: generic_property_signature(&property.symbol.ty, &[])
             .ok()
             .flatten()
             .map(|s| format!("(){s}")),
@@ -191,10 +191,16 @@ fn property_getter<'a>(
 
 /// The `Signature` of a property's type when the type has type arguments, such as
 /// `Ljava/util/List<Ljava/lang/String;>;`.
-fn generic_property_signature(ty: &kt_front::types::Type) -> Result<Option<String>, String> {
+fn generic_property_signature(
+    ty: &kt_front::types::Type,
+    scope: &[(kt_front::types::TypeParamId, String)],
+) -> Result<Option<String>, String> {
     match ty {
         kt_front::types::Type::Class { args, .. } if !args.is_empty() => {
-            code::supertype_generic(ty).map(Some)
+            code::supertype_generic(ty, scope).map(Some)
+        }
+        _ if code::scoped_type_parameter(ty, scope).is_some() => {
+            code::generic_descriptor(ty, scope).map(Some)
         }
         _ => Ok(None),
     }
@@ -776,8 +782,12 @@ pub fn default_impls_forwarder<'a>(
 fn generic_signature<'a>(
     symbol: &FunctionSymbol<'a>,
     names: &[String],
+    scope: &[(kt_front::types::TypeParamId, String)],
 ) -> Result<Option<String>, String> {
-    let generic = |ty: &kt_front::types::Type| matches!(ty, kt_front::types::Type::Class { args, .. } if !args.is_empty());
+    let generic = |ty: &kt_front::types::Type| {
+        matches!(ty, kt_front::types::Type::Class { args, .. } if !args.is_empty())
+            || code::scoped_type_parameter(ty, scope).is_some()
+    };
     // A `vararg` is written as its plain array descriptor, without type arguments.
     let generic_parameter = |value: &kt_front::symbols::ValueParam| {
         value.vararg_element.is_none() && generic(&value.ty)
@@ -799,45 +809,54 @@ fn generic_signature<'a>(
     }
     text.push('(');
     if let Some(receiver) = &symbol.receiver {
-        text.push_str(&generic_type(symbol, names, receiver, true)?);
+        text.push_str(&generic_type(scope, receiver, true)?);
     }
     for value in &symbol.params {
         text.push_str(&if value.vararg_element.is_some() {
             code::parameter_descriptor(value)?
         } else {
-            generic_type(symbol, names, &value.ty, true)?
+            generic_type(scope, &value.ty, true)?
         });
     }
     text.push(')');
-    text.push_str(&generic_type(symbol, names, &symbol.return_type, false)?);
+    text.push_str(&generic_type(scope, &symbol.return_type, false)?);
     Ok(Some(text))
 }
 
 /// A type in a `Signature`: a type parameter of the function is `T<name>;`, else its generic form.
-fn generic_type<'a>(
-    symbol: &FunctionSymbol<'a>,
-    names: &[String],
+fn generic_type(
+    scope: &[(kt_front::types::TypeParamId, String)],
     ty: &kt_front::types::Type,
     parameter: bool,
 ) -> Result<String, String> {
-    match type_parameter_name(symbol, names, ty) {
-        Some(name) => Ok(format!("T{name};")),
-        None if parameter => code::parameter_generic_descriptor(ty),
-        None => code::generic_descriptor(ty),
+    if parameter {
+        code::parameter_generic_descriptor(ty, scope)
+    } else {
+        code::generic_descriptor(ty, scope)
     }
 }
 
-/// The declared name of a type parameter of the function that a type is, if it is one.
-fn type_parameter_name<'a>(
-    symbol: &FunctionSymbol<'a>,
-    names: &[String],
+/// Whether a function's parameters or return type are type parameters, whose erasure the metadata
+/// writes as the JVM method descriptor.
+fn erases_type_parameter(
+    symbol: &FunctionSymbol<'_>,
+    scope: &[(kt_front::types::TypeParamId, String)],
+) -> bool {
+    code::scoped_type_parameter(&symbol.return_type, scope).is_some()
+        || symbol
+            .params
+            .iter()
+            .any(|value| code::scoped_type_parameter(&value.ty, scope).is_some())
+}
+
+/// The reference that the metadata makes to a type parameter: a parameter of the class by its
+/// index, or a parameter of the function by its name.
+fn type_parameter_name(
+    class_scope: &[(kt_front::types::TypeParamId, String)],
+    scope: &[(kt_front::types::TypeParamId, String)],
     ty: &kt_front::types::Type,
-) -> Option<String> {
-    let kt_front::types::Type::Param { id, .. } = ty else {
-        return None;
-    };
-    let index = symbol.type_params.iter().position(|param| param == id)?;
-    names.get(index).cloned()
+) -> Option<kt_metadata::TypeParamRef> {
+    code::type_parameter_reference(class_scope, scope, ty)
 }
 
 /// The names of the type parameters of a function, which must be unbounded: a bound is not
@@ -881,6 +900,14 @@ pub fn lower_function<'a>(
 ) -> Result<(MethodNode, Vec<MethodNode>, FunctionSignature), String> {
     let symbol = &function.symbol;
     let names = type_parameter_names(symbol)?;
+    let mut scope = fields.type_params.clone();
+    scope.extend(
+        symbol
+            .type_params
+            .iter()
+            .copied()
+            .zip(names.iter().cloned()),
+    );
 
     let descriptor = code::function_descriptor(symbol)?;
     // A `@JvmStatic` member of a class is a static method of it, without a receiver.
@@ -1078,7 +1105,7 @@ pub fn lower_function<'a>(
             },
         name: symbol.name.clone(),
         descriptor,
-        signature: generic_signature(symbol, &names)?,
+        signature: generic_signature(symbol, &names, &scope)?,
         exceptions: Vec::new(),
         visible_annotations: Vec::new(),
         invisible_annotations: return_annotations,
@@ -1127,7 +1154,7 @@ pub fn lower_function<'a>(
                         None => code::metadata_class(&value.ty)?,
                     },
                     nullable: code::is_nullable(&value.ty),
-                    type_parameter: type_parameter_name(symbol, &names, &value.ty),
+                    type_parameter: type_parameter_name(&fields.type_params, &scope, &value.ty),
                     arguments: match &value.vararg_element {
                         Some(element) => vec![code::metadata_class(element)?],
                         None => code::type_arguments(&value.ty)?,
@@ -1144,9 +1171,14 @@ pub fn lower_function<'a>(
         return_type: code::metadata_class(&symbol.return_type)?,
         return_arguments: code::type_arguments(&symbol.return_type)?,
         return_nullable: code::is_nullable(&symbol.return_type),
-        return_type_parameter: type_parameter_name(symbol, &names, &symbol.return_type),
+        return_type_parameter: type_parameter_name(
+            &fields.type_params,
+            &scope,
+            &symbol.return_type,
+        ),
         return_alias: function.return_alias.clone(),
-        jvm_descriptor: (has_vararg || !names.is_empty()).then_some(jvm_descriptor),
+        jvm_descriptor: (has_vararg || !names.is_empty() || erases_type_parameter(symbol, &scope))
+            .then_some(jvm_descriptor),
         version_requirement: symbol.flags.inline
             && symbol.params.iter().any(|value| {
                 value.vararg_element.is_none() && crate::lambda::is_function_type(&value.ty)

@@ -10,7 +10,7 @@ use kt_asm::tree::{CodeNode, Insn, LocalVariableNode, TryCatchNode};
 use kt_front::fir::{Argument, Capture, Expr, Lambda, LocalId, Statement};
 use kt_front::names::ClassId;
 use kt_front::symbols::{FunctionSymbol, Origin, Owner, ValueParam};
-use kt_front::types::{Type, TypeArg, Variance};
+use kt_front::types::{Type, TypeArg, TypeParamId, Variance};
 
 use crate::module::Module;
 
@@ -31,7 +31,12 @@ pub struct Fields {
     pub captured: HashMap<LocalId, (String, String)>,
     pub outer: Option<(String, String, String)>,
     pub receivers: HashMap<u32, (String, String)>,
+    /// The type parameters of the class whose member this is, with their names.
+    pub type_params: TypeScope,
 }
+
+/// The type parameters that a `Signature` names: each id with its declared name.
+pub type TypeScope = Vec<(TypeParamId, String)>;
 
 /// The instructions of a method under construction.
 #[derive(Default)]
@@ -1173,6 +1178,36 @@ fn constant<'a>(code: &mut Code<'a>, value: &kt_front::fir::Constant) -> Result<
             code.op(op::ACONST_NULL);
             Ok("Ljava/lang/Object;".to_owned())
         }
+        C::Long(number) => {
+            match number {
+                0 => code.op(op::LCONST_0),
+                1 => code.op(op::LCONST_1),
+                _ => code.insn(Insn::Ldc(Constant::Long(*number))),
+            }
+            Ok("J".to_owned())
+        }
+        C::Double(number) => {
+            if *number == 0.0 && number.is_sign_positive() {
+                code.op(op::DCONST_0);
+            } else if *number == 1.0 {
+                code.op(op::DCONST_1);
+            } else {
+                code.insn(Insn::Ldc(Constant::Double(*number)));
+            }
+            Ok("D".to_owned())
+        }
+        C::Float(number) => {
+            if *number == 0.0 && number.is_sign_positive() {
+                code.op(op::FCONST_0);
+            } else if *number == 1.0 {
+                code.op(op::FCONST_1);
+            } else if *number == 2.0 {
+                code.op(op::FCONST_2);
+            } else {
+                code.insn(Insn::Ldc(Constant::Float(*number)));
+            }
+            Ok("F".to_owned())
+        }
         other => Err(format!("unsupported constant {other:?}")),
     }
 }
@@ -1448,8 +1483,14 @@ fn get_property<'a>(
             symbol.name
         )
     })?;
-    let inside =
-        matches!(receiver, Expr::This { .. }) && code.this_class.as_deref() == Some(owner.as_str());
+    // A property with a getter and no backing field is read through its getter.
+    let has_field = symbol.constructor_parameter.is_some()
+        || !symbol.declaration.is_some_and(|declaration| {
+            declaration.getter.is_some() && declaration.initializer.is_none()
+        });
+    let inside = has_field
+        && matches!(receiver, Expr::This { .. })
+        && code.this_class.as_deref() == Some(owner.as_str());
     if inside {
         load_this(code, class)?;
         code.insn(Insn::Field(
@@ -2114,7 +2155,10 @@ fn println<'a>(
     } else {
         pushed
     };
-    if is_primitive_int(&pushed) || (is_control_flow(value) && width_one(&pushed)) {
+    if is_primitive_int(&pushed)
+        || matches!(pushed.as_str(), "J" | "D")
+        || (is_control_flow(value) && width_one(&pushed))
+    {
         let temporary = code.temporary(&pushed);
         code.store(&pushed, temporary);
         if is_control_flow(value) {
@@ -3413,22 +3457,59 @@ fn counted_loop<'a>(
 /// The generic form of a class type, as a `Signature` attribute writes it: its descriptor with the
 /// type arguments in angle brackets, such as `Ljava/util/List<Ljava/lang/String;>;`. Only invariant
 /// type arguments are lowered yet. A return type or a supertype has no wildcards.
-pub fn generic_descriptor(ty: &Type) -> Result<String, String> {
-    generic_text(ty, false)
+pub fn generic_descriptor(ty: &Type, scope: &[(TypeParamId, String)]) -> Result<String, String> {
+    generic_text(ty, false, scope)
 }
 
 /// The generic form of a parameter's type: as `generic_descriptor`, with the input type arguments of
 /// a function type as `-` (`? super`), except for `Any`, which kotlinc leaves plain.
-pub fn parameter_generic_descriptor(ty: &Type) -> Result<String, String> {
-    generic_text(ty, true)
+pub fn parameter_generic_descriptor(
+    ty: &Type,
+    scope: &[(TypeParamId, String)],
+) -> Result<String, String> {
+    generic_text(ty, true, scope)
 }
 
-fn generic_text(ty: &Type, wildcards: bool) -> Result<String, String> {
+/// The metadata reference to a type parameter: a parameter of the class (in `class_scope`) by its
+/// index, or any other parameter of the scope by its name.
+pub fn type_parameter_reference(
+    class_scope: &[(TypeParamId, String)],
+    scope: &[(TypeParamId, String)],
+    ty: &Type,
+) -> Option<kt_metadata::TypeParamRef> {
+    let Type::Param { id, .. } = ty else {
+        return None;
+    };
+    if let Some(index) = class_scope.iter().position(|(param, _)| param == id) {
+        return Some(kt_metadata::TypeParamRef::Class(index as i32));
+    }
+    scoped_type_parameter(ty, scope).map(kt_metadata::TypeParamRef::Name)
+}
+
+/// The name of a type parameter in the scope, as the `Signature` of a use of it writes it.
+pub fn scoped_type_parameter(ty: &Type, scope: &[(TypeParamId, String)]) -> Option<String> {
+    match ty {
+        Type::Param { id, .. } => scope
+            .iter()
+            .find(|(param, _)| param == id)
+            .map(|(_, name)| name.clone()),
+        _ => None,
+    }
+}
+
+fn generic_text(
+    ty: &Type,
+    wildcards: bool,
+    scope: &[(TypeParamId, String)],
+) -> Result<String, String> {
+    if let Some(name) = scoped_type_parameter(ty, scope) {
+        return Ok(format!("T{name};"));
+    }
     match ty {
         Type::Class { id, args, .. } if id.internal_name() == "kotlin/Array" => {
             match args.first() {
                 Some(TypeArg::Type(Variance::Invariant, element)) => {
-                    Ok(format!("[{}", generic_argument(element, wildcards)?))
+                    Ok(format!("[{}", generic_argument(element, wildcards, scope)?))
                 }
                 _ => Ok(format!("[{OBJECT_DESCRIPTOR}")),
             }
@@ -3445,7 +3526,7 @@ fn generic_text(ty: &Type, wildcards: bool) -> Result<String, String> {
                         if wildcards && function && index + 1 < args.len() && !any {
                             text.push('-');
                         }
-                        text.push_str(&generic_argument(argument, wildcards)?)
+                        text.push_str(&generic_argument(argument, wildcards, scope)?)
                     }
                     _ => return Err(format!("type argument {argument:?} is not lowered yet")),
                 }
@@ -3458,11 +3539,15 @@ fn generic_text(ty: &Type, wildcards: bool) -> Result<String, String> {
 }
 
 /// A type argument in a `Signature`: a primitive is its wrapper class, and `Unit` is the object.
-fn generic_argument(ty: &Type, wildcards: bool) -> Result<String, String> {
+fn generic_argument(
+    ty: &Type,
+    wildcards: bool,
+    scope: &[(TypeParamId, String)],
+) -> Result<String, String> {
     match ty {
         Type::Class { id, .. } if id.internal_name() == "kotlin/Unit" => Ok(UNIT_OBJECT.to_owned()),
         other => {
-            let descriptor = generic_text(other, wildcards)?;
+            let descriptor = generic_text(other, wildcards, scope)?;
             Ok(crate::lambda::boxed(&descriptor))
         }
     }
@@ -3470,14 +3555,14 @@ fn generic_argument(ty: &Type, wildcards: bool) -> Result<String, String> {
 
 /// A supertype in a `Signature` attribute: its generic form with invariant type arguments, which
 /// are boxed, and no contravariance (a function type's inputs are not `-` as in a parameter).
-pub fn supertype_generic(ty: &Type) -> Result<String, String> {
+pub fn supertype_generic(ty: &Type, scope: &[(TypeParamId, String)]) -> Result<String, String> {
     match ty {
         Type::Class { id, args, .. } if !args.is_empty() => {
             let mut text = format!("L{}<", jvm_name(&id.internal_name()));
             for argument in args {
                 match argument {
                     TypeArg::Type(Variance::Invariant, argument) => {
-                        text.push_str(&generic_argument(argument, false)?)
+                        text.push_str(&generic_argument(argument, false, scope)?)
                     }
                     other => return Err(format!("type argument {other:?} is not lowered yet")),
                 }

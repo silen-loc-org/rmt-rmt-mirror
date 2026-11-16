@@ -130,6 +130,8 @@ pub struct Checker<'s, 'a> {
     pub properties: Vec<CheckedProperty<'a>>,
     /// The initializer that the last property check left, for the file's properties.
     pub last_initializer: Option<Expr<'a>>,
+    /// The expression of the last property's getter, when it is written as `get() = expr`.
+    pub last_getter: Option<Expr<'a>>,
     /// The function whose body is being checked, and how many anonymous objects each function has
     /// declared, which number their classes.
     pub enclosing: Option<Rc<FunctionSymbol<'a>>>,
@@ -191,6 +193,8 @@ pub struct CheckedProperty<'a> {
     pub symbol: Rc<PropertySymbol<'a>>,
     pub line: u32,
     pub initializer: Option<Expr<'a>>,
+    /// The expression of a getter written as `get() = expr`, which the getter returns.
+    pub getter: Option<Expr<'a>>,
 }
 
 /// Checks every body of the module.
@@ -203,8 +207,8 @@ pub fn check_inferred<'a>(
     let first = Session::new(module, classpath);
     check_module(&first)?;
     let session = Session::new(module, classpath);
-    let (types, params) = first.inferred_types();
-    session.preset_inferred(types, params);
+    let (types, params, declared) = first.inferred_types();
+    session.preset_inferred(types, params, declared);
     check_module(&session)
 }
 
@@ -260,6 +264,7 @@ impl<'s, 'a> Checker<'s, 'a> {
             classes: Vec::new(),
             properties: Vec::new(),
             last_initializer: None,
+            last_getter: None,
             enclosing: None,
             anonymous_count: HashMap::new(),
             context,
@@ -407,10 +412,12 @@ impl<'s, 'a> Checker<'s, 'a> {
                         bodies += 1;
                         self.check_property(&symbol)?;
                         let initializer = self.last_initializer.take();
+                        let getter = self.last_getter.take();
                         self.properties.push(CheckedProperty {
                             symbol,
                             line: property.line,
                             initializer,
+                            getter,
                         });
                     }
                 }
@@ -596,10 +603,12 @@ impl<'s, 'a> Checker<'s, 'a> {
                             self.with_constructor_parameters(&class, declaration, |checker| {
                                 checker.check_property(&symbol)?;
                                 let initializer = checker.last_initializer.take();
+                                let getter = checker.last_getter.take();
                                 property_initializers.push(CheckedProperty {
                                     symbol,
                                     line,
                                     initializer,
+                                    getter,
                                 });
                                 Ok(())
                             })?;
@@ -831,6 +840,8 @@ impl<'s, 'a> Checker<'s, 'a> {
             is_value: false,
             is_fun_interface: false,
             type_params: Vec::new(),
+            type_param_names: Vec::new(),
+            type_params_bounded: false,
             supertypes: if supertypes.is_empty() {
                 vec![Type::any()]
             } else {
@@ -1081,6 +1092,7 @@ impl<'s, 'a> Checker<'s, 'a> {
         let expected = declared.then(|| symbol.ty.clone());
         let mut ty = symbol.ty.clone();
         self.last_initializer = None;
+        self.last_getter = None;
         self.scopes.push(LocalScope::default());
         if let Some(value) = &declaration.initializer {
             self.targets.push(ReturnTarget {
@@ -1109,6 +1121,8 @@ impl<'s, 'a> Checker<'s, 'a> {
             .flatten()
         {
             if let Some(body) = &accessor.body {
+                // An accessor sees the property, not the constructor parameters around it.
+                let outer_scopes = std::mem::take(&mut self.scopes);
                 self.scopes.push(LocalScope::default());
                 if let Some(parameter) = &accessor.parameter {
                     self.declare_local(
@@ -1159,13 +1173,16 @@ impl<'s, 'a> Checker<'s, 'a> {
                         if getter && !declared && declaration.initializer.is_none() {
                             ty = checked.ty();
                         }
+                        if getter {
+                            self.last_getter = Some(checked);
+                        }
                     }
                     FunctionBody::Block(block) => {
                         self.block(block, None, true)?;
                     }
                 }
                 self.targets.pop();
-                self.scopes.pop();
+                self.scopes = outer_scopes;
             }
         }
         self.scopes.pop();

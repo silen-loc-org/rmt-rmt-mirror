@@ -53,10 +53,36 @@ const INLINE_VERSION_REQUIREMENT: i32 = 6425;
 const INLINE_VERSION_KIND: i32 = 1;
 const FIELD_FUNCTION_TYPE_PARAMETER: u32 = 4;
 const FIELD_FUNCTION_JVM_SIGNATURE: u32 = 100;
-const FIELD_TYPE_PARAMETER_ID: u32 = 1;
-const FIELD_TYPE_PARAMETER_NAME: u32 = 2;
+pub(crate) const FIELD_TYPE_PARAMETER_ID: u32 = 1;
+pub(crate) const FIELD_TYPE_PARAMETER_NAME: u32 = 2;
 /// The name of the type parameter a `Type` refers to.
-const FIELD_TYPE_PARAMETER_NAME_REFERENCE: u32 = 9;
+pub(crate) const FIELD_TYPE_PARAMETER_NAME_REFERENCE: u32 = 9;
+/// The `Type` field of a type parameter of the class (its index), as opposed to a parameter of the
+/// function, which is referred to by name.
+const FIELD_TYPE_PARAMETER: u32 = 7;
+
+/// A type parameter that a type is: a parameter of the function, by its name, or a parameter of the
+/// class, by its index in the class's type parameters.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TypeParamRef {
+    Name(String),
+    Class(i32),
+}
+
+/// Writes a type parameter reference into a `Type` message.
+pub(crate) fn type_parameter_message(
+    message: &mut Message,
+    strings: &mut StringTable,
+    reference: &TypeParamRef,
+) {
+    match reference {
+        TypeParamRef::Name(name) => message.int32(
+            FIELD_TYPE_PARAMETER_NAME_REFERENCE,
+            strings.string_index(name),
+        ),
+        TypeParamRef::Class(index) => message.int32(FIELD_TYPE_PARAMETER, *index),
+    }
+}
 const FIELD_JVM_METHOD_SIGNATURE_DESC: u32 = 2;
 const FIELD_VALUE_PARAMETER_FLAGS: u32 = 1;
 
@@ -92,7 +118,7 @@ pub struct FunctionSignature {
     /// `List<String>`.
     pub return_arguments: Vec<String>,
     /// The type parameter that the return type is, if it is one.
-    pub return_type_parameter: Option<String>,
+    pub return_type_parameter: Option<TypeParamRef>,
     /// The typealias that the return type is written as, if any.
     pub return_alias: Option<String>,
     /// The JVM descriptor of a generic function, which the metadata states because it cannot be
@@ -113,7 +139,7 @@ pub struct ValueParameter {
     pub class_name: String,
     pub nullable: bool,
     /// The type parameter that the parameter's type is, if it is one.
-    pub type_parameter: Option<String>,
+    pub type_parameter: Option<TypeParamRef>,
     /// The JVM internal names of the type arguments of the parameter's type, such as `kotlin/Unit`
     /// in `() -> Unit`.
     pub arguments: Vec<String>,
@@ -162,10 +188,7 @@ pub(crate) fn return_type_message(
     let mut return_type = Message::new();
     match &function.return_type_parameter {
         Some(parameter) => {
-            return_type.int32(
-                FIELD_TYPE_PARAMETER_NAME_REFERENCE,
-                strings.string_index(parameter),
-            );
+            type_parameter_message(&mut return_type, strings, parameter);
         }
         None => {
             if function.return_nullable {
@@ -195,10 +218,9 @@ pub(crate) fn return_type_message(
 pub(crate) fn value_type_message(strings: &mut StringTable, parameter: &ValueParameter) -> Message {
     let mut parameter_type = Message::new();
     match &parameter.type_parameter {
-        Some(type_parameter) => parameter_type.int32(
-            FIELD_TYPE_PARAMETER_NAME_REFERENCE,
-            strings.string_index(type_parameter),
-        ),
+        Some(type_parameter) => {
+            type_parameter_message(&mut parameter_type, strings, type_parameter)
+        }
         None => {
             if parameter.nullable {
                 parameter_type.int32(FIELD_TYPE_NULLABLE, 1);
