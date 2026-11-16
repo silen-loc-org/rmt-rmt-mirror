@@ -1,0 +1,373 @@
+//! The tree model: a class as nodes (`ClassNode`, `FieldNode`, `MethodNode`) whose code is a list of
+//! instructions over label ids. Code generation and the bytecode passes work on this model, and
+//! `ClassNode::to_bytes` replays it into the `ClassWriter`, which then computes frames and maxs.
+//!
+//! ASM: org/objectweb/asm/tree/ClassNode.java, MethodNode.java and the instruction nodes (ASM 9.6),
+//! reduced to what the writer needs. The replay order is the order in which kotlinc visits a class;
+//! the constant pool follows it.
+
+use crate::annotation::AnnotationValue;
+use crate::class::ClassWriter;
+use crate::method::{LocalVariable, MethodWriter};
+use crate::symbols::{Constant, Handle};
+
+/// One annotation: its descriptor and its element values.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AnnotationNode {
+    pub descriptor: String,
+    pub values: Vec<(String, AnnotationValue)>,
+}
+
+/// An entry of `InnerClasses`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct InnerClassNode {
+    pub name: String,
+    pub outer: Option<String>,
+    pub inner: Option<String>,
+    pub access: i32,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct FieldNode {
+    pub access: i32,
+    pub name: String,
+    pub descriptor: String,
+    pub signature: Option<String>,
+    pub constant: Option<Constant>,
+    pub visible_annotations: Vec<AnnotationNode>,
+    pub invisible_annotations: Vec<AnnotationNode>,
+}
+
+/// One instruction. Operands that name a label hold the label's id in the method's code.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Insn {
+    /// The position of a label; the instructions after it start at that label.
+    Label(usize),
+    /// An instruction without operand.
+    Op(i32),
+    /// An instruction with an int operand: `bipush`, `sipush`, `newarray`.
+    IntOp(i32, i32),
+    /// A local variable instruction: its opcode and slot (`ret` is not used).
+    Var(i32, i32),
+    /// `iinc`: slot and increment.
+    Iinc(i32, i32),
+    /// `new`, `anewarray`, `checkcast`, `instanceof`: the class or array descriptor.
+    Type(i32, String),
+    /// A field instruction: opcode, owner, name, descriptor.
+    Field(i32, String, String, String),
+    /// A method instruction: opcode, owner, name, descriptor, whether the owner is an interface.
+    Method(i32, String, String, String, bool),
+    InvokeDynamic(String, String, Handle, Vec<Constant>),
+    /// A jump: opcode and target label.
+    Jump(i32, usize),
+    Ldc(Constant),
+    TableSwitch {
+        min: i32,
+        max: i32,
+        default: usize,
+        labels: Vec<usize>,
+    },
+    LookupSwitch {
+        default: usize,
+        keys: Vec<i32>,
+        labels: Vec<usize>,
+    },
+    MultiANewArray(String, i32),
+}
+
+/// An exception handler over a range of labels.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TryCatchNode {
+    pub start: usize,
+    pub end: usize,
+    pub handler: usize,
+    pub catch_type: Option<String>,
+}
+
+/// A local variable's scope and slot.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LocalVariableNode {
+    pub name: String,
+    pub descriptor: String,
+    pub signature: Option<String>,
+    pub start: usize,
+    pub end: usize,
+    pub index: i32,
+}
+
+/// The code of a method: labels `0..label_count`, the instructions, and the debug tables.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct CodeNode {
+    pub label_count: usize,
+    pub insns: Vec<Insn>,
+    pub handlers: Vec<TryCatchNode>,
+    /// The line number that starts at a label.
+    pub lines: Vec<(usize, u32)>,
+    pub locals: Vec<LocalVariableNode>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct MethodNode {
+    pub access: i32,
+    pub name: String,
+    pub descriptor: String,
+    pub signature: Option<String>,
+    pub exceptions: Vec<String>,
+    pub visible_annotations: Vec<AnnotationNode>,
+    pub invisible_annotations: Vec<AnnotationNode>,
+    pub visible_parameter_annotations: Vec<Vec<AnnotationNode>>,
+    pub invisible_parameter_annotations: Vec<Vec<AnnotationNode>>,
+    pub code: Option<CodeNode>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ClassNode {
+    pub version: i32,
+    pub access: i32,
+    pub name: String,
+    pub signature: Option<String>,
+    pub super_name: Option<String>,
+    pub interfaces: Vec<String>,
+    pub source_file: Option<String>,
+    pub source_debug: Option<String>,
+    /// The enclosing class and, for a local or anonymous class, its enclosing method.
+    pub outer: Option<(String, Option<(String, String)>)>,
+    pub inner_classes: Vec<InnerClassNode>,
+    pub visible_annotations: Vec<AnnotationNode>,
+    pub invisible_annotations: Vec<AnnotationNode>,
+    pub fields: Vec<FieldNode>,
+    pub methods: Vec<MethodNode>,
+}
+
+const METADATA: &str = "Lkotlin/Metadata;";
+const SMAP: &str = "Lkotlin/jvm/internal/SourceDebugExtension;";
+
+impl ClassNode {
+    /// Replays the class into a `ClassWriter` and returns the class file.
+    ///
+    /// The order of the visits is kotlinc's: methods, then fields, then the class annotations in
+    /// three groups (other annotations, `kotlin.Metadata`, and the source debug annotation after the
+    /// source file), with the enclosing class and the inner classes between them.
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut writer = ClassWriter::new();
+        let interfaces: Vec<&str> = self.interfaces.iter().map(String::as_str).collect();
+        writer.visit(
+            self.version,
+            self.access,
+            &self.name,
+            self.signature.as_deref(),
+            self.super_name.as_deref(),
+            &interfaces,
+        );
+        for method in &self.methods {
+            method.accept(&mut writer);
+        }
+        for field in &self.fields {
+            let index = writer.add_field(
+                field.access,
+                &field.name,
+                &field.descriptor,
+                field.signature.as_deref(),
+                field.constant.as_ref(),
+            );
+            for annotation in &field.visible_annotations {
+                writer.add_field_annotation(
+                    index,
+                    &annotation.descriptor,
+                    true,
+                    &borrow(&annotation.values),
+                );
+            }
+            for annotation in &field.invisible_annotations {
+                writer.add_field_annotation(
+                    index,
+                    &annotation.descriptor,
+                    false,
+                    &borrow(&annotation.values),
+                );
+            }
+        }
+        let is_other = |annotation: &&AnnotationNode| {
+            annotation.descriptor != METADATA && annotation.descriptor != SMAP
+        };
+        for annotation in self.visible_annotations.iter().filter(is_other) {
+            writer.add_annotation(&annotation.descriptor, true, &borrow(&annotation.values));
+        }
+        for annotation in self.invisible_annotations.iter().filter(is_other) {
+            writer.add_annotation(&annotation.descriptor, false, &borrow(&annotation.values));
+        }
+        for annotation in self
+            .visible_annotations
+            .iter()
+            .filter(|a| a.descriptor == METADATA)
+        {
+            writer.add_annotation(&annotation.descriptor, true, &borrow(&annotation.values));
+        }
+        if let Some((owner, method)) = &self.outer {
+            let method = method
+                .as_ref()
+                .map(|(name, descriptor)| (name.as_str(), descriptor.as_str()));
+            writer.visit_outer_class(owner, method);
+        }
+        for inner in &self.inner_classes {
+            writer.visit_inner_class(
+                &inner.name,
+                inner.outer.as_deref(),
+                inner.inner.as_deref(),
+                inner.access,
+            );
+        }
+        if let Some(file) = &self.source_file {
+            writer.visit_source(file);
+        }
+        for annotation in self
+            .invisible_annotations
+            .iter()
+            .filter(|a| a.descriptor == SMAP)
+        {
+            writer.add_annotation(&annotation.descriptor, false, &borrow(&annotation.values));
+        }
+        if let Some(debug) = &self.source_debug {
+            writer.visit_source_debug(debug);
+        }
+        writer.to_bytes()
+    }
+}
+
+impl MethodNode {
+    /// Visits the method: its annotations, then its code, and adds it to the class.
+    fn accept(&self, writer: &mut ClassWriter) {
+        let exceptions: Vec<&str> = self.exceptions.iter().map(String::as_str).collect();
+        let mut method = MethodWriter::new(
+            &mut writer.symbols,
+            self.access,
+            &self.name,
+            &self.descriptor,
+            self.signature.as_deref(),
+            &exceptions,
+        );
+        for annotation in &self.visible_annotations {
+            method.add_annotation(
+                &mut writer.symbols,
+                &annotation.descriptor,
+                true,
+                &borrow(&annotation.values),
+            );
+        }
+        for annotation in &self.invisible_annotations {
+            method.add_annotation(
+                &mut writer.symbols,
+                &annotation.descriptor,
+                false,
+                &borrow(&annotation.values),
+            );
+        }
+        for (parameter, annotations) in self.visible_parameter_annotations.iter().enumerate() {
+            for annotation in annotations {
+                method.add_parameter_annotation(
+                    &mut writer.symbols,
+                    parameter,
+                    &annotation.descriptor,
+                    true,
+                    &borrow(&annotation.values),
+                );
+            }
+        }
+        for (parameter, annotations) in self.invisible_parameter_annotations.iter().enumerate() {
+            for annotation in annotations {
+                method.add_parameter_annotation(
+                    &mut writer.symbols,
+                    parameter,
+                    &annotation.descriptor,
+                    false,
+                    &borrow(&annotation.values),
+                );
+            }
+        }
+        if let Some(code) = &self.code {
+            code.accept(writer, &mut method);
+        }
+        writer.add_method(method);
+    }
+}
+
+impl CodeNode {
+    fn accept(&self, writer: &mut ClassWriter, method: &mut MethodWriter) {
+        let labels: Vec<usize> = (0..self.label_count).map(|_| method.new_label()).collect();
+        for handler in &self.handlers {
+            method.visit_try_catch_block(
+                &mut writer.symbols,
+                labels[handler.start],
+                labels[handler.end],
+                labels[handler.handler],
+                handler.catch_type.as_deref(),
+            );
+        }
+        for insn in &self.insns {
+            let symbols = &mut writer.symbols;
+            match insn {
+                Insn::Label(label) => method.visit_label(labels[*label]),
+                Insn::Op(opcode) => method.visit_insn(symbols, *opcode),
+                Insn::IntOp(opcode, operand) => method.visit_int_insn(symbols, *opcode, *operand),
+                Insn::Var(opcode, var) => method.visit_var_insn(symbols, *opcode, *var),
+                Insn::Iinc(var, increment) => method.visit_iinc_insn(symbols, *var, *increment),
+                Insn::Type(opcode, class) => method.visit_type_insn(symbols, *opcode, class),
+                Insn::Field(opcode, owner, name, descriptor) => {
+                    method.visit_field_insn(symbols, *opcode, owner, name, descriptor)
+                }
+                Insn::Method(opcode, owner, name, descriptor, is_interface) => method
+                    .visit_method_insn(symbols, *opcode, owner, name, descriptor, *is_interface),
+                Insn::InvokeDynamic(name, descriptor, bootstrap, arguments) => method
+                    .visit_invoke_dynamic_insn(symbols, name, descriptor, bootstrap, arguments),
+                Insn::Jump(opcode, label) => {
+                    method.visit_jump_insn(symbols, *opcode, labels[*label])
+                }
+                Insn::Ldc(constant) => method.visit_ldc_insn(symbols, constant),
+                Insn::TableSwitch {
+                    min,
+                    max,
+                    default,
+                    labels: targets,
+                } => {
+                    let targets: Vec<usize> = targets.iter().map(|t| labels[*t]).collect();
+                    method.visit_table_switch_insn(symbols, *min, *max, labels[*default], &targets)
+                }
+                Insn::LookupSwitch {
+                    default,
+                    keys,
+                    labels: targets,
+                } => {
+                    let targets: Vec<usize> = targets.iter().map(|t| labels[*t]).collect();
+                    method.visit_lookup_switch_insn(symbols, labels[*default], keys, &targets)
+                }
+                Insn::MultiANewArray(descriptor, dimensions) => {
+                    method.visit_multi_anewarray_insn(symbols, descriptor, *dimensions)
+                }
+            }
+        }
+        for (label, line) in &self.lines {
+            method.visit_line_number(*line, labels[*label]);
+        }
+        for local in &self.locals {
+            method.visit_local_variable(
+                &mut writer.symbols,
+                &LocalVariable {
+                    name: &local.name,
+                    descriptor: &local.descriptor,
+                    signature: local.signature.as_deref(),
+                    start: labels[local.start],
+                    end: labels[local.end],
+                    index: local.index,
+                },
+            );
+        }
+        method.visit_maxs(&mut writer.symbols);
+    }
+}
+
+fn borrow(values: &[(String, AnnotationValue)]) -> Vec<(&str, AnnotationValue)> {
+    values
+        .iter()
+        .map(|(name, value)| (name.as_str(), value.clone()))
+        .collect()
+}
