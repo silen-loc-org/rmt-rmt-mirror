@@ -8,7 +8,7 @@ use kt_asm::symbols::Constant;
 use kt_asm::tree::{CodeNode, Insn, LocalVariableNode};
 use kt_front::fir::{Argument, Expr, LocalId, Statement};
 use kt_front::symbols::{FunctionSymbol, Origin, Owner, ValueParam};
-use kt_front::types::Type;
+use kt_front::types::{Type, TypeArg, Variance};
 
 /// The instructions of a method under construction.
 #[derive(Default)]
@@ -327,7 +327,7 @@ pub fn descriptor(ty: &Type) -> Result<String, String> {
             "kotlin/Float" => "F".to_owned(),
             "kotlin/String" => "Ljava/lang/String;".to_owned(),
             "kotlin/Any" => "Ljava/lang/Object;".to_owned(),
-            other => format!("L{other};"),
+            other => format!("L{};", jvm_name(other)),
         }),
         other => Err(format!("unsupported type {other:?}")),
     }
@@ -396,6 +396,17 @@ pub fn expression(code: &mut Code, facades: &[String], expr: &Expr<'_>) -> Resul
                 (dispatch, &function.origin, &function.owner)
             {
                 return call_source_function(code, facades, function, *file, args, *line);
+            }
+            if let (
+                None,
+                Owner::Package {
+                    facade: Some(facade),
+                    ..
+                },
+            ) = (dispatch, &function.owner)
+            {
+                // A top-level function of a library is a static method of its facade class.
+                return call_static(code, facades, function, &facade.clone(), args);
             }
             if let (Some(receiver), Owner::Class(class)) = (dispatch, &function.owner)
                 && class.internal_name() == "kotlin/Any"
@@ -1919,4 +1930,60 @@ fn counted_loop(
     code.mark(finish);
     code.close_scope(scope, finish);
     Ok(())
+}
+
+/// The generic form of a class type, as a `Signature` attribute writes it: its descriptor with the
+/// type arguments in angle brackets, such as `Ljava/util/List<Ljava/lang/String;>;`. Only invariant
+/// type arguments are lowered yet.
+pub fn generic_descriptor(ty: &Type) -> Result<String, String> {
+    match ty {
+        Type::Class { args, .. } if !args.is_empty() => {
+            let name = class_internal_name(ty)?;
+            let mut text = format!("L{name}<");
+            for argument in args {
+                match argument {
+                    TypeArg::Type(Variance::Invariant, argument) => {
+                        text.push_str(&generic_descriptor(argument)?)
+                    }
+                    _ => return Err(format!("type argument {argument:?} is not lowered yet")),
+                }
+            }
+            text.push_str(">;");
+            Ok(text)
+        }
+        other => descriptor(other),
+    }
+}
+
+/// The JVM internal names of the type arguments of a class type, which the metadata records.
+pub fn type_arguments(ty: &Type) -> Result<Vec<String>, String> {
+    let Type::Class { args, .. } = ty else {
+        return Ok(Vec::new());
+    };
+    args.iter()
+        .map(|argument| match argument {
+            TypeArg::Type(Variance::Invariant, argument) => metadata_class(argument),
+            other => Err(format!("type argument {other:?} is not lowered yet")),
+        })
+        .collect()
+}
+
+/// The JVM class of a Kotlin built-in class: the collection interfaces are the `java.util` ones.
+/// The metadata keeps the Kotlin name.
+pub fn jvm_name(internal: &str) -> &str {
+    match internal {
+        "kotlin/collections/List" | "kotlin/collections/MutableList" => "java/util/List",
+        "kotlin/collections/Collection" | "kotlin/collections/MutableCollection" => {
+            "java/util/Collection"
+        }
+        "kotlin/collections/Set" | "kotlin/collections/MutableSet" => "java/util/Set",
+        "kotlin/collections/Map" | "kotlin/collections/MutableMap" => "java/util/Map",
+        "kotlin/collections/Iterable" | "kotlin/collections/MutableIterable" => {
+            "java/lang/Iterable"
+        }
+        "kotlin/collections/Iterator" | "kotlin/collections/MutableIterator" => {
+            "java/util/Iterator"
+        }
+        other => other,
+    }
 }

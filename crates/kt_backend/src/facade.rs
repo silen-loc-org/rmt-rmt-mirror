@@ -7,7 +7,7 @@ use kt_asm::symbols::Constant;
 use kt_asm::tree::{AnnotationNode, ClassNode, CodeNode, Insn, LocalVariableNode, MethodNode};
 use kt_front::check::CheckedFunction;
 use kt_front::fir::Expr;
-use kt_front::symbols::{Modality, Origin, Owner, Visibility};
+use kt_front::symbols::{FunctionSymbol, Modality, Origin, Owner, Visibility};
 use kt_metadata::{
     ABSTRACT_MODALITY, DEFAULT_FLAGS, FunctionSignature, METADATA_VERSION, OPEN_MODALITY,
     ValueParameter, encode_file_facade,
@@ -240,6 +240,30 @@ pub fn default_method(
     }))
 }
 
+/// The `Signature` attribute of a function whose parameters or return type have type arguments,
+/// such as `(Ljava/util/List<Ljava/lang/String;>;)Ljava/util/List<Ljava/lang/String;>;`.
+fn generic_signature(symbol: &FunctionSymbol<'_>) -> Result<Option<String>, String> {
+    let generic = |ty: &kt_front::types::Type| matches!(ty, kt_front::types::Type::Class { args, .. } if !args.is_empty());
+    // A `vararg` is written as its plain array descriptor, without type arguments.
+    let generic_parameter = |value: &kt_front::symbols::ValueParam| {
+        value.vararg_element.is_none() && generic(&value.ty)
+    };
+    if !symbol.params.iter().any(generic_parameter) && !generic(&symbol.return_type) {
+        return Ok(None);
+    }
+    let mut text = String::from("(");
+    for value in &symbol.params {
+        text.push_str(&if value.vararg_element.is_some() {
+            code::parameter_descriptor(value)?
+        } else {
+            code::generic_descriptor(&value.ty)?
+        });
+    }
+    text.push(')');
+    text.push_str(&code::generic_descriptor(&symbol.return_type)?);
+    Ok(Some(text))
+}
+
 pub fn lower_function(
     function: &CheckedFunction<'_>,
     facades: &[String],
@@ -374,7 +398,7 @@ pub fn lower_function(
             },
         name: symbol.name.clone(),
         descriptor,
-        signature: None,
+        signature: generic_signature(symbol)?,
         exceptions: Vec::new(),
         visible_annotations: Vec::new(),
         invisible_annotations: return_annotations,
@@ -409,7 +433,7 @@ pub fn lower_function(
                     type_parameter: None,
                     arguments: match &value.vararg_element {
                         Some(element) => vec![code::metadata_class(element)?],
-                        None => Vec::new(),
+                        None => code::type_arguments(&value.ty)?,
                     },
                     declares_default: value.has_default,
                     alias: None,
@@ -421,8 +445,8 @@ pub fn lower_function(
             })
             .collect::<Result<_, String>>()?,
         return_type: code::metadata_class(&symbol.return_type)?,
+        return_arguments: code::type_arguments(&symbol.return_type)?,
         return_nullable: code::is_nullable(&symbol.return_type),
-        return_arguments: Vec::new(),
         return_type_parameter: None,
         return_alias: None,
         jvm_descriptor: has_vararg.then_some(jvm_descriptor),
