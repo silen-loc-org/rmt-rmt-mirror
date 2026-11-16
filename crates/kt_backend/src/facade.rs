@@ -115,7 +115,7 @@ pub fn class<'a>(
                     class_name: code::metadata_class(&property.symbol.ty)?,
                     nullable: code::is_nullable(&property.symbol.ty),
                     type_parameter: None,
-                    arguments: code::type_arguments(&property.symbol.ty)?,
+                    arguments: code::type_argument_refs(&[], &[], &property.symbol.ty)?,
                     declares_default: false,
                     alias: None,
                     vararg_element: None,
@@ -1133,7 +1133,7 @@ pub fn lower_function<'a>(
                     class_name: code::metadata_class(receiver)?,
                     nullable: code::is_nullable(receiver),
                     type_parameter: None,
-                    arguments: code::type_arguments(receiver)?,
+                    arguments: code::type_argument_refs(&fields.type_params, &scope, receiver)?,
                     declares_default: false,
                     alias: None,
                     vararg_element: None,
@@ -1156,8 +1156,12 @@ pub fn lower_function<'a>(
                     nullable: code::is_nullable(&value.ty),
                     type_parameter: type_parameter_name(&fields.type_params, &scope, &value.ty),
                     arguments: match &value.vararg_element {
-                        Some(element) => vec![code::metadata_class(element)?],
-                        None => code::type_arguments(&value.ty)?,
+                        Some(element) => {
+                            vec![kt_metadata::TypeArgRef::Class(code::metadata_class(
+                                element,
+                            )?)]
+                        }
+                        None => code::type_argument_refs(&fields.type_params, &scope, &value.ty)?,
                     },
                     declares_default: value.has_default,
                     alias: function.parameter_aliases.get(index).cloned().flatten(),
@@ -1169,7 +1173,11 @@ pub fn lower_function<'a>(
             })
             .collect::<Result<_, String>>()?,
         return_type: code::metadata_class(&symbol.return_type)?,
-        return_arguments: code::type_arguments(&symbol.return_type)?,
+        return_arguments: code::type_argument_refs(
+            &fields.type_params,
+            &scope,
+            &symbol.return_type,
+        )?,
         return_nullable: code::is_nullable(&symbol.return_type),
         return_type_parameter: type_parameter_name(
             &fields.type_params,

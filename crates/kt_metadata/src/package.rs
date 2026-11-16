@@ -61,6 +61,13 @@ pub(crate) const FIELD_TYPE_PARAMETER_NAME_REFERENCE: u32 = 9;
 /// function, which is referred to by name.
 const FIELD_TYPE_PARAMETER: u32 = 7;
 
+/// A type argument in a metadata type: a class by its name, or a type parameter.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TypeArgRef {
+    Class(String),
+    Param(TypeParamRef),
+}
+
 /// A type parameter that a type is: a parameter of the function, by its name, or a parameter of the
 /// class, by its index in the class's type parameters.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -114,9 +121,9 @@ pub struct FunctionSignature {
     pub receiver: Option<ValueParameter>,
     pub return_type: String,
     pub return_nullable: bool,
-    /// The JVM internal names of the type arguments of the return type, such as `kotlin/String` in
-    /// `List<String>`.
-    pub return_arguments: Vec<String>,
+    /// The type arguments of the return type, such as `kotlin/String` in `List<String>`, or a type
+    /// parameter of the class.
+    pub return_arguments: Vec<TypeArgRef>,
     /// The type parameter that the return type is, if it is one.
     pub return_type_parameter: Option<TypeParamRef>,
     /// The typealias that the return type is written as, if any.
@@ -140,9 +147,9 @@ pub struct ValueParameter {
     pub nullable: bool,
     /// The type parameter that the parameter's type is, if it is one.
     pub type_parameter: Option<TypeParamRef>,
-    /// The JVM internal names of the type arguments of the parameter's type, such as `kotlin/Unit`
-    /// in `() -> Unit`.
-    pub arguments: Vec<String>,
+    /// The type arguments of the parameter's type, such as `kotlin/Unit` in `() -> Unit`, or a type
+    /// parameter of the class.
+    pub arguments: Vec<TypeArgRef>,
     /// Whether the parameter declares a default value.
     pub declares_default: bool,
     /// The typealias that the parameter's type is written as, if any.
@@ -197,7 +204,14 @@ pub(crate) fn return_type_message(
             let class_index = strings.class_name_index(&function.return_type);
             for argument in &function.return_arguments {
                 let mut argument_type = Message::new();
-                argument_type.int32(FIELD_TYPE_CLASS_NAME, strings.class_name_index(argument));
+                match argument {
+                    TypeArgRef::Class(name) => {
+                        argument_type.int32(FIELD_TYPE_CLASS_NAME, strings.class_name_index(name))
+                    }
+                    TypeArgRef::Param(reference) => {
+                        type_parameter_message(&mut argument_type, strings, reference)
+                    }
+                }
                 let mut type_argument = Message::new();
                 type_argument.message(FIELD_ARGUMENT_TYPE, argument_type);
                 return_type.message(FIELD_TYPE_ARGUMENT, type_argument);
@@ -228,7 +242,14 @@ pub(crate) fn value_type_message(strings: &mut StringTable, parameter: &ValuePar
             let class_index = strings.class_name_index(&parameter.class_name);
             for argument in &parameter.arguments {
                 let mut argument_type = Message::new();
-                argument_type.int32(FIELD_TYPE_CLASS_NAME, strings.class_name_index(argument));
+                match argument {
+                    TypeArgRef::Class(name) => {
+                        argument_type.int32(FIELD_TYPE_CLASS_NAME, strings.class_name_index(name))
+                    }
+                    TypeArgRef::Param(reference) => {
+                        type_parameter_message(&mut argument_type, strings, reference)
+                    }
+                }
                 let mut type_argument = Message::new();
                 if parameter.vararg_element.is_some() {
                     type_argument.int32(FIELD_ARGUMENT_PROJECTION, PROJECTION_OUT);

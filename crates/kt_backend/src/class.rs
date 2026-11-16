@@ -212,6 +212,7 @@ pub fn class<'a>(
                 &class_scope,
                 &property.ty,
             ),
+            arguments: code::type_argument_refs(&class_scope, &class_scope, &property.ty)?,
             field_descriptor: (has_field
                 && code::scoped_type_parameter(&property.ty, &class_scope).is_some())
             .then(|| descriptor.clone()),
@@ -313,8 +314,12 @@ pub fn class<'a>(
     }
     methods.extend(lambdas);
     if symbol.is_data {
-        methods.extend(data::members(&name, &symbol.properties)?);
-        signatures.extend(data::metadata(&name, &symbol.properties)?);
+        methods.extend(data::members(&name, &constructor_properties, &class_scope)?);
+        signatures.extend(data::metadata(
+            &name,
+            &constructor_properties,
+            &class_scope,
+        )?);
     }
     if sealed {
         methods.push(sealed_marker_constructor(&name));
@@ -338,7 +343,7 @@ pub fn class<'a>(
                     &class_scope,
                     &parameter.ty,
                 ),
-                arguments: Vec::new(),
+                arguments: code::type_argument_refs(&class_scope, &class_scope, &parameter.ty)?,
                 declares_default: parameter.has_default,
                 alias: None,
                 vararg_element: None,

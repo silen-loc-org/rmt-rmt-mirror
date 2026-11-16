@@ -17,7 +17,8 @@ pub use module::serialize_module;
 pub use package::{
     DATA_CLASS, DECLARES_DEFAULT_VALUE, DEFAULT_FLAGS, FunctionSignature, METADATA_VERSION,
     OPEN_MODALITY, OPERATOR_FUNCTION, PackagePropertySignature, RETURN_VALUE_STATUS,
-    SYNTHESIZED_MEMBER, TypeAliasSignature, TypeParamRef, ValueParameter, encode_file_facade,
+    SYNTHESIZED_MEMBER, TypeAliasSignature, TypeArgRef, TypeParamRef, ValueParameter,
+    encode_file_facade,
 };
 
 pub use reader::{

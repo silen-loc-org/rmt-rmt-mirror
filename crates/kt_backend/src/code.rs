@@ -819,6 +819,28 @@ fn expression_value<'a>(
             ..
         } => if_value(code, facades, condition, then, otherwise, &descriptor(ty)?),
         Expr::Lambda(lambda) => crate::lambda::lambda(code, facades, lambda),
+        Expr::Equality {
+            operator: kt_front::fir::EqualityOperator::Equals,
+            left,
+            right,
+            ..
+        } if is_reference_operand(left)
+            && is_reference_operand(right)
+            && !is_null_constant(left)
+            && !is_null_constant(right) =>
+        {
+            // `==` of references is the value of `Intrinsics.areEqual`, as kotlinc has it.
+            expression(code, facades, left)?;
+            expression(code, facades, right)?;
+            code.insn(Insn::Method(
+                op::INVOKESTATIC,
+                "kotlin/jvm/internal/Intrinsics".to_owned(),
+                "areEqual".to_owned(),
+                "(Ljava/lang/Object;Ljava/lang/Object;)Z".to_owned(),
+                false,
+            ));
+            Ok("Z".to_owned())
+        }
         Expr::Comparison { .. } | Expr::Equality { .. } => condition_value(code, facades, expr),
         Expr::Call {
             function,
@@ -1698,7 +1720,10 @@ const UNIT_OBJECT: &str = "Lkotlin/Unit;";
 pub fn placeholder<'a>(code: &mut Code<'a>, descriptor: &str) -> Result<(), String> {
     match descriptor {
         "I" | "Z" | "C" => code.push_int(0),
-        d if d.starts_with('L') => code.op(op::ACONST_NULL),
+        "J" => code.op(op::LCONST_0),
+        "D" => code.op(op::DCONST_0),
+        "F" => code.op(op::FCONST_0),
+        d if d.starts_with('L') || d.starts_with('[') => code.op(op::ACONST_NULL),
         other => {
             return Err(format!(
                 "a default argument of type {other} is not lowered yet"
@@ -3094,6 +3119,17 @@ fn is_reference_operand(expr: &Expr<'_>) -> bool {
     ) || matches!(descriptor(&expr.ty()), Ok(d) if d.starts_with('L'))
 }
 
+/// Whether an operand of an equality is the `null` constant.
+fn is_null_constant(expr: &Expr<'_>) -> bool {
+    matches!(
+        expr,
+        Expr::Const {
+            value: kt_front::fir::Constant::Null,
+            ..
+        }
+    )
+}
+
 /// `left == right` or `left === right` of references. A comparison with `null` is a null test;
 /// `==` is `Intrinsics.areEqual`, and `===` compares the references.
 #[allow(clippy::too_many_arguments)]
@@ -3572,6 +3608,29 @@ pub fn supertype_generic(ty: &Type, scope: &[(TypeParamId, String)]) -> Result<S
         }
         other => descriptor(other),
     }
+}
+
+/// The type arguments of a class type as the metadata records them: a class by its name, or a type
+/// parameter by its reference.
+pub fn type_argument_refs(
+    class_scope: &[(TypeParamId, String)],
+    scope: &[(TypeParamId, String)],
+    ty: &Type,
+) -> Result<Vec<kt_metadata::TypeArgRef>, String> {
+    let Type::Class { args, .. } = ty else {
+        return Ok(Vec::new());
+    };
+    args.iter()
+        .map(|argument| match argument {
+            TypeArg::Type(Variance::Invariant, argument) => {
+                match type_parameter_reference(class_scope, scope, argument) {
+                    Some(reference) => Ok(kt_metadata::TypeArgRef::Param(reference)),
+                    None => metadata_class(argument).map(kt_metadata::TypeArgRef::Class),
+                }
+            }
+            other => Err(format!("type argument {other:?} is not lowered yet")),
+        })
+        .collect()
 }
 
 /// The JVM internal names of the type arguments of a class type, which the metadata records.

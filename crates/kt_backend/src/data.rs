@@ -1,6 +1,6 @@
-//! The members that kotlinc generates for a `data class` over `Int` and `String` properties: the
-//! `componentN` functions, `copy` with its synthetic `copy$default`, `toString`, `hashCode` and
-//! `equals`, and the metadata of those members.
+//! The members that kotlinc generates for a `data class`: the `componentN` functions, `copy` with its
+//! synthetic `copy$default`, `toString`, `hashCode` and `equals`, and the metadata of those members.
+//! The properties are non-null: a primitive, a `String`, another class, or a type parameter.
 
 use std::rc::Rc;
 
@@ -11,10 +11,10 @@ use kt_front::symbols::PropertySymbol;
 use kt_front::types::Type;
 use kt_metadata::{
     DATA_CLASS, DEFAULT_FLAGS, FunctionSignature, OPEN_MODALITY, OPERATOR_FUNCTION,
-    RETURN_VALUE_STATUS, SYNTHESIZED_MEMBER, ValueParameter,
+    RETURN_VALUE_STATUS, SYNTHESIZED_MEMBER, TypeArgRef, TypeParamRef, ValueParameter,
 };
 
-use crate::code::{self, Code};
+use crate::code::{self, Code, TypeScope};
 use crate::facade::annotation;
 
 const NOT_NULL: &str = "Lorg/jetbrains/annotations/NotNull;";
@@ -30,16 +30,44 @@ pub const CLASS_FLAG: i32 = DATA_CLASS;
 fn property_descriptor<'a>(property: &PropertySymbol<'a>) -> Result<String, String> {
     let descriptor = code::descriptor(&property.ty)?;
     let supported = match &property.ty {
-        Type::Class { nullable, .. } => !nullable,
+        Type::Class { nullable, .. } | Type::Param { nullable, .. } => !nullable,
         _ => false,
     };
-    if supported && (descriptor == "I" || descriptor == STRING) {
+    if supported {
         Ok(descriptor)
     } else {
         Err(format!(
-            "data class property {}: only non-null Int and String properties are lowered yet",
+            "data class property {}: only non-null properties are lowered yet",
             property.name
         ))
+    }
+}
+
+/// Whether a value of the type is a non-null reference, which kotlinc checks and annotates.
+fn non_null_reference(ty: &Type) -> bool {
+    matches!(
+        ty,
+        Type::Class {
+            nullable: false,
+            ..
+        }
+    ) && code::descriptor(ty).is_ok_and(|descriptor| descriptor.starts_with('L'))
+}
+
+/// Whether a property's value may be null (a type parameter), which `hashCode` checks.
+fn may_be_null(ty: &Type) -> bool {
+    matches!(ty, Type::Param { .. })
+}
+
+/// The `Signature` of a member's type that is generic (a class with type arguments, or a type
+/// parameter), in the scope of the class.
+fn generic_member_signature(ty: &Type, scope: &TypeScope) -> Result<Option<String>, String> {
+    let generic = matches!(ty, Type::Class { args, .. } if !args.is_empty())
+        || code::scoped_type_parameter(ty, scope).is_some();
+    if generic {
+        code::generic_descriptor(ty, scope).map(Some)
+    } else {
+        Ok(None)
     }
 }
 
@@ -79,6 +107,7 @@ fn method(
 pub fn members<'a>(
     class: &str,
     properties: &[Rc<PropertySymbol<'a>>],
+    scope: &TypeScope,
 ) -> Result<Vec<MethodNode>, String> {
     let descriptors = properties
         .iter()
@@ -86,9 +115,17 @@ pub fn members<'a>(
         .collect::<Result<Vec<_>, _>>()?;
     let mut methods = Vec::new();
     for (index, (property, descriptor)) in properties.iter().zip(&descriptors).enumerate() {
-        methods.push(component(class, index, &property.name, descriptor));
+        let signature = generic_member_signature(&property.ty, scope)?;
+        methods.push(component(
+            class,
+            index,
+            &property.name,
+            &property.ty,
+            descriptor,
+            signature,
+        ));
     }
-    methods.push(copy(class, properties, &descriptors));
+    methods.push(copy(class, properties, &descriptors, scope)?);
     methods.push(copy_default(class, properties, &descriptors));
     methods.push(to_string(class, properties, &descriptors));
     methods.push(hash_code(class, properties, &descriptors));
@@ -97,7 +134,14 @@ pub fn members<'a>(
 }
 
 /// `public final T componentN() { return this.name; }`, without line numbers.
-fn component(class: &str, index: usize, name: &str, descriptor: &str) -> MethodNode {
+fn component(
+    class: &str,
+    index: usize,
+    name: &str,
+    ty: &Type,
+    descriptor: &str,
+    signature: Option<String>,
+) -> MethodNode {
     let mut code = Code::default();
     let start = code.new_label();
     code.mark(start);
@@ -112,12 +156,12 @@ fn component(class: &str, index: usize, name: &str, descriptor: &str) -> MethodN
     code.return_value(descriptor);
     let end = code.new_label();
     code.mark(end);
-    let annotations = if descriptor == STRING {
+    let annotations = if non_null_reference(ty) {
         vec![annotation(NOT_NULL)]
     } else {
         Vec::new()
     };
-    method(
+    let mut method = method(
         op::ACC_PUBLIC | op::ACC_FINAL,
         &format!("component{}", index + 1),
         format!("(){descriptor}"),
@@ -125,7 +169,9 @@ fn component(class: &str, index: usize, name: &str, descriptor: &str) -> MethodN
         end,
         annotations,
         Vec::new(),
-    )
+    );
+    method.signature = signature.map(|signature| format!("(){signature}"));
+    method
 }
 
 fn parameters_descriptor(descriptors: &[String]) -> String {
@@ -138,7 +184,8 @@ fn copy<'a>(
     class: &str,
     properties: &[Rc<PropertySymbol<'a>>],
     descriptors: &[String],
-) -> MethodNode {
+    scope: &TypeScope,
+) -> Result<MethodNode, String> {
     let mut code = Code::default();
     let start = code.new_label();
     code.mark(start);
@@ -147,14 +194,14 @@ fn copy<'a>(
     let mut parameter_annotations = Vec::new();
     for (property, descriptor) in properties.iter().zip(descriptors) {
         slots.push(code.anonymous_parameter(&property.name, descriptor, start));
-        parameter_annotations.push(if descriptor == STRING {
+        parameter_annotations.push(if non_null_reference(&property.ty) {
             vec![annotation(NOT_NULL)]
         } else {
             Vec::new()
         });
     }
-    for ((property, descriptor), slot) in properties.iter().zip(descriptors).zip(&slots) {
-        if descriptor == STRING {
+    for ((property, _), slot) in properties.iter().zip(descriptors).zip(&slots) {
+        if non_null_reference(&property.ty) {
             code.insn(Insn::Var(op::ALOAD, i32::from(*slot)));
             code.insn(Insn::Ldc(Constant::String(property.name.clone())));
             code.insn(Insn::Method(
@@ -181,7 +228,7 @@ fn copy<'a>(
     code.return_value(&format!("L{class};"));
     let end = code.new_label();
     code.mark(end);
-    method(
+    let mut method = method(
         op::ACC_PUBLIC | op::ACC_FINAL,
         "copy",
         format!("({})L{class};", parameters_descriptor(descriptors)),
@@ -189,7 +236,39 @@ fn copy<'a>(
         end,
         vec![annotation(NOT_NULL)],
         parameter_annotations,
-    )
+    );
+    method.signature = copy_signature(class, properties, scope)?;
+    Ok(method)
+}
+
+/// The `Signature` of `copy` when a parameter is generic or the class has type parameters: its
+/// parameters in their generic form, and the class with its own type parameters as arguments.
+fn copy_signature<'a>(
+    class: &str,
+    properties: &[Rc<PropertySymbol<'a>>],
+    scope: &TypeScope,
+) -> Result<Option<String>, String> {
+    let generic = !scope.is_empty()
+        || properties
+            .iter()
+            .any(|property| matches!(generic_member_signature(&property.ty, scope), Ok(Some(_))));
+    if !generic {
+        return Ok(None);
+    }
+    let mut text = String::from("(");
+    for property in properties {
+        text.push_str(&code::parameter_generic_descriptor(&property.ty, scope)?);
+    }
+    text.push_str(&format!(")L{class}"));
+    if !scope.is_empty() {
+        text.push('<');
+        for (_, name) in scope {
+            text.push_str(&format!("T{name};"));
+        }
+        text.push('>');
+    }
+    text.push(';');
+    Ok(Some(text))
 }
 
 /// `public static synthetic C copy$default(C self, T1 a, ..., int mask, Object marker)`: each
@@ -315,12 +394,13 @@ fn to_string<'a>(
     )
 }
 
-/// `StringBuilder.append` of a value of the descriptor: `I` and `C` have their own overloads.
+/// `StringBuilder.append` of a value of the descriptor: a primitive has its own overload, a `String`
+/// is appended as one, and any other reference as an `Object`.
 fn append<'a>(code: &mut Code<'a>, descriptor: &str) {
     let parameter = match descriptor {
-        "I" => "I",
-        "C" => "C",
-        _ => STRING,
+        "I" | "C" | "J" | "D" | "F" | "Z" => descriptor,
+        STRING => STRING,
+        _ => "Ljava/lang/Object;",
     };
     code.insn(Insn::Method(
         op::INVOKEVIRTUAL,
@@ -349,6 +429,9 @@ fn hash_code<'a>(
             code.push_int(31);
             code.op(op::IMUL);
         }
+        let nullable = may_be_null(&property.ty);
+        let nonnull = code.new_label();
+        let done = code.new_label();
         code.insn(Insn::Var(op::ALOAD, 0));
         code.insn(Insn::Field(
             op::GETFIELD,
@@ -356,22 +439,29 @@ fn hash_code<'a>(
             property.name.clone(),
             descriptor.clone(),
         ));
-        if descriptor == "I" {
-            code.insn(Insn::Method(
-                op::INVOKESTATIC,
-                "java/lang/Integer".to_owned(),
-                "hashCode".to_owned(),
-                "(I)I".to_owned(),
-                false,
+        if nullable {
+            // A null value hashes to 0, as kotlinc writes it.
+            code.insn(Insn::Jump(op::IFNONNULL, nonnull));
+            code.push_int(0);
+            code.insn(Insn::Jump(op::GOTO, done));
+            code.mark(nonnull);
+            code.insn(Insn::Var(op::ALOAD, 0));
+            code.insn(Insn::Field(
+                op::GETFIELD,
+                class.to_owned(),
+                property.name.clone(),
+                descriptor.clone(),
             ));
-        } else {
             code.insn(Insn::Method(
                 op::INVOKEVIRTUAL,
-                "java/lang/String".to_owned(),
+                "java/lang/Object".to_owned(),
                 "hashCode".to_owned(),
                 "()I".to_owned(),
                 false,
             ));
+            code.mark(done);
+        } else {
+            hash_of_value(&mut code, descriptor);
         }
         if index > 0 {
             code.op(op::IADD);
@@ -395,6 +485,37 @@ fn hash_code<'a>(
         Vec::new(),
         Vec::new(),
     )
+}
+
+/// The `hashCode` of the value on the stack, as its wrapper class computes it for a primitive.
+fn hash_of_value<'a>(code: &mut Code<'a>, descriptor: &str) {
+    let (owner, method, parameter) = match descriptor {
+        "I" => ("java/lang/Integer", "hashCode", "I"),
+        "J" => ("java/lang/Long", "hashCode", "J"),
+        "D" => ("java/lang/Double", "hashCode", "D"),
+        "F" => ("java/lang/Float", "hashCode", "F"),
+        "Z" => ("java/lang/Boolean", "hashCode", "Z"),
+        "C" => ("java/lang/Character", "hashCode", "C"),
+        STRING => ("java/lang/String", "hashCode", ""),
+        _ => ("java/lang/Object", "hashCode", ""),
+    };
+    if parameter.is_empty() {
+        code.insn(Insn::Method(
+            op::INVOKEVIRTUAL,
+            owner.to_owned(),
+            method.to_owned(),
+            "()I".to_owned(),
+            false,
+        ));
+    } else {
+        code.insn(Insn::Method(
+            op::INVOKESTATIC,
+            owner.to_owned(),
+            method.to_owned(),
+            format!("({parameter})I"),
+            false,
+        ));
+    }
 }
 
 /// `public boolean equals(Object other)`: identity, then the class, then each property in turn.
@@ -443,17 +564,37 @@ fn equals<'a>(
             property.name.clone(),
             descriptor.clone(),
         ));
-        if descriptor == "I" {
-            code.insn(Insn::Jump(op::IF_ICMPEQ, next));
-        } else {
-            code.insn(Insn::Method(
-                op::INVOKESTATIC,
-                "kotlin/jvm/internal/Intrinsics".to_owned(),
-                "areEqual".to_owned(),
-                "(Ljava/lang/Object;Ljava/lang/Object;)Z".to_owned(),
-                false,
-            ));
-            code.insn(Insn::Jump(op::IFNE, next));
+        match descriptor.as_str() {
+            "I" | "Z" | "C" => code.insn(Insn::Jump(op::IF_ICMPEQ, next)),
+            "J" => {
+                code.op(op::LCMP);
+                code.insn(Insn::Jump(op::IFEQ, next));
+            }
+            "D" | "F" => {
+                let (owner, parameter) = if descriptor == "D" {
+                    ("java/lang/Double", "DD")
+                } else {
+                    ("java/lang/Float", "FF")
+                };
+                code.insn(Insn::Method(
+                    op::INVOKESTATIC,
+                    owner.to_owned(),
+                    "compare".to_owned(),
+                    format!("({parameter})I"),
+                    false,
+                ));
+                code.insn(Insn::Jump(op::IFEQ, next));
+            }
+            _ => {
+                code.insn(Insn::Method(
+                    op::INVOKESTATIC,
+                    "kotlin/jvm/internal/Intrinsics".to_owned(),
+                    "areEqual".to_owned(),
+                    "(Ljava/lang/Object;Ljava/lang/Object;)Z".to_owned(),
+                    false,
+                ));
+                code.insn(Insn::Jump(op::IFNE, next));
+            }
         }
         code.push_int(0);
         code.return_value("I");
@@ -479,27 +620,50 @@ fn equals<'a>(
 pub fn metadata<'a>(
     class: &str,
     properties: &[Rc<PropertySymbol<'a>>],
+    scope: &TypeScope,
 ) -> Result<Vec<FunctionSignature>, String> {
     let member = DEFAULT_FLAGS + SYNTHESIZED_MEMBER;
     let overriding = member + OPEN_MODALITY + RETURN_VALUE_STATUS;
     let mut functions = Vec::new();
     for (index, property) in properties.iter().enumerate() {
-        functions.push(function(
+        let mut component = function(
             &format!("component{}", index + 1),
             Vec::new(),
             &property.ty,
             member + OPERATOR_FUNCTION,
-        )?);
+        )?;
+        component.return_arguments = code::type_argument_refs(scope, scope, &property.ty)?;
+        component.return_type_parameter =
+            code::type_parameter_reference(scope, scope, &property.ty);
+        if component.return_type_parameter.is_some() {
+            component.jvm_descriptor = Some(format!("(){}", code::descriptor(&property.ty)?));
+        }
+        functions.push(component);
     }
     let parameters = properties
         .iter()
         .map(|property| {
-            let mut parameter = value_parameter(&property.name, &property.ty)?;
+            let mut parameter = value_parameter(&property.name, &property.ty, scope)?;
             parameter.declares_default = true;
             Ok(parameter)
         })
         .collect::<Result<Vec<_>, String>>()?;
-    functions.push(function_named("copy", parameters, class, member));
+    let mut copy = function_named("copy", parameters, class, member);
+    copy.return_arguments = (0..scope.len())
+        .map(|index| TypeArgRef::Param(TypeParamRef::Class(index as i32)))
+        .collect();
+    // A type parameter's erasure is written as the JVM descriptor of `copy`.
+    if properties
+        .iter()
+        .any(|property| code::scoped_type_parameter(&property.ty, scope).is_some())
+    {
+        let parameters = properties
+            .iter()
+            .map(|property| code::descriptor(&property.ty))
+            .collect::<Result<String, _>>()?;
+        copy.jvm_descriptor = Some(format!("({parameters})L{class};"));
+    }
+    functions.push(copy);
     functions.push(function_named(
         "equals",
         vec![ValueParameter {
@@ -530,15 +694,15 @@ pub fn metadata<'a>(
     Ok(functions)
 }
 
-fn value_parameter(name: &str, ty: &Type) -> Result<ValueParameter, String> {
+fn value_parameter(name: &str, ty: &Type, scope: &TypeScope) -> Result<ValueParameter, String> {
     Ok(ValueParameter {
         alias: None,
         vararg_element: None,
         name: name.to_owned(),
         class_name: code::metadata_class(ty)?,
         nullable: code::is_nullable(ty),
-        type_parameter: None,
-        arguments: Vec::new(),
+        type_parameter: code::type_parameter_reference(scope, scope, ty),
+        arguments: code::type_argument_refs(scope, scope, ty)?,
         declares_default: false,
     })
 }
