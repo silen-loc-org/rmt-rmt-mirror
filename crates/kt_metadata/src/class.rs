@@ -134,6 +134,7 @@ pub fn encode_class(
     sealed_subclasses: &[String],
     enum_entries: &[String],
     companion_object: Option<&str>,
+    nested: &[String],
     module_name: Option<&str>,
     jvm_class_flags: i32,
     local: bool,
@@ -144,7 +145,13 @@ pub fn encode_class(
     if class_flags != DEFAULT_FLAGS {
         class.int32(FIELD_CLASS_FLAGS, class_flags);
     }
-    class.int32(FIELD_CLASS_FQ_NAME, strings.class_name_index(internal_name));
+    // A nested class is named by its class id (`LMode$Memory;`); a local class keeps its plain name.
+    let fq_name = if local {
+        strings.class_name_index(internal_name)
+    } else {
+        strings.nested_class_index(internal_name)
+    };
+    class.int32(FIELD_CLASS_FQ_NAME, fq_name);
     for (id, (name, variance)) in type_parameters.iter().enumerate() {
         let mut parameter = Message::new();
         parameter.int32(FIELD_TYPE_PARAMETER_ID, id as i32);
@@ -302,12 +309,18 @@ pub fn encode_class(
     if let Some(name) = companion_object {
         let index = strings.string_index(name);
         class.int32(FIELD_CLASS_COMPANION_OBJECT_NAME, index);
-        class.packed_int32s(FIELD_CLASS_NESTED_CLASS_NAME, &[index]);
+    }
+    if !nested.is_empty() {
+        let indices: Vec<i32> = nested
+            .iter()
+            .map(|name| strings.string_index(name))
+            .collect();
+        class.packed_int32s(FIELD_CLASS_NESTED_CLASS_NAME, &indices);
     }
     if !sealed_subclasses.is_empty() {
         let indices: Vec<i32> = sealed_subclasses
             .iter()
-            .map(|name| strings.class_name_index(name))
+            .map(|name| strings.nested_class_index(name))
             .collect();
         class.packed_int32s(FIELD_CLASS_SEALED_SUBCLASS, &indices);
     }

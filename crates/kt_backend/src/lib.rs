@@ -42,7 +42,11 @@ pub fn compile<'a>(
         .classes
         .iter()
         .flatten()
-        .filter(|class| class.symbol.kind == kt_front::symbols::ClassKind::Companion)
+        .filter(|class| {
+            class.symbol.kind == kt_front::symbols::ClassKind::Companion
+                || (class.symbol.visibility != kt_front::symbols::Visibility::Local
+                    && class.symbol.id.relative.contains('.'))
+        })
         .map(|class| class::inner_class_entry(&class.symbol.id))
         .chain(
             check

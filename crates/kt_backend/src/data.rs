@@ -749,3 +749,110 @@ fn function_named(
         flags,
     }
 }
+
+/// The functions of a `data object`'s metadata: `equals`, `hashCode` and `toString`, which override
+/// `Any`'s and are synthesized.
+pub fn object_metadata() -> Vec<FunctionSignature> {
+    let overriding = DEFAULT_FLAGS + SYNTHESIZED_MEMBER + OPEN_MODALITY + RETURN_VALUE_STATUS;
+    vec![
+        function_named(
+            "equals",
+            vec![ValueParameter {
+                alias: None,
+                vararg_element: None,
+                name: "other".to_owned(),
+                class_name: "kotlin/Any".to_owned(),
+                nullable: true,
+                type_parameter: None,
+                arguments: Vec::new(),
+                declares_default: false,
+            }],
+            "kotlin/Boolean",
+            overriding + OPERATOR_FUNCTION,
+        ),
+        function_named("hashCode", Vec::new(), "kotlin/Int", overriding),
+        function_named("toString", Vec::new(), "kotlin/String", overriding),
+    ]
+}
+
+/// The members that kotlinc gives a `data object`: no `copy` or `componentN`, a `toString` that is
+/// the simple name, a `hashCode` that is the hash of the dotted class name, and an `equals` that is
+/// true for the same object and for any other object of the class.
+pub fn object_members(class: &str, simple: &str, dotted: &str) -> Vec<MethodNode> {
+    let mut to_string = Code::default();
+    let start = to_string.new_label();
+    to_string.mark(start);
+    to_string.this_local(class, start);
+    to_string.insn(Insn::Ldc(Constant::String(simple.to_owned())));
+    to_string.return_value(STRING);
+    let end = to_string.new_label();
+    to_string.mark(end);
+    let to_string = method(
+        op::ACC_PUBLIC,
+        "toString",
+        "()Ljava/lang/String;".to_owned(),
+        to_string,
+        end,
+        vec![annotation(NOT_NULL)],
+        Vec::new(),
+    );
+
+    let mut hash = Code::default();
+    let start = hash.new_label();
+    hash.mark(start);
+    hash.this_local(class, start);
+    let value = dotted.encode_utf16().fold(0i32, |hash, unit| {
+        hash.wrapping_mul(31).wrapping_add(i32::from(unit))
+    });
+    hash.insn(Insn::Ldc(Constant::Int(value)));
+    hash.return_value("I");
+    let end = hash.new_label();
+    hash.mark(end);
+    let hash_code = method(
+        op::ACC_PUBLIC,
+        "hashCode",
+        "()I".to_owned(),
+        hash,
+        end,
+        Vec::new(),
+        Vec::new(),
+    );
+
+    let mut equals = Code::default();
+    let start = equals.new_label();
+    equals.mark(start);
+    equals.this_local(class, start);
+    let _other = equals.anonymous_parameter("other", "Ljava/lang/Object;", start);
+    let different = equals.new_label();
+    equals.insn(Insn::Var(op::ALOAD, 0));
+    equals.insn(Insn::Var(op::ALOAD, 1));
+    equals.insn(Insn::Jump(op::IF_ACMPNE, different));
+    equals.push_int(1);
+    equals.return_value("I");
+    equals.mark(different);
+    let other_class = equals.new_label();
+    equals.insn(Insn::Var(op::ALOAD, 1));
+    equals.insn(Insn::Type(op::INSTANCEOF, class.to_owned()));
+    equals.insn(Insn::Jump(op::IFNE, other_class));
+    equals.push_int(0);
+    equals.return_value("I");
+    equals.mark(other_class);
+    equals.insn(Insn::Var(op::ALOAD, 1));
+    equals.insn(Insn::Type(op::CHECKCAST, class.to_owned()));
+    equals.op(op::POP);
+    equals.push_int(1);
+    equals.return_value("I");
+    let end = equals.new_label();
+    equals.mark(end);
+    let equals = method(
+        op::ACC_PUBLIC,
+        "equals",
+        "(Ljava/lang/Object;)Z".to_owned(),
+        equals,
+        end,
+        Vec::new(),
+        vec![vec![annotation(NULLABLE)]],
+    );
+
+    vec![to_string, hash_code, equals]
+}

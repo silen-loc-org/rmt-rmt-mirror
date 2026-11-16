@@ -81,10 +81,6 @@ pub fn class<'a>(
         || symbol.visibility != Visibility::Public
         || !symbol.enum_entries.is_empty()
         || symbol.is_inner
-        || symbol
-            .nested
-            .iter()
-            .any(|nested| Some(nested) != companion_simple_name(symbol).as_ref())
         || (superclass.is_some() && !matches!(checked.super_call, Some(Expr::New { .. })))
     {
         return Err(format!(
@@ -314,7 +310,22 @@ pub fn class<'a>(
         signatures.push(signature);
     }
     methods.extend(lambdas);
-    if symbol.is_data {
+    if symbol.is_data && object {
+        let simple = symbol
+            .id
+            .relative
+            .rsplit('.')
+            .next()
+            .unwrap_or_default()
+            .to_owned();
+        let dotted = format!(
+            "{}{}",
+            symbol.id.package.replace('/', "."),
+            symbol.id.relative
+        );
+        methods.extend(data::object_members(&name, &simple, &dotted));
+        signatures.extend(data::object_metadata());
+    } else if symbol.is_data {
         methods.extend(data::members(
             &name,
             &constructor_properties,
@@ -405,16 +416,26 @@ pub fn class<'a>(
         sealed_subclasses,
         &[],
         companion_simple_name(symbol).as_deref(),
+        &symbol.nested,
         module,
         0,
         false,
         &class_names,
     );
-    let inner_classes = symbol
-        .companion
-        .as_ref()
-        .map(|companion| vec![inner_class_entry(companion)])
-        .unwrap_or_default();
+    // The nested classes of the class, in declaration order, and the class itself when it is nested.
+    let mut inner_classes: Vec<InnerClassNode> = symbol
+        .nested
+        .iter()
+        .map(|nested| {
+            inner_class_entry(&kt_front::names::ClassId::new(
+                symbol.id.package.clone(),
+                format!("{}.{nested}", symbol.id.relative),
+            ))
+        })
+        .collect();
+    if symbol.id.relative.contains('.') {
+        inner_classes.push(inner_class_entry(&symbol.id));
+    }
     Ok(ClassNode {
         version: JAVA_8_MAJOR_VERSION,
         access: if abstract_class {
@@ -840,6 +861,7 @@ fn interface_class<'a>(
         sealed_subclasses,
         &[],
         companion_simple_name(symbol).as_deref(),
+        &symbol.nested,
         module,
         INTERFACE_JVM_FLAGS,
         false,
@@ -1008,6 +1030,7 @@ fn enum_class<'a>(
         &[],
         entries,
         None,
+        &[],
         module,
         0,
         false,
@@ -1525,6 +1548,7 @@ fn companion_class<'a>(
         &[],
         &[],
         None,
+        &[],
         module,
         0,
         false,
@@ -2002,6 +2026,7 @@ fn anonymous_class<'a>(
         &[],
         &[],
         None,
+        &[],
         module,
         0,
         true,

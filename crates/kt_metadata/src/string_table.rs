@@ -118,6 +118,22 @@ impl StringTable {
         index
     }
 
+    /// Index of a nested class's name in JVM internal form, such as `Mode$Memory`: a descriptor
+    /// that the class id operation reads (`LMode$Memory;`), as kotlinc writes it.
+    pub fn nested_class_index(&mut self, class_name: &str) -> i32 {
+        if let Some(&index) = self.indices.get(class_name) {
+            return index;
+        }
+        self.push_string(format!("L{};", class_name.replace('.', "$")));
+        self.records.push(Record {
+            operation: Some(Operation::DescToClassId),
+            ..Record::default()
+        });
+        let index = i32::try_from(self.strings.len() - 1).expect("string table overflow");
+        self.indices.insert(class_name.to_owned(), index);
+        index
+    }
+
     /// Index of a class name in JVM internal form, such as `kotlin/Unit`.
     pub fn class_name_index(&mut self, class_name: &str) -> i32 {
         if let Some(&index) = self.indices.get(class_name) {
