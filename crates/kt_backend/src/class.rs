@@ -98,7 +98,9 @@ pub fn class<'a>(
     let super_name = superclass
         .clone()
         .unwrap_or_else(|| "java/lang/Object".to_owned());
-    let class_flags = if object {
+    let class_flags = if object && symbol.is_data {
+        DEFAULT_FLAGS + OBJECT_KIND + data::CLASS_FLAG
+    } else if object {
         DEFAULT_FLAGS + OBJECT_KIND
     } else if symbol.is_data {
         DEFAULT_FLAGS + data::CLASS_FLAG
