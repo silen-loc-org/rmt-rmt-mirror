@@ -916,6 +916,13 @@ pub fn expand<'a>(
         .iter()
         .rposition(|insn| !matches!(insn, Insn::Label(_)))
         .unwrap_or(0);
+    let calls_function = insns.iter().any(|insn| {
+        matches!(
+            insn,
+            Insn::Method(op::INVOKEINTERFACE, owner, name, _, _)
+                if name == "invoke" && owner.starts_with("kotlin/jvm/functions/Function")
+        )
+    });
     let mut aliased: HashSet<u32> = aliases.keys().copied().chain(stacked_slots).collect();
     let mut current: Option<u32> = None;
     let mut last_virt: Option<u32> = None;
@@ -957,6 +964,18 @@ pub fn expand<'a>(
             && name == "checkNotNullParameter"
         {
             index += 3;
+            continue;
+        }
+        if let Insn::Var(opcode, slot) = insn
+            && *opcode == op::ALOAD
+            && let Some(lambda) = lambda_slots.get(&(*slot as u32)).cloned()
+            && !calls_function
+        {
+            // A body that never calls a lambda parameter passes it on as the function object it stands
+            // for: a constructor of an anonymous class takes the selector of `sortedByDescending`.
+            let descriptor = lambda::lambda(code, facades, &lambda)?;
+            debug_assert!(descriptor.starts_with('L'));
+            index += 1;
             continue;
         }
         if let Insn::Var(opcode, slot) = insn
