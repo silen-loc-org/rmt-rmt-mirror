@@ -664,6 +664,58 @@ pub fn getter_name(property: &str) -> String {
     }
 }
 
+/// The arguments of a call, in order. An argument whose class is a subclass of the parameter's
+/// class is cast to the parameter's class, as kotlinc does; `null` and `Any` parameters are not.
+pub fn arguments(
+    code: &mut Code,
+    facades: &[String],
+    function: &FunctionSymbol<'_>,
+    args: &[Argument<'_>],
+) -> Result<(), String> {
+    for (index, argument) in args.iter().enumerate() {
+        let Argument::Value(value) = argument else {
+            return Err(format!(
+                "{}: only plain arguments are lowered yet",
+                function.name
+            ));
+        };
+        let pushed = expression(code, facades, value)?;
+        if let Some(parameter) = function.params.get(index) {
+            checkcast_parameter(code, value, &pushed, &parameter.ty)?;
+        }
+    }
+    Ok(())
+}
+
+fn checkcast_parameter(
+    code: &mut Code,
+    value: &Expr<'_>,
+    pushed: &str,
+    parameter: &Type,
+) -> Result<(), String> {
+    if matches!(
+        value,
+        Expr::Const {
+            value: kt_front::fir::Constant::Null,
+            ..
+        }
+    ) {
+        return Ok(());
+    }
+    let target = descriptor(parameter)?;
+    let Some(internal) = target
+        .strip_prefix('L')
+        .and_then(|rest| rest.strip_suffix(';'))
+    else {
+        return Ok(());
+    };
+    if internal == "java/lang/Object" || target == pushed || !pushed.starts_with('L') {
+        return Ok(());
+    }
+    code.insn(Insn::Type(op::CHECKCAST, internal.to_owned()));
+    Ok(())
+}
+
 /// `new C(args)`: the object is created, duplicated under the arguments, and its constructor called.
 fn new_instance(
     code: &mut Code,
@@ -678,12 +730,7 @@ fn new_instance(
     let owner = class.internal_name();
     code.insn(Insn::Type(op::NEW, owner.clone()));
     code.op(op::DUP);
-    for argument in args {
-        let Argument::Value(value) = argument else {
-            return Err("only plain constructor arguments are lowered yet".to_owned());
-        };
-        expression(code, facades, value)?;
-    }
+    arguments(code, facades, constructor, args)?;
     let descriptor = function_descriptor(constructor)?;
     let parameters = &descriptor[..descriptor
         .rfind(')')
@@ -709,15 +756,7 @@ fn call_member(
     args: &[Argument<'_>],
 ) -> Result<String, String> {
     expression(code, facades, receiver)?;
-    for argument in args {
-        let Argument::Value(value) = argument else {
-            return Err(format!(
-                "{}: only plain arguments are lowered yet",
-                function.name
-            ));
-        };
-        expression(code, facades, value)?;
-    }
+    arguments(code, facades, function, args)?;
     let descriptor = function_descriptor(function)?;
     // A `super` call is not virtual; any other call goes to the receiver's static class, as kotlinc
     // names it even for a member inherited from a superclass.
@@ -754,15 +793,7 @@ fn call_static(
     owner: &str,
     args: &[Argument<'_>],
 ) -> Result<String, String> {
-    for argument in args {
-        let Argument::Value(value) = argument else {
-            return Err(format!(
-                "{}: only plain arguments are lowered yet",
-                function.name
-            ));
-        };
-        expression(code, facades, value)?;
-    }
+    arguments(code, facades, function, args)?;
     let descriptor = function_descriptor(function)?;
     code.insn(Insn::Method(
         op::INVOKESTATIC,
@@ -788,15 +819,7 @@ fn call_source_function(
     let facade = facades
         .get(file)
         .ok_or_else(|| format!("{}: the file of the function is unknown", function.name))?;
-    for argument in args {
-        let Argument::Value(value) = argument else {
-            return Err(format!(
-                "{}: only plain arguments are lowered yet",
-                function.name
-            ));
-        };
-        expression(code, facades, value)?;
-    }
+    arguments(code, facades, function, args)?;
     let descriptor = function_descriptor(function)?;
     code.insn(Insn::Method(
         op::INVOKESTATIC,

@@ -7,12 +7,13 @@ use kt_asm::opcodes as op;
 use kt_asm::symbols::Constant;
 use kt_asm::tree::{ClassNode, FieldNode, Insn, MethodNode};
 use kt_front::check::CheckedClass;
-use kt_front::fir::{Argument, Expr};
+use kt_front::fir::Expr;
 use kt_front::symbols::{ClassKind, Modality, Owner, Visibility};
 use kt_front::types::Type;
 use kt_metadata::{
     ABSTRACT_MODALITY, ConstructorSignature, DEFAULT_FLAGS, INTERFACE_JVM_FLAGS, INTERFACE_KIND,
-    OPEN_MODALITY, PropertySignature, ValueParameter, encode_class,
+    OPEN_MODALITY, PROTECTED_VISIBILITY, PropertySignature, SEALED_MODALITY, ValueParameter,
+    encode_class,
 };
 
 use crate::code::{self, Code};
@@ -33,6 +34,7 @@ pub fn class(
     source_file: &str,
     facades: &[String],
     module: Option<&str>,
+    sealed_subclasses: &[String],
 ) -> Result<ClassNode, String> {
     let symbol = &checked.symbol;
     let name = symbol.id.internal_name();
@@ -45,7 +47,12 @@ pub fn class(
         _ => None,
     });
     let open = symbol.modality == Modality::Open;
-    let abstract_class = symbol.modality == Modality::Abstract;
+    let sealed = symbol.modality == Modality::Sealed;
+    let abstract_class = symbol.modality == Modality::Abstract || sealed;
+    let private_constructor = symbol
+        .constructors
+        .first()
+        .is_some_and(|constructor| constructor.visibility == Visibility::Private);
     if symbol.kind != ClassKind::Class
         || !(symbol.modality == Modality::Final || open || abstract_class)
         || symbol.visibility != Visibility::Public
@@ -64,7 +71,9 @@ pub fn class(
     let super_name = superclass
         .clone()
         .unwrap_or_else(|| "java/lang/Object".to_owned());
-    let class_flags = if abstract_class {
+    let class_flags = if sealed {
+        DEFAULT_FLAGS + SEALED_MODALITY
+    } else if abstract_class {
         DEFAULT_FLAGS + ABSTRACT_MODALITY
     } else if open {
         DEFAULT_FLAGS + OPEN_MODALITY
@@ -139,6 +148,7 @@ pub fn class(
         symbol.properties.as_slice(),
         checked.super_call.as_ref(),
         facades,
+        private_constructor,
     )?);
     for (property, getter, descriptor) in &getters {
         methods.push(getter_method(
@@ -155,6 +165,9 @@ pub fn class(
         let (method, signature) = lower_function(function, facades, Some(&name))?;
         methods.push(method);
         signatures.push(signature);
+    }
+    if sealed {
+        methods.push(sealed_marker_constructor(&name));
     }
 
     let value_parameters = parameters
@@ -181,11 +194,16 @@ pub fn class(
         Some(&ConstructorSignature {
             parameters: value_parameters,
             descriptor: constructor_descriptor,
-            flags: DEFAULT_FLAGS,
+            // The metadata records a sealed class's private constructor as protected.
+            flags: if private_constructor {
+                PROTECTED_VISIBILITY
+            } else {
+                DEFAULT_FLAGS
+            },
         }),
         &property_signatures,
         &signatures,
-        &[],
+        sealed_subclasses,
         &[],
         None,
         module,
@@ -218,6 +236,7 @@ pub fn class(
 /// `public Foo(String name) { checkNotNullParameter; super(); this.name = name; }`: the parameters
 /// are null-checked as kotlinc checks them, the super constructor is called, and each `val` is
 /// stored in its field. The line of the class declaration is set at the super call.
+#[allow(clippy::too_many_arguments)]
 fn constructor_method(
     class: &str,
     line: u32,
@@ -226,6 +245,7 @@ fn constructor_method(
     properties: &[std::rc::Rc<kt_front::symbols::PropertySymbol<'_>>],
     super_call: Option<&Expr<'_>>,
     facades: &[String],
+    private: bool,
 ) -> Result<MethodNode, String> {
     let mut code = Code::default();
     let start = code.new_label();
@@ -263,13 +283,29 @@ fn constructor_method(
     match super_call {
         Some(Expr::New {
             constructor, args, ..
-        }) => {
-            for argument in args {
-                let Argument::Value(value) = argument else {
-                    return Err("only plain superclass arguments are lowered yet".to_owned());
-                };
-                code::expression(&mut code, facades, value)?;
+        }) if constructor.visibility == Visibility::Private => {
+            // A sealed superclass has a private constructor; its subclasses call the synthetic
+            // constructor that takes a `DefaultConstructorMarker`, which is passed as `null`.
+            if !args.is_empty() {
+                return Err("arguments of a sealed superclass are not lowered yet".to_owned());
             }
+            let owner = match &constructor.owner {
+                Owner::Class(class) => class.internal_name(),
+                _ => return Err("a superclass constructor of a class is expected".to_owned()),
+            };
+            code.op(op::ACONST_NULL);
+            code.insn(Insn::Method(
+                op::INVOKESPECIAL,
+                owner,
+                "<init>".to_owned(),
+                "(Lkotlin/jvm/internal/DefaultConstructorMarker;)V".to_owned(),
+                false,
+            ));
+        }
+        Some(Expr::New {
+            constructor, args, ..
+        }) => {
+            code::arguments(&mut code, facades, constructor, args)?;
             let owner = match &constructor.owner {
                 Owner::Class(class) => class.internal_name(),
                 _ => return Err("a superclass constructor of a class is expected".to_owned()),
@@ -315,7 +351,11 @@ fn constructor_method(
     let end = code.new_label();
     code.mark(end);
     Ok(MethodNode {
-        access: op::ACC_PUBLIC,
+        access: if private {
+            op::ACC_PRIVATE
+        } else {
+            op::ACC_PUBLIC
+        },
         name: "<init>".to_owned(),
         descriptor: descriptor.to_owned(),
         signature: None,
@@ -454,4 +494,41 @@ fn interface_class(
         fields: Vec::new(),
         methods,
     })
+}
+
+/// The synthetic constructor of a sealed class that its subclasses call:
+/// `Shape(DefaultConstructorMarker $constructor_marker) { this(); }`.
+fn sealed_marker_constructor(class: &str) -> MethodNode {
+    let mut code = Code::default();
+    let start = code.new_label();
+    code.mark(start);
+    code.this_local(class, start);
+    code.anonymous_parameter(
+        "$constructor_marker",
+        "Lkotlin/jvm/internal/DefaultConstructorMarker;",
+        start,
+    );
+    code.insn(Insn::Var(op::ALOAD, 0));
+    code.insn(Insn::Method(
+        op::INVOKESPECIAL,
+        class.to_owned(),
+        "<init>".to_owned(),
+        "()V".to_owned(),
+        false,
+    ));
+    code.op(op::RETURN);
+    let end = code.new_label();
+    code.mark(end);
+    MethodNode {
+        access: op::ACC_PUBLIC | op::ACC_SYNTHETIC,
+        name: "<init>".to_owned(),
+        descriptor: "(Lkotlin/jvm/internal/DefaultConstructorMarker;)V".to_owned(),
+        signature: None,
+        exceptions: Vec::new(),
+        visible_annotations: Vec::new(),
+        invisible_annotations: Vec::new(),
+        visible_parameter_annotations: Vec::new(),
+        invisible_parameter_annotations: Vec::new(),
+        code: Some(code.finish(end)),
+    }
 }

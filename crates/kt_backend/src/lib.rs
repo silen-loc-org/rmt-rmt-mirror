@@ -42,7 +42,13 @@ pub fn compile(
             .ok_or_else(|| format!("{}: file name is not UTF-8", file.path))?
             .to_owned();
         for checked in &check.classes[index] {
-            let class = class::class(checked, &source_file, &facades, module)?;
+            let sealed_subclasses =
+                if checked.symbol.modality == kt_front::symbols::Modality::Sealed {
+                    subclasses_in_file(checked, &check.classes[index])
+                } else {
+                    Vec::new()
+                };
+            let class = class::class(checked, &source_file, &facades, module, &sealed_subclasses)?;
             outputs.push(Output {
                 path: format!("{}.class", class.name),
                 bytes: class.to_bytes(),
@@ -60,4 +66,21 @@ pub fn compile(
         });
     }
     Ok(outputs)
+}
+
+/// The classes of the file that extend `checked`, in declaration order: a sealed class's subclasses.
+fn subclasses_in_file(
+    checked: &kt_front::check::CheckedClass<'_>,
+    classes: &[kt_front::check::CheckedClass<'_>],
+) -> Vec<String> {
+    let name = checked.symbol.id.internal_name();
+    classes
+        .iter()
+        .filter(|class| {
+            class.symbol.supertypes.iter().any(|ty| {
+                matches!(ty, kt_front::types::Type::Class { id, .. } if id.internal_name() == name)
+            })
+        })
+        .map(|class| class.symbol.id.internal_name())
+        .collect()
 }
