@@ -14,11 +14,13 @@ use kt_metadata::{
 use crate::code::{self, Code};
 
 /// Class file version of Java 8, the default JVM target of kotlinc 2.4.
-const JAVA_8_MAJOR_VERSION: i32 = 52;
+pub const JAVA_8_MAJOR_VERSION: i32 = 52;
 /// `k` of `kotlin.Metadata`: 2 marks a file facade.
 const FILE_FACADE_KIND: i32 = 2;
 /// `xi` of `kotlin.Metadata` for a plain file facade.
 const FILE_FACADE_EXTRA_FLAGS: i32 = 48;
+/// `k` of `kotlin.Metadata` for a class.
+pub const CLASS_KIND: i32 = 1;
 
 /// The facade's internal name for a source file: `main.kt` in package `p` is `p/MainKt`.
 pub fn facade_name(package: &str, source_file: &str) -> String {
@@ -43,11 +45,12 @@ pub fn class(
     source_file: &str,
     functions: &[CheckedFunction<'_>],
     facades: &[String],
+    module: Option<&str>,
 ) -> Result<ClassNode, String> {
     let mut methods = Vec::new();
     let mut signatures = Vec::new();
     for function in functions {
-        let (method, signature) = lower_function(function, facades)?;
+        let (method, signature) = lower_function(function, facades, None)?;
         methods.push(method);
         signatures.push(signature);
     }
@@ -57,28 +60,8 @@ pub fn class(
     {
         methods.push(entry_point(facade));
     }
-    let (d1, d2) = encode_file_facade(&signatures, &[], None);
-    let metadata = AnnotationNode {
-        descriptor: "Lkotlin/Metadata;".to_owned(),
-        values: vec![
-            (
-                "mv".to_owned(),
-                AnnotationValue::Array(
-                    METADATA_VERSION
-                        .iter()
-                        .map(|v| AnnotationValue::Int(*v))
-                        .collect(),
-                ),
-            ),
-            ("k".to_owned(), AnnotationValue::Int(FILE_FACADE_KIND)),
-            (
-                "xi".to_owned(),
-                AnnotationValue::Int(FILE_FACADE_EXTRA_FLAGS),
-            ),
-            ("d1".to_owned(), strings(d1)),
-            ("d2".to_owned(), strings(d2)),
-        ],
-    };
+    let (d1, d2) = encode_file_facade(&signatures, &[], module);
+    let metadata = metadata_annotation(FILE_FACADE_KIND, d1, d2);
     Ok(ClassNode {
         version: JAVA_8_MAJOR_VERSION,
         access: op::ACC_PUBLIC | op::ACC_FINAL | op::ACC_SUPER,
@@ -95,6 +78,32 @@ pub fn class(
         fields: Vec::new(),
         methods,
     })
+}
+
+/// The `kotlin.Metadata` annotation of a class file: its kind, its metadata version, and the
+/// `d1`/`d2` strings that encode the declarations.
+pub fn metadata_annotation(kind: i32, d1: Vec<String>, d2: Vec<String>) -> AnnotationNode {
+    AnnotationNode {
+        descriptor: "Lkotlin/Metadata;".to_owned(),
+        values: vec![
+            (
+                "mv".to_owned(),
+                AnnotationValue::Array(
+                    METADATA_VERSION
+                        .iter()
+                        .map(|v| AnnotationValue::Int(*v))
+                        .collect(),
+                ),
+            ),
+            ("k".to_owned(), AnnotationValue::Int(kind)),
+            (
+                "xi".to_owned(),
+                AnnotationValue::Int(FILE_FACADE_EXTRA_FLAGS),
+            ),
+            ("d1".to_owned(), strings(d1)),
+            ("d2".to_owned(), strings(d2)),
+        ],
+    }
 }
 
 fn strings(values: Vec<String>) -> AnnotationValue {
@@ -125,9 +134,10 @@ fn annotation(descriptor: &str) -> AnnotationNode {
 
 /// A top-level function: its parameters are checked for `null` (`Intrinsics.checkNotNullParameter`)
 /// and annotated, its body is lowered, and its metadata signature is returned.
-fn lower_function(
+pub fn lower_function(
     function: &CheckedFunction<'_>,
     facades: &[String],
+    instance: Option<&str>,
 ) -> Result<(MethodNode, FunctionSignature), String> {
     let symbol = &function.symbol;
     if !symbol.type_params.is_empty() || symbol.receiver.is_some() {
@@ -156,6 +166,9 @@ fn lower_function(
     code.set_names(&function.body.locals);
     let start = code.new_label();
     code.mark(start);
+    if let Some(owner) = instance {
+        code.this_local(&format!("L{owner};"), start);
+    }
     let mut parameter_annotations = Vec::new();
     for (value, id) in symbol.params.iter().zip(&function.body.parameters) {
         let parameter_descriptor = code::descriptor(&value.ty)?;
@@ -223,7 +236,11 @@ fn lower_function(
         .into_iter()
         .collect();
     let method = MethodNode {
-        access: op::ACC_PUBLIC | op::ACC_STATIC | op::ACC_FINAL,
+        access: if instance.is_some() {
+            op::ACC_PUBLIC | op::ACC_FINAL
+        } else {
+            op::ACC_PUBLIC | op::ACC_STATIC | op::ACC_FINAL
+        },
         name: symbol.name.clone(),
         descriptor,
         signature: None,

@@ -237,7 +237,11 @@ fn new_backend(arguments: &Arguments, destination: &std::path::Path) -> Result<(
     let module = kt_front::SourceModule::new(&files);
     let session = kt_front::Session::new(&module, &classpath);
     let check = kt_front::check::check_module(&session)?;
-    let outputs = kt_backend::compile(&files, &check)?;
+    let module = arguments
+        .module_name
+        .as_deref()
+        .filter(|name| *name != "main");
+    let outputs = kt_backend::compile(&files, &check, module)?;
     for output in outputs {
         let path = destination.join(&output.path);
         if let Some(parent) = path.parent() {

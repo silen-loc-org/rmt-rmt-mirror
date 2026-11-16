@@ -88,9 +88,19 @@ pub enum FlowKey {
     Member(Box<FlowKey>, usize),
 }
 
+/// A class with the bodies of its member functions, checked.
+pub struct CheckedClass<'a> {
+    pub symbol: Rc<ClassSymbol<'a>>,
+    /// The line of the class declaration.
+    pub line: u32,
+    pub functions: Vec<CheckedFunction<'a>>,
+}
+
 pub struct Checker<'s, 'a> {
     pub session: &'s Session<'a>,
     pub file: usize,
+    /// The classes of the file, in the order they were checked (a class before its nested classes).
+    pub classes: Vec<CheckedClass<'a>>,
     pub context: TypeContext,
     pub locals: Vec<Local>,
     pub scopes: Vec<LocalScope<'a>>,
@@ -126,6 +136,8 @@ pub struct CheckedFunction<'a> {
 pub struct ModuleCheck<'a> {
     /// The errors of each file.
     pub errors: Vec<Vec<CheckError>>,
+    /// The classes of each file, with their checked member functions.
+    pub classes: Vec<Vec<CheckedClass<'a>>>,
     /// How many bodies each file had.
     pub bodies: Vec<usize>,
     /// The checked top-level functions of each file, in declaration order.
@@ -136,6 +148,7 @@ pub struct ModuleCheck<'a> {
 pub fn check_module<'a>(session: &Session<'a>) -> Result<ModuleCheck<'a>, String> {
     let mut result = ModuleCheck {
         errors: Vec::new(),
+        classes: Vec::new(),
         bodies: Vec::new(),
         functions: Vec::new(),
     };
@@ -149,6 +162,7 @@ pub fn check_module<'a>(session: &Session<'a>) -> Result<ModuleCheck<'a>, String
             },
         );
         let (bodies, functions) = checker.check_file()?;
+        result.classes.push(std::mem::take(&mut checker.classes));
         result.errors.push(checker.errors);
         result.bodies.push(bodies);
         result.functions.push(functions);
@@ -165,6 +179,7 @@ impl<'s, 'a> Checker<'s, 'a> {
         Checker {
             session,
             file,
+            classes: Vec::new(),
             context,
             locals: Vec::new(),
             scopes: Vec::new(),
@@ -371,6 +386,7 @@ impl<'s, 'a> Checker<'s, 'a> {
         self.context = self.session.class_context(id)?;
         let mut bodies = 0;
         let mut secondary_index = 0;
+        let mut checked_functions = Vec::new();
         // The supertype list's constructor arguments and delegates see the class's header scope
         // with the primary constructor's parameters.
         let elements = self.class_elements(&class, false)?;
@@ -412,7 +428,8 @@ impl<'s, 'a> Checker<'s, 'a> {
                             .cloned()
                         {
                             bodies += 1;
-                            self.check_function(&symbol)?;
+                            let (body, _) = self.check_function(&symbol)?;
+                            checked_functions.push(CheckedFunction { symbol, body });
                         }
                     }
                     Member::Declaration(Declaration::Property(property)) => {
@@ -476,6 +493,11 @@ impl<'s, 'a> Checker<'s, 'a> {
         }
         self.tower = saved_tower;
         self.context = saved_context;
+        self.classes.push(CheckedClass {
+            symbol: class,
+            line: declaration.line,
+            functions: checked_functions,
+        });
         Ok(bodies)
     }
 

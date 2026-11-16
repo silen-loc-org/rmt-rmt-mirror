@@ -2,6 +2,7 @@
 //! tree model and writer of `kt_asm`. It replaces `kt_codegen`, which works on the syntax tree, one
 //! construct at a time. Only what the fixtures use so far is lowered; anything else is an error.
 
+mod class;
 mod code;
 mod facade;
 
@@ -17,6 +18,7 @@ pub struct Output {
 pub fn compile(
     files: &[kt_front::SourceFile],
     check: &ModuleCheck<'_>,
+    module: Option<&str>,
 ) -> Result<Vec<Output>, String> {
     let facades: Vec<String> = files
         .iter()
@@ -34,17 +36,24 @@ pub fn compile(
             let first = &errors[0];
             return Err(format!("{}:{}: {}", file.path, first.line, first.message));
         }
-        let functions = &check.functions[index];
-        if functions.is_empty() {
-            continue;
-        }
         let source_file = std::path::Path::new(&file.path)
             .file_name()
             .and_then(|name| name.to_str())
             .ok_or_else(|| format!("{}: file name is not UTF-8", file.path))?
             .to_owned();
+        for checked in &check.classes[index] {
+            let class = class::class(checked, &source_file, &facades, module)?;
+            outputs.push(Output {
+                path: format!("{}.class", class.name),
+                bytes: class.to_bytes(),
+            });
+        }
+        let functions = &check.functions[index];
+        if functions.is_empty() {
+            continue;
+        }
         let facade = &facades[index];
-        let class = facade::class(facade, &source_file, functions, &facades)?;
+        let class = facade::class(facade, &source_file, functions, &facades, module)?;
         outputs.push(Output {
             path: format!("{facade}.class"),
             bytes: class.to_bytes(),

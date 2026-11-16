@@ -78,6 +78,19 @@ impl Code {
             .collect();
     }
 
+    /// The receiver of an instance method: slot 0, from the start of the method.
+    pub fn this_local(&mut self, descriptor: &str, start: usize) {
+        self.parameters.push(LocalVariableNode {
+            name: "this".to_owned(),
+            descriptor: descriptor.to_owned(),
+            signature: None,
+            start,
+            end: usize::MAX,
+            index: 0,
+        });
+        self.next_slot = 1;
+    }
+
     /// Declares a parameter in the next free slot, from the start of the method.
     pub fn parameter(&mut self, id: LocalId, descriptor: &str, start: usize) {
         self.declare(id, descriptor, start, true);
@@ -341,8 +354,22 @@ pub fn expression(code: &mut Code, facades: &[String], expr: &Expr<'_>) -> Resul
             {
                 return int_operation(code, facades, receiver, args, opcode);
             }
-            if let (None, Origin::Source { file }) = (dispatch, &function.origin) {
+            if let (None, Origin::Source { file }, Owner::Package { .. }) =
+                (dispatch, &function.origin, &function.owner)
+            {
                 return call_source_function(code, facades, function, *file, args);
+            }
+            if let (Some(receiver), Origin::Source { .. }, Owner::Class(class)) =
+                (dispatch, &function.origin, &function.owner)
+            {
+                return call_member(
+                    code,
+                    facades,
+                    receiver,
+                    function,
+                    &class.internal_name(),
+                    args,
+                );
             }
             if let (None, Origin::Java, Owner::Class(class)) =
                 (dispatch, &function.origin, &function.owner)
@@ -356,6 +383,20 @@ pub fn expression(code: &mut Code, facades: &[String], expr: &Expr<'_>) -> Resul
             ))
         }
         Expr::Template { parts, .. } => template(code, facades, parts),
+        Expr::This {
+            target: kt_front::fir::ThisTarget::Class(_),
+            ty,
+            ..
+        } => {
+            code.insn(Insn::Var(op::ALOAD, 0));
+            descriptor(ty)
+        }
+        Expr::New {
+            constructor,
+            args,
+            ty,
+            ..
+        } => new_instance(code, facades, constructor, args, ty),
         Expr::When {
             subject,
             branches,
@@ -533,6 +574,75 @@ fn int_operation(
     }
     code.op(opcode);
     Ok("I".to_owned())
+}
+
+/// `new C(args)`: the object is created, duplicated under the arguments, and its constructor called.
+fn new_instance(
+    code: &mut Code,
+    facades: &[String],
+    constructor: &FunctionSymbol<'_>,
+    args: &[Argument<'_>],
+    ty: &Type,
+) -> Result<String, String> {
+    let Owner::Class(class) = &constructor.owner else {
+        return Err("a constructor of a class is expected".to_owned());
+    };
+    let owner = class.internal_name();
+    code.insn(Insn::Type(op::NEW, owner.clone()));
+    code.op(op::DUP);
+    for argument in args {
+        let Argument::Value(value) = argument else {
+            return Err("only plain constructor arguments are lowered yet".to_owned());
+        };
+        expression(code, facades, value)?;
+    }
+    let descriptor = function_descriptor(constructor)?;
+    let parameters = &descriptor[..descriptor
+        .rfind(')')
+        .expect("a descriptor has a closing parenthesis")
+        + 1];
+    code.insn(Insn::Method(
+        op::INVOKESPECIAL,
+        owner,
+        "<init>".to_owned(),
+        format!("{parameters}V"),
+        false,
+    ));
+    self::descriptor(ty)
+}
+
+/// A member function of a source class, called on its receiver with `invokevirtual`.
+fn call_member(
+    code: &mut Code,
+    facades: &[String],
+    receiver: &Expr<'_>,
+    function: &FunctionSymbol<'_>,
+    owner: &str,
+    args: &[Argument<'_>],
+) -> Result<String, String> {
+    expression(code, facades, receiver)?;
+    for argument in args {
+        let Argument::Value(value) = argument else {
+            return Err(format!(
+                "{}: only plain arguments are lowered yet",
+                function.name
+            ));
+        };
+        expression(code, facades, value)?;
+    }
+    let descriptor = function_descriptor(function)?;
+    code.insn(Insn::Method(
+        op::INVOKEVIRTUAL,
+        owner.to_owned(),
+        function.name.clone(),
+        descriptor.clone(),
+        false,
+    ));
+    Ok(descriptor[descriptor
+        .rfind(')')
+        .expect("a descriptor has a closing parenthesis")
+        + 1..]
+        .to_owned())
 }
 
 /// A static method of a Java class: the class is named by its internal name, and the descriptor
