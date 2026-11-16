@@ -33,6 +33,8 @@ pub struct Code<'a> {
     pub(crate) slots: HashMap<LocalId, (u16, String)>,
     /// The source name of each local of the body, for the `LocalVariableTable`.
     pub(crate) names: HashMap<LocalId, String>,
+    /// The declared type of each local of the body.
+    pub(crate) types: HashMap<LocalId, Type>,
     /// The class that holds the method, and the name of the enclosing function (for the names of
     /// its lambdas), which the lambdas of the method are numbered within.
     pub owner: String,
@@ -137,6 +139,11 @@ impl<'a> Code<'a> {
             .iter()
             .enumerate()
             .map(|(index, local)| (index as LocalId, local.name.clone()))
+            .collect();
+        self.types = locals
+            .iter()
+            .enumerate()
+            .map(|(index, local)| (index as LocalId, local.ty.clone()))
             .collect();
     }
 
@@ -531,6 +538,15 @@ fn expression_value<'a>(
             {
                 return crate::inline::invoke_lambda(code, facades, number, &lambda, args, *line);
             }
+            if let (Some(left), Owner::Class(class), "plus", [Argument::Value(right)]) = (
+                dispatch.as_deref(),
+                &function.owner,
+                function.name.as_str(),
+                args.as_slice(),
+            ) && class.internal_name() == "kotlin/String"
+            {
+                return template(code, facades, &[left, right]);
+            }
             if let (Some(receiver), "invoke") = (dispatch, function.name.as_str())
                 && matches!(&function.owner, Owner::Class(class) if class.package == "kotlin"
                     && class.relative.starts_with("Function"))
@@ -595,7 +611,10 @@ fn expression_value<'a>(
                 expr.line()
             ))
         }
-        Expr::Template { parts, .. } => template(code, facades, parts),
+        Expr::Template { parts, .. } => {
+            let parts: Vec<&Expr<'a>> = parts.iter().collect();
+            template(code, facades, &parts)
+        }
         Expr::This {
             target: kt_front::fir::ThisTarget::Class(_),
             ty,
@@ -792,7 +811,7 @@ fn expression_value<'a>(
 fn template<'a>(
     code: &mut Code<'a>,
     facades: &Module<'a>,
-    parts: &[Expr<'a>],
+    parts: &[&Expr<'a>],
 ) -> Result<String, String> {
     if let [single] = parts {
         let descriptor = expression(code, facades, single)?;
@@ -821,7 +840,7 @@ fn template<'a>(
         false,
     ));
     for part in parts {
-        let parameter = match part {
+        let parameter = match *part {
             Expr::Const {
                 value: kt_front::fir::Constant::String(text),
                 ..
@@ -1291,6 +1310,11 @@ fn new_instance<'a>(
 }
 
 /// A member function of a source class, called on its receiver with `invokevirtual`.
+/// Whether a class type is an interface, whose members are called with `invokeinterface`.
+fn owner_is_interface(facades: &Module<'_>, id: &kt_front::names::ClassId) -> bool {
+    facades.is_interface(&id.internal_name())
+}
+
 fn call_member<'a>(
     code: &mut Code<'a>,
     facades: &Module<'a>,
@@ -1311,6 +1335,9 @@ fn call_member<'a>(
             ..
         } => (op::INVOKESPECIAL, id.internal_name()),
         other => match other.ty() {
+            Type::Class { id, .. } if owner_is_interface(facades, &id) => {
+                (op::INVOKEINTERFACE, id.internal_name())
+            }
             Type::Class { id, .. } => (op::INVOKEVIRTUAL, id.internal_name()),
             _ => (op::INVOKEVIRTUAL, owner.to_owned()),
         },
@@ -1320,7 +1347,7 @@ fn call_member<'a>(
         owner,
         function.name.clone(),
         descriptor.clone(),
-        false,
+        opcode == op::INVOKEINTERFACE,
     ));
     Ok(descriptor[descriptor
         .rfind(')')
@@ -2145,10 +2172,20 @@ pub fn statement<'a>(
             value: Some(value),
         } => {
             code.line(value.line());
-            let descriptor = expression(code, facades, value)?;
+            let pushed = expression(code, facades, value)?;
             if is_control_flow(value) {
                 code.line(value.line());
             }
+            // A local of a supertype of the value's class is checked to that type, and has it.
+            let descriptor = match code.types.get(id).cloned() {
+                Some(declared)
+                    if pushed.starts_with('L') && descriptor(&declared)?.starts_with('L') =>
+                {
+                    checkcast_parameter(code, value, &pushed, &declared)?;
+                    descriptor(&declared)?
+                }
+                _ => pushed,
+            };
             let slot = code.next_slot();
             code.store(&descriptor, slot);
             let start = code.here();
@@ -2367,6 +2404,27 @@ fn generic_argument(ty: &Type) -> Result<String, String> {
             let descriptor = generic_descriptor(other)?;
             Ok(crate::lambda::boxed(&descriptor))
         }
+    }
+}
+
+/// A supertype in a `Signature` attribute: its generic form with invariant type arguments, which
+/// are boxed, and no contravariance (a function type's inputs are not `-` as in a parameter).
+pub fn supertype_generic(ty: &Type) -> Result<String, String> {
+    match ty {
+        Type::Class { id, args, .. } if !args.is_empty() => {
+            let mut text = format!("L{}<", jvm_name(&id.internal_name()));
+            for argument in args {
+                match argument {
+                    TypeArg::Type(Variance::Invariant, argument) => {
+                        text.push_str(&generic_argument(argument)?)
+                    }
+                    other => return Err(format!("type argument {other:?} is not lowered yet")),
+                }
+            }
+            text.push_str(">;");
+            Ok(text)
+        }
+        other => descriptor(other),
     }
 }
 

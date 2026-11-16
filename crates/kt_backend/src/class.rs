@@ -51,7 +51,11 @@ pub fn class<'a>(
     }
     // The superclass is the supertype other than `Any`; its constructor call is the checked one.
     let superclass = symbol.supertypes.iter().find_map(|ty| match ty {
-        Type::Class { id, .. } if id.internal_name() != "kotlin/Any" => Some(id.internal_name()),
+        Type::Class { id, .. }
+            if id.internal_name() != "kotlin/Any" && !facades.is_interface(&id.internal_name()) =>
+        {
+            Some(id.internal_name())
+        }
         _ => None,
     });
     let open = symbol.modality == Modality::Open;
@@ -243,11 +247,32 @@ pub fn class<'a>(
         })
         .collect::<Result<Vec<_>, String>>()?;
     let super_name_metadata = superclass.unwrap_or_else(|| "kotlin/Any".to_owned());
+    let (interfaces, interface_metadata) = interface_supertypes(&symbol.supertypes, facades);
+    let signature = supertype_signature("java/lang/Object", &symbol.supertypes, facades)?;
+    for interface in &interfaces {
+        for (method, descriptor) in facades.interface_defaults(interface) {
+            let own = checked.functions.iter().any(|function| {
+                function.symbol.name == method
+                    && code::function_descriptor(&function.symbol).ok().as_deref()
+                        == Some(descriptor.as_str())
+            });
+            if !own {
+                methods.push(inherited_default_bridge(
+                    &name,
+                    interface,
+                    &method,
+                    &descriptor,
+                    checked.line,
+                ));
+            }
+        }
+    }
     let (d1, d2) = encode_class(
         &name,
         class_flags,
         &super_name_metadata,
         &[],
+        &interface_metadata,
         Some(&ConstructorSignature {
             parameters: value_parameters,
             descriptor: constructor_descriptor,
@@ -282,9 +307,9 @@ pub fn class<'a>(
             op::ACC_PUBLIC | op::ACC_FINAL | op::ACC_SUPER
         },
         name,
-        signature: None,
+        signature,
         super_name: Some(super_name),
-        interfaces: Vec::new(),
+        interfaces: interfaces.clone(),
         source_file: Some(source_file.to_owned()),
         source_debug: None,
         outer: None,
@@ -540,40 +565,63 @@ fn interface_class<'a>(
 ) -> Result<ClassNode, String> {
     let symbol = &checked.symbol;
     let name = symbol.id.internal_name();
-    let only_any = symbol
-        .supertypes
-        .iter()
-        .all(|ty| matches!(ty, Type::Class { id, .. } if id.internal_name() == "kotlin/Any"));
+    let only_interfaces = symbol.supertypes.iter().all(|ty| match ty {
+        Type::Class { id, .. } if id.internal_name() == "kotlin/Any" => true,
+        Type::Class { id, .. } => facades.is_interface(&id.internal_name()),
+        _ => false,
+    });
+    let (interfaces, interface_metadata) = interface_supertypes(&symbol.supertypes, facades);
+    let signature = supertype_signature("java/lang/Object", &symbol.supertypes, facades)?;
     if symbol.visibility != Visibility::Public
         || !symbol.type_params.is_empty()
         || !symbol.nested.is_empty()
         || !symbol.properties.is_empty()
         || !symbol.constructors.is_empty()
-        || !only_any
+        || !only_interfaces
     {
         return Err(format!(
-            "interface {name}: only public interfaces without properties or supertypes are lowered yet"
+            "interface {name}: only public interfaces without properties are lowered yet"
         ));
     }
     let mut methods = Vec::new();
     let mut signatures = Vec::new();
     for function in &checked.functions {
-        if function.symbol.modality != Modality::Abstract {
-            return Err(format!(
-                "interface {name}: default methods are not lowered yet"
-            ));
-        }
         let (method, produced, signature) = lower_function(function, facades, Some(&name))?;
         methods.push(method);
         methods.extend(produced);
         methods.extend(crate::facade::default_method(function, facades)?);
         signatures.push(signature);
     }
+    // Each default method is called through the interface by a bridge, which `$DefaultImpls` calls.
+    for function in checked
+        .functions
+        .iter()
+        .filter(|f| f.symbol.modality != Modality::Abstract)
+    {
+        let descriptor = code::function_descriptor(&function.symbol)?;
+        if !function.symbol.params.is_empty() {
+            return Err(format!(
+                "interface {name}: default methods with parameters are not lowered yet"
+            ));
+        }
+        methods.push(default_access_bridge(
+            &name,
+            &function.symbol.name,
+            &descriptor,
+            checked.line,
+        ));
+    }
+    let impls = default_impls_id(&symbol.id);
+    let has_defaults = checked
+        .functions
+        .iter()
+        .any(|f| f.symbol.modality != Modality::Abstract);
     let (d1, d2) = encode_class(
         &name,
         DEFAULT_FLAGS + INTERFACE_KIND + ABSTRACT_MODALITY,
         "kotlin/Any",
         &[],
+        &interface_metadata,
         None,
         &[],
         &signatures,
@@ -587,13 +635,17 @@ fn interface_class<'a>(
         version: JAVA_8_MAJOR_VERSION,
         access: op::ACC_PUBLIC | op::ACC_INTERFACE | op::ACC_ABSTRACT,
         name,
-        signature: None,
+        signature,
         super_name: Some("java/lang/Object".to_owned()),
-        interfaces: Vec::new(),
+        interfaces,
         source_file: Some(source_file.to_owned()),
         source_debug: None,
         outer: None,
-        inner_classes: Vec::new(),
+        inner_classes: if has_defaults {
+            vec![inner_class_entry(&impls)]
+        } else {
+            Vec::new()
+        },
         visible_annotations: vec![metadata_annotation(CLASS_KIND, d1, d2)],
         invisible_annotations: Vec::new(),
         fields: Vec::new(),
@@ -728,6 +780,7 @@ fn enum_class<'a>(
         DEFAULT_FLAGS + ENUM_KIND + ENUM_HAS_ENTRIES,
         "kotlin/Enum",
         std::slice::from_ref(&name),
+        &[],
         Some(&ConstructorSignature {
             parameters: Vec::new(),
             descriptor: ENUM_CONSTRUCTOR_DESCRIPTOR.to_owned(),
@@ -1145,6 +1198,7 @@ fn companion_class<'a>(
         DEFAULT_FLAGS + COMPANION_KIND,
         "kotlin/Any",
         &[],
+        &[],
         Some(&ConstructorSignature {
             parameters: Vec::new(),
             descriptor: "()V".to_owned(),
@@ -1174,4 +1228,248 @@ fn companion_class<'a>(
         fields: Vec::new(),
         methods,
     })
+}
+
+/// The class of the default methods of an interface: `Iface$DefaultImpls`.
+fn default_impls_id(interface: &kt_front::names::ClassId) -> kt_front::names::ClassId {
+    kt_front::names::ClassId::new(
+        interface.package.clone(),
+        format!("{}.DefaultImpls", interface.relative),
+    )
+}
+
+/// `$DefaultImpls` of an interface with default methods: a final class whose static methods run the
+/// default methods through the interface's bridges. Its metadata is synthetic.
+pub fn default_impls(
+    checked: &CheckedClass<'_>,
+    source_file: &str,
+) -> Result<Option<ClassNode>, String> {
+    let symbol = &checked.symbol;
+    if symbol.kind != ClassKind::Interface {
+        return Ok(None);
+    }
+    let defaults: Vec<_> = checked
+        .functions
+        .iter()
+        .filter(|f| f.symbol.modality != Modality::Abstract)
+        .collect();
+    if defaults.is_empty() {
+        return Ok(None);
+    }
+    let interface = symbol.id.internal_name();
+    let mut methods = Vec::new();
+    for function in defaults {
+        if !function.symbol.params.is_empty() {
+            return Err(format!(
+                "interface {interface}: default methods with parameters are not lowered yet"
+            ));
+        }
+        let descriptor = code::function_descriptor(&function.symbol)?;
+        let line = function
+            .symbol
+            .declaration
+            .map_or(checked.line, |declaration| declaration.line);
+        methods.push(default_impls_method(
+            &interface,
+            &function.symbol.name,
+            &descriptor,
+            line,
+        ));
+    }
+    let impls = default_impls_id(&symbol.id);
+    Ok(Some(ClassNode {
+        version: JAVA_8_MAJOR_VERSION,
+        access: op::ACC_PUBLIC | op::ACC_FINAL | op::ACC_SUPER,
+        name: impls.internal_name(),
+        signature: None,
+        super_name: Some("java/lang/Object".to_owned()),
+        interfaces: Vec::new(),
+        source_file: Some(source_file.to_owned()),
+        source_debug: None,
+        outer: None,
+        inner_classes: vec![inner_class_entry(&impls)],
+        visible_annotations: vec![crate::facade::synthetic_metadata_annotation()],
+        invisible_annotations: Vec::new(),
+        fields: Vec::new(),
+        methods,
+    }))
+}
+
+/// `public static synthetic R access$name$jd(Iface $this)`: a default method called through the
+/// interface, which `$DefaultImpls` calls. Only methods without parameters are lowered.
+fn default_access_bridge(interface: &str, name: &str, descriptor: &str, line: u32) -> MethodNode {
+    let mut code = Code::default();
+    let start = code.new_label();
+    code.mark(start);
+    let this = code.anonymous_parameter("$this", &format!("L{interface};"), start);
+    code.insn(Insn::Var(op::ALOAD, i32::from(this)));
+    code.line(line);
+    code.insn(Insn::Method(
+        op::INVOKESPECIAL,
+        interface.to_owned(),
+        name.to_owned(),
+        descriptor.to_owned(),
+        true,
+    ));
+    let result = &descriptor[2..];
+    code.return_value(result);
+    let end = code.new_label();
+    code.mark(end);
+    MethodNode {
+        access: op::ACC_PUBLIC | op::ACC_STATIC | op::ACC_SYNTHETIC,
+        name: format!("access${name}$jd"),
+        descriptor: format!("(L{interface};){result}"),
+        signature: None,
+        exceptions: Vec::new(),
+        visible_annotations: Vec::new(),
+        invisible_annotations: Vec::new(),
+        visible_parameter_annotations: Vec::new(),
+        invisible_parameter_annotations: Vec::new(),
+        code: Some(code.finish(end)),
+    }
+}
+
+/// `public static R name(Iface $this)` in `$DefaultImpls`: calls the interface's access bridge.
+fn default_impls_method(interface: &str, name: &str, descriptor: &str, line: u32) -> MethodNode {
+    let result = &descriptor[2..];
+    let receiver = format!("L{interface};");
+    let not_null = crate::facade::annotation("Lorg/jetbrains/annotations/NotNull;");
+    let mut code = Code::default();
+    let start = code.new_label();
+    code.mark(start);
+    let this = code.anonymous_parameter("$this", &receiver, start);
+    code.line(line);
+    code.insn(Insn::Var(op::ALOAD, i32::from(this)));
+    code.insn(Insn::Method(
+        op::INVOKESTATIC,
+        interface.to_owned(),
+        format!("access${name}$jd"),
+        format!("({receiver}){result}"),
+        true,
+    ));
+    code.return_value(result);
+    let end = code.new_label();
+    code.mark(end);
+    // kotlinc hides these methods: `@Deprecated`, with the `Deprecated` attribute.
+    let reference_result = result.starts_with('L');
+    MethodNode {
+        access: op::ACC_PUBLIC | op::ACC_STATIC | op::ACC_DEPRECATED,
+        name: name.to_owned(),
+        descriptor: format!("({receiver}){result}"),
+        signature: None,
+        exceptions: Vec::new(),
+        visible_annotations: vec![crate::facade::annotation("Ljava/lang/Deprecated;")],
+        invisible_annotations: if reference_result {
+            vec![not_null.clone()]
+        } else {
+            Vec::new()
+        },
+        visible_parameter_annotations: Vec::new(),
+        invisible_parameter_annotations: vec![vec![not_null]],
+        code: Some(code.finish(end)),
+    }
+}
+
+/// The bridge of a default method of an interface that a class implements without overriding it:
+/// `public bridge R name() { return Iface.super.name(); }`, at the class's line.
+fn inherited_default_bridge(
+    class: &str,
+    interface: &str,
+    name: &str,
+    descriptor: &str,
+    line: u32,
+) -> MethodNode {
+    let result = &descriptor[2..];
+    let mut code = Code::default();
+    let start = code.new_label();
+    code.mark(start);
+    code.this_local(class, start);
+    code.line(line);
+    code.insn(Insn::Var(op::ALOAD, 0));
+    code.insn(Insn::Method(
+        op::INVOKESPECIAL,
+        interface.to_owned(),
+        name.to_owned(),
+        descriptor.to_owned(),
+        true,
+    ));
+    code.return_value(result);
+    let end = code.new_label();
+    code.mark(end);
+    MethodNode {
+        access: op::ACC_PUBLIC | op::ACC_BRIDGE,
+        name: name.to_owned(),
+        descriptor: descriptor.to_owned(),
+        signature: None,
+        exceptions: Vec::new(),
+        visible_annotations: Vec::new(),
+        invisible_annotations: if result.starts_with('L') {
+            vec![crate::facade::annotation(
+                "Lorg/jetbrains/annotations/NotNull;",
+            )]
+        } else {
+            Vec::new()
+        },
+        visible_parameter_annotations: Vec::new(),
+        invisible_parameter_annotations: Vec::new(),
+        code: Some(code.finish(end)),
+    }
+}
+
+/// The JVM interface names of the interface supertypes of a class (a function type is its JVM
+/// interface), and their Kotlin names with their type arguments, which the metadata records.
+fn interface_supertypes(
+    supertypes: &[Type],
+    facades: &Module<'_>,
+) -> (Vec<String>, Vec<(String, Vec<String>)>) {
+    let interfaces: Vec<&Type> = supertypes
+        .iter()
+        .filter(
+            |ty| matches!(ty, Type::Class { id, .. } if facades.is_interface(&id.internal_name())),
+        )
+        .collect();
+    let jvm = interfaces
+        .iter()
+        .filter_map(|ty| match ty {
+            Type::Class { id, .. } => Some(code::jvm_name(&id.internal_name())),
+            _ => None,
+        })
+        .collect();
+    let metadata = interfaces
+        .iter()
+        .filter_map(|ty| match ty {
+            Type::Class { id, .. } => Some((
+                id.internal_name(),
+                code::type_arguments(ty).unwrap_or_default(),
+            )),
+            _ => None,
+        })
+        .collect();
+    (jvm, metadata)
+}
+
+/// The `Signature` of a class whose interface supertypes have type arguments: the superclass, then
+/// each interface in its generic form. None when no supertype is generic.
+fn supertype_signature(
+    superclass: &str,
+    supertypes: &[Type],
+    facades: &Module<'_>,
+) -> Result<Option<String>, String> {
+    let interfaces: Vec<&Type> = supertypes
+        .iter()
+        .filter(
+            |ty| matches!(ty, Type::Class { id, .. } if facades.is_interface(&id.internal_name())),
+        )
+        .collect();
+    if !interfaces
+        .iter()
+        .any(|ty| matches!(ty, Type::Class { args, .. } if !args.is_empty()))
+    {
+        return Ok(None);
+    }
+    let mut text = format!("L{superclass};");
+    for ty in interfaces {
+        text.push_str(&code::supertype_generic(ty)?);
+    }
+    Ok(Some(text))
 }

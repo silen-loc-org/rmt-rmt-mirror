@@ -24,6 +24,10 @@ const FILE_FACADE_KIND: i32 = 2;
 const FILE_FACADE_EXTRA_FLAGS: i32 = 48;
 /// `k` of `kotlin.Metadata` for a class.
 pub const CLASS_KIND: i32 = 1;
+/// The metadata kind of a synthetic class, such as `$DefaultImpls`.
+const SYNTHETIC_CLASS_KIND: i32 = 3;
+/// The `xi` flags that kotlinc writes into the metadata of `$DefaultImpls`.
+const DEFAULT_IMPLS_EXTRA_FLAGS: i32 = 816;
 
 /// The facade's internal name for a source file: `main.kt` in package `p` is `p/MainKt`.
 pub fn facade_name(package: &str, source_file: &str) -> String {
@@ -90,6 +94,30 @@ pub fn class<'a>(
 
 /// The `kotlin.Metadata` annotation of a class file: its kind, its metadata version, and the
 /// `d1`/`d2` strings that encode the declarations.
+/// The `kotlin.Metadata` of a class kotlinc generates for a default-method implementation (the
+/// `$DefaultImpls` of an interface): a synthetic class kind with no data.
+pub fn synthetic_metadata_annotation() -> AnnotationNode {
+    AnnotationNode {
+        descriptor: "Lkotlin/Metadata;".to_owned(),
+        values: vec![
+            (
+                "mv".to_owned(),
+                AnnotationValue::Array(
+                    METADATA_VERSION
+                        .iter()
+                        .map(|v| AnnotationValue::Int(*v))
+                        .collect(),
+                ),
+            ),
+            ("k".to_owned(), AnnotationValue::Int(SYNTHETIC_CLASS_KIND)),
+            (
+                "xi".to_owned(),
+                AnnotationValue::Int(DEFAULT_IMPLS_EXTRA_FLAGS),
+            ),
+        ],
+    }
+}
+
 pub fn metadata_annotation(kind: i32, d1: Vec<String>, d2: Vec<String>) -> AnnotationNode {
     AnnotationNode {
         descriptor: "Lkotlin/Metadata;".to_owned(),

@@ -70,6 +70,12 @@ pub fn compile<'a>(
                 path: format!("{}.class", class.name),
                 bytes: class.to_bytes(),
             });
+            if let Some(impls) = class::default_impls(checked, &source_file)? {
+                outputs.push(Output {
+                    path: format!("{}.class", impls.name),
+                    bytes: impls.to_bytes(),
+                });
+            }
         }
         let functions = &check.functions[index];
         if functions.is_empty() {

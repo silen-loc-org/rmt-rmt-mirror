@@ -11,10 +11,13 @@ use std::rc::Rc;
 use kt_front::Classpath;
 use kt_front::check::{CheckedFunction, ModuleCheck};
 use kt_front::fir::{Expr, Local, LocalId, Statement};
-use kt_front::symbols::FunctionSymbol;
+use kt_front::symbols::{ClassKind, FunctionSymbol, Modality};
 use kt_front::types::Type;
 
 use crate::library::{self, LibraryMethod};
+
+/// The class-file flag of an interface.
+const ACC_INTERFACE: i32 = 0x0200;
 
 /// A function declared `inline`: its body, with the lines that its virtual lines map from.
 pub struct InlineBody<'a> {
@@ -62,6 +65,12 @@ pub struct Module<'a> {
     files: RefCell<Vec<FileLines>>,
     classpath: &'a Classpath,
     libraries: RefCell<HashMap<(String, String, String), Rc<LibraryMethod>>>,
+    /// The internal names of the interfaces declared in the module.
+    interfaces: std::collections::HashSet<String>,
+    /// Whether each library class named as a supertype is an interface, from its class file.
+    library_interfaces: RefCell<HashMap<String, bool>>,
+    /// The default methods (with a body) of each interface of the module: name and descriptor.
+    interface_defaults: HashMap<String, Vec<(String, String)>>,
 }
 
 impl<'a> Module<'a> {
@@ -73,6 +82,32 @@ impl<'a> Module<'a> {
         check: &ModuleCheck<'a>,
         classpath: &'a Classpath,
     ) -> Self {
+        let interfaces = check
+            .classes
+            .iter()
+            .flatten()
+            .filter(|class| class.symbol.kind == ClassKind::Interface)
+            .map(|class| class.symbol.id.internal_name())
+            .collect();
+        let interface_defaults = check
+            .classes
+            .iter()
+            .flatten()
+            .filter(|class| class.symbol.kind == ClassKind::Interface)
+            .map(|class| {
+                let defaults = class
+                    .functions
+                    .iter()
+                    .filter(|function| function.symbol.modality != Modality::Abstract)
+                    .filter_map(|function| {
+                        crate::code::function_descriptor(&function.symbol)
+                            .ok()
+                            .map(|descriptor| (function.symbol.name.clone(), descriptor))
+                    })
+                    .collect();
+                (class.symbol.id.internal_name(), defaults)
+            })
+            .collect();
         let mut inline = HashMap::new();
         for functions in &check.functions {
             for function in functions {
@@ -98,7 +133,37 @@ impl<'a> Module<'a> {
             ),
             classpath,
             libraries: RefCell::new(HashMap::new()),
+            interfaces,
+            library_interfaces: RefCell::new(HashMap::new()),
+            interface_defaults,
         }
+    }
+
+    /// The default methods of an interface of the module: name and descriptor.
+    pub fn interface_defaults(&self, internal: &str) -> Vec<(String, String)> {
+        self.interface_defaults
+            .get(internal)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// Whether a class is an interface: a class of the module, or a library class whose class file
+    /// has the interface flag.
+    pub fn is_interface(&self, internal: &str) -> bool {
+        if self.interfaces.contains(internal) {
+            return true;
+        }
+        if let Some(known) = self.library_interfaces.borrow().get(internal) {
+            return *known;
+        }
+        let interface = match self.classpath.class_file(&crate::code::jvm_name(internal)) {
+            Ok(Some(bytes)) => kt_asm::reader::read_class(&bytes).access & ACC_INTERFACE != 0,
+            _ => false,
+        };
+        self.library_interfaces
+            .borrow_mut()
+            .insert(internal.to_owned(), interface);
+        interface
     }
 
     /// The body of an inline function, if the symbol is one.

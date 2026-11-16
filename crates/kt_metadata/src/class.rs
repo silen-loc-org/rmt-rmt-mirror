@@ -104,6 +104,7 @@ pub fn encode_class(
     class_flags: i32,
     superclass: &str,
     superclass_arguments: &[String],
+    interfaces: &[(String, Vec<String>)],
     constructor: Option<&ConstructorSignature>,
     properties: &[PropertySignature],
     functions: &[FunctionSignature],
@@ -119,16 +120,32 @@ pub fn encode_class(
         class.int32(FIELD_CLASS_FLAGS, class_flags);
     }
     class.int32(FIELD_CLASS_FQ_NAME, strings.class_name_index(internal_name));
-    let mut supertype = Message::new();
-    for argument in superclass_arguments {
-        let mut argument_type = Message::new();
-        argument_type.int32(FIELD_TYPE_CLASS_NAME, strings.class_name_index(argument));
-        let mut type_argument = Message::new();
-        type_argument.message(FIELD_ARGUMENT_TYPE, argument_type);
-        supertype.message(FIELD_TYPE_ARGUMENT, type_argument);
+    // A class with interfaces and no superclass has no `Any` supertype: kotlinc lists the interfaces.
+    if superclass != "kotlin/Any" || interfaces.is_empty() {
+        let mut supertype = Message::new();
+        for argument in superclass_arguments {
+            let mut argument_type = Message::new();
+            argument_type.int32(FIELD_TYPE_CLASS_NAME, strings.class_name_index(argument));
+            let mut type_argument = Message::new();
+            type_argument.message(FIELD_ARGUMENT_TYPE, argument_type);
+            supertype.message(FIELD_TYPE_ARGUMENT, type_argument);
+        }
+        supertype.int32(FIELD_TYPE_CLASS_NAME, strings.class_name_index(superclass));
+        class.message(FIELD_CLASS_SUPERTYPE, supertype);
     }
-    supertype.int32(FIELD_TYPE_CLASS_NAME, strings.class_name_index(superclass));
-    class.message(FIELD_CLASS_SUPERTYPE, supertype);
+    for (interface, arguments) in interfaces {
+        let mut supertype = Message::new();
+        let interface_index = strings.class_name_index(interface);
+        for argument in arguments {
+            let mut argument_type = Message::new();
+            argument_type.int32(FIELD_TYPE_CLASS_NAME, strings.class_name_index(argument));
+            let mut type_argument = Message::new();
+            type_argument.message(FIELD_ARGUMENT_TYPE, argument_type);
+            supertype.message(FIELD_TYPE_ARGUMENT, type_argument);
+        }
+        supertype.int32(FIELD_TYPE_CLASS_NAME, interface_index);
+        class.message(FIELD_CLASS_SUPERTYPE, supertype);
+    }
 
     let constructor_message = constructor.map(|constructor| {
         let mut message = Message::new();
