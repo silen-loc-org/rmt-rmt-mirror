@@ -378,9 +378,6 @@ pub fn lower_function<'a>(
 ) -> Result<(MethodNode, Vec<MethodNode>, FunctionSignature), String> {
     let symbol = &function.symbol;
     let names = type_parameter_names(symbol)?;
-    if symbol.receiver.is_some() {
-        return Err(format!("{}: receivers are not lowered yet", symbol.name));
-    }
 
     let descriptor = code::function_descriptor(symbol)?;
     let open = instance.is_some() && symbol.modality == Modality::Open;
@@ -408,6 +405,15 @@ pub fn lower_function<'a>(
         code.this_local(owner, start);
     }
     let mut parameter_annotations = Vec::new();
+    if let Some(receiver) = &symbol.receiver {
+        let slot = code.anonymous_parameter(
+            &format!("$this${}", symbol.name),
+            &code::descriptor(receiver)?,
+            start,
+        );
+        code.receiver = Some(slot);
+        parameter_annotations.push(nullability(receiver).map(annotation).into_iter().collect());
+    }
     for (value, id) in symbol.params.iter().zip(&function.body.parameters) {
         let parameter_descriptor = code::parameter_descriptor(value)?;
         code.parameter(*id, &parameter_descriptor, start);
@@ -417,6 +423,23 @@ pub fn lower_function<'a>(
                 .into_iter()
                 .collect::<Vec<_>>(),
         );
+    }
+    if let Some(receiver) = symbol
+        .receiver
+        .as_ref()
+        .filter(|_| !abstract_member && !private)
+        && nullability(receiver) == Some(NOT_NULL)
+    {
+        let slot = code.receiver.expect("the receiver has a slot");
+        code.insn(Insn::Var(op::ALOAD, i32::from(slot)));
+        code.insn(Insn::Ldc(Constant::String("<this>".to_owned())));
+        code.insn(Insn::Method(
+            op::INVOKESTATIC,
+            "kotlin/jvm/internal/Intrinsics".to_owned(),
+            "checkNotNullParameter".to_owned(),
+            "(Ljava/lang/Object;Ljava/lang/String;)V".to_owned(),
+            false,
+        ));
     }
     for (value, id) in symbol
         .params
@@ -540,6 +563,22 @@ pub fn lower_function<'a>(
         },
     };
     let signature = FunctionSignature {
+        receiver: symbol
+            .receiver
+            .as_ref()
+            .map(|receiver| -> Result<ValueParameter, String> {
+                Ok(ValueParameter {
+                    name: "<this>".to_owned(),
+                    class_name: code::metadata_class(receiver)?,
+                    nullable: code::is_nullable(receiver),
+                    type_parameter: None,
+                    arguments: code::type_arguments(receiver)?,
+                    declares_default: false,
+                    alias: None,
+                    vararg_element: None,
+                })
+            })
+            .transpose()?,
         name: symbol.name.clone(),
         type_parameters: names.clone(),
         parameters: symbol

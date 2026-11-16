@@ -550,6 +550,7 @@ fn function(
     flags: i32,
 ) -> Result<FunctionSignature, String> {
     Ok(FunctionSignature {
+        receiver: None,
         return_nullable: code::is_nullable(return_type),
         ..function_named(name, parameters, &code::metadata_class(return_type)?, flags)
     })
@@ -563,6 +564,7 @@ fn function_named(
     flags: i32,
 ) -> FunctionSignature {
     FunctionSignature {
+        receiver: None,
         return_alias: None,
         type_parameters: Vec::new(),
         name: name.to_owned(),

@@ -13,6 +13,7 @@ const FIELD_PACKAGE_FUNCTION: u32 = 3;
 const FIELD_FUNCTION_NAME: u32 = 2;
 const FIELD_FUNCTION_RETURN_TYPE: u32 = 3;
 const FIELD_FUNCTION_VALUE_PARAMETER: u32 = 6;
+const FIELD_FUNCTION_RECEIVER_TYPE: u32 = 5;
 const FIELD_VALUE_PARAMETER_NAME: u32 = 2;
 const FIELD_VALUE_PARAMETER_TYPE: u32 = 3;
 const FIELD_VALUE_PARAMETER_VARARG_ELEMENT_TYPE: u32 = 4;
@@ -72,6 +73,8 @@ pub struct FunctionSignature {
     pub type_parameters: Vec<String>,
     pub parameters: Vec<ValueParameter>,
     /// JVM internal name of the return type, such as `kotlin/Unit` or `kotlin/Int`.
+    /// The receiver of an extension function: its class, nullability and type arguments.
+    pub receiver: Option<ValueParameter>,
     pub return_type: String,
     pub return_nullable: bool,
     /// The JVM internal names of the type arguments of the return type, such as `kotlin/String` in
@@ -138,6 +141,41 @@ pub(crate) fn abbreviated_type(strings: &mut StringTable, alias: &str) -> Messag
     let mut message = Message::new();
     message.int32(FIELD_TYPE_ALIAS_NAME, strings.string_index(alias));
     message
+}
+
+/// The `Type` message of a value parameter's type (or of a receiver).
+fn value_type_message(strings: &mut StringTable, parameter: &ValueParameter) -> Message {
+    let mut parameter_type = Message::new();
+    match &parameter.type_parameter {
+        Some(type_parameter) => parameter_type.int32(
+            FIELD_TYPE_PARAMETER_NAME_REFERENCE,
+            strings.string_index(type_parameter),
+        ),
+        None => {
+            if parameter.nullable {
+                parameter_type.int32(FIELD_TYPE_NULLABLE, 1);
+            }
+            let class_index = strings.class_name_index(&parameter.class_name);
+            for argument in &parameter.arguments {
+                let mut argument_type = Message::new();
+                argument_type.int32(FIELD_TYPE_CLASS_NAME, strings.class_name_index(argument));
+                let mut type_argument = Message::new();
+                if parameter.vararg_element.is_some() {
+                    type_argument.int32(FIELD_ARGUMENT_PROJECTION, PROJECTION_OUT);
+                }
+                type_argument.message(FIELD_ARGUMENT_TYPE, argument_type);
+                parameter_type.message(FIELD_TYPE_ARGUMENT, type_argument);
+            }
+            parameter_type.int32(FIELD_TYPE_CLASS_NAME, class_index);
+            if let Some(alias) = &parameter.alias {
+                parameter_type.message(
+                    FIELD_TYPE_ABBREVIATED_TYPE,
+                    abbreviated_type(strings, alias),
+                );
+            }
+        }
+    }
+    parameter_type
 }
 
 pub fn encode_file_facade(
@@ -214,37 +252,7 @@ pub fn encode_file_facade(
                 FIELD_VALUE_PARAMETER_NAME,
                 strings.string_index(&parameter.name),
             );
-            let mut parameter_type = Message::new();
-            match &parameter.type_parameter {
-                Some(type_parameter) => parameter_type.int32(
-                    FIELD_TYPE_PARAMETER_NAME_REFERENCE,
-                    strings.string_index(type_parameter),
-                ),
-                None => {
-                    if parameter.nullable {
-                        parameter_type.int32(FIELD_TYPE_NULLABLE, 1);
-                    }
-                    let class_index = strings.class_name_index(&parameter.class_name);
-                    for argument in &parameter.arguments {
-                        let mut argument_type = Message::new();
-                        argument_type
-                            .int32(FIELD_TYPE_CLASS_NAME, strings.class_name_index(argument));
-                        let mut type_argument = Message::new();
-                        if parameter.vararg_element.is_some() {
-                            type_argument.int32(FIELD_ARGUMENT_PROJECTION, PROJECTION_OUT);
-                        }
-                        type_argument.message(FIELD_ARGUMENT_TYPE, argument_type);
-                        parameter_type.message(FIELD_TYPE_ARGUMENT, type_argument);
-                    }
-                    parameter_type.int32(FIELD_TYPE_CLASS_NAME, class_index);
-                    if let Some(alias) = &parameter.alias {
-                        parameter_type.message(
-                            FIELD_TYPE_ABBREVIATED_TYPE,
-                            abbreviated_type(&mut strings, alias),
-                        );
-                    }
-                }
-            }
+            let parameter_type = value_type_message(&mut strings, parameter);
             value.message(FIELD_VALUE_PARAMETER_TYPE, parameter_type);
             if let Some(element) = &parameter.vararg_element {
                 let mut element_type = Message::new();
@@ -263,6 +271,10 @@ pub fn encode_file_facade(
         message.message(FIELD_FUNCTION_RETURN_TYPE, return_type);
         for type_parameter in type_parameters {
             message.message(FIELD_FUNCTION_TYPE_PARAMETER, type_parameter);
+        }
+        if let Some(receiver) = &function.receiver {
+            let receiver_type = value_type_message(&mut strings, receiver);
+            message.message(FIELD_FUNCTION_RECEIVER_TYPE, receiver_type);
         }
         for value in parameters {
             message.message(FIELD_FUNCTION_VALUE_PARAMETER, value);
@@ -303,6 +315,7 @@ mod tests {
 
     fn unit_function(name: &str) -> FunctionSignature {
         FunctionSignature {
+            receiver: None,
             name: name.to_owned(),
             type_parameters: Vec::new(),
             parameters: Vec::new(),

@@ -33,6 +33,8 @@ pub struct Code<'a> {
     pub(crate) slots: HashMap<LocalId, (u16, String)>,
     /// The source name of each local of the body, for the `LocalVariableTable`.
     pub(crate) names: HashMap<LocalId, String>,
+    /// The slot of the extension receiver of the function, which is its first parameter.
+    pub(crate) receiver: Option<u16>,
     /// The declared type of each local of the body.
     pub(crate) types: HashMap<LocalId, Type>,
     /// The class that holds the method, and the name of the enclosing function (for the names of
@@ -462,6 +464,9 @@ pub fn parameter_descriptor(parameter: &ValueParam) -> Result<String, String> {
 /// The descriptor of a function's parameters and return type, from its signature.
 pub fn function_descriptor<'a>(function: &FunctionSymbol<'a>) -> Result<String, String> {
     let mut text = String::from("(");
+    if let Some(receiver) = &function.receiver {
+        text.push_str(&descriptor(receiver)?);
+    }
     for parameter in &function.params {
         text.push_str(&parameter_descriptor(parameter)?);
     }
@@ -623,6 +628,18 @@ fn expression_value<'a>(
             code.insn(Insn::Var(op::ALOAD, 0));
             descriptor(ty)
         }
+        Expr::This {
+            target: kt_front::fir::ThisTarget::Receiver(_),
+            ty,
+            ..
+        } => {
+            let slot = code
+                .receiver
+                .ok_or_else(|| "`this` of an extension receiver outside its function".to_owned())?;
+            let value = descriptor(ty)?;
+            code.load(&value, slot);
+            Ok(value)
+        }
         Expr::New {
             constructor,
             args,
@@ -667,6 +684,16 @@ fn expression_value<'a>(
                 facade: Some(facade),
                 ..
             } => call_static_extension(code, facades, function, &facade.clone(), receiver, args),
+            Owner::Package { facade: None, .. } => match &function.origin {
+                Origin::Source { file } => {
+                    let facade = facades[*file].clone();
+                    call_static_extension(code, facades, function, &facade, receiver, args)
+                }
+                _ => Err(format!(
+                    "an extension call of `{}` is not lowered yet",
+                    function.name
+                )),
+            },
             _ => Err(format!(
                 "an extension call of `{}` is not lowered yet",
                 function.name
@@ -1378,8 +1405,7 @@ fn call_static_extension<'a>(
         checkcast_parameter(code, receiver, &pushed, receiver_type)?;
     }
     let mask = arguments(code, facades, function, args)?;
-    let base = function_descriptor(function)?;
-    let descriptor = format!("({wanted}{}", &base[1..]);
+    let descriptor = function_descriptor(function)?;
     let return_part = descriptor[descriptor
         .rfind(')')
         .expect("a descriptor has a closing parenthesis")
