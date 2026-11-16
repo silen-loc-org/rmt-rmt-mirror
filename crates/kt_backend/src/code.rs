@@ -69,6 +69,8 @@ pub struct Code<'a> {
     /// The lambda methods of the body, in the order they were made, and how many lambdas so far.
     pub lambdas: Vec<kt_asm::tree::MethodNode>,
     pub lambda_count: u32,
+    /// Whether the code is the body of a lambda, whose lambdas are named after it (`main$lambda$0$0`).
+    pub is_lambda: bool,
     /// The first slot that is free: locals and temporaries are allocated from it, and a scope frees
     /// the slots of its locals when it ends.
     next_slot: u16,
@@ -330,6 +332,7 @@ impl<'a> Code<'a> {
         Code {
             owner: self.owner.clone(),
             function_name: name.to_owned(),
+            is_lambda: true,
             names: self.names.clone(),
             this_class: self.this_class.clone(),
             outer_field: self.outer_field.clone(),
@@ -391,12 +394,17 @@ impl<'a> Code<'a> {
     /// local.
     pub fn declare_at(&mut self, id: LocalId, descriptor: &str, slot: u16, start: usize) {
         self.slots.insert(id, (slot, descriptor.to_owned()));
+        let name = self
+            .names
+            .get(&id)
+            .cloned()
+            .unwrap_or_else(|| "<local>".to_owned());
+        // A temporary (`<destruct>`, a destructured parameter) has no name in the table.
+        if name.starts_with('<') {
+            return;
+        }
         let node = LocalVariableNode {
-            name: self
-                .names
-                .get(&id)
-                .cloned()
-                .unwrap_or_else(|| "<local>".to_owned()),
+            name,
             descriptor: descriptor.to_owned(),
             signature: None,
             start,
@@ -681,8 +689,25 @@ pub fn expression<'a>(
         if matches!(wanted.as_str(), "I" | "Z" | "C" | "J" | "D" | "F") {
             return crate::lambda::unbox_result(code, &wanted);
         }
-        // An inlined library call leaves the value of its lambda, which has the call's type.
+        // An inlined library call with a lambda leaves the value of the lambda, which has the call's
+        // type. Otherwise the library's own erased value is cast to the call's type.
         if function.flags.inline && function.flags.body_class.is_some() && wanted.starts_with('L') {
+            let Expr::Call { args, .. } = expr else {
+                unreachable!("matched as a call above");
+            };
+            let has_lambda = args.iter().any(|argument| {
+                matches!(
+                    argument,
+                    Argument::Value(Expr::Lambda(_) | Expr::CallableReference { .. })
+                )
+            });
+            if has_lambda {
+                return Ok(wanted);
+            }
+            code.insn(Insn::Type(
+                op::CHECKCAST,
+                wanted[1..wanted.len() - 1].to_owned(),
+            ));
             return Ok(wanted);
         }
     }
@@ -2567,7 +2592,8 @@ fn when_branch<'a>(
 ) -> Result<(), String> {
     match result {
         Some(descriptor) => {
-            if expression(code, facades, body)? != descriptor {
+            let pushed = expression(code, facades, body)?;
+            if pushed != descriptor && !(pushed.starts_with('L') && descriptor.starts_with('L')) {
                 return Err("the branches of a when have different types".to_owned());
             }
             Ok(())
@@ -3048,6 +3074,31 @@ fn condition_value<'a>(
     facades: &Module<'a>,
     expr: &Expr<'a>,
 ) -> Result<String, String> {
+    use kt_front::fir::EqualityOperator as Eq;
+    // A `double` or `float` `==` is itself the value: the boolean that the compare makes, as kotlinc
+    // has it (the `if` and the `!=` jump on that boolean instead).
+    if let Expr::Equality {
+        operator: Eq::Equals,
+        left,
+        right,
+        ..
+    } = expr
+        && matches!(descriptor(&left.ty()).as_deref(), Ok("D" | "F"))
+    {
+        let descriptor = operands(code, facades, left, right)?;
+        let compare = wide_compare(&descriptor, false)
+            .ok_or_else(|| "a comparison of other types is not lowered yet".to_owned())?;
+        let unequal = code.new_label();
+        let done = code.new_label();
+        code.op(compare);
+        code.insn(Insn::Jump(op::IFNE, unequal));
+        code.push_int(1);
+        code.insn(Insn::Jump(op::GOTO, done));
+        code.mark(unequal);
+        code.push_int(0);
+        code.mark(done);
+        return Ok("Z".to_owned());
+    }
     let when_false = code.new_label();
     let end = code.new_label();
     jump(code, facades, expr, when_false, false)?;
@@ -3145,7 +3196,21 @@ fn jump<'a>(
             right,
             ..
         } => {
-            operands(code, facades, left, right)?;
+            let descriptor = operands(code, facades, left, right)?;
+            if let Some(compare) = wide_compare(
+                &descriptor,
+                matches!(operator, Cmp::Greater | Cmp::GreaterOrEqual),
+            ) {
+                code.op(compare);
+                let opcode = match (operator, when_true) {
+                    (Cmp::Less, true) | (Cmp::GreaterOrEqual, false) => op::IFLT,
+                    (Cmp::Less, false) | (Cmp::GreaterOrEqual, true) => op::IFGE,
+                    (Cmp::Greater, true) | (Cmp::LessOrEqual, false) => op::IFGT,
+                    (Cmp::Greater, false) | (Cmp::LessOrEqual, true) => op::IFLE,
+                };
+                code.insn(Insn::Jump(opcode, label));
+                return Ok(());
+            }
             let operator = match (operator, when_true) {
                 (Cmp::Less, true) | (Cmp::GreaterOrEqual, false) => op::IF_ICMPLT,
                 (Cmp::Less, false) | (Cmp::GreaterOrEqual, true) => op::IF_ICMPGE,
@@ -3169,9 +3234,38 @@ fn jump<'a>(
             right,
             ..
         } => {
-            operands(code, facades, left, right)?;
+            let descriptor = operands(code, facades, left, right)?;
             let equal = matches!(operator, Eq::Equals | Eq::Identity);
             let jump_when_equal = equal == when_true;
+            if descriptor == "J" {
+                code.op(op::LCMP);
+                code.insn(Insn::Jump(
+                    if jump_when_equal { op::IFEQ } else { op::IFNE },
+                    label,
+                ));
+                return Ok(());
+            }
+            if let Some(compare) = wide_compare(&descriptor, false) {
+                // kotlinc has the equality as a value, `1` or `0`, and jumps on that value.
+                let unequal = code.new_label();
+                let done = code.new_label();
+                code.op(compare);
+                code.insn(Insn::Jump(op::IFNE, unequal));
+                code.push_int(1);
+                code.insn(Insn::Jump(op::GOTO, done));
+                code.mark(unequal);
+                code.push_int(0);
+                code.mark(done);
+                code.insn(Insn::Jump(
+                    if equal == when_true {
+                        op::IFNE
+                    } else {
+                        op::IFEQ
+                    },
+                    label,
+                ));
+                return Ok(());
+            }
             code.insn(Insn::Jump(
                 if jump_when_equal {
                     op::IF_ICMPEQ
@@ -3331,13 +3425,27 @@ fn operands<'a>(
     facades: &Module<'a>,
     left: &Expr<'a>,
     right: &Expr<'a>,
-) -> Result<(), String> {
+) -> Result<String, String> {
     let first = expression(code, facades, left)?;
     let second = expression(code, facades, right)?;
-    if first != second || !matches!(first.as_str(), "I" | "Z" | "C") {
+    if first != second || !matches!(first.as_str(), "I" | "Z" | "C" | "J" | "F" | "D") {
         return Err("a comparison of other types is not lowered yet".to_owned());
     }
-    Ok(())
+    Ok(first)
+}
+
+/// The compare instruction of two `long`, `float` or `double` operands, which leaves an `int` for
+/// the jump: `lcmp`, or `fcmpl`/`fcmpg` and `dcmpl`/`dcmpg`. kotlinc takes the `g` form for `<`,
+/// `<=`, `==` and `!=`, and the `l` form for `>` and `>=`, so that a NaN compares as false.
+fn wide_compare(descriptor: &str, greater: bool) -> Option<i32> {
+    match (descriptor, greater) {
+        ("J", _) => Some(op::LCMP),
+        ("F", false) => Some(op::FCMPG),
+        ("F", true) => Some(op::FCMPL),
+        ("D", false) => Some(op::DCMPG),
+        ("D", true) => Some(op::DCMPL),
+        _ => None,
+    }
 }
 
 /// A statement of a block. Each one starts a line; temporaries of a statement are freed after it.
@@ -3466,6 +3574,41 @@ pub fn statement<'a>(
             counted_loop(
                 code, facades, *loop_key, *variable, start, last, body, *line,
             )
+        }
+        Statement::Destructuring {
+            temporary,
+            value,
+            components,
+        } => {
+            code.line(value.line());
+            // A value that is a local is read in place; any other is stored in a temporary first.
+            match value {
+                Expr::GetLocal { id, ty, .. }
+                    if *id != STACKED
+                        && code.slots.contains_key(id)
+                        && code.slot_of(*id).1 == descriptor(ty)? =>
+                {
+                    let slot = code.slot_of(*id);
+                    code.slots.insert(*temporary, slot);
+                }
+                _ => {
+                    let descriptor = expression(code, facades, value)?;
+                    let slot = code.temporary(&descriptor);
+                    code.store(&descriptor, slot);
+                    code.slots.insert(*temporary, (slot, descriptor));
+                }
+            }
+            for (id, call) in components {
+                let pushed = expression(code, facades, call)?;
+                // A generic component (`K` of a `Map.Entry`) is cast to its type, as it is stored.
+                checkcast_parameter(code, call, &pushed, &call.ty())?;
+                let descriptor = descriptor(&call.ty())?;
+                let slot = code.next_slot();
+                code.store(&descriptor, slot);
+                let start = code.here();
+                code.declare(*id, &descriptor, start, false);
+            }
+            Ok(())
         }
         _ => Err("this statement is not lowered yet".to_owned()),
     }
@@ -3838,6 +3981,9 @@ pub fn jvm_name(internal: &str) -> String {
         }
         "kotlin/collections/Set" | "kotlin/collections/MutableSet" => "java/util/Set",
         "kotlin/collections/Map" | "kotlin/collections/MutableMap" => "java/util/Map",
+        "kotlin/collections/Map$Entry" | "kotlin/collections/MutableMap$MutableEntry" => {
+            "java/util/Map$Entry"
+        }
         "kotlin/collections/Iterable" | "kotlin/collections/MutableIterable" => {
             "java/lang/Iterable"
         }

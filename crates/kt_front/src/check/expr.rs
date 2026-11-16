@@ -2761,6 +2761,8 @@ impl<'s, 'a> Checker<'s, 'a> {
         self.lambda_keys.push(key);
         let mut parameters = Vec::new();
         let mut parameter_types = Vec::new();
+        // The components of destructured parameters, bound at the start of the body.
+        let mut destructured: Vec<Statement<'a>> = Vec::new();
         if lambda.has_arrow || !lambda.parameters.is_empty() {
             for (index, parameter) in lambda.parameters.iter().enumerate() {
                 let expected_type = expected_params.get(index).cloned().unwrap_or(Type::Error);
@@ -2787,6 +2789,7 @@ impl<'s, 'a> Checker<'s, 'a> {
                             lambda.line,
                         );
                         parameters.push(id);
+                        let mut components = Vec::new();
                         for (index, name) in names.iter().enumerate() {
                             let receiver = Expr::GetLocal {
                                 id,
@@ -2807,9 +2810,24 @@ impl<'s, 'a> Checker<'s, 'a> {
                                 lambda.line,
                             )?;
                             if let Some(name) = name {
-                                self.declare_local(name, call.ty(), LocalKind::Val, lambda.line);
+                                let local = self.declare_local(
+                                    name,
+                                    call.ty(),
+                                    LocalKind::Val,
+                                    lambda.line,
+                                );
+                                components.push((local, call));
                             }
                         }
+                        destructured.push(Statement::Destructuring {
+                            temporary: id,
+                            value: Expr::GetLocal {
+                                id,
+                                ty: expected_type.clone(),
+                                line: lambda.line,
+                            },
+                            components,
+                        });
                     }
                 }
             }
@@ -2842,7 +2860,10 @@ impl<'s, 'a> Checker<'s, 'a> {
             expected: expected_body.clone(),
             returned: Vec::new(),
         });
-        let body = self.block(&lambda.body, expected_body.as_ref(), false)?;
+        let mut body = self.block(&lambda.body, expected_body.as_ref(), false)?;
+        if let Expr::Block { statements, .. } = &mut body {
+            statements.splice(0..0, destructured);
+        }
         let target = self.targets.pop().expect("pushed above");
         self.tower = saved_tower;
         self.scopes.pop();

@@ -253,9 +253,7 @@ fn lower_body<'a>(
             }
             code.line(value.line());
             let pushed = expression(code, facades, value)?;
-            if pushed != return_descriptor {
-                return Err("a lambda body does not have the type of its function type".to_owned());
-            }
+            checkcast_result(code, &pushed, return_descriptor)?;
             code.return_value(return_descriptor);
             Ok(())
         }
@@ -273,16 +271,30 @@ fn lower_body<'a>(
                 ));
                 code.return_value(UNIT);
             } else {
-                if pushed != return_descriptor {
-                    return Err(
-                        "a lambda body does not have the type of its function type".to_owned()
-                    );
-                }
+                checkcast_result(code, &pushed, return_descriptor)?;
                 code.return_value(return_descriptor);
             }
             Ok(())
         }
     }
+}
+
+/// The value of a lambda body, cast to the result of its function type when it is a reference of
+/// another type (a `String` for a `CharSequence` result, as kotlinc casts it).
+fn checkcast_result(code: &mut Code<'_>, pushed: &str, wanted: &str) -> Result<(), String> {
+    if pushed == wanted {
+        return Ok(());
+    }
+    if !(pushed.starts_with('L') && wanted.starts_with('L')) {
+        return Err("a lambda body does not have the type of its function type".to_owned());
+    }
+    if wanted != OBJECT {
+        code.insn(Insn::Type(
+            op::CHECKCAST,
+            wanted[1..wanted.len() - 1].to_owned(),
+        ));
+    }
+    Ok(())
 }
 
 /// A lambda: its method is added to the code's lambdas, and the value is an `invokedynamic` that
@@ -296,7 +308,11 @@ pub fn lambda<'a>(
         return Err("lambdas with a receiver are not lowered yet".to_owned());
     }
     let (params, ret) = function_types(&lambda.ty)?;
-    let name = format!("{}$lambda${}", code.function_name, code.lambda_count);
+    let name = if code.is_lambda {
+        format!("{}${}", code.function_name, code.lambda_count)
+    } else {
+        format!("{}$lambda${}", code.function_name, code.lambda_count)
+    };
     code.lambda_count += 1;
     let mut captured_descriptors = Vec::new();
     for capture in &lambda.captures {
@@ -377,14 +393,14 @@ pub fn lambda<'a>(
     )?;
     let end = body.new_label();
     body.mark(end);
-    if !body.lambdas.is_empty() {
-        return Err("a lambda inside a lambda is not lowered yet".to_owned());
-    }
     let method_descriptor = format!(
         "({}{}){return_descriptor}",
         captured_descriptors.concat(),
         parameter_descriptors.concat()
     );
+    // The lambdas inside this one are methods of the class too, before this one, as kotlinc has them.
+    let nested = std::mem::take(&mut body.lambdas);
+    code.lambdas.extend(nested);
     code.lambdas.push(MethodNode {
         access: op::ACC_PRIVATE | op::ACC_STATIC | op::ACC_FINAL,
         name: name.clone(),
