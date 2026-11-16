@@ -187,6 +187,19 @@ impl Code {
         self.next_slot = saved;
     }
 
+    /// Names a slot that was allocated with `temporary`: a local variable of the table, from `start`
+    /// to the end of the method.
+    pub fn name_local(&mut self, name: &str, descriptor: &str, slot: u16, start: usize) {
+        self.open.push(LocalVariableNode {
+            name: name.to_owned(),
+            descriptor: descriptor.to_owned(),
+            signature: None,
+            start,
+            end: usize::MAX,
+            index: i32::from(slot),
+        });
+    }
+
     /// Allocates a temporary of the given descriptor; it is freed by the enclosing scope.
     pub fn temporary(&mut self, descriptor: &str) -> u16 {
         let slot = self.next_slot;
@@ -381,6 +394,22 @@ pub fn expression(code: &mut Code, facades: &[String], expr: &Expr<'_>) -> Resul
                 (dispatch, &function.origin, &function.owner)
             {
                 return call_source_function(code, facades, function, *file, args);
+            }
+            if let (Some(receiver), Owner::Class(class)) = (dispatch, &function.owner)
+                && class.internal_name() == "kotlin/Any"
+                && matches!(function.name.as_str(), "toString" | "hashCode" | "equals")
+                && descriptor(&receiver.ty())
+                    .is_ok_and(|d| d.starts_with('L') && d != "Ljava/lang/Object;")
+            {
+                // A member of `Any` on a class value is called on the class, as kotlinc names it.
+                return call_member(
+                    code,
+                    facades,
+                    receiver,
+                    function,
+                    &class.internal_name(),
+                    args,
+                );
             }
             if let (Some(receiver), Origin::Source { .. }, Owner::Class(class)) =
                 (dispatch, &function.origin, &function.owner)

@@ -17,6 +17,7 @@ use kt_metadata::{
 };
 
 use crate::code::{self, Code};
+use crate::data;
 use crate::facade::{
     CLASS_KIND, JAVA_8_MAJOR_VERSION, annotation, lower_function, metadata_annotation, nullability,
 };
@@ -65,7 +66,6 @@ pub fn class(
         || !symbol.nested.is_empty()
         || !symbol.enum_entries.is_empty()
         || symbol.companion.is_some()
-        || symbol.is_data
         || symbol.is_inner
         || (superclass.is_some() && !matches!(checked.super_call, Some(Expr::New { .. })))
     {
@@ -78,6 +78,8 @@ pub fn class(
         .unwrap_or_else(|| "java/lang/Object".to_owned());
     let class_flags = if object {
         DEFAULT_FLAGS + OBJECT_KIND
+    } else if symbol.is_data {
+        DEFAULT_FLAGS + data::CLASS_FLAG
     } else if sealed {
         DEFAULT_FLAGS + SEALED_MODALITY
     } else if abstract_class {
@@ -183,6 +185,10 @@ pub fn class(
         let (method, signature) = lower_function(function, facades, Some(&name))?;
         methods.push(method);
         signatures.push(signature);
+    }
+    if symbol.is_data {
+        methods.extend(data::members(&name, &symbol.properties)?);
+        signatures.extend(data::metadata(&name, &symbol.properties)?);
     }
     if sealed {
         methods.push(sealed_marker_constructor(&name));
