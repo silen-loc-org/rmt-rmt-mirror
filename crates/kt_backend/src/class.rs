@@ -85,9 +85,13 @@ pub fn class<'a>(
         || !symbol.enum_entries.is_empty()
         || symbol.is_inner
         || (superclass.is_some() && !matches!(checked.super_call, Some(Expr::New { .. })))
+        || symbol
+            .supertypes
+            .iter()
+            .any(crate::lambda::is_function_type)
     {
         return Err(format!(
-            "class {name}: only public classes whose superclass is a source class with a checked constructor call are lowered yet"
+            "class {name}: only public classes whose superclass is a source class with a checked constructor call, and no function type as a supertype, are lowered yet"
         ));
     }
     let super_name = superclass
