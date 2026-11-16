@@ -178,7 +178,7 @@ pub fn default_method(
     }
     let mut slots = Vec::new();
     for (value, id) in symbol.params.iter().zip(&function.body.parameters) {
-        let parameter_descriptor = code::descriptor(&value.ty)?;
+        let parameter_descriptor = code::parameter_descriptor(value)?;
         let slot = code.temporary(&parameter_descriptor);
         code.alias(*id, slot, &parameter_descriptor);
         slots.push((slot, parameter_descriptor));
@@ -252,16 +252,7 @@ pub fn lower_function(
             symbol.name
         ));
     }
-    if symbol
-        .params
-        .iter()
-        .any(|parameter| parameter.vararg_element.is_some())
-    {
-        return Err(format!(
-            "{}: vararg parameters are not lowered yet",
-            symbol.name
-        ));
-    }
+
     let descriptor = code::function_descriptor(symbol)?;
     let open = instance.is_some() && symbol.modality == Modality::Open;
     let private = symbol.visibility == Visibility::Private;
@@ -280,7 +271,7 @@ pub fn lower_function(
     }
     let mut parameter_annotations = Vec::new();
     for (value, id) in symbol.params.iter().zip(&function.body.parameters) {
-        let parameter_descriptor = code::descriptor(&value.ty)?;
+        let parameter_descriptor = code::parameter_descriptor(value)?;
         code.parameter(*id, &parameter_descriptor, start);
         parameter_annotations.push(
             nullability(&value.ty)
@@ -350,22 +341,37 @@ pub fn lower_function(
         .map(annotation)
         .into_iter()
         .collect();
+    let varargs = if symbol
+        .params
+        .iter()
+        .any(|value| value.vararg_element.is_some())
+    {
+        op::ACC_VARARGS
+    } else {
+        0
+    };
+    let has_vararg = symbol
+        .params
+        .iter()
+        .any(|value| value.vararg_element.is_some());
+    let jvm_descriptor = descriptor.clone();
     let method = MethodNode {
-        access: if abstract_member {
-            op::ACC_PUBLIC | op::ACC_ABSTRACT
-        } else if instance.is_some() {
-            if private {
-                op::ACC_PRIVATE | op::ACC_FINAL
-            } else if open {
-                op::ACC_PUBLIC
+        access: varargs
+            | if abstract_member {
+                op::ACC_PUBLIC | op::ACC_ABSTRACT
+            } else if instance.is_some() {
+                if private {
+                    op::ACC_PRIVATE | op::ACC_FINAL
+                } else if open {
+                    op::ACC_PUBLIC
+                } else {
+                    op::ACC_PUBLIC | op::ACC_FINAL
+                }
+            } else if private {
+                op::ACC_PRIVATE | op::ACC_STATIC | op::ACC_FINAL
             } else {
-                op::ACC_PUBLIC | op::ACC_FINAL
-            }
-        } else if private {
-            op::ACC_PRIVATE | op::ACC_STATIC | op::ACC_FINAL
-        } else {
-            op::ACC_PUBLIC | op::ACC_STATIC | op::ACC_FINAL
-        },
+                op::ACC_PUBLIC | op::ACC_STATIC | op::ACC_FINAL
+            },
         name: symbol.name.clone(),
         descriptor,
         signature: None,
@@ -395,13 +401,22 @@ pub fn lower_function(
             .map(|value| {
                 Ok(ValueParameter {
                     name: value.name.clone(),
-                    class_name: code::metadata_class(&value.ty)?,
+                    class_name: match &value.vararg_element {
+                        Some(_) => "kotlin/Array".to_owned(),
+                        None => code::metadata_class(&value.ty)?,
+                    },
                     nullable: code::is_nullable(&value.ty),
                     type_parameter: None,
-                    arguments: Vec::new(),
+                    arguments: match &value.vararg_element {
+                        Some(element) => vec![code::metadata_class(element)?],
+                        None => Vec::new(),
+                    },
                     declares_default: value.has_default,
                     alias: None,
-                    vararg_element: None,
+                    vararg_element: match &value.vararg_element {
+                        Some(element) => Some(code::metadata_class(element)?),
+                        None => None,
+                    },
                 })
             })
             .collect::<Result<_, String>>()?,
@@ -410,7 +425,7 @@ pub fn lower_function(
         return_arguments: Vec::new(),
         return_type_parameter: None,
         return_alias: None,
-        jvm_descriptor: None,
+        jvm_descriptor: has_vararg.then_some(jvm_descriptor),
         version_requirement: false,
         flags: visibility_flags(symbol.visibility)
             + if abstract_member {

@@ -7,7 +7,7 @@ use kt_asm::opcodes as op;
 use kt_asm::symbols::Constant;
 use kt_asm::tree::{CodeNode, Insn, LocalVariableNode};
 use kt_front::fir::{Argument, Expr, LocalId, Statement};
-use kt_front::symbols::{FunctionSymbol, Origin, Owner};
+use kt_front::symbols::{FunctionSymbol, Origin, Owner, ValueParam};
 use kt_front::types::Type;
 
 /// The instructions of a method under construction.
@@ -342,17 +342,19 @@ pub fn metadata_class(ty: &Type) -> Result<String, String> {
     }
 }
 
+/// The JVM descriptor of a parameter: a `vararg` is an array of its element type.
+pub fn parameter_descriptor(parameter: &ValueParam) -> Result<String, String> {
+    match &parameter.vararg_element {
+        Some(element) => Ok(format!("[{}", descriptor(element)?)),
+        None => descriptor(&parameter.ty),
+    }
+}
+
 /// The descriptor of a function's parameters and return type, from its signature.
 pub fn function_descriptor(function: &FunctionSymbol<'_>) -> Result<String, String> {
     let mut text = String::from("(");
     for parameter in &function.params {
-        if parameter.vararg_element.is_some() {
-            return Err(format!(
-                "{}: vararg parameters are not lowered yet",
-                function.name
-            ));
-        }
-        text.push_str(&descriptor(&parameter.ty)?);
+        text.push_str(&parameter_descriptor(parameter)?);
     }
     text.push(')');
     text.push_str(&descriptor(&function.return_type)?);
@@ -393,7 +395,7 @@ pub fn expression(code: &mut Code, facades: &[String], expr: &Expr<'_>) -> Resul
             if let (None, Origin::Source { file }, Owner::Package { .. }) =
                 (dispatch, &function.origin, &function.owner)
             {
-                return call_source_function(code, facades, function, *file, args);
+                return call_source_function(code, facades, function, *file, args, *line);
             }
             if let (Some(receiver), Owner::Class(class)) = (dispatch, &function.owner)
                 && class.internal_name() == "kotlin/Any"
@@ -778,11 +780,9 @@ pub fn arguments(
                 mask |= 1 << index;
                 continue;
             }
-            Argument::Vararg(_) => {
-                return Err(format!(
-                    "{}: vararg arguments are not lowered yet",
-                    function.name
-                ));
+            Argument::Vararg(elements) => {
+                vararg_array(code, facades, function, elements)?;
+                continue;
             }
         };
         // A smart cast passed on as its declared type needs no cast: the operand is passed.
@@ -800,6 +800,69 @@ pub fn arguments(
         }
     }
     Ok(mask)
+}
+
+/// The array of a `vararg` parameter: an empty one is `anewarray` of no elements; otherwise the
+/// array is kept in a temporary while each element is stored, as kotlinc does. Reference elements
+/// only; spread arguments (`*array`) are not lowered yet.
+fn vararg_array(
+    code: &mut Code,
+    facades: &[String],
+    function: &FunctionSymbol<'_>,
+    elements: &[(bool, Expr<'_>)],
+) -> Result<(), String> {
+    let parameter = function
+        .params
+        .iter()
+        .find(|parameter| parameter.vararg_element.is_some())
+        .ok_or_else(|| {
+            format!(
+                "{}: a vararg argument has no vararg parameter",
+                function.name
+            )
+        })?;
+    let element = parameter.vararg_element.as_ref().ok_or_else(|| {
+        format!(
+            "{}: a vararg argument has no vararg parameter",
+            function.name
+        )
+    })?;
+    let element_name = class_internal_name(element)?;
+    if elements.iter().any(|(spread, _)| *spread) {
+        return Err(format!(
+            "{}: spread arguments are not lowered yet",
+            function.name
+        ));
+    }
+    let array = format!("[{}", descriptor(element)?);
+    if elements.is_empty() {
+        code.push_int(0);
+        code.insn(Insn::Type(op::ANEWARRAY, element_name));
+        return Ok(());
+    }
+    let slot = code.temporary(&array);
+    code.push_int(i32::try_from(elements.len()).expect("too many arguments"));
+    code.insn(Insn::Type(op::ANEWARRAY, element_name));
+    code.store(&array, slot);
+    for (index, (_, value)) in elements.iter().enumerate() {
+        code.load(&array, slot);
+        code.push_int(i32::try_from(index).expect("too many arguments"));
+        expression(code, facades, value)?;
+        code.op(op::AASTORE);
+    }
+    code.load(&array, slot);
+    Ok(())
+}
+
+/// Whether a call starts with an empty `vararg` array. Such a call's code begins with the array,
+/// which emits no line of its own, so kotlinc sets the call's line at the call instead.
+fn starts_with_empty_vararg(args: &[Argument<'_>]) -> bool {
+    matches!(args.first(), Some(Argument::Vararg(elements)) if elements.is_empty())
+}
+
+/// Whether an expression is a call that starts with an empty `vararg` argument.
+fn is_empty_vararg_call(expr: &Expr<'_>) -> bool {
+    matches!(expr, Expr::Call { args, .. } if starts_with_empty_vararg(args))
 }
 
 /// The value that a call pushes for a parameter it leaves to its default: `0` for a primitive
@@ -961,11 +1024,16 @@ fn call_source_function(
     function: &FunctionSymbol<'_>,
     file: usize,
     args: &[Argument<'_>],
+    line: u32,
 ) -> Result<String, String> {
     let facade = facades
         .get(file)
         .ok_or_else(|| format!("{}: the file of the function is unknown", function.name))?;
     let mask = arguments(code, facades, function, args)?;
+    if starts_with_empty_vararg(args) {
+        // An empty `vararg` array emits no line of its own, so the call's line is set at the call.
+        code.line(line);
+    }
     let descriptor = function_descriptor(function)?;
     let return_part = descriptor[descriptor
         .rfind(')')
@@ -1653,7 +1721,9 @@ pub fn statement(
             Ok(())
         }
         Statement::Expr(expr) => {
-            code.line(expr.line());
+            if !is_empty_vararg_call(expr) {
+                code.line(expr.line());
+            }
             let saved = code.save_slots();
             let pushed = expression(code, facades, expr)?;
             discard(code, &pushed);
