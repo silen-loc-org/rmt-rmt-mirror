@@ -11,9 +11,9 @@ use kt_front::fir::Expr;
 use kt_front::symbols::{ClassKind, Modality, Owner, Visibility};
 use kt_front::types::Type;
 use kt_metadata::{
-    ABSTRACT_MODALITY, ConstructorSignature, DEFAULT_FLAGS, INTERFACE_JVM_FLAGS, INTERFACE_KIND,
-    OBJECT_KIND, OPEN_MODALITY, PRIVATE_VISIBILITY, PROTECTED_VISIBILITY, PropertySignature,
-    SEALED_MODALITY, ValueParameter, encode_class,
+    ABSTRACT_MODALITY, ConstructorSignature, DEFAULT_FLAGS, ENUM_HAS_ENTRIES, ENUM_KIND,
+    INTERFACE_JVM_FLAGS, INTERFACE_KIND, OBJECT_KIND, OPEN_MODALITY, PRIVATE_VISIBILITY,
+    PROTECTED_VISIBILITY, PropertySignature, SEALED_MODALITY, ValueParameter, encode_class,
 };
 
 use crate::code::{self, Code};
@@ -40,6 +40,9 @@ pub fn class(
     let name = symbol.id.internal_name();
     if symbol.kind == ClassKind::Interface {
         return interface_class(checked, source_file, facades, module);
+    }
+    if symbol.kind == ClassKind::Enum {
+        return enum_class(checked, source_file, module);
     }
     // The superclass is the supertype other than `Any`; its constructor call is the checked one.
     let superclass = symbol.supertypes.iter().find_map(|ty| match ty {
@@ -579,6 +582,383 @@ fn sealed_marker_constructor(class: &str) -> MethodNode {
         access: op::ACC_PUBLIC | op::ACC_SYNTHETIC,
         name: "<init>".to_owned(),
         descriptor: "(Lkotlin/jvm/internal/DefaultConstructorMarker;)V".to_owned(),
+        signature: None,
+        exceptions: Vec::new(),
+        visible_annotations: Vec::new(),
+        invisible_annotations: Vec::new(),
+        visible_parameter_annotations: Vec::new(),
+        invisible_parameter_annotations: Vec::new(),
+        code: Some(code.finish(end)),
+    }
+}
+
+/// An `enum class` with entries and no constructor parameters, properties or member functions.
+/// kotlinc gives it the superclass `Enum<C>` with the private constructor `(String, int)`, the entry
+/// fields, `$VALUES` and `$ENTRIES`, and the members `values`, `valueOf`, `getEntries` and the
+/// synthetic `$values`, which the static initializer calls to build the array.
+fn enum_class(
+    checked: &CheckedClass<'_>,
+    source_file: &str,
+    module: Option<&str>,
+) -> Result<ClassNode, String> {
+    let symbol = &checked.symbol;
+    let name = symbol.id.internal_name();
+    let array = format!("[L{name};");
+    let entries_descriptor = "Lkotlin/enums/EnumEntries;";
+    if symbol.modality != Modality::Final
+        || symbol.visibility != Visibility::Public
+        || !symbol.type_params.is_empty()
+        || !symbol.nested.is_empty()
+        || symbol.companion.is_some()
+        || symbol.is_data
+        || symbol.is_inner
+        || symbol
+            .properties
+            .iter()
+            .any(|property| property.name != "entries" || property.declaration.is_some())
+        || !checked.functions.is_empty()
+        || symbol
+            .supertypes
+            .iter()
+            .any(|ty| !matches!(ty, Type::Class { id, .. } if id.internal_name() == "kotlin/Enum"))
+    {
+        return Err(format!(
+            "enum {name}: only public enums without properties, member functions or nested classes are lowered yet"
+        ));
+    }
+    let [constructor] = symbol.constructors.as_slice() else {
+        return Err(format!("enum {name}: one primary constructor is expected"));
+    };
+    if !constructor.params.is_empty() {
+        return Err(format!(
+            "enum {name}: constructor parameters are not lowered yet"
+        ));
+    }
+    let entries = &symbol.enum_entries;
+
+    let mut fields: Vec<FieldNode> = entries
+        .iter()
+        .map(|entry| FieldNode {
+            access: op::ACC_PUBLIC | op::ACC_STATIC | op::ACC_FINAL | op::ACC_ENUM,
+            name: entry.clone(),
+            descriptor: format!("L{name};"),
+            signature: None,
+            constant: None::<Constant>,
+            visible_annotations: Vec::new(),
+            invisible_annotations: Vec::new(),
+        })
+        .collect();
+    let synthetic = op::ACC_PRIVATE | op::ACC_STATIC | op::ACC_FINAL | op::ACC_SYNTHETIC;
+    for (field, descriptor) in [
+        ("$VALUES", array.as_str()),
+        ("$ENTRIES", entries_descriptor),
+    ] {
+        fields.push(FieldNode {
+            access: synthetic,
+            name: field.to_owned(),
+            descriptor: descriptor.to_owned(),
+            signature: None,
+            constant: None::<Constant>,
+            visible_annotations: Vec::new(),
+            invisible_annotations: Vec::new(),
+        });
+    }
+
+    let mut methods = vec![enum_constructor(&name, checked.line)];
+    methods.push(enum_values(&name, &array));
+    methods.push(enum_value_of(&name));
+    methods.push(enum_get_entries(&name, entries_descriptor));
+    methods.push(enum_build_values(&name, entries, &array));
+    methods.push(enum_initializer(
+        &name,
+        checked.line,
+        entries,
+        &array,
+        entries_descriptor,
+    ));
+
+    let (d1, d2) = encode_class(
+        &name,
+        DEFAULT_FLAGS + ENUM_KIND + ENUM_HAS_ENTRIES,
+        "kotlin/Enum",
+        std::slice::from_ref(&name),
+        Some(&ConstructorSignature {
+            parameters: Vec::new(),
+            descriptor: ENUM_CONSTRUCTOR_DESCRIPTOR.to_owned(),
+            flags: PRIVATE_VISIBILITY,
+        }),
+        &[],
+        &[],
+        &[],
+        entries,
+        None,
+        module,
+        0,
+    );
+    Ok(ClassNode {
+        version: JAVA_8_MAJOR_VERSION,
+        access: op::ACC_PUBLIC | op::ACC_FINAL | op::ACC_SUPER | op::ACC_ENUM,
+        name: name.clone(),
+        signature: Some(format!("Ljava/lang/Enum<L{name};>;")),
+        super_name: Some("java/lang/Enum".to_owned()),
+        interfaces: Vec::new(),
+        source_file: Some(source_file.to_owned()),
+        source_debug: None,
+        outer: None,
+        inner_classes: Vec::new(),
+        visible_annotations: vec![metadata_annotation(CLASS_KIND, d1, d2)],
+        invisible_annotations: Vec::new(),
+        fields,
+        methods,
+    })
+}
+
+const ENUM_CONSTRUCTOR_DESCRIPTOR: &str = "(Ljava/lang/String;I)V";
+
+/// `private C(String $enum$name, int $enum$ordinal) { super($enum$name, $enum$ordinal); }`, with the
+/// generic signature `()V` that leaves the two synthetic parameters out.
+fn enum_constructor(class: &str, line: u32) -> MethodNode {
+    let mut code = Code::default();
+    let start = code.new_label();
+    code.mark(start);
+    code.this_local(class, start);
+    let name_slot = code.anonymous_parameter("$enum$name", "Ljava/lang/String;", start);
+    let ordinal_slot = code.anonymous_parameter("$enum$ordinal", "I", start);
+    code.line(line);
+    code.insn(Insn::Var(op::ALOAD, 0));
+    code.insn(Insn::Var(op::ALOAD, i32::from(name_slot)));
+    code.insn(Insn::Var(op::ILOAD, i32::from(ordinal_slot)));
+    code.insn(Insn::Method(
+        op::INVOKESPECIAL,
+        "java/lang/Enum".to_owned(),
+        "<init>".to_owned(),
+        ENUM_CONSTRUCTOR_DESCRIPTOR.to_owned(),
+        false,
+    ));
+    code.op(op::RETURN);
+    let end = code.new_label();
+    code.mark(end);
+    MethodNode {
+        access: op::ACC_PRIVATE,
+        name: "<init>".to_owned(),
+        descriptor: ENUM_CONSTRUCTOR_DESCRIPTOR.to_owned(),
+        signature: Some("()V".to_owned()),
+        exceptions: Vec::new(),
+        visible_annotations: Vec::new(),
+        invisible_annotations: Vec::new(),
+        visible_parameter_annotations: Vec::new(),
+        invisible_parameter_annotations: Vec::new(),
+        code: Some(code.finish(end)),
+    }
+}
+
+/// `public static C[] values() { return $VALUES.clone(); }`, cloned as `Object.clone` and cast.
+fn enum_values(class: &str, array: &str) -> MethodNode {
+    let mut code = Code::default();
+    let start = code.new_label();
+    code.mark(start);
+    code.insn(Insn::Field(
+        op::GETSTATIC,
+        class.to_owned(),
+        "$VALUES".to_owned(),
+        array.to_owned(),
+    ));
+    code.insn(Insn::Method(
+        op::INVOKEVIRTUAL,
+        "java/lang/Object".to_owned(),
+        "clone".to_owned(),
+        "()Ljava/lang/Object;".to_owned(),
+        false,
+    ));
+    code.insn(Insn::Type(op::CHECKCAST, array.to_owned()));
+    code.return_value(array);
+    let end = code.new_label();
+    code.mark(end);
+    MethodNode {
+        access: op::ACC_PUBLIC | op::ACC_STATIC,
+        name: "values".to_owned(),
+        descriptor: format!("(){array}"),
+        signature: None,
+        exceptions: Vec::new(),
+        visible_annotations: Vec::new(),
+        invisible_annotations: Vec::new(),
+        visible_parameter_annotations: Vec::new(),
+        invisible_parameter_annotations: Vec::new(),
+        code: Some(code.finish(end)),
+    }
+}
+
+/// `public static C valueOf(String value) { return (C) Enum.valueOf(C.class, value); }`.
+fn enum_value_of(class: &str) -> MethodNode {
+    let mut code = Code::default();
+    let start = code.new_label();
+    code.mark(start);
+    code.anonymous_parameter("value", "Ljava/lang/String;", start);
+    code.insn(Insn::Ldc(Constant::Class(class.to_owned())));
+    code.insn(Insn::Var(op::ALOAD, 0));
+    code.insn(Insn::Method(
+        op::INVOKESTATIC,
+        "java/lang/Enum".to_owned(),
+        "valueOf".to_owned(),
+        "(Ljava/lang/Class;Ljava/lang/String;)Ljava/lang/Enum;".to_owned(),
+        false,
+    ));
+    code.insn(Insn::Type(op::CHECKCAST, class.to_owned()));
+    code.return_value(&format!("L{class};"));
+    let end = code.new_label();
+    code.mark(end);
+    MethodNode {
+        access: op::ACC_PUBLIC | op::ACC_STATIC,
+        name: "valueOf".to_owned(),
+        descriptor: format!("(Ljava/lang/String;)L{class};"),
+        signature: None,
+        exceptions: Vec::new(),
+        visible_annotations: Vec::new(),
+        invisible_annotations: Vec::new(),
+        visible_parameter_annotations: Vec::new(),
+        invisible_parameter_annotations: Vec::new(),
+        code: Some(code.finish(end)),
+    }
+}
+
+/// `public static EnumEntries<C> getEntries() { return $ENTRIES; }`, annotated `@NotNull`.
+fn enum_get_entries(class: &str, entries_descriptor: &str) -> MethodNode {
+    let mut code = Code::default();
+    let start = code.new_label();
+    code.mark(start);
+    code.insn(Insn::Field(
+        op::GETSTATIC,
+        class.to_owned(),
+        "$ENTRIES".to_owned(),
+        entries_descriptor.to_owned(),
+    ));
+    code.return_value(entries_descriptor);
+    let end = code.new_label();
+    code.mark(end);
+    MethodNode {
+        access: op::ACC_PUBLIC | op::ACC_STATIC,
+        name: "getEntries".to_owned(),
+        descriptor: format!("(){entries_descriptor}"),
+        signature: Some(format!("()Lkotlin/enums/EnumEntries<L{class};>;")),
+        exceptions: Vec::new(),
+        visible_annotations: Vec::new(),
+        invisible_annotations: vec![annotation("Lorg/jetbrains/annotations/NotNull;")],
+        visible_parameter_annotations: Vec::new(),
+        invisible_parameter_annotations: Vec::new(),
+        code: Some(code.finish(end)),
+    }
+}
+
+/// `private static C[] $values() { return new C[] { A, B, ... }; }`.
+fn enum_build_values(class: &str, entries: &[String], array: &str) -> MethodNode {
+    let mut code = Code::default();
+    let start = code.new_label();
+    code.mark(start);
+    code.push_int(i32::try_from(entries.len()).expect("too many entries"));
+    code.insn(Insn::Type(op::ANEWARRAY, class.to_owned()));
+    let slot = code.temporary(array);
+    code.store(array, slot);
+    for (index, entry) in entries.iter().enumerate() {
+        code.load(array, slot);
+        code.push_int(i32::try_from(index).expect("too many entries"));
+        code.insn(Insn::Field(
+            op::GETSTATIC,
+            class.to_owned(),
+            entry.clone(),
+            format!("L{class};"),
+        ));
+        code.op(op::AASTORE);
+    }
+    code.load(array, slot);
+    code.return_value(array);
+    let end = code.new_label();
+    code.mark(end);
+    MethodNode {
+        access: op::ACC_PRIVATE | op::ACC_STATIC | op::ACC_FINAL | op::ACC_SYNTHETIC,
+        name: "$values".to_owned(),
+        descriptor: format!("(){array}"),
+        signature: None,
+        exceptions: Vec::new(),
+        visible_annotations: Vec::new(),
+        invisible_annotations: Vec::new(),
+        visible_parameter_annotations: Vec::new(),
+        invisible_parameter_annotations: Vec::new(),
+        code: Some(code.finish(end)),
+    }
+}
+
+/// `static { A = new C("A", 0); ...; $VALUES = $values(); $ENTRIES = EnumEntriesKt.enumEntries(...); }`,
+/// with the line of the class declaration at its start.
+fn enum_initializer(
+    class: &str,
+    line: u32,
+    entries: &[String],
+    array: &str,
+    entries_descriptor: &str,
+) -> MethodNode {
+    let mut code = Code::default();
+    let start = code.new_label();
+    code.mark(start);
+    code.line(line);
+    for (index, entry) in entries.iter().enumerate() {
+        code.insn(Insn::Type(op::NEW, class.to_owned()));
+        code.op(op::DUP);
+        code.insn(Insn::Ldc(Constant::String(entry.clone())));
+        code.push_int(i32::try_from(index).expect("too many entries"));
+        code.insn(Insn::Method(
+            op::INVOKESPECIAL,
+            class.to_owned(),
+            "<init>".to_owned(),
+            ENUM_CONSTRUCTOR_DESCRIPTOR.to_owned(),
+            false,
+        ));
+        code.insn(Insn::Field(
+            op::PUTSTATIC,
+            class.to_owned(),
+            entry.clone(),
+            format!("L{class};"),
+        ));
+    }
+    code.insn(Insn::Method(
+        op::INVOKESTATIC,
+        class.to_owned(),
+        "$values".to_owned(),
+        format!("(){array}"),
+        false,
+    ));
+    code.insn(Insn::Field(
+        op::PUTSTATIC,
+        class.to_owned(),
+        "$VALUES".to_owned(),
+        array.to_owned(),
+    ));
+    code.insn(Insn::Field(
+        op::GETSTATIC,
+        class.to_owned(),
+        "$VALUES".to_owned(),
+        array.to_owned(),
+    ));
+    code.insn(Insn::Type(op::CHECKCAST, "[Ljava/lang/Enum;".to_owned()));
+    code.insn(Insn::Method(
+        op::INVOKESTATIC,
+        "kotlin/enums/EnumEntriesKt".to_owned(),
+        "enumEntries".to_owned(),
+        "([Ljava/lang/Enum;)Lkotlin/enums/EnumEntries;".to_owned(),
+        false,
+    ));
+    code.insn(Insn::Field(
+        op::PUTSTATIC,
+        class.to_owned(),
+        "$ENTRIES".to_owned(),
+        entries_descriptor.to_owned(),
+    ));
+    code.op(op::RETURN);
+    let end = code.new_label();
+    code.mark(end);
+    MethodNode {
+        access: op::ACC_STATIC,
+        name: "<clinit>".to_owned(),
+        descriptor: "()V".to_owned(),
         signature: None,
         exceptions: Vec::new(),
         visible_annotations: Vec::new(),
