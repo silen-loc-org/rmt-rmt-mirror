@@ -102,7 +102,7 @@ impl Code {
         }
     }
 
-    fn push_int(&mut self, value: i32) {
+    pub fn push_int(&mut self, value: i32) {
         match value {
             -1..=5 => self.op(op::ICONST_0 + value),
             -128..=127 => self.insn(Insn::IntOp(op::BIPUSH, value)),
@@ -256,6 +256,7 @@ pub fn expression(code: &mut Code, facades: &[String], expr: &Expr<'_>) -> Resul
                 expr.line()
             ))
         }
+        Expr::Template { parts, .. } => template(code, facades, parts),
         Expr::Return { value, .. } => {
             match value {
                 Some(value) => {
@@ -268,6 +269,79 @@ pub fn expression(code: &mut Code, facades: &[String], expr: &Expr<'_>) -> Resul
         }
         other => Err(format!("unsupported expression at line {}", other.line())),
     }
+}
+
+/// A string template. A single value is `String.valueOf`; otherwise a `StringBuilder` gets each
+/// part: a one-character text as a `char`, other text as a `String`, and values by their type.
+fn template(code: &mut Code, facades: &[String], parts: &[Expr<'_>]) -> Result<String, String> {
+    if let [single] = parts {
+        let descriptor = expression(code, facades, single)?;
+        let parameter = if descriptor == "I" {
+            "I"
+        } else {
+            "Ljava/lang/Object;"
+        };
+        code.insn(Insn::Method(
+            op::INVOKESTATIC,
+            "java/lang/String".to_owned(),
+            "valueOf".to_owned(),
+            format!("({parameter})Ljava/lang/String;"),
+            false,
+        ));
+        return Ok("Ljava/lang/String;".to_owned());
+    }
+    let builder = "java/lang/StringBuilder";
+    code.insn(Insn::Type(op::NEW, builder.to_owned()));
+    code.op(op::DUP);
+    code.insn(Insn::Method(
+        op::INVOKESPECIAL,
+        builder.to_owned(),
+        "<init>".to_owned(),
+        "()V".to_owned(),
+        false,
+    ));
+    for part in parts {
+        let parameter = match part {
+            Expr::Const {
+                value: kt_front::fir::Constant::String(text),
+                ..
+            } => {
+                let mut chars = text.encode_utf16();
+                match (chars.next(), chars.next()) {
+                    (Some(unit), None) => {
+                        code.push_int(i32::from(unit));
+                        "C".to_owned()
+                    }
+                    _ => {
+                        code.insn(Insn::Ldc(Constant::String(text.clone())));
+                        "Ljava/lang/String;".to_owned()
+                    }
+                }
+            }
+            other => {
+                let descriptor = expression(code, facades, other)?;
+                match descriptor.as_str() {
+                    "I" | "Z" | "C" | "J" | "D" | "F" | "Ljava/lang/String;" => descriptor,
+                    _ => "Ljava/lang/Object;".to_owned(),
+                }
+            }
+        };
+        code.insn(Insn::Method(
+            op::INVOKEVIRTUAL,
+            builder.to_owned(),
+            "append".to_owned(),
+            format!("({parameter})Ljava/lang/StringBuilder;"),
+            false,
+        ));
+    }
+    code.insn(Insn::Method(
+        op::INVOKEVIRTUAL,
+        builder.to_owned(),
+        "toString".to_owned(),
+        "()Ljava/lang/String;".to_owned(),
+        false,
+    ));
+    Ok("Ljava/lang/String;".to_owned())
 }
 
 fn constant(code: &mut Code, value: &kt_front::fir::Constant) -> Result<String, String> {
