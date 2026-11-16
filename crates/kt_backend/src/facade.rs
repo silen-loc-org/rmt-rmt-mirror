@@ -14,7 +14,8 @@ use kt_front::fir::Expr;
 use kt_front::symbols::{FunctionSymbol, Modality, Origin, Owner, Visibility};
 use kt_metadata::{
     ABSTRACT_MODALITY, DEFAULT_FLAGS, FUNCTION_FLAG_INLINE, FunctionSignature, METADATA_VERSION,
-    OPEN_MODALITY, TypeAliasSignature, ValueParameter, encode_file_facade,
+    OPEN_MODALITY, OPERATOR_FUNCTION, RETURN_VALUE_STATUS, TypeAliasSignature, ValueParameter,
+    encode_file_facade,
 };
 
 use crate::code::{self, Code, Fields};
@@ -965,6 +966,25 @@ pub fn lower_function<'a>(
     );
 
     let descriptor = code::function_descriptor(symbol)?;
+    // The result of an override of a generic member is boxed when it is a primitive.
+    let returned = descriptor[descriptor
+        .rfind(')')
+        .expect("a descriptor has a closing parenthesis")
+        + 1..]
+        .to_owned();
+    let boxed_result = fields.boxed_return && crate::lambda::boxed(&returned) != returned;
+    let descriptor = if boxed_result {
+        let close = descriptor
+            .rfind(')')
+            .expect("a descriptor has a closing parenthesis");
+        format!(
+            "{}{}",
+            &descriptor[..=close],
+            crate::lambda::boxed(&descriptor[close + 1..])
+        )
+    } else {
+        descriptor
+    };
     // A `@JvmStatic` member of a class is a static method of it, without a receiver.
     let is_static = instance.is_some() && symbol.flags.jvm_static;
     let open = instance.is_some() && !is_static && symbol.modality == Modality::Open;
@@ -1090,6 +1110,12 @@ pub fn lower_function<'a>(
                 code::checkcast_parameter(&mut code, expression, &pushed, &symbol.return_type)?;
                 code::closing_line_of(&mut code, expression);
                 code.return_value(return_descriptor);
+            } else if !pushed.starts_with('L') && return_descriptor == crate::lambda::boxed(&pushed)
+            {
+                // A primitive result of a member that overrides a generic member is boxed.
+                crate::lambda::box_value(&mut code, &pushed);
+                code::closing_line_of(&mut code, expression);
+                code.return_value(return_descriptor);
             } else {
                 return Err(format!(
                     "{}: the body does not have the declared type",
@@ -1110,7 +1136,9 @@ pub fn lower_function<'a>(
     if !annotated {
         parameter_annotations.clear();
     }
+    // A boxed result of an override of a generic member is never null.
     let return_annotations: Vec<AnnotationNode> = nullability(&symbol.return_type)
+        .or(fields.boxed_return.then_some(NOT_NULL))
         .filter(|_| annotated)
         .filter(|_| !private)
         .map(annotation)
@@ -1253,8 +1281,9 @@ pub fn lower_function<'a>(
         jvm_descriptor: (has_vararg
             || erases_type_parameter(symbol, &scope)
             || mangled.is_some()
-            || crate::mangle::is_value(&symbol.return_type))
-        .then_some(jvm_descriptor),
+            || crate::mangle::is_value(&symbol.return_type)
+            || boxed_result)
+            .then_some(jvm_descriptor),
         jvm_name: mangled,
         version_requirement: symbol.flags.inline
             && symbol.params.iter().any(|value| {
@@ -1273,7 +1302,13 @@ pub fn lower_function<'a>(
             } else {
                 0
             }
-            + any_override,
+            + any_override
+            // An override of a function type's `invoke` is an operator with a used result.
+            + if fields.boxed_return {
+                OPERATOR_FUNCTION + RETURN_VALUE_STATUS
+            } else {
+                0
+            },
     };
     Ok((method, lambdas, signature))
 }

@@ -34,6 +34,9 @@ pub struct Fields {
     pub receivers: HashMap<u32, (String, String)>,
     /// The type parameters of the class whose member this is, with their names.
     pub type_params: TypeScope,
+    /// Whether the member overrides a generic member of a function type, so that its result is
+    /// boxed (`invoke(String)Integer` for `(String) -> Int`).
+    pub boxed_return: bool,
 }
 
 /// The type parameters that a `Signature` names: each id with its declared name.
@@ -2076,7 +2079,15 @@ fn call_member<'a>(
     }
     expression(code, facades, receiver)?;
     let mask = arguments(code, facades, function, args)?;
-    let descriptor = function_descriptor(function)?;
+    // The `invoke` of a class that implements a function type returns the boxed result.
+    let boxed_invoke = function.name == "invoke"
+        && matches!(&function.owner, Owner::Class(declaring)
+            if facades.function_arity(&declaring.internal_name()) == Some(function.params.len()));
+    let descriptor = if boxed_invoke {
+        boxed_function_descriptor(function)?
+    } else {
+        function_descriptor(function)?
+    };
     // A `super` call is not virtual; any other call goes to the receiver's static class, as kotlinc
     // names it even for a member inherited from a superclass.
     let (opcode, owner) = match receiver {
@@ -2134,11 +2145,52 @@ fn call_member<'a>(
         descriptor.clone(),
         opcode == op::INVOKEINTERFACE,
     ));
-    Ok(descriptor[descriptor
+    let returned = descriptor[descriptor
         .rfind(')')
         .expect("a descriptor has a closing parenthesis")
         + 1..]
-        .to_owned())
+        .to_owned();
+    if boxed_invoke {
+        let wanted = descriptor_of_type(&function.return_type)?;
+        if wanted != returned {
+            let (wrapper, method) = match wanted.as_str() {
+                "I" => ("java/lang/Integer", "intValue"),
+                "Z" => ("java/lang/Boolean", "booleanValue"),
+                "C" => ("java/lang/Character", "charValue"),
+                "J" => ("java/lang/Long", "longValue"),
+                "D" => ("java/lang/Double", "doubleValue"),
+                "F" => ("java/lang/Float", "floatValue"),
+                other => return Err(format!("a boxed result of {other} is not lowered yet")),
+            };
+            code.insn(Insn::Method(
+                op::INVOKEVIRTUAL,
+                wrapper.to_owned(),
+                method.to_owned(),
+                format!("(){wanted}"),
+                false,
+            ));
+            return Ok(wanted);
+        }
+    }
+    Ok(returned)
+}
+
+/// The descriptor of a function's method when it overrides a generic member of a function type:
+/// its result is boxed when it is a primitive (`(String)Ljava/lang/Integer;` for `(String) -> Int`).
+pub fn boxed_function_descriptor(function: &FunctionSymbol<'_>) -> Result<String, String> {
+    let descriptor = function_descriptor(function)?;
+    let close = descriptor
+        .rfind(')')
+        .expect("a descriptor has a closing parenthesis");
+    Ok(format!(
+        "{}{}",
+        &descriptor[..=close],
+        crate::lambda::boxed(&descriptor[close + 1..])
+    ))
+}
+
+fn descriptor_of_type(ty: &Type) -> Result<String, String> {
+    descriptor(ty)
 }
 
 /// A member extension `dispatch.f(extension, args)`: the dispatch receiver, then the extension

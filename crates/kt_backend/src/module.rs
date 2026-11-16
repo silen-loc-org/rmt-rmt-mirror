@@ -79,6 +79,9 @@ pub struct Module<'a> {
     type_params: Vec<TypeParamData>,
     /// The declared variance of the type parameters of each class of the module.
     source_variance: HashMap<String, ClassVariance>,
+    /// The arity of the function type that each class of the module implements (its supertypes),
+    /// by internal name.
+    function_arities: HashMap<String, usize>,
     /// The declared variance of each library class that is named, read once.
     library_variance: RefCell<HashMap<String, ClassVariance>>,
 }
@@ -173,6 +176,24 @@ impl<'a> Module<'a> {
                 }
             }
         }
+        let function_arities = check
+            .classes
+            .iter()
+            .flatten()
+            .filter_map(|class| {
+                class
+                    .symbol
+                    .supertypes
+                    .iter()
+                    .find_map(|ty| match ty {
+                        Type::Class { args, .. } if crate::lambda::is_function_type(ty) => {
+                            Some(args.len() - 1)
+                        }
+                        _ => None,
+                    })
+                    .map(|arity| (class.symbol.id.internal_name(), arity))
+            })
+            .collect();
         let source_variance = check
             .classes
             .iter()
@@ -215,6 +236,7 @@ impl<'a> Module<'a> {
             interface_defaults,
             anonymous,
             source_variance,
+            function_arities,
             library_variance: RefCell::new(HashMap::new()),
             type_params: check.type_params.clone(),
         }
@@ -296,6 +318,11 @@ impl<'a> Module<'a> {
             .get(internal)
             .cloned()
             .unwrap_or_default()
+    }
+
+    /// The arity of the function type that a class of the module implements, if it does.
+    pub fn function_arity(&self, internal: &str) -> Option<usize> {
+        self.function_arities.get(internal).copied()
     }
 
     /// Whether a class is an interface: a class of the module, or a library class whose class file

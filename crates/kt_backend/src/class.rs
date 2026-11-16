@@ -19,6 +19,8 @@ use kt_metadata::{
 
 use crate::code::{self, Code, Fields};
 use crate::data;
+use crate::data::method;
+const OBJECT_DESCRIPTOR: &str = "Ljava/lang/Object;";
 use crate::facade::{
     CLASS_KIND, JAVA_8_MAJOR_VERSION, annotation, lower_function, metadata_annotation, nullability,
 };
@@ -86,13 +88,9 @@ pub fn class<'a>(
         || !symbol.enum_entries.is_empty()
         || symbol.is_inner
         || (superclass.is_some() && !matches!(checked.super_call, Some(Expr::New { .. })))
-        || symbol
-            .supertypes
-            .iter()
-            .any(crate::lambda::is_function_type)
     {
         return Err(format!(
-            "class {name}: only public classes whose superclass is a source class with a checked constructor call, and no function type as a supertype, are lowered yet"
+            "class {name}: only public classes whose superclass is a source class with a checked constructor call are lowered yet"
         ));
     }
     let super_name = superclass
@@ -306,9 +304,35 @@ pub fn class<'a>(
 
     let mut signatures = Vec::new();
     let mut lambdas = Vec::new();
+    // A class that implements a function type: its `invoke` overrides the generic `invoke`, so it
+    // returns the boxed result, and the generic `invoke` is a bridge to it.
+    let function_arity = symbol
+        .supertypes
+        .iter()
+        .find_map(|ty| match ty {
+            Type::Class { args, .. } if crate::lambda::is_function_type(ty) => Some(args.len() - 1),
+            _ => None,
+        })
+        .or_else(|| {
+            superclass
+                .as_deref()
+                .and_then(|superclass| facades.function_arity(superclass))
+        });
+    let mut invoke_descriptor = None;
+    let mut invoke_bridge = None;
     for function in &checked.functions {
+        let overrides_invoke = function_arity.is_some_and(|arity| {
+            function.symbol.name == "invoke" && function.symbol.params.len() == arity
+        });
+        let fields = Fields {
+            boxed_return: overrides_invoke,
+            ..class_fields.clone()
+        };
         let (method, produced, signature) =
-            lower_function(function, facades, Some(&name), &class_fields)?;
+            lower_function(function, facades, Some(&name), &fields)?;
+        if overrides_invoke {
+            invoke_descriptor = Some(method.descriptor.clone());
+        }
         methods.push(method);
         lambdas.extend(produced);
         methods.extend(crate::facade::default_method(
@@ -318,6 +342,33 @@ pub fn class<'a>(
         )?);
         methods.extend(crate::facade::overload_methods(function, &name)?);
         signatures.push(signature);
+    }
+    if let (Some(descriptor), Some(function)) = (
+        invoke_descriptor,
+        checked
+            .functions
+            .iter()
+            .find(|function| function.symbol.name == "invoke"),
+    ) {
+        let parameters = function
+            .symbol
+            .params
+            .iter()
+            .map(code::parameter_descriptor)
+            .collect::<Result<Vec<_>, _>>()?;
+        let erased = format!(
+            "({}){OBJECT_DESCRIPTOR}",
+            OBJECT_DESCRIPTOR.repeat(parameters.len())
+        );
+        if erased != descriptor {
+            invoke_bridge = Some(function_bridge(
+                &name,
+                checked.line,
+                &erased,
+                &descriptor,
+                &parameters,
+            )?);
+        }
     }
     methods.extend(lambdas);
     if symbol.is_data && object {
@@ -351,6 +402,8 @@ pub fn class<'a>(
     if sealed {
         methods.push(sealed_marker_constructor(&name));
     }
+    // The generic `invoke` bridge follows the members of a data object, as kotlinc orders them.
+    methods.extend(invoke_bridge);
     if object {
         methods.push(object_initializer(&name));
     }
@@ -2336,4 +2389,63 @@ fn capitalize_name(name: &str) -> String {
         Some(first) => first.to_uppercase().chain(chars).collect(),
         None => String::new(),
     }
+}
+
+/// The bridge of a generic member that a class overrides with a specific one: it takes the erased
+/// parameters, casts each to the override's parameter type, and returns the override's result.
+fn function_bridge(
+    class: &str,
+    line: u32,
+    erased: &str,
+    target: &str,
+    parameters: &[String],
+) -> Result<MethodNode, String> {
+    let mut code = Code::default();
+    let start = code.new_label();
+    code.mark(start);
+    code.this_local(class, start);
+    code.line(line);
+    let mut slots = Vec::new();
+    for index in 0..parameters.len() {
+        slots.push(code.anonymous_parameter(&format!("p{}", index + 1), OBJECT_DESCRIPTOR, start));
+    }
+    code.insn(Insn::Var(op::ALOAD, 0));
+    for (slot, parameter) in slots.iter().zip(parameters) {
+        code.insn(Insn::Var(op::ALOAD, i32::from(*slot)));
+        match parameter
+            .strip_prefix('L')
+            .and_then(|rest| rest.strip_suffix(';'))
+        {
+            Some(internal) if internal != "java/lang/Object" => {
+                code.insn(Insn::Type(op::CHECKCAST, internal.to_owned()));
+            }
+            Some(_) => {}
+            None => {
+                return Err(format!(
+                    "a bridge of a primitive parameter {parameter} is not lowered yet"
+                ));
+            }
+        }
+    }
+    let target_parameters = &target[..target.rfind(')').unwrap_or(0) + 1];
+    let return_descriptor = &target[target.rfind(')').unwrap_or(0) + 1..];
+    code.insn(Insn::Method(
+        op::INVOKEVIRTUAL,
+        class.to_owned(),
+        "invoke".to_owned(),
+        format!("{target_parameters}{return_descriptor}"),
+        false,
+    ));
+    code.return_value(OBJECT_DESCRIPTOR);
+    let end = code.new_label();
+    code.mark(end);
+    Ok(method(
+        op::ACC_PUBLIC | op::ACC_BRIDGE | op::ACC_SYNTHETIC,
+        "invoke",
+        erased.to_owned(),
+        code,
+        end,
+        Vec::new(),
+        Vec::new(),
+    ))
 }
