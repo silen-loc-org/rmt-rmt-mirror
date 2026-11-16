@@ -94,7 +94,8 @@ pub fn compile<'a>(
             }
         }
         let functions = &check.functions[index];
-        if functions.is_empty() {
+        let properties = &check.properties[index];
+        if functions.is_empty() && properties.is_empty() {
             continue;
         }
         let facade = shared[index].clone();
@@ -111,6 +112,7 @@ pub fn compile<'a>(
             &facade,
             &source_file,
             functions,
+            properties,
             &shared,
             module,
             &type_aliases,

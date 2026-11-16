@@ -5,8 +5,11 @@ use crate::module::Module;
 use kt_asm::annotation::AnnotationValue;
 use kt_asm::opcodes as op;
 use kt_asm::symbols::Constant;
-use kt_asm::tree::{AnnotationNode, ClassNode, CodeNode, Insn, LocalVariableNode, MethodNode};
+use kt_asm::tree::{
+    AnnotationNode, ClassNode, CodeNode, FieldNode, Insn, LocalVariableNode, MethodNode,
+};
 use kt_front::check::CheckedFunction;
+use kt_front::check::CheckedProperty;
 use kt_front::fir::Expr;
 use kt_front::symbols::{FunctionSymbol, Modality, Origin, Owner, Visibility};
 use kt_metadata::{
@@ -51,11 +54,31 @@ pub fn class<'a>(
     facade: &str,
     source_file: &str,
     functions: &[CheckedFunction<'a>],
+    properties: &[CheckedProperty<'a>],
     facades: &Module<'a>,
     module: Option<&str>,
     type_aliases: &[TypeAliasSignature],
 ) -> Result<ClassNode, String> {
+    let mut fields = Vec::new();
     let mut methods = Vec::new();
+    for property in properties {
+        let descriptor = code::descriptor(&property.symbol.ty)?;
+        fields.push(FieldNode {
+            access: op::ACC_PRIVATE | op::ACC_STATIC | op::ACC_FINAL,
+            name: property.symbol.name.clone(),
+            descriptor: descriptor.clone(),
+            signature: generic_property_signature(&property.symbol.ty)?,
+            constant: None,
+            visible_annotations: Vec::new(),
+            invisible_annotations: nullability(&property.symbol.ty)
+                .map(annotation)
+                .into_iter()
+                .collect(),
+        });
+        if property.symbol.visibility != Visibility::Private {
+            methods.push(property_getter(facade, property, &descriptor));
+        }
+    }
     let mut lambdas = Vec::new();
     let mut signatures = Vec::new();
     for function in functions {
@@ -74,7 +97,40 @@ pub fn class<'a>(
         methods.push(entry_point(facade));
     }
     methods.extend(lambdas);
-    let (d1, d2) = encode_file_facade(&signatures, type_aliases, module);
+    if properties
+        .iter()
+        .any(|property| property.initializer.is_some())
+    {
+        methods.push(property_initializer(facade, properties, facades)?);
+    }
+    let property_signatures = properties
+        .iter()
+        .map(|property| {
+            let descriptor = code::descriptor(&property.symbol.ty)?;
+            let private = property.symbol.visibility == Visibility::Private;
+            Ok(kt_metadata::PackagePropertySignature {
+                name: property.symbol.name.clone(),
+                ty: kt_metadata::ValueParameter {
+                    name: String::new(),
+                    class_name: code::metadata_class(&property.symbol.ty)?,
+                    nullable: code::is_nullable(&property.symbol.ty),
+                    type_parameter: None,
+                    arguments: code::type_arguments(&property.symbol.ty)?,
+                    declares_default: false,
+                    alias: None,
+                    vararg_element: None,
+                },
+                private,
+                getter: (!private).then(|| {
+                    (
+                        code::getter_name(&property.symbol.name),
+                        format!("(){descriptor}"),
+                    )
+                }),
+            })
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+    let (d1, d2) = encode_file_facade(&signatures, &property_signatures, type_aliases, module);
     let metadata = metadata_annotation(FILE_FACADE_KIND, d1, d2);
     Ok(ClassNode {
         version: JAVA_8_MAJOR_VERSION,
@@ -89,8 +145,126 @@ pub fn class<'a>(
         inner_classes: Vec::new(),
         visible_annotations: vec![metadata],
         invisible_annotations: Vec::new(),
-        fields: Vec::new(),
+        fields,
         methods,
+    })
+}
+
+/// The static getter of a top-level property that is not private: `getX()` returns the field.
+fn property_getter<'a>(
+    facade: &str,
+    property: &CheckedProperty<'a>,
+    descriptor: &str,
+) -> MethodNode {
+    let mut code = Code::default();
+    let start = code.new_label();
+    code.mark(start);
+    code.line(property.line);
+    code.insn(Insn::Field(
+        op::GETSTATIC,
+        facade.to_owned(),
+        property.symbol.name.clone(),
+        descriptor.to_owned(),
+    ));
+    code.return_value(descriptor);
+    let end = code.new_label();
+    code.mark(end);
+    MethodNode {
+        access: op::ACC_PUBLIC | op::ACC_STATIC | op::ACC_FINAL,
+        name: code::getter_name(&property.symbol.name),
+        descriptor: format!("(){descriptor}"),
+        signature: generic_property_signature(&property.symbol.ty)
+            .ok()
+            .flatten()
+            .map(|s| format!("(){s}")),
+        exceptions: Vec::new(),
+        visible_annotations: Vec::new(),
+        invisible_annotations: nullability(&property.symbol.ty)
+            .map(annotation)
+            .into_iter()
+            .collect(),
+        visible_parameter_annotations: Vec::new(),
+        invisible_parameter_annotations: Vec::new(),
+        code: Some(code.finish(end)),
+    }
+}
+
+/// The `Signature` of a property's type when the type has type arguments, such as
+/// `Ljava/util/List<Ljava/lang/String;>;`.
+fn generic_property_signature(ty: &kt_front::types::Type) -> Result<Option<String>, String> {
+    match ty {
+        kt_front::types::Type::Class { args, .. } if !args.is_empty() => {
+            code::supertype_generic(ty).map(Some)
+        }
+        _ => Ok(None),
+    }
+}
+
+/// The static initializer of the file facade: each property's initializer, in declaration order,
+/// stored in its field.
+fn property_initializer<'a>(
+    facade: &str,
+    properties: &[CheckedProperty<'a>],
+    facades: &Module<'a>,
+) -> Result<MethodNode, String> {
+    let mut code = Code::default();
+    let start = code.new_label();
+    code.mark(start);
+    if let Some(file) = properties
+        .iter()
+        .find_map(|property| match property.symbol.origin {
+            Origin::Source { file } => Some(file),
+            _ => None,
+        })
+    {
+        code.file = file;
+    }
+    for property in properties {
+        let Some(initializer) = &property.initializer else {
+            continue;
+        };
+        // A `null` initializer is what the field holds already, so kotlinc leaves it out.
+        if matches!(
+            initializer,
+            Expr::Const {
+                value: kt_front::fir::Constant::Null,
+                ..
+            }
+        ) {
+            continue;
+        }
+        code.line(initializer.line());
+        let descriptor = code::descriptor(&property.symbol.ty)?;
+        let saved = code.save_slots();
+        let pushed = code::expression(&mut code, facades, initializer)?;
+        if pushed != descriptor && !(pushed.starts_with('L') && descriptor.starts_with('L')) {
+            return Err(format!(
+                "{}: the initializer does not have the type of the property",
+                property.symbol.name
+            ));
+        }
+        code.insn(Insn::Field(
+            op::PUTSTATIC,
+            facade.to_owned(),
+            property.symbol.name.clone(),
+            descriptor,
+        ));
+        code.free_temporaries(saved);
+    }
+    code.op(op::RETURN);
+    let end = code.new_label();
+    code.mark(end);
+    Ok(MethodNode {
+        access: op::ACC_STATIC,
+        name: "<clinit>".to_owned(),
+        descriptor: "()V".to_owned(),
+        signature: None,
+        exceptions: Vec::new(),
+        visible_annotations: Vec::new(),
+        invisible_annotations: Vec::new(),
+        visible_parameter_annotations: Vec::new(),
+        invisible_parameter_annotations: Vec::new(),
+        code: Some(code.finish(end)),
     })
 }
 

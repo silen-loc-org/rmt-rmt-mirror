@@ -124,6 +124,10 @@ pub struct Checker<'s, 'a> {
     pub file: usize,
     /// The classes of the file, in the order they were checked (a class before its nested classes).
     pub classes: Vec<CheckedClass<'a>>,
+    /// The top-level properties of the file, checked in declaration order.
+    pub properties: Vec<CheckedProperty<'a>>,
+    /// The initializer that the last property check left, for the file's properties.
+    pub last_initializer: Option<Expr<'a>>,
     /// The function whose body is being checked, and how many anonymous objects each function has
     /// declared, which number their classes.
     pub enclosing: Option<Rc<FunctionSymbol<'a>>>,
@@ -175,6 +179,16 @@ pub struct ModuleCheck<'a> {
     pub bodies: Vec<usize>,
     /// The checked top-level functions of each file, in declaration order.
     pub functions: Vec<Vec<CheckedFunction<'a>>>,
+    /// The checked top-level properties of each file, in declaration order.
+    pub properties: Vec<Vec<CheckedProperty<'a>>>,
+}
+
+/// A top-level property after checking: its symbol, its line and its initializer, which the file
+/// facade runs in its static initializer.
+pub struct CheckedProperty<'a> {
+    pub symbol: Rc<PropertySymbol<'a>>,
+    pub line: u32,
+    pub initializer: Option<Expr<'a>>,
 }
 
 /// Checks every body of the module.
@@ -199,6 +213,7 @@ pub fn check_module<'a>(session: &Session<'a>) -> Result<ModuleCheck<'a>, String
         classes: Vec::new(),
         bodies: Vec::new(),
         functions: Vec::new(),
+        properties: Vec::new(),
     };
     for file in 0..session.module.files.len() {
         let mut checker = Checker::new(
@@ -224,6 +239,9 @@ pub fn check_module<'a>(session: &Session<'a>) -> Result<ModuleCheck<'a>, String
         result.errors.push(checker.errors);
         result.bodies.push(bodies);
         result.functions.push(functions);
+        result
+            .properties
+            .push(std::mem::take(&mut checker.properties));
     }
     Ok(result)
 }
@@ -238,6 +256,8 @@ impl<'s, 'a> Checker<'s, 'a> {
             session,
             file,
             classes: Vec::new(),
+            properties: Vec::new(),
+            last_initializer: None,
             enclosing: None,
             anonymous_count: HashMap::new(),
             context,
@@ -384,6 +404,12 @@ impl<'s, 'a> Checker<'s, 'a> {
                     if let Some(symbol) = symbol {
                         bodies += 1;
                         self.check_property(&symbol)?;
+                        let initializer = self.last_initializer.take();
+                        self.properties.push(CheckedProperty {
+                            symbol,
+                            line: property.line,
+                            initializer,
+                        });
                     }
                 }
                 Declaration::Class(class) => {
@@ -1041,6 +1067,7 @@ impl<'s, 'a> Checker<'s, 'a> {
         let declared = declaration.ty.is_some();
         let expected = declared.then(|| symbol.ty.clone());
         let mut ty = symbol.ty.clone();
+        self.last_initializer = None;
         self.scopes.push(LocalScope::default());
         if let Some(value) = &declaration.initializer {
             self.targets.push(ReturnTarget {
@@ -1054,6 +1081,7 @@ impl<'s, 'a> Checker<'s, 'a> {
             if !declared {
                 ty = checked.ty();
             }
+            self.last_initializer = Some(checked);
         }
         if let Some(delegate) = &declaration.delegate {
             let checked = self.expr(delegate, None)?;

@@ -267,7 +267,7 @@ pub(crate) fn type_message(strings: &mut StringTable, nullable: bool, class_name
     message
 }
 
-fn method_signature(strings: &mut StringTable, name: &str, descriptor: &str) -> Message {
+pub(crate) fn method_signature(strings: &mut StringTable, name: &str, descriptor: &str) -> Message {
     let mut signature = Message::new();
     signature.int32(FIELD_METHOD_SIGNATURE_NAME, strings.string_index(name));
     signature.int32(

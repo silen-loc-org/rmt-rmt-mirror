@@ -10,6 +10,17 @@ use crate::string_table::StringTable;
 pub const METADATA_VERSION: [i32; 3] = [2, 4, 0];
 
 const FIELD_PACKAGE_FUNCTION: u32 = 3;
+const FIELD_PACKAGE_PROPERTY: u32 = 4;
+const FIELD_PROPERTY_NAME: u32 = 2;
+const FIELD_PROPERTY_RETURN_TYPE: u32 = 3;
+const FIELD_PROPERTY_FLAGS: u32 = 11;
+const FIELD_PROPERTY_JVM_SIGNATURE: u32 = 100;
+const FIELD_PROPERTY_JVM_FIELD: u32 = 1;
+const FIELD_PROPERTY_JVM_GETTER: u32 = 3;
+/// The flags of a public top-level `val` with a getter, which kotlinc leaves out.
+const PROPERTY_DEFAULT_FLAGS: i32 = 518;
+/// The flags of a private top-level `val`: private visibility, and a getter that is not written.
+const PRIVATE_PROPERTY_FLAGS: i32 = 514;
 const FIELD_FUNCTION_NAME: u32 = 2;
 const FIELD_FUNCTION_RETURN_TYPE: u32 = 3;
 const FIELD_FUNCTION_VALUE_PARAMETER: u32 = 6;
@@ -215,13 +226,49 @@ pub(crate) fn value_type_message(strings: &mut StringTable, parameter: &ValuePar
     parameter_type
 }
 
+/// A top-level property of a file facade: its type, whether it is private, and its getter, which a
+/// public property has. The type's `name` is not used.
+pub struct PackagePropertySignature {
+    pub name: String,
+    pub ty: ValueParameter,
+    pub private: bool,
+    pub getter: Option<(String, String)>,
+}
+
 pub fn encode_file_facade(
     functions: &[FunctionSignature],
+    properties: &[PackagePropertySignature],
     type_aliases: &[TypeAliasSignature],
     module_name: Option<&str>,
 ) -> (Vec<String>, Vec<String>) {
     let mut strings = StringTable::default();
     let mut package = Message::new();
+    for property in properties {
+        let mut message = Message::new();
+        message.int32(FIELD_PROPERTY_NAME, strings.string_index(&property.name));
+        message.message(
+            FIELD_PROPERTY_RETURN_TYPE,
+            value_type_message(&mut strings, &property.ty),
+        );
+        let flags = if property.private {
+            PRIVATE_PROPERTY_FLAGS
+        } else {
+            PROPERTY_DEFAULT_FLAGS
+        };
+        if flags != PROPERTY_DEFAULT_FLAGS {
+            message.int32(FIELD_PROPERTY_FLAGS, flags);
+        }
+        let mut jvm = Message::new();
+        jvm.message(FIELD_PROPERTY_JVM_FIELD, Message::new());
+        if let Some((name, descriptor)) = &property.getter {
+            jvm.message(
+                FIELD_PROPERTY_JVM_GETTER,
+                crate::class::method_signature(&mut strings, name, descriptor),
+            );
+        }
+        message.message(FIELD_PROPERTY_JVM_SIGNATURE, jvm);
+        package.message(FIELD_PACKAGE_PROPERTY, message);
+    }
     let mut alias_messages = Vec::with_capacity(type_aliases.len());
     for alias in type_aliases {
         let mut message = Message::new();
@@ -341,7 +388,7 @@ mod tests {
 
     #[test]
     fn single_unit_function_matches_kotlinc() {
-        let (d1, d2) = encode_file_facade(&[unit_function("main")], &[], None);
+        let (d1, d2) = encode_file_facade(&[unit_function("main")], &[], &[], None);
         assert_eq!(d2, vec!["main".to_owned(), String::new()]);
         assert_eq!(d1.len(), 1);
         let bytes: Vec<u32> = d1[0].chars().map(u32::from).collect();

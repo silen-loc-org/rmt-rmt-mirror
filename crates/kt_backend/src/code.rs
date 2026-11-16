@@ -317,6 +317,7 @@ impl<'a> Code<'a> {
             this_class: self.this_class.clone(),
             outer_field: self.outer_field.clone(),
             receiver_name: self.receiver_name.clone(),
+            file: self.file,
             ..Code::default()
         }
     }
@@ -533,6 +534,7 @@ pub fn descriptor(ty: &Type) -> Result<String, String> {
 /// `kotlin/String`.
 pub fn metadata_class(ty: &Type) -> Result<String, String> {
     match ty {
+        Type::Flexible(lower, _) => metadata_class(lower),
         Type::Class { id, .. } => Ok(id.internal_name()),
         // An unbounded type parameter has the bound `Any?`.
         Type::Param { .. } => Ok("kotlin/Any".to_owned()),
@@ -1160,6 +1162,50 @@ fn int_operation<'a>(
 
 /// A read of a `val` of a source class. Inside the class it is the field (`getfield`); elsewhere the
 /// getter (`invokevirtual`).
+/// A top-level property: read from its field in the file that declares it, and through its getter
+/// from any other file.
+fn package_property<'a>(
+    code: &mut Code<'a>,
+    facades: &Module<'a>,
+    symbol: &kt_front::symbols::PropertySymbol<'a>,
+    dispatch: Option<&Expr<'a>>,
+) -> Result<String, String> {
+    if dispatch.is_some() {
+        return Err(format!(
+            "property {} with a receiver is not lowered yet",
+            symbol.name
+        ));
+    }
+    let Origin::Source { file } = symbol.origin else {
+        return Err(format!(
+            "property {} of a library is not lowered yet",
+            symbol.name
+        ));
+    };
+    let facade = facades
+        .get(file)
+        .ok_or_else(|| format!("{}: the file of the property is unknown", symbol.name))?
+        .clone();
+    let descriptor = descriptor(&symbol.ty)?;
+    if file == code.file {
+        code.insn(Insn::Field(
+            op::GETSTATIC,
+            facade,
+            symbol.name.clone(),
+            descriptor.clone(),
+        ));
+    } else {
+        code.insn(Insn::Method(
+            op::INVOKESTATIC,
+            facade,
+            getter_name(&symbol.name),
+            format!("(){descriptor}"),
+            false,
+        ));
+    }
+    Ok(descriptor)
+}
+
 fn get_property<'a>(
     code: &mut Code<'a>,
     facades: &Module<'a>,
@@ -1181,12 +1227,17 @@ fn get_property<'a>(
             dispatch.ok_or_else(|| format!("the getter {} needs a receiver", getter.name))?;
         expression(code, facades, receiver)?;
         let descriptor = function_descriptor(getter)?;
+        let interface = owner_is_interface(facades, class);
         code.insn(Insn::Method(
-            op::INVOKEVIRTUAL,
+            if interface {
+                op::INVOKEINTERFACE
+            } else {
+                op::INVOKEVIRTUAL
+            },
             jvm_name(&class.internal_name()),
             getter.name.clone(),
             descriptor.clone(),
-            false,
+            interface,
         ));
         return Ok(descriptor[descriptor
             .rfind(')')
@@ -1195,10 +1246,7 @@ fn get_property<'a>(
             .to_owned());
     };
     let Owner::Class(class) = &symbol.owner else {
-        return Err(format!(
-            "property {} of a package is not lowered yet",
-            symbol.name
-        ));
+        return package_property(code, facades, symbol, dispatch);
     };
     let owner = class.internal_name();
     let descriptor = descriptor(&symbol.ty)?;
@@ -1242,12 +1290,17 @@ fn get_property<'a>(
         } else {
             (owner, getter_name(&symbol.name))
         };
+        let interface = owner_is_interface(facades, class);
         code.insn(Insn::Method(
-            op::INVOKEVIRTUAL,
+            if interface {
+                op::INVOKEINTERFACE
+            } else {
+                op::INVOKEVIRTUAL
+            },
             owner,
             name,
             format!("(){descriptor}"),
-            false,
+            interface,
         ));
     }
     Ok(descriptor)

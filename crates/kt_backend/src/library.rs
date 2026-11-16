@@ -974,20 +974,25 @@ fn inline_lambda<'a>(
         alias,
     } = hints;
     let (parameters, return_type) = lambda::function_types(&lambda.ty)?;
-    let [parameter] = parameters.as_slice() else {
-        return Err("a lambda with other than one parameter in a library inline function is not lowered yet".to_owned());
-    };
-    // The one value of a lambda with a receiver is its receiver, which the body reads as `this`.
+    // The one value of a lambda with a receiver is its receiver, which the body reads as `this`;
+    // otherwise each parameter of the lambda is a value of the call.
     let receiver = lambda.receiver.is_some();
-    let lambda_parameter = match (receiver, lambda.parameters.as_slice()) {
-        (true, []) => None,
-        (false, [lambda_parameter]) => Some(*lambda_parameter),
-        _ => {
-            return Err("a lambda with other than one parameter in a library inline function is not lowered yet".to_owned());
+    let lambda_parameters: Vec<kt_front::fir::LocalId> = if receiver {
+        if !lambda.parameters.is_empty() || parameters.len() != 1 {
+            return Err("a lambda with a receiver and other parameters in a library inline function is not lowered yet".to_owned());
         }
+        Vec::new()
+    } else {
+        if lambda.parameters.len() != parameters.len() {
+            return Err("a lambda whose parameters do not match its function type in a library inline function is not lowered yet".to_owned());
+        }
+        lambda.parameters.clone()
     };
-    let parameter_descriptor = code::descriptor(parameter)?;
-    if !parameter_descriptor.starts_with('L') {
+    let descriptors = parameters
+        .iter()
+        .map(code::descriptor)
+        .collect::<Result<Vec<_>, _>>()?;
+    if descriptors.iter().any(|d| !d.starts_with('L')) {
         return Err("a primitive parameter of an inlined lambda is not lowered yet".to_owned());
     }
     let result = code::descriptor(&return_type)?;
@@ -1000,22 +1005,29 @@ fn inline_lambda<'a>(
         );
     }
     let scope = code.open_scope();
-    let parameter_slot = match alias {
-        Some(slot) => slot,
-        None => code.temporary(&parameter_descriptor),
+    let parameter_slots: Vec<u16> = match alias {
+        Some(slot) => vec![slot],
+        None => descriptors
+            .iter()
+            .map(|descriptor| code.temporary(descriptor))
+            .collect(),
     };
     let marker_slot = code.temporary("I");
     let spill = below
         .first()
         .map(|kind| (code.temporary(kind.descriptor()), *kind));
     if alias.is_none() {
-        if parameter_descriptor != OBJECT && source != Some(parameter_descriptor.as_str()) {
-            code.insn(Insn::Type(
-                op::CHECKCAST,
-                parameter_descriptor[1..parameter_descriptor.len() - 1].to_owned(),
-            ));
+        // The values are on the stack in order, so the last parameter is the top of the stack.
+        for (index, descriptor) in descriptors.iter().enumerate().rev() {
+            let known = descriptors.len() == 1 && source == Some(descriptor.as_str());
+            if descriptor != OBJECT && !known {
+                code.insn(Insn::Type(
+                    op::CHECKCAST,
+                    descriptor[1..descriptor.len() - 1].to_owned(),
+                ));
+            }
+            code.store(descriptor, parameter_slots[index]);
         }
-        code.store(&parameter_descriptor, parameter_slot);
     }
     if let Some((slot, kind)) = spill {
         code.store(kind.descriptor(), slot);
@@ -1035,22 +1047,23 @@ fn inline_lambda<'a>(
     // table lists them.
     code.name_local(&marker, "I", marker_slot, marker_start);
     let outer_receiver = code.receiver;
-    match lambda_parameter {
-        Some(lambda_parameter) => code.declare_at(
-            lambda_parameter,
-            &parameter_descriptor,
-            parameter_slot,
+    if receiver {
+        code.name_local(
+            // kotlinc escapes the `$` of the name in the table.
+            &format!("$this${}_u24lambda_u24{}", code.function_name, number - 1),
+            &descriptors[0],
+            parameter_slots[0],
             parameter_start,
-        ),
-        None => {
-            code.name_local(
-                // kotlinc escapes the `$` of the name in the table.
-                &format!("$this${}_u24lambda_u24{}", code.function_name, number - 1),
-                &parameter_descriptor,
-                parameter_slot,
+        );
+        code.receiver = Some(parameter_slots[0]);
+    } else {
+        for (index, id) in lambda_parameters.iter().enumerate() {
+            code.declare_at(
+                *id,
+                &descriptors[index],
+                parameter_slots[index],
                 parameter_start,
             );
-            code.receiver = Some(parameter_slot);
         }
     }
     let pushed = lambda_value(code, facades, lambda);
