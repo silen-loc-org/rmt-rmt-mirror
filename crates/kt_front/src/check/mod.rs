@@ -116,18 +116,29 @@ pub struct CheckedBody<'a> {
     pub body: Body<'a>,
 }
 
+/// A top-level function with its checked body.
+pub struct CheckedFunction<'a> {
+    pub symbol: Rc<FunctionSymbol<'a>>,
+    pub body: Body<'a>,
+}
+
 /// What checking the module found, per file.
-#[derive(Default)]
-pub struct ModuleCheck {
+pub struct ModuleCheck<'a> {
     /// The errors of each file.
     pub errors: Vec<Vec<CheckError>>,
     /// How many bodies each file had.
     pub bodies: Vec<usize>,
+    /// The checked top-level functions of each file, in declaration order.
+    pub functions: Vec<Vec<CheckedFunction<'a>>>,
 }
 
 /// Checks every body of the module.
-pub fn check_module(session: &Session<'_>) -> Result<ModuleCheck, String> {
-    let mut result = ModuleCheck::default();
+pub fn check_module<'a>(session: &Session<'a>) -> Result<ModuleCheck<'a>, String> {
+    let mut result = ModuleCheck {
+        errors: Vec::new(),
+        bodies: Vec::new(),
+        functions: Vec::new(),
+    };
     for file in 0..session.module.files.len() {
         let mut checker = Checker::new(
             session,
@@ -137,9 +148,10 @@ pub fn check_module(session: &Session<'_>) -> Result<ModuleCheck, String> {
                 ..TypeContext::default()
             },
         );
-        let bodies = checker.check_file()?;
+        let (bodies, functions) = checker.check_file()?;
         result.errors.push(checker.errors);
         result.bodies.push(bodies);
+        result.functions.push(functions);
     }
     Ok(result)
 }
@@ -218,11 +230,12 @@ impl<'s, 'a> Checker<'s, 'a> {
 
     // ---- files and classes ----
 
-    fn check_file(&mut self) -> Result<usize, String> {
+    fn check_file(&mut self) -> Result<(usize, Vec<CheckedFunction<'a>>), String> {
         let source = &self.session.module.files[self.file];
         let package = source.package();
         let scope = self.session.package(&package)?;
         let mut bodies = 0;
+        let mut functions = Vec::new();
         for declaration in &source.file.declarations {
             match declaration {
                 Declaration::Function(function) => {
@@ -237,7 +250,8 @@ impl<'s, 'a> Checker<'s, 'a> {
                         .cloned();
                     if let Some(symbol) = symbol {
                         bodies += 1;
-                        self.check_function(&symbol)?;
+                        let (body, _) = self.check_function(&symbol)?;
+                        functions.push(CheckedFunction { symbol, body });
                     }
                 }
                 Declaration::Property(property) => {
@@ -262,7 +276,7 @@ impl<'s, 'a> Checker<'s, 'a> {
                 Declaration::TypeAlias(_) => {}
             }
         }
-        Ok(bodies)
+        Ok((bodies, functions))
     }
 
     /// The tower elements a class adds for its members, outermost first: the statics and

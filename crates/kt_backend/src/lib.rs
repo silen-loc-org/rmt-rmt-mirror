@@ -1,0 +1,44 @@
+//! The new back end: class files from the checked tree (`kt_front::check`), written through the
+//! tree model and writer of `kt_asm`. It replaces `kt_codegen`, which works on the syntax tree, one
+//! construct at a time. Only what the fixtures use so far is lowered; anything else is an error.
+
+mod code;
+mod facade;
+
+use kt_front::check::ModuleCheck;
+
+/// A class file to write, relative to the output directory.
+pub struct Output {
+    pub path: String,
+    pub bytes: Vec<u8>,
+}
+
+/// Compiles the module: one file facade per source file that declares top-level functions.
+pub fn compile(
+    files: &[kt_front::SourceFile],
+    check: &ModuleCheck<'_>,
+) -> Result<Vec<Output>, String> {
+    let mut outputs = Vec::new();
+    for (index, file) in files.iter().enumerate() {
+        if let Some(errors) = check.errors.get(index).filter(|errors| !errors.is_empty()) {
+            let first = &errors[0];
+            return Err(format!("{}:{}: {}", file.path, first.line, first.message));
+        }
+        let functions = &check.functions[index];
+        if functions.is_empty() {
+            continue;
+        }
+        let source_file = std::path::Path::new(&file.path)
+            .file_name()
+            .and_then(|name| name.to_str())
+            .ok_or_else(|| format!("{}: file name is not UTF-8", file.path))?
+            .to_owned();
+        let facade = facade::facade_name(&file.package(), &source_file);
+        let class = facade::class(&facade, &source_file, functions)?;
+        outputs.push(Output {
+            path: format!("{facade}.class"),
+            bytes: class.to_bytes(),
+        });
+    }
+    Ok(outputs)
+}

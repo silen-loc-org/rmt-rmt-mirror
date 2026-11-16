@@ -1,0 +1,13 @@
+[package]
+name = "kt_backend"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+kt_asm = { path = "../kt_asm" }
+kt_front = { path = "../kt_front" }
+kt_metadata = { path = "../kt_metadata" }
+
+[lints]
+workspace = true

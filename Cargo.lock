@@ -7,6 +7,15 @@ name = "kt_asm"
 version = "0.1.0"
 
 [[package]]
+name = "kt_backend"
+version = "0.1.0"
+dependencies = [
+ "kt_asm",
+ "kt_front",
+ "kt_metadata",
+]
+
+[[package]]
 name = "kt_classfile"
 version = "0.1.0"
 
@@ -14,6 +23,7 @@ version = "0.1.0"
 name = "kt_cli"
 version = "0.1.0"
 dependencies = [
+ "kt_backend",
  "kt_classfile",
  "kt_codegen",
  "kt_front",

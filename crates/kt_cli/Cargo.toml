@@ -9,6 +9,7 @@ name = "rmt"
 path = "src/main.rs"
 
 [dependencies]
+kt_backend = { path = "../kt_backend" }
 kt_codegen = { path = "../kt_codegen" }
 kt_classfile = { path = "../kt_classfile" }
 kt_java = { path = "../kt_java" }

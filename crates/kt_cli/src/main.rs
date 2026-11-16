@@ -31,6 +31,8 @@ struct Arguments {
     load_symbols: bool,
     /// `-Xrmt-check`: check every body with the new front end, report each file, write nothing.
     check: bool,
+    /// `-Xrmt-new-backend`: compile with the new back end (`kt_backend`) instead of `kt_codegen`.
+    new_backend: bool,
 }
 
 fn parse_arguments(args: &[String]) -> Result<Arguments, String> {
@@ -44,6 +46,7 @@ fn parse_arguments(args: &[String]) -> Result<Arguments, String> {
             "-Xrmt-resolve-types" => parsed.resolve_types = true,
             "-Xrmt-load-symbols" => parsed.load_symbols = true,
             "-Xrmt-check" => parsed.check = true,
+            "-Xrmt-new-backend" => parsed.new_backend = true,
             "-classpath" | "-cp" => {
                 let value = value_of(&mut iter, arg)?;
                 parsed.classpath.extend(
@@ -225,6 +228,28 @@ fn check(arguments: &Arguments) -> Result<(), String> {
     }
 }
 
+/// Compiles the module with the new back end and writes its class files.
+fn new_backend(arguments: &Arguments, destination: &std::path::Path) -> Result<(), String> {
+    let files = parse_sources(arguments)?;
+    let stdlib = stdlib_path();
+    let jdk = jdk_home();
+    let classpath = open_front_classpath(arguments, stdlib.as_deref(), jdk.as_deref())?;
+    let module = kt_front::SourceModule::new(&files);
+    let session = kt_front::Session::new(&module, &classpath);
+    let check = kt_front::check::check_module(&session)?;
+    let outputs = kt_backend::compile(&files, &check)?;
+    for output in outputs {
+        let path = destination.join(&output.path);
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)
+                .map_err(|error| format!("cannot create {}: {error}", parent.display()))?;
+        }
+        fs::write(&path, &output.bytes)
+            .map_err(|error| format!("cannot write {}: {error}", path.display()))?;
+    }
+    Ok(())
+}
+
 /// Loads the symbols of the module with the new front end and prints what it found.
 fn load_symbols(arguments: &Arguments) -> Result<(), String> {
     let files = parse_sources(arguments)?;
@@ -320,7 +345,11 @@ fn run(args: &[String]) -> Result<(), String> {
     }
     let destination = parsed
         .destination
+        .clone()
         .ok_or_else(|| "missing `-d <directory>`".to_owned())?;
+    if parsed.new_backend {
+        return new_backend(&parsed, &destination);
+    }
     let sources = &parsed.sources;
     let kotlin: Vec<&PathBuf> = sources
         .iter()

@@ -1,58 +1,19 @@
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, ExitStatus};
 
 /// Compiles every fixture under `tests/fixtures/<name>/main.kt` with `rmt` and compares the output
 /// bytes with the kotlinc 2.4.21 output stored in `tests/fixtures/<name>/expected`.
 #[test]
 fn fixtures_match_kotlinc_output_byte_for_byte() {
-    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures");
-    let mut names: Vec<PathBuf> = fs::read_dir(&fixtures)
-        .expect("tests/fixtures exists")
-        .map(|entry| entry.expect("readable fixture entry").path())
-        .filter(|path| path.join("expected").is_dir())
-        .collect();
-    names.sort();
-    assert!(!names.is_empty(), "no fixtures found");
-
-    for fixture in names {
-        let name = fixture.file_name().unwrap().to_string_lossy().into_owned();
-        let output = Path::new(env!("CARGO_TARGET_TMPDIR")).join(&name);
-        let _ = fs::remove_dir_all(&output);
-
-        let mut command = Command::new(env!("CARGO_BIN_EXE_rmt"));
-        for source in sources_with_extension(&fixture, "kt")
-            .into_iter()
-            .chain(sources_with_extension(&fixture, "java"))
-        {
-            command.arg(source);
-        }
-        if let Ok(module) = fs::read_to_string(fixture.join("module-name")) {
-            command.arg("-module-name").arg(module.trim());
-        }
-        if let Ok(classpath) = fs::read_to_string(fixture.join("classpath")) {
-            let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-            let entries: Vec<PathBuf> = classpath
-                .lines()
-                .map(str::trim)
-                .filter(|line| !line.is_empty())
-                .map(|line| root.join(line))
-                .collect();
-            command
-                .arg("-classpath")
-                .arg(std::env::join_paths(entries).expect("classpath entries have no separators"));
-        }
-        let status = command
-            .arg("-d")
-            .arg(&output)
-            .status()
-            .expect("failed to run rmt");
-        assert!(status.success(), "{name}: rmt exited with {status}");
-
+    for fixture in fixture_dirs() {
+        let name = fixture_name(&fixture);
+        let output = compile(&fixture, &[]);
+        assert!(output.1.success(), "{name}: rmt exited with {}", output.1);
         for file in files_under(&fixture.join("expected")) {
             let relative = file.strip_prefix(fixture.join("expected")).unwrap();
             let expected = fs::read(&file).expect("readable fixture output");
-            let actual = fs::read(output.join(relative))
+            let actual = fs::read(output.0.join(relative))
                 .unwrap_or_else(|_| panic!("{name}: rmt did not write {}", relative.display()));
             assert!(
                 actual == expected,
@@ -63,6 +24,99 @@ fn fixtures_match_kotlinc_output_byte_for_byte() {
             );
         }
     }
+}
+
+/// Compiles every fixture with the new back end (`-Xrmt-new-backend`) and counts the fixtures whose
+/// class files are byte-identical to kotlinc's. The `.kotlin_module` files are not compared: the
+/// new back end does not write them yet (step 15g5). The count is printed; `hello` must match.
+#[test]
+fn new_backend_fixture_count() {
+    let mut identical = Vec::new();
+    let mut total = 0;
+    for fixture in fixture_dirs() {
+        total += 1;
+        let name = fixture_name(&fixture);
+        let (output, status) = compile(&fixture, &["-Xrmt-new-backend"]);
+        if !status.success() {
+            continue;
+        }
+        let classes = files_under(&fixture.join("expected"))
+            .into_iter()
+            .filter(|file| file.extension().is_some_and(|ext| ext == "class"));
+        let same = classes.clone().count() > 0
+            && classes.into_iter().all(|file| {
+                let relative = file.strip_prefix(fixture.join("expected")).unwrap();
+                fs::read(output.join(relative))
+                    .is_ok_and(|actual| actual == fs::read(file).unwrap())
+            });
+        if same {
+            identical.push(name);
+        }
+    }
+    println!(
+        "new backend fixtures {}/{total}: {identical:?}",
+        identical.len()
+    );
+    assert!(
+        identical.iter().any(|name| name == "hello"),
+        "hello must be byte-identical"
+    );
+}
+
+/// Runs `rmt` on a fixture's sources with the fixture's module name and classpath, writing to a
+/// directory under the test's temporary directory. Returns that directory and the exit status.
+fn compile(fixture: &Path, extra: &[&str]) -> (PathBuf, ExitStatus) {
+    let name = fixture_name(fixture);
+    let output = Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join(&name)
+        .join(extra.join("_"));
+    let _ = fs::remove_dir_all(&output);
+
+    let mut command = Command::new(env!("CARGO_BIN_EXE_rmt"));
+    for source in sources_with_extension(fixture, "kt")
+        .into_iter()
+        .chain(sources_with_extension(fixture, "java"))
+    {
+        command.arg(source);
+    }
+    if let Ok(module) = fs::read_to_string(fixture.join("module-name")) {
+        command.arg("-module-name").arg(module.trim());
+    }
+    if let Ok(classpath) = fs::read_to_string(fixture.join("classpath")) {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let entries: Vec<PathBuf> = classpath
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .map(|line| root.join(line))
+            .collect();
+        command
+            .arg("-classpath")
+            .arg(std::env::join_paths(entries).expect("classpath entries have no separators"));
+    }
+    let status = command
+        .args(extra)
+        .arg("-d")
+        .arg(&output)
+        .status()
+        .expect("failed to run rmt");
+    (output, status)
+}
+
+fn fixture_dirs() -> Vec<PathBuf> {
+    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures");
+    let mut names: Vec<PathBuf> = fs::read_dir(&fixtures)
+        .expect("tests/fixtures exists")
+        .map(|entry| entry.expect("readable fixture entry").path())
+        .filter(|path| path.join("expected").is_dir())
+        .collect();
+    names.sort();
+    assert!(!names.is_empty(), "no fixtures found");
+    names
+}
+
+fn fixture_name(fixture: &Path) -> String {
+    fixture.file_name().unwrap().to_string_lossy().into_owned()
 }
 
 /// The sources of a fixture with the given extension, at any depth, in sorted order.
