@@ -11,8 +11,8 @@ use kt_front::fir::{Argument, Expr};
 use kt_front::symbols::{ClassKind, Modality, Owner, Visibility};
 use kt_front::types::Type;
 use kt_metadata::{
-    ConstructorSignature, DEFAULT_FLAGS, OPEN_MODALITY, PropertySignature, ValueParameter,
-    encode_class,
+    ABSTRACT_MODALITY, ConstructorSignature, DEFAULT_FLAGS, INTERFACE_JVM_FLAGS, INTERFACE_KIND,
+    OPEN_MODALITY, PropertySignature, ValueParameter, encode_class,
 };
 
 use crate::code::{self, Code};
@@ -36,14 +36,18 @@ pub fn class(
 ) -> Result<ClassNode, String> {
     let symbol = &checked.symbol;
     let name = symbol.id.internal_name();
+    if symbol.kind == ClassKind::Interface {
+        return interface_class(checked, source_file, facades, module);
+    }
     // The superclass is the supertype other than `Any`; its constructor call is the checked one.
     let superclass = symbol.supertypes.iter().find_map(|ty| match ty {
         Type::Class { id, .. } if id.internal_name() != "kotlin/Any" => Some(id.internal_name()),
         _ => None,
     });
     let open = symbol.modality == Modality::Open;
+    let abstract_class = symbol.modality == Modality::Abstract;
     if symbol.kind != ClassKind::Class
-        || !(symbol.modality == Modality::Final || open)
+        || !(symbol.modality == Modality::Final || open || abstract_class)
         || symbol.visibility != Visibility::Public
         || !symbol.type_params.is_empty()
         || !symbol.nested.is_empty()
@@ -60,7 +64,9 @@ pub fn class(
     let super_name = superclass
         .clone()
         .unwrap_or_else(|| "java/lang/Object".to_owned());
-    let class_flags = if open {
+    let class_flags = if abstract_class {
+        DEFAULT_FLAGS + ABSTRACT_MODALITY
+    } else if open {
         DEFAULT_FLAGS + OPEN_MODALITY
     } else {
         DEFAULT_FLAGS
@@ -187,7 +193,9 @@ pub fn class(
     );
     Ok(ClassNode {
         version: JAVA_8_MAJOR_VERSION,
-        access: if open {
+        access: if abstract_class {
+            op::ACC_PUBLIC | op::ACC_SUPER | op::ACC_ABSTRACT
+        } else if open {
             op::ACC_PUBLIC | op::ACC_SUPER
         } else {
             op::ACC_PUBLIC | op::ACC_FINAL | op::ACC_SUPER
@@ -377,4 +385,73 @@ fn code_load_opcode(descriptor: &str) -> i32 {
         "I" | "Z" | "C" | "B" | "S" => op::ILOAD,
         _ => op::ALOAD,
     }
+}
+
+/// An interface: an abstract interface with no constructor and no properties, whose member
+/// functions are all abstract (its default methods are not lowered yet).
+fn interface_class(
+    checked: &CheckedClass<'_>,
+    source_file: &str,
+    facades: &[String],
+    module: Option<&str>,
+) -> Result<ClassNode, String> {
+    let symbol = &checked.symbol;
+    let name = symbol.id.internal_name();
+    let only_any = symbol
+        .supertypes
+        .iter()
+        .all(|ty| matches!(ty, Type::Class { id, .. } if id.internal_name() == "kotlin/Any"));
+    if symbol.visibility != Visibility::Public
+        || !symbol.type_params.is_empty()
+        || !symbol.nested.is_empty()
+        || !symbol.properties.is_empty()
+        || !symbol.constructors.is_empty()
+        || !only_any
+    {
+        return Err(format!(
+            "interface {name}: only public interfaces without properties or supertypes are lowered yet"
+        ));
+    }
+    let mut methods = Vec::new();
+    let mut signatures = Vec::new();
+    for function in &checked.functions {
+        if function.symbol.modality != Modality::Abstract {
+            return Err(format!(
+                "interface {name}: default methods are not lowered yet"
+            ));
+        }
+        let (method, signature) = lower_function(function, facades, Some(&name))?;
+        methods.push(method);
+        signatures.push(signature);
+    }
+    let (d1, d2) = encode_class(
+        &name,
+        DEFAULT_FLAGS + INTERFACE_KIND + ABSTRACT_MODALITY,
+        "kotlin/Any",
+        &[],
+        None,
+        &[],
+        &signatures,
+        &[],
+        &[],
+        None,
+        module,
+        INTERFACE_JVM_FLAGS,
+    );
+    Ok(ClassNode {
+        version: JAVA_8_MAJOR_VERSION,
+        access: op::ACC_PUBLIC | op::ACC_INTERFACE | op::ACC_ABSTRACT,
+        name,
+        signature: None,
+        super_name: Some("java/lang/Object".to_owned()),
+        interfaces: Vec::new(),
+        source_file: Some(source_file.to_owned()),
+        source_debug: None,
+        outer: None,
+        inner_classes: Vec::new(),
+        visible_annotations: vec![metadata_annotation(CLASS_KIND, d1, d2)],
+        invisible_annotations: Vec::new(),
+        fields: Vec::new(),
+        methods,
+    })
 }

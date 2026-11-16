@@ -9,8 +9,8 @@ use kt_front::check::CheckedFunction;
 use kt_front::fir::Expr;
 use kt_front::symbols::Modality;
 use kt_metadata::{
-    DEFAULT_FLAGS, FunctionSignature, METADATA_VERSION, OPEN_MODALITY, ValueParameter,
-    encode_file_facade,
+    ABSTRACT_MODALITY, DEFAULT_FLAGS, FunctionSignature, METADATA_VERSION, OPEN_MODALITY,
+    ValueParameter, encode_file_facade,
 };
 
 use crate::code::{self, Code};
@@ -160,6 +160,7 @@ pub fn lower_function(
     }
     let descriptor = code::function_descriptor(symbol)?;
     let open = instance.is_some() && symbol.modality == Modality::Open;
+    let abstract_member = instance.is_some() && symbol.modality == Modality::Abstract;
     let return_descriptor = &descriptor[descriptor
         .rfind(')')
         .expect("a descriptor has a closing parenthesis")
@@ -183,7 +184,12 @@ pub fn lower_function(
                 .collect::<Vec<_>>(),
         );
     }
-    for (value, id) in symbol.params.iter().zip(&function.body.parameters) {
+    for (value, id) in symbol
+        .params
+        .iter()
+        .zip(&function.body.parameters)
+        .filter(|_| !abstract_member)
+    {
         if nullability(&value.ty) == Some(NOT_NULL) {
             let (slot, _) = code.slot_of(*id);
             code.insn(Insn::Var(op::ALOAD, i32::from(slot)));
@@ -227,6 +233,7 @@ pub fn lower_function(
                 ));
             }
         }
+        None if abstract_member => {}
         None => return Err(format!("{}: a body is required", symbol.name)),
     }
     let end = code.new_label();
@@ -239,7 +246,9 @@ pub fn lower_function(
         .into_iter()
         .collect();
     let method = MethodNode {
-        access: if instance.is_some() {
+        access: if abstract_member {
+            op::ACC_PUBLIC | op::ACC_ABSTRACT
+        } else if instance.is_some() {
             if open {
                 op::ACC_PUBLIC
             } else {
@@ -260,7 +269,11 @@ pub fn lower_function(
         } else {
             Vec::new()
         },
-        code: Some(code_node),
+        code: if abstract_member {
+            None
+        } else {
+            Some(code_node)
+        },
     };
     let signature = FunctionSignature {
         name: symbol.name.clone(),
@@ -288,7 +301,9 @@ pub fn lower_function(
         return_alias: None,
         jvm_descriptor: None,
         version_requirement: false,
-        flags: if open {
+        flags: if abstract_member {
+            DEFAULT_FLAGS + ABSTRACT_MODALITY
+        } else if open {
             DEFAULT_FLAGS + OPEN_MODALITY
         } else {
             DEFAULT_FLAGS
