@@ -255,6 +255,13 @@ impl<'a> Session<'a> {
         }
     }
 
+    /// The type that a typealias of a package expands to, when the name is an alias.
+    pub fn typealias_expansion(&self, package: &str, name: &str) -> Result<Option<Type>, String> {
+        Ok(self
+            .alias(package, name)?
+            .map(|alias| alias.expanded.clone()))
+    }
+
     fn alias(&self, package: &str, name: &str) -> Result<Option<Rc<Alias>>, String> {
         let key = (package.to_owned(), name.to_owned());
         if let Some(found) = self.aliases.borrow().get(&key) {

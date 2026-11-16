@@ -364,6 +364,8 @@ pub fn descriptor(ty: &Type) -> Result<String, String> {
 pub fn metadata_class(ty: &Type) -> Result<String, String> {
     match ty {
         Type::Class { id, .. } => Ok(id.internal_name()),
+        // An unbounded type parameter has the bound `Any?`.
+        Type::Param { .. } => Ok("kotlin/Any".to_owned()),
         other => Err(format!("unsupported type {other:?}")),
     }
 }
@@ -388,7 +390,27 @@ pub fn function_descriptor(function: &FunctionSymbol<'_>) -> Result<String, Stri
 }
 
 /// Lowers an expression. Returns the descriptor of the value it leaves on the stack, or `V`.
+/// Lowers an expression. A call of a generic function returns the erased type: when the type of
+/// the call is a primitive, the result is unboxed from its wrapper, as kotlinc does.
 pub fn expression(code: &mut Code, facades: &[String], expr: &Expr<'_>) -> Result<String, String> {
+    let pushed = expression_value(code, facades, expr)?;
+    if let Expr::Call { function, .. } = expr
+        && matches!(function.return_type, Type::Param { .. })
+        && pushed == OBJECT_DESCRIPTOR
+    {
+        let wanted = descriptor(&expr.ty())?;
+        if matches!(wanted.as_str(), "I" | "Z" | "C" | "J" | "D" | "F") {
+            return crate::lambda::unbox_result(code, &wanted);
+        }
+    }
+    Ok(pushed)
+}
+
+fn expression_value(
+    code: &mut Code,
+    facades: &[String],
+    expr: &Expr<'_>,
+) -> Result<String, String> {
     match expr {
         Expr::Const { value, .. } => constant(code, value),
         Expr::GetLocal { id, .. } => {
@@ -935,6 +957,11 @@ pub fn arguments(
         };
         let pushed = expression(code, facades, value)?;
         if let Some(parameter) = function.params.get(index) {
+            // A primitive passed for a type parameter is boxed, as the erased parameter takes an object.
+            if matches!(parameter.ty, Type::Param { .. }) {
+                crate::lambda::box_value(code, &pushed);
+                continue;
+            }
             checkcast_parameter(code, value, &pushed, &parameter.ty)?;
         }
     }

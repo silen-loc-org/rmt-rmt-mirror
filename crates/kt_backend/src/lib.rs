@@ -70,7 +70,23 @@ pub fn compile(
             continue;
         }
         let facade = &facades[index];
-        let mut class = facade::class(facade, &source_file, functions, &facades, module)?;
+        let type_aliases = check.type_aliases[index]
+            .iter()
+            .map(|(name, ty)| {
+                Ok(kt_metadata::TypeAliasSignature {
+                    name: name.clone(),
+                    class_name: code::metadata_class(ty)?,
+                })
+            })
+            .collect::<Result<Vec<_>, String>>()?;
+        let mut class = facade::class(
+            facade,
+            &source_file,
+            functions,
+            &facades,
+            module,
+            &type_aliases,
+        )?;
         referenced_nested(&mut class, &nested);
         outputs.push(Output {
             path: format!("{facade}.class"),

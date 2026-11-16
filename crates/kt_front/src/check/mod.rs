@@ -19,7 +19,8 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 use kt_parse::ast::{
-    self, ClassDeclaration, ClassKind as AstClassKind, Declaration, FunctionBody, Member,
+    self, ClassDeclaration, ClassKind as AstClassKind, Declaration, FunctionBody,
+    FunctionDeclaration, Member, TypeRef,
 };
 
 use crate::fir::{self, Body, Expr, Local, LocalId, LocalKind, ThisTarget};
@@ -143,10 +144,16 @@ pub struct CheckedBody<'a> {
 pub struct CheckedFunction<'a> {
     pub symbol: Rc<FunctionSymbol<'a>>,
     pub body: Body<'a>,
+    /// The typealias that each declared parameter type names, if any, and the one of the return
+    /// type. The metadata records them; the types themselves are the expanded ones.
+    pub parameter_aliases: Vec<Option<String>>,
+    pub return_alias: Option<String>,
 }
 
 /// What checking the module found, per file.
 pub struct ModuleCheck<'a> {
+    /// The typealiases of each file, by name, with the type they expand to.
+    pub type_aliases: Vec<Vec<(String, Type)>>,
     /// The errors of each file.
     pub errors: Vec<Vec<CheckError>>,
     /// The classes of each file, with their checked member functions.
@@ -160,6 +167,7 @@ pub struct ModuleCheck<'a> {
 /// Checks every body of the module.
 pub fn check_module<'a>(session: &Session<'a>) -> Result<ModuleCheck<'a>, String> {
     let mut result = ModuleCheck {
+        type_aliases: Vec::new(),
         errors: Vec::new(),
         classes: Vec::new(),
         bodies: Vec::new(),
@@ -175,6 +183,16 @@ pub fn check_module<'a>(session: &Session<'a>) -> Result<ModuleCheck<'a>, String
             },
         );
         let (bodies, functions) = checker.check_file()?;
+        let package = session.module.files[file].package();
+        let mut aliases = Vec::new();
+        for declaration in &session.module.files[file].file.declarations {
+            if let Declaration::TypeAlias(alias) = declaration
+                && let Some(expanded) = session.typealias_expansion(&package, &alias.name)?
+            {
+                aliases.push((alias.name.clone(), expanded));
+            }
+        }
+        result.type_aliases.push(aliases);
         result.classes.push(std::mem::take(&mut checker.classes));
         result.errors.push(checker.errors);
         result.bodies.push(bodies);
@@ -258,6 +276,42 @@ impl<'s, 'a> Checker<'s, 'a> {
 
     // ---- files and classes ----
 
+    /// The typealias named by each declared parameter type and by the return type of a function,
+    /// when the written type is a plain name of an alias of this file's package.
+    fn declared_aliases(
+        &self,
+        function: &FunctionDeclaration,
+    ) -> (Vec<Option<String>>, Option<String>) {
+        let package = self.session.module.files[self.file].package();
+        let alias_of = |ty: Option<&TypeRef>| -> Option<String> {
+            let TypeRef::Named {
+                parts,
+                nullable: false,
+                ..
+            } = ty?
+            else {
+                return None;
+            };
+            let [part] = parts.as_slice() else {
+                return None;
+            };
+            let known = self
+                .session
+                .module
+                .typealias_declarations
+                .contains_key(&(package.clone(), part.name.clone()));
+            (known && part.arguments.is_empty()).then(|| part.name.clone())
+        };
+        (
+            function
+                .parameters
+                .iter()
+                .map(|parameter| alias_of(parameter.ty.as_ref()))
+                .collect(),
+            alias_of(function.return_type.as_ref()),
+        )
+    }
+
     fn check_file(&mut self) -> Result<(usize, Vec<CheckedFunction<'a>>), String> {
         let source = &self.session.module.files[self.file];
         let package = source.package();
@@ -279,7 +333,13 @@ impl<'s, 'a> Checker<'s, 'a> {
                     if let Some(symbol) = symbol {
                         bodies += 1;
                         let (body, _) = self.check_function(&symbol)?;
-                        functions.push(CheckedFunction { symbol, body });
+                        let (parameter_aliases, return_alias) = self.declared_aliases(function);
+                        functions.push(CheckedFunction {
+                            symbol,
+                            body,
+                            parameter_aliases,
+                            return_alias,
+                        });
                     }
                 }
                 Declaration::Property(property) => {
@@ -443,7 +503,13 @@ impl<'s, 'a> Checker<'s, 'a> {
                         {
                             bodies += 1;
                             let (body, _) = self.check_function(&symbol)?;
-                            checked_functions.push(CheckedFunction { symbol, body });
+                            let (parameter_aliases, return_alias) = self.declared_aliases(function);
+                            checked_functions.push(CheckedFunction {
+                                symbol,
+                                body,
+                                parameter_aliases,
+                                return_alias,
+                            });
                         }
                     }
                     Member::Declaration(Declaration::Property(property)) => {

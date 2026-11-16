@@ -76,7 +76,7 @@ pub fn boxed(descriptor: &str) -> String {
 }
 
 /// Boxes the value on the stack (`Integer.valueOf` and the like); references are left as they are.
-fn box_value(code: &mut Code, descriptor: &str) -> String {
+pub fn box_value(code: &mut Code, descriptor: &str) -> String {
     let (owner, parameter) = match descriptor {
         "I" => ("java/lang/Integer", "I"),
         "Z" => ("java/lang/Boolean", "Z"),
@@ -99,7 +99,7 @@ fn box_value(code: &mut Code, descriptor: &str) -> String {
 /// Turns the `Object` that `FunctionN.invoke` returns into the value of the call's return type.
 /// A `Unit` result is dropped, and a primitive is read from its wrapper with `Number` or the
 /// wrapper's own accessor, as kotlinc does.
-fn unbox_result(code: &mut Code, descriptor: &str) -> Result<String, String> {
+pub fn unbox_result(code: &mut Code, descriptor: &str) -> Result<String, String> {
     let number = |code: &mut Code, method: &str, descriptor: &str| {
         code.insn(Insn::Type(op::CHECKCAST, "java/lang/Number".to_owned()));
         code.insn(Insn::Method(

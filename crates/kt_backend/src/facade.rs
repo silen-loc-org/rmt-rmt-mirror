@@ -10,7 +10,7 @@ use kt_front::fir::Expr;
 use kt_front::symbols::{FunctionSymbol, Modality, Origin, Owner, Visibility};
 use kt_metadata::{
     ABSTRACT_MODALITY, DEFAULT_FLAGS, FunctionSignature, METADATA_VERSION, OPEN_MODALITY,
-    ValueParameter, encode_file_facade,
+    TypeAliasSignature, ValueParameter, encode_file_facade,
 };
 
 use crate::code::{self, Code};
@@ -48,6 +48,7 @@ pub fn class(
     functions: &[CheckedFunction<'_>],
     facades: &[String],
     module: Option<&str>,
+    type_aliases: &[TypeAliasSignature],
 ) -> Result<ClassNode, String> {
     let mut methods = Vec::new();
     let mut lambdas = Vec::new();
@@ -66,7 +67,7 @@ pub fn class(
         methods.push(entry_point(facade));
     }
     methods.extend(lambdas);
-    let (d1, d2) = encode_file_facade(&signatures, &[], module);
+    let (d1, d2) = encode_file_facade(&signatures, type_aliases, module);
     let metadata = metadata_annotation(FILE_FACADE_KIND, d1, d2);
     Ok(ClassNode {
         version: JAVA_8_MAJOR_VERSION,
@@ -122,7 +123,9 @@ const NULLABLE: &str = "Lorg/jetbrains/annotations/Nullable;";
 
 /// The annotation that kotlinc puts on a reference: `NotNull`, or `Nullable` when it admits `null`.
 pub fn nullability(ty: &kt_front::types::Type) -> Option<&'static str> {
-    if !code::descriptor(ty).is_ok_and(|d| d.starts_with('L')) {
+    if matches!(ty, kt_front::types::Type::Param { .. })
+        || !code::descriptor(ty).is_ok_and(|d| d.starts_with('L'))
+    {
         return None;
     }
     Some(if code::is_nullable(ty) {
@@ -245,26 +248,96 @@ pub fn default_method(
 
 /// The `Signature` attribute of a function whose parameters or return type have type arguments,
 /// such as `(Ljava/util/List<Ljava/lang/String;>;)Ljava/util/List<Ljava/lang/String;>;`.
-fn generic_signature(symbol: &FunctionSymbol<'_>) -> Result<Option<String>, String> {
+fn generic_signature(
+    symbol: &FunctionSymbol<'_>,
+    names: &[String],
+) -> Result<Option<String>, String> {
     let generic = |ty: &kt_front::types::Type| matches!(ty, kt_front::types::Type::Class { args, .. } if !args.is_empty());
     // A `vararg` is written as its plain array descriptor, without type arguments.
     let generic_parameter = |value: &kt_front::symbols::ValueParam| {
         value.vararg_element.is_none() && generic(&value.ty)
     };
-    if !symbol.params.iter().any(generic_parameter) && !generic(&symbol.return_type) {
+    if names.is_empty()
+        && !symbol.params.iter().any(generic_parameter)
+        && !generic(&symbol.return_type)
+    {
         return Ok(None);
     }
-    let mut text = String::from("(");
+    let mut text = String::new();
+    if !names.is_empty() {
+        text.push('<');
+        for name in names {
+            text.push_str(&format!("{name}:Ljava/lang/Object;"));
+        }
+        text.push('>');
+    }
+    text.push('(');
     for value in &symbol.params {
         text.push_str(&if value.vararg_element.is_some() {
             code::parameter_descriptor(value)?
         } else {
-            code::generic_descriptor(&value.ty)?
+            generic_type(symbol, names, &value.ty)?
         });
     }
     text.push(')');
-    text.push_str(&code::generic_descriptor(&symbol.return_type)?);
+    text.push_str(&generic_type(symbol, names, &symbol.return_type)?);
     Ok(Some(text))
+}
+
+/// A type in a `Signature`: a type parameter of the function is `T<name>;`, else its generic form.
+fn generic_type(
+    symbol: &FunctionSymbol<'_>,
+    names: &[String],
+    ty: &kt_front::types::Type,
+) -> Result<String, String> {
+    match type_parameter_name(symbol, names, ty) {
+        Some(name) => Ok(format!("T{name};")),
+        None => code::generic_descriptor(ty),
+    }
+}
+
+/// The declared name of a type parameter of the function that a type is, if it is one.
+fn type_parameter_name(
+    symbol: &FunctionSymbol<'_>,
+    names: &[String],
+    ty: &kt_front::types::Type,
+) -> Option<String> {
+    let kt_front::types::Type::Param { id, .. } = ty else {
+        return None;
+    };
+    let index = symbol.type_params.iter().position(|param| param == id)?;
+    names.get(index).cloned()
+}
+
+/// The names of the type parameters of a function, which must be unbounded: a bound is not
+/// lowered yet.
+fn type_parameter_names(symbol: &FunctionSymbol<'_>) -> Result<Vec<String>, String> {
+    if symbol.type_params.is_empty() {
+        return Ok(Vec::new());
+    }
+    let declaration = symbol
+        .declaration
+        .ok_or_else(|| format!("{}: a generic function needs its declaration", symbol.name))?;
+    if declaration.type_parameters.len() != symbol.type_params.len() {
+        return Err(format!(
+            "{}: the type parameters do not match the declaration",
+            symbol.name
+        ));
+    }
+    declaration
+        .type_parameters
+        .iter()
+        .map(|parameter| {
+            if parameter.bound.is_some() {
+                Err(format!(
+                    "{}: bounded type parameters are not lowered yet",
+                    symbol.name
+                ))
+            } else {
+                Ok(parameter.name.clone())
+            }
+        })
+        .collect()
 }
 
 /// A function's method, the lambda methods made by its body (which the class lists after its
@@ -275,11 +348,9 @@ pub fn lower_function(
     instance: Option<&str>,
 ) -> Result<(MethodNode, Vec<MethodNode>, FunctionSignature), String> {
     let symbol = &function.symbol;
-    if !symbol.type_params.is_empty() || symbol.receiver.is_some() {
-        return Err(format!(
-            "{}: type parameters and receivers are not lowered yet",
-            symbol.name
-        ));
+    let names = type_parameter_names(symbol)?;
+    if symbol.receiver.is_some() {
+        return Err(format!("{}: receivers are not lowered yet", symbol.name));
     }
 
     let descriptor = code::function_descriptor(symbol)?;
@@ -410,7 +481,7 @@ pub fn lower_function(
             },
         name: symbol.name.clone(),
         descriptor,
-        signature: generic_signature(symbol)?,
+        signature: generic_signature(symbol, &names)?,
         exceptions: Vec::new(),
         visible_annotations: Vec::new(),
         invisible_annotations: return_annotations,
@@ -430,11 +501,12 @@ pub fn lower_function(
     };
     let signature = FunctionSignature {
         name: symbol.name.clone(),
-        type_parameters: Vec::new(),
+        type_parameters: names.clone(),
         parameters: symbol
             .params
             .iter()
-            .map(|value| {
+            .enumerate()
+            .map(|(index, value)| {
                 Ok(ValueParameter {
                     name: value.name.clone(),
                     class_name: match &value.vararg_element {
@@ -442,13 +514,13 @@ pub fn lower_function(
                         None => code::metadata_class(&value.ty)?,
                     },
                     nullable: code::is_nullable(&value.ty),
-                    type_parameter: None,
+                    type_parameter: type_parameter_name(symbol, &names, &value.ty),
                     arguments: match &value.vararg_element {
                         Some(element) => vec![code::metadata_class(element)?],
                         None => code::type_arguments(&value.ty)?,
                     },
                     declares_default: value.has_default,
-                    alias: None,
+                    alias: function.parameter_aliases.get(index).cloned().flatten(),
                     vararg_element: match &value.vararg_element {
                         Some(element) => Some(code::metadata_class(element)?),
                         None => None,
@@ -459,9 +531,9 @@ pub fn lower_function(
         return_type: code::metadata_class(&symbol.return_type)?,
         return_arguments: code::type_arguments(&symbol.return_type)?,
         return_nullable: code::is_nullable(&symbol.return_type),
-        return_type_parameter: None,
-        return_alias: None,
-        jvm_descriptor: has_vararg.then_some(jvm_descriptor),
+        return_type_parameter: type_parameter_name(symbol, &names, &symbol.return_type),
+        return_alias: function.return_alias.clone(),
+        jvm_descriptor: (has_vararg || !names.is_empty()).then_some(jvm_descriptor),
         version_requirement: false,
         flags: visibility_flags(symbol.visibility)
             + if abstract_member {
