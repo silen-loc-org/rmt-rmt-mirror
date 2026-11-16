@@ -3633,19 +3633,6 @@ pub fn type_argument_refs(
         .collect()
 }
 
-/// The JVM internal names of the type arguments of a class type, which the metadata records.
-pub fn type_arguments(ty: &Type) -> Result<Vec<String>, String> {
-    let Type::Class { args, .. } = ty else {
-        return Ok(Vec::new());
-    };
-    args.iter()
-        .map(|argument| match argument {
-            TypeArg::Type(Variance::Invariant, argument) => metadata_class(argument),
-            other => Err(format!("type argument {other:?} is not lowered yet")),
-        })
-        .collect()
-}
-
 /// The JVM class of a Kotlin built-in class: the collection interfaces are the `java.util` ones.
 /// The metadata keeps the Kotlin name.
 pub fn jvm_name(internal: &str) -> String {

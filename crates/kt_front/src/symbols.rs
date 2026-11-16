@@ -192,8 +192,8 @@ pub struct ClassSymbol<'a> {
     pub is_value: bool,
     pub is_fun_interface: bool,
     pub type_params: Vec<TypeParamId>,
-    /// The names of the type parameters, as declared (source classes only).
-    pub type_param_names: Vec<String>,
+    /// The names and variances of the type parameters, as declared (source classes only).
+    pub type_param_names: Vec<(String, Variance)>,
     /// Whether a type parameter has a bound, which the back end does not write yet.
     pub type_params_bounded: bool,
     pub supertypes: Vec<Type>,

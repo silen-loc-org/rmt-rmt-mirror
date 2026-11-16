@@ -10,7 +10,7 @@ use kt_asm::tree::{ClassNode, FieldNode, InnerClassNode, Insn, MethodNode};
 use kt_front::check::CheckedClass;
 use kt_front::fir::{Capture, Expr};
 use kt_front::symbols::{ClassKind, Modality, Origin, Owner, Visibility};
-use kt_front::types::Type;
+use kt_front::types::{Type, Variance};
 use kt_metadata::{
     ABSTRACT_MODALITY, COMPANION_KIND, ConstructorSignature, DEFAULT_FLAGS, ENUM_HAS_ENTRIES,
     ENUM_KIND, INTERFACE_JVM_FLAGS, INTERFACE_KIND, OBJECT_KIND, OPEN_MODALITY, PRIVATE_VISIBILITY,
@@ -45,7 +45,7 @@ pub fn class<'a>(
         type_params: class_scope.clone(),
         ..Fields::default()
     };
-    let class_names: Vec<String> = class_scope.iter().map(|(_, name)| name.clone()).collect();
+    let class_names = metadata_type_parameters(symbol);
     if symbol.kind == ClassKind::Interface {
         return interface_class(checked, source_file, facades, module, sealed_subclasses);
     }
@@ -351,7 +351,8 @@ pub fn class<'a>(
         })
         .collect::<Result<Vec<_>, String>>()?;
     let super_name_metadata = superclass.unwrap_or_else(|| "kotlin/Any".to_owned());
-    let (interfaces, interface_metadata) = interface_supertypes(&symbol.supertypes, facades);
+    let (interfaces, interface_metadata) =
+        interface_supertypes(&symbol.supertypes, facades, &class_scope)?;
     let signature = class_signature(
         "java/lang/Object",
         &symbol.supertypes,
@@ -729,30 +730,55 @@ fn interface_class<'a>(
 ) -> Result<ClassNode, String> {
     let symbol = &checked.symbol;
     let name = symbol.id.internal_name();
+    let class_scope = class_type_scope(symbol)?;
+    let class_fields = Fields {
+        type_params: class_scope.clone(),
+        ..Fields::default()
+    };
     let only_interfaces = symbol.supertypes.iter().all(|ty| match ty {
         Type::Class { id, .. } if id.internal_name() == "kotlin/Any" => true,
         Type::Class { id, .. } => facades.is_interface(&id.internal_name()),
         _ => false,
     });
-    let (interfaces, interface_metadata) = interface_supertypes(&symbol.supertypes, facades);
-    let signature = supertype_signature("java/lang/Object", &symbol.supertypes, facades, &[])?;
+    let (interfaces, interface_metadata) =
+        interface_supertypes(&symbol.supertypes, facades, &class_scope)?;
+    let signature = class_signature(
+        "java/lang/Object",
+        &symbol.supertypes,
+        facades,
+        &class_scope,
+    )?;
     if symbol.visibility != Visibility::Public
-        || !symbol.type_params.is_empty()
-        || !symbol.nested.is_empty()
+        || symbol
+            .nested
+            .iter()
+            .any(|nested| Some(nested) != companion_simple_name(symbol).as_ref())
         || !symbol.properties.is_empty()
         || !symbol.constructors.is_empty()
         || !only_interfaces
     {
         return Err(format!(
-            "interface {name}: only public interfaces without properties are lowered yet"
+            "interface {name}: only public interfaces without properties, and at most a companion, are lowered yet"
         ));
+    }
+    let mut fields = Vec::new();
+    if let (Some(companion), Some(field)) = (&symbol.companion, companion_simple_name(symbol)) {
+        fields.push(FieldNode {
+            access: op::ACC_PUBLIC | op::ACC_STATIC | op::ACC_FINAL,
+            name: field,
+            descriptor: format!("L{};", companion.internal_name()),
+            signature: None,
+            constant: None::<Constant>,
+            visible_annotations: Vec::new(),
+            invisible_annotations: vec![annotation("Lorg/jetbrains/annotations/NotNull;")],
+        });
     }
     let mut methods = Vec::new();
     let mut signatures = Vec::new();
     let mut lambdas = Vec::new();
     for function in &checked.functions {
         let (method, produced, signature) =
-            lower_function(function, facades, Some(&name), &Fields::default())?;
+            lower_function(function, facades, Some(&name), &class_fields)?;
         methods.push(method);
         lambdas.extend(produced);
         methods.extend(crate::facade::interface_default_method(
@@ -780,6 +806,13 @@ fn interface_class<'a>(
             checked.line,
         ));
     }
+    if let (Some(companion), Some(field)) = (&symbol.companion, companion_simple_name(symbol)) {
+        methods.push(interface_companion_initializer(
+            &name,
+            &companion.internal_name(),
+            &field,
+        ));
+    }
     let impls = default_impls_id(&symbol.id);
     let has_defaults = checked.functions.iter().any(|f| {
         f.symbol.modality != Modality::Abstract || f.body.defaults.iter().any(Option::is_some)
@@ -800,12 +833,19 @@ fn interface_class<'a>(
         &signatures,
         sealed_subclasses,
         &[],
-        None,
+        companion_simple_name(symbol).as_deref(),
         module,
         INTERFACE_JVM_FLAGS,
         false,
-        &[],
+        &metadata_type_parameters(symbol),
     );
+    let mut inner_classes = Vec::new();
+    if let Some(companion) = &symbol.companion {
+        inner_classes.push(inner_class_entry(companion));
+    }
+    if has_defaults {
+        inner_classes.push(inner_class_entry(&impls));
+    }
     Ok(ClassNode {
         version: JAVA_8_MAJOR_VERSION,
         access: op::ACC_PUBLIC | op::ACC_INTERFACE | op::ACC_ABSTRACT,
@@ -816,14 +856,10 @@ fn interface_class<'a>(
         source_file: Some(source_file.to_owned()),
         source_debug: None,
         outer: None,
-        inner_classes: if has_defaults {
-            vec![inner_class_entry(&impls)]
-        } else {
-            Vec::new()
-        },
+        inner_classes,
         visible_annotations: vec![metadata_annotation(CLASS_KIND, d1, d2)],
         invisible_annotations: Vec::new(),
-        fields: Vec::new(),
+        fields,
         methods,
     })
 }
@@ -1279,6 +1315,77 @@ pub fn inner_class_entry(class: &kt_front::names::ClassId) -> InnerClassNode {
 
 /// `static { Outer.Companion = new Outer.Companion(null); }`, the static initializer of the outer
 /// class, which calls the companion's synthetic constructor with a `null` marker. No line numbers.
+/// The `<clinit>` of an interface: its `Companion` field is the companion's singleton.
+fn interface_companion_initializer(outer: &str, companion: &str, field: &str) -> MethodNode {
+    let mut code = Code::default();
+    let start = code.new_label();
+    code.mark(start);
+    code.insn(Insn::Field(
+        op::GETSTATIC,
+        companion.to_owned(),
+        "$$INSTANCE".to_owned(),
+        format!("L{companion};"),
+    ));
+    code.insn(Insn::Field(
+        op::PUTSTATIC,
+        outer.to_owned(),
+        field.to_owned(),
+        format!("L{companion};"),
+    ));
+    code.op(op::RETURN);
+    let end = code.new_label();
+    code.mark(end);
+    MethodNode {
+        access: op::ACC_STATIC,
+        name: "<clinit>".to_owned(),
+        descriptor: "()V".to_owned(),
+        signature: None,
+        exceptions: Vec::new(),
+        visible_annotations: Vec::new(),
+        invisible_annotations: Vec::new(),
+        visible_parameter_annotations: Vec::new(),
+        invisible_parameter_annotations: Vec::new(),
+        code: Some(code.finish(end)),
+    }
+}
+
+/// The `<clinit>` of the companion of an interface: it creates the singleton `$$INSTANCE`.
+fn companion_singleton_initializer(companion: &str) -> MethodNode {
+    let mut code = Code::default();
+    let start = code.new_label();
+    code.mark(start);
+    code.insn(Insn::Type(op::NEW, companion.to_owned()));
+    code.op(op::DUP);
+    code.insn(Insn::Method(
+        op::INVOKESPECIAL,
+        companion.to_owned(),
+        "<init>".to_owned(),
+        "()V".to_owned(),
+        false,
+    ));
+    code.insn(Insn::Field(
+        op::PUTSTATIC,
+        companion.to_owned(),
+        "$$INSTANCE".to_owned(),
+        format!("L{companion};"),
+    ));
+    code.op(op::RETURN);
+    let end = code.new_label();
+    code.mark(end);
+    MethodNode {
+        access: op::ACC_STATIC,
+        name: "<clinit>".to_owned(),
+        descriptor: "()V".to_owned(),
+        signature: None,
+        exceptions: Vec::new(),
+        visible_annotations: Vec::new(),
+        invisible_annotations: Vec::new(),
+        visible_parameter_annotations: Vec::new(),
+        invisible_parameter_annotations: Vec::new(),
+        code: Some(code.finish(end)),
+    }
+}
+
 fn companion_initializer(outer: &str, companion: &str, field: &str) -> MethodNode {
     let mut code = Code::default();
     let start = code.new_label();
@@ -1327,6 +1434,9 @@ fn companion_class<'a>(
 ) -> Result<ClassNode, String> {
     let symbol = &checked.symbol;
     let name = symbol.id.internal_name();
+    let interface_outer = name
+        .rsplit_once('$')
+        .is_some_and(|(outer, _)| facades.is_interface(outer));
     let only_any = symbol
         .supertypes
         .iter()
@@ -1376,7 +1486,22 @@ fn companion_class<'a>(
         signatures.push(signature);
     }
     methods.extend(lambdas);
-    methods.push(sealed_marker_constructor(&name));
+    let mut fields = Vec::new();
+    if interface_outer {
+        // The companion of an interface is a singleton, which the interface's field refers to.
+        fields.push(FieldNode {
+            access: op::ACC_STATIC | op::ACC_FINAL | op::ACC_SYNTHETIC,
+            name: "$$INSTANCE".to_owned(),
+            descriptor: format!("L{name};"),
+            signature: None,
+            constant: None::<Constant>,
+            visible_annotations: Vec::new(),
+            invisible_annotations: Vec::new(),
+        });
+        methods.push(companion_singleton_initializer(&name));
+    } else {
+        methods.push(sealed_marker_constructor(&name));
+    }
     // The metadata names a nested class with a dot, such as `Counter.Companion`.
     let (d1, d2) = encode_class(
         &name.replace('$', "."),
@@ -1412,7 +1537,7 @@ fn companion_class<'a>(
         inner_classes: vec![inner_class_entry(&symbol.id)],
         visible_annotations: vec![metadata_annotation(CLASS_KIND, d1, d2)],
         invisible_annotations: Vec::new(),
-        fields: Vec::new(),
+        fields,
         methods,
     })
 }
@@ -1618,10 +1743,14 @@ fn inherited_default_bridge(
 
 /// The JVM interface names of the interface supertypes of a class (a function type is its JVM
 /// interface), and their Kotlin names with their type arguments, which the metadata records.
+/// The metadata of the interfaces of a class: each interface's class name and its type arguments.
+type SupertypeMetadata = Vec<(String, Vec<kt_metadata::TypeArgRef>)>;
+
 fn interface_supertypes(
     supertypes: &[Type],
     facades: &Module<'_>,
-) -> (Vec<String>, Vec<(String, Vec<String>)>) {
+    scope: &[(kt_front::types::TypeParamId, String)],
+) -> Result<(Vec<String>, SupertypeMetadata), String> {
     let interfaces: Vec<&Type> = supertypes
         .iter()
         .filter(
@@ -1638,14 +1767,15 @@ fn interface_supertypes(
     let metadata = interfaces
         .iter()
         .filter_map(|ty| match ty {
-            Type::Class { id, .. } => Some((
-                id.internal_name(),
-                code::type_arguments(ty).unwrap_or_default(),
-            )),
+            // A supertype names a type parameter of the class by its name, not its index.
+            Type::Class { id, .. } => Some(
+                code::type_argument_refs(&[], scope, ty)
+                    .map(|arguments| (id.internal_name(), arguments)),
+            ),
             _ => None,
         })
-        .collect();
-    (jvm, metadata)
+        .collect::<Result<_, String>>()?;
+    Ok((jvm, metadata))
 }
 
 /// The `Signature` of a class whose interface supertypes have type arguments: the superclass, then
@@ -1692,8 +1822,25 @@ fn class_type_scope(
         .type_params
         .iter()
         .copied()
-        .zip(symbol.type_param_names.iter().cloned())
+        .zip(symbol.type_param_names.iter().map(|(name, _)| name.clone()))
         .collect())
+}
+
+/// The type parameters of a class as the metadata writes them: the name and the `Variance` (`in` is
+/// 0, `out` is 1, invariant is 2).
+fn metadata_type_parameters(symbol: &kt_front::symbols::ClassSymbol<'_>) -> Vec<(String, i32)> {
+    symbol
+        .type_param_names
+        .iter()
+        .map(|(name, variance)| {
+            let variance = match variance {
+                Variance::In => 0,
+                Variance::Out => 1,
+                Variance::Invariant => 2,
+            };
+            (name.clone(), variance)
+        })
+        .collect()
 }
 
 /// The `Signature` of a class with its type parameters declared (`<T:Ljava/lang/Object;>`), then its
@@ -1755,7 +1902,7 @@ fn anonymous_class<'a>(
 ) -> Result<ClassNode, String> {
     let symbol = &checked.symbol;
     let name = symbol.id.internal_name();
-    let (interfaces, interface_metadata) = interface_supertypes(&symbol.supertypes, facades);
+    let (interfaces, interface_metadata) = interface_supertypes(&symbol.supertypes, facades, &[])?;
     let signature = supertype_signature("java/lang/Object", &symbol.supertypes, facades, &[])?;
     let mut fields = Fields::default();
     let mut captured_values = Vec::new();

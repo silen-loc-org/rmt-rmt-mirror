@@ -1688,7 +1688,16 @@ impl<'a> Session<'a> {
             type_param_names: declaration
                 .type_parameters
                 .iter()
-                .map(|p| p.name.clone())
+                .map(|p| {
+                    let variance = if p.modifiers.has("in") {
+                        Variance::In
+                    } else if p.modifiers.has("out") {
+                        Variance::Out
+                    } else {
+                        Variance::Invariant
+                    };
+                    (p.name.clone(), variance)
+                })
                 .collect(),
             type_params_bounded: declaration
                 .type_parameters

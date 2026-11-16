@@ -12,6 +12,9 @@ use crate::string_table::StringTable;
 const FIELD_CLASS_FLAGS: u32 = 1;
 const FIELD_CLASS_FQ_NAME: u32 = 3;
 const FIELD_CLASS_TYPE_PARAMETER: u32 = 5;
+const FIELD_TYPE_PARAMETER_VARIANCE: u32 = 4;
+/// The `Variance` of an invariant type parameter (`in` is 0, `out` is 1).
+const VARIANCE_INVARIANT: i32 = 2;
 const FIELD_CLASS_COMPANION_OBJECT_NAME: u32 = 4;
 const FIELD_CLASS_SUPERTYPE: u32 = 6;
 const FIELD_CLASS_NESTED_CLASS_NAME: u32 = 7;
@@ -124,7 +127,7 @@ pub fn encode_class(
     class_flags: i32,
     superclass: &str,
     superclass_arguments: &[String],
-    interfaces: &[(String, Vec<String>)],
+    interfaces: &[(String, Vec<TypeArgRef>)],
     constructor: Option<&ConstructorSignature>,
     properties: &[PropertySignature],
     functions: &[FunctionSignature],
@@ -134,7 +137,7 @@ pub fn encode_class(
     module_name: Option<&str>,
     jvm_class_flags: i32,
     local: bool,
-    type_parameters: &[String],
+    type_parameters: &[(String, i32)],
 ) -> (Vec<String>, Vec<String>) {
     let mut strings = StringTable::default();
     let mut class = Message::new();
@@ -142,10 +145,14 @@ pub fn encode_class(
         class.int32(FIELD_CLASS_FLAGS, class_flags);
     }
     class.int32(FIELD_CLASS_FQ_NAME, strings.class_name_index(internal_name));
-    for (id, name) in type_parameters.iter().enumerate() {
+    for (id, (name, variance)) in type_parameters.iter().enumerate() {
         let mut parameter = Message::new();
         parameter.int32(FIELD_TYPE_PARAMETER_ID, id as i32);
         parameter.int32(FIELD_TYPE_PARAMETER_NAME, strings.string_index(name));
+        // The variance is written unless it is invariant, which is the default (`2`).
+        if *variance != VARIANCE_INVARIANT {
+            parameter.int32(FIELD_TYPE_PARAMETER_VARIANCE, *variance);
+        }
         class.message(FIELD_CLASS_TYPE_PARAMETER, parameter);
     }
     // A class with interfaces and no superclass has no `Any` supertype: kotlinc lists the interfaces.
@@ -166,7 +173,14 @@ pub fn encode_class(
         let interface_index = strings.class_name_index(interface);
         for argument in arguments {
             let mut argument_type = Message::new();
-            argument_type.int32(FIELD_TYPE_CLASS_NAME, strings.class_name_index(argument));
+            match argument {
+                TypeArgRef::Class(name) => {
+                    argument_type.int32(FIELD_TYPE_CLASS_NAME, strings.class_name_index(name))
+                }
+                TypeArgRef::Param(reference) => {
+                    type_parameter_message(&mut argument_type, &mut strings, reference)
+                }
+            }
             let mut type_argument = Message::new();
             type_argument.message(FIELD_ARGUMENT_TYPE, argument_type);
             supertype.message(FIELD_TYPE_ARGUMENT, type_argument);
