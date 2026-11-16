@@ -341,6 +341,7 @@ impl<'s, 'a> Checker<'s, 'a> {
                 finally,
                 line,
             } => {
+                let mut end_line = body.end_line;
                 let body = self.block(body, expected, false)?;
                 let mut checked = Vec::new();
                 let mut types = vec![body.ty()];
@@ -353,6 +354,7 @@ impl<'s, 'a> Checker<'s, 'a> {
                         LocalKind::CatchParameter,
                         catch.line,
                     );
+                    end_line = catch.body.end_line;
                     let body = self.block(&catch.body, expected, false)?;
                     types.push(body.ty());
                     self.scopes.pop();
@@ -364,7 +366,10 @@ impl<'s, 'a> Checker<'s, 'a> {
                     });
                 }
                 let finally = match finally {
-                    Some(block) => Some(Box::new(self.block(block, Some(&Type::unit()), false)?)),
+                    Some(block) => {
+                        end_line = block.end_line;
+                        Some(Box::new(self.block(block, Some(&Type::unit()), false)?))
+                    }
                     None => None,
                 };
                 let ty = match expected {
@@ -377,6 +382,7 @@ impl<'s, 'a> Checker<'s, 'a> {
                     finally,
                     ty,
                     line: *line,
+                    end_line,
                 }
             }
             ast::Expr::Throw { value, line } => {

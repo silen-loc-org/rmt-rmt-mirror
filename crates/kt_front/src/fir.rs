@@ -313,6 +313,8 @@ pub enum Expr<'a> {
         finally: Option<Box<Expr<'a>>>,
         ty: Type,
         line: u32,
+        /// The line of the closing `}` of the last block.
+        end_line: u32,
     },
     Throw {
         value: Box<Expr<'a>>,

@@ -804,6 +804,9 @@ pub fn read_class(bytes: &[u8]) -> ClassNode {
             "RuntimeInvisibleAnnotations" => {
                 class.invisible_annotations = read_annotations(&pool, body)
             }
+            // Nest and sealed-class attributes do not change a library method's code, which is all
+            // that the reader is used for.
+            "NestHost" | "NestMembers" | "PermittedSubclasses" => {}
             other => panic!("class attribute {other} is not supported yet"),
         }
     }

@@ -6,7 +6,7 @@ use std::rc::Rc;
 
 use kt_asm::opcodes as op;
 use kt_asm::symbols::Constant;
-use kt_asm::tree::{CodeNode, Insn, LocalVariableNode};
+use kt_asm::tree::{CodeNode, Insn, LocalVariableNode, TryCatchNode};
 use kt_front::fir::{Argument, Capture, Expr, Lambda, LocalId, Statement};
 use kt_front::names::ClassId;
 use kt_front::symbols::{FunctionSymbol, Origin, Owner, ValueParam};
@@ -91,6 +91,11 @@ pub struct Code<'a> {
     pub(crate) receiver_fields: HashMap<u32, (String, String)>,
     /// The descriptor of a receiver that is already on the stack, read by the next `STACKED` load.
     pub(crate) stacked: Option<String>,
+    /// The descriptor of the value that the call being lowered is expected to have, for an inlined
+    /// library call whose lambda result stays unboxed.
+    pub(crate) call_result: Option<String>,
+    /// The exception handlers of the method, in the order they were added.
+    pub(crate) handlers: Vec<TryCatchNode>,
 }
 
 /// The local that stands for a receiver already on the stack, in a safe call.
@@ -162,6 +167,16 @@ impl<'a> Code<'a> {
 
     pub fn insn(&mut self, insn: Insn) {
         self.insns.push(insn);
+    }
+
+    /// Removes the load of `slot` that ends the code so far, if there is one, and says whether it did.
+    pub fn drop_last_load(&mut self, slot: u16) -> bool {
+        if matches!(self.insns.last(), Some(Insn::Var(op::ALOAD, last)) if *last == i32::from(slot))
+        {
+            self.insns.pop();
+            return true;
+        }
+        false
     }
 
     /// Removes the cast that ends the code so far, if there is one, and says whether it did.
@@ -403,7 +418,7 @@ impl<'a> Code<'a> {
         CodeNode {
             label_count: self.label_count,
             insns: self.insns,
-            handlers: Vec::new(),
+            handlers: self.handlers,
             lines: self.lines,
             locals,
         }
@@ -555,6 +570,10 @@ pub fn expression<'a>(
     facades: &Module<'a>,
     expr: &Expr<'a>,
 ) -> Result<String, String> {
+    code.call_result = match expr {
+        Expr::Call { .. } => descriptor(&expr.ty()).ok(),
+        _ => None,
+    };
     let pushed = expression_value(code, facades, expr)?;
     if let Expr::Call { function, .. } = expr
         && matches!(function.return_type, Type::Param { .. })
@@ -664,7 +683,7 @@ fn expression_value<'a>(
                     args,
                 );
             }
-            if let (Some(receiver), Origin::Source { .. }, Owner::Class(class)) =
+            if let (Some(receiver), Origin::Source { .. } | Origin::Java, Owner::Class(class)) =
                 (dispatch, &function.origin, &function.owner)
             {
                 return call_member(
@@ -760,6 +779,36 @@ fn expression_value<'a>(
             )),
         },
         Expr::Call { safe: true, .. } => safe_call(code, facades, expr),
+        Expr::Block { statements, .. } => {
+            // A block's value is its last statement, which is an expression.
+            let Some((Statement::Expr(value), rest)) = statements.split_last() else {
+                return Err("a block without a value is not lowered yet".to_owned());
+            };
+            for statement in rest {
+                self::statement(code, facades, statement)?;
+            }
+            code.line(value.line());
+            expression(code, facades, value)
+        }
+        Expr::Try {
+            body,
+            catches,
+            finally,
+            ty,
+            line,
+            ..
+        } => try_expression(
+            code,
+            facades,
+            TryParts {
+                body,
+                catches,
+                finally: finally.as_deref(),
+                result: &descriptor(ty)?,
+                line: *line,
+                copy_line: false,
+            },
+        ),
         Expr::GetProperty {
             property,
             dispatch: Some(receiver),
@@ -1681,8 +1730,185 @@ fn is_control_flow<'a>(expr: &Expr<'a>) -> bool {
 /// The closing brace of a `when` that is the value of an expression body: kotlinc's line for the
 /// return that follows it.
 pub fn closing_line_of<'a>(code: &mut Code<'a>, value: &Expr<'a>) {
-    if let Expr::When { end_line, .. } | Expr::AnonymousObject { end_line, .. } = value {
+    if let Expr::When { end_line, .. }
+    | Expr::AnonymousObject { end_line, .. }
+    | Expr::Try { end_line, .. } = value
+    {
         code.line(*end_line);
+    }
+}
+
+/// `try`/`catch`/`finally`, as kotlinc compiles it. A `nop` at the start holds the line of the `try`.
+/// The body's value goes to a temporary, then the `finally` block is copied after it, and `goto`s
+/// the end. Each handler stores its exception in a local, then its value in the same temporary, and
+/// the `finally` block is copied after it too. With a `finally`, a catch-all handler copies it, then
+/// rethrows. The end loads the temporary.
+/// The parts of a `try` expression: its body, handlers and `finally` block, its value type and line.
+struct TryParts<'r, 'a> {
+    body: &'r Expr<'a>,
+    catches: &'r [kt_front::fir::Catch<'a>],
+    finally: Option<&'r Expr<'a>>,
+    result: &'r str,
+    line: u32,
+    copy_line: bool,
+}
+
+fn try_expression<'a>(
+    code: &mut Code<'a>,
+    facades: &Module<'a>,
+    parts: TryParts<'_, 'a>,
+) -> Result<String, String> {
+    let TryParts {
+        body,
+        catches,
+        finally,
+        result,
+        line,
+        copy_line,
+    } = parts;
+    let value_slot = (result != "V").then(|| code.temporary(result));
+    let start = code.new_label();
+    code.mark(start);
+    code.line(line);
+    code.op(op::NOP);
+    let value = expression(code, facades, body)?;
+    store_value(code, &value, result, value_slot)?;
+    let body_end = code.new_label();
+    code.mark(body_end);
+    let end = code.new_label();
+    if let Some(finally) = finally {
+        finally_copy(code, facades, finally)?;
+        code.line(finally_end(finally));
+    }
+    code.insn(Insn::Jump(op::GOTO, end));
+    let mut handler_ranges = Vec::new();
+    for (index, catch) in catches.iter().enumerate() {
+        let handler = code.new_label();
+        code.mark(handler);
+        code.line(catch.line);
+        let exception = descriptor(&catch.ty)?;
+        code.handlers.push(TryCatchNode {
+            start,
+            end: body_end,
+            handler,
+            catch_type: Some(class_internal_name(&catch.ty)?),
+        });
+        let scope = code.open_scope();
+        let caught = code.next_slot();
+        code.store(&exception, caught);
+        let after = code.here();
+        code.declare(catch.parameter, &exception, after, false);
+        let value = expression(code, facades, &catch.body)?;
+        store_value(code, &value, result, value_slot)?;
+        let catch_end = code.new_label();
+        code.mark(catch_end);
+        handler_ranges.push((handler, catch_end));
+        let close = code.here();
+        code.close_scope(scope, close);
+        if let Some(finally) = finally {
+            finally_copy(code, facades, finally)?;
+            code.line(finally_end(finally));
+        }
+        if finally.is_some() || index + 1 < catches.len() {
+            code.insn(Insn::Jump(op::GOTO, end));
+        }
+    }
+    if let Some(finally) = finally {
+        let any = code.new_label();
+        code.handlers.push(TryCatchNode {
+            start,
+            end: body_end,
+            handler: any,
+            catch_type: None,
+        });
+        for (handler, catch_end) in &handler_ranges {
+            code.handlers.push(TryCatchNode {
+                start: *handler,
+                end: *catch_end,
+                handler: any,
+                catch_type: None,
+            });
+        }
+        code.mark(any);
+        code.line(finally_line(finally));
+        let caught = code.temporary("Ljava/lang/Throwable;");
+        code.store("Ljava/lang/Throwable;", caught);
+        let self_end = code.new_label();
+        code.mark(self_end);
+        code.handlers.push(TryCatchNode {
+            start: any,
+            end: self_end,
+            handler: any,
+            catch_type: None,
+        });
+        finally_copy(code, facades, finally)?;
+        code.load("Ljava/lang/Throwable;", caught);
+        code.op(op::ATHROW);
+    }
+    code.mark(end);
+    if let Some(slot) = value_slot {
+        if copy_line {
+            code.line(line);
+        }
+        code.load(result, slot);
+    }
+    Ok(result.to_owned())
+}
+
+/// The value of a `try` part, stored in the temporary of the `try` (or dropped for a `try` without a
+/// value).
+fn store_value<'a>(
+    code: &mut Code<'a>,
+    value: &str,
+    result: &str,
+    slot: Option<u16>,
+) -> Result<(), String> {
+    match slot {
+        Some(slot) if value == result => {
+            code.store(result, slot);
+            Ok(())
+        }
+        None if value == "V" => Ok(()),
+        _ => Err("a part of a try does not have the type of the try".to_owned()),
+    }
+}
+
+/// The statements of a `finally` block, copied where kotlinc copies them (their values are dropped).
+fn finally_copy<'a>(
+    code: &mut Code<'a>,
+    facades: &Module<'a>,
+    finally: &Expr<'a>,
+) -> Result<(), String> {
+    match finally {
+        Expr::Block { statements, .. } => {
+            for statement in statements {
+                self::statement(code, facades, statement)?;
+            }
+            Ok(())
+        }
+        other => {
+            expression(code, facades, other)?;
+            Ok(())
+        }
+    }
+}
+
+/// The line of the closing brace of a `finally` block.
+fn finally_end(finally: &Expr<'_>) -> u32 {
+    match finally {
+        Expr::Block { end_line, .. } => *end_line,
+        other => other.line(),
+    }
+}
+
+/// The line of the first statement of a `finally` block, which its catch-all handler is on.
+fn finally_line(finally: &Expr<'_>) -> u32 {
+    match finally {
+        Expr::Block { statements, .. } => match statements.first() {
+            Some(Statement::Expr(value)) => value.line(),
+            _ => finally.line(),
+        },
+        other => other.line(),
     }
 }
 
@@ -1762,9 +1988,9 @@ fn when_expression<'a>(
     let (temporary, value) =
         subject.ok_or_else(|| "a when without subject is not lowered yet".to_owned())?;
     let saved = code.save_slots();
-    let local = matches!(&**value, Expr::GetLocal { .. });
+    let local = matches!(&**value, Expr::GetLocal { id, .. } if code.slots.contains_key(id));
     let (slot, descriptor) = match &**value {
-        Expr::GetLocal { id, .. } => code.slot_of(*id),
+        Expr::GetLocal { id, .. } if code.slots.contains_key(id) => code.slot_of(*id),
         other => {
             let descriptor = expression(code, facades, other)?;
             let slot = code.temporary(&descriptor);
@@ -2300,7 +2526,33 @@ pub fn statement<'a>(
             value: Some(value),
         } => {
             code.line(value.line());
-            let pushed = expression(code, facades, value)?;
+            // A `try` takes its temporary after the local's slot, as kotlinc allocates it.
+            let reserved = match value {
+                Expr::Try { ty, .. } => Some(code.temporary(&descriptor(ty)?)),
+                _ => None,
+            };
+            let pushed = match value {
+                Expr::Try {
+                    body,
+                    catches,
+                    finally,
+                    ty,
+                    line,
+                    ..
+                } => try_expression(
+                    code,
+                    facades,
+                    TryParts {
+                        body,
+                        catches,
+                        finally: finally.as_deref(),
+                        result: &descriptor(ty)?,
+                        line: *line,
+                        copy_line: true,
+                    },
+                )?,
+                _ => expression(code, facades, value)?,
+            };
             if is_control_flow(value) {
                 code.line(value.line());
             }
@@ -2314,10 +2566,19 @@ pub fn statement<'a>(
                 }
                 _ => pushed,
             };
-            let slot = code.next_slot();
-            code.store(&descriptor, slot);
-            let start = code.here();
-            code.declare(*id, &descriptor, start, false);
+            match reserved {
+                Some(slot) => {
+                    code.store(&descriptor, slot);
+                    let start = code.here();
+                    code.declare_at(*id, &descriptor, slot, start);
+                }
+                None => {
+                    let slot = code.next_slot();
+                    code.store(&descriptor, slot);
+                    let start = code.here();
+                    code.declare(*id, &descriptor, start, false);
+                }
+            }
             Ok(())
         }
         Statement::While {

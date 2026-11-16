@@ -6,7 +6,7 @@
 //! `SourceDebugExtension` to the lines of the library's source file, which get virtual lines of the
 //! caller's source map.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 use kt_asm::opcodes as op;
@@ -542,6 +542,7 @@ pub fn expand<'a>(
     args: &[Argument<'a>],
     call_line: u32,
 ) -> Result<String, String> {
+    let expected = code.call_result.take();
     let part = function
         .flags
         .body_class
@@ -608,13 +609,20 @@ pub fn expand<'a>(
         (base + old - lambdas_below) as u16
     };
 
+    // A value for a type parameter is stored with its own type, which the lambdas of the expansion
+    // read without a cast.
+    let mut source_of: HashMap<u32, String> = HashMap::new();
     for (index, parameter) in passed.iter().enumerate() {
         if let Passed::Value(value) = parameter {
             let pushed = expression(code, facades, value)?;
-            if !matches!(types[index], Type::Param { .. }) {
+            let stored = if matches!(types[index], Type::Param { .. }) {
+                source_of.insert(slot_of[index], pushed.clone());
+                pushed
+            } else {
                 checkcast_parameter(code, value, &pushed, &types[index])?;
-            }
-            code.store(&descriptors[index], new_slot(slot_of[index]));
+                descriptors[index].clone()
+            };
+            code.store(&stored, new_slot(slot_of[index]));
         }
     }
 
@@ -637,6 +645,7 @@ pub fn expand<'a>(
         .iter()
         .rposition(|insn| !matches!(insn, Insn::Label(_)))
         .unwrap_or(0);
+    let mut aliased: HashSet<u32> = HashSet::new();
     let mut current: Option<u32> = None;
     let mut last_virt: Option<u32> = None;
     let mut pending: Option<Rc<Lambda<'a>>> = None;
@@ -651,12 +660,14 @@ pub fn expand<'a>(
             while next < locals.len() {
                 if locals[next].end == *label {
                     let local = locals.remove(next);
-                    code.push_closed(inlined_local(
-                        local,
-                        labels[local.start],
-                        labels[*label],
-                        &new_slot,
-                    ));
+                    if !aliased.contains(&(local.index as u32)) {
+                        code.push_closed(inlined_local(
+                            local,
+                            labels[local.start],
+                            labels[*label],
+                            &new_slot,
+                        ));
+                    }
                 } else {
                     next += 1;
                 }
@@ -698,6 +709,27 @@ pub fn expand<'a>(
             && let Some(lambda) = pending.take()
         {
             let below = stack_under_call(insns, index)?;
+            let source = match insns.get(index.wrapping_sub(1)) {
+                Some(Insn::Var(op::ALOAD, slot)) => source_of.get(&(*slot as u32)).cloned(),
+                _ => None,
+            };
+            // The receiver of a lambda with a receiver is the library's own parameter: it is read
+            // from there, and its load is not repeated.
+            let alias = match insns.get(index.wrapping_sub(1)) {
+                Some(Insn::Var(op::ALOAD, slot))
+                    if lambda.receiver.is_some() && source.is_some() =>
+                {
+                    let slot = new_slot(*slot as u32);
+                    let dropped = code.drop_last_load(slot).then_some(slot);
+                    if dropped.is_some()
+                        && let Some(Insn::Var(op::ALOAD, library_slot)) = insns.get(index - 1)
+                    {
+                        aliased.insert(*library_slot as u32);
+                    }
+                    dropped
+                }
+                _ => None,
+            };
             let consumed = inline_lambda(
                 code,
                 facades,
@@ -705,6 +737,11 @@ pub fn expand<'a>(
                 &function.name,
                 &below,
                 &insns[index + 1..],
+                LambdaHints {
+                    source: source.as_deref(),
+                    expected: expected.as_deref(),
+                    alias,
+                },
             )?;
             last_virt = None;
             index += 1 + consumed;
@@ -760,11 +797,17 @@ pub fn expand<'a>(
         index += 1;
     }
     for local in locals {
-        code.push_closed(inlined_local(local, labels[local.start], end, &new_slot));
+        if !aliased.contains(&(local.index as u32)) {
+            code.push_closed(inlined_local(local, labels[local.start], end, &new_slot));
+        }
     }
     code.mark(end);
     code.line(call_line);
-    Ok(result)
+    // The value of a generic result that is kept unboxed has the type the call is expected to have.
+    match expected {
+        Some(expected) if result == OBJECT && expected.len() == 1 => Ok(expected.to_owned()),
+        _ => Ok(result),
+    }
 }
 
 /// A local of the library method, in the caller: its name, its slot, and its range.
@@ -896,6 +939,14 @@ fn fake_lines(
     })
 }
 
+/// What the expansion knows about the value a lambda takes: its static type in the caller, the type
+/// the call is expected to have, and the library's own slot that holds it, when it is a receiver.
+struct LambdaHints<'h> {
+    source: Option<&'h str>,
+    expected: Option<&'h str>,
+    alias: Option<u16>,
+}
+
 /// Inlines a lambda literal whose parameter is on the stack: its parameter is stored in a slot, and
 /// the body runs with the marker `$i$a` of the call. The value of the body is boxed unless the
 /// library unboxes it right after the call, which is then left out. Returns how many of the following
@@ -907,13 +958,25 @@ fn inline_lambda<'a>(
     callee: &str,
     below: &[Kind],
     following: &[Insn],
+    hints: LambdaHints<'_>,
 ) -> Result<usize, String> {
+    let LambdaHints {
+        source,
+        expected,
+        alias,
+    } = hints;
     let (parameters, return_type) = lambda::function_types(&lambda.ty)?;
     let [parameter] = parameters.as_slice() else {
         return Err("a lambda with other than one parameter in a library inline function is not lowered yet".to_owned());
     };
-    let [lambda_parameter] = lambda.parameters.as_slice() else {
-        return Err("a lambda with other than one parameter in a library inline function is not lowered yet".to_owned());
+    // The one value of a lambda with a receiver is its receiver, which the body reads as `this`.
+    let receiver = lambda.receiver.is_some();
+    let lambda_parameter = match (receiver, lambda.parameters.as_slice()) {
+        (true, []) => None,
+        (false, [lambda_parameter]) => Some(*lambda_parameter),
+        _ => {
+            return Err("a lambda with other than one parameter in a library inline function is not lowered yet".to_owned());
+        }
     };
     let parameter_descriptor = code::descriptor(parameter)?;
     if !parameter_descriptor.starts_with('L') {
@@ -934,18 +997,23 @@ fn inline_lambda<'a>(
         );
     }
     let scope = code.open_scope();
-    let parameter_slot = code.temporary(&parameter_descriptor);
+    let parameter_slot = match alias {
+        Some(slot) => slot,
+        None => code.temporary(&parameter_descriptor),
+    };
     let marker_slot = code.temporary("I");
     let spill = below
         .first()
         .map(|kind| (code.temporary(kind.descriptor()), *kind));
-    if parameter_descriptor != OBJECT {
-        code.insn(Insn::Type(
-            op::CHECKCAST,
-            parameter_descriptor[1..parameter_descriptor.len() - 1].to_owned(),
-        ));
+    if alias.is_none() {
+        if parameter_descriptor != OBJECT && source != Some(parameter_descriptor.as_str()) {
+            code.insn(Insn::Type(
+                op::CHECKCAST,
+                parameter_descriptor[1..parameter_descriptor.len() - 1].to_owned(),
+            ));
+        }
+        code.store(&parameter_descriptor, parameter_slot);
     }
-    code.store(&parameter_descriptor, parameter_slot);
     if let Some((slot, kind)) = spill {
         code.store(kind.descriptor(), slot);
     }
@@ -963,13 +1031,28 @@ fn inline_lambda<'a>(
     // The marker's variable is declared first, so that it ends before the parameter, as kotlinc's
     // table lists them.
     code.name_local(&marker, "I", marker_slot, marker_start);
-    code.declare_at(
-        *lambda_parameter,
-        &parameter_descriptor,
-        parameter_slot,
-        parameter_start,
-    );
-    let pushed = lambda_value(code, facades, lambda)?;
+    let outer_receiver = code.receiver;
+    match lambda_parameter {
+        Some(lambda_parameter) => code.declare_at(
+            lambda_parameter,
+            &parameter_descriptor,
+            parameter_slot,
+            parameter_start,
+        ),
+        None => {
+            code.name_local(
+                // kotlinc escapes the `$` of the name in the table.
+                &format!("$this${}_u24lambda_u24{}", code.function_name, number - 1),
+                &parameter_descriptor,
+                parameter_slot,
+                parameter_start,
+            );
+            code.receiver = Some(parameter_slot);
+        }
+    }
+    let pushed = lambda_value(code, facades, lambda);
+    code.receiver = outer_receiver;
+    let pushed = pushed?;
     if pushed != result {
         return Err("a lambda body does not have the type of its function type".to_owned());
     }
@@ -980,7 +1063,8 @@ fn inline_lambda<'a>(
         Some(()) => 2,
         None => 0,
     };
-    if consumed == 0 && !result.starts_with('L') {
+    // A primitive value that the call is expected to have stays unboxed.
+    if consumed == 0 && !result.starts_with('L') && expected != Some(result.as_str()) {
         lambda::box_value(code, &result);
     }
     if let Some((slot, kind)) = spill {
