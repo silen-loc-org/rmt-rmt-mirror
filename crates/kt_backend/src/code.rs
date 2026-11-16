@@ -102,10 +102,13 @@ pub struct Code<'a> {
     pub(crate) call_result: Option<String>,
     /// The exception handlers of the method, in the order they were added.
     pub(crate) handlers: Vec<TryCatchNode>,
+    /// Whether the code being lowered is the body of a reference to a function, which an inline
+    /// expansion inside it does not end with a `nop`.
+    pub(crate) in_reference: bool,
 }
 
 /// The local that stands for a receiver already on the stack, in a safe call.
-const STACKED: LocalId = LocalId::MAX;
+pub(crate) const STACKED: LocalId = LocalId::MAX;
 
 impl<'a> Code<'a> {
     pub fn new_label(&mut self) -> usize {
@@ -161,6 +164,14 @@ impl<'a> Code<'a> {
 
     /// A line that starts at an existing label, such as the increment of a loop. A line that is the
     /// same as the one before it is not written again, as kotlinc does.
+    /// A line entry at the current position even when the line is the last one, as kotlinc writes
+    /// the return of an inline expansion on the call's line again.
+    pub fn line_again(&mut self, line: u32) {
+        let label = self.here();
+        let mapped = self.map_line(line);
+        self.lines.push((label, mapped));
+    }
+
     pub fn line_at(&mut self, label: usize, line: u32) {
         if self.lines.last().is_none_or(|&(_, last)| last != line) {
             self.lines.push((label, line));
@@ -949,7 +960,7 @@ fn expression_value<'a>(
         } if matches!(function.owner, Owner::Class(_)) => {
             call_member_extension(code, facades, dispatch, extension, function, args)
         }
-        Expr::Call { safe: true, .. } => safe_call(code, facades, expr),
+        Expr::Call { safe: true, .. } => safe_call_with(code, facades, expr, None),
         Expr::Block { statements, .. } => {
             // A block's value is its last statement, which is an expression.
             let Some((Statement::Expr(value), rest)) = statements.split_last() else {
@@ -987,17 +998,33 @@ fn expression_value<'a>(
             ty,
             line,
             ..
-        } => safe_access(code, facades, receiver, |stacked| Expr::GetProperty {
-            property: property.clone(),
-            dispatch: Some(Box::new(stacked)),
-            extension: None,
-            safe: false,
-            ty: ty.clone(),
-            line: *line,
-        }),
+        } => safe_property_with(code, facades, property, receiver, ty, *line, None),
         Expr::Elvis { left, right, .. } => {
             // `left ?: right`: the left value stays when it is not null, else it is popped and the
-            // right value is computed.
+            // right value is computed. A safe call on the left is the same test on its receiver, and
+            // its result stays unboxed when it is primitive, as kotlinc has it.
+            if let Expr::Call { safe: true, .. } = left.as_ref() {
+                return safe_call_with(code, facades, left, Some(right));
+            }
+            if let Expr::GetProperty {
+                property,
+                dispatch: Some(receiver),
+                safe: true,
+                ty,
+                line,
+                ..
+            } = left.as_ref()
+            {
+                return safe_property_with(
+                    code,
+                    facades,
+                    property,
+                    receiver,
+                    ty,
+                    *line,
+                    Some(right),
+                );
+            }
             let descriptor = expression(code, facades, left)?;
             if !descriptor.starts_with('L') {
                 return Err("an elvis of a primitive value is not lowered yet".to_owned());
@@ -3944,6 +3971,7 @@ fn safe_access<'a>(
     code: &mut Code<'a>,
     facades: &Module<'a>,
     receiver: &Expr<'a>,
+    fallback: Option<&Expr<'a>>,
     access: impl FnOnce(Expr<'a>) -> Expr<'a>,
 ) -> Result<String, String> {
     let receiver_descriptor = expression(code, facades, receiver)?;
@@ -3970,20 +3998,55 @@ fn safe_access<'a>(
         code.mark(end);
         return Ok("V".to_owned());
     }
-    let result = crate::lambda::box_value(code, &result);
+    let Some(fallback) = fallback else {
+        let result = crate::lambda::box_value(code, &result);
+        code.insn(Insn::Jump(op::GOTO, end));
+        code.mark(null);
+        code.op(op::POP);
+        code.op(op::ACONST_NULL);
+        code.mark(end);
+        return Ok(result);
+    };
+    // The elvis: a null receiver is popped, and the right value is the result.
     code.insn(Insn::Jump(op::GOTO, end));
     code.mark(null);
     code.op(op::POP);
-    code.op(op::ACONST_NULL);
+    let right = expression(code, facades, fallback)?;
+    if right != result && !(right.starts_with('L') && result.starts_with('L')) {
+        return Err("the sides of an elvis have different types".to_owned());
+    }
     code.mark(end);
     Ok(result)
 }
 
 /// A safe call `receiver?.f(args)`, as a safe access of the call on the stacked receiver.
-fn safe_call<'a>(
+/// A safe property access `receiver?.p`, with the elvis's right side as its null value if there is one.
+fn safe_property_with<'a>(
+    code: &mut Code<'a>,
+    facades: &Module<'a>,
+    property: &kt_front::fir::PropertyTarget<'a>,
+    receiver: &Expr<'a>,
+    ty: &Type,
+    line: u32,
+    fallback: Option<&Expr<'a>>,
+) -> Result<String, String> {
+    safe_access(code, facades, receiver, fallback, |stacked| {
+        Expr::GetProperty {
+            property: property.clone(),
+            dispatch: Some(Box::new(stacked)),
+            extension: None,
+            safe: false,
+            ty: ty.clone(),
+            line,
+        }
+    })
+}
+
+fn safe_call_with<'a>(
     code: &mut Code<'a>,
     facades: &Module<'a>,
     expr: &Expr<'a>,
+    fallback: Option<&Expr<'a>>,
 ) -> Result<String, String> {
     let Expr::Call {
         function,
@@ -4003,7 +4066,7 @@ fn safe_call<'a>(
         .or(extension.as_deref())
         .ok_or_else(|| format!("a safe call of `{}` has no receiver", function.name))?;
     let on_dispatch = dispatch.is_some();
-    safe_access(code, facades, receiver, |stacked| {
+    safe_access(code, facades, receiver, fallback, |stacked| {
         let stacked = Box::new(stacked);
         let (dispatch, extension) = if on_dispatch {
             (Some(stacked), None)

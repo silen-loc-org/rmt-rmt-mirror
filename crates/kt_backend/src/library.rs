@@ -13,8 +13,8 @@ use kt_asm::opcodes as op;
 use kt_asm::reader;
 use kt_asm::symbols::Constant;
 use kt_asm::tree::{CodeNode, Insn, LocalVariableNode};
-use kt_front::fir::{Argument, Expr, Lambda, Statement};
-use kt_front::symbols::FunctionSymbol;
+use kt_front::fir::{Argument, CallableTarget, Expr, Lambda, LocalId, Statement};
+use kt_front::symbols::{FunctionSymbol, Owner};
 use kt_front::types::Type;
 
 use crate::code::{self, Code, checkcast_parameter, expression, statement};
@@ -28,6 +28,8 @@ const INTRINSICS: &str = "kotlin/jvm/internal/Intrinsics";
 pub struct LibraryMethod {
     pub code: CodeNode,
     pub smap: Smap,
+    /// Whether the method is `@InlineOnly`, which kotlinc expands without lines or a source map.
+    pub inline_only: bool,
 }
 
 /// The `Kotlin` stratum of a `SourceDebugExtension`: the files it names, and the ranges that map the
@@ -152,7 +154,16 @@ pub fn load(
         .code
         .ok_or_else(|| format!("{part}.{name} has no code"))?;
     let smap = Smap::parse(class.source_debug.as_deref().unwrap_or_default())?;
-    Ok(LibraryMethod { code, smap })
+    let inline_only = method
+        .visible_annotations
+        .iter()
+        .chain(&method.invisible_annotations)
+        .any(|annotation| annotation.descriptor == "Lkotlin/internal/InlineOnly;");
+    Ok(LibraryMethod {
+        code,
+        smap,
+        inline_only,
+    })
 }
 
 /// The kinds of values on the operand stack, which a spilled value needs to be stored and loaded.
@@ -498,6 +509,184 @@ enum Passed<'r, 'a> {
     Lambda(Rc<Lambda<'a>>),
 }
 
+/// The library slots that the body of a method stores into (by a store or an `iinc`).
+fn stored_slots(code: &CodeNode) -> HashSet<u32> {
+    code.insns
+        .iter()
+        .filter_map(|insn| match insn {
+            Insn::Var(opcode, slot) if (op::ISTORE..=op::ASTORE).contains(opcode) => {
+                Some(*slot as u32)
+            }
+            Insn::Iinc(slot, _) => Some(*slot as u32),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Whether the instructions at `index` are a parameter check: a load, then the name of the parameter,
+/// then `Intrinsics.checkNotNullParameter`.
+fn is_parameter_check(insns: &[Insn], index: usize) -> bool {
+    matches!(
+        (insns.get(index + 1), insns.get(index + 2)),
+        (
+            Some(Insn::Ldc(Constant::String(_))),
+            Some(Insn::Method(op::INVOKESTATIC, owner, name, _, _)),
+        ) if owner == INTRINSICS && name == "checkNotNullParameter"
+    )
+}
+
+/// The first slot that the body of a method loads, after its parameter checks.
+fn first_load(code: &CodeNode) -> Option<u32> {
+    let insns = &code.insns;
+    let mut index = 0;
+    while index < insns.len() {
+        if matches!(insns[index], Insn::Var(op::ALOAD, _)) && is_parameter_check(insns, index) {
+            index += 3;
+            continue;
+        }
+        if let Insn::Var(opcode, slot) = &insns[index]
+            && *opcode == op::ALOAD
+        {
+            return Some(*slot as u32);
+        }
+        if matches!(insns[index], Insn::Label(_)) {
+            index += 1;
+            continue;
+        }
+        return None;
+    }
+    None
+}
+
+/// How many times the body of a method loads each slot, not counting the parameter checks that the
+/// expansion leaves out.
+fn load_counts(code: &CodeNode) -> HashMap<u32, u32> {
+    let insns = &code.insns;
+    let mut counts = HashMap::new();
+    let mut index = 0;
+    while index < insns.len() {
+        if matches!(insns[index], Insn::Var(op::ALOAD, _)) && is_parameter_check(insns, index) {
+            index += 3;
+            continue;
+        }
+        if let Insn::Var(opcode, slot) = &insns[index]
+            && (op::ILOAD..=op::ALOAD).contains(opcode)
+        {
+            *counts.entry(*slot as u32).or_insert(0) += 1;
+        }
+        index += 1;
+    }
+    counts
+}
+
+/// The ids of the parameters that a reference's lambda declares: they count down from the top of the
+/// id space, so that they do not meet the locals of the function.
+fn reference_local_id() -> LocalId {
+    // `u32::MAX` is the receiver that is on the stack, so the count starts below it.
+    static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(u32::MAX - 1);
+    NEXT.fetch_sub(1, std::sync::atomic::Ordering::Relaxed)
+}
+
+/// An unbound reference to a function, `f` in `map(String::f)`, as the lambda it stands for: its
+/// parameters pass to the function, and a receiver (an extension's or a member's) is the first one.
+/// kotlinc expands such a reference the same way when the function is inline.
+fn reference_lambda<'a>(
+    function: &Rc<FunctionSymbol<'a>>,
+    constructor: bool,
+    ty: &Type,
+    line: u32,
+) -> Result<Lambda<'a>, String> {
+    // The reference's type is a `KFunctionN`, whose arguments are the function type's; the lambda
+    // has the function type `FunctionN` of the same arguments.
+    let Type::Class {
+        args,
+        nullable: false,
+        ..
+    } = ty
+    else {
+        return Err(format!("a reference of type {ty:?} is not lowered yet"));
+    };
+    let ty = &Type::Class {
+        id: kt_front::names::ClassId::new("kotlin", format!("Function{}", args.len() - 1)),
+        args: args.clone(),
+        nullable: false,
+        extension: false,
+    };
+    let (params, ret) = lambda::function_types(ty)?;
+    let ids: Vec<LocalId> = params.iter().map(|_| reference_local_id()).collect();
+    let values: Vec<Expr<'a>> = ids
+        .iter()
+        .zip(&params)
+        .map(|(id, ty)| Expr::GetLocal {
+            id: *id,
+            ty: ty.clone(),
+            line,
+        })
+        .collect();
+    // A constructor reference has no receiver: its values are the constructor's arguments.
+    let (receiver, rest) = if !constructor
+        && (function.receiver.is_some() || matches!(function.owner, Owner::Class(_)))
+    {
+        let (first, rest) = values
+            .split_first()
+            .ok_or_else(|| format!("the reference to {} has no receiver", function.name))?;
+        (Some(first.clone()), rest.to_vec())
+    } else {
+        (None, values)
+    };
+    // The values fill the parameters in order; a `vararg` parameter takes the rest in an array.
+    let mut remaining = rest.into_iter();
+    let mut args = Vec::new();
+    for parameter in &function.params {
+        if parameter.vararg_element.is_some() {
+            args.push(Argument::Vararg(
+                remaining.by_ref().map(|value| (false, value)).collect(),
+            ));
+        } else {
+            let value = remaining.next().ok_or_else(|| {
+                format!("the reference to {} takes too few values", function.name)
+            })?;
+            args.push(Argument::Value(value));
+        }
+    }
+    let body = if constructor {
+        Expr::New {
+            constructor: Rc::clone(function),
+            type_args: Vec::new(),
+            args,
+            ty: ret.clone(),
+            line,
+        }
+    } else {
+        let (dispatch, extension) = match (&function.owner, function.receiver.is_some()) {
+            (_, true) => (None, receiver.map(Box::new)),
+            (Owner::Class(_), false) => (receiver.map(Box::new), None),
+            _ => (None, None),
+        };
+        Expr::Call {
+            function: Rc::clone(function),
+            dispatch,
+            extension,
+            type_args: Vec::new(),
+            args,
+            safe: false,
+            ty: ret.clone(),
+            line,
+        }
+    };
+    Ok(Lambda {
+        key: 0,
+        parameters: ids,
+        receiver: None,
+        return_type: ret,
+        ty: ty.clone(),
+        body: Box::new(body),
+        line,
+        captures: Vec::new(),
+        from_reference: true,
+    })
+}
+
 /// The number of local variable slots that a library method uses, from its instructions and tables.
 fn local_count(code: &CodeNode) -> u32 {
     let mut count = 0;
@@ -583,6 +772,31 @@ pub fn expand<'a>(
         types.push(parameter.ty.clone());
         passed.push(match value {
             Expr::Lambda(lambda) => Passed::Lambda(Rc::clone(lambda)),
+            Expr::CallableReference {
+                target: CallableTarget::Constructor(function),
+                bound: None,
+                ty,
+                line,
+            } => {
+                let lambda = reference_lambda(function, true, ty, *line)?;
+                for (index, id) in lambda.parameters.iter().enumerate() {
+                    code.names.insert(*id, format!("p{index}"));
+                }
+                Passed::Lambda(Rc::new(lambda))
+            }
+            Expr::CallableReference {
+                target: CallableTarget::Function(function),
+                bound: None,
+                ty,
+                line,
+            } => {
+                let lambda = reference_lambda(function, false, ty, *line)?;
+                // kotlinc names the parameters of a reference `p0`, `p1`, ...
+                for (index, id) in lambda.parameters.iter().enumerate() {
+                    code.names.insert(*id, format!("p{index}"));
+                }
+                Passed::Lambda(Rc::new(lambda))
+            }
             other => Passed::Value(other),
         });
     }
@@ -609,16 +823,59 @@ pub fn expand<'a>(
     }
     let block = local_count(&library.code).max(next_parameter) - lambda_slots.len() as u32;
     let base = code.reserve(block);
-    let new_slot = |old: u32| -> u16 {
+    let new_slot_base = |old: u32| -> u16 {
         let lambdas_below = lambda_slots.keys().filter(|slot| **slot < old).count() as u32;
         (base + old - lambdas_below) as u16
+    };
+    // A receiver that is a local of the caller is read from the local's own slot, with no copy, when
+    // the body reads its parameter slot once and never stores into it (kotlinc does the same).
+    let stored = stored_slots(&library.code);
+    let loads = load_counts(&library.code);
+    let mut aliases: HashMap<u32, u16> = HashMap::new();
+    for (index, parameter) in passed.iter().enumerate() {
+        if let Passed::Value(Expr::GetLocal { id, .. }) = parameter
+            && !stored.contains(&slot_of[index])
+            && loads.get(&slot_of[index]) == Some(&1)
+            && matches!(types[index], Type::Class { .. })
+            && descriptors[index].starts_with('L')
+            && let Some((local_slot, local_descriptor)) = code.slots.get(id).cloned()
+            && local_descriptor.starts_with('L')
+        {
+            aliases.insert(slot_of[index], local_slot);
+        }
+    }
+    let new_slot = |old: u32| -> u16 {
+        aliases
+            .get(&old)
+            .copied()
+            .unwrap_or_else(|| new_slot_base(old))
     };
 
     // A value for a type parameter is stored with its own type, which the lambdas of the expansion
     // read without a cast.
     let mut source_of: HashMap<u32, String> = HashMap::new();
+    // A receiver that is already on the stack (of a safe call), and that the body reads first and
+    // only once, stays there: its load in the body is left out, as kotlinc does.
+    let mut skip_load: Option<u32> = None;
+    let mut stacked_slots: Vec<u32> = Vec::new();
     for (index, parameter) in passed.iter().enumerate() {
         if let Passed::Value(value) = parameter {
+            if aliases.contains_key(&slot_of[index]) {
+                continue;
+            }
+            if let Expr::GetLocal { id, .. } = value
+                && *id == code::STACKED
+                && passed.len() == 1
+                && first_load(&library.code) == Some(slot_of[index])
+                && loads.get(&slot_of[index]) == Some(&1)
+            {
+                code.stacked
+                    .take()
+                    .ok_or_else(|| "a receiver on the stack is missing".to_owned())?;
+                skip_load = Some(slot_of[index]);
+                stacked_slots.push(slot_of[index]);
+                continue;
+            }
             let pushed = expression(code, facades, value)?;
             let stored = if matches!(types[index], Type::Param { .. }) {
                 source_of.insert(slot_of[index], pushed.clone());
@@ -634,7 +891,16 @@ pub fn expand<'a>(
     let LineMap {
         lines_by_label: lines,
         virt_of_line,
-    } = line_runs(facades, code.file, call_line, &library)?;
+    } = if code.in_reference || library.inline_only {
+        // The body of a reference, or of an `@InlineOnly` function, has no lines of its own, and no
+        // source of the library is recorded.
+        LineMap {
+            lines_by_label: HashMap::new(),
+            virt_of_line: HashMap::new(),
+        }
+    } else {
+        line_runs(facades, code.file, call_line, &library)?
+    };
     let labels: Vec<usize> = (0..library.code.label_count)
         .map(|_| code.new_label())
         .collect();
@@ -650,7 +916,7 @@ pub fn expand<'a>(
         .iter()
         .rposition(|insn| !matches!(insn, Insn::Label(_)))
         .unwrap_or(0);
-    let mut aliased: HashSet<u32> = HashSet::new();
+    let mut aliased: HashSet<u32> = aliases.keys().copied().chain(stacked_slots).collect();
     let mut current: Option<u32> = None;
     let mut last_virt: Option<u32> = None;
     let mut pending: Option<Rc<Lambda<'a>>> = None;
@@ -758,6 +1024,7 @@ pub fn expand<'a>(
             continue;
         }
         if let Some(line) = current
+            && !code.in_reference
             && let Some(virt) = virt_of_line.get(&line)
             && last_virt != Some(*virt)
         {
@@ -769,18 +1036,24 @@ pub fn expand<'a>(
                 if index == last_real {
                     // A value returned after a call that yields a value ends with a `nop`; a `Unit`
                     // lambda's expansion does not.
-                    if *opcode == op::ARETURN && !unit_expansion {
+                    if *opcode == op::ARETURN && !unit_expansion && !code.in_reference {
                         code.op(op::NOP);
                     }
-                    // The return of the expansion is on the call's line.
-                    code.line(call_line);
+                    // The return of the expansion is on the call's line; a reference has no lines.
+                    if !code.in_reference {
+                        code.line_again(call_line);
+                    }
                 } else {
                     code.insn(Insn::Jump(op::GOTO, end));
                 }
             }
             Insn::Op(opcode) => code.op(*opcode),
             Insn::Var(opcode, slot) => {
-                code.insn(Insn::Var(*opcode, i32::from(new_slot(*slot as u32))))
+                if *opcode == op::ALOAD && skip_load == Some(*slot as u32) {
+                    skip_load = None;
+                } else {
+                    code.insn(Insn::Var(*opcode, i32::from(new_slot(*slot as u32))));
+                }
             }
             Insn::Iinc(slot, increment) => {
                 code.insn(Insn::Iinc(i32::from(new_slot(*slot as u32)), *increment))
@@ -1078,7 +1351,9 @@ fn inline_lambda<'a>(
             );
         }
     }
+    let outer_reference = std::mem::replace(&mut code.in_reference, lambda.from_reference);
     let pushed = lambda_value(code, facades, lambda);
+    code.in_reference = outer_reference;
     code.receiver = outer_receiver;
     let pushed = pushed?;
     let consumed = if unit {

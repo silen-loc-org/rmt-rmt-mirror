@@ -2876,6 +2876,7 @@ impl<'s, 'a> Checker<'s, 'a> {
             body: Box::new(body),
             line: lambda.line,
             captures: Vec::new(),
+            from_reference: false,
         };
         value.captures = Captures::of_lambda(&self.locals, &value);
         Ok(Expr::Lambda(Rc::new(value)))
@@ -2909,6 +2910,7 @@ impl<'s, 'a> Checker<'s, 'a> {
             ),
             line: function.line,
             captures: Vec::new(),
+            from_reference: false,
         };
         value.captures = Captures::of_lambda(&self.locals, &value);
         Ok(Expr::Lambda(Rc::new(value)))
@@ -3114,7 +3116,15 @@ impl<'s, 'a> Checker<'s, 'a> {
                     (f, extension)
                 }));
             }
-            if candidates.is_empty()
+            // A constructor of a class of the name is the reference when no function fits the expected
+            // parameters without a `vararg` (`::PriorityList` takes a list, not the `vararg` values).
+            let wanted = expected_parts.as_ref().map(|(_, params, _)| params.len());
+            let function_fits = candidates.iter().any(|(f, _)| {
+                wanted.is_none_or(|w| {
+                    f.params.len() == w && f.params.iter().all(|p| p.vararg_element.is_none())
+                })
+            });
+            if !function_fits
                 && let Some(Qualifier::Class(id)) = self.qualifier_of_name(name)?
                 && let Some(class) = self.session.class(&id)?
             {
@@ -3134,7 +3144,6 @@ impl<'s, 'a> Checker<'s, 'a> {
                         })
                         .collect(),
                 );
-                let wanted = expected_parts.as_ref().map(|(_, params, _)| params.len());
                 let constructor = class
                     .constructors
                     .iter()

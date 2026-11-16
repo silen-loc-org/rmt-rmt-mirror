@@ -90,9 +90,11 @@ pub fn class<'a>(
         methods.extend(default_method(function, facades, None)?);
         signatures.push(signature);
     }
+    // A `main()` without parameters gets the entry point that takes the arguments; a `main(args)` is
+    // the entry point itself.
     if functions
         .iter()
-        .any(|function| function.symbol.name == "main")
+        .any(|function| function.symbol.name == "main" && function.symbol.params.is_empty())
     {
         methods.push(entry_point(facade));
     }
