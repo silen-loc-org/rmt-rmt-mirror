@@ -31,6 +31,13 @@ pub fn compile(
             facade::facade_name(&file.package(), source_file)
         })
         .collect();
+    let nested: Vec<kt_asm::tree::InnerClassNode> = check
+        .classes
+        .iter()
+        .flatten()
+        .filter(|class| class.symbol.kind == kt_front::symbols::ClassKind::Companion)
+        .map(|class| class::inner_class_entry(&class.symbol.id))
+        .collect();
     let mut outputs = Vec::new();
     for (index, file) in files.iter().enumerate() {
         if let Some(errors) = check.errors.get(index).filter(|errors| !errors.is_empty()) {
@@ -49,7 +56,9 @@ pub fn compile(
                 } else {
                     Vec::new()
                 };
-            let class = class::class(checked, &source_file, &facades, module, &sealed_subclasses)?;
+            let mut class =
+                class::class(checked, &source_file, &facades, module, &sealed_subclasses)?;
+            referenced_nested(&mut class, &nested);
             outputs.push(Output {
                 path: format!("{}.class", class.name),
                 bytes: class.to_bytes(),
@@ -60,13 +69,43 @@ pub fn compile(
             continue;
         }
         let facade = &facades[index];
-        let class = facade::class(facade, &source_file, functions, &facades, module)?;
+        let mut class = facade::class(facade, &source_file, functions, &facades, module)?;
+        referenced_nested(&mut class, &nested);
         outputs.push(Output {
             path: format!("{facade}.class"),
             bytes: class.to_bytes(),
         });
     }
     Ok(outputs)
+}
+
+/// Adds the `InnerClasses` entry of each nested class that the class refers to, in the order of
+/// the first reference, as kotlinc does.
+fn referenced_nested(class: &mut kt_asm::tree::ClassNode, nested: &[kt_asm::tree::InnerClassNode]) {
+    use kt_asm::tree::Insn;
+    let mut owners = Vec::new();
+    for method in &class.methods {
+        let Some(code) = &method.code else {
+            continue;
+        };
+        for insn in &code.insns {
+            match insn {
+                Insn::Type(_, name) => owners.push(name.clone()),
+                Insn::Field(_, owner, _, _) | Insn::Method(_, owner, _, _, _) => {
+                    owners.push(owner.clone())
+                }
+                _ => {}
+            }
+        }
+    }
+    for owner in owners {
+        let Some(entry) = nested.iter().find(|entry| entry.name == owner) else {
+            continue;
+        };
+        if !class.inner_classes.iter().any(|known| known.name == owner) {
+            class.inner_classes.push(entry.clone());
+        }
+    }
 }
 
 /// The classes of the file that extend `checked`, in declaration order: a sealed class's subclasses.

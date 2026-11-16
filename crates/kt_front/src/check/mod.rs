@@ -99,6 +99,16 @@ pub struct CheckedClass<'a> {
     pub functions: Vec<CheckedFunction<'a>>,
 }
 
+/// The outer class of a companion object, which holds it in a field. `None` for other classes.
+pub fn companion_of(session: &Session<'_>, id: &ClassId) -> Option<ClassId> {
+    let class = session.class(id).ok().flatten()?;
+    if class.kind != ClassKind::Companion {
+        return None;
+    }
+    let (outer, _) = id.relative.rsplit_once('.')?;
+    Some(ClassId::new(id.package.clone(), outer))
+}
+
 pub struct Checker<'s, 'a> {
     pub session: &'s Session<'a>,
     pub file: usize,

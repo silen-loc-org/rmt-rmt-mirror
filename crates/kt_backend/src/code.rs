@@ -473,15 +473,25 @@ pub fn expression(code: &mut Code, facades: &[String], expr: &Expr<'_>) -> Resul
             ));
             Ok(descriptor)
         }
-        Expr::Object { class, .. } => {
-            let owner = class.internal_name();
-            let descriptor = format!("L{owner};");
-            code.insn(Insn::Field(
-                op::GETSTATIC,
-                owner,
-                "INSTANCE".to_owned(),
-                descriptor.clone(),
-            ));
+        Expr::Object {
+            class,
+            companion_of,
+            ..
+        } => {
+            let descriptor = format!("L{};", class.internal_name());
+            let (owner, field) = match companion_of {
+                Some(outer) => (
+                    outer.internal_name(),
+                    class
+                        .relative
+                        .rsplit('.')
+                        .next()
+                        .unwrap_or_default()
+                        .to_owned(),
+                ),
+                None => (class.internal_name(), "INSTANCE".to_owned()),
+            };
+            code.insn(Insn::Field(op::GETSTATIC, owner, field, descriptor.clone()));
             Ok(descriptor)
         }
         Expr::Super { ty, .. } => {

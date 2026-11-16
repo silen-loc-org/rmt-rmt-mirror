@@ -178,9 +178,11 @@ pub enum Expr<'a> {
         ty: Type,
         line: u32,
     },
-    /// The instance of an `object` or companion object.
+    /// The instance of an `object` or companion object. A companion is read from the `Companion`
+    /// field of its outer class, which is `companion_of`.
     Object {
         class: ClassId,
+        companion_of: Option<ClassId>,
         ty: Type,
         line: u32,
     },

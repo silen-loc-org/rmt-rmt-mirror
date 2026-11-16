@@ -603,6 +603,7 @@ impl<'s, 'a> Checker<'s, 'a> {
         if matches!(class.kind, ClassKind::Object | ClassKind::Companion) {
             return Ok(Some(Expr::Object {
                 class: id.clone(),
+                companion_of: super::companion_of(self.session, id),
                 ty: Type::simple(id.clone()),
                 line,
             }));
@@ -610,6 +611,7 @@ impl<'s, 'a> Checker<'s, 'a> {
         if let Some(companion) = &class.companion {
             return Ok(Some(Expr::Object {
                 class: companion.clone(),
+                companion_of: super::companion_of(self.session, companion),
                 ty: Type::simple(companion.clone()),
                 line,
             }));
@@ -672,6 +674,7 @@ impl<'s, 'a> Checker<'s, 'a> {
                                     property: PropertyTarget::Property(property),
                                     dispatch: Some(Box::new(Expr::Object {
                                         class: object.clone(),
+                                        companion_of: super::companion_of(self.session, &object),
                                         ty: Type::simple(object),
                                         line,
                                     })),
@@ -1014,6 +1017,7 @@ impl<'s, 'a> Checker<'s, 'a> {
             if let Some(companion) = companion {
                 let value = Expr::Object {
                     class: companion.clone(),
+                    companion_of: super::companion_of(self.session, &companion),
                     ty: Type::simple(companion),
                     line,
                 };
@@ -1269,6 +1273,7 @@ impl<'s, 'a> Checker<'s, 'a> {
         {
             let value = Expr::Object {
                 class: nested.clone(),
+                companion_of: super::companion_of(self.session, &nested),
                 ty: Type::simple(nested.clone()),
                 line,
             };
@@ -1333,6 +1338,7 @@ impl<'s, 'a> Checker<'s, 'a> {
         if let Some(object) = object {
             let value = Expr::Object {
                 class: object.clone(),
+                companion_of: super::companion_of(self.session, &object),
                 ty: Type::simple(object),
                 line,
             };
@@ -3025,6 +3031,7 @@ impl<'s, 'a> Checker<'s, 'a> {
                 if !candidates.is_empty() {
                     bound = Some(Box::new(Expr::Object {
                         class: companion.clone(),
+                        companion_of: super::companion_of(self.session, &companion),
                         ty: companion_type,
                         line,
                     }));

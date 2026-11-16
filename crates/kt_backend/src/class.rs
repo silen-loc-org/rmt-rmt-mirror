@@ -5,14 +5,14 @@
 
 use kt_asm::opcodes as op;
 use kt_asm::symbols::Constant;
-use kt_asm::tree::{ClassNode, FieldNode, Insn, MethodNode};
+use kt_asm::tree::{ClassNode, FieldNode, InnerClassNode, Insn, MethodNode};
 use kt_front::check::CheckedClass;
 use kt_front::fir::Expr;
 use kt_front::symbols::{ClassKind, Modality, Owner, Visibility};
 use kt_front::types::Type;
 use kt_metadata::{
-    ABSTRACT_MODALITY, ConstructorSignature, DEFAULT_FLAGS, ENUM_HAS_ENTRIES, ENUM_KIND,
-    INTERFACE_JVM_FLAGS, INTERFACE_KIND, OBJECT_KIND, OPEN_MODALITY, PRIVATE_VISIBILITY,
+    ABSTRACT_MODALITY, COMPANION_KIND, ConstructorSignature, DEFAULT_FLAGS, ENUM_HAS_ENTRIES,
+    ENUM_KIND, INTERFACE_JVM_FLAGS, INTERFACE_KIND, OBJECT_KIND, OPEN_MODALITY, PRIVATE_VISIBILITY,
     PROTECTED_VISIBILITY, PropertySignature, SEALED_MODALITY, ValueParameter, encode_class,
 };
 
@@ -45,6 +45,9 @@ pub fn class(
     if symbol.kind == ClassKind::Enum {
         return enum_class(checked, source_file, module);
     }
+    if symbol.kind == ClassKind::Companion {
+        return companion_class(checked, source_file, facades, module);
+    }
     // The superclass is the supertype other than `Any`; its constructor call is the checked one.
     let superclass = symbol.supertypes.iter().find_map(|ty| match ty {
         Type::Class { id, .. } if id.internal_name() != "kotlin/Any" => Some(id.internal_name()),
@@ -63,10 +66,12 @@ pub fn class(
         || !(symbol.modality == Modality::Final || open || abstract_class)
         || symbol.visibility != Visibility::Public
         || !symbol.type_params.is_empty()
-        || !symbol.nested.is_empty()
         || !symbol.enum_entries.is_empty()
-        || symbol.companion.is_some()
         || symbol.is_inner
+        || symbol
+            .nested
+            .iter()
+            .any(|nested| Some(nested) != companion_simple_name(symbol).as_ref())
         || (superclass.is_some() && !matches!(checked.super_call, Some(Expr::New { .. })))
     {
         return Err(format!(
@@ -114,6 +119,25 @@ pub fn class(
 
     let mut fields = Vec::new();
     let mut methods = Vec::new();
+    let mut companion_field_init: Vec<(String, String)> = Vec::new();
+    if let Some(companion) = &symbol.companion {
+        let field = companion
+            .relative
+            .rsplit('.')
+            .next()
+            .unwrap_or_default()
+            .to_owned();
+        fields.push(FieldNode {
+            access: op::ACC_PUBLIC | op::ACC_STATIC | op::ACC_FINAL,
+            name: field.clone(),
+            descriptor: format!("L{};", companion.internal_name()),
+            signature: None,
+            constant: None::<Constant>,
+            visible_annotations: Vec::new(),
+            invisible_annotations: vec![annotation("Lorg/jetbrains/annotations/NotNull;")],
+        });
+        companion_field_init.push((companion.internal_name(), field));
+    }
     if object {
         fields.push(FieldNode {
             access: op::ACC_PUBLIC | op::ACC_STATIC | op::ACC_FINAL,
@@ -196,6 +220,9 @@ pub fn class(
     if object {
         methods.push(object_initializer(&name));
     }
+    if let Some((companion, field)) = companion_field_init.first() {
+        methods.push(companion_initializer(&name, companion, field));
+    }
 
     let value_parameters = parameters
         .iter()
@@ -233,10 +260,15 @@ pub fn class(
         &signatures,
         sealed_subclasses,
         &[],
-        None,
+        companion_simple_name(symbol).as_deref(),
         module,
         0,
     );
+    let inner_classes = symbol
+        .companion
+        .as_ref()
+        .map(|companion| vec![inner_class_entry(companion)])
+        .unwrap_or_default();
     Ok(ClassNode {
         version: JAVA_8_MAJOR_VERSION,
         access: if abstract_class {
@@ -253,7 +285,7 @@ pub fn class(
         source_file: Some(source_file.to_owned()),
         source_debug: None,
         outer: None,
-        inner_classes: Vec::new(),
+        inner_classes,
         visible_annotations: vec![metadata_annotation(CLASS_KIND, d1, d2)],
         invisible_annotations: Vec::new(),
         fields,
@@ -973,4 +1005,163 @@ fn enum_initializer(
         invisible_parameter_annotations: Vec::new(),
         code: Some(code.finish(end)),
     }
+}
+
+/// The simple name of a class's companion object: `Companion` for an unnamed one.
+fn companion_simple_name(symbol: &kt_front::symbols::ClassSymbol<'_>) -> Option<String> {
+    symbol.companion.as_ref().map(|companion| {
+        companion
+            .relative
+            .rsplit('.')
+            .next()
+            .unwrap_or_default()
+            .to_owned()
+    })
+}
+
+/// The `InnerClasses` entry of a nested class: a public static final class named by its outer
+/// class and its simple name.
+pub fn inner_class_entry(class: &kt_front::names::ClassId) -> InnerClassNode {
+    let simple = class
+        .relative
+        .rsplit('.')
+        .next()
+        .unwrap_or_default()
+        .to_owned();
+    let outer = class.relative.rsplit_once('.').map(|(outer, _)| {
+        kt_front::names::ClassId::new(class.package.clone(), outer).internal_name()
+    });
+    InnerClassNode {
+        name: class.internal_name(),
+        outer,
+        inner: Some(simple),
+        access: op::ACC_PUBLIC | op::ACC_STATIC | op::ACC_FINAL,
+    }
+}
+
+/// `static { Outer.Companion = new Outer.Companion(null); }`, the static initializer of the outer
+/// class, which calls the companion's synthetic constructor with a `null` marker. No line numbers.
+fn companion_initializer(outer: &str, companion: &str, field: &str) -> MethodNode {
+    let mut code = Code::default();
+    let start = code.new_label();
+    code.mark(start);
+    code.insn(Insn::Type(op::NEW, companion.to_owned()));
+    code.op(op::DUP);
+    code.op(op::ACONST_NULL);
+    code.insn(Insn::Method(
+        op::INVOKESPECIAL,
+        companion.to_owned(),
+        "<init>".to_owned(),
+        "(Lkotlin/jvm/internal/DefaultConstructorMarker;)V".to_owned(),
+        false,
+    ));
+    code.insn(Insn::Field(
+        op::PUTSTATIC,
+        outer.to_owned(),
+        field.to_owned(),
+        format!("L{companion};"),
+    ));
+    code.op(op::RETURN);
+    let end = code.new_label();
+    code.mark(end);
+    MethodNode {
+        access: op::ACC_STATIC,
+        name: "<clinit>".to_owned(),
+        descriptor: "()V".to_owned(),
+        signature: None,
+        exceptions: Vec::new(),
+        visible_annotations: Vec::new(),
+        invisible_annotations: Vec::new(),
+        visible_parameter_annotations: Vec::new(),
+        invisible_parameter_annotations: Vec::new(),
+        code: Some(code.finish(end)),
+    }
+}
+
+/// A companion object: a final class of its own, with a private constructor, its functions, the
+/// synthetic constructor that the outer class calls with a `null` marker, and the `InnerClasses`
+/// entry of itself. Its metadata has the companion kind.
+fn companion_class(
+    checked: &CheckedClass<'_>,
+    source_file: &str,
+    facades: &[String],
+    module: Option<&str>,
+) -> Result<ClassNode, String> {
+    let symbol = &checked.symbol;
+    let name = symbol.id.internal_name();
+    let only_any = symbol
+        .supertypes
+        .iter()
+        .all(|ty| matches!(ty, Type::Class { id, .. } if id.internal_name() == "kotlin/Any"));
+    if symbol.visibility != Visibility::Public
+        || symbol.modality != Modality::Final
+        || !symbol.type_params.is_empty()
+        || !symbol.nested.is_empty()
+        || !symbol.properties.is_empty()
+        || !only_any
+    {
+        return Err(format!(
+            "companion {name}: only companions without properties, nested classes or supertypes are lowered yet"
+        ));
+    }
+    let [constructor] = symbol.constructors.as_slice() else {
+        return Err(format!("companion {name}: one constructor is expected"));
+    };
+    if !constructor.params.is_empty() {
+        return Err(format!(
+            "companion {name}: constructor parameters are not lowered yet"
+        ));
+    }
+    let mut methods = vec![constructor_method(
+        &name,
+        checked.line,
+        &[],
+        "()V",
+        &[],
+        None,
+        facades,
+        true,
+    )?];
+    let mut signatures = Vec::new();
+    for function in &checked.functions {
+        let (method, signature) = lower_function(function, facades, Some(&name))?;
+        methods.push(method);
+        signatures.push(signature);
+    }
+    methods.push(sealed_marker_constructor(&name));
+    // The metadata names a nested class with a dot, such as `Counter.Companion`.
+    let (d1, d2) = encode_class(
+        &name.replace('$', "."),
+        DEFAULT_FLAGS + COMPANION_KIND,
+        "kotlin/Any",
+        &[],
+        Some(&ConstructorSignature {
+            parameters: Vec::new(),
+            descriptor: "()V".to_owned(),
+            flags: PRIVATE_VISIBILITY,
+        }),
+        &[],
+        &signatures,
+        &[],
+        &[],
+        None,
+        module,
+        0,
+    );
+    Ok(ClassNode {
+        version: JAVA_8_MAJOR_VERSION,
+        access: op::ACC_PUBLIC | op::ACC_FINAL | op::ACC_SUPER,
+        name: name.clone(),
+        signature: None,
+        super_name: Some("java/lang/Object".to_owned()),
+        interfaces: Vec::new(),
+        source_file: Some(source_file.to_owned()),
+        source_debug: None,
+        outer: None,
+        inner_classes: vec![inner_class_entry(&symbol.id)],
+        visible_annotations: vec![metadata_annotation(CLASS_KIND, d1, d2)],
+        invisible_annotations: Vec::new(),
+        fields: Vec::new(),
+        methods,
+    })
 }
