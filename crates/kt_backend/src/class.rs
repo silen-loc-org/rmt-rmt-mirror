@@ -118,9 +118,9 @@ pub fn class<'a>(
         }
     }
     for parameter in &parameters {
-        if parameter.vararg_element.is_some() || parameter.has_default {
+        if parameter.vararg_element.is_some() {
             return Err(format!(
-                "class {name}: default and vararg parameters are not lowered yet"
+                "class {name}: vararg parameters are not lowered yet"
             ));
         }
     }
@@ -202,6 +202,15 @@ pub fn class<'a>(
         facades,
         private_constructor,
     )?);
+    if checked.constructor_defaults.iter().any(Option::is_some) {
+        methods.push(constructor_default_method(
+            &name,
+            checked.line,
+            &parameters,
+            &checked.constructor_defaults,
+            facades,
+        )?);
+    }
     for (property, getter, descriptor) in &getters {
         methods.push(getter_method(
             &name,
@@ -218,7 +227,11 @@ pub fn class<'a>(
             lower_function(function, facades, Some(&name), &Fields::default())?;
         methods.push(method);
         methods.extend(produced);
-        methods.extend(crate::facade::default_method(function, facades)?);
+        methods.extend(crate::facade::default_method(
+            function,
+            facades,
+            Some(&name),
+        )?);
         signatures.push(signature);
     }
     if symbol.is_data {
@@ -244,7 +257,7 @@ pub fn class<'a>(
                 nullable: code::is_nullable(&parameter.ty),
                 type_parameter: None,
                 arguments: Vec::new(),
-                declares_default: false,
+                declares_default: parameter.has_default,
                 alias: None,
                 vararg_element: None,
             })
@@ -595,7 +608,9 @@ fn interface_class<'a>(
             lower_function(function, facades, Some(&name), &Fields::default())?;
         methods.push(method);
         methods.extend(produced);
-        methods.extend(crate::facade::default_method(function, facades)?);
+        methods.extend(crate::facade::interface_default_method(
+            &name, function, facades,
+        )?);
         signatures.push(signature);
     }
     // Each default method is called through the interface by a bridge, which `$DefaultImpls` calls.
@@ -618,10 +633,9 @@ fn interface_class<'a>(
         ));
     }
     let impls = default_impls_id(&symbol.id);
-    let has_defaults = checked
-        .functions
-        .iter()
-        .any(|f| f.symbol.modality != Modality::Abstract);
+    let has_defaults = checked.functions.iter().any(|f| {
+        f.symbol.modality != Modality::Abstract || f.body.defaults.iter().any(Option::is_some)
+    });
     let (d1, d2) = encode_class(
         &name,
         DEFAULT_FLAGS + INTERFACE_KIND + ABSTRACT_MODALITY,
@@ -1197,7 +1211,11 @@ fn companion_class<'a>(
             lower_function(function, facades, Some(&name), &Fields::default())?;
         methods.push(method);
         methods.extend(produced);
-        methods.extend(crate::facade::default_method(function, facades)?);
+        methods.extend(crate::facade::default_method(
+            function,
+            facades,
+            Some(&name),
+        )?);
         signatures.push(signature);
     }
     methods.push(sealed_marker_constructor(&name));
@@ -1263,12 +1281,22 @@ pub fn default_impls(
         .iter()
         .filter(|f| f.symbol.modality != Modality::Abstract)
         .collect();
-    if defaults.is_empty() {
+    let with_defaults = checked
+        .functions
+        .iter()
+        .any(|f| f.body.defaults.iter().any(Option::is_some));
+    if defaults.is_empty() && !with_defaults {
         return Ok(None);
     }
     let interface = symbol.id.internal_name();
     let mut methods = Vec::new();
-    for function in defaults {
+    for function in &checked.functions {
+        if function.symbol.modality == Modality::Abstract {
+            if let Some(method) = crate::facade::default_impls_forwarder(&interface, function)? {
+                methods.push(method);
+            }
+            continue;
+        }
         if !function.symbol.params.is_empty() {
             return Err(format!(
                 "interface {interface}: default methods with parameters are not lowered yet"
@@ -1285,6 +1313,9 @@ pub fn default_impls(
             &descriptor,
             line,
         ));
+        if let Some(method) = crate::facade::default_impls_forwarder(&interface, function)? {
+            methods.push(method);
+        }
     }
     let impls = default_impls_id(&symbol.id);
     Ok(Some(ClassNode {
@@ -1641,6 +1672,88 @@ fn anonymous_class<'a>(
 
 /// The class flags of a local class: its visibility is local.
 const LOCAL_CLASS_FLAGS: i32 = 10;
+
+/// The synthetic constructor that takes the parameters with a mask of the defaulted ones and a
+/// `DefaultConstructorMarker`: each defaulted parameter whose bit is set gets its default, then the
+/// constructor with all parameters is called.
+fn constructor_default_method<'a>(
+    class: &str,
+    line: u32,
+    parameters: &[&kt_front::symbols::ValueParam],
+    defaults: &[Option<kt_front::fir::Expr<'a>>],
+    facades: &Module<'a>,
+) -> Result<MethodNode, String> {
+    // The synthetic constructor has no local variable table: its slots are plain temporaries.
+    let mut code = Code::default();
+    let start = code.new_label();
+    code.mark(start);
+    let _this = code.temporary(&format!("L{class};"));
+    let mut slots = Vec::new();
+    for (index, parameter) in parameters.iter().enumerate() {
+        let parameter_descriptor = code::descriptor(&parameter.ty)?;
+        let slot = code.temporary(&parameter_descriptor);
+        code.alias(index_id(index), slot, &parameter_descriptor);
+        slots.push((slot, parameter_descriptor));
+    }
+    let mask = code.temporary("I");
+    let _marker = code.temporary("Lkotlin/jvm/internal/DefaultConstructorMarker;");
+    code.line(line);
+    for (index, default) in defaults.iter().enumerate() {
+        let Some(default) = default else {
+            continue;
+        };
+        let (slot, parameter_descriptor) = &slots[index];
+        let unchanged = code.new_label();
+        code.load("I", mask);
+        code.push_int(1 << index);
+        code.op(op::IAND);
+        code.insn(Insn::Jump(op::IFEQ, unchanged));
+        let pushed = code::expression(&mut code, facades, default)?;
+        if pushed != *parameter_descriptor
+            && !(pushed.starts_with('L') && parameter_descriptor.starts_with('L'))
+        {
+            return Err(format!(
+                "{class}: the default of a parameter does not have its type"
+            ));
+        }
+        code.store(parameter_descriptor, *slot);
+        code.mark(unchanged);
+    }
+    code.insn(Insn::Var(op::ALOAD, 0));
+    for (slot, parameter_descriptor) in &slots {
+        code.load(parameter_descriptor, *slot);
+    }
+    code.insn(Insn::Method(
+        op::INVOKESPECIAL,
+        class.to_owned(),
+        "<init>".to_owned(),
+        format!(
+            "({})V",
+            slots.iter().map(|(_, d)| d.as_str()).collect::<String>()
+        ),
+        false,
+    ));
+    code.op(op::RETURN);
+    let end = code.new_label();
+    code.mark(end);
+    let descriptor = format!(
+        "({}I{})V",
+        slots.iter().map(|(_, d)| d.as_str()).collect::<String>(),
+        "Lkotlin/jvm/internal/DefaultConstructorMarker;"
+    );
+    Ok(MethodNode {
+        access: op::ACC_PUBLIC | op::ACC_SYNTHETIC,
+        name: "<init>".to_owned(),
+        descriptor,
+        signature: None,
+        exceptions: Vec::new(),
+        visible_annotations: Vec::new(),
+        invisible_annotations: Vec::new(),
+        visible_parameter_annotations: Vec::new(),
+        invisible_parameter_annotations: Vec::new(),
+        code: Some(code.finish(end)),
+    })
+}
 
 /// The constructor of an anonymous object: package-private, it stores its captured values in their
 /// fields, then calls `super()`, at the object's line.

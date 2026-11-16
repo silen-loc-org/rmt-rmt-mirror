@@ -574,7 +574,13 @@ pub fn expression<'a>(
         Expr::Call { .. } => descriptor(&expr.ty()).ok(),
         _ => None,
     };
-    let pushed = expression_value(code, facades, expr)?;
+    let pushed = expression_value(code, facades, expr).map_err(|error| {
+        if error.contains("(line ") {
+            error
+        } else {
+            format!("{error} (line {})", expr.line())
+        }
+    })?;
     if let Expr::Call { function, .. } = expr
         && matches!(function.return_type, Type::Param { .. })
         && pushed == OBJECT_DESCRIPTOR
@@ -683,8 +689,11 @@ fn expression_value<'a>(
                     args,
                 );
             }
-            if let (Some(receiver), Origin::Source { .. } | Origin::Java, Owner::Class(class)) =
-                (dispatch, &function.origin, &function.owner)
+            if let (
+                Some(receiver),
+                Origin::Source { .. } | Origin::Java | Origin::Kotlin | Origin::Builtin,
+                Owner::Class(class),
+            ) = (dispatch, &function.origin, &function.owner)
             {
                 return call_member(
                     code,
@@ -1395,6 +1404,8 @@ fn is_empty_vararg_call<'a>(expr: &Expr<'a>) -> bool {
 /// The value that a call pushes for a parameter it leaves to its default: `0` for a primitive
 /// that is an `int` on the JVM, and `null` for a reference.
 const OBJECT_DESCRIPTOR: &str = "Ljava/lang/Object;";
+/// The marker that a synthetic constructor with defaults takes last.
+const MARKER_DESCRIPTOR: &str = "Lkotlin/jvm/internal/DefaultConstructorMarker;";
 const UNIT_OBJECT: &str = "Lkotlin/Unit;";
 
 fn placeholder<'a>(code: &mut Code<'a>, descriptor: &str) -> Result<(), String> {
@@ -1465,19 +1476,35 @@ fn new_instance<'a>(
     code.insn(Insn::Type(op::NEW, owner.clone()));
     code.op(op::DUP);
     let mask = arguments(code, facades, constructor, args)?;
-    no_defaults(mask, &constructor.name)?;
     let descriptor = function_descriptor(constructor)?;
     let parameters = &descriptor[..descriptor
         .rfind(')')
         .expect("a descriptor has a closing parenthesis")
         + 1];
-    code.insn(Insn::Method(
-        op::INVOKESPECIAL,
-        owner,
-        "<init>".to_owned(),
-        format!("{parameters}V"),
-        false,
-    ));
+    if mask == 0 {
+        code.insn(Insn::Method(
+            op::INVOKESPECIAL,
+            owner,
+            "<init>".to_owned(),
+            format!("{parameters}V"),
+            false,
+        ));
+    } else {
+        // A constructor call with defaults passes the mask and a `null` marker to the synthetic
+        // constructor that takes a `DefaultConstructorMarker`.
+        code.push_int(mask as i32);
+        code.op(op::ACONST_NULL);
+        code.insn(Insn::Method(
+            op::INVOKESPECIAL,
+            owner,
+            "<init>".to_owned(),
+            format!(
+                "{}I{MARKER_DESCRIPTOR})V",
+                &parameters[..parameters.len() - 1]
+            ),
+            false,
+        ));
+    }
     self::descriptor(ty)
 }
 
@@ -1497,7 +1524,6 @@ fn call_member<'a>(
 ) -> Result<String, String> {
     expression(code, facades, receiver)?;
     let mask = arguments(code, facades, function, args)?;
-    no_defaults(mask, &function.name)?;
     let descriptor = function_descriptor(function)?;
     // A `super` call is not virtual; any other call goes to the receiver's static class, as kotlinc
     // names it even for a member inherited from a superclass.
@@ -1508,12 +1534,47 @@ fn call_member<'a>(
         } => (op::INVOKESPECIAL, id.internal_name()),
         other => match other.ty() {
             Type::Class { id, .. } if owner_is_interface(facades, &id) => {
-                (op::INVOKEINTERFACE, id.internal_name())
+                (op::INVOKEINTERFACE, jvm_name(&id.internal_name()))
             }
-            Type::Class { id, .. } => (op::INVOKEVIRTUAL, id.internal_name()),
+            Type::Class { id, .. } => (op::INVOKEVIRTUAL, jvm_name(&id.internal_name())),
             _ => (op::INVOKEVIRTUAL, owner.to_owned()),
         },
     };
+    if mask != 0 {
+        if opcode == op::INVOKESPECIAL {
+            return Err(format!(
+                "{}: a super call with default arguments is not lowered yet",
+                function.name
+            ));
+        }
+        let interface = opcode == op::INVOKEINTERFACE;
+        // A member with defaults is called through its static `$default` method, which takes the
+        // receiver first, the mask and a `null` marker.
+        let Owner::Class(declaring) = &function.owner else {
+            return Err(format!(
+                "{}: a member of a class is expected",
+                function.name
+            ));
+        };
+        let close = descriptor
+            .rfind(')')
+            .expect("a descriptor has a closing parenthesis");
+        let return_part = &descriptor[close + 1..];
+        code.push_int(mask as i32);
+        code.op(op::ACONST_NULL);
+        code.insn(Insn::Method(
+            op::INVOKESTATIC,
+            declaring.internal_name(),
+            format!("{}$default", function.name),
+            format!(
+                "(L{};{}I{OBJECT_DESCRIPTOR}){return_part}",
+                declaring.internal_name(),
+                &descriptor[1..close]
+            ),
+            interface,
+        ));
+        return Ok(return_part.to_owned());
+    }
     code.insn(Insn::Method(
         opcode,
         owner,

@@ -1775,7 +1775,9 @@ impl<'a> Session<'a> {
         };
         let ty = match &property.ty {
             Some(ty) => self.type_of(ty, &context)?,
-            None => Type::Error,
+            None => self
+                .inferred_type(property as *const _ as usize)
+                .unwrap_or(Type::Error),
         };
         let modifiers = &property.modifiers;
         Ok(PropertySymbol {

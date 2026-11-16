@@ -715,9 +715,14 @@ pub fn expand<'a>(
             };
             // The receiver of a lambda with a receiver is the library's own parameter: it is read
             // from there, and its load is not repeated.
+            // The receiver is read in place only when the library does not read it again.
             let alias = match insns.get(index.wrapping_sub(1)) {
                 Some(Insn::Var(op::ALOAD, slot))
-                    if lambda.receiver.is_some() && source.is_some() =>
+                    if lambda.receiver.is_some()
+                        && source.is_some()
+                        && !insns[index + 1..]
+                            .iter()
+                            .any(|insn| matches!(insn, Insn::Var(op::ALOAD, s) if s == slot)) =>
                 {
                     let slot = new_slot(*slot as u32);
                     let dropped = code.drop_last_load(slot).then_some(slot);
@@ -757,9 +762,12 @@ pub fn expand<'a>(
         match insn {
             Insn::Op(opcode) if (op::IRETURN..=op::RETURN).contains(opcode) => {
                 if index == last_real {
+                    // A return of the lambda's value, right after its call, ends with a `nop`.
                     if *opcode == op::ARETURN {
                         code.op(op::NOP);
                     }
+                    // The return of the expansion is on the call's line.
+                    code.line(call_line);
                 } else {
                     code.insn(Insn::Jump(op::GOTO, end));
                 }
@@ -983,13 +991,8 @@ fn inline_lambda<'a>(
         return Err("a primitive parameter of an inlined lambda is not lowered yet".to_owned());
     }
     let result = code::descriptor(&return_type)?;
-    if result == "V"
-        || matches!(&return_type, Type::Class { id, .. } if id.internal_name() == "kotlin/Unit")
-    {
-        return Err(
-            "a lambda that returns Unit in a library inline function is not lowered yet".to_owned(),
-        );
-    }
+    let unit = result == "V"
+        || matches!(&return_type, Type::Class { id, .. } if id.internal_name() == "kotlin/Unit");
     if below.len() > 1 {
         return Err(
             "more than one value under a lambda of a library inline function is not lowered yet"
@@ -1053,18 +1056,39 @@ fn inline_lambda<'a>(
     let pushed = lambda_value(code, facades, lambda);
     code.receiver = outer_receiver;
     let pushed = pushed?;
-    if pushed != result {
-        return Err("a lambda body does not have the type of its function type".to_owned());
-    }
-    let body_end = code.here();
-    code.close_scope(scope, body_end);
-
-    let consumed = match unboxing(&result, following) {
-        Some(()) => 2,
-        None => 0,
+    let consumed = if unit {
+        // A `Unit` lambda's value is dropped. The library pops the `Unit` that its call returns,
+        // and otherwise the `Unit` object is pushed.
+        match pushed.as_str() {
+            "V" => {}
+            "J" | "D" => code.op(op::POP2),
+            _ => code.op(op::POP),
+        }
+        let popped = matches!(following.first(), Some(Insn::Op(op::POP)));
+        if !popped {
+            code.insn(Insn::Field(
+                op::GETSTATIC,
+                "kotlin/Unit".to_owned(),
+                "INSTANCE".to_owned(),
+                "Lkotlin/Unit;".to_owned(),
+            ));
+        }
+        let body_end = code.here();
+        code.close_scope(scope, body_end);
+        usize::from(popped)
+    } else {
+        if pushed != result {
+            return Err("a lambda body does not have the type of its function type".to_owned());
+        }
+        let body_end = code.here();
+        code.close_scope(scope, body_end);
+        match unboxing(&result, following) {
+            Some(()) => 2,
+            None => 0,
+        }
     };
     // A primitive value that the call is expected to have stays unboxed.
-    if consumed == 0 && !result.starts_with('L') && expected != Some(result.as_str()) {
+    if !unit && consumed == 0 && !result.starts_with('L') && expected != Some(result.as_str()) {
         lambda::box_value(code, &result);
     }
     if let Some((slot, kind)) = spill {

@@ -304,6 +304,7 @@ impl<'l> Captures<'l> {
             }
             Expr::Lambda(lambda) => {
                 self.declare_all(&lambda.parameters);
+                self.declared_receivers.insert(lambda.key);
                 self.expr(&lambda.body);
             }
             Expr::CallableReference { bound, .. } | Expr::ClassLiteral { bound, .. } => {

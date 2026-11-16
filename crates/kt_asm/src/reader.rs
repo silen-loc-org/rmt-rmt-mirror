@@ -752,6 +752,8 @@ pub fn read_class(bytes: &[u8]) -> ClassNode {
                     }
                     // Type annotations do not change the code, which is all a library's inline body needs.
                     "RuntimeVisibleTypeAnnotations" | "RuntimeInvisibleTypeAnnotations" => {}
+                    // Parameter names and the method's own marks do not change the code either.
+                    "MethodParameters" => {}
                     other => panic!("method attribute {other} is not supported yet"),
                 }
             }

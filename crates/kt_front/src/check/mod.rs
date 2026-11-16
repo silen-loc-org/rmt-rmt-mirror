@@ -101,6 +101,9 @@ pub struct CheckedClass<'a> {
     /// may name the primary constructor's parameters (ids `0..n`, in declaration order).
     pub super_call: Option<Expr<'a>>,
     pub functions: Vec<CheckedFunction<'a>>,
+    /// The default value of each primary constructor parameter that has one, in order (the
+    /// parameters are the ids `0..n`).
+    pub constructor_defaults: Vec<Option<Expr<'a>>>,
     /// The values an anonymous object takes from its enclosing code: its constructor's parameters,
     /// in order. Empty for other classes.
     pub captures: Vec<Capture>,
@@ -491,7 +494,18 @@ impl<'s, 'a> Checker<'s, 'a> {
         let elements = self.class_elements(&class, false)?;
         self.tower.extend(elements);
         let mut super_call = None;
+        let mut constructor_defaults = Vec::new();
         self.with_constructor_parameters(&class, declaration, |checker| {
+            if let (Some(primary), Some(constructor)) =
+                (&declaration.primary_constructor, class.constructors.first())
+            {
+                for (parameter, value) in primary.parameters.iter().zip(&constructor.params) {
+                    constructor_defaults.push(match &parameter.default {
+                        Some(default) => Some(checker.expr(default, Some(&value.ty))?),
+                        None => None,
+                    });
+                }
+            }
             for (supertype, ty) in declaration.supertypes.iter().zip(&class.supertypes) {
                 if let Some(arguments) = &supertype.arguments {
                     super_call = checker.check_super_call(ty, arguments, supertype.line)?;
@@ -610,6 +624,7 @@ impl<'s, 'a> Checker<'s, 'a> {
             super_call,
             functions: checked_functions,
             captures: Vec::new(),
+            constructor_defaults,
         });
         Ok(bodies)
     }
@@ -853,6 +868,7 @@ impl<'s, 'a> Checker<'s, 'a> {
             super_call: None,
             functions: checked_functions,
             captures: captures.clone(),
+            constructor_defaults: Vec::new(),
         });
         Ok((id, bodies, captures))
     }

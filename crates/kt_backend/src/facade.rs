@@ -64,7 +64,7 @@ pub fn class<'a>(
                 .map_err(|error| format!("{}: {error}", function.symbol.name))?;
         methods.push(method);
         lambdas.extend(produced);
-        methods.extend(default_method(function, facades)?);
+        methods.extend(default_method(function, facades, None)?);
         signatures.push(signature);
     }
     if functions
@@ -182,26 +182,25 @@ pub fn annotation(descriptor: &str) -> AnnotationNode {
 pub fn default_method<'a>(
     function: &CheckedFunction<'a>,
     facades: &Module<'a>,
+    instance: Option<&str>,
 ) -> Result<Option<MethodNode>, String> {
     let symbol = &function.symbol;
     if !function.body.defaults.iter().any(Option::is_some) {
         return Ok(None);
     }
-    if !matches!(symbol.owner, Owner::Package { .. }) {
-        return Err(format!(
-            "{}: default arguments of members are not lowered yet",
-            symbol.name
-        ));
-    }
-    let Origin::Source { file } = symbol.origin else {
-        return Err(format!(
-            "{}: the file of the function is unknown",
-            symbol.name
-        ));
+    let owner = match (instance, &symbol.owner, symbol.origin) {
+        (Some(class), _, _) => class.to_owned(),
+        (None, Owner::Package { .. }, Origin::Source { file }) => facades
+            .get(file)
+            .ok_or_else(|| format!("{}: the file of the function is unknown", symbol.name))?
+            .clone(),
+        _ => {
+            return Err(format!(
+                "{}: the file of the function is unknown",
+                symbol.name
+            ));
+        }
     };
-    let owner = facades
-        .get(file)
-        .ok_or_else(|| format!("{}: the file of the function is unknown", symbol.name))?;
     let descriptor = code::function_descriptor(symbol)?;
     let return_descriptor = &descriptor[descriptor
         .rfind(')')
@@ -213,6 +212,16 @@ pub fn default_method<'a>(
     if let Some(declaration) = symbol.declaration {
         code.line(declaration.line);
     }
+    // A member's `$default` method takes the receiver first, as a static method.
+    let receiver = match instance {
+        Some(class) => {
+            let slot = code.temporary(&format!("L{class};"));
+            code.this_class = Some(class.to_owned());
+            code.this_slot = Some(slot);
+            Some(slot)
+        }
+        None => None,
+    };
     let mut slots = Vec::new();
     for (value, id) in symbol.params.iter().zip(&function.body.parameters) {
         let parameter_descriptor = code::parameter_descriptor(value)?;
@@ -233,7 +242,9 @@ pub fn default_method<'a>(
         code.op(op::IAND);
         code.insn(Insn::Jump(op::IFEQ, unchanged));
         let pushed = code::expression(&mut code, facades, default)?;
-        if pushed != *parameter_descriptor {
+        if pushed != *parameter_descriptor
+            && !(pushed.starts_with('L') && parameter_descriptor.starts_with('L'))
+        {
             return Err(format!(
                 "{}: the default of a parameter does not have its type",
                 symbol.name
@@ -242,22 +253,38 @@ pub fn default_method<'a>(
         code.store(parameter_descriptor, *slot);
         code.mark(unchanged);
     }
+    if let Some(receiver) = receiver {
+        code.load(&format!("L{owner};"), receiver);
+    }
     for (slot, parameter_descriptor) in &slots {
         code.load(parameter_descriptor, *slot);
     }
-    code.insn(Insn::Method(
-        op::INVOKESTATIC,
-        owner.clone(),
-        symbol.name.clone(),
-        descriptor.clone(),
-        false,
-    ));
+    match instance {
+        Some(_) => code.insn(Insn::Method(
+            op::INVOKEVIRTUAL,
+            owner.clone(),
+            symbol.name.clone(),
+            descriptor.clone(),
+            false,
+        )),
+        None => code.insn(Insn::Method(
+            op::INVOKESTATIC,
+            owner.clone(),
+            symbol.name.clone(),
+            descriptor.clone(),
+            false,
+        )),
+    }
     code.return_value(return_descriptor);
     let end = code.new_label();
     code.mark(end);
     let parameters = &descriptor[..descriptor
         .rfind(')')
         .expect("a descriptor has a closing parenthesis")];
+    let parameters = match instance {
+        Some(class) => format!("(L{class};{}", &parameters[1..]),
+        None => parameters.to_owned(),
+    };
     let private = symbol.visibility == Visibility::Private;
     Ok(Some(MethodNode {
         access: if private {
@@ -267,6 +294,185 @@ pub fn default_method<'a>(
         },
         name: format!("{}$default", symbol.name),
         descriptor: format!("{parameters}I{OBJECT}){return_descriptor}"),
+        signature: None,
+        exceptions: Vec::new(),
+        visible_annotations: Vec::new(),
+        invisible_annotations: Vec::new(),
+        visible_parameter_annotations: Vec::new(),
+        invisible_parameter_annotations: Vec::new(),
+        code: Some(code.finish(end)),
+    }))
+}
+
+/// The static `$default` method of an interface's member with defaults: it throws for a call of
+/// `$default` with a marker (a super call), computes the defaults the mask asks for, and calls the
+/// member through the interface.
+pub fn interface_default_method<'a>(
+    interface: &str,
+    function: &CheckedFunction<'a>,
+    facades: &Module<'a>,
+) -> Result<Option<MethodNode>, String> {
+    let symbol = &function.symbol;
+    if !function.body.defaults.iter().any(Option::is_some) {
+        return Ok(None);
+    }
+    let descriptor = code::function_descriptor(symbol)?;
+    let return_descriptor = &descriptor[descriptor
+        .rfind(')')
+        .expect("a descriptor has a closing parenthesis")
+        + 1..];
+    let mut code = Code::default();
+    let start = code.new_label();
+    code.mark(start);
+    if let Some(declaration) = symbol.declaration {
+        code.line(declaration.line);
+    }
+    let receiver = code.temporary(&format!("L{interface};"));
+    let mut slots = Vec::new();
+    for value in &symbol.params {
+        let parameter_descriptor = code::parameter_descriptor(value)?;
+        let slot = code.temporary(&parameter_descriptor);
+        slots.push((slot, parameter_descriptor));
+    }
+    let mask = code.temporary("I");
+    let marker = code.temporary(OBJECT);
+    let super_call = code.new_label();
+    code.load(OBJECT, marker);
+    code.insn(Insn::Jump(op::IFNULL, super_call));
+    code.insn(Insn::Type(
+        op::NEW,
+        "java/lang/UnsupportedOperationException".to_owned(),
+    ));
+    code.op(op::DUP);
+    code.insn(Insn::Ldc(Constant::String(format!(
+        "Super calls with default arguments not supported in this target, function: {}",
+        symbol.name
+    ))));
+    code.insn(Insn::Method(
+        op::INVOKESPECIAL,
+        "java/lang/UnsupportedOperationException".to_owned(),
+        "<init>".to_owned(),
+        "(Ljava/lang/String;)V".to_owned(),
+        false,
+    ));
+    code.op(op::ATHROW);
+    code.mark(super_call);
+    for (index, default) in function.body.defaults.iter().enumerate() {
+        let Some(default) = default else {
+            continue;
+        };
+        let (slot, parameter_descriptor) = &slots[index];
+        let unchanged = code.new_label();
+        code.load("I", mask);
+        code.push_int(1 << index);
+        code.op(op::IAND);
+        code.insn(Insn::Jump(op::IFEQ, unchanged));
+        let pushed = code::expression(&mut code, facades, default)?;
+        if pushed != *parameter_descriptor
+            && !(pushed.starts_with('L') && parameter_descriptor.starts_with('L'))
+        {
+            return Err(format!(
+                "{}: the default of a parameter does not have its type",
+                symbol.name
+            ));
+        }
+        code.store(parameter_descriptor, *slot);
+        code.mark(unchanged);
+    }
+    code.load(&format!("L{interface};"), receiver);
+    for (slot, parameter_descriptor) in &slots {
+        code.load(parameter_descriptor, *slot);
+    }
+    code.insn(Insn::Method(
+        op::INVOKEINTERFACE,
+        interface.to_owned(),
+        symbol.name.clone(),
+        descriptor.clone(),
+        true,
+    ));
+    code.return_value(return_descriptor);
+    let end = code.new_label();
+    code.mark(end);
+    let parameters = &descriptor[..descriptor
+        .rfind(')')
+        .expect("a descriptor has a closing parenthesis")];
+    Ok(Some(MethodNode {
+        access: op::ACC_PUBLIC | op::ACC_STATIC | op::ACC_SYNTHETIC,
+        name: format!("{}$default", symbol.name),
+        descriptor: format!(
+            "(L{interface};{}I{OBJECT}){return_descriptor}",
+            &parameters[1..]
+        ),
+        signature: None,
+        exceptions: Vec::new(),
+        visible_annotations: Vec::new(),
+        invisible_annotations: Vec::new(),
+        visible_parameter_annotations: Vec::new(),
+        invisible_parameter_annotations: Vec::new(),
+        code: Some(code.finish(end)),
+    }))
+}
+
+/// The `$default` method of `DefaultImpls`: it passes its arguments on to the interface's
+/// `$default` method.
+pub fn default_impls_forwarder<'a>(
+    interface: &str,
+    function: &CheckedFunction<'a>,
+) -> Result<Option<MethodNode>, String> {
+    let symbol = &function.symbol;
+    if !function.body.defaults.iter().any(Option::is_some) {
+        return Ok(None);
+    }
+    let descriptor = code::function_descriptor(symbol)?;
+    let return_descriptor = &descriptor[descriptor
+        .rfind(')')
+        .expect("a descriptor has a closing parenthesis")
+        + 1..];
+    let parameters = &descriptor[..descriptor
+        .rfind(')')
+        .expect("a descriptor has a closing parenthesis")];
+    let forwarded = format!(
+        "(L{interface};{}I{OBJECT}){return_descriptor}",
+        &parameters[1..]
+    );
+    let mut code = Code::default();
+    let start = code.new_label();
+    code.mark(start);
+    if let Some(declaration) = symbol.declaration {
+        code.line(declaration.line);
+    }
+    let mut slot = 0;
+    let mut loads = Vec::new();
+    loads.push((format!("L{interface};"), slot));
+    slot += 1;
+    for value in &symbol.params {
+        let parameter_descriptor = code::parameter_descriptor(value)?;
+        loads.push((parameter_descriptor.clone(), slot));
+        slot += if matches!(parameter_descriptor.as_str(), "J" | "D") {
+            2
+        } else {
+            1
+        };
+    }
+    loads.push(("I".to_owned(), slot));
+    loads.push((OBJECT.to_owned(), slot + 1));
+    for (descriptor, slot) in &loads {
+        code.load(descriptor, *slot);
+    }
+    code.insn(Insn::Method(
+        op::INVOKESTATIC,
+        interface.to_owned(),
+        format!("{}$default", symbol.name),
+        forwarded.clone(),
+        true,
+    ));
+    code.return_value(return_descriptor);
+    let end = code.new_label();
+    code.mark(end);
+    Ok(Some(MethodNode {
+        access: op::ACC_PUBLIC | op::ACC_STATIC | op::ACC_SYNTHETIC,
+        name: format!("{}$default", symbol.name),
+        descriptor: forwarded,
         signature: None,
         exceptions: Vec::new(),
         visible_annotations: Vec::new(),
