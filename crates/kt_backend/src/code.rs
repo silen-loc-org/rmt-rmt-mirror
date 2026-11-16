@@ -433,6 +433,17 @@ pub fn expression(code: &mut Code, facades: &[String], expr: &Expr<'_>) -> Resul
             }
             Ok(wanted)
         }
+        Expr::Object { class, .. } => {
+            let owner = class.internal_name();
+            let descriptor = format!("L{owner};");
+            code.insn(Insn::Field(
+                op::GETSTATIC,
+                owner,
+                "INSTANCE".to_owned(),
+                descriptor.clone(),
+            ));
+            Ok(descriptor)
+        }
         Expr::Super { ty, .. } => {
             code.insn(Insn::Var(op::ALOAD, 0));
             descriptor(ty)

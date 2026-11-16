@@ -12,8 +12,8 @@ use kt_front::symbols::{ClassKind, Modality, Owner, Visibility};
 use kt_front::types::Type;
 use kt_metadata::{
     ABSTRACT_MODALITY, ConstructorSignature, DEFAULT_FLAGS, INTERFACE_JVM_FLAGS, INTERFACE_KIND,
-    OPEN_MODALITY, PROTECTED_VISIBILITY, PropertySignature, SEALED_MODALITY, ValueParameter,
-    encode_class,
+    OBJECT_KIND, OPEN_MODALITY, PRIVATE_VISIBILITY, PROTECTED_VISIBILITY, PropertySignature,
+    SEALED_MODALITY, ValueParameter, encode_class,
 };
 
 use crate::code::{self, Code};
@@ -49,11 +49,13 @@ pub fn class(
     let open = symbol.modality == Modality::Open;
     let sealed = symbol.modality == Modality::Sealed;
     let abstract_class = symbol.modality == Modality::Abstract || sealed;
-    let private_constructor = symbol
-        .constructors
-        .first()
-        .is_some_and(|constructor| constructor.visibility == Visibility::Private);
-    if symbol.kind != ClassKind::Class
+    let object = symbol.kind == ClassKind::Object;
+    let private_constructor = object
+        || symbol
+            .constructors
+            .first()
+            .is_some_and(|constructor| constructor.visibility == Visibility::Private);
+    if !matches!(symbol.kind, ClassKind::Class | ClassKind::Object)
         || !(symbol.modality == Modality::Final || open || abstract_class)
         || symbol.visibility != Visibility::Public
         || !symbol.type_params.is_empty()
@@ -71,7 +73,9 @@ pub fn class(
     let super_name = superclass
         .clone()
         .unwrap_or_else(|| "java/lang/Object".to_owned());
-    let class_flags = if sealed {
+    let class_flags = if object {
+        DEFAULT_FLAGS + OBJECT_KIND
+    } else if sealed {
         DEFAULT_FLAGS + SEALED_MODALITY
     } else if abstract_class {
         DEFAULT_FLAGS + ABSTRACT_MODALITY
@@ -105,6 +109,17 @@ pub fn class(
 
     let mut fields = Vec::new();
     let mut methods = Vec::new();
+    if object {
+        fields.push(FieldNode {
+            access: op::ACC_PUBLIC | op::ACC_STATIC | op::ACC_FINAL,
+            name: "INSTANCE".to_owned(),
+            descriptor: format!("L{name};"),
+            signature: None,
+            constant: None::<Constant>,
+            visible_annotations: Vec::new(),
+            invisible_annotations: vec![annotation("Lorg/jetbrains/annotations/NotNull;")],
+        });
+    }
     let mut property_signatures = Vec::new();
     let mut getters = Vec::new();
     for property in &symbol.properties {
@@ -169,6 +184,9 @@ pub fn class(
     if sealed {
         methods.push(sealed_marker_constructor(&name));
     }
+    if object {
+        methods.push(object_initializer(&name));
+    }
 
     let value_parameters = parameters
         .iter()
@@ -194,11 +212,12 @@ pub fn class(
         Some(&ConstructorSignature {
             parameters: value_parameters,
             descriptor: constructor_descriptor,
-            // The metadata records a sealed class's private constructor as protected.
-            flags: if private_constructor {
-                PROTECTED_VISIBILITY
-            } else {
-                DEFAULT_FLAGS
+            // The metadata records a sealed class's private constructor as protected, and an
+            // object's as private.
+            flags: match (private_constructor, object) {
+                (true, true) => PRIVATE_VISIBILITY,
+                (true, false) => PROTECTED_VISIBILITY,
+                (false, _) => DEFAULT_FLAGS,
             },
         }),
         &property_signatures,
@@ -231,6 +250,43 @@ pub fn class(
         fields,
         methods,
     })
+}
+
+/// `static { INSTANCE = new C(); }`: the static initializer of an `object`, with no line numbers.
+fn object_initializer(class: &str) -> MethodNode {
+    let mut code = Code::default();
+    let start = code.new_label();
+    code.mark(start);
+    code.insn(Insn::Type(op::NEW, class.to_owned()));
+    code.op(op::DUP);
+    code.insn(Insn::Method(
+        op::INVOKESPECIAL,
+        class.to_owned(),
+        "<init>".to_owned(),
+        "()V".to_owned(),
+        false,
+    ));
+    code.insn(Insn::Field(
+        op::PUTSTATIC,
+        class.to_owned(),
+        "INSTANCE".to_owned(),
+        format!("L{class};"),
+    ));
+    code.op(op::RETURN);
+    let end = code.new_label();
+    code.mark(end);
+    MethodNode {
+        access: op::ACC_STATIC,
+        name: "<clinit>".to_owned(),
+        descriptor: "()V".to_owned(),
+        signature: None,
+        exceptions: Vec::new(),
+        visible_annotations: Vec::new(),
+        invisible_annotations: Vec::new(),
+        visible_parameter_annotations: Vec::new(),
+        invisible_parameter_annotations: Vec::new(),
+        code: Some(code.finish(end)),
+    }
 }
 
 /// `public Foo(String name) { checkNotNullParameter; super(); this.name = name; }`: the parameters
