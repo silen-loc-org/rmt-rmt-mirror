@@ -9,7 +9,7 @@ use kt_asm::symbols::Constant;
 use kt_asm::tree::{ClassNode, FieldNode, InnerClassNode, Insn, MethodNode};
 use kt_front::check::CheckedClass;
 use kt_front::fir::Expr;
-use kt_front::symbols::{ClassKind, Modality, Owner, Visibility};
+use kt_front::symbols::{ClassKind, Modality, Origin, Owner, Visibility};
 use kt_front::types::Type;
 use kt_metadata::{
     ABSTRACT_MODALITY, COMPANION_KIND, ConstructorSignature, DEFAULT_FLAGS, ENUM_HAS_ENTRIES,
@@ -42,6 +42,9 @@ pub fn class<'a>(
     let name = symbol.id.internal_name();
     if symbol.kind == ClassKind::Interface {
         return interface_class(checked, source_file, facades, module);
+    }
+    if symbol.visibility == Visibility::Local {
+        return anonymous_class(checked, source_file, facades, module);
     }
     if symbol.kind == ClassKind::Enum {
         return enum_class(checked, source_file, module);
@@ -291,6 +294,7 @@ pub fn class<'a>(
         companion_simple_name(symbol).as_deref(),
         module,
         0,
+        false,
     );
     let inner_classes = symbol
         .companion
@@ -630,6 +634,7 @@ fn interface_class<'a>(
         None,
         module,
         INTERFACE_JVM_FLAGS,
+        false,
     );
     Ok(ClassNode {
         version: JAVA_8_MAJOR_VERSION,
@@ -793,6 +798,7 @@ fn enum_class<'a>(
         None,
         module,
         0,
+        false,
     );
     Ok(ClassNode {
         version: JAVA_8_MAJOR_VERSION,
@@ -1211,6 +1217,7 @@ fn companion_class<'a>(
         None,
         module,
         0,
+        false,
     );
     Ok(ClassNode {
         version: JAVA_8_MAJOR_VERSION,
@@ -1472,4 +1479,141 @@ fn supertype_signature(
         text.push_str(&code::supertype_generic(ty)?);
     }
     Ok(Some(text))
+}
+
+/// An anonymous object: a final class named by its enclosing function, with a package-private
+/// constructor at the object's line, its members, and the `EnclosingMethod` of its function.
+fn anonymous_class<'a>(
+    checked: &CheckedClass<'a>,
+    source_file: &str,
+    facades: &Module<'a>,
+    module: Option<&str>,
+) -> Result<ClassNode, String> {
+    let symbol = &checked.symbol;
+    let name = symbol.id.internal_name();
+    let (interfaces, interface_metadata) = interface_supertypes(&symbol.supertypes, facades);
+    let signature = supertype_signature("java/lang/Object", &symbol.supertypes, facades)?;
+    let mut methods = vec![anonymous_constructor(&name, checked.line)];
+    let mut signatures = Vec::new();
+    for function in &checked.functions {
+        let (method, produced, signature) = lower_function(function, facades, Some(&name))?;
+        methods.push(method);
+        methods.extend(produced);
+        signatures.push(signature);
+    }
+    for interface in &interfaces {
+        for (method, descriptor) in facades.interface_defaults(interface) {
+            let own = checked.functions.iter().any(|function| {
+                function.symbol.name == method
+                    && code::function_descriptor(&function.symbol).ok().as_deref()
+                        == Some(descriptor.as_str())
+            });
+            if !own {
+                methods.push(inherited_default_bridge(
+                    &name,
+                    interface,
+                    &method,
+                    &descriptor,
+                    checked.line,
+                ));
+            }
+        }
+    }
+    let (d1, d2) = encode_class(
+        &name,
+        LOCAL_CLASS_FLAGS,
+        "kotlin/Any",
+        &[],
+        &interface_metadata,
+        None,
+        &[],
+        &signatures,
+        &[],
+        &[],
+        None,
+        module,
+        0,
+        true,
+    );
+    let outer = match &checked.enclosing {
+        Some(enclosing) => {
+            let owner = match &enclosing.origin {
+                Origin::Source { file } if matches!(enclosing.owner, Owner::Package { .. }) => {
+                    facades[*file].clone()
+                }
+                _ => match &enclosing.owner {
+                    Owner::Class(class) => class.internal_name(),
+                    _ => {
+                        return Err(format!(
+                            "{name}: an anonymous object in a local function is not lowered yet"
+                        ));
+                    }
+                },
+            };
+            Some((
+                owner,
+                Some((
+                    enclosing.name.clone(),
+                    code::function_descriptor(enclosing)?,
+                )),
+            ))
+        }
+        None => None,
+    };
+    Ok(ClassNode {
+        version: JAVA_8_MAJOR_VERSION,
+        access: op::ACC_PUBLIC | op::ACC_FINAL | op::ACC_SUPER,
+        name: name.clone(),
+        signature,
+        super_name: Some("java/lang/Object".to_owned()),
+        interfaces,
+        source_file: Some(source_file.to_owned()),
+        source_debug: None,
+        outer,
+        inner_classes: vec![InnerClassNode {
+            name: name.clone(),
+            outer: None,
+            inner: None,
+            access: op::ACC_PUBLIC | op::ACC_STATIC | op::ACC_FINAL,
+        }],
+        visible_annotations: vec![metadata_annotation(CLASS_KIND, d1, d2)],
+        invisible_annotations: Vec::new(),
+        fields: Vec::new(),
+        methods,
+    })
+}
+
+/// The class flags of a local class: its visibility is local.
+const LOCAL_CLASS_FLAGS: i32 = 10;
+
+/// The constructor of an anonymous object: package-private, `super()`, at the object's line.
+fn anonymous_constructor(class: &str, line: u32) -> MethodNode {
+    let mut code = Code::default();
+    let start = code.new_label();
+    code.mark(start);
+    code.this_local(class, start);
+    code.line(line);
+    code.insn(Insn::Var(op::ALOAD, 0));
+    code.insn(Insn::Method(
+        op::INVOKESPECIAL,
+        "java/lang/Object".to_owned(),
+        "<init>".to_owned(),
+        "()V".to_owned(),
+        false,
+    ));
+    code.op(op::RETURN);
+    let end = code.new_label();
+    code.mark(end);
+    MethodNode {
+        access: 0,
+        name: "<init>".to_owned(),
+        descriptor: "()V".to_owned(),
+        signature: None,
+        exceptions: Vec::new(),
+        visible_annotations: Vec::new(),
+        invisible_annotations: Vec::new(),
+        visible_parameter_annotations: Vec::new(),
+        invisible_parameter_annotations: Vec::new(),
+        code: Some(code.finish(end)),
+    }
 }

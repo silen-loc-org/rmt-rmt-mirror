@@ -5,6 +5,8 @@ use crate::proto::{Message, delimited};
 // Kotlin: core/metadata.jvm/src/org/jetbrains/kotlin/metadata/jvm/serialization/JvmStringTable.kt
 // Kotlin: core/metadata.jvm/src/org/jetbrains/kotlin/metadata/jvm/deserialization/JvmNameResolverBase.kt:PREDEFINED_STRINGS
 
+const FIELD_LOCAL_NAME: u32 = 5;
+
 pub(crate) const PREDEFINED_STRINGS: &[&str] = &[
     "kotlin/Any",
     "kotlin/Nothing",
@@ -93,6 +95,8 @@ impl Record {
 /// well-known class names are stored as predefined indices.
 #[derive(Default)]
 pub(crate) struct StringTable {
+    /// The string indices of the local class names (`StringTableTypes.local_name`).
+    pub local_names: Vec<i32>,
     strings: Vec<String>,
     records: Vec<Record>,
     indices: HashMap<String, i32>,
@@ -147,6 +151,9 @@ impl StringTable {
         let mut table = Message::new();
         for record in &self.records {
             table.message(FIELD_RECORD, record.to_message());
+        }
+        if !self.local_names.is_empty() {
+            table.packed_int32s(FIELD_LOCAL_NAME, &self.local_names);
         }
         delimited(&table.into_bytes())
     }

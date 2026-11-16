@@ -99,6 +99,8 @@ pub struct Supertype {
 pub struct ClassBody {
     pub enum_entries: Vec<EnumEntry>,
     pub members: Vec<Member>,
+    /// The line of the closing `}`.
+    pub end_line: u32,
 }
 
 #[derive(Debug, Clone, PartialEq)]

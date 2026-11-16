@@ -553,6 +553,7 @@ impl Parser {
                 body.members.push(p.member()?);
                 p.end_of_statement()?;
             }
+            body.end_line = p.line();
             p.advance();
             Ok(body)
         })

@@ -741,6 +741,19 @@ fn expression_value<'a>(
             ));
             Ok(descriptor)
         }
+        Expr::AnonymousObject { class, .. } => {
+            let name = class.internal_name();
+            code.insn(Insn::Type(op::NEW, name.clone()));
+            code.op(op::DUP);
+            code.insn(Insn::Method(
+                op::INVOKESPECIAL,
+                name.clone(),
+                "<init>".to_owned(),
+                "()V".to_owned(),
+                false,
+            ));
+            Ok(format!("L{name};"))
+        }
         Expr::Object {
             class,
             companion_of,
@@ -1579,7 +1592,7 @@ fn is_control_flow<'a>(expr: &Expr<'a>) -> bool {
 /// The closing brace of a `when` that is the value of an expression body: kotlinc's line for the
 /// return that follows it.
 pub fn closing_line_of<'a>(code: &mut Code<'a>, value: &Expr<'a>) {
-    if let Expr::When { end_line, .. } = value {
+    if let Expr::When { end_line, .. } | Expr::AnonymousObject { end_line, .. } = value {
         code.line(*end_line);
     }
 }

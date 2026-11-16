@@ -338,6 +338,8 @@ pub enum Expr<'a> {
         class: ClassId,
         ty: Type,
         line: u32,
+        /// The line of the closing `}` of the object's body.
+        end_line: u32,
     },
     /// `x++`, `--x`: the variable or property, the `inc`/`dec` function, and whether it is a prefix.
     IncDec {

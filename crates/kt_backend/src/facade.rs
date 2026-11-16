@@ -486,10 +486,16 @@ pub fn lower_function<'a>(
         Some(expression) => {
             code.line(expression.line());
             let pushed = code::expression(&mut code, facades, expression)?;
-            code::closing_line_of(&mut code, expression);
             if return_descriptor == "V" {
+                code::closing_line_of(&mut code, expression);
                 code.op(op::RETURN);
             } else if pushed == return_descriptor {
+                code::closing_line_of(&mut code, expression);
+                code.return_value(return_descriptor);
+            } else if pushed.starts_with('L') && return_descriptor.starts_with('L') {
+                // A value of a subclass or an implementation is cast to the declared return type.
+                code::checkcast_parameter(&mut code, expression, &pushed, &symbol.return_type)?;
+                code::closing_line_of(&mut code, expression);
                 code.return_value(return_descriptor);
             } else {
                 return Err(format!(
@@ -506,7 +512,13 @@ pub fn lower_function<'a>(
     let lambdas = std::mem::take(&mut code.lambdas);
     let code_node = code.finish(end);
 
+    // kotlinc writes no nullability annotations on the members of an anonymous object.
+    let annotated = !instance.is_some_and(|class| facades.is_anonymous(class));
+    if !annotated {
+        parameter_annotations.clear();
+    }
     let return_annotations: Vec<AnnotationNode> = nullability(&symbol.return_type)
+        .filter(|_| annotated)
         .filter(|d| *d == NOT_NULL && !private)
         .map(annotation)
         .into_iter()

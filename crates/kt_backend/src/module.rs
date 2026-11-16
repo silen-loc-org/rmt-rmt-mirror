@@ -71,6 +71,8 @@ pub struct Module<'a> {
     library_interfaces: RefCell<HashMap<String, bool>>,
     /// The default methods (with a body) of each interface of the module: name and descriptor.
     interface_defaults: HashMap<String, Vec<(String, String)>>,
+    /// The internal names of the anonymous objects of the module.
+    anonymous: std::collections::HashSet<String>,
 }
 
 impl<'a> Module<'a> {
@@ -87,6 +89,13 @@ impl<'a> Module<'a> {
             .iter()
             .flatten()
             .filter(|class| class.symbol.kind == ClassKind::Interface)
+            .map(|class| class.symbol.id.internal_name())
+            .collect();
+        let anonymous = check
+            .classes
+            .iter()
+            .flatten()
+            .filter(|class| class.symbol.visibility == kt_front::symbols::Visibility::Local)
             .map(|class| class.symbol.id.internal_name())
             .collect();
         let interface_defaults = check
@@ -136,7 +145,13 @@ impl<'a> Module<'a> {
             interfaces,
             library_interfaces: RefCell::new(HashMap::new()),
             interface_defaults,
+            anonymous,
         }
+    }
+
+    /// Whether a class is an anonymous object of the module.
+    pub fn is_anonymous(&self, internal: &str) -> bool {
+        self.anonymous.contains(internal)
     }
 
     /// The default methods of an interface of the module: name and descriptor.

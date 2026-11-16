@@ -44,6 +44,21 @@ pub fn compile<'a>(
         .flatten()
         .filter(|class| class.symbol.kind == kt_front::symbols::ClassKind::Companion)
         .map(|class| class::inner_class_entry(&class.symbol.id))
+        .chain(
+            check
+                .classes
+                .iter()
+                .flatten()
+                .filter(|class| class.symbol.visibility == kt_front::symbols::Visibility::Local)
+                .map(|class| kt_asm::tree::InnerClassNode {
+                    name: class.symbol.id.internal_name(),
+                    outer: None,
+                    inner: None,
+                    access: kt_asm::opcodes::ACC_PUBLIC
+                        | kt_asm::opcodes::ACC_STATIC
+                        | kt_asm::opcodes::ACC_FINAL,
+                }),
+        )
         .collect();
     let mut outputs = Vec::new();
     for (index, file) in files.iter().enumerate() {

@@ -113,6 +113,7 @@ pub fn encode_class(
     companion_object: Option<&str>,
     module_name: Option<&str>,
     jvm_class_flags: i32,
+    local: bool,
 ) -> (Vec<String>, Vec<String>) {
     let mut strings = StringTable::default();
     let mut class = Message::new();
@@ -234,6 +235,11 @@ pub fn encode_class(
     }
     if jvm_class_flags != 0 {
         class.int32(FIELD_CLASS_JVM_FLAGS, jvm_class_flags);
+    }
+    if local {
+        // A local class (an anonymous object) names itself in the string table's local names.
+        let name = strings.class_name_index(internal_name);
+        strings.local_names.push(name);
     }
     let mut data = strings.serialize_records();
     data.extend(class.into_bytes());

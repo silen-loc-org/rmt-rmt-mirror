@@ -94,6 +94,8 @@ pub struct CheckedClass<'a> {
     pub symbol: Rc<ClassSymbol<'a>>,
     /// The line of the class declaration.
     pub line: u32,
+    /// For an anonymous object, the function whose body declares it (its `EnclosingMethod`).
+    pub enclosing: Option<Rc<FunctionSymbol<'a>>>,
     /// The superclass constructor call with the checked arguments, an `Expr::New` whose arguments
     /// may name the primary constructor's parameters (ids `0..n`, in declaration order).
     pub super_call: Option<Expr<'a>>,
@@ -115,6 +117,10 @@ pub struct Checker<'s, 'a> {
     pub file: usize,
     /// The classes of the file, in the order they were checked (a class before its nested classes).
     pub classes: Vec<CheckedClass<'a>>,
+    /// The function whose body is being checked, and how many anonymous objects each function has
+    /// declared, which number their classes.
+    pub enclosing: Option<Rc<FunctionSymbol<'a>>>,
+    pub anonymous_count: HashMap<String, u32>,
     pub context: TypeContext,
     pub locals: Vec<Local>,
     pub scopes: Vec<LocalScope<'a>>,
@@ -211,6 +217,8 @@ impl<'s, 'a> Checker<'s, 'a> {
             session,
             file,
             classes: Vec::new(),
+            enclosing: None,
+            anonymous_count: HashMap::new(),
             context,
             locals: Vec::new(),
             scopes: Vec::new(),
@@ -566,7 +574,11 @@ impl<'s, 'a> Checker<'s, 'a> {
             for entry in &body.enum_entries {
                 if let Some(entry_body) = &entry.body {
                     bodies += self
-                        .check_anonymous_members(entry_body, vec![Type::simple(id.clone())])?
+                        .check_anonymous_members(
+                            entry_body,
+                            vec![Type::simple(id.clone())],
+                            entry.line,
+                        )?
                         .1;
                 }
             }
@@ -576,6 +588,7 @@ impl<'s, 'a> Checker<'s, 'a> {
         self.classes.push(CheckedClass {
             symbol: class,
             line: declaration.line,
+            enclosing: None,
             super_call,
             functions: checked_functions,
         });
@@ -707,9 +720,9 @@ impl<'s, 'a> Checker<'s, 'a> {
         &mut self,
         body: &'a ast::ClassBody,
         supertypes: Vec<Type>,
+        line: u32,
     ) -> Result<(ClassId, usize), String> {
-        let key = self.key();
-        let id = ClassId::new("<anonymous>", key.to_string());
+        let id = self.anonymous_class_id();
         let owner = Owner::Class(id.clone());
         let origin = Origin::Source { file: self.file };
         let mut functions = Vec::new();
@@ -767,6 +780,7 @@ impl<'s, 'a> Checker<'s, 'a> {
             label: None,
         }));
         let mut bodies = 0;
+        let mut checked_functions = Vec::new();
         for member in &body.members {
             match member {
                 Member::Declaration(Declaration::Function(function)) => {
@@ -780,7 +794,13 @@ impl<'s, 'a> Checker<'s, 'a> {
                         .cloned()
                     {
                         bodies += 1;
-                        self.check_function(&symbol)?;
+                        let (body, _) = self.check_function(&symbol)?;
+                        checked_functions.push(CheckedFunction {
+                            symbol,
+                            body,
+                            parameter_aliases: Vec::new(),
+                            return_alias: None,
+                        });
                     }
                 }
                 Member::Declaration(Declaration::Property(property)) => {
@@ -805,13 +825,56 @@ impl<'s, 'a> Checker<'s, 'a> {
             }
         }
         self.tower = saved_tower;
+        self.classes.push(CheckedClass {
+            symbol: Rc::clone(&class),
+            line,
+            enclosing: self.enclosing.clone(),
+            super_call: None,
+            functions: checked_functions,
+        });
         Ok((id, bodies))
+    }
+
+    /// The class of an anonymous object declared in the function being checked, named as kotlinc
+    /// names it: the enclosing class (the file facade for a top-level function), the function, and
+    /// the number of the object in that function, as `MainKt$makeNamed$1`.
+    fn anonymous_class_id(&mut self) -> ClassId {
+        let Some(enclosing) = self.enclosing.clone() else {
+            let key = self.key();
+            return ClassId::new("<anonymous>", key.to_string());
+        };
+        let (package, outer) = match &enclosing.owner {
+            Owner::Class(class) => (class.package.clone(), class.relative.clone()),
+            _ => {
+                let package = self.session.module.files[self.file].package();
+                let path = &self.session.module.files[self.file].path;
+                let source = std::path::Path::new(path)
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .unwrap_or_default();
+                (package, facade_simple_name(source))
+            }
+        };
+        let prefix = format!("{package}/{outer}${}", enclosing.name);
+        let count = self.anonymous_count.entry(prefix).or_insert(0);
+        *count += 1;
+        ClassId::new(package, format!("{outer}${}${count}", enclosing.name))
     }
 
     // ---- functions and properties ----
 
     /// Checks a function's body, and returns the checked body and its inferred return type.
     pub fn check_function(
+        &mut self,
+        symbol: &Rc<FunctionSymbol<'a>>,
+    ) -> Result<(Body<'a>, Type), String> {
+        let saved = self.enclosing.replace(Rc::clone(symbol));
+        let result = self.check_function_body(symbol);
+        self.enclosing = saved;
+        result
+    }
+
+    fn check_function_body(
         &mut self,
         symbol: &Rc<FunctionSymbol<'a>>,
     ) -> Result<(Body<'a>, Type), String> {
@@ -1198,4 +1261,16 @@ impl<'a> Checker<'_, 'a> {
             line,
         }
     }
+}
+
+/// The simple name of the file facade of a source file, such as `MainKt` for `main.kt`.
+fn facade_simple_name(source_file: &str) -> String {
+    let stem = source_file.strip_suffix(".kt").unwrap_or(source_file);
+    let mut chars = stem.chars();
+    let mut name = match chars.next() {
+        Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
+        None => String::new(),
+    };
+    name.push_str("Kt");
+    name
 }

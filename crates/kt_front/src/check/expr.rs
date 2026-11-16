@@ -2924,11 +2924,13 @@ impl<'s, 'a> Checker<'s, 'a> {
             Some(body) => body,
             None => Box::leak(Box::new(empty)),
         };
-        let (id, _) = self.check_anonymous_members(body, types)?;
+        let end_line = body.end_line;
+        let (id, _) = self.check_anonymous_members(body, types, line)?;
         Ok(Expr::AnonymousObject {
             class: id.clone(),
             ty: Type::simple(id),
             line,
+            end_line,
         })
     }
 
