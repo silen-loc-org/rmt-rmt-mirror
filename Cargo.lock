@@ -25,22 +25,9 @@ version = "0.1.0"
 dependencies = [
  "kt_backend",
  "kt_classfile",
- "kt_codegen",
  "kt_front",
  "kt_java",
- "kt_library",
  "kt_parse",
- "kt_syntax",
-]
-
-[[package]]
-name = "kt_codegen"
-version = "0.1.0"
-dependencies = [
- "kt_classfile",
- "kt_library",
- "kt_metadata",
- "kt_syntax",
 ]
 
 [[package]]
@@ -70,23 +57,9 @@ name = "kt_jimage"
 version = "0.1.0"
 
 [[package]]
-name = "kt_library"
-version = "0.1.0"
-dependencies = [
- "kt_classfile",
- "kt_jar",
- "kt_jimage",
- "kt_metadata",
-]
-
-[[package]]
 name = "kt_metadata"
 version = "0.1.0"
 
 [[package]]
 name = "kt_parse"
-version = "0.1.0"
-
-[[package]]
-name = "kt_syntax"
 version = "0.1.0"
