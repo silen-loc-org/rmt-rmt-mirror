@@ -257,6 +257,16 @@ pub fn expression(code: &mut Code, facades: &[String], expr: &Expr<'_>) -> Resul
             ))
         }
         Expr::Template { parts, .. } => template(code, facades, parts),
+        Expr::If {
+            condition,
+            then,
+            otherwise,
+            ty,
+            ..
+        } if is_unit(ty) => {
+            if_statement(code, facades, condition, then, otherwise.as_deref())?;
+            Ok("V".to_owned())
+        }
         Expr::Return { value, .. } => {
             match value {
                 Some(value) => {
@@ -492,6 +502,157 @@ fn print_parameter(descriptor: &str) -> Result<String, String> {
     })
 }
 
+fn is_unit(ty: &Type) -> bool {
+    matches!(ty, Type::Class { id, .. } if id.internal_name() == "kotlin/Unit")
+}
+
+/// `if (condition) then else otherwise` as a statement. The condition jumps to the `else` (or the
+/// end) on its negation; the `then` branch ends with a `goto` unless it returns.
+fn if_statement(
+    code: &mut Code,
+    facades: &[String],
+    condition: &Expr<'_>,
+    then: &Expr<'_>,
+    otherwise: Option<&Expr<'_>>,
+) -> Result<(), String> {
+    let else_label = code.new_label();
+    jump(code, facades, condition, else_label, false)?;
+    branch(code, facades, then)?;
+    match otherwise {
+        Some(otherwise) => {
+            let end = code.new_label();
+            if !ends_with_return(then) {
+                code.insn(Insn::Jump(op::GOTO, end));
+            }
+            code.mark(else_label);
+            branch(code, facades, otherwise)?;
+            code.mark(end);
+        }
+        None => code.mark(else_label),
+    }
+    Ok(())
+}
+
+/// A branch of an `if`: a block's statements, or one expression as a statement.
+fn branch(code: &mut Code, facades: &[String], expr: &Expr<'_>) -> Result<(), String> {
+    match expr {
+        Expr::Block { statements, .. } => {
+            for statement_ in statements {
+                statement(code, facades, statement_)?;
+            }
+            Ok(())
+        }
+        other => statement(code, facades, &Statement::Expr(other.clone())),
+    }
+}
+
+fn ends_with_return(expr: &Expr<'_>) -> bool {
+    match expr {
+        Expr::Return { .. } => true,
+        Expr::Block { statements, .. } => {
+            matches!(statements.last(), Some(Statement::Expr(last)) if ends_with_return(last))
+        }
+        _ => false,
+    }
+}
+
+/// Jumps to `label` when the condition is `when_true`, and falls through otherwise. Comparisons of
+/// `Int` and `Boolean` values are one `if_icmp`; `&&` and `||` jump as kotlinc does.
+fn jump(
+    code: &mut Code,
+    facades: &[String],
+    condition: &Expr<'_>,
+    label: usize,
+    when_true: bool,
+) -> Result<(), String> {
+    use kt_front::fir::{ComparisonOperator as Cmp, EqualityOperator as Eq};
+    match condition {
+        Expr::Comparison {
+            operator,
+            left,
+            right,
+            ..
+        } => {
+            operands(code, facades, left, right)?;
+            let operator = match (operator, when_true) {
+                (Cmp::Less, true) | (Cmp::GreaterOrEqual, false) => op::IF_ICMPLT,
+                (Cmp::Less, false) | (Cmp::GreaterOrEqual, true) => op::IF_ICMPGE,
+                (Cmp::Greater, true) | (Cmp::LessOrEqual, false) => op::IF_ICMPGT,
+                (Cmp::Greater, false) | (Cmp::LessOrEqual, true) => op::IF_ICMPLE,
+            };
+            code.insn(Insn::Jump(operator, label));
+            Ok(())
+        }
+        Expr::Equality {
+            operator,
+            left,
+            right,
+            ..
+        } => {
+            operands(code, facades, left, right)?;
+            let equal = matches!(operator, Eq::Equals | Eq::Identity);
+            let jump_when_equal = equal == when_true;
+            code.insn(Insn::Jump(
+                if jump_when_equal {
+                    op::IF_ICMPEQ
+                } else {
+                    op::IF_ICMPNE
+                },
+                label,
+            ));
+            Ok(())
+        }
+        Expr::And { left, right, .. } if !when_true => {
+            jump(code, facades, left, label, false)?;
+            jump(code, facades, right, label, false)
+        }
+        Expr::Or { left, right, .. } if when_true => {
+            jump(code, facades, left, label, true)?;
+            jump(code, facades, right, label, true)
+        }
+        Expr::And { left, right, .. } => {
+            let skip = code.new_label();
+            jump(code, facades, left, skip, false)?;
+            jump(code, facades, right, label, true)?;
+            code.mark(skip);
+            Ok(())
+        }
+        Expr::Or { left, right, .. } => {
+            let skip = code.new_label();
+            jump(code, facades, left, skip, true)?;
+            jump(code, facades, right, label, false)?;
+            code.mark(skip);
+            Ok(())
+        }
+        other => {
+            let descriptor = expression(code, facades, other)?;
+            if descriptor != "Z" {
+                return Err("a condition that is not Boolean is not lowered yet".to_owned());
+            }
+            code.insn(Insn::Jump(
+                if when_true { op::IFNE } else { op::IFEQ },
+                label,
+            ));
+            Ok(())
+        }
+    }
+}
+
+/// Pushes two `Int` (or `Boolean`) operands of a comparison.
+fn operands(
+    code: &mut Code,
+    facades: &[String],
+    left: &Expr<'_>,
+    right: &Expr<'_>,
+) -> Result<(), String> {
+    let first = expression(code, facades, left)?;
+    let second = expression(code, facades, right)?;
+    if first != second || !matches!(first.as_str(), "I" | "Z" | "C") {
+        return Err("a comparison of other types is not lowered yet".to_owned());
+    }
+    Ok(())
+}
+
 /// A statement of a block. Each one starts a line; temporaries of a statement are freed after it.
 pub fn statement(
     code: &mut Code,
@@ -499,6 +660,22 @@ pub fn statement(
     statement: &Statement<'_>,
 ) -> Result<(), String> {
     match statement {
+        Statement::Expr(Expr::If {
+            condition,
+            then,
+            otherwise,
+            line,
+            ..
+        }) => {
+            code.line(*line);
+            if_statement(code, facades, condition, then, otherwise.as_deref())
+        }
+        Statement::Expr(Expr::Block { statements, .. }) => {
+            for inner in statements {
+                self::statement(code, facades, inner)?;
+            }
+            Ok(())
+        }
         Statement::Expr(expr) => {
             code.line(expr.line());
             let saved = code.save_slots();
