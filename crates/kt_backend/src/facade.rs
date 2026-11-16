@@ -14,7 +14,7 @@ use kt_metadata::{
     OPEN_MODALITY, TypeAliasSignature, ValueParameter, encode_file_facade,
 };
 
-use crate::code::{self, Code};
+use crate::code::{self, Code, Fields};
 
 /// Class file version of Java 8, the default JVM target of kotlinc 2.4.
 pub const JAVA_8_MAJOR_VERSION: i32 = 52;
@@ -59,7 +59,9 @@ pub fn class<'a>(
     let mut lambdas = Vec::new();
     let mut signatures = Vec::new();
     for function in functions {
-        let (method, produced, signature) = lower_function(function, facades, None)?;
+        let (method, produced, signature) =
+            lower_function(function, facades, None, &Fields::default())
+                .map_err(|error| format!("{}: {error}", function.symbol.name))?;
         methods.push(method);
         lambdas.extend(produced);
         methods.extend(default_method(function, facades)?);
@@ -288,6 +290,7 @@ fn generic_signature<'a>(
     };
     if names.is_empty()
         && !symbol.params.iter().any(generic_parameter)
+        && !symbol.receiver.as_ref().is_some_and(generic)
         && !generic(&symbol.return_type)
     {
         return Ok(None);
@@ -301,6 +304,9 @@ fn generic_signature<'a>(
         text.push('>');
     }
     text.push('(');
+    if let Some(receiver) = &symbol.receiver {
+        text.push_str(&generic_type(symbol, names, receiver)?);
+    }
     for value in &symbol.params {
         text.push_str(&if value.vararg_element.is_some() {
             code::parameter_descriptor(value)?
@@ -375,6 +381,7 @@ pub fn lower_function<'a>(
     function: &CheckedFunction<'a>,
     facades: &Module<'a>,
     instance: Option<&str>,
+    fields: &Fields,
 ) -> Result<(MethodNode, Vec<MethodNode>, FunctionSignature), String> {
     let symbol = &function.symbol;
     let names = type_parameter_names(symbol)?;
@@ -403,6 +410,12 @@ pub fn lower_function<'a>(
     code.mark(start);
     if let Some(owner) = instance {
         code.this_local(owner, start);
+        code.captured_fields = fields.captured.clone();
+        code.outer_field = fields.outer.clone();
+        code.receiver_fields = fields.receivers.clone();
+    }
+    if symbol.receiver.is_some() {
+        code.receiver_name = Some(symbol.name.clone());
     }
     let mut parameter_annotations = Vec::new();
     if let Some(receiver) = &symbol.receiver {
@@ -537,6 +550,11 @@ pub fn lower_function<'a>(
         .iter()
         .any(|value| value.vararg_element.is_some());
     let jvm_descriptor = descriptor.clone();
+    let any_override = if symbol.flags.is_override {
+        any_member_flags(&symbol.name, &descriptor)
+    } else {
+        0
+    };
     let method = MethodNode {
         access: varargs
             | if abstract_member {
@@ -641,9 +659,23 @@ pub fn lower_function<'a>(
                 FUNCTION_FLAG_INLINE as i32
             } else {
                 0
-            },
+            }
+            + any_override,
     };
     Ok((method, lambdas, signature))
+}
+
+/// The function flags of an override of `toString`, `hashCode` or `equals` of `Any`: its return
+/// value is `MustUse` (`ReturnValueStatus.MUST_USE`, bit 16), and `equals` is an `operator`, which
+/// its overrides inherit (bit 8). Zero for any other function.
+fn any_member_flags(name: &str, descriptor: &str) -> i32 {
+    const MUST_USE_RETURN_VALUE: i32 = 1 << 16;
+    const OPERATOR: i32 = 1 << 8;
+    match (name, descriptor) {
+        ("toString", "()Ljava/lang/String;") | ("hashCode", "()I") => MUST_USE_RETURN_VALUE,
+        ("equals", "(Ljava/lang/Object;)Z") => MUST_USE_RETURN_VALUE | OPERATOR,
+        _ => 0,
+    }
 }
 
 /// `public static synthetic void main(String[] args) { FacadeKt.main(); }`, with the parameter as

@@ -79,7 +79,8 @@ pub fn compile<'a>(
                     Vec::new()
                 };
             let mut class =
-                class::class(checked, &source_file, &shared, module, &sealed_subclasses)?;
+                class::class(checked, &source_file, &shared, module, &sealed_subclasses)
+                    .map_err(|error| format!("{}: {error}", checked.symbol.id.internal_name()))?;
             referenced_nested(&mut class, &nested);
             outputs.push(Output {
                 path: format!("{}.class", class.name),

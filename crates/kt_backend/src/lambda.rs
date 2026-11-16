@@ -7,11 +7,13 @@ use crate::module::Module;
 use kt_asm::opcodes as op;
 use kt_asm::symbols::{Constant, Handle};
 use kt_asm::tree::{Insn, MethodNode};
-use kt_front::fir::{Argument, Expr, Lambda, Statement};
+use kt_front::fir::{Argument, Capture, Expr, Lambda, Statement};
 use kt_front::symbols::FunctionSymbol;
 use kt_front::types::{Type, TypeArg};
 
-use crate::code::{self, Code, expression};
+use crate::code::{
+    self, Code, expression, load_current_this, load_local, load_receiver, receiver_capture_name,
+};
 
 const OBJECT: &str = "Ljava/lang/Object;";
 const UNIT: &str = "Lkotlin/Unit;";
@@ -244,9 +246,43 @@ pub fn lambda<'a>(
     let (params, ret) = function_types(&lambda.ty)?;
     let name = format!("{}$lambda${}", code.function_name, code.lambda_count);
     code.lambda_count += 1;
+    let mut captured_descriptors = Vec::new();
+    for capture in &lambda.captures {
+        captured_descriptors.push(match capture {
+            Capture::Local { id, .. } => code::local_descriptor(code, *id)?,
+            Capture::This => match &code.this_class {
+                Some(class) => format!("L{class};"),
+                None => return Err("a lambda captures `this` in a static method".to_owned()),
+            },
+            Capture::Receiver { ty, .. } => code::descriptor(ty)?,
+        });
+    }
     let mut body = code.lambda_child(&name);
     let start = body.new_label();
     body.mark(start);
+    for (capture, descriptor) in lambda.captures.iter().zip(&captured_descriptors) {
+        match capture {
+            Capture::Local { id, .. } => {
+                let captured = format!(
+                    "${}",
+                    code.names
+                        .get(id)
+                        .cloned()
+                        .unwrap_or_else(|| "<local>".to_owned())
+                );
+                body.captured_parameter(*id, captured, descriptor, start);
+            }
+            Capture::This => {
+                let slot = body.anonymous_parameter("this$0", descriptor, start);
+                body.this_slot = Some(slot);
+            }
+            Capture::Receiver { key, .. } => {
+                let name = receiver_capture_name(code, *key)?;
+                let slot = body.anonymous_parameter(&name, descriptor, start);
+                body.receiver = Some(slot);
+            }
+        }
+    }
     let mut parameter_descriptors = Vec::new();
     for (id, ty) in lambda.parameters.iter().zip(&params) {
         let descriptor = code::descriptor(ty)?;
@@ -266,7 +302,11 @@ pub fn lambda<'a>(
     if !body.lambdas.is_empty() {
         return Err("a lambda inside a lambda is not lowered yet".to_owned());
     }
-    let method_descriptor = format!("({}){return_descriptor}", parameter_descriptors.concat());
+    let method_descriptor = format!(
+        "({}{}){return_descriptor}",
+        captured_descriptors.concat(),
+        parameter_descriptors.concat()
+    );
     code.lambdas.push(MethodNode {
         access: op::ACC_PRIVATE | op::ACC_STATIC | op::ACC_FINAL,
         name: name.clone(),
@@ -279,6 +319,19 @@ pub fn lambda<'a>(
         invisible_parameter_annotations: Vec::new(),
         code: Some(body.finish(end)),
     });
+    for capture in &lambda.captures {
+        match capture {
+            Capture::Local { id, .. } => {
+                load_local(code, *id)?;
+            }
+            Capture::This => {
+                load_current_this(code)?;
+            }
+            Capture::Receiver { key, ty } => {
+                load_receiver(code, *key, ty)?;
+            }
+        }
+    }
     let interface = function_interface(&lambda.ty)?;
     let erased = format!("({})Ljava/lang/Object;", OBJECT.repeat(params.len()));
     let instantiated = format!(
@@ -304,7 +357,7 @@ pub fn lambda<'a>(
     };
     code.insn(Insn::InvokeDynamic(
         "invoke".to_owned(),
-        format!("(){interface}"),
+        format!("({}){interface}", captured_descriptors.concat()),
         bootstrap,
         vec![
             Constant::MethodType(erased),

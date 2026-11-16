@@ -7,7 +7,8 @@ use std::rc::Rc;
 use kt_asm::opcodes as op;
 use kt_asm::symbols::Constant;
 use kt_asm::tree::{CodeNode, Insn, LocalVariableNode};
-use kt_front::fir::{Argument, Expr, Lambda, LocalId, Statement};
+use kt_front::fir::{Argument, Capture, Expr, Lambda, LocalId, Statement};
+use kt_front::names::ClassId;
 use kt_front::symbols::{FunctionSymbol, Origin, Owner, ValueParam};
 use kt_front::types::{Type, TypeArg, Variance};
 
@@ -21,6 +22,15 @@ pub struct Frame<'a> {
     pub(crate) callee: String,
     pub(crate) line_map: Option<(u32, u32)>,
     pub(crate) params: HashMap<LocalId, (u32, Rc<Lambda<'a>>)>,
+}
+
+/// The fields of an anonymous object that its members read: the captured locals, by id, with the
+/// field's name and descriptor, and the `this$0` field of the enclosing class's `this`.
+#[derive(Default, Clone)]
+pub struct Fields {
+    pub captured: HashMap<LocalId, (String, String)>,
+    pub outer: Option<(String, String, String)>,
+    pub receivers: HashMap<u32, (String, String)>,
 }
 
 /// The instructions of a method under construction.
@@ -65,7 +75,20 @@ pub struct Code<'a> {
     /// The continue and break labels of each loop, by its key.
     loops: HashMap<u32, (usize, usize)>,
     /// The class of an instance method, whose own fields are read directly.
-    this_class: Option<String>,
+    pub(crate) this_class: Option<String>,
+    /// The slot that holds the `this` of `this_class`: slot 0 in an instance method, the captured
+    /// `this` in a lambda that captures it.
+    pub(crate) this_slot: Option<u16>,
+    /// In a member of an anonymous object, the `this$0` field that holds the enclosing class's
+    /// `this`: the enclosing class, the field's name and its descriptor.
+    pub(crate) outer_field: Option<(String, String, String)>,
+    /// In a member of an anonymous object, the captured locals, read from its fields: the field's
+    /// name and descriptor.
+    pub(crate) captured_fields: HashMap<LocalId, (String, String)>,
+    /// The name of the function whose extension receiver this is (`$this_name` for a capture).
+    pub(crate) receiver_name: Option<String>,
+    /// In a member of an anonymous object, the extension receivers it reads from fields, by key.
+    pub(crate) receiver_fields: HashMap<u32, (String, String)>,
 }
 
 impl<'a> Code<'a> {
@@ -136,6 +159,15 @@ impl<'a> Code<'a> {
         self.insns.push(insn);
     }
 
+    /// Removes the cast that ends the code so far, if there is one, and says whether it did.
+    pub fn drop_checkcast(&mut self) -> bool {
+        if matches!(self.insns.last(), Some(Insn::Type(op::CHECKCAST, _))) {
+            self.insns.pop();
+            return true;
+        }
+        false
+    }
+
     pub fn set_names(&mut self, locals: &[kt_front::fir::Local]) {
         self.names = locals
             .iter()
@@ -162,6 +194,7 @@ impl<'a> Code<'a> {
         });
         self.next_slot = 1;
         self.this_class = Some(class.to_owned());
+        self.this_slot = Some(0);
     }
 
     /// A parameter that no body refers to by its id (a constructor parameter): its slot is the next
@@ -254,13 +287,41 @@ impl<'a> Code<'a> {
     }
 
     /// The code of a lambda's method: the same owner and local names, and no slots or lambdas yet.
+    /// The `this` of the enclosing class is read through `this_slot`, which the lambda sets when it
+    /// captures `this`.
     pub fn lambda_child(&self, name: &str) -> Code<'a> {
         Code {
             owner: self.owner.clone(),
             function_name: name.to_owned(),
             names: self.names.clone(),
+            this_class: self.this_class.clone(),
+            outer_field: self.outer_field.clone(),
+            receiver_name: self.receiver_name.clone(),
             ..Code::default()
         }
+    }
+
+    /// Declares a captured local as a parameter of a lambda: its table name is the captured
+    /// value's (`$name`), and it is in the next free slot from `start`.
+    pub fn captured_parameter(
+        &mut self,
+        id: LocalId,
+        name: String,
+        descriptor: &str,
+        start: usize,
+    ) -> u16 {
+        let slot = self.next_slot;
+        self.slots.insert(id, (slot, descriptor.to_owned()));
+        self.parameters.push(LocalVariableNode {
+            name,
+            descriptor: descriptor.to_owned(),
+            signature: None,
+            start,
+            end: usize::MAX,
+            index: i32::from(slot),
+        });
+        self.next_slot += width(descriptor);
+        slot
     }
 
     /// Names a slot that was allocated with `temporary`: a local variable of the table, from `start`
@@ -503,15 +564,7 @@ fn expression_value<'a>(
 ) -> Result<String, String> {
     match expr {
         Expr::Const { value, .. } => constant(code, value),
-        Expr::GetLocal { id, .. } => {
-            let (slot, descriptor) = code
-                .slots
-                .get(id)
-                .cloned()
-                .ok_or_else(|| "a local variable is not lowered yet".to_owned())?;
-            code.load(&descriptor, slot);
-            Ok(descriptor)
-        }
+        Expr::GetLocal { id, .. } => load_local(code, *id),
         Expr::Call {
             function,
             dispatch,
@@ -550,7 +603,10 @@ fn expression_value<'a>(
                 args.as_slice(),
             ) && class.internal_name() == "kotlin/String"
             {
-                return template(code, facades, &[left, right]);
+                let mut parts = Vec::new();
+                string_operands(left, &mut parts);
+                string_operands(right, &mut parts);
+                return template(code, facades, &parts);
             }
             if let (Some(receiver), "invoke") = (dispatch, function.name.as_str())
                 && matches!(&function.owner, Owner::Class(class) if class.package == "kotlin"
@@ -621,25 +677,14 @@ fn expression_value<'a>(
             template(code, facades, &parts)
         }
         Expr::This {
-            target: kt_front::fir::ThisTarget::Class(_),
-            ty,
+            target: kt_front::fir::ThisTarget::Class(class),
             ..
-        } => {
-            code.insn(Insn::Var(op::ALOAD, 0));
-            descriptor(ty)
-        }
+        } => load_this(code, class),
         Expr::This {
-            target: kt_front::fir::ThisTarget::Receiver(_),
+            target: kt_front::fir::ThisTarget::Receiver(key),
             ty,
             ..
-        } => {
-            let slot = code
-                .receiver
-                .ok_or_else(|| "`this` of an extension receiver outside its function".to_owned())?;
-            let value = descriptor(ty)?;
-            code.load(&value, slot);
-            Ok(value)
-        }
+        } => load_receiver(code, *key, ty),
         Expr::New {
             constructor,
             args,
@@ -741,15 +786,25 @@ fn expression_value<'a>(
             ));
             Ok(descriptor)
         }
-        Expr::AnonymousObject { class, .. } => {
+        Expr::AnonymousObject {
+            class, captures, ..
+        } => {
             let name = class.internal_name();
             code.insn(Insn::Type(op::NEW, name.clone()));
             code.op(op::DUP);
+            let mut descriptors = String::new();
+            for capture in captures {
+                descriptors.push_str(&match capture {
+                    Capture::Local { id, .. } => load_local(code, *id)?,
+                    Capture::This => load_current_this(code)?,
+                    Capture::Receiver { key, ty } => load_receiver(code, *key, ty)?,
+                });
+            }
             code.insn(Insn::Method(
                 op::INVOKESPECIAL,
                 name.clone(),
                 "<init>".to_owned(),
-                "()V".to_owned(),
+                format!("({descriptors})V"),
                 false,
             ));
             Ok(format!("L{name};"))
@@ -775,10 +830,7 @@ fn expression_value<'a>(
             code.insn(Insn::Field(op::GETSTATIC, owner, field, descriptor.clone()));
             Ok(descriptor)
         }
-        Expr::Super { ty, .. } => {
-            code.insn(Insn::Var(op::ALOAD, 0));
-            descriptor(ty)
-        }
+        Expr::Super { class, .. } => load_this(code, class),
         Expr::GetProperty {
             property, dispatch, ..
         } => get_property(code, facades, property, dispatch.as_deref()),
@@ -1070,7 +1122,7 @@ fn get_property<'a>(
     let inside =
         matches!(receiver, Expr::This { .. }) && code.this_class.as_deref() == Some(owner.as_str());
     if inside {
-        code.insn(Insn::Var(op::ALOAD, 0));
+        load_this(code, class)?;
         code.insn(Insn::Field(
             op::GETFIELD,
             owner,
@@ -1563,6 +1615,12 @@ fn println<'a>(
     }
     let saved = code.save_slots();
     let pushed = expression(code, facades, value)?;
+    // A call's result is cast to its type for the use of a value, and `println` takes an `Object`.
+    let pushed = if matches!(value, Expr::Call { .. }) && code.drop_checkcast() {
+        OBJECT_DESCRIPTOR.to_owned()
+    } else {
+        pushed
+    };
     if is_primitive_int(&pushed) || (is_control_flow(value) && width_one(&pushed)) {
         let temporary = code.temporary(&pushed);
         code.store(&pushed, temporary);
@@ -2276,7 +2334,9 @@ fn set_local<'a>(
     id: LocalId,
     value: &Expr<'a>,
 ) -> Result<(), String> {
-    let (slot, descriptor) = code.slot_of(id);
+    let Some((slot, descriptor)) = code.slots.get(&id).cloned() else {
+        return Err("assigning a captured local is not lowered yet".to_owned());
+    };
     if let Expr::Call {
         function,
         dispatch: Some(receiver),
@@ -2518,4 +2578,147 @@ pub fn jvm_name(internal: &str) -> String {
         other => other,
     }
     .to_owned()
+}
+
+/// The operands of a chain of `String.plus` calls, in order: a nested `plus` is one builder, as
+/// kotlinc concatenates a chain of strings.
+fn string_operands<'b, 'a>(expr: &'b Expr<'a>, out: &mut Vec<&'b Expr<'a>>) {
+    if let Expr::Call {
+        function,
+        dispatch: Some(left),
+        extension: None,
+        args,
+        safe: false,
+        ..
+    } = expr
+        && let Owner::Class(class) = &function.owner
+        && class.internal_name() == "kotlin/String"
+        && function.name == "plus"
+        && let [Argument::Value(right)] = args.as_slice()
+    {
+        string_operands(left, out);
+        string_operands(right, out);
+    } else {
+        out.push(expr);
+    }
+}
+
+/// Loads the extension receiver with this key: the receiver of the method or of the lambda that
+/// captured it, or a field of an anonymous object's member.
+pub fn load_receiver<'a>(code: &mut Code<'a>, key: u32, ty: &Type) -> Result<String, String> {
+    let descriptor = descriptor(ty)?;
+    if let Some(slot) = code.receiver {
+        code.load(&descriptor, slot);
+        return Ok(descriptor);
+    }
+    let (field, field_descriptor) = code
+        .receiver_fields
+        .get(&key)
+        .cloned()
+        .ok_or_else(|| "`this` of an extension receiver outside its function".to_owned())?;
+    let this_class = code
+        .this_class
+        .clone()
+        .ok_or_else(|| "`this` of an extension receiver outside its function".to_owned())?;
+    let slot = code
+        .this_slot
+        .ok_or_else(|| "`this` of an extension receiver outside its function".to_owned())?;
+    code.load(&format!("L{this_class};"), slot);
+    code.insn(Insn::Field(
+        op::GETFIELD,
+        this_class,
+        field,
+        field_descriptor.clone(),
+    ));
+    Ok(field_descriptor)
+}
+
+/// The name of the field or parameter that holds the captured extension receiver with this key.
+pub fn receiver_capture_name<'a>(code: &Code<'a>, key: u32) -> Result<String, String> {
+    if let Some((field, _)) = code.receiver_fields.get(&key) {
+        return Ok(field.clone());
+    }
+    code.receiver_name
+        .as_ref()
+        .map(|name| format!("$this_{name}"))
+        .ok_or_else(|| "a receiver is captured outside its function".to_owned())
+}
+
+/// Loads the `this` of the code's own class, which is what a captured `this` holds.
+pub fn load_current_this<'a>(code: &mut Code<'a>) -> Result<String, String> {
+    let this_class = code
+        .this_class
+        .clone()
+        .ok_or_else(|| "`this` is not available in a static method".to_owned())?;
+    let slot = code
+        .this_slot
+        .ok_or_else(|| "`this` is not available here yet".to_owned())?;
+    let descriptor = format!("L{this_class};");
+    code.load(&descriptor, slot);
+    Ok(descriptor)
+}
+
+/// Loads the `this` of the class `class`: the receiver of the method, or of the object whose
+/// `this$0` field holds the enclosing class's `this` (a member of an anonymous object).
+pub fn load_this<'a>(code: &mut Code<'a>, class: &ClassId) -> Result<String, String> {
+    let name = class.internal_name();
+    let descriptor = format!("L{name};");
+    let slot = code.this_slot;
+    if code.this_class.as_deref() == Some(name.as_str()) {
+        let slot = slot.ok_or_else(|| format!("`this` of {name} is not available here"))?;
+        code.load(&descriptor, slot);
+        return Ok(descriptor);
+    }
+    match (code.outer_field.clone(), slot, code.this_class.clone()) {
+        (Some((outer, field, outer_descriptor)), Some(slot), Some(this_class)) if outer == name => {
+            code.load(&format!("L{this_class};"), slot);
+            code.insn(Insn::Field(
+                op::GETFIELD,
+                this_class,
+                field,
+                outer_descriptor.clone(),
+            ));
+            Ok(outer_descriptor)
+        }
+        _ => Err(format!("`this` of {name} is not available here yet")),
+    }
+}
+
+/// The descriptor of a local that has been declared, in its slot or its field.
+pub fn local_descriptor<'a>(code: &Code<'a>, id: LocalId) -> Result<String, String> {
+    if let Some((_, descriptor)) = code.slots.get(&id) {
+        return Ok(descriptor.clone());
+    }
+    code.captured_fields
+        .get(&id)
+        .map(|(_, descriptor)| descriptor.clone())
+        .ok_or_else(|| "a local variable is not lowered yet".to_owned())
+}
+
+/// Loads the value of a local: from its slot, or in a member of an anonymous object from its field.
+pub fn load_local<'a>(code: &mut Code<'a>, id: LocalId) -> Result<String, String> {
+    if let Some((slot, descriptor)) = code.slots.get(&id).cloned() {
+        code.load(&descriptor, slot);
+        return Ok(descriptor);
+    }
+    let (name, descriptor) = code
+        .captured_fields
+        .get(&id)
+        .cloned()
+        .ok_or_else(|| "a local variable is not lowered yet".to_owned())?;
+    let this_class = code
+        .this_class
+        .clone()
+        .ok_or_else(|| "a captured local outside its object".to_owned())?;
+    let slot = code
+        .this_slot
+        .ok_or_else(|| "a captured local outside its object".to_owned())?;
+    code.load(&format!("L{this_class};"), slot);
+    code.insn(Insn::Field(
+        op::GETFIELD,
+        this_class,
+        name,
+        descriptor.clone(),
+    ));
+    Ok(descriptor)
 }

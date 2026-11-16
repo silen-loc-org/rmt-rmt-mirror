@@ -1,7 +1,7 @@
 use crate::bit_encoding::encode_bytes;
 use crate::package::{
-    DECLARES_DEFAULT_VALUE, DEFAULT_FLAGS, FIELD_ARGUMENT_TYPE, FIELD_TYPE_ABBREVIATED_TYPE,
-    FIELD_TYPE_ARGUMENT, FunctionSignature, ValueParameter, abbreviated_type,
+    DECLARES_DEFAULT_VALUE, DEFAULT_FLAGS, FIELD_ARGUMENT_TYPE, FIELD_TYPE_ARGUMENT,
+    FunctionSignature, ValueParameter, return_type_message, value_type_message,
 };
 use crate::proto::Message;
 use crate::string_table::StringTable;
@@ -188,11 +188,7 @@ pub fn encode_class(
         message.int32(FIELD_FUNCTION_NAME, strings.string_index(&function.name));
         message.message(
             FIELD_FUNCTION_RETURN_TYPE,
-            type_message(
-                &mut strings,
-                function.return_nullable,
-                &function.return_type,
-            ),
+            return_type_message(&mut strings, function),
         );
         for parameter in &function.parameters {
             let value = value_parameter(&mut strings, parameter);
@@ -255,14 +251,10 @@ fn value_parameter(strings: &mut StringTable, parameter: &ValueParameter) -> Mes
         FIELD_VALUE_PARAMETER_NAME,
         strings.string_index(&parameter.name),
     );
-    let mut parameter_type = type_message(strings, parameter.nullable, &parameter.class_name);
-    if let Some(alias) = &parameter.alias {
-        parameter_type.message(
-            FIELD_TYPE_ABBREVIATED_TYPE,
-            abbreviated_type(strings, alias),
-        );
-    }
-    value.message(FIELD_VALUE_PARAMETER_TYPE, parameter_type);
+    value.message(
+        FIELD_VALUE_PARAMETER_TYPE,
+        value_type_message(strings, parameter),
+    );
     value
 }
 

@@ -234,8 +234,7 @@ fn compile(arguments: &Arguments, destination: &std::path::Path) -> Result<(), S
     let jdk = jdk_home();
     let classpath = open_front_classpath(arguments, stdlib.as_deref(), jdk.as_deref())?;
     let module = kt_front::SourceModule::new(&files);
-    let session = kt_front::Session::new(&module, &classpath);
-    let check = kt_front::check::check_module(&session)?;
+    let check = kt_front::check::check_inferred(&module, &classpath)?;
     let module = arguments
         .module_name
         .as_deref()

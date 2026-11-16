@@ -8,7 +8,7 @@ use kt_asm::opcodes as op;
 use kt_asm::symbols::Constant;
 use kt_asm::tree::{ClassNode, FieldNode, InnerClassNode, Insn, MethodNode};
 use kt_front::check::CheckedClass;
-use kt_front::fir::Expr;
+use kt_front::fir::{Capture, Expr};
 use kt_front::symbols::{ClassKind, Modality, Origin, Owner, Visibility};
 use kt_front::types::Type;
 use kt_metadata::{
@@ -17,7 +17,7 @@ use kt_metadata::{
     PROTECTED_VISIBILITY, PropertySignature, SEALED_MODALITY, ValueParameter, encode_class,
 };
 
-use crate::code::{self, Code};
+use crate::code::{self, Code, Fields};
 use crate::data;
 use crate::facade::{
     CLASS_KIND, JAVA_8_MAJOR_VERSION, annotation, lower_function, metadata_annotation, nullability,
@@ -214,7 +214,8 @@ pub fn class<'a>(
 
     let mut signatures = Vec::new();
     for function in &checked.functions {
-        let (method, produced, signature) = lower_function(function, facades, Some(&name))?;
+        let (method, produced, signature) =
+            lower_function(function, facades, Some(&name), &Fields::default())?;
         methods.push(method);
         methods.extend(produced);
         methods.extend(crate::facade::default_method(function, facades)?);
@@ -590,7 +591,8 @@ fn interface_class<'a>(
     let mut methods = Vec::new();
     let mut signatures = Vec::new();
     for function in &checked.functions {
-        let (method, produced, signature) = lower_function(function, facades, Some(&name))?;
+        let (method, produced, signature) =
+            lower_function(function, facades, Some(&name), &Fields::default())?;
         methods.push(method);
         methods.extend(produced);
         methods.extend(crate::facade::default_method(function, facades)?);
@@ -1191,7 +1193,8 @@ fn companion_class<'a>(
     )?];
     let mut signatures = Vec::new();
     for function in &checked.functions {
-        let (method, produced, signature) = lower_function(function, facades, Some(&name))?;
+        let (method, produced, signature) =
+            lower_function(function, facades, Some(&name), &Fields::default())?;
         methods.push(method);
         methods.extend(produced);
         methods.extend(crate::facade::default_method(function, facades)?);
@@ -1493,10 +1496,63 @@ fn anonymous_class<'a>(
     let name = symbol.id.internal_name();
     let (interfaces, interface_metadata) = interface_supertypes(&symbol.supertypes, facades);
     let signature = supertype_signature("java/lang/Object", &symbol.supertypes, facades)?;
-    let mut methods = vec![anonymous_constructor(&name, checked.line)];
+    let mut fields = Fields::default();
+    let mut captured_values = Vec::new();
+    let mut field_nodes = Vec::new();
+    for capture in &checked.captures {
+        let (field, parameter, descriptor) = match capture {
+            Capture::Local { id, name, ty } => {
+                let descriptor = code::descriptor(ty)?;
+                fields
+                    .captured
+                    .insert(*id, (format!("${name}"), descriptor.clone()));
+                (format!("${name}"), format!("${name}"), descriptor)
+            }
+            Capture::Receiver { key, ty } => {
+                let name = match checked.enclosing.as_ref() {
+                    Some(enclosing) => format!("$this_{}", enclosing.name),
+                    None => {
+                        return Err(format!(
+                            "{name}: an anonymous object that captures a receiver outside a function is not lowered yet"
+                        ));
+                    }
+                };
+                let descriptor = code::descriptor(ty)?;
+                fields
+                    .receivers
+                    .insert(*key, (name.clone(), descriptor.clone()));
+                (name, "$receiver".to_owned(), descriptor)
+            }
+            Capture::This => {
+                let outer = match checked.enclosing.as_ref().map(|e| &e.owner) {
+                    Some(Owner::Class(class)) => class.internal_name(),
+                    _ => {
+                        return Err(format!(
+                            "{name}: an anonymous object that uses the `this` of a function is not lowered yet"
+                        ));
+                    }
+                };
+                let descriptor = format!("L{outer};");
+                fields.outer = Some((outer, "this$0".to_owned(), descriptor.clone()));
+                ("this$0".to_owned(), "$receiver".to_owned(), descriptor)
+            }
+        };
+        field_nodes.push(FieldNode {
+            access: op::ACC_FINAL | op::ACC_SYNTHETIC,
+            name: field.clone(),
+            descriptor: descriptor.clone(),
+            signature: None,
+            constant: None::<Constant>,
+            visible_annotations: Vec::new(),
+            invisible_annotations: Vec::new(),
+        });
+        captured_values.push((field, parameter, descriptor));
+    }
+    let mut methods = vec![anonymous_constructor(&name, checked.line, &captured_values)];
     let mut signatures = Vec::new();
     for function in &checked.functions {
-        let (method, produced, signature) = lower_function(function, facades, Some(&name))?;
+        let (method, produced, signature) =
+            lower_function(function, facades, Some(&name), &fields)?;
         methods.push(method);
         methods.extend(produced);
         signatures.push(signature);
@@ -1578,7 +1634,7 @@ fn anonymous_class<'a>(
         }],
         visible_annotations: vec![metadata_annotation(CLASS_KIND, d1, d2)],
         invisible_annotations: Vec::new(),
-        fields: Vec::new(),
+        fields: field_nodes,
         methods,
     })
 }
@@ -1586,12 +1642,31 @@ fn anonymous_class<'a>(
 /// The class flags of a local class: its visibility is local.
 const LOCAL_CLASS_FLAGS: i32 = 10;
 
-/// The constructor of an anonymous object: package-private, `super()`, at the object's line.
-fn anonymous_constructor(class: &str, line: u32) -> MethodNode {
+/// The constructor of an anonymous object: package-private, it stores its captured values in their
+/// fields, then calls `super()`, at the object's line.
+fn anonymous_constructor(
+    class: &str,
+    line: u32,
+    captured: &[(String, String, String)],
+) -> MethodNode {
     let mut code = Code::default();
     let start = code.new_label();
     code.mark(start);
     code.this_local(class, start);
+    let slots: Vec<u16> = captured
+        .iter()
+        .map(|(_, parameter, descriptor)| code.anonymous_parameter(parameter, descriptor, start))
+        .collect();
+    for ((field, _, descriptor), slot) in captured.iter().zip(slots) {
+        code.insn(Insn::Var(op::ALOAD, 0));
+        code.load(descriptor, slot);
+        code.insn(Insn::Field(
+            op::PUTFIELD,
+            class.to_owned(),
+            field.clone(),
+            descriptor.clone(),
+        ));
+    }
     code.line(line);
     code.insn(Insn::Var(op::ALOAD, 0));
     code.insn(Insn::Method(
@@ -1604,10 +1679,11 @@ fn anonymous_constructor(class: &str, line: u32) -> MethodNode {
     code.op(op::RETURN);
     let end = code.new_label();
     code.mark(end);
+    let descriptor: String = captured.iter().map(|(_, _, d)| d.as_str()).collect();
     MethodNode {
         access: 0,
         name: "<init>".to_owned(),
-        descriptor: "()V".to_owned(),
+        descriptor: format!("({descriptor})V"),
         signature: None,
         exceptions: Vec::new(),
         visible_annotations: Vec::new(),

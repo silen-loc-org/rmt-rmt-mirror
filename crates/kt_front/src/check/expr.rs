@@ -8,6 +8,7 @@ use kt_parse::ast;
 use super::call::{Explicit, function_type_parts, retype};
 use super::lookup;
 use super::{Checker, FlowKey, LocalScope, Receiver, ReceiverValue, ReturnTarget, TowerElement};
+use crate::captures::Captures;
 use crate::fir::{
     Argument, Catch, ComparisonOperator, Constant, EqualityOperator, Expr, Lambda, LocalId,
     LocalKind, PropertyTarget, Statement, ThisTarget, TypeOperator, WhenBranch,
@@ -2860,7 +2861,7 @@ impl<'s, 'a> Checker<'s, 'a> {
         };
         // A lambda for a functional interface keeps the function type; the call converts it.
         let ty = Type::function(receiver.clone(), parameter_types.clone(), result.clone());
-        Ok(Expr::Lambda(Rc::new(Lambda {
+        let mut value = Lambda {
             key,
             parameters,
             receiver,
@@ -2868,7 +2869,10 @@ impl<'s, 'a> Checker<'s, 'a> {
             ty,
             body: Box::new(body),
             line: lambda.line,
-        })))
+            captures: Vec::new(),
+        };
+        value.captures = Captures::of_lambda(&self.locals, &value);
+        Ok(Expr::Lambda(Rc::new(value)))
     }
 
     fn anonymous_function(
@@ -2887,7 +2891,7 @@ impl<'s, 'a> Checker<'s, 'a> {
         let params: Vec<Type> = symbol.params.iter().map(|p| p.ty.clone()).collect();
         let function_type = Type::function(symbol.receiver.clone(), params, ty.clone());
         let _ = expected;
-        Ok(Expr::Lambda(Rc::new(Lambda {
+        let mut value = Lambda {
             key,
             parameters: body.parameters.clone(),
             receiver: symbol.receiver.clone(),
@@ -2898,7 +2902,10 @@ impl<'s, 'a> Checker<'s, 'a> {
                     .unwrap_or_else(|| Checker::error_expr(function.line)),
             ),
             line: function.line,
-        })))
+            captures: Vec::new(),
+        };
+        value.captures = Captures::of_lambda(&self.locals, &value);
+        Ok(Expr::Lambda(Rc::new(value)))
     }
 
     fn object_expression(
@@ -2925,12 +2932,13 @@ impl<'s, 'a> Checker<'s, 'a> {
             None => Box::leak(Box::new(empty)),
         };
         let end_line = body.end_line;
-        let (id, _) = self.check_anonymous_members(body, types, line)?;
+        let (id, _, captures) = self.check_anonymous_members(body, types, line)?;
         Ok(Expr::AnonymousObject {
             class: id.clone(),
             ty: Type::simple(id),
             line,
             end_line,
+            captures,
         })
     }
 

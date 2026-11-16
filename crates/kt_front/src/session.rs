@@ -149,6 +149,18 @@ impl<'a> Session<'a> {
         self.inferred.borrow_mut().insert(key, ty);
     }
 
+    /// Every type inferred so far, by declaration, with the type parameters they refer to.
+    pub fn inferred_types(&self) -> (HashMap<usize, Type>, Vec<TypeParamData>) {
+        (self.inferred.borrow().clone(), self.params.borrow().clone())
+    }
+
+    /// Sets the types inferred by an earlier check, and the type parameters they refer to, which
+    /// the symbols of this session take.
+    pub fn preset_inferred(&self, types: HashMap<usize, Type>, params: Vec<TypeParamData>) {
+        *self.inferred.borrow_mut() = types;
+        *self.params.borrow_mut() = params;
+    }
+
     /// Allocates the type parameters of a local declaration in a context.
     pub fn declare_type_params(
         &self,
@@ -1697,7 +1709,9 @@ impl<'a> Session<'a> {
         let params = self.source_params(&function.parameters, &context)?;
         let return_type = match (&function.return_type, &function.body) {
             (Some(ty), _) => self.type_of(ty, &context)?,
-            (None, Some(kt_parse::ast::FunctionBody::Expression(_))) => Type::Error,
+            (None, Some(kt_parse::ast::FunctionBody::Expression(_))) => self
+                .inferred_type(function as *const _ as usize)
+                .unwrap_or(Type::Error),
             (None, _) => Type::unit(),
         };
         let modifiers = &function.modifiers;

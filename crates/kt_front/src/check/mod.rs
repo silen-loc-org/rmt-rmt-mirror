@@ -23,7 +23,8 @@ use kt_parse::ast::{
     FunctionDeclaration, Member, TypeRef,
 };
 
-use crate::fir::{self, Body, Expr, Local, LocalId, LocalKind, ThisTarget};
+use crate::captures::Captures;
+use crate::fir::{self, Body, Capture, Expr, Local, LocalId, LocalKind, ThisTarget};
 use crate::module::class_name;
 use crate::names::ClassId;
 use crate::session::{Session, TypeContext};
@@ -100,6 +101,9 @@ pub struct CheckedClass<'a> {
     /// may name the primary constructor's parameters (ids `0..n`, in declaration order).
     pub super_call: Option<Expr<'a>>,
     pub functions: Vec<CheckedFunction<'a>>,
+    /// The values an anonymous object takes from its enclosing code: its constructor's parameters,
+    /// in order. Empty for other classes.
+    pub captures: Vec<Capture>,
 }
 
 /// The outer class of a companion object, which holds it in a field. `None` for other classes.
@@ -171,6 +175,20 @@ pub struct ModuleCheck<'a> {
 }
 
 /// Checks every body of the module.
+/// Checks the module in two passes. The first infers the types of the declarations without a
+/// written type, and the second builds the symbols with them, as the back end reads them.
+pub fn check_inferred<'a>(
+    module: &'a crate::SourceModule<'a>,
+    classpath: &'a crate::Classpath,
+) -> Result<ModuleCheck<'a>, String> {
+    let first = Session::new(module, classpath);
+    check_module(&first)?;
+    let session = Session::new(module, classpath);
+    let (types, params) = first.inferred_types();
+    session.preset_inferred(types, params);
+    check_module(&session)
+}
+
 pub fn check_module<'a>(session: &Session<'a>) -> Result<ModuleCheck<'a>, String> {
     let mut result = ModuleCheck {
         type_aliases: Vec::new(),
@@ -591,6 +609,7 @@ impl<'s, 'a> Checker<'s, 'a> {
             enclosing: None,
             super_call,
             functions: checked_functions,
+            captures: Vec::new(),
         });
         Ok(bodies)
     }
@@ -721,7 +740,7 @@ impl<'s, 'a> Checker<'s, 'a> {
         body: &'a ast::ClassBody,
         supertypes: Vec<Type>,
         line: u32,
-    ) -> Result<(ClassId, usize), String> {
+    ) -> Result<(ClassId, usize, Vec<Capture>), String> {
         let id = self.anonymous_class_id();
         let owner = Owner::Class(id.clone());
         let origin = Origin::Source { file: self.file };
@@ -825,14 +844,17 @@ impl<'s, 'a> Checker<'s, 'a> {
             }
         }
         self.tower = saved_tower;
+        let bodies_of: Vec<&Body<'a>> = checked_functions.iter().map(|f| &f.body).collect();
+        let captures = Captures::of_members(&self.locals, id.clone(), &bodies_of);
         self.classes.push(CheckedClass {
             symbol: Rc::clone(&class),
             line,
             enclosing: self.enclosing.clone(),
             super_call: None,
             functions: checked_functions,
+            captures: captures.clone(),
         });
-        Ok((id, bodies))
+        Ok((id, bodies, captures))
     }
 
     /// The class of an anonymous object declared in the function being checked, named as kotlinc
@@ -890,8 +912,7 @@ impl<'s, 'a> Checker<'s, 'a> {
             ));
         };
         // Members of anonymous and local classes see the enclosing function's locals.
-        let nested_in_body = matches!(&symbol.owner, Owner::Class(id) if id.package == "<anonymous>")
-            || matches!(symbol.owner, Owner::Local(_));
+        let nested_in_body = self.is_in_body(&symbol.owner);
         let saved_locals = if nested_in_body {
             self.locals.clone()
         } else {
@@ -1149,9 +1170,27 @@ impl<'s, 'a> Checker<'s, 'a> {
         Ok(ty)
     }
 
+    /// Whether a declaration lives inside a body (a local function, or a member of an anonymous or
+    /// local class): it sees the enclosing function's scopes and type parameters.
+    fn is_in_body(&self, owner: &Owner) -> bool {
+        match owner {
+            Owner::Local(_) => true,
+            Owner::Class(id) => {
+                id.package == "<anonymous>"
+                    || self
+                        .session
+                        .class(id)
+                        .ok()
+                        .flatten()
+                        .is_some_and(|class| class.visibility == crate::symbols::Visibility::Local)
+            }
+            Owner::Package { .. } => false,
+        }
+    }
+
     /// For a local function, the scopes it sees.
     fn local_owner_scope(&self, symbol: &FunctionSymbol<'a>) -> Option<Vec<LocalScope<'a>>> {
-        is_in_body(&symbol.owner).then(|| self.scopes.clone())
+        self.is_in_body(&symbol.owner).then(|| self.scopes.clone())
     }
 
     /// The type of a property, inferring it from its initializer or getter when it has no
@@ -1173,7 +1212,7 @@ impl<'s, 'a> Checker<'s, 'a> {
         self.session.set_inferred_type(key, Type::Error);
         let mut checker = self.checker_for(&symbol.owner, symbol.origin)?;
         checker.depth = self.depth + 1;
-        if is_in_body(&symbol.owner) {
+        if self.is_in_body(&symbol.owner) {
             checker.scopes = self.scopes.clone();
             checker.tower = self.tower.clone();
             checker.context = self.context.clone();
@@ -1226,16 +1265,6 @@ impl<'s, 'a> Checker<'s, 'a> {
             }
         }
         Ok(checker)
-    }
-}
-
-/// Whether a declaration lives inside a body (a local function, or a member of an anonymous or
-/// local class): it sees the enclosing function's scopes and type parameters.
-fn is_in_body(owner: &Owner) -> bool {
-    match owner {
-        Owner::Local(_) => true,
-        Owner::Class(id) => id.package == "<anonymous>",
-        Owner::Package { .. } => false,
     }
 }
 

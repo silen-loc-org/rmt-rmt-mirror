@@ -1,0 +1,332 @@
+//! The captures of a lambda or an anonymous object: what its body takes from the code around it.
+//! A local of the enclosing code is captured by value, and so is the `this` of the enclosing class.
+//! The captures are in the order they are first used, as kotlinc passes them.
+
+use std::collections::HashSet;
+
+use crate::fir::{Argument, Body, Capture, Expr, Lambda, Local, LocalId, Statement, ThisTarget};
+use crate::names::ClassId;
+use crate::types::Type;
+
+/// Collects the captures of one lambda or anonymous object. The `own` class of an anonymous object
+/// is its own `this`: a use of it is not a capture.
+pub struct Captures<'l> {
+    locals: &'l [Local],
+    own: Option<ClassId>,
+    declared: HashSet<LocalId>,
+    declared_receivers: HashSet<u32>,
+    uses: Vec<Capture>,
+}
+
+impl<'l> Captures<'l> {
+    /// The captures of a lambda, from its parameters and body.
+    pub fn of_lambda(locals: &'l [Local], lambda: &Lambda<'_>) -> Vec<Capture> {
+        let mut captures = Captures {
+            locals,
+            own: None,
+            declared: HashSet::new(),
+            declared_receivers: HashSet::from([lambda.key]),
+            uses: Vec::new(),
+        };
+        captures.declared.extend(lambda.parameters.iter().copied());
+        captures.expr(&lambda.body);
+        captures.finish()
+    }
+
+    /// The captures of an anonymous object with the class `own`, from the bodies of its members.
+    pub fn of_members(locals: &'l [Local], own: ClassId, bodies: &[&Body<'_>]) -> Vec<Capture> {
+        let mut captures = Captures {
+            locals,
+            own: Some(own),
+            declared: HashSet::new(),
+            declared_receivers: HashSet::new(),
+            uses: Vec::new(),
+        };
+        for body in bodies {
+            captures.body(body);
+        }
+        captures.finish()
+    }
+
+    fn finish(self) -> Vec<Capture> {
+        let declared = self.declared;
+        let declared_receivers = self.declared_receivers;
+        self.uses
+            .into_iter()
+            .filter(|capture| match capture {
+                Capture::Local { id, .. } => !declared.contains(id),
+                Capture::Receiver { key, .. } => !declared_receivers.contains(key),
+                Capture::This => true,
+            })
+            .collect()
+    }
+
+    fn receiver(&mut self, key: u32, ty: &Type) {
+        if !self
+            .uses
+            .iter()
+            .any(|capture| matches!(capture, Capture::Receiver { key: used, .. } if *used == key))
+        {
+            self.uses.push(Capture::Receiver {
+                key,
+                ty: ty.clone(),
+            });
+        }
+    }
+
+    fn local(&mut self, id: LocalId) {
+        if self
+            .uses
+            .iter()
+            .any(|capture| matches!(capture, Capture::Local { id: used, .. } if *used == id))
+        {
+            return;
+        }
+        let (name, ty) = self
+            .locals
+            .get(id as usize)
+            .map_or((String::new(), Type::Error), |local| {
+                (local.name.clone(), local.ty.clone())
+            });
+        self.uses.push(Capture::Local { id, name, ty });
+    }
+
+    fn this(&mut self, class: &ClassId) {
+        if self.own.as_ref() != Some(class) {
+            self.this_use();
+        }
+    }
+
+    fn this_use(&mut self) {
+        if !self
+            .uses
+            .iter()
+            .any(|capture| matches!(capture, Capture::This))
+        {
+            self.uses.push(Capture::This);
+        }
+    }
+
+    fn declare(&mut self, id: LocalId) {
+        self.declared.insert(id);
+    }
+
+    fn body(&mut self, body: &Body<'_>) {
+        self.declared.extend(body.parameters.iter().copied());
+        for default in body.defaults.iter().flatten() {
+            self.expr(default);
+        }
+        if let Some(value) = &body.body {
+            self.expr(value);
+        }
+    }
+
+    fn argument(&mut self, argument: &Argument<'_>) {
+        match argument {
+            Argument::Value(value) => self.expr(value),
+            Argument::Vararg(values) => {
+                for (_, value) in values {
+                    self.expr(value);
+                }
+            }
+            Argument::Default => {}
+        }
+    }
+
+    fn optional(&mut self, value: Option<&Expr<'_>>) {
+        if let Some(value) = value {
+            self.expr(value);
+        }
+    }
+
+    fn statement(&mut self, statement: &Statement<'_>) {
+        match statement {
+            Statement::Expr(value) => self.expr(value),
+            Statement::Local { id, value } => {
+                self.declare(*id);
+                self.optional(value.as_ref());
+            }
+            Statement::Destructuring {
+                temporary,
+                value,
+                components,
+            } => {
+                self.declare(*temporary);
+                self.expr(value);
+                for (id, component) in components {
+                    self.declare(*id);
+                    self.expr(component);
+                }
+            }
+            Statement::While {
+                condition, body, ..
+            } => {
+                self.expr(condition);
+                self.expr(body);
+            }
+            Statement::DoWhile {
+                body, condition, ..
+            } => {
+                self.expr(body);
+                self.expr(condition);
+            }
+            Statement::For {
+                variable,
+                destructured,
+                iterable,
+                body,
+                ..
+            } => {
+                self.declare(*variable);
+                self.expr(iterable);
+                for (id, component) in destructured {
+                    self.declare(*id);
+                    self.expr(component);
+                }
+                self.expr(body);
+            }
+            Statement::Function { id, body, .. } => {
+                self.declare(*id);
+                self.body(body);
+            }
+        }
+    }
+
+    fn expr(&mut self, expr: &Expr<'_>) {
+        match expr {
+            Expr::Const { .. }
+            | Expr::Object { .. }
+            | Expr::EnumEntry { .. }
+            | Expr::Break { .. }
+            | Expr::Continue { .. } => {}
+            Expr::Template { parts, .. } => {
+                for part in parts {
+                    self.expr(part);
+                }
+            }
+            Expr::GetLocal { id, .. } => self.local(*id),
+            Expr::SetLocal { id, value, .. } => {
+                self.local(*id);
+                self.expr(value);
+            }
+            Expr::This { target, ty, .. } => match target {
+                ThisTarget::Class(class) => self.this(class),
+                ThisTarget::Receiver(key) => self.receiver(*key, ty),
+            },
+            Expr::Super { class, .. } => self.this(class),
+            Expr::Call {
+                dispatch,
+                extension,
+                args,
+                ..
+            } => {
+                self.optional(dispatch.as_deref());
+                self.optional(extension.as_deref());
+                for argument in args {
+                    self.argument(argument);
+                }
+            }
+            Expr::New { args, .. } => {
+                for argument in args {
+                    self.argument(argument);
+                }
+            }
+            Expr::GetProperty {
+                dispatch,
+                extension,
+                ..
+            } => {
+                self.optional(dispatch.as_deref());
+                self.optional(extension.as_deref());
+            }
+            Expr::SetProperty {
+                dispatch,
+                extension,
+                value,
+                ..
+            } => {
+                self.optional(dispatch.as_deref());
+                self.optional(extension.as_deref());
+                self.expr(value);
+            }
+            Expr::TypeOp { operand, .. } | Expr::NotNull { operand, .. } => self.expr(operand),
+            Expr::Elvis { left, right, .. }
+            | Expr::Equality { left, right, .. }
+            | Expr::Comparison { left, right, .. }
+            | Expr::And { left, right, .. }
+            | Expr::Or { left, right, .. } => {
+                self.expr(left);
+                self.expr(right);
+            }
+            Expr::If {
+                condition,
+                then,
+                otherwise,
+                ..
+            } => {
+                self.expr(condition);
+                self.expr(then);
+                self.optional(otherwise.as_deref());
+            }
+            Expr::When {
+                subject, branches, ..
+            } => {
+                if let Some((id, value)) = subject {
+                    self.declare(*id);
+                    self.expr(value);
+                }
+                for branch in branches {
+                    for condition in &branch.conditions {
+                        self.expr(condition);
+                    }
+                    self.expr(&branch.body);
+                }
+            }
+            Expr::Try {
+                body,
+                catches,
+                finally,
+                ..
+            } => {
+                self.expr(body);
+                for catch in catches {
+                    self.declare(catch.parameter);
+                    self.expr(&catch.body);
+                }
+                self.optional(finally.as_deref());
+            }
+            Expr::Throw { value, .. } => self.expr(value),
+            Expr::Return { value, .. } => self.optional(value.as_deref()),
+            Expr::Block { statements, .. } => {
+                for statement in statements {
+                    self.statement(statement);
+                }
+            }
+            Expr::Lambda(lambda) => {
+                self.declare_all(&lambda.parameters);
+                self.expr(&lambda.body);
+            }
+            Expr::CallableReference { bound, .. } | Expr::ClassLiteral { bound, .. } => {
+                self.optional(bound.as_deref());
+            }
+            Expr::AnonymousObject { captures, .. } => {
+                for capture in captures {
+                    match capture {
+                        Capture::Local { id, .. } => self.local(*id),
+                        Capture::This => {
+                            if self.own.is_none() {
+                                self.this_use();
+                            }
+                        }
+                        Capture::Receiver { key, ty } => self.receiver(*key, ty),
+                    }
+                }
+            }
+            Expr::IncDec { target, .. } => self.expr(target),
+        }
+    }
+
+    fn declare_all(&mut self, ids: &[LocalId]) {
+        self.declared.extend(ids.iter().copied());
+    }
+}

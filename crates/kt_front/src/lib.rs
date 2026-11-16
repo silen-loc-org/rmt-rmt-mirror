@@ -1,6 +1,7 @@
 //! The front end of the new pipeline (step 15g): the module's declarations, the classpath, and
 //! resolution of the names the sources use.
 
+pub mod captures;
 pub mod check;
 pub mod classpath;
 pub mod fir;

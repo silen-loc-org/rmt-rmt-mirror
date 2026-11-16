@@ -143,8 +143,45 @@ pub(crate) fn abbreviated_type(strings: &mut StringTable, alias: &str) -> Messag
     message
 }
 
+/// The `Type` message of a function's return type: a type parameter, or a class with its type arguments.
+pub(crate) fn return_type_message(
+    strings: &mut StringTable,
+    function: &FunctionSignature,
+) -> Message {
+    let mut return_type = Message::new();
+    match &function.return_type_parameter {
+        Some(parameter) => {
+            return_type.int32(
+                FIELD_TYPE_PARAMETER_NAME_REFERENCE,
+                strings.string_index(parameter),
+            );
+        }
+        None => {
+            if function.return_nullable {
+                return_type.int32(FIELD_TYPE_NULLABLE, 1);
+            }
+            let class_index = strings.class_name_index(&function.return_type);
+            for argument in &function.return_arguments {
+                let mut argument_type = Message::new();
+                argument_type.int32(FIELD_TYPE_CLASS_NAME, strings.class_name_index(argument));
+                let mut type_argument = Message::new();
+                type_argument.message(FIELD_ARGUMENT_TYPE, argument_type);
+                return_type.message(FIELD_TYPE_ARGUMENT, type_argument);
+            }
+            return_type.int32(FIELD_TYPE_CLASS_NAME, class_index);
+            if let Some(alias) = &function.return_alias {
+                return_type.message(
+                    FIELD_TYPE_ABBREVIATED_TYPE,
+                    abbreviated_type(strings, alias),
+                );
+            }
+        }
+    }
+    return_type
+}
+
 /// The `Type` message of a value parameter's type (or of a receiver).
-fn value_type_message(strings: &mut StringTable, parameter: &ValueParameter) -> Message {
+pub(crate) fn value_type_message(strings: &mut StringTable, parameter: &ValueParameter) -> Message {
     let mut parameter_type = Message::new();
     match &parameter.type_parameter {
         Some(type_parameter) => parameter_type.int32(
@@ -213,35 +250,7 @@ pub fn encode_file_facade(
             message.int32(FIELD_TYPE_PARAMETER_NAME, strings.string_index(parameter));
             type_parameters.push(message);
         }
-        let mut return_type = Message::new();
-        match &function.return_type_parameter {
-            Some(parameter) => {
-                return_type.int32(
-                    FIELD_TYPE_PARAMETER_NAME_REFERENCE,
-                    strings.string_index(parameter),
-                );
-            }
-            None => {
-                if function.return_nullable {
-                    return_type.int32(FIELD_TYPE_NULLABLE, 1);
-                }
-                let class_index = strings.class_name_index(&function.return_type);
-                for argument in &function.return_arguments {
-                    let mut argument_type = Message::new();
-                    argument_type.int32(FIELD_TYPE_CLASS_NAME, strings.class_name_index(argument));
-                    let mut type_argument = Message::new();
-                    type_argument.message(FIELD_ARGUMENT_TYPE, argument_type);
-                    return_type.message(FIELD_TYPE_ARGUMENT, type_argument);
-                }
-                return_type.int32(FIELD_TYPE_CLASS_NAME, class_index);
-                if let Some(alias) = &function.return_alias {
-                    return_type.message(
-                        FIELD_TYPE_ABBREVIATED_TYPE,
-                        abbreviated_type(&mut strings, alias),
-                    );
-                }
-            }
-        }
+        let return_type = return_type_message(&mut strings, function);
         let mut parameters = Vec::with_capacity(function.parameters.len());
         for parameter in &function.parameters {
             let mut value = Message::new();

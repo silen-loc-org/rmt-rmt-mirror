@@ -127,6 +127,24 @@ pub struct Body<'a> {
     pub body: Option<Expr<'a>>,
 }
 
+/// A value that a lambda or an anonymous object takes from the code around it: a local, by value,
+/// or the `this` of the enclosing class.
+#[derive(Clone)]
+pub enum Capture {
+    Local {
+        id: LocalId,
+        name: String,
+        ty: Type,
+    },
+    This,
+    /// The extension receiver of the function or lambda with this key, which the body names as
+    /// `this@name`.
+    Receiver {
+        key: u32,
+        ty: Type,
+    },
+}
+
 #[derive(Clone)]
 pub struct Lambda<'a> {
     /// The key that `ThisTarget::Receiver` and returns to this lambda refer to.
@@ -138,6 +156,7 @@ pub struct Lambda<'a> {
     pub ty: Type,
     pub body: Box<Expr<'a>>,
     pub line: u32,
+    pub captures: Vec<Capture>,
 }
 
 #[derive(Clone)]
@@ -340,6 +359,7 @@ pub enum Expr<'a> {
         line: u32,
         /// The line of the closing `}` of the object's body.
         end_line: u32,
+        captures: Vec<Capture>,
     },
     /// `x++`, `--x`: the variable or property, the `inc`/`dec` function, and whether it is a prefix.
     IncDec {
