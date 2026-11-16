@@ -340,6 +340,8 @@ pub fn is_nullable(ty: &Type) -> bool {
 /// The JVM descriptor of a value type, as far as the back end lowers types so far.
 pub fn descriptor(ty: &Type) -> Result<String, String> {
     match ty {
+        // A type parameter is erased to `Object` (its bound is `Any?` unless declared otherwise).
+        Type::Param { .. } => Ok(OBJECT_DESCRIPTOR.to_owned()),
         Type::Flexible(lower, _) => descriptor(lower),
         Type::Class { id, .. } => Ok(match id.internal_name().as_str() {
             "kotlin/Unit" | "kotlin/Nothing" => "V".to_owned(),
@@ -506,6 +508,54 @@ pub fn expression(code: &mut Code, facades: &[String], expr: &Expr<'_>) -> Resul
             Ok(wanted)
         }
         Expr::Lambda(lambda) => crate::lambda::lambda(code, facades, lambda),
+        Expr::Call {
+            function,
+            dispatch: None,
+            extension: Some(receiver),
+            args,
+            safe: false,
+            ..
+        } => match &function.owner {
+            Owner::Package {
+                facade: Some(facade),
+                ..
+            } => call_static_extension(code, facades, function, &facade.clone(), receiver, args),
+            _ => Err(format!(
+                "an extension call of `{}` is not lowered yet",
+                function.name
+            )),
+        },
+        Expr::Elvis { left, right, .. } => {
+            // `left ?: right`: the left value stays when it is not null, else it is popped and the
+            // right value is computed.
+            let descriptor = expression(code, facades, left)?;
+            if !descriptor.starts_with('L') {
+                return Err("an elvis of a primitive value is not lowered yet".to_owned());
+            }
+            let end = code.new_label();
+            code.op(op::DUP);
+            code.insn(Insn::Jump(op::IFNONNULL, end));
+            code.op(op::POP);
+            if expression(code, facades, right)? != descriptor {
+                return Err("the sides of an elvis have different types".to_owned());
+            }
+            code.mark(end);
+            Ok(descriptor)
+        }
+        Expr::NotNull { operand, .. } => {
+            // `value!!`: the value is checked with `Intrinsics.checkNotNull`, which keeps it on the
+            // stack.
+            let descriptor = expression(code, facades, operand)?;
+            code.op(op::DUP);
+            code.insn(Insn::Method(
+                op::INVOKESTATIC,
+                "kotlin/jvm/internal/Intrinsics".to_owned(),
+                "checkNotNull".to_owned(),
+                "(Ljava/lang/Object;)V".to_owned(),
+                false,
+            ));
+            Ok(descriptor)
+        }
         Expr::EnumEntry { class, name, .. } => {
             let owner = class.internal_name();
             let descriptor = format!("L{owner};");
@@ -751,7 +801,32 @@ fn get_property(
     dispatch: Option<&Expr<'_>>,
 ) -> Result<String, String> {
     let kt_front::fir::PropertyTarget::Property(symbol) = property else {
-        return Err("a Java property is not lowered yet".to_owned());
+        // A Java getter seen as a property: `invokevirtual` of the getter on the receiver.
+        let kt_front::fir::PropertyTarget::JavaAccessor { getter, .. } = property else {
+            return Err("a property of this kind is not lowered yet".to_owned());
+        };
+        let Owner::Class(class) = &getter.owner else {
+            return Err(format!(
+                "the getter {} of a package is not lowered yet",
+                getter.name
+            ));
+        };
+        let receiver =
+            dispatch.ok_or_else(|| format!("the getter {} needs a receiver", getter.name))?;
+        expression(code, facades, receiver)?;
+        let descriptor = function_descriptor(getter)?;
+        code.insn(Insn::Method(
+            op::INVOKEVIRTUAL,
+            jvm_name(&class.internal_name()),
+            getter.name.clone(),
+            descriptor.clone(),
+            false,
+        ));
+        return Ok(descriptor[descriptor
+            .rfind(')')
+            .expect("a descriptor has a closing parenthesis")
+            + 1..]
+            .to_owned());
     };
     let Owner::Class(class) = &symbol.owner else {
         return Err(format!(
@@ -778,11 +853,33 @@ fn get_property(
             descriptor.clone(),
         ));
     } else {
+        // The length of a string literal is a constant, which kotlinc folds.
+        if let (
+            Expr::Const {
+                value: kt_front::fir::Constant::String(text),
+                ..
+            },
+            "length",
+        ) = (receiver, symbol.name.as_str())
+        {
+            code.push_int(
+                i32::try_from(text.encode_utf16().count()).expect("a string is shorter than 2^31"),
+            );
+            return Ok("I".to_owned());
+        }
         expression(code, facades, receiver)?;
+        // A built-in class that is a Java class (`String.length`) has the Java method under the
+        // property's own name; a Kotlin property has its getter.
+        let java_name = jvm_name(&owner);
+        let (owner, name) = if java_name != owner {
+            (java_name, symbol.name.clone())
+        } else {
+            (owner, getter_name(&symbol.name))
+        };
         code.insn(Insn::Method(
             op::INVOKEVIRTUAL,
             owner,
-            getter_name(&symbol.name),
+            name,
             format!("(){descriptor}"),
             false,
         ));
@@ -869,14 +966,40 @@ fn vararg_array(
             function.name
         )
     })?;
-    let element_name = class_internal_name(element)?;
     if elements.iter().any(|(spread, _)| *spread) {
         return Err(format!(
             "{}: spread arguments are not lowered yet",
             function.name
         ));
     }
-    let array = format!("[{}", descriptor(element)?);
+    // A generic element type is the type of the arguments (kotlinc's inferred type), which must agree.
+    let element_descriptor = if matches!(element, Type::Param { .. }) {
+        match elements.first() {
+            Some((_, first)) => {
+                let wanted = descriptor(&first.ty())?;
+                for (_, value) in elements {
+                    if descriptor(&value.ty())? != wanted {
+                        return Err(format!(
+                            "{}: vararg arguments of different types are not lowered yet",
+                            function.name
+                        ));
+                    }
+                }
+                wanted
+            }
+            None => OBJECT_DESCRIPTOR.to_owned(),
+        }
+    } else {
+        descriptor(element)?
+    };
+    if !element_descriptor.starts_with('L') {
+        return Err(format!(
+            "{}: primitive vararg elements are not lowered yet",
+            function.name
+        ));
+    }
+    let element_name = element_descriptor[1..element_descriptor.len() - 1].to_owned();
+    let array = format!("[{element_descriptor}");
     if elements.is_empty() {
         code.push_int(0);
         code.insn(Insn::Type(op::ANEWARRAY, element_name));
@@ -1033,6 +1156,61 @@ fn call_member(
         .expect("a descriptor has a closing parenthesis")
         + 1..]
         .to_owned())
+}
+
+/// A library extension function: a static method of its facade whose first parameter is the
+/// receiver. The receiver is passed as the parameter's type, cast when it is a subclass of it.
+fn call_static_extension(
+    code: &mut Code,
+    facades: &[String],
+    function: &FunctionSymbol<'_>,
+    owner: &str,
+    receiver: &Expr<'_>,
+    args: &[Argument<'_>],
+) -> Result<String, String> {
+    let receiver_type = function.receiver.as_ref().ok_or_else(|| {
+        format!(
+            "{}: an extension function has a receiver type",
+            function.name
+        )
+    })?;
+    let pushed = expression(code, facades, receiver)?;
+    let wanted = descriptor(receiver_type)?;
+    if pushed != wanted {
+        checkcast_parameter(code, receiver, &pushed, receiver_type)?;
+    }
+    let mask = arguments(code, facades, function, args)?;
+    let base = function_descriptor(function)?;
+    let descriptor = format!("({wanted}{}", &base[1..]);
+    let return_part = descriptor[descriptor
+        .rfind(')')
+        .expect("a descriptor has a closing parenthesis")
+        + 1..]
+        .to_owned();
+    if mask == 0 {
+        code.insn(Insn::Method(
+            op::INVOKESTATIC,
+            owner.to_owned(),
+            function.name.clone(),
+            descriptor,
+            false,
+        ));
+    } else {
+        // A call that leaves parameters to their defaults goes through the library's `$default`.
+        let parameters = &descriptor[..descriptor
+            .rfind(')')
+            .expect("a descriptor has a closing parenthesis")];
+        code.push_int(mask as i32);
+        code.op(op::ACONST_NULL);
+        code.insn(Insn::Method(
+            op::INVOKESTATIC,
+            owner.to_owned(),
+            format!("{}$default", function.name),
+            format!("{parameters}I{OBJECT_DESCRIPTOR}){return_part}"),
+            false,
+        ));
+    }
+    Ok(return_part)
 }
 
 /// A static method of a Java class: the class is named by its internal name, and the descriptor
@@ -2019,6 +2197,20 @@ pub fn type_arguments(ty: &Type) -> Result<Vec<String>, String> {
 /// The JVM class of a Kotlin built-in class: the collection interfaces are the `java.util` ones.
 /// The metadata keeps the Kotlin name.
 pub fn jvm_name(internal: &str) -> String {
+    if let Some(name) = internal.strip_prefix("kotlin/")
+        && matches!(
+            name,
+            "String"
+                | "CharSequence"
+                | "Comparable"
+                | "Number"
+                | "Throwable"
+                | "Enum"
+                | "Cloneable"
+        )
+    {
+        return format!("java/lang/{name}");
+    }
     if let Some(arity) = internal.strip_prefix("kotlin/Function")
         && arity.parse::<u32>().is_ok()
     {
