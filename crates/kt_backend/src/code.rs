@@ -2271,7 +2271,7 @@ fn instance_when<'a>(
     exhaustive: bool,
     line: u32,
 ) -> Result<(), String> {
-    let checks: Vec<Option<(String, bool)>> = branches
+    let checks: Vec<Option<InstanceCheck<'_, 'a>>> = branches
         .iter()
         .map(|branch| match branch.conditions.as_slice() {
             [] => Ok(None),
@@ -2291,7 +2291,7 @@ fn instance_when<'a>(
     let else_index = checks.iter().position(Option::is_none);
     let last_check = checks.iter().rposition(Option::is_some);
     for (index, branch) in branches.iter().enumerate() {
-        let Some((class, negated)) = &checks[index] else {
+        let Some(check) = &checks[index] else {
             continue;
         };
         if check_count == 1 {
@@ -2301,9 +2301,25 @@ fn instance_when<'a>(
             code.line(branch.line);
             code.load(&descriptor, slot);
         }
-        code.insn(Insn::Type(op::INSTANCEOF, class.clone()));
+        let negated = match check {
+            InstanceCheck::Type(class, negated) => {
+                code.insn(Insn::Type(op::INSTANCEOF, class.clone()));
+                *negated
+            }
+            InstanceCheck::Equals(object, negated) => {
+                expression(code, facades, object)?;
+                code.insn(Insn::Method(
+                    op::INVOKESTATIC,
+                    "kotlin/jvm/internal/Intrinsics".to_owned(),
+                    "areEqual".to_owned(),
+                    "(Ljava/lang/Object;Ljava/lang/Object;)Z".to_owned(),
+                    false,
+                ));
+                *negated
+            }
+        };
         let next = code.new_label();
-        code.insn(Insn::Jump(if *negated { op::IFNE } else { op::IFEQ }, next));
+        code.insn(Insn::Jump(if negated { op::IFNE } else { op::IFEQ }, next));
         when_branch(code, facades, &branch.body, result)?;
         let falls_into_end = else_index.is_none() && Some(index) == last_check && !exhaustive;
         if !ends_with_return(&branch.body) && !falls_into_end {
@@ -2348,7 +2364,18 @@ fn class_internal_name(ty: &Type) -> Result<String, String> {
 }
 
 /// One `is` or `!is` condition on the subject temporary: the class checked, and whether negated.
-fn instance_check<'a>(condition: &Expr<'a>, temporary: LocalId) -> Result<(String, bool), String> {
+/// A condition of a `when` over a class value: a type check, or an equality with an object.
+enum InstanceCheck<'r, 'a> {
+    /// `is C` (or `!is C` when negated).
+    Type(String, bool),
+    /// `== obj` (or `!=` when negated): `Intrinsics.areEqual` with the object.
+    Equals(&'r Expr<'a>, bool),
+}
+
+fn instance_check<'r, 'a>(
+    condition: &'r Expr<'a>,
+    temporary: LocalId,
+) -> Result<InstanceCheck<'r, 'a>, String> {
     match condition {
         Expr::TypeOp {
             operator,
@@ -2361,10 +2388,26 @@ fn instance_check<'a>(condition: &Expr<'a>, temporary: LocalId) -> Result<(Strin
                 kt_front::fir::TypeOperator::NotIs => true,
                 _ => return Err("a when condition other than `is` is not lowered yet".to_owned()),
             };
-            Ok((class_internal_name(target)?, negated))
+            Ok(InstanceCheck::Type(class_internal_name(target)?, negated))
+        }
+        Expr::Equality {
+            operator,
+            left,
+            right,
+            ..
+        } if matches!(&**left, Expr::GetLocal { id, .. } if *id == temporary)
+            && matches!(
+                operator,
+                kt_front::fir::EqualityOperator::Equals
+                    | kt_front::fir::EqualityOperator::NotEquals
+            ) =>
+        {
+            let negated = *operator == kt_front::fir::EqualityOperator::NotEquals;
+            Ok(InstanceCheck::Equals(right, negated))
         }
         _ => Err(
-            "a when condition other than a constant or a type check is not lowered yet".to_owned(),
+            "a when condition other than a constant, a type check or an object is not lowered yet"
+                .to_owned(),
         ),
     }
 }

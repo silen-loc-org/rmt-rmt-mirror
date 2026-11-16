@@ -1434,10 +1434,10 @@ impl<'a> Session<'a> {
             supertypes.push(Type::any());
         }
         // Register the class before its members, so that member types may refer to it.
-        let modality = if kind == ClassKind::Interface || modifiers.has("abstract") {
-            Modality::Abstract
-        } else if modifiers.has("sealed") {
+        let modality = if modifiers.has("sealed") {
             Modality::Sealed
+        } else if kind == ClassKind::Interface || modifiers.has("abstract") {
+            Modality::Abstract
         } else if modifiers.has("open") {
             Modality::Open
         } else {

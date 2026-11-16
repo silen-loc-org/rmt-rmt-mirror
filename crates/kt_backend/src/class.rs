@@ -41,7 +41,7 @@ pub fn class<'a>(
     let symbol = &checked.symbol;
     let name = symbol.id.internal_name();
     if symbol.kind == ClassKind::Interface {
-        return interface_class(checked, source_file, facades, module);
+        return interface_class(checked, source_file, facades, module, sealed_subclasses);
     }
     if symbol.visibility == Visibility::Local {
         return anonymous_class(checked, source_file, facades, module);
@@ -580,6 +580,7 @@ fn interface_class<'a>(
     source_file: &str,
     facades: &Module<'a>,
     module: Option<&str>,
+    sealed_subclasses: &[String],
 ) -> Result<ClassNode, String> {
     let symbol = &checked.symbol;
     let name = symbol.id.internal_name();
@@ -636,16 +637,21 @@ fn interface_class<'a>(
     let has_defaults = checked.functions.iter().any(|f| {
         f.symbol.modality != Modality::Abstract || f.body.defaults.iter().any(Option::is_some)
     });
+    let modality = if symbol.modality == kt_front::symbols::Modality::Sealed {
+        SEALED_MODALITY
+    } else {
+        ABSTRACT_MODALITY
+    };
     let (d1, d2) = encode_class(
         &name,
-        DEFAULT_FLAGS + INTERFACE_KIND + ABSTRACT_MODALITY,
+        DEFAULT_FLAGS + INTERFACE_KIND + modality,
         "kotlin/Any",
         &[],
         &interface_metadata,
         None,
         &[],
         &signatures,
-        &[],
+        sealed_subclasses,
         &[],
         None,
         module,
