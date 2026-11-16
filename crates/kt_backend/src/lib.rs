@@ -1,6 +1,6 @@
 //! The new back end: class files from the checked tree (`kt_front::check`), written through the
-//! tree model and writer of `kt_asm`. It replaces `kt_codegen`, which works on the syntax tree, one
-//! construct at a time. Only what the fixtures use so far is lowered; anything else is an error.
+//! tree model and writer of `kt_asm`. It is the only back end: it replaced the subset pipeline of
+//! the syntax tree (step 15g4c).
 
 mod class;
 mod code;
@@ -113,6 +113,30 @@ pub fn compile<'a>(
             bytes: class.to_bytes(),
         });
     }
+    let mut parts: Vec<(String, Vec<String>)> = Vec::new();
+    for (index, file) in files.iter().enumerate() {
+        if check.functions[index].is_empty() {
+            continue;
+        }
+        let package = file.package();
+        let short = shared[index]
+            .rsplit('/')
+            .next()
+            .unwrap_or_default()
+            .to_owned();
+        match parts.iter_mut().find(|(name, _)| *name == package) {
+            Some((_, names)) => names.push(short),
+            None => parts.push((package, vec![short])),
+        }
+    }
+    parts.sort_by(|a, b| a.0.cmp(&b.0));
+    for (_, names) in &mut parts {
+        names.sort();
+    }
+    outputs.push(Output {
+        path: format!("META-INF/{}.kotlin_module", module.unwrap_or("main")),
+        bytes: kt_metadata::serialize_module(&parts),
+    });
     Ok(outputs)
 }
 

@@ -1,6 +1,5 @@
 //! The full Kotlin parser: every construct of the language that rmt's projects use, as a syntax
-//! tree. It is the front of the new pipeline (step 15g); `kt_syntax` remains the parser of the
-//! subset pipeline until the new one carries the fixtures.
+//! tree. It is the front of the pipeline (step 15g), which replaced the subset pipeline.
 
 pub mod ast;
 mod lexer;

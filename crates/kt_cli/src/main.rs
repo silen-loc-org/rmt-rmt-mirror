@@ -31,8 +31,6 @@ struct Arguments {
     load_symbols: bool,
     /// `-Xrmt-check`: check every body with the new front end, report each file, write nothing.
     check: bool,
-    /// `-Xrmt-new-backend`: compile with the new back end (`kt_backend`) instead of `kt_codegen`.
-    new_backend: bool,
 }
 
 fn parse_arguments(args: &[String]) -> Result<Arguments, String> {
@@ -46,7 +44,6 @@ fn parse_arguments(args: &[String]) -> Result<Arguments, String> {
             "-Xrmt-resolve-types" => parsed.resolve_types = true,
             "-Xrmt-load-symbols" => parsed.load_symbols = true,
             "-Xrmt-check" => parsed.check = true,
-            "-Xrmt-new-backend" => parsed.new_backend = true,
             "-classpath" | "-cp" => {
                 let value = value_of(&mut iter, arg)?;
                 parsed.classpath.extend(
@@ -230,7 +227,8 @@ fn check(arguments: &Arguments) -> Result<(), String> {
 }
 
 /// Compiles the module with the new back end and writes its class files.
-fn new_backend(arguments: &Arguments, destination: &std::path::Path) -> Result<(), String> {
+/// Compiles the sources to class files and the module file under `destination`.
+fn compile(arguments: &Arguments, destination: &std::path::Path) -> Result<(), String> {
     let files = parse_sources(arguments)?;
     let stdlib = stdlib_path();
     let jdk = jdk_home();
@@ -353,70 +351,5 @@ fn run(args: &[String]) -> Result<(), String> {
         .destination
         .clone()
         .ok_or_else(|| "missing `-d <directory>`".to_owned())?;
-    if parsed.new_backend {
-        return new_backend(&parsed, &destination);
-    }
-    let sources = &parsed.sources;
-    let kotlin: Vec<&PathBuf> = sources
-        .iter()
-        .filter(|source| source.extension().and_then(|ext| ext.to_str()) == Some("kt"))
-        .collect();
-    if kotlin.is_empty() {
-        return Err("no Kotlin source file".to_owned());
-    }
-    let mut java = Vec::new();
-    for path in sources
-        .iter()
-        .filter(|path| path.extension().and_then(|ext| ext.to_str()) == Some("java"))
-    {
-        let text = fs::read_to_string(path)
-            .map_err(|error| format!("cannot read {}: {error}", path.display()))?;
-        let classes = kt_java::parse_declarations(&text)
-            .map_err(|error| format!("{}: {error}", path.display()))?;
-        java.extend(classes);
-    }
-
-    let mut compiled = Vec::new();
-    for source in &kotlin {
-        let text = fs::read_to_string(source)
-            .map_err(|error| format!("cannot read {}: {error}", source.display()))?;
-        let file =
-            kt_syntax::parse(&text).map_err(|error| format!("{}: {error}", source.display()))?;
-        let name = source
-            .file_name()
-            .and_then(|name| name.to_str())
-            .ok_or_else(|| format!("{}: file name is not UTF-8", source.display()))?
-            .to_owned();
-        let lines = u32::try_from(text.matches('\n').count() + 1).expect("source too long");
-        compiled.push(kt_codegen::SourceFile { name, file, lines });
-    }
-    let options = kt_codegen::Options {
-        module_name: parsed
-            .module_name
-            .clone()
-            .unwrap_or_else(|| "main".to_owned()),
-    };
-    let mut libraries = Vec::new();
-    if let Some(path) = stdlib_path() {
-        libraries.push(kt_library::Library::open(&path)?);
-    }
-    for jar in &parsed.classpath {
-        libraries.push(kt_library::Library::open(jar)?);
-    }
-    let jdk = jdk_home()
-        .map(|home| kt_library::Jdk::open(&home))
-        .transpose()?;
-    let outputs = kt_codegen::compile(&compiled, &options, &libraries, jdk.as_ref(), &java)
-        .map_err(|error| error.to_string())?;
-
-    for output in outputs {
-        let path = destination.join(&output.path);
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)
-                .map_err(|error| format!("cannot create {}: {error}", parent.display()))?;
-        }
-        fs::write(&path, &output.bytes)
-            .map_err(|error| format!("cannot write {}: {error}", path.display()))?;
-    }
-    Ok(())
+    compile(&parsed, &destination)
 }

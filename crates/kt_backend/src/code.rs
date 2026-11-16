@@ -519,6 +519,10 @@ fn expression_value<'a>(
                 && class.internal_name() == "kotlin/Int"
                 && let Some(opcode) = int_operator(&function.name)
             {
+                if let Some(value) = constant_int(expr) {
+                    code.push_int(value);
+                    return Ok("I".to_owned());
+                }
                 return int_operation(code, facades, receiver, args, opcode);
             }
             if let (Some(Expr::GetLocal { id, .. }), "invoke") =
@@ -890,6 +894,40 @@ fn constant<'a>(code: &mut Code<'a>, value: &kt_front::fir::Constant) -> Result<
 fn is_println<'a>(function: &FunctionSymbol<'a>) -> bool {
     function.name == "println"
         && matches!(&function.owner, Owner::Package { package, .. } if package == "kotlin.io")
+}
+
+/// The value of an `Int` expression made of literals, which kotlinc folds at compile time. The
+/// arithmetic wraps as the JVM's does, and a division by zero is left to run.
+fn constant_int(expr: &Expr<'_>) -> Option<i32> {
+    match expr {
+        Expr::Const {
+            value: kt_front::fir::Constant::Int(number),
+            ..
+        } => Some(*number),
+        Expr::Call {
+            function,
+            dispatch: Some(left),
+            extension: None,
+            args,
+            safe: false,
+            ..
+        } if matches!(&function.owner, Owner::Class(class) if class.internal_name() == "kotlin/Int") =>
+        {
+            let [Argument::Value(right)] = args.as_slice() else {
+                return None;
+            };
+            let (left, right) = (constant_int(left)?, constant_int(right)?);
+            match function.name.as_str() {
+                "plus" => Some(left.wrapping_add(right)),
+                "minus" => Some(left.wrapping_sub(right)),
+                "times" => Some(left.wrapping_mul(right)),
+                "div" if right != 0 => Some(left.wrapping_div(right)),
+                "rem" if right != 0 => Some(left.wrapping_rem(right)),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
 }
 
 fn int_operator(name: &str) -> Option<i32> {

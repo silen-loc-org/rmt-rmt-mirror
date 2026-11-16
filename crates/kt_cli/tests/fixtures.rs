@@ -8,7 +8,7 @@ use std::process::{Command, ExitStatus};
 fn fixtures_match_kotlinc_output_byte_for_byte() {
     for fixture in fixture_dirs() {
         let name = fixture_name(&fixture);
-        let output = compile(&fixture, &[]);
+        let output = compile(&fixture, "bytes");
         assert!(output.1.success(), "{name}: rmt exited with {}", output.1);
         for file in files_under(&fixture.join("expected")) {
             let relative = file.strip_prefix(fixture.join("expected")).unwrap();
@@ -26,25 +26,22 @@ fn fixtures_match_kotlinc_output_byte_for_byte() {
     }
 }
 
-/// Compiles every fixture with the new back end (`-Xrmt-new-backend`) and counts the fixtures whose
-/// class files are byte-identical to kotlinc's. The `.kotlin_module` files are not compared: the
-/// new back end does not write them yet (step 15g5). The count is printed; `hello` must match.
+/// Counts the fixtures whose every output file (class files and the module file) is byte-identical
+/// to kotlinc's. The count is printed; `hello` must match.
 #[test]
-fn new_backend_fixture_count() {
+fn fixture_count() {
     let mut identical = Vec::new();
     let mut total = 0;
     for fixture in fixture_dirs() {
         total += 1;
         let name = fixture_name(&fixture);
-        let (output, status) = compile(&fixture, &["-Xrmt-new-backend"]);
+        let (output, status) = compile(&fixture, "count");
         if !status.success() {
             continue;
         }
-        let classes = files_under(&fixture.join("expected"))
-            .into_iter()
-            .filter(|file| file.extension().is_some_and(|ext| ext == "class"));
-        let same = classes.clone().count() > 0
-            && classes.into_iter().all(|file| {
+        let expected = files_under(&fixture.join("expected"));
+        let same = !expected.is_empty()
+            && expected.into_iter().all(|file| {
                 let relative = file.strip_prefix(fixture.join("expected")).unwrap();
                 fs::read(output.join(relative))
                     .is_ok_and(|actual| actual == fs::read(file).unwrap())
@@ -53,10 +50,7 @@ fn new_backend_fixture_count() {
             identical.push(name);
         }
     }
-    println!(
-        "new backend fixtures {}/{total}: {identical:?}",
-        identical.len()
-    );
+    println!("fixtures {}/{total}: {identical:?}", identical.len());
     assert!(
         identical.iter().any(|name| name == "hello"),
         "hello must be byte-identical"
@@ -65,11 +59,9 @@ fn new_backend_fixture_count() {
 
 /// Runs `rmt` on a fixture's sources with the fixture's module name and classpath, writing to a
 /// directory under the test's temporary directory. Returns that directory and the exit status.
-fn compile(fixture: &Path, extra: &[&str]) -> (PathBuf, ExitStatus) {
+fn compile(fixture: &Path, tag: &str) -> (PathBuf, ExitStatus) {
     let name = fixture_name(fixture);
-    let output = Path::new(env!("CARGO_TARGET_TMPDIR"))
-        .join(&name)
-        .join(extra.join("_"));
+    let output = Path::new(env!("CARGO_TARGET_TMPDIR")).join(&name).join(tag);
     let _ = fs::remove_dir_all(&output);
 
     let mut command = Command::new(env!("CARGO_BIN_EXE_rmt"));
@@ -95,7 +87,6 @@ fn compile(fixture: &Path, extra: &[&str]) -> (PathBuf, ExitStatus) {
             .arg(std::env::join_paths(entries).expect("classpath entries have no separators"));
     }
     let status = command
-        .args(extra)
         .arg("-d")
         .arg(&output)
         .status()
