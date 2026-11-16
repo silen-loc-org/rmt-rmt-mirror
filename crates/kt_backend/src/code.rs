@@ -267,6 +267,7 @@ pub fn is_nullable(ty: &Type) -> bool {
 /// The JVM descriptor of a value type, as far as the back end lowers types so far.
 pub fn descriptor(ty: &Type) -> Result<String, String> {
     match ty {
+        Type::Flexible(lower, _) => descriptor(lower),
         Type::Class { id, .. } => Ok(match id.internal_name().as_str() {
             "kotlin/Unit" | "kotlin/Nothing" => "V".to_owned(),
             "kotlin/Int" => "I".to_owned(),
@@ -342,6 +343,11 @@ pub fn expression(code: &mut Code, facades: &[String], expr: &Expr<'_>) -> Resul
             }
             if let (None, Origin::Source { file }) = (dispatch, &function.origin) {
                 return call_source_function(code, facades, function, *file, args);
+            }
+            if let (None, Origin::Java, Owner::Class(class)) =
+                (dispatch, &function.origin, &function.owner)
+            {
+                return call_static(code, facades, function, &class.internal_name(), args);
             }
             Err(format!(
                 "unsupported call of `{}` at line {}",
@@ -529,6 +535,39 @@ fn int_operation(
     Ok("I".to_owned())
 }
 
+/// A static method of a Java class: the class is named by its internal name, and the descriptor
+/// comes from the parameter and return types.
+fn call_static(
+    code: &mut Code,
+    facades: &[String],
+    function: &FunctionSymbol<'_>,
+    owner: &str,
+    args: &[Argument<'_>],
+) -> Result<String, String> {
+    for argument in args {
+        let Argument::Value(value) = argument else {
+            return Err(format!(
+                "{}: only plain arguments are lowered yet",
+                function.name
+            ));
+        };
+        expression(code, facades, value)?;
+    }
+    let descriptor = function_descriptor(function)?;
+    code.insn(Insn::Method(
+        op::INVOKESTATIC,
+        owner.to_owned(),
+        function.name.clone(),
+        descriptor.clone(),
+        false,
+    ));
+    Ok(descriptor[descriptor
+        .rfind(')')
+        .expect("a descriptor has a closing parenthesis")
+        + 1..]
+        .to_owned())
+}
+
 fn call_source_function(
     code: &mut Code,
     facades: &[String],
@@ -600,7 +639,7 @@ fn println(
     }
     let saved = code.save_slots();
     let pushed = expression(code, facades, value)?;
-    if pushed == "I" || (is_control_flow(value) && width_one(&pushed)) {
+    if is_primitive_int(&pushed) || (is_control_flow(value) && width_one(&pushed)) {
         let temporary = code.temporary(&pushed);
         code.store(&pushed, temporary);
         if is_control_flow(value) {
@@ -981,6 +1020,17 @@ fn jump(
                 label,
             ));
             Ok(())
+        }
+        Expr::Call {
+            function,
+            dispatch: Some(operand),
+            args,
+            ..
+        } if args.is_empty()
+            && function.name == "not"
+            && matches!(&function.owner, Owner::Class(class) if class.internal_name() == "kotlin/Boolean") =>
+        {
+            jump(code, facades, operand, label, !when_true)
         }
         Expr::And { left, right, .. } if !when_true => {
             jump(code, facades, left, label, false)?;
