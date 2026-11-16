@@ -597,6 +597,11 @@ pub fn expand<'a>(
         next_parameter += Kind::width(descriptor);
     }
     let mut lambda_slots: HashMap<u32, Rc<Lambda<'a>>> = HashMap::new();
+    let unit_expansion = passed.iter().any(|parameter| match parameter {
+        Passed::Lambda(lambda) => lambda::function_types(&lambda.ty)
+            .is_ok_and(|(_, ret)| matches!(&ret, Type::Class { id, .. } if id.internal_name() == "kotlin/Unit")),
+        Passed::Value(_) => false,
+    });
     for (index, parameter) in passed.iter().enumerate() {
         if let Passed::Lambda(lambda) = parameter {
             lambda_slots.insert(slot_of[index], Rc::clone(lambda));
@@ -762,8 +767,9 @@ pub fn expand<'a>(
         match insn {
             Insn::Op(opcode) if (op::IRETURN..=op::RETURN).contains(opcode) => {
                 if index == last_real {
-                    // A return of the lambda's value, right after its call, ends with a `nop`.
-                    if *opcode == op::ARETURN {
+                    // A value returned after a call that yields a value ends with a `nop`; a `Unit`
+                    // lambda's expansion does not.
+                    if *opcode == op::ARETURN && !unit_expansion {
                         code.op(op::NOP);
                     }
                     // The return of the expansion is on the call's line.
@@ -992,8 +998,8 @@ fn inline_lambda<'a>(
         .iter()
         .map(code::descriptor)
         .collect::<Result<Vec<_>, _>>()?;
-    if descriptors.iter().any(|d| !d.starts_with('L')) {
-        return Err("a primitive parameter of an inlined lambda is not lowered yet".to_owned());
+    if descriptors.iter().any(|d| !d.starts_with('L')) && lambda.receiver.is_some() {
+        return Err("a primitive receiver of an inlined lambda is not lowered yet".to_owned());
     }
     let result = code::descriptor(&return_type)?;
     let unit = result == "V"
@@ -1019,6 +1025,12 @@ fn inline_lambda<'a>(
     if alias.is_none() {
         // The values are on the stack in order, so the last parameter is the top of the stack.
         for (index, descriptor) in descriptors.iter().enumerate().rev() {
+            // A primitive parameter arrives boxed, and is unboxed into its slot.
+            if !descriptor.starts_with('L') {
+                crate::lambda::unbox_result(code, descriptor)?;
+                code.store(descriptor, parameter_slots[index]);
+                continue;
+            }
             let known = descriptors.len() == 1 && source == Some(descriptor.as_str());
             if descriptor != OBJECT && !known {
                 code.insn(Insn::Type(
@@ -1073,7 +1085,8 @@ fn inline_lambda<'a>(
         // A `Unit` lambda's value is dropped. The library pops the `Unit` that its call returns,
         // and otherwise the `Unit` object is pushed.
         match pushed.as_str() {
-            "V" => {}
+            // A `Unit` body that ends with a call leaves a `nop` before the expansion's value.
+            "V" => code.op(op::NOP),
             "J" | "D" => code.op(op::POP2),
             _ => code.op(op::POP),
         }

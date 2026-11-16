@@ -25,6 +25,58 @@ pub fn is_function_type(ty: &Type) -> bool {
         && id.relative.strip_prefix("Function").is_some_and(|rest| rest.parse::<u32>().is_ok()))
 }
 
+/// A call of `invoke` on a class that implements `FunctionN`: `invokeinterface FunctionN.invoke`
+/// with boxed arguments, and the `Object` result cast to the call's type (a `Unit` result is
+/// dropped).
+fn invoke_implementor<'a>(
+    code: &mut Code<'a>,
+    facades: &Module<'a>,
+    receiver: &Expr<'a>,
+    function: &FunctionSymbol<'a>,
+    args: &[Argument<'a>],
+    result: &Type,
+) -> Result<String, String> {
+    let receiver_descriptor = expression(code, facades, receiver)?;
+    if !receiver_descriptor.starts_with('L') {
+        return Err(format!(
+            "{}: a function value must be a reference",
+            function.name
+        ));
+    }
+    let interface = format!("kotlin/jvm/functions/Function{}", args.len());
+    for argument in args {
+        let Argument::Value(value) = argument else {
+            return Err(format!(
+                "{}: only plain arguments are lowered yet",
+                function.name
+            ));
+        };
+        let pushed = expression(code, facades, value)?;
+        box_value(code, &pushed);
+    }
+    code.insn(Insn::Method(
+        op::INVOKEINTERFACE,
+        interface,
+        "invoke".to_owned(),
+        format!("({})Ljava/lang/Object;", OBJECT.repeat(args.len())),
+        true,
+    ));
+    let wanted = match result {
+        Type::Class { id, .. } if id.internal_name() == "kotlin/Unit" => {
+            code.op(op::POP);
+            return Ok("V".to_owned());
+        }
+        other => code::descriptor(other)?,
+    };
+    if wanted != OBJECT {
+        code.insn(Insn::Type(
+            op::CHECKCAST,
+            wanted[1..wanted.len() - 1].to_owned(),
+        ));
+    }
+    unbox_result(code, &wanted)
+}
+
 /// The parameter types and the return type of a function type.
 pub fn function_types(ty: &Type) -> Result<(Vec<Type>, Type), String> {
     let Type::Class { args, .. } = ty else {
@@ -289,6 +341,32 @@ pub fn lambda<'a>(
         body.parameter(*id, &descriptor, start);
         parameter_descriptors.push(descriptor);
     }
+    // A non-null reference parameter is checked on entry, as a parameter of a function is.
+    for (id, ty) in lambda.parameters.iter().zip(&params) {
+        let Some((slot, descriptor)) = body.slots.get(id).cloned() else {
+            continue;
+        };
+        if descriptor.starts_with('L')
+            && matches!(
+                ty,
+                Type::Class {
+                    nullable: false,
+                    ..
+                }
+            )
+        {
+            let name = body.names.get(id).cloned().unwrap_or_default();
+            body.insn(Insn::Var(op::ALOAD, i32::from(slot)));
+            body.insn(Insn::Ldc(Constant::String(name)));
+            body.insn(Insn::Method(
+                op::INVOKESTATIC,
+                "kotlin/jvm/internal/Intrinsics".to_owned(),
+                "checkNotNullParameter".to_owned(),
+                "(Ljava/lang/Object;Ljava/lang/String;)V".to_owned(),
+                false,
+            ));
+        }
+    }
     let return_descriptor = lambda_return(&ret)?;
     lower_body(
         &mut body,
@@ -376,8 +454,14 @@ pub fn invoke<'a>(
     receiver: &Expr<'a>,
     function: &FunctionSymbol<'a>,
     args: &[Argument<'a>],
+    result: &Type,
 ) -> Result<String, String> {
     let receiver_type = receiver.ty();
+    if !is_function_type(&receiver_type) {
+        // A class that implements a function type (`class Mode : (In) -> Out`) is called through
+        // the `FunctionN` interface it implements, and its result is cast to the call's type.
+        return invoke_implementor(code, facades, receiver, function, args, result);
+    }
     let (params, ret) = function_types(&receiver_type)?;
     if params.len() != args.len() {
         return Err(format!(

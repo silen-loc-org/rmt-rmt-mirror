@@ -212,11 +212,24 @@ pub fn member_properties<'a>(
         let Some(class) = session.class(&id)? else {
             continue;
         };
-        if let Some(property) = class
+        // A Java field that this code cannot reach (private, or protected with an accessor) is not
+        // the property: the accessor is.
+        let accessor = if class
             .properties
             .iter()
-            .find(|p| p.name == name && !p.is_static)
+            .any(|p| p.name == name && p.java_field)
         {
+            java_accessor(session, ty, name)?.is_some()
+        } else {
+            false
+        };
+        if let Some(property) = class.properties.iter().find(|p| {
+            p.name == name
+                && !p.is_static
+                && !(p.java_field
+                    && (p.visibility == crate::symbols::Visibility::Private
+                        || (accessor && p.visibility == crate::symbols::Visibility::Protected)))
+        }) {
             found.push(Member {
                 symbol: Rc::clone(property),
                 substitution: map.clone(),

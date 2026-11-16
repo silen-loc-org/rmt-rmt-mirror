@@ -329,7 +329,7 @@ const NULLABLE: &str = "Lorg/jetbrains/annotations/Nullable;";
 /// The annotation that kotlinc puts on a reference: `NotNull`, or `Nullable` when it admits `null`.
 pub fn nullability(ty: &kt_front::types::Type) -> Option<&'static str> {
     if matches!(ty, kt_front::types::Type::Param { .. })
-        || !code::descriptor(ty).is_ok_and(|d| d.starts_with('L'))
+        || !code::descriptor(ty).is_ok_and(|d| d.starts_with('L') || d.starts_with('['))
     {
         return None;
     }
@@ -799,17 +799,17 @@ fn generic_signature<'a>(
     }
     text.push('(');
     if let Some(receiver) = &symbol.receiver {
-        text.push_str(&generic_type(symbol, names, receiver)?);
+        text.push_str(&generic_type(symbol, names, receiver, true)?);
     }
     for value in &symbol.params {
         text.push_str(&if value.vararg_element.is_some() {
             code::parameter_descriptor(value)?
         } else {
-            generic_type(symbol, names, &value.ty)?
+            generic_type(symbol, names, &value.ty, true)?
         });
     }
     text.push(')');
-    text.push_str(&generic_type(symbol, names, &symbol.return_type)?);
+    text.push_str(&generic_type(symbol, names, &symbol.return_type, false)?);
     Ok(Some(text))
 }
 
@@ -818,9 +818,11 @@ fn generic_type<'a>(
     symbol: &FunctionSymbol<'a>,
     names: &[String],
     ty: &kt_front::types::Type,
+    parameter: bool,
 ) -> Result<String, String> {
     match type_parameter_name(symbol, names, ty) {
         Some(name) => Ok(format!("T{name};")),
+        None if parameter => code::parameter_generic_descriptor(ty),
         None => code::generic_descriptor(ty),
     }
 }

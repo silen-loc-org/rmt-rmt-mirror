@@ -244,11 +244,12 @@ pub fn class<'a>(
     }
 
     let mut signatures = Vec::new();
+    let mut lambdas = Vec::new();
     for function in &checked.functions {
         let (method, produced, signature) =
             lower_function(function, facades, Some(&name), &Fields::default())?;
         methods.push(method);
-        methods.extend(produced);
+        lambdas.extend(produced);
         methods.extend(crate::facade::default_method(
             function,
             facades,
@@ -257,6 +258,7 @@ pub fn class<'a>(
         methods.extend(crate::facade::overload_methods(function, &name)?);
         signatures.push(signature);
     }
+    methods.extend(lambdas);
     if symbol.is_data {
         methods.extend(data::members(&name, &symbol.properties)?);
         signatures.extend(data::metadata(&name, &symbol.properties)?);
@@ -660,16 +662,18 @@ fn interface_class<'a>(
     }
     let mut methods = Vec::new();
     let mut signatures = Vec::new();
+    let mut lambdas = Vec::new();
     for function in &checked.functions {
         let (method, produced, signature) =
             lower_function(function, facades, Some(&name), &Fields::default())?;
         methods.push(method);
-        methods.extend(produced);
+        lambdas.extend(produced);
         methods.extend(crate::facade::interface_default_method(
             &name, function, facades,
         )?);
         signatures.push(signature);
     }
+    methods.extend(lambdas);
     // Each default method is called through the interface by a bridge, which `$DefaultImpls` calls.
     for function in checked
         .functions
@@ -1269,11 +1273,12 @@ fn companion_class<'a>(
         true,
     )?];
     let mut signatures = Vec::new();
+    let mut lambdas = Vec::new();
     for function in &checked.functions {
         let (method, produced, signature) =
             lower_function(function, facades, Some(&name), &Fields::default())?;
         methods.push(method);
-        methods.extend(produced);
+        lambdas.extend(produced);
         methods.extend(crate::facade::default_method(
             function,
             facades,
@@ -1281,6 +1286,7 @@ fn companion_class<'a>(
         )?);
         signatures.push(signature);
     }
+    methods.extend(lambdas);
     methods.push(sealed_marker_constructor(&name));
     // The metadata names a nested class with a dot, such as `Counter.Companion`.
     let (d1, d2) = encode_class(
@@ -1644,13 +1650,15 @@ fn anonymous_class<'a>(
     }
     let mut methods = vec![anonymous_constructor(&name, checked.line, &captured_values)];
     let mut signatures = Vec::new();
+    let mut lambdas = Vec::new();
     for function in &checked.functions {
         let (method, produced, signature) =
             lower_function(function, facades, Some(&name), &fields)?;
         methods.push(method);
-        methods.extend(produced);
+        lambdas.extend(produced);
         signatures.push(signature);
     }
+    methods.extend(lambdas);
     for interface in &interfaces {
         for (method, descriptor) in facades.interface_defaults(interface) {
             let own = checked.functions.iter().any(|function| {

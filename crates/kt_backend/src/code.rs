@@ -508,7 +508,22 @@ pub fn descriptor(ty: &Type) -> Result<String, String> {
         // A type parameter is erased to `Object` (its bound is `Any?` unless declared otherwise).
         Type::Param { .. } => Ok(OBJECT_DESCRIPTOR.to_owned()),
         Type::Flexible(lower, _) => descriptor(lower),
+        Type::Class { id, args, .. } if id.internal_name() == "kotlin/Array" => Ok(format!(
+            "[{}",
+            match args.first() {
+                Some(TypeArg::Type(Variance::Invariant, element)) => descriptor(element)?,
+                _ => OBJECT_DESCRIPTOR.to_owned(),
+            }
+        )),
         Type::Class { id, nullable, .. } => Ok(match id.internal_name().as_str() {
+            "kotlin/ByteArray" => "[B".to_owned(),
+            "kotlin/ShortArray" => "[S".to_owned(),
+            "kotlin/IntArray" => "[I".to_owned(),
+            "kotlin/LongArray" => "[J".to_owned(),
+            "kotlin/CharArray" => "[C".to_owned(),
+            "kotlin/BooleanArray" => "[Z".to_owned(),
+            "kotlin/FloatArray" => "[F".to_owned(),
+            "kotlin/DoubleArray" => "[D".to_owned(),
             "kotlin/Int" if *nullable => "Ljava/lang/Integer;".to_owned(),
             "kotlin/Boolean" if *nullable => "Ljava/lang/Boolean;".to_owned(),
             "kotlin/Char" if *nullable => "Ljava/lang/Character;".to_owned(),
@@ -654,7 +669,7 @@ fn expression_value<'a>(
                 && matches!(&function.owner, Owner::Class(class) if class.package == "kotlin"
                     && class.relative.starts_with("Function"))
             {
-                return crate::lambda::invoke(code, facades, receiver, function, args);
+                return crate::lambda::invoke(code, facades, receiver, function, args, &expr.ty());
             }
             if dispatch.is_none() && function.flags.inline && facades.inline(function).is_some() {
                 return crate::inline::expand(code, facades, function, args, *line);
@@ -750,11 +765,54 @@ fn expression_value<'a>(
         } => {
             let pushed = expression(code, facades, operand)?;
             let wanted = descriptor(target)?;
+            if pushed == wanted {
+                return Ok(wanted);
+            }
+            if !wanted.starts_with('L') {
+                // A boxed value that is known to be non-null is unboxed to its primitive.
+                return crate::lambda::unbox_result(code, &wanted);
+            }
+            code.insn(Insn::Type(op::CHECKCAST, class_internal_name(target)?));
+            Ok(wanted)
+        }
+        Expr::TypeOp {
+            operator: kt_front::fir::TypeOperator::As,
+            operand,
+            target,
+            ..
+        } => {
+            // `x as T` checks a non-null `T` with `Intrinsics.checkNotNull`, then casts.
+            let pushed = expression(code, facades, operand)?;
+            let wanted = descriptor(target)?;
+            if !wanted.starts_with('L') {
+                return Err("a cast to a primitive type is not lowered yet".to_owned());
+            }
+            if !is_nullable(target) {
+                code.op(op::DUP);
+                code.insn(Insn::Ldc(Constant::String(format!(
+                    "null cannot be cast to non-null type {}",
+                    kotlin_name(target)?
+                ))));
+                code.insn(Insn::Method(
+                    op::INVOKESTATIC,
+                    "kotlin/jvm/internal/Intrinsics".to_owned(),
+                    "checkNotNull".to_owned(),
+                    "(Ljava/lang/Object;Ljava/lang/String;)V".to_owned(),
+                    false,
+                ));
+            }
             if pushed != wanted {
                 code.insn(Insn::Type(op::CHECKCAST, class_internal_name(target)?));
             }
             Ok(wanted)
         }
+        Expr::If {
+            condition,
+            then,
+            otherwise: Some(otherwise),
+            ty,
+            ..
+        } => if_value(code, facades, condition, then, otherwise, &descriptor(ty)?),
         Expr::Lambda(lambda) => crate::lambda::lambda(code, facades, lambda),
         Expr::Comparison { .. } | Expr::Equality { .. } => condition_value(code, facades, expr),
         Expr::Call {
@@ -795,6 +853,16 @@ fn expression_value<'a>(
                 function.name
             )),
         },
+        Expr::Call {
+            function,
+            dispatch: Some(dispatch),
+            extension: Some(extension),
+            args,
+            safe: false,
+            ..
+        } if matches!(function.owner, Owner::Class(_)) => {
+            call_member_extension(code, facades, dispatch, extension, function, args)
+        }
         Expr::Call { safe: true, .. } => safe_call(code, facades, expr),
         Expr::Block { statements, .. } => {
             // A block's value is its last statement, which is an expression.
@@ -852,7 +920,8 @@ fn expression_value<'a>(
             code.op(op::DUP);
             code.insn(Insn::Jump(op::IFNONNULL, end));
             code.op(op::POP);
-            if expression(code, facades, right)? != descriptor {
+            let right_descriptor = expression(code, facades, right)?;
+            if right_descriptor != descriptor && !right_descriptor.starts_with('L') {
                 return Err("the sides of an elvis have different types".to_owned());
             }
             code.mark(end);
@@ -931,6 +1000,15 @@ fn expression_value<'a>(
         Expr::GetProperty {
             property, dispatch, ..
         } => get_property(code, facades, property, dispatch.as_deref()),
+        Expr::SetProperty {
+            property,
+            dispatch,
+            value,
+            ..
+        } => {
+            set_property(code, facades, property, dispatch.as_deref(), value)?;
+            Ok("V".to_owned())
+        }
         Expr::When {
             subject,
             branches,
@@ -1212,6 +1290,113 @@ fn package_property<'a>(
     Ok(descriptor)
 }
 
+/// An assignment to a Java property: the receiver, then the value, and the setter is called. A
+/// Kotlin property is not assigned yet.
+fn set_property<'a>(
+    code: &mut Code<'a>,
+    facades: &Module<'a>,
+    property: &kt_front::fir::PropertyTarget<'a>,
+    dispatch: Option<&Expr<'a>>,
+    value: &Expr<'a>,
+) -> Result<(), String> {
+    let kt_front::fir::PropertyTarget::JavaAccessor {
+        setter: Some(setter),
+        ..
+    } = property
+    else {
+        return set_java_property(code, facades, property, dispatch, value);
+    };
+    let Owner::Class(class) = &setter.owner else {
+        return Err(format!(
+            "the setter {} of a package is not lowered yet",
+            setter.name
+        ));
+    };
+    let receiver =
+        dispatch.ok_or_else(|| format!("the setter {} needs a receiver", setter.name))?;
+    expression(code, facades, receiver)?;
+    let parameter = setter
+        .params
+        .first()
+        .ok_or_else(|| format!("the setter {} has no parameter", setter.name))?;
+    let pushed = expression(code, facades, value)?;
+    checkcast_parameter(code, value, &pushed, &parameter.ty)?;
+    let owner = receiver_class(receiver).unwrap_or_else(|| class.clone());
+    let interface = owner_is_interface(facades, &owner);
+    code.insn(Insn::Method(
+        if interface {
+            op::INVOKEINTERFACE
+        } else {
+            op::INVOKEVIRTUAL
+        },
+        jvm_name(&owner.internal_name()),
+        setter.name.clone(),
+        function_descriptor(setter)?,
+        interface,
+    ));
+    Ok(())
+}
+
+/// An assignment to a Java property that has a setter `setX`, called on the receiver's class.
+fn set_java_property<'a>(
+    code: &mut Code<'a>,
+    facades: &Module<'a>,
+    property: &kt_front::fir::PropertyTarget<'a>,
+    dispatch: Option<&Expr<'a>>,
+    value: &Expr<'a>,
+) -> Result<(), String> {
+    let kt_front::fir::PropertyTarget::Property(symbol) = property else {
+        return Err("assigning a property of this kind is not lowered yet".to_owned());
+    };
+    let Owner::Class(class) = &symbol.owner else {
+        return Err(format!(
+            "assigning property {} of a package is not lowered yet",
+            symbol.name
+        ));
+    };
+    if symbol.origin != Origin::Java || symbol.java_field {
+        return Err(format!(
+            "assigning property {} is not lowered yet ({:?} java_field={})",
+            symbol.name, symbol.origin, symbol.java_field
+        ));
+    }
+    let receiver =
+        dispatch.ok_or_else(|| format!("the property {} needs a receiver", symbol.name))?;
+    expression(code, facades, receiver)?;
+    let descriptor = descriptor(&symbol.ty)?;
+    let pushed = expression(code, facades, value)?;
+    if pushed != descriptor && !(pushed.starts_with('L') && descriptor.starts_with('L')) {
+        return Err(format!(
+            "the value of property {} does not have its type",
+            symbol.name
+        ));
+    }
+    let named = receiver_class(receiver).unwrap_or_else(|| class.clone());
+    let interface = owner_is_interface(facades, &named);
+    let setter = format!("set{}", symbol.name[..1].to_uppercase() + &symbol.name[1..]);
+    code.insn(Insn::Method(
+        if interface {
+            op::INVOKEINTERFACE
+        } else {
+            op::INVOKEVIRTUAL
+        },
+        jvm_name(&named.internal_name()),
+        setter,
+        format!("({descriptor})V"),
+        interface,
+    ));
+    Ok(())
+}
+
+/// The class of a receiver's static type, which kotlinc names in a call even for a member that the
+/// class inherits.
+fn receiver_class(receiver: &Expr<'_>) -> Option<ClassId> {
+    match receiver.ty() {
+        Type::Class { id, .. } => Some(id),
+        _ => None,
+    }
+}
+
 fn get_property<'a>(
     code: &mut Code<'a>,
     facades: &Module<'a>,
@@ -1233,14 +1418,15 @@ fn get_property<'a>(
             dispatch.ok_or_else(|| format!("the getter {} needs a receiver", getter.name))?;
         expression(code, facades, receiver)?;
         let descriptor = function_descriptor(getter)?;
-        let interface = owner_is_interface(facades, class);
+        let owner = receiver_class(receiver).unwrap_or_else(|| class.clone());
+        let interface = owner_is_interface(facades, &owner);
         code.insn(Insn::Method(
             if interface {
                 op::INVOKEINTERFACE
             } else {
                 op::INVOKEVIRTUAL
             },
-            jvm_name(&class.internal_name()),
+            jvm_name(&owner.internal_name()),
             getter.name.clone(),
             descriptor.clone(),
             interface,
@@ -1289,14 +1475,15 @@ fn get_property<'a>(
         }
         expression(code, facades, receiver)?;
         // A built-in class that is a Java class (`String.length`) has the Java method under the
-        // property's own name; a Kotlin property has its getter.
-        let java_name = jvm_name(&owner);
-        let (owner, name) = if java_name != owner {
+        // property's own name; a Kotlin property has its getter. The receiver's class names it.
+        let named = receiver_class(receiver).unwrap_or_else(|| class.clone());
+        let java_name = jvm_name(&named.internal_name());
+        let (owner, name) = if java_name != named.internal_name() {
             (java_name, symbol.name.clone())
         } else {
-            (owner, getter_name(&symbol.name))
+            (named.internal_name(), getter_name(&symbol.name))
         };
-        let interface = owner_is_interface(facades, class);
+        let interface = owner_is_interface(facades, &named);
         code.insn(Insn::Method(
             if interface {
                 op::INVOKEINTERFACE
@@ -1644,6 +1831,62 @@ fn call_member<'a>(
         function.name.clone(),
         descriptor.clone(),
         opcode == op::INVOKEINTERFACE,
+    ));
+    Ok(descriptor[descriptor
+        .rfind(')')
+        .expect("a descriptor has a closing parenthesis")
+        + 1..]
+        .to_owned())
+}
+
+/// A member extension `dispatch.f(extension, args)`: the dispatch receiver, then the extension
+/// receiver, then the arguments. A private member is called with `invokespecial`, as kotlinc does.
+fn call_member_extension<'a>(
+    code: &mut Code<'a>,
+    facades: &Module<'a>,
+    dispatch: &Expr<'a>,
+    extension: &Expr<'a>,
+    function: &FunctionSymbol<'a>,
+    args: &[Argument<'a>],
+) -> Result<String, String> {
+    let Owner::Class(declaring) = &function.owner else {
+        return Err(format!(
+            "{}: a member of a class is expected",
+            function.name
+        ));
+    };
+    expression(code, facades, dispatch)?;
+    let receiver_type = function
+        .receiver
+        .as_ref()
+        .ok_or_else(|| format!("{}: an extension member has a receiver type", function.name))?;
+    let pushed = expression(code, facades, extension)?;
+    if pushed != descriptor(receiver_type)? {
+        checkcast_parameter(code, extension, &pushed, receiver_type)?;
+    }
+    let mask = arguments(code, facades, function, args)?;
+    no_defaults(mask, &function.name)?;
+    let descriptor = function_descriptor(function)?;
+    let private = function.visibility == kt_front::symbols::Visibility::Private;
+    let owner = if private {
+        declaring.clone()
+    } else {
+        receiver_class(dispatch).unwrap_or_else(|| declaring.clone())
+    };
+    let interface = !private && owner_is_interface(facades, &owner);
+    let opcode = if private {
+        op::INVOKESPECIAL
+    } else if interface {
+        op::INVOKEINTERFACE
+    } else {
+        op::INVOKEVIRTUAL
+    };
+    code.insn(Insn::Method(
+        opcode,
+        jvm_name(&owner.internal_name()),
+        function.name.clone(),
+        descriptor.clone(),
+        interface,
     ));
     Ok(descriptor[descriptor
         .rfind(')')
@@ -2143,6 +2386,71 @@ fn when_branch<'a>(
     }
 }
 
+/// A `when` without a subject: each branch's conditions are Boolean, and jump to its body when one
+/// holds. The conditions of a branch are tested in order, the last one jumping to the next branch.
+fn conditional_when<'a>(
+    code: &mut Code<'a>,
+    facades: &Module<'a>,
+    branches: &[kt_front::fir::WhenBranch<'a>],
+    result: Option<&str>,
+    exhaustive: bool,
+    line: u32,
+) -> Result<(), String> {
+    let end = code.new_label();
+    code.line(line);
+    code.op(op::NOP);
+    let else_index = branches
+        .iter()
+        .position(|branch| branch.conditions.is_empty());
+    let last_check = branches
+        .iter()
+        .rposition(|branch| !branch.conditions.is_empty());
+    for (index, branch) in branches.iter().enumerate() {
+        let Some((last, init)) = branch.conditions.split_last() else {
+            continue;
+        };
+        let body = code.new_label();
+        let next = code.new_label();
+        code.line(branch.line);
+        for condition in init {
+            jump(code, facades, condition, body, true)?;
+        }
+        jump(code, facades, last, next, false)?;
+        code.mark(body);
+        when_branch(code, facades, &branch.body, result)?;
+        let falls_into_end = else_index.is_none() && Some(index) == last_check && !exhaustive;
+        if !ends_with_return(&branch.body) && !falls_into_end {
+            code.insn(Insn::Jump(op::GOTO, end));
+        }
+        code.mark(next);
+    }
+    match else_index {
+        Some(index) => {
+            if !matches!(branches[index].body, Expr::Block { .. }) {
+                code.line(branches[index].line);
+            }
+            when_branch(code, facades, &branches[index].body, result)?;
+        }
+        None if exhaustive => {
+            const NO_WHEN_BRANCH: &str = "kotlin/NoWhenBranchMatchedException";
+            code.line(line);
+            code.insn(Insn::Type(op::NEW, NO_WHEN_BRANCH.to_owned()));
+            code.op(op::DUP);
+            code.insn(Insn::Method(
+                op::INVOKESPECIAL,
+                NO_WHEN_BRANCH.to_owned(),
+                "<init>".to_owned(),
+                "()V".to_owned(),
+                false,
+            ));
+            code.op(op::ATHROW);
+        }
+        None => {}
+    }
+    code.mark(end);
+    Ok(())
+}
+
 /// `when` over a subject. An `Int` subject is a switch (see `int_when`); a class subject is a
 /// chain of `instanceof` checks (see `instance_when`). Each branch leaves its value on the stack
 /// (with `result`) and jumps to the end, unless it returns or falls into the end.
@@ -2155,8 +2463,10 @@ fn when_expression<'a>(
     exhaustive: bool,
     line: u32,
 ) -> Result<String, String> {
-    let (temporary, value) =
-        subject.ok_or_else(|| "a when without subject is not lowered yet".to_owned())?;
+    let Some((temporary, value)) = subject else {
+        conditional_when(code, facades, branches, result, exhaustive, line)?;
+        return Ok(result.unwrap_or("V").to_owned());
+    };
     let saved = code.save_slots();
     let local = matches!(&**value, Expr::GetLocal { id, .. } if code.slots.contains_key(id));
     let (slot, descriptor) = match &**value {
@@ -2411,6 +2721,15 @@ fn instance_when<'a>(
 }
 
 /// The JVM internal name of a class type, such as `Shape` or `java/lang/String`.
+/// The name of a class type as the message of a failed cast writes it: its package and class names
+/// with dots, such as `java.net.HttpURLConnection`.
+fn kotlin_name(ty: &Type) -> Result<String, String> {
+    match ty {
+        Type::Class { id, .. } => Ok(format!("{}.{}", id.package, id.relative).replace('/', ".")),
+        other => Err(format!("a cast to {other:?} is not lowered yet")),
+    }
+}
+
 fn class_internal_name(ty: &Type) -> Result<String, String> {
     descriptor(ty)?
         .strip_prefix('L')
@@ -2465,6 +2784,42 @@ fn instance_check<'r, 'a>(
             "a when condition other than a constant, a type check or an object is not lowered yet"
                 .to_owned(),
         ),
+    }
+}
+
+/// `if (condition) then else otherwise` as a value: each branch leaves its value on the stack, and
+/// the `then` branch jumps to the end unless it does not complete (a `Nothing` branch).
+fn if_value<'a>(
+    code: &mut Code<'a>,
+    facades: &Module<'a>,
+    condition: &Expr<'a>,
+    then: &Expr<'a>,
+    otherwise: &Expr<'a>,
+    result: &str,
+) -> Result<String, String> {
+    let else_label = code.new_label();
+    jump(code, facades, condition, else_label, false)?;
+    code.line(then.line());
+    let pushed = expression(code, facades, then)?;
+    check_branch(&pushed, result)?;
+    let end = code.new_label();
+    if !is_nothing(&then.ty()) {
+        code.insn(Insn::Jump(op::GOTO, end));
+    }
+    code.mark(else_label);
+    code.line(otherwise.line());
+    let pushed = expression(code, facades, otherwise)?;
+    check_branch(&pushed, result)?;
+    code.mark(end);
+    Ok(result.to_owned())
+}
+
+/// The branches of an `if` or a `when` value have the same type, or both are references.
+fn check_branch(pushed: &str, result: &str) -> Result<(), String> {
+    if pushed == "V" || pushed == result || (pushed.starts_with('L') && result.starts_with('L')) {
+        Ok(())
+    } else {
+        Err("the branches of an if have different types".to_owned())
     }
 }
 
@@ -2615,6 +2970,14 @@ fn jump<'a>(
             left,
             right,
             ..
+        } if is_reference_operand(left) && is_reference_operand(right) => {
+            reference_equality(code, facades, *operator, left, right, label, when_true)
+        }
+        Expr::Equality {
+            operator,
+            left,
+            right,
+            ..
         } => {
             operands(code, facades, left, right)?;
             let equal = matches!(operator, Eq::Equals | Eq::Identity);
@@ -2674,6 +3037,81 @@ fn jump<'a>(
             Ok(())
         }
     }
+}
+
+/// Whether an operand of an equality is a reference: a class value, or the `null` constant.
+fn is_reference_operand(expr: &Expr<'_>) -> bool {
+    matches!(
+        expr,
+        Expr::Const {
+            value: kt_front::fir::Constant::Null,
+            ..
+        }
+    ) || matches!(descriptor(&expr.ty()), Ok(d) if d.starts_with('L'))
+}
+
+/// `left == right` or `left === right` of references. A comparison with `null` is a null test;
+/// `==` is `Intrinsics.areEqual`, and `===` compares the references.
+#[allow(clippy::too_many_arguments)]
+fn reference_equality<'a>(
+    code: &mut Code<'a>,
+    facades: &Module<'a>,
+    operator: kt_front::fir::EqualityOperator,
+    left: &Expr<'a>,
+    right: &Expr<'a>,
+    label: usize,
+    when_true: bool,
+) -> Result<(), String> {
+    use kt_front::fir::EqualityOperator as Eq;
+    let equal = matches!(operator, Eq::Equals | Eq::Identity);
+    let jump_when_equal = equal == when_true;
+    let is_null = |expr: &Expr<'_>| {
+        matches!(
+            expr,
+            Expr::Const {
+                value: kt_front::fir::Constant::Null,
+                ..
+            }
+        )
+    };
+    if is_null(right) || is_null(left) {
+        let value = if is_null(right) { left } else { right };
+        expression(code, facades, value)?;
+        code.insn(Insn::Jump(
+            if jump_when_equal {
+                op::IFNULL
+            } else {
+                op::IFNONNULL
+            },
+            label,
+        ));
+        return Ok(());
+    }
+    expression(code, facades, left)?;
+    expression(code, facades, right)?;
+    if matches!(operator, Eq::Identity | Eq::NotIdentity) {
+        code.insn(Insn::Jump(
+            if jump_when_equal {
+                op::IF_ACMPEQ
+            } else {
+                op::IF_ACMPNE
+            },
+            label,
+        ));
+        return Ok(());
+    }
+    code.insn(Insn::Method(
+        op::INVOKESTATIC,
+        "kotlin/jvm/internal/Intrinsics".to_owned(),
+        "areEqual".to_owned(),
+        "(Ljava/lang/Object;Ljava/lang/Object;)Z".to_owned(),
+        false,
+    ));
+    code.insn(Insn::Jump(
+        if jump_when_equal { op::IFNE } else { op::IFEQ },
+        label,
+    ));
+    Ok(())
 }
 
 fn is_int_zero<'a>(expr: &Expr<'a>) -> bool {
@@ -2974,9 +3412,27 @@ fn counted_loop<'a>(
 
 /// The generic form of a class type, as a `Signature` attribute writes it: its descriptor with the
 /// type arguments in angle brackets, such as `Ljava/util/List<Ljava/lang/String;>;`. Only invariant
-/// type arguments are lowered yet.
+/// type arguments are lowered yet. A return type or a supertype has no wildcards.
 pub fn generic_descriptor(ty: &Type) -> Result<String, String> {
+    generic_text(ty, false)
+}
+
+/// The generic form of a parameter's type: as `generic_descriptor`, with the input type arguments of
+/// a function type as `-` (`? super`), except for `Any`, which kotlinc leaves plain.
+pub fn parameter_generic_descriptor(ty: &Type) -> Result<String, String> {
+    generic_text(ty, true)
+}
+
+fn generic_text(ty: &Type, wildcards: bool) -> Result<String, String> {
     match ty {
+        Type::Class { id, args, .. } if id.internal_name() == "kotlin/Array" => {
+            match args.first() {
+                Some(TypeArg::Type(Variance::Invariant, element)) => {
+                    Ok(format!("[{}", generic_argument(element, wildcards)?))
+                }
+                _ => Ok(format!("[{OBJECT_DESCRIPTOR}")),
+            }
+        }
         Type::Class { args, .. } if !args.is_empty() => {
             let name = class_internal_name(ty)?;
             // The input type arguments of a function type are contravariant (`-`).
@@ -2985,10 +3441,11 @@ pub fn generic_descriptor(ty: &Type) -> Result<String, String> {
             for (index, argument) in args.iter().enumerate() {
                 match argument {
                     TypeArg::Type(Variance::Invariant, argument) => {
-                        if function && index + 1 < args.len() {
+                        let any = matches!(argument, Type::Class { id, .. } if id.internal_name() == "kotlin/Any");
+                        if wildcards && function && index + 1 < args.len() && !any {
                             text.push('-');
                         }
-                        text.push_str(&generic_argument(argument)?)
+                        text.push_str(&generic_argument(argument, wildcards)?)
                     }
                     _ => return Err(format!("type argument {argument:?} is not lowered yet")),
                 }
@@ -3001,11 +3458,11 @@ pub fn generic_descriptor(ty: &Type) -> Result<String, String> {
 }
 
 /// A type argument in a `Signature`: a primitive is its wrapper class, and `Unit` is the object.
-fn generic_argument(ty: &Type) -> Result<String, String> {
+fn generic_argument(ty: &Type, wildcards: bool) -> Result<String, String> {
     match ty {
         Type::Class { id, .. } if id.internal_name() == "kotlin/Unit" => Ok(UNIT_OBJECT.to_owned()),
         other => {
-            let descriptor = generic_descriptor(other)?;
+            let descriptor = generic_text(other, wildcards)?;
             Ok(crate::lambda::boxed(&descriptor))
         }
     }
@@ -3020,7 +3477,7 @@ pub fn supertype_generic(ty: &Type) -> Result<String, String> {
             for argument in args {
                 match argument {
                     TypeArg::Type(Variance::Invariant, argument) => {
-                        text.push_str(&generic_argument(argument)?)
+                        text.push_str(&generic_argument(argument, false)?)
                     }
                     other => return Err(format!("type argument {other:?} is not lowered yet")),
                 }
@@ -3226,7 +3683,12 @@ fn safe_access<'a>(
         return Err("a safe access does not use its receiver".to_owned());
     }
     if result == "V" {
-        return Err("a safe access with no value is not lowered yet".to_owned());
+        // A safe access of a `Unit` result leaves no value on either path.
+        code.insn(Insn::Jump(op::GOTO, end));
+        code.mark(null);
+        code.op(op::POP);
+        code.mark(end);
+        return Ok("V".to_owned());
     }
     let result = crate::lambda::box_value(code, &result);
     code.insn(Insn::Jump(op::GOTO, end));
