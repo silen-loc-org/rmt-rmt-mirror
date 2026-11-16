@@ -1,16 +1,24 @@
-//! The class file of one source class: its constructor, its member functions and `kotlin.Metadata`.
-//! Only the shape the fixtures use is lowered: a public final class whose only supertype is `Any`,
-//! a primary constructor without parameters, no properties, and final member functions.
+//! The class file of one source class: its fields and constructor, its getters, its member functions,
+//! and `kotlin.Metadata`. Only the shape the fixtures use is lowered: a public final class whose only
+//! supertype is `Any`, a primary constructor whose parameters are all either `val` properties or
+//! plain parameters, no other property, and final member functions.
 
 use kt_asm::opcodes as op;
-use kt_asm::tree::{ClassNode, Insn, MethodNode};
+use kt_asm::symbols::Constant;
+use kt_asm::tree::{ClassNode, FieldNode, Insn, MethodNode};
 use kt_front::check::CheckedClass;
 use kt_front::symbols::{ClassKind, Modality, Visibility};
 use kt_front::types::Type;
-use kt_metadata::{ConstructorSignature, DEFAULT_FLAGS, encode_class};
+use kt_metadata::{
+    ConstructorSignature, DEFAULT_FLAGS, PropertySignature, ValueParameter, encode_class,
+};
 
-use crate::code::Code;
-use crate::facade::{CLASS_KIND, JAVA_8_MAJOR_VERSION, lower_function, metadata_annotation};
+use crate::code::{self, Code};
+use crate::facade::{
+    CLASS_KIND, JAVA_8_MAJOR_VERSION, annotation, lower_function, metadata_annotation, nullability,
+};
+
+const NOT_NULL: &str = "Lorg/jetbrains/annotations/NotNull;";
 
 /// The class file of a source class, as a tree. `facades` names the facade of every source file.
 pub fn class(
@@ -29,7 +37,6 @@ pub fn class(
         || symbol.modality != Modality::Final
         || symbol.visibility != Visibility::Public
         || !symbol.type_params.is_empty()
-        || !symbol.properties.is_empty()
         || !symbol.nested.is_empty()
         || !symbol.enum_entries.is_empty()
         || symbol.companion.is_some()
@@ -44,13 +51,80 @@ pub fn class(
     let [constructor] = symbol.constructors.as_slice() else {
         return Err(format!("class {name}: one primary constructor is expected"));
     };
-    if !constructor.params.is_empty() {
-        return Err(format!(
-            "class {name}: constructor parameters are not lowered yet"
+    // Each property must come from a constructor parameter, and be a read-only one.
+    let parameters: Vec<&kt_front::symbols::ValueParam> = constructor.params.iter().collect();
+    for property in &symbol.properties {
+        if property.constructor_parameter.is_none()
+            || property.is_var
+            || property.receiver.is_some()
+        {
+            return Err(format!(
+                "class {name}: only `val` constructor properties are lowered yet"
+            ));
+        }
+    }
+    for parameter in &parameters {
+        if parameter.vararg_element.is_some() || parameter.has_default {
+            return Err(format!(
+                "class {name}: default and vararg parameters are not lowered yet"
+            ));
+        }
+    }
+
+    let mut fields = Vec::new();
+    let mut methods = Vec::new();
+    let mut property_signatures = Vec::new();
+    let mut getters = Vec::new();
+    for property in &symbol.properties {
+        let descriptor = code::descriptor(&property.ty)?;
+        let invisible = nullability(&property.ty)
+            .map(annotation)
+            .into_iter()
+            .collect();
+        fields.push(FieldNode {
+            access: op::ACC_PRIVATE | op::ACC_FINAL,
+            name: property.name.clone(),
+            descriptor: descriptor.clone(),
+            signature: None,
+            constant: None::<Constant>,
+            visible_annotations: Vec::new(),
+            invisible_annotations: invisible,
+        });
+        let getter = crate::code::getter_name(&property.name);
+        property_signatures.push(PropertySignature {
+            name: property.name.clone(),
+            class_name: code::metadata_class(&property.ty)?,
+            nullable: code::is_nullable(&property.ty),
+            getter_name: getter.clone(),
+            getter_descriptor: format!("(){descriptor}"),
+        });
+        getters.push((property.clone(), getter, descriptor));
+    }
+
+    let constructor_descriptor = format!(
+        "({})V",
+        parameters
+            .iter()
+            .map(|parameter| code::descriptor(&parameter.ty))
+            .collect::<Result<String, _>>()?
+    );
+    methods.push(constructor_method(
+        &name,
+        checked.line,
+        &parameters,
+        &constructor_descriptor,
+        symbol.properties.as_slice(),
+    )?);
+    for (property, getter, descriptor) in &getters {
+        methods.push(getter_method(
+            &name,
+            checked.line,
+            property,
+            getter,
+            descriptor,
         ));
     }
 
-    let mut methods = vec![constructor_method(&name, checked.line)];
     let mut signatures = Vec::new();
     for function in &checked.functions {
         let (method, signature) = lower_function(function, facades, Some(&name))?;
@@ -58,17 +132,32 @@ pub fn class(
         signatures.push(signature);
     }
 
+    let value_parameters = parameters
+        .iter()
+        .map(|parameter| {
+            Ok(ValueParameter {
+                name: parameter.name.clone(),
+                class_name: code::metadata_class(&parameter.ty)?,
+                nullable: code::is_nullable(&parameter.ty),
+                type_parameter: None,
+                arguments: Vec::new(),
+                declares_default: false,
+                alias: None,
+                vararg_element: None,
+            })
+        })
+        .collect::<Result<Vec<_>, String>>()?;
     let (d1, d2) = encode_class(
         &name,
         DEFAULT_FLAGS,
         "kotlin/Any",
         &[],
         Some(&ConstructorSignature {
-            parameters: Vec::new(),
-            descriptor: "()V".to_owned(),
+            parameters: value_parameters,
+            descriptor: constructor_descriptor,
             flags: DEFAULT_FLAGS,
         }),
-        &[],
+        &property_signatures,
         &signatures,
         &[],
         &[],
@@ -89,17 +178,50 @@ pub fn class(
         inner_classes: Vec::new(),
         visible_annotations: vec![metadata_annotation(CLASS_KIND, d1, d2)],
         invisible_annotations: Vec::new(),
-        fields: Vec::new(),
+        fields,
         methods,
     })
 }
 
-/// `public Foo() { super(); }`: `aload_0`, `Object.<init>`, with the class declaration's line.
-fn constructor_method(class: &str, line: u32) -> MethodNode {
+/// `public Foo(String name) { checkNotNullParameter; super(); this.name = name; }`: the parameters
+/// are null-checked as kotlinc checks them, the super constructor is called, and each `val` is
+/// stored in its field. The line of the class declaration is set at the super call.
+fn constructor_method(
+    class: &str,
+    line: u32,
+    parameters: &[&kt_front::symbols::ValueParam],
+    descriptor: &str,
+    properties: &[std::rc::Rc<kt_front::symbols::PropertySymbol<'_>>],
+) -> Result<MethodNode, String> {
     let mut code = Code::default();
     let start = code.new_label();
     code.mark(start);
-    code.this_local(&format!("L{class};"), start);
+    code.this_local(class, start);
+    let mut slots = Vec::new();
+    let mut parameter_annotations = Vec::new();
+    for parameter in parameters {
+        let parameter_descriptor = code::descriptor(&parameter.ty)?;
+        slots.push(code.anonymous_parameter(&parameter.name, &parameter_descriptor, start));
+        parameter_annotations.push(
+            nullability(&parameter.ty)
+                .map(annotation)
+                .into_iter()
+                .collect(),
+        );
+    }
+    for (parameter, slot) in parameters.iter().zip(&slots) {
+        if nullability(&parameter.ty) == Some(NOT_NULL) {
+            code.insn(Insn::Var(op::ALOAD, i32::from(*slot)));
+            code.insn(Insn::Ldc(Constant::String(parameter.name.clone())));
+            code.insn(Insn::Method(
+                op::INVOKESTATIC,
+                "kotlin/jvm/internal/Intrinsics".to_owned(),
+                "checkNotNullParameter".to_owned(),
+                "(Ljava/lang/Object;Ljava/lang/String;)V".to_owned(),
+                false,
+            ));
+        }
+    }
     code.line(line);
     code.insn(Insn::Var(op::ALOAD, 0));
     code.insn(Insn::Method(
@@ -109,19 +231,94 @@ fn constructor_method(class: &str, line: u32) -> MethodNode {
         "()V".to_owned(),
         false,
     ));
+    for property in properties {
+        let slot = parameters
+            .iter()
+            .position(|parameter| parameter.name == property.name)
+            .map(|index| slots[index])
+            .ok_or_else(|| format!("property {} has no constructor parameter", property.name))?;
+        let descriptor = code::descriptor(&property.ty)?;
+        code.insn(Insn::Var(op::ALOAD, 0));
+        code.insn(Insn::Var(code_load_opcode(&descriptor), i32::from(slot)));
+        code.insn(Insn::Field(
+            op::PUTFIELD,
+            class.to_owned(),
+            property.name.clone(),
+            descriptor,
+        ));
+    }
     code.op(op::RETURN);
     let end = code.new_label();
     code.mark(end);
-    MethodNode {
+    Ok(MethodNode {
         access: op::ACC_PUBLIC,
         name: "<init>".to_owned(),
-        descriptor: "()V".to_owned(),
+        descriptor: descriptor.to_owned(),
         signature: None,
         exceptions: Vec::new(),
         visible_annotations: Vec::new(),
         invisible_annotations: Vec::new(),
         visible_parameter_annotations: Vec::new(),
+        invisible_parameter_annotations: if parameter_annotations
+            .iter()
+            .any(|a: &Vec<_>| !a.is_empty())
+        {
+            parameter_annotations
+        } else {
+            Vec::new()
+        },
+        code: Some(code.finish(end)),
+    })
+}
+
+/// `public final T getName() { return this.name; }`: the field, read in the class, with the line of
+/// the class declaration.
+fn getter_method(
+    class: &str,
+    line: u32,
+    property: &kt_front::symbols::PropertySymbol<'_>,
+    getter: &str,
+    descriptor: &str,
+) -> MethodNode {
+    let mut code = Code::default();
+    let start = code.new_label();
+    code.mark(start);
+    code.this_local(class, start);
+    code.line(line);
+    code.insn(Insn::Var(op::ALOAD, 0));
+    code.insn(Insn::Field(
+        op::GETFIELD,
+        class.to_owned(),
+        property.name.clone(),
+        descriptor.to_owned(),
+    ));
+    code.return_value(descriptor);
+    let end = code.new_label();
+    code.mark(end);
+    let return_annotations = nullability(&property.ty)
+        .map(annotation)
+        .into_iter()
+        .collect();
+    MethodNode {
+        access: op::ACC_PUBLIC | op::ACC_FINAL,
+        name: getter.to_owned(),
+        descriptor: format!("(){descriptor}"),
+        signature: None,
+        exceptions: Vec::new(),
+        visible_annotations: Vec::new(),
+        invisible_annotations: return_annotations,
+        visible_parameter_annotations: Vec::new(),
         invisible_parameter_annotations: Vec::new(),
         code: Some(code.finish(end)),
+    }
+}
+
+fn code_load_opcode(descriptor: &str) -> i32 {
+    match descriptor {
+        "J" => op::LLOAD,
+        "F" => op::FLOAD,
+        "D" => op::DLOAD,
+        "I" | "Z" | "C" | "B" | "S" => op::ILOAD,
+        _ => op::ALOAD,
     }
 }

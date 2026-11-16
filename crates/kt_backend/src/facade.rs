@@ -114,7 +114,7 @@ const NOT_NULL: &str = "Lorg/jetbrains/annotations/NotNull;";
 const NULLABLE: &str = "Lorg/jetbrains/annotations/Nullable;";
 
 /// The annotation that kotlinc puts on a reference: `NotNull`, or `Nullable` when it admits `null`.
-fn nullability(ty: &kt_front::types::Type) -> Option<&'static str> {
+pub fn nullability(ty: &kt_front::types::Type) -> Option<&'static str> {
     if !code::descriptor(ty).is_ok_and(|d| d.starts_with('L')) {
         return None;
     }
@@ -125,7 +125,7 @@ fn nullability(ty: &kt_front::types::Type) -> Option<&'static str> {
     })
 }
 
-fn annotation(descriptor: &str) -> AnnotationNode {
+pub fn annotation(descriptor: &str) -> AnnotationNode {
     AnnotationNode {
         descriptor: descriptor.to_owned(),
         values: Vec::new(),
@@ -167,7 +167,7 @@ pub fn lower_function(
     let start = code.new_label();
     code.mark(start);
     if let Some(owner) = instance {
-        code.this_local(&format!("L{owner};"), start);
+        code.this_local(owner, start);
     }
     let mut parameter_annotations = Vec::new();
     for (value, id) in symbol.params.iter().zip(&function.body.parameters) {

@@ -31,6 +31,8 @@ pub struct Code {
     parameters: Vec<LocalVariableNode>,
     /// The continue and break labels of each loop, by its key.
     loops: HashMap<u32, (usize, usize)>,
+    /// The class of an instance method, whose own fields are read directly.
+    this_class: Option<String>,
 }
 
 impl Code {
@@ -78,17 +80,35 @@ impl Code {
             .collect();
     }
 
-    /// The receiver of an instance method: slot 0, from the start of the method.
-    pub fn this_local(&mut self, descriptor: &str, start: usize) {
+    /// The receiver of an instance method: slot 0, from the start of the method. The class of the
+    /// method is then the class whose fields it reads directly.
+    pub fn this_local(&mut self, class: &str, start: usize) {
         self.parameters.push(LocalVariableNode {
             name: "this".to_owned(),
-            descriptor: descriptor.to_owned(),
+            descriptor: format!("L{class};"),
             signature: None,
             start,
             end: usize::MAX,
             index: 0,
         });
         self.next_slot = 1;
+        self.this_class = Some(class.to_owned());
+    }
+
+    /// A parameter that no body refers to by its id (a constructor parameter): its slot is the next
+    /// free one, and it is listed in the table.
+    pub fn anonymous_parameter(&mut self, name: &str, descriptor: &str, start: usize) -> u16 {
+        let slot = self.next_slot;
+        self.parameters.push(LocalVariableNode {
+            name: name.to_owned(),
+            descriptor: descriptor.to_owned(),
+            signature: None,
+            start,
+            end: usize::MAX,
+            index: i32::from(slot),
+        });
+        self.next_slot += width(descriptor);
+        slot
     }
 
     /// Declares a parameter in the next free slot, from the start of the method.
@@ -397,6 +417,9 @@ pub fn expression(code: &mut Code, facades: &[String], expr: &Expr<'_>) -> Resul
             ty,
             ..
         } => new_instance(code, facades, constructor, args, ty),
+        Expr::GetProperty {
+            property, dispatch, ..
+        } => get_property(code, facades, property, dispatch.as_deref()),
         Expr::When {
             subject,
             branches,
@@ -539,6 +562,10 @@ fn constant(code: &mut Code, value: &kt_front::fir::Constant) -> Result<String, 
             code.push_int(i32::from(*flag));
             Ok("Z".to_owned())
         }
+        C::Null => {
+            code.op(op::ACONST_NULL);
+            Ok("Ljava/lang/Object;".to_owned())
+        }
         other => Err(format!("unsupported constant {other:?}")),
     }
 }
@@ -574,6 +601,63 @@ fn int_operation(
     }
     code.op(opcode);
     Ok("I".to_owned())
+}
+
+/// A read of a `val` of a source class. Inside the class it is the field (`getfield`); elsewhere the
+/// getter (`invokevirtual`).
+fn get_property(
+    code: &mut Code,
+    facades: &[String],
+    property: &kt_front::fir::PropertyTarget<'_>,
+    dispatch: Option<&Expr<'_>>,
+) -> Result<String, String> {
+    let kt_front::fir::PropertyTarget::Property(symbol) = property else {
+        return Err("a Java property is not lowered yet".to_owned());
+    };
+    let Owner::Class(class) = &symbol.owner else {
+        return Err(format!(
+            "property {} of a package is not lowered yet",
+            symbol.name
+        ));
+    };
+    let owner = class.internal_name();
+    let descriptor = descriptor(&symbol.ty)?;
+    let receiver = dispatch.ok_or_else(|| {
+        format!(
+            "property {} without a receiver is not lowered yet",
+            symbol.name
+        )
+    })?;
+    let inside =
+        matches!(receiver, Expr::This { .. }) && code.this_class.as_deref() == Some(owner.as_str());
+    if inside {
+        code.insn(Insn::Var(op::ALOAD, 0));
+        code.insn(Insn::Field(
+            op::GETFIELD,
+            owner,
+            symbol.name.clone(),
+            descriptor.clone(),
+        ));
+    } else {
+        expression(code, facades, receiver)?;
+        code.insn(Insn::Method(
+            op::INVOKEVIRTUAL,
+            owner,
+            getter_name(&symbol.name),
+            format!("(){descriptor}"),
+            false,
+        ));
+    }
+    Ok(descriptor)
+}
+
+/// The JVM name of the getter of a property: `get` and the name with a capital first letter.
+pub fn getter_name(property: &str) -> String {
+    let mut chars = property.chars();
+    match chars.next() {
+        Some(first) => format!("get{}{}", first.to_uppercase(), chars.as_str()),
+        None => "get".to_owned(),
+    }
 }
 
 /// `new C(args)`: the object is created, duplicated under the arguments, and its constructor called.
