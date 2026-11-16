@@ -2,28 +2,50 @@
 //! leaves its value on the stack and reports the JVM descriptor of the value (`V` for none).
 
 use std::collections::HashMap;
+use std::rc::Rc;
 
 use kt_asm::opcodes as op;
 use kt_asm::symbols::Constant;
 use kt_asm::tree::{CodeNode, Insn, LocalVariableNode};
-use kt_front::fir::{Argument, Expr, LocalId, Statement};
+use kt_front::fir::{Argument, Expr, Lambda, LocalId, Statement};
 use kt_front::symbols::{FunctionSymbol, Origin, Owner, ValueParam};
 use kt_front::types::{Type, TypeArg, Variance};
 
+use crate::module::Module;
+
+/// The state of the code that an inline function's expansion stands in front of: the caller's
+/// locals and mapping, which come back when the expansion is done.
+pub struct Frame<'a> {
+    pub(crate) slots: HashMap<LocalId, (u16, String)>,
+    pub(crate) names: HashMap<LocalId, String>,
+    pub(crate) callee: String,
+    pub(crate) line_map: Option<(u32, u32)>,
+    pub(crate) params: HashMap<LocalId, (u32, Rc<Lambda<'a>>)>,
+}
+
 /// The instructions of a method under construction.
 #[derive(Default)]
-pub struct Code {
+pub struct Code<'a> {
     insns: Vec<Insn>,
     label_count: usize,
     lines: Vec<(usize, u32)>,
     /// The JVM slot and descriptor of each local of the body.
-    slots: HashMap<LocalId, (u16, String)>,
+    pub(crate) slots: HashMap<LocalId, (u16, String)>,
     /// The source name of each local of the body, for the `LocalVariableTable`.
-    names: HashMap<LocalId, String>,
+    pub(crate) names: HashMap<LocalId, String>,
     /// The class that holds the method, and the name of the enclosing function (for the names of
     /// its lambdas), which the lambdas of the method are numbered within.
     pub owner: String,
     pub function_name: String,
+    /// The file that the method is in, and the inline function being expanded (empty outside of one),
+    /// with the first line of its body and the first virtual line that the body's lines map to.
+    pub file: usize,
+    pub callee: String,
+    pub line_map: Option<(u32, u32)>,
+    /// The lambdas that the parameters of the inline function being expanded stand for.
+    pub params: HashMap<LocalId, (u32, Rc<Lambda<'a>>)>,
+    /// The caller's state while an inline function is expanded, innermost last.
+    pub frames: Vec<Frame<'a>>,
     /// The lambda methods of the body, in the order they were made, and how many lambdas so far.
     pub lambdas: Vec<kt_asm::tree::MethodNode>,
     pub lambda_count: u32,
@@ -42,7 +64,7 @@ pub struct Code {
     this_class: Option<String>,
 }
 
-impl Code {
+impl<'a> Code<'a> {
     pub fn new_label(&mut self) -> usize {
         self.label_count += 1;
         self.label_count - 1
@@ -62,8 +84,29 @@ impl Code {
     /// Starts a line: a label at the current position, with the line number. Returns the label.
     pub fn line(&mut self, line: u32) -> usize {
         let label = self.here();
-        self.line_at(label, line);
+        let mapped = self.map_line(line);
+        self.line_at(label, mapped);
         label
+    }
+
+    /// The virtual line of a line of the inline function being expanded; other lines are unchanged.
+    pub fn map_line(&self, line: u32) -> u32 {
+        match self.line_map {
+            Some((first, virt)) => virt + line.saturating_sub(first),
+            None => line,
+        }
+    }
+
+    /// Exchanges the locals and the line mapping of the code with those of the caller, while the
+    /// code of the caller is lowered in the middle of an expansion (a lambda's body).
+    pub fn swap_with_caller(&mut self) {
+        let Some(frame) = self.frames.last_mut() else {
+            return;
+        };
+        std::mem::swap(&mut self.slots, &mut frame.slots);
+        std::mem::swap(&mut self.names, &mut frame.names);
+        std::mem::swap(&mut self.line_map, &mut frame.line_map);
+        std::mem::swap(&mut self.params, &mut frame.params);
     }
 
     /// A line entry written even when it repeats the line before it: the implicit return of a lambda
@@ -202,7 +245,7 @@ impl Code {
     }
 
     /// The code of a lambda's method: the same owner and local names, and no slots or lambdas yet.
-    pub fn lambda_child(&self, name: &str) -> Code {
+    pub fn lambda_child(&self, name: &str) -> Code<'a> {
         Code {
             owner: self.owner.clone(),
             function_name: name.to_owned(),
@@ -379,7 +422,7 @@ pub fn parameter_descriptor(parameter: &ValueParam) -> Result<String, String> {
 }
 
 /// The descriptor of a function's parameters and return type, from its signature.
-pub fn function_descriptor(function: &FunctionSymbol<'_>) -> Result<String, String> {
+pub fn function_descriptor<'a>(function: &FunctionSymbol<'a>) -> Result<String, String> {
     let mut text = String::from("(");
     for parameter in &function.params {
         text.push_str(&parameter_descriptor(parameter)?);
@@ -392,7 +435,11 @@ pub fn function_descriptor(function: &FunctionSymbol<'_>) -> Result<String, Stri
 /// Lowers an expression. Returns the descriptor of the value it leaves on the stack, or `V`.
 /// Lowers an expression. A call of a generic function returns the erased type: when the type of
 /// the call is a primitive, the result is unboxed from its wrapper, as kotlinc does.
-pub fn expression(code: &mut Code, facades: &[String], expr: &Expr<'_>) -> Result<String, String> {
+pub fn expression<'a>(
+    code: &mut Code<'a>,
+    facades: &Module<'a>,
+    expr: &Expr<'a>,
+) -> Result<String, String> {
     let pushed = expression_value(code, facades, expr)?;
     if let Expr::Call { function, .. } = expr
         && matches!(function.return_type, Type::Param { .. })
@@ -406,10 +453,10 @@ pub fn expression(code: &mut Code, facades: &[String], expr: &Expr<'_>) -> Resul
     Ok(pushed)
 }
 
-fn expression_value(
-    code: &mut Code,
-    facades: &[String],
-    expr: &Expr<'_>,
+fn expression_value<'a>(
+    code: &mut Code<'a>,
+    facades: &Module<'a>,
+    expr: &Expr<'a>,
 ) -> Result<String, String> {
     match expr {
         Expr::Const { value, .. } => constant(code, value),
@@ -440,11 +487,20 @@ fn expression_value(
             {
                 return int_operation(code, facades, receiver, args, opcode);
             }
+            if let (Some(Expr::GetLocal { id, .. }), "invoke") =
+                (dispatch.as_deref(), function.name.as_str())
+                && let Some((number, lambda)) = code.params.get(id).cloned()
+            {
+                return crate::inline::invoke_lambda(code, facades, number, &lambda, args, *line);
+            }
             if let (Some(receiver), "invoke") = (dispatch, function.name.as_str())
                 && matches!(&function.owner, Owner::Class(class) if class.package == "kotlin"
                     && class.relative.starts_with("Function"))
             {
                 return crate::lambda::invoke(code, facades, receiver, function, args);
+            }
+            if dispatch.is_none() && function.flags.inline && facades.inline(function).is_some() {
+                return crate::inline::expand(code, facades, function, args, *line);
             }
             if let (None, Origin::Source { file }, Owner::Package { .. }) =
                 (dispatch, &function.origin, &function.owner)
@@ -683,7 +739,11 @@ fn expression_value(
 
 /// A string template. A single value is `String.valueOf`; otherwise a `StringBuilder` gets each
 /// part: a one-character text as a `char`, other text as a `String`, and values by their type.
-fn template(code: &mut Code, facades: &[String], parts: &[Expr<'_>]) -> Result<String, String> {
+fn template<'a>(
+    code: &mut Code<'a>,
+    facades: &Module<'a>,
+    parts: &[Expr<'a>],
+) -> Result<String, String> {
     if let [single] = parts {
         let descriptor = expression(code, facades, single)?;
         let parameter = if descriptor == "I" {
@@ -754,7 +814,7 @@ fn template(code: &mut Code, facades: &[String], parts: &[Expr<'_>]) -> Result<S
     Ok("Ljava/lang/String;".to_owned())
 }
 
-fn constant(code: &mut Code, value: &kt_front::fir::Constant) -> Result<String, String> {
+fn constant<'a>(code: &mut Code<'a>, value: &kt_front::fir::Constant) -> Result<String, String> {
     use kt_front::fir::Constant as C;
     match value {
         C::String(text) => {
@@ -781,7 +841,7 @@ fn constant(code: &mut Code, value: &kt_front::fir::Constant) -> Result<String, 
     }
 }
 
-fn is_println(function: &FunctionSymbol<'_>) -> bool {
+fn is_println<'a>(function: &FunctionSymbol<'a>) -> bool {
     function.name == "println"
         && matches!(&function.owner, Owner::Package { package, .. } if package == "kotlin.io")
 }
@@ -797,11 +857,11 @@ fn int_operator(name: &str) -> Option<i32> {
     })
 }
 
-fn int_operation(
-    code: &mut Code,
-    facades: &[String],
-    receiver: &Expr<'_>,
-    args: &[Argument<'_>],
+fn int_operation<'a>(
+    code: &mut Code<'a>,
+    facades: &Module<'a>,
+    receiver: &Expr<'a>,
+    args: &[Argument<'a>],
     opcode: i32,
 ) -> Result<String, String> {
     let [Argument::Value(argument)] = args else {
@@ -816,11 +876,11 @@ fn int_operation(
 
 /// A read of a `val` of a source class. Inside the class it is the field (`getfield`); elsewhere the
 /// getter (`invokevirtual`).
-fn get_property(
-    code: &mut Code,
-    facades: &[String],
-    property: &kt_front::fir::PropertyTarget<'_>,
-    dispatch: Option<&Expr<'_>>,
+fn get_property<'a>(
+    code: &mut Code<'a>,
+    facades: &Module<'a>,
+    property: &kt_front::fir::PropertyTarget<'a>,
+    dispatch: Option<&Expr<'a>>,
 ) -> Result<String, String> {
     let kt_front::fir::PropertyTarget::Property(symbol) = property else {
         // A Java getter seen as a property: `invokevirtual` of the getter on the receiver.
@@ -923,11 +983,11 @@ pub fn getter_name(property: &str) -> String {
 ///
 /// A parameter left to its default pushes a placeholder (`0` or `null`), and its bit is set in the
 /// returned mask, which the call passes to the function's `$default` method.
-pub fn arguments(
-    code: &mut Code,
-    facades: &[String],
-    function: &FunctionSymbol<'_>,
-    args: &[Argument<'_>],
+pub fn arguments<'a>(
+    code: &mut Code<'a>,
+    facades: &Module<'a>,
+    function: &FunctionSymbol<'a>,
+    args: &[Argument<'a>],
 ) -> Result<u32, String> {
     let mut mask = 0;
     for (index, argument) in args.iter().enumerate() {
@@ -971,11 +1031,11 @@ pub fn arguments(
 /// The array of a `vararg` parameter: an empty one is `anewarray` of no elements; otherwise the
 /// array is kept in a temporary while each element is stored, as kotlinc does. Reference elements
 /// only; spread arguments (`*array`) are not lowered yet.
-fn vararg_array(
-    code: &mut Code,
-    facades: &[String],
-    function: &FunctionSymbol<'_>,
-    elements: &[(bool, Expr<'_>)],
+fn vararg_array<'a>(
+    code: &mut Code<'a>,
+    facades: &Module<'a>,
+    function: &FunctionSymbol<'a>,
+    elements: &[(bool, Expr<'a>)],
 ) -> Result<(), String> {
     let parameter = function
         .params
@@ -1048,12 +1108,12 @@ fn vararg_array(
 
 /// Whether a call starts with an empty `vararg` array. Such a call's code begins with the array,
 /// which emits no line of its own, so kotlinc sets the call's line at the call instead.
-fn starts_with_empty_vararg(args: &[Argument<'_>]) -> bool {
+fn starts_with_empty_vararg<'a>(args: &[Argument<'a>]) -> bool {
     matches!(args.first(), Some(Argument::Vararg(elements)) if elements.is_empty())
 }
 
 /// Whether an expression is a call that starts with an empty `vararg` argument.
-fn is_empty_vararg_call(expr: &Expr<'_>) -> bool {
+fn is_empty_vararg_call<'a>(expr: &Expr<'a>) -> bool {
     matches!(expr, Expr::Call { args, .. } if starts_with_empty_vararg(args))
 }
 
@@ -1062,7 +1122,7 @@ fn is_empty_vararg_call(expr: &Expr<'_>) -> bool {
 const OBJECT_DESCRIPTOR: &str = "Ljava/lang/Object;";
 const UNIT_OBJECT: &str = "Lkotlin/Unit;";
 
-fn placeholder(code: &mut Code, descriptor: &str) -> Result<(), String> {
+fn placeholder<'a>(code: &mut Code<'a>, descriptor: &str) -> Result<(), String> {
     match descriptor {
         "I" | "Z" | "C" => code.push_int(0),
         d if d.starts_with('L') => code.op(op::ACONST_NULL),
@@ -1086,9 +1146,9 @@ fn no_defaults(mask: u32, name: &str) -> Result<(), String> {
     }
 }
 
-fn checkcast_parameter(
-    code: &mut Code,
-    value: &Expr<'_>,
+fn checkcast_parameter<'a>(
+    code: &mut Code<'a>,
+    value: &Expr<'a>,
     pushed: &str,
     parameter: &Type,
 ) -> Result<(), String> {
@@ -1116,11 +1176,11 @@ fn checkcast_parameter(
 }
 
 /// `new C(args)`: the object is created, duplicated under the arguments, and its constructor called.
-fn new_instance(
-    code: &mut Code,
-    facades: &[String],
-    constructor: &FunctionSymbol<'_>,
-    args: &[Argument<'_>],
+fn new_instance<'a>(
+    code: &mut Code<'a>,
+    facades: &Module<'a>,
+    constructor: &FunctionSymbol<'a>,
+    args: &[Argument<'a>],
     ty: &Type,
 ) -> Result<String, String> {
     let Owner::Class(class) = &constructor.owner else {
@@ -1147,13 +1207,13 @@ fn new_instance(
 }
 
 /// A member function of a source class, called on its receiver with `invokevirtual`.
-fn call_member(
-    code: &mut Code,
-    facades: &[String],
-    receiver: &Expr<'_>,
-    function: &FunctionSymbol<'_>,
+fn call_member<'a>(
+    code: &mut Code<'a>,
+    facades: &Module<'a>,
+    receiver: &Expr<'a>,
+    function: &FunctionSymbol<'a>,
     owner: &str,
-    args: &[Argument<'_>],
+    args: &[Argument<'a>],
 ) -> Result<String, String> {
     expression(code, facades, receiver)?;
     let mask = arguments(code, facades, function, args)?;
@@ -1187,13 +1247,13 @@ fn call_member(
 
 /// A library extension function: a static method of its facade whose first parameter is the
 /// receiver. The receiver is passed as the parameter's type, cast when it is a subclass of it.
-fn call_static_extension(
-    code: &mut Code,
-    facades: &[String],
-    function: &FunctionSymbol<'_>,
+fn call_static_extension<'a>(
+    code: &mut Code<'a>,
+    facades: &Module<'a>,
+    function: &FunctionSymbol<'a>,
     owner: &str,
-    receiver: &Expr<'_>,
-    args: &[Argument<'_>],
+    receiver: &Expr<'a>,
+    args: &[Argument<'a>],
 ) -> Result<String, String> {
     let receiver_type = function.receiver.as_ref().ok_or_else(|| {
         format!(
@@ -1242,12 +1302,12 @@ fn call_static_extension(
 
 /// A static method of a Java class: the class is named by its internal name, and the descriptor
 /// comes from the parameter and return types.
-fn call_static(
-    code: &mut Code,
-    facades: &[String],
-    function: &FunctionSymbol<'_>,
+fn call_static<'a>(
+    code: &mut Code<'a>,
+    facades: &Module<'a>,
+    function: &FunctionSymbol<'a>,
     owner: &str,
-    args: &[Argument<'_>],
+    args: &[Argument<'a>],
 ) -> Result<String, String> {
     let mask = arguments(code, facades, function, args)?;
     no_defaults(mask, &function.name)?;
@@ -1266,12 +1326,12 @@ fn call_static(
         .to_owned())
 }
 
-fn call_source_function(
-    code: &mut Code,
-    facades: &[String],
-    function: &FunctionSymbol<'_>,
+fn call_source_function<'a>(
+    code: &mut Code<'a>,
+    facades: &Module<'a>,
+    function: &FunctionSymbol<'a>,
     file: usize,
-    args: &[Argument<'_>],
+    args: &[Argument<'a>],
     line: u32,
 ) -> Result<String, String> {
     let facade = facades
@@ -1319,16 +1379,16 @@ fn call_source_function(
 /// `println(value)` on `System.out`. A parameter or local is loaded after `System.out`; an `Int`
 /// that is not one goes through a temporary local; any other value is computed first and `swap`
 /// puts the stream under it.
-fn println(
-    code: &mut Code,
-    facades: &[String],
-    args: &[Argument<'_>],
+fn println<'a>(
+    code: &mut Code<'a>,
+    facades: &Module<'a>,
+    args: &[Argument<'a>],
     line: u32,
 ) -> Result<String, String> {
     let [Argument::Value(value)] = args else {
         return Err("println takes one argument in this back end".to_owned());
     };
-    let out = |code: &mut Code| {
+    let out = |code: &mut Code<'a>| {
         code.insn(Insn::Field(
             op::GETSTATIC,
             "java/lang/System".to_owned(),
@@ -1336,7 +1396,7 @@ fn println(
             "Ljava/io/PrintStream;".to_owned(),
         ));
     };
-    let print = |code: &mut Code, parameter: &str| {
+    let print = |code: &mut Code<'a>, parameter: &str| {
         code.insn(Insn::Method(
             op::INVOKEVIRTUAL,
             "java/io/PrintStream".to_owned(),
@@ -1375,13 +1435,13 @@ fn println(
 
 /// Whether a value comes from control flow (a `when` or an `if`), which kotlinc stores in a
 /// temporary before it is used as an argument.
-fn is_control_flow(expr: &Expr<'_>) -> bool {
+fn is_control_flow<'a>(expr: &Expr<'a>) -> bool {
     matches!(expr, Expr::When { .. } | Expr::If { .. })
 }
 
 /// The closing brace of a `when` that is the value of an expression body: kotlinc's line for the
 /// return that follows it.
-pub fn closing_line_of(code: &mut Code, value: &Expr<'_>) {
+pub fn closing_line_of<'a>(code: &mut Code<'a>, value: &Expr<'a>) {
     if let Expr::When { end_line, .. } = value {
         code.line(*end_line);
     }
@@ -1409,7 +1469,7 @@ fn is_nothing(ty: &Type) -> bool {
 }
 
 /// The value of one `when` condition over the subject: `temporary == constant`.
-fn case_value(condition: &Expr<'_>, temporary: LocalId) -> Result<i32, String> {
+fn case_value<'a>(condition: &Expr<'a>, temporary: LocalId) -> Result<i32, String> {
     match condition {
         Expr::Equality {
             operator: kt_front::fir::EqualityOperator::Equals,
@@ -1431,10 +1491,10 @@ fn case_value(condition: &Expr<'_>, temporary: LocalId) -> Result<i32, String> {
 }
 
 /// One branch of a `when`: its value on the stack when the `when` has one, else its statements.
-fn when_branch(
-    code: &mut Code,
-    facades: &[String],
-    body: &Expr<'_>,
+fn when_branch<'a>(
+    code: &mut Code<'a>,
+    facades: &Module<'a>,
+    body: &Expr<'a>,
     result: Option<&str>,
 ) -> Result<(), String> {
     match result {
@@ -1451,11 +1511,11 @@ fn when_branch(
 /// `when` over a subject. An `Int` subject is a switch (see `int_when`); a class subject is a
 /// chain of `instanceof` checks (see `instance_when`). Each branch leaves its value on the stack
 /// (with `result`) and jumps to the end, unless it returns or falls into the end.
-fn when_expression(
-    code: &mut Code,
-    facades: &[String],
-    subject: Option<&(LocalId, Box<Expr<'_>>)>,
-    branches: &[kt_front::fir::WhenBranch<'_>],
+fn when_expression<'a>(
+    code: &mut Code<'a>,
+    facades: &Module<'a>,
+    subject: Option<&(LocalId, Box<Expr<'a>>)>,
+    branches: &[kt_front::fir::WhenBranch<'a>],
     result: Option<&str>,
     exhaustive: bool,
     line: u32,
@@ -1496,12 +1556,12 @@ fn when_expression(
 
 /// `when` over an `Int` subject. One constant is an `if`; two or more are a `tableswitch`, or a
 /// `lookupswitch` when the constants are sparse (the table would be more than twice the cases).
-fn int_when(
-    code: &mut Code,
-    facades: &[String],
+fn int_when<'a>(
+    code: &mut Code<'a>,
+    facades: &Module<'a>,
     temporary: LocalId,
     slot: u16,
-    branches: &[kt_front::fir::WhenBranch<'_>],
+    branches: &[kt_front::fir::WhenBranch<'a>],
     result: Option<&str>,
 ) -> Result<(), String> {
     code.alias(temporary, slot, "I");
@@ -1621,13 +1681,13 @@ fn int_when(
 /// it returns or falls into the end. An exhaustive `when` without `else` throws
 /// `NoWhenBranchMatchedException` where the last check fails.
 #[allow(clippy::too_many_arguments)]
-fn instance_when(
-    code: &mut Code,
-    facades: &[String],
+fn instance_when<'a>(
+    code: &mut Code<'a>,
+    facades: &Module<'a>,
     temporary: LocalId,
     (mut slot, descriptor): (u16, String),
     local: bool,
-    branches: &[kt_front::fir::WhenBranch<'_>],
+    branches: &[kt_front::fir::WhenBranch<'a>],
     result: Option<&str>,
     exhaustive: bool,
     line: u32,
@@ -1709,7 +1769,7 @@ fn class_internal_name(ty: &Type) -> Result<String, String> {
 }
 
 /// One `is` or `!is` condition on the subject temporary: the class checked, and whether negated.
-fn instance_check(condition: &Expr<'_>, temporary: LocalId) -> Result<(String, bool), String> {
+fn instance_check<'a>(condition: &Expr<'a>, temporary: LocalId) -> Result<(String, bool), String> {
     match condition {
         Expr::TypeOp {
             operator,
@@ -1732,12 +1792,12 @@ fn instance_check(condition: &Expr<'_>, temporary: LocalId) -> Result<(String, b
 
 /// `if (condition) then else otherwise` as a statement. The condition jumps to the `else` (or the
 /// end) on its negation; the `then` branch ends with a `goto` unless it returns.
-fn if_statement(
-    code: &mut Code,
-    facades: &[String],
-    condition: &Expr<'_>,
-    then: &Expr<'_>,
-    otherwise: Option<&Expr<'_>>,
+fn if_statement<'a>(
+    code: &mut Code<'a>,
+    facades: &Module<'a>,
+    condition: &Expr<'a>,
+    then: &Expr<'a>,
+    otherwise: Option<&Expr<'a>>,
 ) -> Result<(), String> {
     let else_label = code.new_label();
     jump(code, facades, condition, else_label, false)?;
@@ -1758,7 +1818,7 @@ fn if_statement(
 }
 
 /// A branch of an `if`: a block's statements, or one expression as a statement.
-fn branch(code: &mut Code, facades: &[String], expr: &Expr<'_>) -> Result<(), String> {
+fn branch<'a>(code: &mut Code<'a>, facades: &Module<'a>, expr: &Expr<'a>) -> Result<(), String> {
     match expr {
         Expr::Block { statements, .. } => {
             let scope = code.open_scope();
@@ -1778,7 +1838,7 @@ fn branch(code: &mut Code, facades: &[String], expr: &Expr<'_>) -> Result<(), St
 }
 
 /// Drops a value that nothing uses: `pop`, or `pop2` for a long or double.
-fn discard(code: &mut Code, descriptor: &str) {
+fn discard<'a>(code: &mut Code<'a>, descriptor: &str) {
     match descriptor {
         "V" => {}
         "J" | "D" => code.op(op::POP2),
@@ -1786,7 +1846,7 @@ fn discard(code: &mut Code, descriptor: &str) {
     }
 }
 
-fn ends_with_return(expr: &Expr<'_>) -> bool {
+fn ends_with_return<'a>(expr: &Expr<'a>) -> bool {
     match expr {
         Expr::Return { .. } => true,
         Expr::Block { statements, .. } => {
@@ -1798,10 +1858,10 @@ fn ends_with_return(expr: &Expr<'_>) -> bool {
 
 /// Jumps to `label` when the condition is `when_true`, and falls through otherwise. Comparisons of
 /// `Int` and `Boolean` values are one `if_icmp`; `&&` and `||` jump as kotlinc does.
-fn jump(
-    code: &mut Code,
-    facades: &[String],
-    condition: &Expr<'_>,
+fn jump<'a>(
+    code: &mut Code<'a>,
+    facades: &Module<'a>,
+    condition: &Expr<'a>,
     label: usize,
     when_true: bool,
 ) -> Result<(), String> {
@@ -1920,7 +1980,7 @@ fn jump(
     }
 }
 
-fn is_int_zero(expr: &Expr<'_>) -> bool {
+fn is_int_zero<'a>(expr: &Expr<'a>) -> bool {
     matches!(
         expr,
         Expr::Const {
@@ -1931,11 +1991,11 @@ fn is_int_zero(expr: &Expr<'_>) -> bool {
 }
 
 /// Pushes two `Int` (or `Boolean`) operands of a comparison.
-fn operands(
-    code: &mut Code,
-    facades: &[String],
-    left: &Expr<'_>,
-    right: &Expr<'_>,
+fn operands<'a>(
+    code: &mut Code<'a>,
+    facades: &Module<'a>,
+    left: &Expr<'a>,
+    right: &Expr<'a>,
 ) -> Result<(), String> {
     let first = expression(code, facades, left)?;
     let second = expression(code, facades, right)?;
@@ -1946,10 +2006,10 @@ fn operands(
 }
 
 /// A statement of a block. Each one starts a line; temporaries of a statement are freed after it.
-pub fn statement(
-    code: &mut Code,
-    facades: &[String],
-    statement: &Statement<'_>,
+pub fn statement<'a>(
+    code: &mut Code<'a>,
+    facades: &Module<'a>,
+    statement: &Statement<'a>,
 ) -> Result<(), String> {
     match statement {
         Statement::Expr(Expr::If {
@@ -2032,11 +2092,11 @@ pub fn statement(
 }
 
 /// `x = value`: `iinc` when it adds or subtracts a small constant to `x` itself, as kotlinc does.
-fn set_local(
-    code: &mut Code,
-    facades: &[String],
+fn set_local<'a>(
+    code: &mut Code<'a>,
+    facades: &Module<'a>,
     id: LocalId,
-    value: &Expr<'_>,
+    value: &Expr<'a>,
 ) -> Result<(), String> {
     let (slot, descriptor) = code.slot_of(id);
     if let Expr::Call {
@@ -2102,14 +2162,14 @@ fn int_range<'e, 'a>(iterable: &'e Expr<'a>) -> Option<(&'e Expr<'a>, &'e Expr<'
 /// `k < last + 1` at the head; otherwise the test is at the head and again before the increment,
 /// so the loop does not overflow at `Int.MAX_VALUE`. The `k` local ends at the loop's exit.
 #[allow(clippy::too_many_arguments)]
-fn counted_loop(
-    code: &mut Code,
-    facades: &[String],
+fn counted_loop<'a>(
+    code: &mut Code<'a>,
+    facades: &Module<'a>,
     loop_key: u32,
     variable: LocalId,
-    first: &Expr<'_>,
-    last: &Expr<'_>,
-    body: &Expr<'_>,
+    first: &Expr<'a>,
+    last: &Expr<'a>,
+    body: &Expr<'a>,
     line: u32,
 ) -> Result<(), String> {
     code.line(line);

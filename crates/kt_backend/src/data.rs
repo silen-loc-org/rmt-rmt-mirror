@@ -27,7 +27,7 @@ pub const CLASS_FLAG: i32 = DATA_CLASS;
 
 /// The descriptor of a property of a data class: `I` or `Ljava/lang/String;`. Other types, and
 /// nullable properties, are not lowered yet.
-fn property_descriptor(property: &PropertySymbol<'_>) -> Result<String, String> {
+fn property_descriptor<'a>(property: &PropertySymbol<'a>) -> Result<String, String> {
     let descriptor = code::descriptor(&property.ty)?;
     let supported = match &property.ty {
         Type::Class { nullable, .. } => !nullable,
@@ -76,9 +76,9 @@ fn method(
 
 /// The members of a data class, in kotlinc's order: `componentN` for each property, `copy`,
 /// `copy$default`, `toString`, `hashCode` and `equals`.
-pub fn members(
+pub fn members<'a>(
     class: &str,
-    properties: &[Rc<PropertySymbol<'_>>],
+    properties: &[Rc<PropertySymbol<'a>>],
 ) -> Result<Vec<MethodNode>, String> {
     let descriptors = properties
         .iter()
@@ -134,7 +134,11 @@ fn parameters_descriptor(descriptors: &[String]) -> String {
 
 /// `public final C copy(T1 a, ...)`: a `String` parameter is null-checked, and the class is built
 /// from the parameters.
-fn copy(class: &str, properties: &[Rc<PropertySymbol<'_>>], descriptors: &[String]) -> MethodNode {
+fn copy<'a>(
+    class: &str,
+    properties: &[Rc<PropertySymbol<'a>>],
+    descriptors: &[String],
+) -> MethodNode {
     let mut code = Code::default();
     let start = code.new_label();
     code.mark(start);
@@ -191,9 +195,9 @@ fn copy(class: &str, properties: &[Rc<PropertySymbol<'_>>], descriptors: &[Strin
 /// `public static synthetic C copy$default(C self, T1 a, ..., int mask, Object marker)`: each
 /// property the mask leaves unchanged is read from `self`, then `copy` is called. The parameters
 /// have no names in the table, as kotlinc writes them.
-fn copy_default(
+fn copy_default<'a>(
     class: &str,
-    properties: &[Rc<PropertySymbol<'_>>],
+    properties: &[Rc<PropertySymbol<'a>>],
     descriptors: &[String],
 ) -> MethodNode {
     let mut code = Code::default();
@@ -252,9 +256,9 @@ fn copy_default(
 }
 
 /// `public String toString()`: `C(a=1, b=x)`, each property with its name, then the `)`.
-fn to_string(
+fn to_string<'a>(
     class: &str,
-    properties: &[Rc<PropertySymbol<'_>>],
+    properties: &[Rc<PropertySymbol<'a>>],
     descriptors: &[String],
 ) -> MethodNode {
     let mut code = Code::default();
@@ -312,7 +316,7 @@ fn to_string(
 }
 
 /// `StringBuilder.append` of a value of the descriptor: `I` and `C` have their own overloads.
-fn append(code: &mut Code, descriptor: &str) {
+fn append<'a>(code: &mut Code<'a>, descriptor: &str) {
     let parameter = match descriptor {
         "I" => "I",
         "C" => "C",
@@ -329,9 +333,9 @@ fn append(code: &mut Code, descriptor: &str) {
 
 /// `public int hashCode()`: `31 * h + hash(property)` over the properties, from the first one's
 /// hash, which is kept in `result`.
-fn hash_code(
+fn hash_code<'a>(
     class: &str,
-    properties: &[Rc<PropertySymbol<'_>>],
+    properties: &[Rc<PropertySymbol<'a>>],
     descriptors: &[String],
 ) -> MethodNode {
     let mut code = Code::default();
@@ -394,9 +398,9 @@ fn hash_code(
 }
 
 /// `public boolean equals(Object other)`: identity, then the class, then each property in turn.
-fn equals(
+fn equals<'a>(
     class: &str,
-    properties: &[Rc<PropertySymbol<'_>>],
+    properties: &[Rc<PropertySymbol<'a>>],
     descriptors: &[String],
 ) -> MethodNode {
     let mut code = Code::default();
@@ -472,9 +476,9 @@ fn equals(
 
 /// The metadata of the members of a data class that a call can name: `componentN`, `copy`,
 /// `equals`, `hashCode` and `toString`, in kotlinc's order.
-pub fn metadata(
+pub fn metadata<'a>(
     class: &str,
-    properties: &[Rc<PropertySymbol<'_>>],
+    properties: &[Rc<PropertySymbol<'a>>],
 ) -> Result<Vec<FunctionSignature>, String> {
     let member = DEFAULT_FLAGS + SYNTHESIZED_MEMBER;
     let overriding = member + OPEN_MODALITY + RETURN_VALUE_STATUS;

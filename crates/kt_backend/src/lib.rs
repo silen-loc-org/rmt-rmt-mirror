@@ -6,7 +6,9 @@ mod class;
 mod code;
 mod data;
 mod facade;
+mod inline;
 mod lambda;
+mod module;
 
 use kt_front::check::ModuleCheck;
 
@@ -17,9 +19,9 @@ pub struct Output {
 }
 
 /// Compiles the module: one file facade per source file that declares top-level functions.
-pub fn compile(
+pub fn compile<'a>(
     files: &[kt_front::SourceFile],
-    check: &ModuleCheck<'_>,
+    check: &ModuleCheck<'a>,
     module: Option<&str>,
 ) -> Result<Vec<Output>, String> {
     let facades: Vec<String> = files
@@ -32,6 +34,8 @@ pub fn compile(
             facade::facade_name(&file.package(), source_file)
         })
         .collect();
+    let lines: Vec<u32> = files.iter().map(|file| file.lines).collect();
+    let shared = module::Module::new(facades, &lines, check);
     let nested: Vec<kt_asm::tree::InnerClassNode> = check
         .classes
         .iter()
@@ -58,7 +62,7 @@ pub fn compile(
                     Vec::new()
                 };
             let mut class =
-                class::class(checked, &source_file, &facades, module, &sealed_subclasses)?;
+                class::class(checked, &source_file, &shared, module, &sealed_subclasses)?;
             referenced_nested(&mut class, &nested);
             outputs.push(Output {
                 path: format!("{}.class", class.name),
@@ -69,7 +73,7 @@ pub fn compile(
         if functions.is_empty() {
             continue;
         }
-        let facade = &facades[index];
+        let facade = shared[index].clone();
         let type_aliases = check.type_aliases[index]
             .iter()
             .map(|(name, ty)| {
@@ -80,20 +84,71 @@ pub fn compile(
             })
             .collect::<Result<Vec<_>, String>>()?;
         let mut class = facade::class(
-            facade,
+            &facade,
             &source_file,
             functions,
-            &facades,
+            &shared,
             module,
             &type_aliases,
         )?;
         referenced_nested(&mut class, &nested);
+        if let Some(text) = source_map(&shared, index, &facade, &source_file, file.lines) {
+            class.source_debug = Some(text.clone());
+            class
+                .invisible_annotations
+                .push(kt_asm::tree::AnnotationNode {
+                    descriptor: "Lkotlin/jvm/internal/SourceDebugExtension;".to_owned(),
+                    values: vec![(
+                        "value".to_owned(),
+                        kt_asm::annotation::AnnotationValue::Array(vec![
+                            kt_asm::annotation::AnnotationValue::String(text),
+                        ]),
+                    )],
+                });
+        }
         outputs.push(Output {
             path: format!("{facade}.class"),
             bytes: class.to_bytes(),
         });
     }
     Ok(outputs)
+}
+
+/// The source map of a file's inlined code, which `SourceDebugExtension` holds: the lines of each
+/// inline function body (`Kotlin` stratum) and the call lines that they are inlined at
+/// (`KotlinDebug`), with the virtual lines that they map to. None when nothing is inlined.
+fn source_map(
+    shared: &module::Module<'_>,
+    file: usize,
+    facade: &str,
+    source_file: &str,
+    lines: u32,
+) -> Option<String> {
+    let ranges = shared.ranges(file);
+    if ranges.is_empty() {
+        return None;
+    }
+    let simple = facade.rsplit('/').next().unwrap_or(facade);
+    let mut text = format!(
+        "SMAP\n{source_file}\nKotlin\n*S Kotlin\n*F\n+ 1 {source_file}\n{simple}\n*L\n1#1,{lines}:1\n"
+    );
+    for range in &ranges {
+        text.push_str(&format!(
+            "{}#1,{}:{}\n",
+            range.first, range.count, range.virt
+        ));
+    }
+    text.push_str(&format!(
+        "*S KotlinDebug\n*F\n+ 1 {source_file}\n{simple}\n*L\n"
+    ));
+    for range in &ranges {
+        text.push_str(&format!(
+            "{}#1:{},{}\n",
+            range.call_line, range.virt, range.count
+        ));
+    }
+    text.push_str("*E\n");
+    Some(text)
 }
 
 /// Adds the `InnerClasses` entry of each nested class that the class refers to, in the order of

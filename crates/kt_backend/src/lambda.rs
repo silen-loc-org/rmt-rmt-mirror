@@ -3,6 +3,7 @@
 //! (`main$lambda$0`), and its value is made by an `invokedynamic` through `LambdaMetafactory`. A
 //! call of a function value is an `invokeinterface` of `FunctionN.invoke`, with boxed arguments.
 
+use crate::module::Module;
 use kt_asm::opcodes as op;
 use kt_asm::symbols::{Constant, Handle};
 use kt_asm::tree::{Insn, MethodNode};
@@ -17,7 +18,7 @@ const UNIT: &str = "Lkotlin/Unit;";
 const METAFACTORY: &str = "(Ljava/lang/invoke/MethodHandles$Lookup;Ljava/lang/String;Ljava/lang/invoke/MethodType;Ljava/lang/invoke/MethodType;Ljava/lang/invoke/MethodHandle;Ljava/lang/invoke/MethodType;)Ljava/lang/invoke/CallSite;";
 
 /// Whether a type is a function type `FunctionN` of the standard library.
-fn is_function_type(ty: &Type) -> bool {
+pub fn is_function_type(ty: &Type) -> bool {
     matches!(ty, Type::Class { id, .. } if id.package == "kotlin"
         && id.relative.strip_prefix("Function").is_some_and(|rest| rest.parse::<u32>().is_ok()))
 }
@@ -76,7 +77,7 @@ pub fn boxed(descriptor: &str) -> String {
 }
 
 /// Boxes the value on the stack (`Integer.valueOf` and the like); references are left as they are.
-pub fn box_value(code: &mut Code, descriptor: &str) -> String {
+pub fn box_value<'a>(code: &mut Code<'a>, descriptor: &str) -> String {
     let (owner, parameter) = match descriptor {
         "I" => ("java/lang/Integer", "I"),
         "Z" => ("java/lang/Boolean", "Z"),
@@ -99,8 +100,8 @@ pub fn box_value(code: &mut Code, descriptor: &str) -> String {
 /// Turns the `Object` that `FunctionN.invoke` returns into the value of the call's return type.
 /// A `Unit` result is dropped, and a primitive is read from its wrapper with `Number` or the
 /// wrapper's own accessor, as kotlinc does.
-pub fn unbox_result(code: &mut Code, descriptor: &str) -> Result<String, String> {
-    let number = |code: &mut Code, method: &str, descriptor: &str| {
+pub fn unbox_result<'a>(code: &mut Code<'a>, descriptor: &str) -> Result<String, String> {
+    let number = |code: &mut Code<'a>, method: &str, descriptor: &str| {
         code.insn(Insn::Type(op::CHECKCAST, "java/lang/Number".to_owned()));
         code.insn(Insn::Method(
             op::INVOKEVIRTUAL,
@@ -150,7 +151,7 @@ pub fn unbox_result(code: &mut Code, descriptor: &str) -> Result<String, String>
 }
 
 /// Pops a value that nothing uses.
-fn discard(code: &mut Code, descriptor: &str) {
+fn discard<'a>(code: &mut Code<'a>, descriptor: &str) {
     match descriptor {
         "V" => {}
         "J" | "D" => code.op(op::POP2),
@@ -160,10 +161,10 @@ fn discard(code: &mut Code, descriptor: &str) {
 
 /// The body of a lambda method: its statements, or its expression, then the return. A `Unit`
 /// lambda returns the `Unit` object at the lambda's line.
-fn lower_body(
-    code: &mut Code,
-    facades: &[String],
-    body: &Expr<'_>,
+fn lower_body<'a>(
+    code: &mut Code<'a>,
+    facades: &Module<'a>,
+    body: &Expr<'a>,
     return_descriptor: &str,
     line: u32,
 ) -> Result<(), String> {
@@ -232,7 +233,11 @@ fn lower_body(
 
 /// A lambda: its method is added to the code's lambdas, and the value is an `invokedynamic` that
 /// makes the function object from that method. Returns the descriptor of the function interface.
-pub fn lambda(code: &mut Code, facades: &[String], lambda: &Lambda<'_>) -> Result<String, String> {
+pub fn lambda<'a>(
+    code: &mut Code<'a>,
+    facades: &Module<'a>,
+    lambda: &Lambda<'a>,
+) -> Result<String, String> {
     if lambda.receiver.is_some() {
         return Err("lambdas with a receiver are not lowered yet".to_owned());
     }
@@ -312,12 +317,12 @@ pub fn lambda(code: &mut Code, facades: &[String], lambda: &Lambda<'_>) -> Resul
 
 /// A call of a function value, `f(a, b)`: the receiver, the arguments boxed, `FunctionN.invoke`, and
 /// the result read back from its box.
-pub fn invoke(
-    code: &mut Code,
-    facades: &[String],
-    receiver: &Expr<'_>,
-    function: &FunctionSymbol<'_>,
-    args: &[Argument<'_>],
+pub fn invoke<'a>(
+    code: &mut Code<'a>,
+    facades: &Module<'a>,
+    receiver: &Expr<'a>,
+    function: &FunctionSymbol<'a>,
+    args: &[Argument<'a>],
 ) -> Result<String, String> {
     let receiver_type = receiver.ty();
     let (params, ret) = function_types(&receiver_type)?;

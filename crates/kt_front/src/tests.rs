@@ -37,6 +37,7 @@ fn files(sources: &[&str]) -> Vec<SourceFile> {
         .enumerate()
         .map(|(index, text)| SourceFile {
             path: format!("{index}.kt"),
+            lines: text.matches('\n').count() as u32 + 1,
             file: kt_parse::parse(text).expect("parses"),
         })
         .collect()
@@ -285,10 +286,13 @@ fn classpath_with(jars: &[PathBuf]) -> Option<Classpath> {
 fn check_sources(paths: &[PathBuf], classpath: &Classpath) -> Vec<String> {
     let sources: Vec<SourceFile> = paths
         .iter()
-        .map(|path| SourceFile {
-            path: path.display().to_string(),
-            file: kt_parse::parse(&std::fs::read_to_string(path).expect("readable"))
-                .expect("parses"),
+        .map(|path| {
+            let text = std::fs::read_to_string(path).expect("readable");
+            SourceFile {
+                path: path.display().to_string(),
+                lines: text.matches('\n').count() as u32 + 1,
+                file: kt_parse::parse(&text).expect("parses"),
+            }
         })
         .collect();
     let module = SourceModule::new(&sources);

@@ -13,6 +13,8 @@ use crate::names::ClassId;
 pub struct SourceFile {
     pub path: String,
     pub file: File,
+    /// The number of lines of the text, counting the line after the last newline as kotlinc does.
+    pub lines: u32,
 }
 
 impl SourceFile {

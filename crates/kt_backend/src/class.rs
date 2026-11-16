@@ -3,6 +3,7 @@
 //! supertype is `Any`, a primary constructor whose parameters are all either `val` properties or
 //! plain parameters, no other property, and final member functions.
 
+use crate::module::Module;
 use kt_asm::opcodes as op;
 use kt_asm::symbols::Constant;
 use kt_asm::tree::{ClassNode, FieldNode, InnerClassNode, Insn, MethodNode};
@@ -30,10 +31,10 @@ fn index_id(index: usize) -> u32 {
 }
 
 /// The class file of a source class, as a tree. `facades` names the facade of every source file.
-pub fn class(
-    checked: &CheckedClass<'_>,
+pub fn class<'a>(
+    checked: &CheckedClass<'a>,
     source_file: &str,
-    facades: &[String],
+    facades: &Module<'a>,
     module: Option<&str>,
     sealed_subclasses: &[String],
 ) -> Result<ClassNode, String> {
@@ -336,14 +337,14 @@ fn object_initializer(class: &str) -> MethodNode {
 /// are null-checked as kotlinc checks them, the super constructor is called, and each `val` is
 /// stored in its field. The line of the class declaration is set at the super call.
 #[allow(clippy::too_many_arguments)]
-fn constructor_method(
+fn constructor_method<'a>(
     class: &str,
     line: u32,
     parameters: &[&kt_front::symbols::ValueParam],
     descriptor: &str,
-    properties: &[std::rc::Rc<kt_front::symbols::PropertySymbol<'_>>],
-    super_call: Option<&Expr<'_>>,
-    facades: &[String],
+    properties: &[std::rc::Rc<kt_front::symbols::PropertySymbol<'a>>],
+    super_call: Option<&Expr<'a>>,
+    facades: &Module<'a>,
     private: bool,
 ) -> Result<MethodNode, String> {
     let mut code = Code::default();
@@ -479,10 +480,10 @@ fn constructor_method(
 
 /// `public final T getName() { return this.name; }`: the field, read in the class, with the line of
 /// the class declaration.
-fn getter_method(
+fn getter_method<'a>(
     class: &str,
     line: u32,
-    property: &kt_front::symbols::PropertySymbol<'_>,
+    property: &kt_front::symbols::PropertySymbol<'a>,
     getter: &str,
     descriptor: &str,
 ) -> MethodNode {
@@ -531,10 +532,10 @@ fn code_load_opcode(descriptor: &str) -> i32 {
 
 /// An interface: an abstract interface with no constructor and no properties, whose member
 /// functions are all abstract (its default methods are not lowered yet).
-fn interface_class(
-    checked: &CheckedClass<'_>,
+fn interface_class<'a>(
+    checked: &CheckedClass<'a>,
     source_file: &str,
-    facades: &[String],
+    facades: &Module<'a>,
     module: Option<&str>,
 ) -> Result<ClassNode, String> {
     let symbol = &checked.symbol;
@@ -641,8 +642,8 @@ fn sealed_marker_constructor(class: &str) -> MethodNode {
 /// kotlinc gives it the superclass `Enum<C>` with the private constructor `(String, int)`, the entry
 /// fields, `$VALUES` and `$ENTRIES`, and the members `values`, `valueOf`, `getEntries` and the
 /// synthetic `$values`, which the static initializer calls to build the array.
-fn enum_class(
-    checked: &CheckedClass<'_>,
+fn enum_class<'a>(
+    checked: &CheckedClass<'a>,
     source_file: &str,
     module: Option<&str>,
 ) -> Result<ClassNode, String> {
@@ -1015,7 +1016,7 @@ fn enum_initializer(
 }
 
 /// The simple name of a class's companion object: `Companion` for an unnamed one.
-fn companion_simple_name(symbol: &kt_front::symbols::ClassSymbol<'_>) -> Option<String> {
+fn companion_simple_name<'a>(symbol: &kt_front::symbols::ClassSymbol<'a>) -> Option<String> {
     symbol.companion.as_ref().map(|companion| {
         companion
             .relative
@@ -1088,10 +1089,10 @@ fn companion_initializer(outer: &str, companion: &str, field: &str) -> MethodNod
 /// A companion object: a final class of its own, with a private constructor, its functions, the
 /// synthetic constructor that the outer class calls with a `null` marker, and the `InnerClasses`
 /// entry of itself. Its metadata has the companion kind.
-fn companion_class(
-    checked: &CheckedClass<'_>,
+fn companion_class<'a>(
+    checked: &CheckedClass<'a>,
     source_file: &str,
-    facades: &[String],
+    facades: &Module<'a>,
     module: Option<&str>,
 ) -> Result<ClassNode, String> {
     let symbol = &checked.symbol;

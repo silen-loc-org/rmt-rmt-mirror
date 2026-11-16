@@ -1,6 +1,7 @@
 //! The file facade of a source file: the class that holds its top-level functions, with the
 //! `main(String[])` entry point kotlinc adds for a `main` function, and `kotlin.Metadata`.
 
+use crate::module::Module;
 use kt_asm::annotation::AnnotationValue;
 use kt_asm::opcodes as op;
 use kt_asm::symbols::Constant;
@@ -9,8 +10,8 @@ use kt_front::check::CheckedFunction;
 use kt_front::fir::Expr;
 use kt_front::symbols::{FunctionSymbol, Modality, Origin, Owner, Visibility};
 use kt_metadata::{
-    ABSTRACT_MODALITY, DEFAULT_FLAGS, FunctionSignature, METADATA_VERSION, OPEN_MODALITY,
-    TypeAliasSignature, ValueParameter, encode_file_facade,
+    ABSTRACT_MODALITY, DEFAULT_FLAGS, FUNCTION_FLAG_INLINE, FunctionSignature, METADATA_VERSION,
+    OPEN_MODALITY, TypeAliasSignature, ValueParameter, encode_file_facade,
 };
 
 use crate::code::{self, Code};
@@ -42,11 +43,11 @@ pub fn facade_name(package: &str, source_file: &str) -> String {
 
 /// The class of one file facade. `facades` holds the facade of every source file of the module,
 /// for the calls between files.
-pub fn class(
+pub fn class<'a>(
     facade: &str,
     source_file: &str,
-    functions: &[CheckedFunction<'_>],
-    facades: &[String],
+    functions: &[CheckedFunction<'a>],
+    facades: &Module<'a>,
     module: Option<&str>,
     type_aliases: &[TypeAliasSignature],
 ) -> Result<ClassNode, String> {
@@ -148,9 +149,9 @@ pub fn annotation(descriptor: &str) -> AnnotationNode {
 /// mask of the parameters that were left out, and a `null` marker. Each defaulted parameter whose
 /// bit is set takes its default value, then the function is called. kotlinc makes it public unless
 /// the function is private, and writes no line numbers or local variable names for it.
-pub fn default_method(
-    function: &CheckedFunction<'_>,
-    facades: &[String],
+pub fn default_method<'a>(
+    function: &CheckedFunction<'a>,
+    facades: &Module<'a>,
 ) -> Result<Option<MethodNode>, String> {
     let symbol = &function.symbol;
     if !function.body.defaults.iter().any(Option::is_some) {
@@ -248,8 +249,8 @@ pub fn default_method(
 
 /// The `Signature` attribute of a function whose parameters or return type have type arguments,
 /// such as `(Ljava/util/List<Ljava/lang/String;>;)Ljava/util/List<Ljava/lang/String;>;`.
-fn generic_signature(
-    symbol: &FunctionSymbol<'_>,
+fn generic_signature<'a>(
+    symbol: &FunctionSymbol<'a>,
     names: &[String],
 ) -> Result<Option<String>, String> {
     let generic = |ty: &kt_front::types::Type| matches!(ty, kt_front::types::Type::Class { args, .. } if !args.is_empty());
@@ -285,8 +286,8 @@ fn generic_signature(
 }
 
 /// A type in a `Signature`: a type parameter of the function is `T<name>;`, else its generic form.
-fn generic_type(
-    symbol: &FunctionSymbol<'_>,
+fn generic_type<'a>(
+    symbol: &FunctionSymbol<'a>,
     names: &[String],
     ty: &kt_front::types::Type,
 ) -> Result<String, String> {
@@ -297,8 +298,8 @@ fn generic_type(
 }
 
 /// The declared name of a type parameter of the function that a type is, if it is one.
-fn type_parameter_name(
-    symbol: &FunctionSymbol<'_>,
+fn type_parameter_name<'a>(
+    symbol: &FunctionSymbol<'a>,
     names: &[String],
     ty: &kt_front::types::Type,
 ) -> Option<String> {
@@ -311,7 +312,7 @@ fn type_parameter_name(
 
 /// The names of the type parameters of a function, which must be unbounded: a bound is not
 /// lowered yet.
-fn type_parameter_names(symbol: &FunctionSymbol<'_>) -> Result<Vec<String>, String> {
+fn type_parameter_names<'a>(symbol: &FunctionSymbol<'a>) -> Result<Vec<String>, String> {
     if symbol.type_params.is_empty() {
         return Ok(Vec::new());
     }
@@ -342,9 +343,9 @@ fn type_parameter_names(symbol: &FunctionSymbol<'_>) -> Result<Vec<String>, Stri
 
 /// A function's method, the lambda methods made by its body (which the class lists after its
 /// entry point), and its metadata signature.
-pub fn lower_function(
-    function: &CheckedFunction<'_>,
-    facades: &[String],
+pub fn lower_function<'a>(
+    function: &CheckedFunction<'a>,
+    facades: &Module<'a>,
     instance: Option<&str>,
 ) -> Result<(MethodNode, Vec<MethodNode>, FunctionSignature), String> {
     let symbol = &function.symbol;
@@ -370,6 +371,9 @@ pub fn lower_function(
         (None, _) => String::new(),
     };
     code.function_name = symbol.name.clone();
+    if let Origin::Source { file } = &symbol.origin {
+        code.file = *file;
+    }
     let start = code.new_label();
     code.mark(start);
     if let Some(owner) = instance {
@@ -406,6 +410,14 @@ pub fn lower_function(
         }
     }
 
+    if symbol.flags.inline {
+        // An inline function's own method starts with the marker of its expansions, set to 0.
+        let slot = code.temporary("I");
+        code.push_int(0);
+        code.store("I", slot);
+        let marker_start = code.here();
+        code.name_local(&format!("$i$f${}", symbol.name), "I", slot, marker_start);
+    }
     match &function.body.body {
         Some(Expr::Block {
             statements,
@@ -534,12 +546,20 @@ pub fn lower_function(
         return_type_parameter: type_parameter_name(symbol, &names, &symbol.return_type),
         return_alias: function.return_alias.clone(),
         jvm_descriptor: (has_vararg || !names.is_empty()).then_some(jvm_descriptor),
-        version_requirement: false,
+        version_requirement: symbol.flags.inline
+            && symbol.params.iter().any(|value| {
+                value.vararg_element.is_none() && crate::lambda::is_function_type(&value.ty)
+            }),
         flags: visibility_flags(symbol.visibility)
             + if abstract_member {
                 ABSTRACT_MODALITY
             } else if open {
                 OPEN_MODALITY
+            } else {
+                0
+            }
+            + if symbol.flags.inline {
+                FUNCTION_FLAG_INLINE as i32
             } else {
                 0
             },

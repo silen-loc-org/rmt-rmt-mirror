@@ -140,6 +140,7 @@ fn parse_sources(arguments: &Arguments) -> Result<Vec<kt_front::SourceFile>, Str
             kt_parse::parse(&text).map_err(|error| format!("{}: {error}", source.display()))?;
         files.push(kt_front::SourceFile {
             path: source.display().to_string(),
+            lines: text.matches('\n').count() as u32 + 1,
             file,
         });
     }
@@ -312,6 +313,7 @@ fn resolve_types(arguments: &Arguments) -> Result<(), String> {
             kt_parse::parse(&text).map_err(|error| format!("{}: {error}", source.display()))?;
         files.push(kt_front::SourceFile {
             path: source.display().to_string(),
+            lines: text.matches('\n').count() as u32 + 1,
             file,
         });
     }
