@@ -55,13 +55,16 @@ impl Code {
     /// Starts a line: a label at the current position, with the line number. Returns the label.
     pub fn line(&mut self, line: u32) -> usize {
         let label = self.here();
-        self.lines.push((label, line));
+        self.line_at(label, line);
         label
     }
 
-    /// A line that starts at an existing label, such as the increment of a loop.
+    /// A line that starts at an existing label, such as the increment of a loop. A line that is the
+    /// same as the one before it is not written again, as kotlinc does.
     pub fn line_at(&mut self, label: usize, line: u32) {
-        self.lines.push((label, line));
+        if self.lines.last().is_none_or(|&(_, last)| last != line) {
+            self.lines.push((label, line));
+        }
     }
 
     pub fn op(&mut self, opcode: i32) {
@@ -417,6 +420,19 @@ pub fn expression(code: &mut Code, facades: &[String], expr: &Expr<'_>) -> Resul
             ty,
             ..
         } => new_instance(code, facades, constructor, args, ty),
+        Expr::TypeOp {
+            operator: kt_front::fir::TypeOperator::SmartCast,
+            operand,
+            target,
+            ..
+        } => {
+            let pushed = expression(code, facades, operand)?;
+            let wanted = descriptor(target)?;
+            if pushed != wanted {
+                code.insn(Insn::Type(op::CHECKCAST, class_internal_name(target)?));
+            }
+            Ok(wanted)
+        }
         Expr::Super { ty, .. } => {
             code.insn(Insn::Var(op::ALOAD, 0));
             descriptor(ty)
@@ -428,6 +444,8 @@ pub fn expression(code: &mut Code, facades: &[String], expr: &Expr<'_>) -> Resul
             subject,
             branches,
             ty,
+            exhaustive,
+            line,
             ..
         } => {
             let result = if is_unit(ty) || is_nothing(ty) {
@@ -435,7 +453,15 @@ pub fn expression(code: &mut Code, facades: &[String], expr: &Expr<'_>) -> Resul
             } else {
                 Some(descriptor(ty)?)
             };
-            when_expression(code, facades, subject.as_ref(), branches, result.as_deref())
+            when_expression(
+                code,
+                facades,
+                subject.as_ref(),
+                branches,
+                result.as_deref(),
+                *exhaustive,
+                *line,
+            )
         }
         Expr::SetLocal { id, value, .. } => {
             set_local(code, facades, *id, value)?;
@@ -678,6 +704,15 @@ pub fn arguments(
                 "{}: only plain arguments are lowered yet",
                 function.name
             ));
+        };
+        // A smart cast passed on as its declared type needs no cast: the operand is passed.
+        let value = match value {
+            Expr::TypeOp {
+                operator: kt_front::fir::TypeOperator::SmartCast,
+                operand,
+                ..
+            } => &**operand,
+            other => other,
         };
         let pushed = expression(code, facades, value)?;
         if let Some(parameter) = function.params.get(index) {
@@ -967,39 +1002,63 @@ fn when_branch(
     }
 }
 
-/// `when` over an `Int` subject. One constant is an `if`; two or more are a `tableswitch`, or a
-/// `lookupswitch` when the constants are sparse (the table would be more than twice the cases).
-/// Each branch leaves its value on the stack (with `result`) and jumps to the end, unless it returns
-/// or falls into the end.
+/// `when` over a subject. An `Int` subject is a switch (see `int_when`); a class subject is a
+/// chain of `instanceof` checks (see `instance_when`). Each branch leaves its value on the stack
+/// (with `result`) and jumps to the end, unless it returns or falls into the end.
 fn when_expression(
     code: &mut Code,
     facades: &[String],
     subject: Option<&(LocalId, Box<Expr<'_>>)>,
     branches: &[kt_front::fir::WhenBranch<'_>],
     result: Option<&str>,
+    exhaustive: bool,
+    line: u32,
 ) -> Result<String, String> {
     let (temporary, value) =
         subject.ok_or_else(|| "a when without subject is not lowered yet".to_owned())?;
     let saved = code.save_slots();
-    let slot = match &**value {
-        Expr::GetLocal { id, .. } => {
-            let (slot, descriptor) = code.slot_of(*id);
-            if descriptor != "I" {
-                return Err("a when over other than Int is not lowered yet".to_owned());
-            }
-            slot
-        }
+    let local = matches!(&**value, Expr::GetLocal { .. });
+    let (slot, descriptor) = match &**value {
+        Expr::GetLocal { id, .. } => code.slot_of(*id),
         other => {
-            if expression(code, facades, other)? != "I" {
-                return Err("a when over other than Int is not lowered yet".to_owned());
-            }
-            let slot = code.temporary("I");
-            code.store("I", slot);
-            slot
+            let descriptor = expression(code, facades, other)?;
+            let slot = code.temporary(&descriptor);
+            code.store(&descriptor, slot);
+            (slot, descriptor)
         }
     };
-    code.alias(*temporary, slot, "I");
+    if descriptor == "I" {
+        int_when(code, facades, *temporary, slot, branches, result)?;
+    } else if descriptor.starts_with('L') {
+        instance_when(
+            code,
+            facades,
+            *temporary,
+            (slot, descriptor),
+            local,
+            branches,
+            result,
+            exhaustive,
+            line,
+        )?;
+    } else {
+        return Err("a when over this type is not lowered yet".to_owned());
+    }
+    code.free_temporaries(saved);
+    Ok(result.unwrap_or("V").to_owned())
+}
 
+/// `when` over an `Int` subject. One constant is an `if`; two or more are a `tableswitch`, or a
+/// `lookupswitch` when the constants are sparse (the table would be more than twice the cases).
+fn int_when(
+    code: &mut Code,
+    facades: &[String],
+    temporary: LocalId,
+    slot: u16,
+    branches: &[kt_front::fir::WhenBranch<'_>],
+    result: Option<&str>,
+) -> Result<(), String> {
+    code.alias(temporary, slot, "I");
     let mut cases: Vec<(i32, usize)> = Vec::new();
     let mut else_index = None;
     for (index, branch) in branches.iter().enumerate() {
@@ -1007,7 +1066,7 @@ fn when_expression(
             else_index = Some(index);
         }
         for condition in &branch.conditions {
-            let value = case_value(condition, *temporary)?;
+            let value = case_value(condition, temporary)?;
             if !cases.iter().any(|(case, _)| *case == value) {
                 cases.push((value, index));
             }
@@ -1107,8 +1166,122 @@ fn when_expression(
         code.line(branches[index].line);
         when_branch(code, facades, &branches[index].body, result)?;
     }
-    code.free_temporaries(saved);
-    Ok(result.unwrap_or("V").to_owned())
+    Ok(())
+}
+
+/// `when` over a class subject: one `instanceof` check per branch, in order. The subject is copied
+/// to a temporary only with two or more checks, as kotlinc does; each branch's line is set at its
+/// check, and it jumps to the next check on failure. A branch ends with a `goto` to the end unless
+/// it returns or falls into the end. An exhaustive `when` without `else` throws
+/// `NoWhenBranchMatchedException` where the last check fails.
+#[allow(clippy::too_many_arguments)]
+fn instance_when(
+    code: &mut Code,
+    facades: &[String],
+    temporary: LocalId,
+    (mut slot, descriptor): (u16, String),
+    local: bool,
+    branches: &[kt_front::fir::WhenBranch<'_>],
+    result: Option<&str>,
+    exhaustive: bool,
+    line: u32,
+) -> Result<(), String> {
+    let checks: Vec<Option<(String, bool)>> = branches
+        .iter()
+        .map(|branch| match branch.conditions.as_slice() {
+            [] => Ok(None),
+            [condition] => instance_check(condition, temporary).map(Some),
+            _ => Err("a when branch with several conditions is not lowered yet".to_owned()),
+        })
+        .collect::<Result<_, _>>()?;
+    let check_count = checks.iter().filter(|check| check.is_some()).count();
+    if local && check_count >= 2 {
+        code.load(&descriptor, slot);
+        let copy = code.temporary(&descriptor);
+        code.store(&descriptor, copy);
+        slot = copy;
+    }
+    code.alias(temporary, slot, &descriptor);
+    let end = code.new_label();
+    let else_index = checks.iter().position(Option::is_none);
+    let last_check = checks.iter().rposition(Option::is_some);
+    for (index, branch) in branches.iter().enumerate() {
+        let Some((class, negated)) = &checks[index] else {
+            continue;
+        };
+        if check_count == 1 {
+            code.load(&descriptor, slot);
+            code.line(branch.line);
+        } else {
+            code.line(branch.line);
+            code.load(&descriptor, slot);
+        }
+        code.insn(Insn::Type(op::INSTANCEOF, class.clone()));
+        let next = code.new_label();
+        code.insn(Insn::Jump(if *negated { op::IFNE } else { op::IFEQ }, next));
+        when_branch(code, facades, &branch.body, result)?;
+        let falls_into_end = else_index.is_none() && Some(index) == last_check && !exhaustive;
+        if !ends_with_return(&branch.body) && !falls_into_end {
+            code.insn(Insn::Jump(op::GOTO, end));
+        }
+        code.mark(next);
+    }
+    match else_index {
+        Some(index) => {
+            if !matches!(branches[index].body, Expr::Block { .. }) {
+                code.line(branches[index].line);
+            }
+            when_branch(code, facades, &branches[index].body, result)?;
+        }
+        None if exhaustive => {
+            const NO_WHEN_BRANCH: &str = "kotlin/NoWhenBranchMatchedException";
+            code.line(line);
+            code.insn(Insn::Type(op::NEW, NO_WHEN_BRANCH.to_owned()));
+            code.op(op::DUP);
+            code.insn(Insn::Method(
+                op::INVOKESPECIAL,
+                NO_WHEN_BRANCH.to_owned(),
+                "<init>".to_owned(),
+                "()V".to_owned(),
+                false,
+            ));
+            code.op(op::ATHROW);
+        }
+        None => {}
+    }
+    code.mark(end);
+    Ok(())
+}
+
+/// The JVM internal name of a class type, such as `Shape` or `java/lang/String`.
+fn class_internal_name(ty: &Type) -> Result<String, String> {
+    descriptor(ty)?
+        .strip_prefix('L')
+        .and_then(|rest| rest.strip_suffix(';'))
+        .map(str::to_owned)
+        .ok_or_else(|| "a type check of a non-class type is not lowered yet".to_owned())
+}
+
+/// One `is` or `!is` condition on the subject temporary: the class checked, and whether negated.
+fn instance_check(condition: &Expr<'_>, temporary: LocalId) -> Result<(String, bool), String> {
+    match condition {
+        Expr::TypeOp {
+            operator,
+            operand,
+            target,
+            ..
+        } if matches!(&**operand, Expr::GetLocal { id, .. } if *id == temporary) => {
+            let negated = match operator {
+                kt_front::fir::TypeOperator::Is => false,
+                kt_front::fir::TypeOperator::NotIs => true,
+                _ => return Err("a when condition other than `is` is not lowered yet".to_owned()),
+            };
+            Ok((class_internal_name(target)?, negated))
+        }
+        _ => Err(
+            "a when condition other than a constant or a type check is not lowered yet".to_owned(),
+        ),
+    }
 }
 
 /// `if (condition) then else otherwise` as a statement. The condition jumps to the `else` (or the
