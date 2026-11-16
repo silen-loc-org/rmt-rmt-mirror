@@ -1,0 +1,987 @@
+//! Calls of inline functions of the libraries, as kotlinc's bytecode inliner expands them: the body
+//! of the function is copied from its class file into the caller. The copy keeps the instructions
+//! and the debug tables of the library method, with its locals moved into fresh slots of the caller
+//! (named with `$iv`), its parameter checks left out, and its lambda parameters replaced by the
+//! lambda literals of the call. Its lines are the library's own, mapped through the library class's
+//! `SourceDebugExtension` to the lines of the library's source file, which get virtual lines of the
+//! caller's source map.
+
+use std::collections::HashMap;
+use std::rc::Rc;
+
+use kt_asm::opcodes as op;
+use kt_asm::reader;
+use kt_asm::symbols::Constant;
+use kt_asm::tree::{CodeNode, Insn, LocalVariableNode};
+use kt_front::fir::{Argument, Expr, Lambda, Statement};
+use kt_front::symbols::FunctionSymbol;
+use kt_front::types::Type;
+
+use crate::code::{self, Code, checkcast_parameter, expression, statement};
+use crate::lambda;
+use crate::module::{LineRun, Module};
+
+const OBJECT: &str = "Ljava/lang/Object;";
+const INTRINSICS: &str = "kotlin/jvm/internal/Intrinsics";
+
+/// A library method: its code, and the source map of its class.
+pub struct LibraryMethod {
+    pub code: CodeNode,
+    pub smap: Smap,
+}
+
+/// The `Kotlin` stratum of a `SourceDebugExtension`: the files it names, and the ranges that map the
+/// class's own line numbers (its output) to the lines of those files (its input).
+pub struct Smap {
+    files: Vec<SmapFile>,
+    ranges: Vec<SmapRange>,
+}
+
+struct SmapFile {
+    id: u32,
+    name: String,
+    facade: String,
+}
+
+struct SmapRange {
+    input: u32,
+    file: u32,
+    count: u32,
+    output: u32,
+}
+
+impl Smap {
+    fn parse(text: &str) -> Result<Smap, String> {
+        let mut files = Vec::new();
+        let mut ranges = Vec::new();
+        let mut kotlin = false;
+        let mut section = "";
+        let mut pending: Option<(u32, String)> = None;
+        for line in text.lines() {
+            if let Some(stratum) = line.strip_prefix("*S ") {
+                kotlin = stratum == "Kotlin";
+                section = "";
+            } else if line == "*F" {
+                section = "files";
+            } else if line == "*L" {
+                section = "lines";
+            } else if line == "*E" {
+                break;
+            } else if !kotlin {
+                continue;
+            } else if section == "files" {
+                if let Some(rest) = line.strip_prefix("+ ") {
+                    let (id, name) = rest
+                        .split_once(' ')
+                        .ok_or_else(|| format!("a file of a source map: {line}"))?;
+                    let id = id
+                        .parse()
+                        .map_err(|_| format!("a file id of a source map: {line}"))?;
+                    pending = Some((id, name.to_owned()));
+                } else if let Some((id, name)) = pending.take() {
+                    files.push(SmapFile {
+                        id,
+                        name,
+                        facade: line.to_owned(),
+                    });
+                }
+            } else if section == "lines" {
+                ranges.push(parse_range(line)?);
+            }
+        }
+        Ok(Smap { files, ranges })
+    }
+
+    /// The file id and the source line of an output line of the class.
+    fn map(&self, output: u32) -> Option<(u32, u32)> {
+        self.ranges
+            .iter()
+            .find(|range| output >= range.output && output < range.output + range.count)
+            .map(|range| (range.file, range.input + (output - range.output)))
+    }
+
+    /// The name and the facade of a file of the source map.
+    fn file(&self, id: u32) -> Result<(&str, &str), String> {
+        self.files
+            .iter()
+            .find(|file| file.id == id)
+            .map(|file| (file.name.as_str(), file.facade.as_str()))
+            .ok_or_else(|| format!("the file {id} of a source map is not named"))
+    }
+}
+
+/// One line of the ranges of a `Kotlin` stratum, `input#file,count:output`, where the count is 1 when
+/// it is left out. Only the increment 1 of the output is read.
+fn parse_range(line: &str) -> Result<SmapRange, String> {
+    let malformed = || format!("a range of a source map: {line}");
+    let number = |text: &str| text.parse::<u32>().map_err(|_| malformed());
+    let (lhs, output) = line.split_once(':').ok_or_else(malformed)?;
+    let (input, file_count) = lhs.split_once('#').ok_or_else(malformed)?;
+    let (file, count) = file_count.split_once(',').unwrap_or((file_count, "1"));
+    let (output, increment) = output.split_once(',').unwrap_or((output, "1"));
+    if increment != "1" {
+        return Err(malformed());
+    }
+    Ok(SmapRange {
+        input: number(input)?,
+        file: number(file)?,
+        count: number(count)?,
+        output: number(output)?,
+    })
+}
+
+/// The method `name` with `descriptor` of a class file, with its code and the class's source map.
+pub fn load(
+    class_bytes: &[u8],
+    part: &str,
+    name: &str,
+    descriptor: &str,
+) -> Result<LibraryMethod, String> {
+    let class = reader::read_class(class_bytes);
+    let method = class
+        .methods
+        .into_iter()
+        .find(|method| method.name == name && method.descriptor == descriptor)
+        .ok_or_else(|| format!("{part}.{name}{descriptor} is not found"))?;
+    let code = method
+        .code
+        .ok_or_else(|| format!("{part}.{name} has no code"))?;
+    let smap = Smap::parse(class.source_debug.as_deref().unwrap_or_default())?;
+    Ok(LibraryMethod { code, smap })
+}
+
+/// The kinds of values on the operand stack, which a spilled value needs to be stored and loaded.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Kind {
+    I,
+    F,
+    J,
+    D,
+    A,
+}
+
+impl Kind {
+    fn of_descriptor(descriptor: &str) -> Option<Kind> {
+        match descriptor.as_bytes().first()? {
+            b'V' => None,
+            b'J' => Some(Kind::J),
+            b'D' => Some(Kind::D),
+            b'F' => Some(Kind::F),
+            b'L' | b'[' => Some(Kind::A),
+            _ => Some(Kind::I),
+        }
+    }
+
+    fn descriptor(self) -> &'static str {
+        match self {
+            Kind::I => "I",
+            Kind::F => "F",
+            Kind::J => "J",
+            Kind::D => "D",
+            Kind::A => OBJECT,
+        }
+    }
+
+    fn wide(self) -> bool {
+        matches!(self, Kind::J | Kind::D)
+    }
+
+    /// The width of a value of the descriptor in local variable slots.
+    fn width(descriptor: &str) -> u32 {
+        match descriptor {
+            "J" | "D" => 2,
+            _ => 1,
+        }
+    }
+}
+
+/// The kinds of the arguments of a method descriptor, and the kind of its return value.
+fn signature(descriptor: &str) -> (Vec<Kind>, Option<Kind>) {
+    let close = descriptor.find(')').unwrap_or(descriptor.len());
+    let bytes = &descriptor.as_bytes()[1..close];
+    let mut args = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        let start = i;
+        while bytes[i] == b'[' {
+            i += 1;
+        }
+        if bytes[i] == b'L' {
+            while bytes[i] != b';' {
+                i += 1;
+            }
+        }
+        i += 1;
+        args.push(Kind::of_descriptor(&descriptor[1 + start..1 + i]).unwrap_or(Kind::A));
+    }
+    (args, Kind::of_descriptor(&descriptor[close + 1..]))
+}
+
+/// The operand stack of the code before instruction `stop`, a straight-line simulation: after a jump
+/// or a return the stack is the one recorded for the label that comes next.
+fn stack_before(insns: &[Insn], stop: usize) -> Result<Vec<Kind>, String> {
+    let mut stack = Vec::new();
+    let mut at_label: HashMap<usize, Vec<Kind>> = HashMap::new();
+    let mut reachable = true;
+    for insn in &insns[..stop] {
+        if let Insn::Label(label) = insn {
+            if !reachable {
+                stack = at_label.get(label).cloned().unwrap_or_default();
+                reachable = true;
+            }
+        } else if reachable {
+            simulate(insn, &mut stack, &mut at_label, &mut reachable)?;
+        }
+    }
+    Ok(stack)
+}
+
+fn pop(stack: &mut Vec<Kind>) -> Result<Kind, String> {
+    stack
+        .pop()
+        .ok_or_else(|| "the operand stack of a library method underflows".to_owned())
+}
+
+/// The effect of one instruction on the kinds of the operand stack.
+fn simulate(
+    insn: &Insn,
+    stack: &mut Vec<Kind>,
+    at_label: &mut HashMap<usize, Vec<Kind>>,
+    reachable: &mut bool,
+) -> Result<(), String> {
+    match insn {
+        Insn::Op(opcode) => simulate_op(*opcode, stack, reachable)?,
+        Insn::IntOp(opcode, _) => match *opcode {
+            op::BIPUSH | op::SIPUSH => stack.push(Kind::I),
+            op::NEWARRAY => {
+                pop(stack)?;
+                stack.push(Kind::A);
+            }
+            other => return Err(format!("the instruction {other} is not simulated")),
+        },
+        Insn::Var(opcode, _) => match *opcode {
+            21..=25 => {
+                stack.push([Kind::I, Kind::J, Kind::F, Kind::D, Kind::A][(*opcode - 21) as usize])
+            }
+            54..=58 => {
+                pop(stack)?;
+            }
+            169 => {}
+            other => return Err(format!("the local instruction {other} is not simulated")),
+        },
+        Insn::Iinc(..) => {}
+        Insn::Type(opcode, _) => match *opcode {
+            op::NEW => stack.push(Kind::A),
+            op::ANEWARRAY | op::CHECKCAST => {
+                pop(stack)?;
+                stack.push(Kind::A);
+            }
+            op::INSTANCEOF => {
+                pop(stack)?;
+                stack.push(Kind::I);
+            }
+            other => return Err(format!("the type instruction {other} is not simulated")),
+        },
+        Insn::Field(opcode, _, _, descriptor) => match *opcode {
+            op::GETSTATIC => stack.extend(Kind::of_descriptor(descriptor)),
+            op::PUTSTATIC => {
+                pop(stack)?;
+            }
+            op::GETFIELD => {
+                pop(stack)?;
+                stack.extend(Kind::of_descriptor(descriptor));
+            }
+            op::PUTFIELD => {
+                pop(stack)?;
+                pop(stack)?;
+            }
+            other => return Err(format!("the field instruction {other} is not simulated")),
+        },
+        Insn::Method(opcode, _, _, descriptor, _) => {
+            let (args, result) = signature(descriptor);
+            let receiver = usize::from(*opcode != op::INVOKESTATIC);
+            for _ in 0..args.len() + receiver {
+                pop(stack)?;
+            }
+            stack.extend(result);
+        }
+        Insn::InvokeDynamic(_, descriptor, _, _) => {
+            let (args, result) = signature(descriptor);
+            for _ in 0..args.len() {
+                pop(stack)?;
+            }
+            stack.extend(result);
+        }
+        Insn::Jump(opcode, label) => {
+            match *opcode {
+                153..=158 => {
+                    pop(stack)?;
+                }
+                159..=166 => {
+                    pop(stack)?;
+                    pop(stack)?;
+                }
+                198 | 199 => {
+                    pop(stack)?;
+                }
+                _ => {}
+            }
+            at_label.entry(*label).or_insert_with(|| stack.clone());
+            if *opcode == op::GOTO {
+                *reachable = false;
+            }
+        }
+        Insn::Ldc(constant) => stack.push(match constant {
+            Constant::Int(_) => Kind::I,
+            Constant::Float(_) => Kind::F,
+            Constant::Long(_) => Kind::J,
+            Constant::Double(_) => Kind::D,
+            _ => Kind::A,
+        }),
+        Insn::TableSwitch {
+            default, labels, ..
+        } => {
+            pop(stack)?;
+            for label in labels.iter().chain(std::iter::once(default)) {
+                at_label.entry(*label).or_insert_with(|| stack.clone());
+            }
+            *reachable = false;
+        }
+        Insn::LookupSwitch {
+            default, labels, ..
+        } => {
+            pop(stack)?;
+            for label in labels.iter().chain(std::iter::once(default)) {
+                at_label.entry(*label).or_insert_with(|| stack.clone());
+            }
+            *reachable = false;
+        }
+        Insn::MultiANewArray(_, dimensions) => {
+            for _ in 0..*dimensions {
+                pop(stack)?;
+            }
+            stack.push(Kind::A);
+        }
+        Insn::Label(_) => {}
+    }
+    Ok(())
+}
+
+fn simulate_op(opcode: i32, stack: &mut Vec<Kind>, reachable: &mut bool) -> Result<(), String> {
+    match opcode {
+        op::NOP => {}
+        op::ACONST_NULL => stack.push(Kind::A),
+        op::ICONST_M1..=op::ICONST_5 => stack.push(Kind::I),
+        9..=10 => stack.push(Kind::J),
+        11..=13 => stack.push(Kind::F),
+        14..=15 => stack.push(Kind::D),
+        op::POP => {
+            pop(stack)?;
+        }
+        op::POP2 => {
+            if !pop(stack)?.wide() {
+                pop(stack)?;
+            }
+        }
+        op::DUP => {
+            let top = *stack.last().ok_or("the operand stack underflows")?;
+            stack.push(top);
+        }
+        op::DUP_X1 => {
+            let first = pop(stack)?;
+            let second = pop(stack)?;
+            stack.extend([first, second, first]);
+        }
+        op::SWAP => {
+            let first = pop(stack)?;
+            let second = pop(stack)?;
+            stack.extend([first, second]);
+        }
+        96..=115 => {
+            pop(stack)?;
+            pop(stack)?;
+            stack.push([Kind::I, Kind::J, Kind::F, Kind::D][((opcode - 96) % 4) as usize]);
+        }
+        116..=119 => {
+            let kind = pop(stack)?;
+            stack.push(kind);
+        }
+        120..=131 => {
+            pop(stack)?;
+            pop(stack)?;
+            stack.push(if opcode % 2 == 1 { Kind::J } else { Kind::I });
+        }
+        133..=147 => {
+            pop(stack)?;
+            let target = match opcode {
+                133 | 140 | 143 => Kind::J,
+                134 | 137 | 144 => Kind::F,
+                135 | 138 | 141 => Kind::D,
+                _ => Kind::I,
+            };
+            stack.push(target);
+        }
+        148..=152 => {
+            pop(stack)?;
+            pop(stack)?;
+            stack.push(Kind::I);
+        }
+        46..=53 => {
+            pop(stack)?;
+            pop(stack)?;
+            stack.push(
+                [
+                    Kind::I,
+                    Kind::J,
+                    Kind::F,
+                    Kind::D,
+                    Kind::A,
+                    Kind::I,
+                    Kind::I,
+                    Kind::I,
+                ][(opcode - 46) as usize],
+            );
+        }
+        79..=86 => {
+            for _ in 0..3 {
+                pop(stack)?;
+            }
+        }
+        op::IRETURN..=op::ARETURN => {
+            pop(stack)?;
+            stack.clear();
+            *reachable = false;
+        }
+        op::RETURN => {
+            stack.clear();
+            *reachable = false;
+        }
+        op::ARRAYLENGTH => {
+            pop(stack)?;
+            stack.push(Kind::I);
+        }
+        op::ATHROW => {
+            pop(stack)?;
+            stack.clear();
+            *reachable = false;
+        }
+        op::MONITORENTER | op::MONITOREXIT => {
+            pop(stack)?;
+        }
+        other => return Err(format!("the instruction {other} is not simulated")),
+    }
+    Ok(())
+}
+
+/// The kinds of the operand stack that lie under the arguments and the receiver of the call at
+/// `call`, which an inlined lambda must keep (they are spilled while the lambda body runs).
+fn stack_under_call(insns: &[Insn], call: usize) -> Result<Vec<Kind>, String> {
+    let Insn::Method(_, _, _, descriptor, _) = &insns[call] else {
+        return Err("a lambda is called by an instruction other than invoke".to_owned());
+    };
+    let (args, _) = signature(descriptor);
+    let mut stack = stack_before(insns, call)?;
+    for _ in 0..args.len() + 1 {
+        pop(&mut stack)?;
+    }
+    Ok(stack)
+}
+
+/// The parameter of an inline function: a value on the stack, or a lambda literal of the call.
+enum Passed<'r, 'a> {
+    Value(&'r Expr<'a>),
+    Lambda(Rc<Lambda<'a>>),
+}
+
+/// The number of local variable slots that a library method uses, from its instructions and tables.
+fn local_count(code: &CodeNode) -> u32 {
+    let mut count = 0;
+    for insn in &code.insns {
+        match insn {
+            Insn::Var(opcode, slot) => {
+                let wide = matches!(*opcode, 22 | 24 | 55 | 57);
+                count = count.max(*slot as u32 + 1 + u32::from(wide));
+            }
+            Insn::Iinc(slot, _) => count = count.max(*slot as u32 + 1),
+            _ => {}
+        }
+    }
+    for local in &code.locals {
+        count = count.max(local.index as u32 + Kind::width(&local.descriptor));
+    }
+    count
+}
+
+/// The name of a local of an inlined library method in the caller: a name of the method gets `$iv`,
+/// as kotlinc renames the locals it inlines; the markers `$i$...` keep their names.
+fn inlined_name(name: &str) -> String {
+    if name.starts_with("$i$") {
+        name.to_owned()
+    } else {
+        format!("{name}$iv")
+    }
+}
+
+fn simple_name(internal: &str) -> &str {
+    internal.rsplit('/').next().unwrap_or(internal)
+}
+
+/// Expands a call of an inline function of a library. The receiver (of an extension) and the value
+/// arguments are evaluated into the slots of the method's parameters, and the lambda literals are
+/// given to the body as the lambda parameters are called. Returns the descriptor of the result.
+pub fn expand<'a>(
+    code: &mut Code<'a>,
+    facades: &Module<'a>,
+    function: &FunctionSymbol<'a>,
+    receiver: Option<&Expr<'a>>,
+    args: &[Argument<'a>],
+    call_line: u32,
+) -> Result<String, String> {
+    let part = function
+        .flags
+        .body_class
+        .clone()
+        .ok_or_else(|| format!("{}: a library function without its class", function.name))?;
+    if !code.frames.is_empty() {
+        return Err(format!(
+            "{}: an inline function of a library inside an inline function is not lowered yet",
+            function.name
+        ));
+    }
+    let mut passed: Vec<Passed<'_, 'a>> = Vec::new();
+    let mut descriptors: Vec<String> = Vec::new();
+    let mut types: Vec<Type> = Vec::new();
+    if let Some(receiver) = receiver {
+        let ty = function
+            .receiver
+            .clone()
+            .ok_or_else(|| format!("{}: a receiver is not declared", function.name))?;
+        descriptors.push(code::descriptor(&ty)?);
+        types.push(ty);
+        passed.push(Passed::Value(receiver));
+    }
+    if args.len() != function.params.len() {
+        return Err(format!(
+            "{}: the arguments do not match the parameters",
+            function.name
+        ));
+    }
+    for (argument, parameter) in args.iter().zip(&function.params) {
+        let Argument::Value(value) = argument else {
+            return Err(format!(
+                "{}: only plain arguments of a library inline function are lowered yet",
+                function.name
+            ));
+        };
+        descriptors.push(code::parameter_descriptor(parameter)?);
+        types.push(parameter.ty.clone());
+        passed.push(match value {
+            Expr::Lambda(lambda) => Passed::Lambda(Rc::clone(lambda)),
+            other => Passed::Value(other),
+        });
+    }
+    let result = code::descriptor(&function.return_type)?;
+    let descriptor = format!("({}){result}", descriptors.concat());
+    let library = facades.library_method(&part, &function.name, &descriptor)?;
+
+    let mut slot_of = Vec::new();
+    let mut next_parameter = 0;
+    for descriptor in &descriptors {
+        slot_of.push(next_parameter);
+        next_parameter += Kind::width(descriptor);
+    }
+    let mut lambda_slots: HashMap<u32, Rc<Lambda<'a>>> = HashMap::new();
+    for (index, parameter) in passed.iter().enumerate() {
+        if let Passed::Lambda(lambda) = parameter {
+            lambda_slots.insert(slot_of[index], Rc::clone(lambda));
+        }
+    }
+    let block = local_count(&library.code).max(next_parameter) - lambda_slots.len() as u32;
+    let base = code.reserve(block);
+    let new_slot = |old: u32| -> u16 {
+        let lambdas_below = lambda_slots.keys().filter(|slot| **slot < old).count() as u32;
+        (base + old - lambdas_below) as u16
+    };
+
+    for (index, parameter) in passed.iter().enumerate() {
+        if let Passed::Value(value) = parameter {
+            let pushed = expression(code, facades, value)?;
+            checkcast_parameter(code, value, &pushed, &types[index])?;
+            code.store(&descriptors[index], new_slot(slot_of[index]));
+        }
+    }
+
+    let LineMap {
+        lines_by_label: lines,
+        virt_of_line,
+    } = line_runs(facades, code.file, call_line, &library)?;
+    let labels: Vec<usize> = (0..library.code.label_count)
+        .map(|_| code.new_label())
+        .collect();
+    let end = code.new_label();
+    let mut locals: Vec<&LocalVariableNode> = library
+        .code
+        .locals
+        .iter()
+        .filter(|local| !lambda_slots.contains_key(&(local.index as u32)))
+        .collect();
+    let insns = &library.code.insns;
+    let last_real = insns
+        .iter()
+        .rposition(|insn| !matches!(insn, Insn::Label(_)))
+        .unwrap_or(0);
+    let mut current: Option<u32> = None;
+    let mut last_virt: Option<u32> = None;
+    let mut pending: Option<Rc<Lambda<'a>>> = None;
+    let mut index = 0;
+    while index < insns.len() {
+        let insn = &insns[index];
+        if let Insn::Label(label) = insn {
+            if let Some(line) = lines.get(label) {
+                current = Some(*line);
+            }
+            let mut next = 0;
+            while next < locals.len() {
+                if locals[next].end == *label {
+                    let local = locals.remove(next);
+                    code.push_closed(inlined_local(
+                        local,
+                        labels[local.start],
+                        labels[*label],
+                        &new_slot,
+                    ));
+                } else {
+                    next += 1;
+                }
+            }
+            code.mark(labels[*label]);
+            index += 1;
+            continue;
+        }
+        if let Insn::Var(opcode, _) = insn
+            && *opcode == op::ALOAD
+            && let (
+                Some(Insn::Ldc(Constant::String(_))),
+                Some(Insn::Method(op::INVOKESTATIC, owner, name, _, _)),
+            ) = (insns.get(index + 1), insns.get(index + 2))
+            && owner == INTRINSICS
+            && name == "checkNotNullParameter"
+        {
+            index += 3;
+            continue;
+        }
+        if let Insn::Var(opcode, slot) = insn
+            && *opcode == op::ALOAD
+            && let Some(lambda) = lambda_slots.get(&(*slot as u32))
+        {
+            if pending.is_some() {
+                return Err(format!(
+                    "{}: two lambda parameters are loaded at once",
+                    function.name
+                ));
+            }
+            pending = Some(Rc::clone(lambda));
+            index += 1;
+            continue;
+        }
+        if let Insn::Method(opcode, owner, name, _, _) = insn
+            && *opcode == op::INVOKEINTERFACE
+            && name == "invoke"
+            && owner.starts_with("kotlin/jvm/functions/Function")
+            && let Some(lambda) = pending.take()
+        {
+            let below = stack_under_call(insns, index)?;
+            let consumed = inline_lambda(
+                code,
+                facades,
+                &lambda,
+                &function.name,
+                &below,
+                &insns[index + 1..],
+            )?;
+            last_virt = None;
+            index += 1 + consumed;
+            continue;
+        }
+        if let Some(line) = current
+            && let Some(virt) = virt_of_line.get(&line)
+            && last_virt != Some(*virt)
+        {
+            code.line(*virt);
+            last_virt = Some(*virt);
+        }
+        match insn {
+            Insn::Op(opcode) if (op::IRETURN..=op::RETURN).contains(opcode) => {
+                if index == last_real {
+                    if *opcode == op::ARETURN {
+                        code.op(op::NOP);
+                    }
+                } else {
+                    code.insn(Insn::Jump(op::GOTO, end));
+                }
+            }
+            Insn::Op(opcode) => code.op(*opcode),
+            Insn::Var(opcode, slot) => {
+                code.insn(Insn::Var(*opcode, i32::from(new_slot(*slot as u32))))
+            }
+            Insn::Iinc(slot, increment) => {
+                code.insn(Insn::Iinc(i32::from(new_slot(*slot as u32)), *increment))
+            }
+            Insn::Jump(opcode, label) => code.insn(Insn::Jump(*opcode, labels[*label])),
+            Insn::TableSwitch {
+                min,
+                max,
+                default,
+                labels: targets,
+            } => code.insn(Insn::TableSwitch {
+                min: *min,
+                max: *max,
+                default: labels[*default],
+                labels: targets.iter().map(|label| labels[*label]).collect(),
+            }),
+            Insn::LookupSwitch {
+                default,
+                keys,
+                labels: targets,
+            } => code.insn(Insn::LookupSwitch {
+                default: labels[*default],
+                keys: keys.clone(),
+                labels: targets.iter().map(|label| labels[*label]).collect(),
+            }),
+            other => code.insn(other.clone()),
+        }
+        index += 1;
+    }
+    for local in locals {
+        code.push_closed(inlined_local(local, labels[local.start], end, &new_slot));
+    }
+    code.mark(end);
+    code.line(call_line);
+    Ok(result)
+}
+
+/// A local of the library method, in the caller: its name, its slot, and its range.
+fn inlined_local(
+    local: &LocalVariableNode,
+    start: usize,
+    end: usize,
+    new_slot: &impl Fn(u32) -> u16,
+) -> LocalVariableNode {
+    LocalVariableNode {
+        name: inlined_name(&local.name),
+        descriptor: local.descriptor.clone(),
+        signature: local.signature.clone(),
+        start,
+        end,
+        index: i32::from(new_slot(local.index as u32)),
+    }
+}
+
+/// The lines of a library expansion: the output line of each label of the class's line table, and the
+/// virtual line of each output line.
+struct LineMap {
+    lines_by_label: HashMap<usize, u32>,
+    virt_of_line: HashMap<u32, u32>,
+}
+
+/// The virtual lines of a library expansion: each run of consecutive source lines of the library's
+/// file that its code uses gets consecutive virtual lines, from the file's next free line. Returns
+/// the virtual line of each line of the class's line table, and the virtual line of each source line.
+fn line_runs(
+    facades: &Module<'_>,
+    file: usize,
+    call_line: u32,
+    library: &LibraryMethod,
+) -> Result<LineMap, String> {
+    let mut lines_by_label = HashMap::new();
+    let mut virt_of_line: HashMap<u32, u32> = HashMap::new();
+    let mut runs: Vec<LineRun> = Vec::new();
+    let mut next = facades.next_line(file);
+    for (label, output) in &library.code.lines {
+        lines_by_label.insert(*label, *output);
+        if virt_of_line.contains_key(output) {
+            continue;
+        }
+        let (file_id, input) = library
+            .smap
+            .map(*output)
+            .ok_or_else(|| format!("line {output} of a library method is not mapped"))?;
+        let (name, facade) = library.smap.file(file_id)?;
+        let source = facades.source_id(file, name, facade);
+        let virt = match runs.iter().position(|run| {
+            run.source == source && input >= run.first && input < run.first + run.count
+        }) {
+            Some(position) => runs[position].virt + (input - runs[position].first),
+            None => match runs.last_mut() {
+                Some(last) if last.source == source && input == last.first + last.count => {
+                    last.count += 1;
+                    next += 1;
+                    last.virt + last.count - 1
+                }
+                _ => {
+                    runs.push(LineRun {
+                        source,
+                        first: input,
+                        count: 1,
+                        virt: next,
+                    });
+                    next += 1;
+                    next - 1
+                }
+            },
+        };
+        virt_of_line.insert(*output, virt);
+    }
+    facades.commit_runs(file, call_line, &runs);
+    Ok(LineMap {
+        lines_by_label,
+        virt_of_line,
+    })
+}
+
+/// Inlines a lambda literal whose parameter is on the stack: its parameter is stored in a slot, and
+/// the body runs with the marker `$i$a` of the call. The value of the body is boxed unless the
+/// library unboxes it right after the call, which is then left out. Returns how many of the following
+/// instructions of the library method that unboxing consumed.
+fn inline_lambda<'a>(
+    code: &mut Code<'a>,
+    facades: &Module<'a>,
+    lambda: &Lambda<'a>,
+    callee: &str,
+    below: &[Kind],
+    following: &[Insn],
+) -> Result<usize, String> {
+    let (parameters, return_type) = lambda::function_types(&lambda.ty)?;
+    let [parameter] = parameters.as_slice() else {
+        return Err("a lambda with other than one parameter in a library inline function is not lowered yet".to_owned());
+    };
+    let [lambda_parameter] = lambda.parameters.as_slice() else {
+        return Err("a lambda with other than one parameter in a library inline function is not lowered yet".to_owned());
+    };
+    let parameter_descriptor = code::descriptor(parameter)?;
+    if !parameter_descriptor.starts_with('L') {
+        return Err("a primitive parameter of an inlined lambda is not lowered yet".to_owned());
+    }
+    let result = code::descriptor(&return_type)?;
+    if result == "V"
+        || matches!(&return_type, Type::Class { id, .. } if id.internal_name() == "kotlin/Unit")
+    {
+        return Err(
+            "a lambda that returns Unit in a library inline function is not lowered yet".to_owned(),
+        );
+    }
+    if below.len() > 1 {
+        return Err(
+            "more than one value under a lambda of a library inline function is not lowered yet"
+                .to_owned(),
+        );
+    }
+    let scope = code.open_scope();
+    let parameter_slot = code.temporary(&parameter_descriptor);
+    let marker_slot = code.temporary("I");
+    let spill = below
+        .first()
+        .map(|kind| (code.temporary(kind.descriptor()), *kind));
+    if parameter_descriptor != OBJECT {
+        code.insn(Insn::Type(
+            op::CHECKCAST,
+            parameter_descriptor[1..parameter_descriptor.len() - 1].to_owned(),
+        ));
+    }
+    code.store(&parameter_descriptor, parameter_slot);
+    if let Some((slot, kind)) = spill {
+        code.store(kind.descriptor(), slot);
+    }
+    let parameter_start = code.here();
+    code.push_int(0);
+    code.store("I", marker_slot);
+    let marker_start = code.here();
+    let number = code.lambda_count + 1;
+    code.lambda_count += 1;
+    let marker = format!(
+        "$i$a$-{callee}-{}${}${number}",
+        simple_name(&code.owner),
+        code.function_name
+    );
+    // The marker's variable is declared first, so that it ends before the parameter, as kotlinc's
+    // table lists them.
+    code.name_local(&marker, "I", marker_slot, marker_start);
+    code.declare_at(
+        *lambda_parameter,
+        &parameter_descriptor,
+        parameter_slot,
+        parameter_start,
+    );
+    let pushed = lambda_value(code, facades, lambda)?;
+    if pushed != result {
+        return Err("a lambda body does not have the type of its function type".to_owned());
+    }
+    let body_end = code.here();
+    code.close_scope(scope, body_end);
+
+    let consumed = match unboxing(&result, following) {
+        Some(()) => 2,
+        None => 0,
+    };
+    if consumed == 0 && !result.starts_with('L') {
+        lambda::box_value(code, &result);
+    }
+    if let Some((slot, kind)) = spill {
+        code.load(kind.descriptor(), slot);
+        code.op(op::SWAP);
+    }
+    Ok(consumed)
+}
+
+/// Whether the two instructions after a call unbox its result with the library's own cast and
+/// `xValue()` call, for a primitive result. Such an unboxing is dropped together with the boxing.
+fn unboxing(result: &str, following: &[Insn]) -> Option<()> {
+    let (wrapper, method, method_descriptor) = match result {
+        "Z" => ("java/lang/Boolean", "booleanValue", "()Z"),
+        "I" => ("java/lang/Integer", "intValue", "()I"),
+        "J" => ("java/lang/Long", "longValue", "()J"),
+        "D" => ("java/lang/Double", "doubleValue", "()D"),
+        "F" => ("java/lang/Float", "floatValue", "()F"),
+        _ => return None,
+    };
+    match following {
+        [
+            Insn::Type(op::CHECKCAST, cast),
+            Insn::Method(op::INVOKEVIRTUAL, owner, name, descriptor, _),
+            ..,
+        ] if cast == wrapper
+            && owner == wrapper
+            && name == method
+            && descriptor == method_descriptor =>
+        {
+            Some(())
+        }
+        _ => None,
+    }
+}
+
+/// The value of a lambda's body, in the caller's code: its statements, then its value at its line.
+fn lambda_value<'a>(
+    code: &mut Code<'a>,
+    facades: &Module<'a>,
+    lambda: &Lambda<'a>,
+) -> Result<String, String> {
+    match lambda.body.as_ref() {
+        Expr::Block { statements, .. } => {
+            let Some((Statement::Expr(value), rest)) = statements.split_last() else {
+                return Err(
+                    "a lambda that returns a value needs a value as its last statement".to_owned(),
+                );
+            };
+            for statement_ in rest {
+                statement(code, facades, statement_)?;
+            }
+            code.line(value.line());
+            expression(code, facades, value)
+        }
+        other => {
+            code.line(other.line());
+            expression(code, facades, other)
+        }
+    }
+}

@@ -85,6 +85,9 @@ pub enum Owner {
 #[derive(Debug, Clone, Default)]
 pub struct FunctionFlags {
     pub inline: bool,
+    /// The class whose method holds the body of a library function: its multifile part, which the
+    /// facade the call names delegates to. Unset for the functions of the module.
+    pub body_class: Option<String>,
     pub operator: bool,
     pub infix: bool,
     pub suspend: bool,

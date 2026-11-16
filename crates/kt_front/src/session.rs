@@ -492,6 +492,7 @@ impl<'a> Session<'a> {
                 tailrec: m::function_flags::is_tailrec(flags),
                 is_static: false,
                 is_override: m::function_flags::member_kind(flags) == 1,
+                body_class: None,
             },
             jvm_name: function.jvm.as_ref().and_then(|s| s.name.clone()),
             jvm_descriptor: function.jvm.as_ref().and_then(|s| s.descriptor.clone()),
@@ -1729,6 +1730,7 @@ impl<'a> Session<'a> {
                 tailrec: modifiers.has("tailrec"),
                 is_static: false,
                 is_override: modifiers.has("override"),
+                body_class: None,
             },
             jvm_name: None,
             jvm_descriptor: None,
@@ -1865,12 +1867,13 @@ impl<'a> Session<'a> {
         }
         for facade in self.classpath.facades(package)?.iter() {
             for function in &facade.members.functions {
-                let symbol = self.meta_function(
+                let mut symbol = self.meta_function(
                     function,
                     owner(Some(facade.facade.clone())),
                     &MetaScope::default(),
                     Origin::Kotlin,
                 );
+                symbol.flags.body_class = Some(facade.part.clone());
                 scope
                     .functions
                     .entry(symbol.name.clone())

@@ -267,6 +267,37 @@ impl<'a> Code<'a> {
         });
     }
 
+    /// Reserves `count` slots after the slots in use, and returns the first of them.
+    pub fn reserve(&mut self, count: u32) -> u32 {
+        let base = u32::from(self.next_slot);
+        self.next_slot += count as u16;
+        base
+    }
+
+    /// Adds a local variable whose range has ended, to the table in the order of its ending.
+    pub fn push_closed(&mut self, node: LocalVariableNode) {
+        self.closed.push(node);
+    }
+
+    /// Declares a local that is in `slot`, from `start` (after its store), with the name of the
+    /// local.
+    pub fn declare_at(&mut self, id: LocalId, descriptor: &str, slot: u16, start: usize) {
+        self.slots.insert(id, (slot, descriptor.to_owned()));
+        let node = LocalVariableNode {
+            name: self
+                .names
+                .get(&id)
+                .cloned()
+                .unwrap_or_else(|| "<local>".to_owned()),
+            descriptor: descriptor.to_owned(),
+            signature: None,
+            start,
+            end: usize::MAX,
+            index: i32::from(slot),
+        };
+        self.open.push(node);
+    }
+
     /// Allocates a temporary of the given descriptor; it is freed by the enclosing scope.
     pub fn temporary(&mut self, descriptor: &str) -> u16 {
         let slot = self.next_slot;
@@ -481,6 +512,9 @@ fn expression_value<'a>(
             if dispatch.is_none() && is_println(function) {
                 return println(code, facades, args, *line);
             }
+            if dispatch.is_none() && function.flags.inline && function.flags.body_class.is_some() {
+                return crate::library::expand(code, facades, function, None, args, *line);
+            }
             if let (Some(receiver), Owner::Class(class)) = (dispatch, &function.owner)
                 && class.internal_name() == "kotlin/Int"
                 && let Some(opcode) = int_operator(&function.name)
@@ -586,6 +620,18 @@ fn expression_value<'a>(
             Ok(wanted)
         }
         Expr::Lambda(lambda) => crate::lambda::lambda(code, facades, lambda),
+        Expr::Comparison { .. } | Expr::Equality { .. } => condition_value(code, facades, expr),
+        Expr::Call {
+            function,
+            dispatch: None,
+            extension: Some(receiver),
+            args,
+            safe: false,
+            line,
+            ..
+        } if function.flags.inline && function.flags.body_class.is_some() => {
+            crate::library::expand(code, facades, function, Some(receiver), args, *line)
+        }
         Expr::Call {
             function,
             dispatch: None,
@@ -1146,7 +1192,7 @@ fn no_defaults(mask: u32, name: &str) -> Result<(), String> {
     }
 }
 
-fn checkcast_parameter<'a>(
+pub fn checkcast_parameter<'a>(
     code: &mut Code<'a>,
     value: &Expr<'a>,
     pushed: &str,
@@ -1818,6 +1864,24 @@ fn if_statement<'a>(
 }
 
 /// A branch of an `if`: a block's statements, or one expression as a statement.
+/// A comparison as a value: `1` when it holds and `0` when it does not, by the jumps of the
+/// condition (a false comparison jumps to the `0`).
+fn condition_value<'a>(
+    code: &mut Code<'a>,
+    facades: &Module<'a>,
+    expr: &Expr<'a>,
+) -> Result<String, String> {
+    let when_false = code.new_label();
+    let end = code.new_label();
+    jump(code, facades, expr, when_false, false)?;
+    code.push_int(1);
+    code.insn(Insn::Jump(op::GOTO, end));
+    code.mark(when_false);
+    code.push_int(0);
+    code.mark(end);
+    Ok("Z".to_owned())
+}
+
 fn branch<'a>(code: &mut Code<'a>, facades: &Module<'a>, expr: &Expr<'a>) -> Result<(), String> {
     match expr {
         Expr::Block { statements, .. } => {

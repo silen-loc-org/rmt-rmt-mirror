@@ -242,7 +242,7 @@ fn new_backend(arguments: &Arguments, destination: &std::path::Path) -> Result<(
         .module_name
         .as_deref()
         .filter(|name| *name != "main");
-    let outputs = kt_backend::compile(&files, &check, module)?;
+    let outputs = kt_backend::compile(&files, &check, module, &classpath)?;
     for output in outputs {
         let path = destination.join(&output.path);
         if let Some(parent) = path.parent() {

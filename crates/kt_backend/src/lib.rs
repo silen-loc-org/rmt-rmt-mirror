@@ -8,6 +8,7 @@ mod data;
 mod facade;
 mod inline;
 mod lambda;
+mod library;
 mod module;
 
 use kt_front::check::ModuleCheck;
@@ -23,6 +24,7 @@ pub fn compile<'a>(
     files: &[kt_front::SourceFile],
     check: &ModuleCheck<'a>,
     module: Option<&str>,
+    classpath: &'a kt_front::Classpath,
 ) -> Result<Vec<Output>, String> {
     let facades: Vec<String> = files
         .iter()
@@ -35,7 +37,7 @@ pub fn compile<'a>(
         })
         .collect();
     let lines: Vec<u32> = files.iter().map(|file| file.lines).collect();
-    let shared = module::Module::new(facades, &lines, check);
+    let shared = module::Module::new(facades, &lines, check, classpath);
     let nested: Vec<kt_asm::tree::InnerClassNode> = check
         .classes
         .iter()
@@ -129,13 +131,20 @@ fn source_map(
         return None;
     }
     let simple = facade.rsplit('/').next().unwrap_or(facade);
+    let mut files = String::new();
+    for (index, (name, library_facade)) in shared.sources(file).iter().enumerate() {
+        files.push_str(&format!("+ {} {name}\n{library_facade}\n", index + 2));
+    }
     let mut text = format!(
-        "SMAP\n{source_file}\nKotlin\n*S Kotlin\n*F\n+ 1 {source_file}\n{simple}\n*L\n1#1,{lines}:1\n"
+        "SMAP\n{source_file}\nKotlin\n*S Kotlin\n*F\n+ 1 {source_file}\n{simple}\n{files}*L\n1#1,{lines}:1\n"
     );
     for range in &ranges {
         text.push_str(&format!(
-            "{}#1,{}:{}\n",
-            range.first, range.count, range.virt
+            "{}#{}{}:{}\n",
+            range.first,
+            range.file,
+            count_suffix(range.count),
+            range.virt
         ));
     }
     text.push_str(&format!(
@@ -143,12 +152,23 @@ fn source_map(
     ));
     for range in &ranges {
         text.push_str(&format!(
-            "{}#1:{},{}\n",
-            range.call_line, range.virt, range.count
+            "{}#1:{}{}\n",
+            range.call_line,
+            range.virt,
+            count_suffix(range.count)
         ));
     }
     text.push_str("*E\n");
     Some(text)
+}
+
+/// The count of a range of an SMAP line, which is left out when it is 1.
+fn count_suffix(count: u32) -> String {
+    if count == 1 {
+        String::new()
+    } else {
+        format!(",{count}")
+    }
 }
 
 /// Adds the `InnerClasses` entry of each nested class that the class refers to, in the order of
