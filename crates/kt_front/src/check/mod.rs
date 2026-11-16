@@ -95,6 +95,8 @@ pub struct CheckedClass<'a> {
     pub symbol: Rc<ClassSymbol<'a>>,
     /// The line of the class declaration.
     pub line: u32,
+    /// The line where the class declaration starts: its first annotation's, else `line`.
+    pub start_line: u32,
     /// For an anonymous object, the function whose body declares it (its `EnclosingMethod`).
     pub enclosing: Option<Rc<FunctionSymbol<'a>>>,
     /// The superclass constructor call with the checked arguments, an `Expr::New` whose arguments
@@ -670,6 +672,11 @@ impl<'s, 'a> Checker<'s, 'a> {
         self.classes.push(CheckedClass {
             symbol: class,
             line: declaration.line,
+            start_line: declaration
+                .modifiers
+                .annotations
+                .first()
+                .map_or(declaration.line, |annotation| annotation.line),
             enclosing: None,
             super_call,
             functions: checked_functions,
@@ -917,6 +924,7 @@ impl<'s, 'a> Checker<'s, 'a> {
         self.classes.push(CheckedClass {
             symbol: Rc::clone(&class),
             line,
+            start_line: line,
             enclosing: self.enclosing.clone(),
             super_call: None,
             functions: checked_functions,

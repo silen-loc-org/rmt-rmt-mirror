@@ -14,9 +14,10 @@ use kt_metadata::{
     encode_class,
 };
 
-use crate::code::Code;
+use crate::code::{self, Code};
 use crate::data::{function_named, method};
 use crate::facade::{CLASS_KIND, JAVA_8_MAJOR_VERSION, annotation, metadata_annotation};
+use crate::module::Module;
 
 const NOT_NULL: &str = "Lorg/jetbrains/annotations/NotNull;";
 const STRING: &str = "Ljava/lang/String;";
@@ -25,7 +26,12 @@ const INTRINSICS: &str = "kotlin/jvm/internal/Intrinsics";
 /// The class flag of an annotated class (`hasAnnotations`).
 const HAS_ANNOTATIONS: i32 = 1;
 
-pub fn value_class<'a>(checked: &CheckedClass<'a>, source_file: &str) -> Result<ClassNode, String> {
+pub fn value_class<'a>(
+    checked: &CheckedClass<'a>,
+    companion: Option<&CheckedClass<'a>>,
+    source_file: &str,
+    facades: &Module<'a>,
+) -> Result<ClassNode, String> {
     let symbol = &checked.symbol;
     let name = symbol.id.internal_name();
     let simple = symbol.id.relative.clone();
@@ -42,11 +48,20 @@ pub fn value_class<'a>(checked: &CheckedClass<'a>, source_file: &str) -> Result<
         &underlying.ty,
         Type::Class { id, nullable: false, .. } if id.internal_name() == "kotlin/String"
     );
+    let companion_ok = companion.is_none_or(|companion| {
+        companion.property_initializers.iter().all(|initialized| {
+            initialized.getter.is_none()
+                && !initialized.symbol.is_var
+                && initialized.initializer.is_some()
+                && matches!(&initialized.symbol.ty, Type::Class { id, nullable: false, .. } if code::value_class_underlying(id).is_some())
+        })
+    });
     if !string
+        || !companion_ok
         || symbol.modality != Modality::Final
         || !symbol.type_params.is_empty()
-        || !symbol.nested.is_empty()
-        || symbol.companion.is_some()
+        || symbol.nested.len() != usize::from(companion.is_some())
+        || symbol.companion.is_some() != companion.is_some()
         || !checked.functions.is_empty()
         || symbol.visibility != Visibility::Public
     {
@@ -58,7 +73,20 @@ pub fn value_class<'a>(checked: &CheckedClass<'a>, source_file: &str) -> Result<
     let getter = format!("get{}", capitalize(property));
     let class_descriptor = format!("L{name};");
 
-    let fields = vec![FieldNode {
+    let companion_name = companion.map(|companion| companion.symbol.id.internal_name());
+    let mut fields = Vec::new();
+    if let Some(companion_name) = &companion_name {
+        fields.push(FieldNode {
+            access: op::ACC_PUBLIC | op::ACC_STATIC | op::ACC_FINAL,
+            name: "Companion".to_owned(),
+            descriptor: format!("L{companion_name};"),
+            signature: None,
+            constant: None::<Constant>,
+            visible_annotations: Vec::new(),
+            invisible_annotations: vec![annotation(NOT_NULL)],
+        });
+    }
+    fields.push(FieldNode {
         access: op::ACC_PRIVATE | op::ACC_FINAL,
         name: property.clone(),
         descriptor: STRING.to_owned(),
@@ -66,7 +94,22 @@ pub fn value_class<'a>(checked: &CheckedClass<'a>, source_file: &str) -> Result<
         constant: None::<Constant>,
         visible_annotations: Vec::new(),
         invisible_annotations: vec![annotation(NOT_NULL)],
-    }];
+    });
+    // The companion's properties are static fields of the class, holding the underlying values.
+    let companion_properties: Vec<_> = companion
+        .map(|companion| companion.property_initializers.iter().collect())
+        .unwrap_or_default();
+    for initialized in &companion_properties {
+        fields.push(FieldNode {
+            access: op::ACC_PRIVATE | op::ACC_STATIC | op::ACC_FINAL,
+            name: initialized.symbol.name.clone(),
+            descriptor: STRING.to_owned(),
+            signature: None,
+            constant: None::<Constant>,
+            visible_annotations: Vec::new(),
+            invisible_annotations: vec![annotation(NOT_NULL)],
+        });
+    }
 
     let mut methods = Vec::new();
 
@@ -455,6 +498,88 @@ pub fn value_class<'a>(checked: &CheckedClass<'a>, source_file: &str) -> Result<
         Vec::new(),
     ));
 
+    // `access$getX$cp()`: a companion property's value, for the companion's getter.
+    for initialized in &companion_properties {
+        let property_name = &initialized.symbol.name;
+        let mut c = Code::default();
+        let start = c.new_label();
+        c.mark(start);
+        c.line(checked.start_line);
+        c.insn(Insn::Field(
+            op::GETSTATIC,
+            name.clone(),
+            property_name.clone(),
+            STRING.to_owned(),
+        ));
+        c.return_value(STRING);
+        let end = c.new_label();
+        c.mark(end);
+        methods.push(method(
+            op::ACC_PUBLIC | op::ACC_FINAL | op::ACC_STATIC | op::ACC_SYNTHETIC,
+            &format!("access$get{}$cp", capitalize(property_name)),
+            format!("(){STRING}"),
+            c,
+            end,
+            Vec::new(),
+            Vec::new(),
+        ));
+    }
+    // `<clinit>`: the companion is created, then each property is the underlying value of its
+    // initializer, which is stored in the static field.
+    if let Some(companion_name) = &companion_name {
+        let mut c = Code::default();
+        let start = c.new_label();
+        c.mark(start);
+        c.insn(Insn::Type(op::NEW, companion_name.clone()));
+        c.op(op::DUP);
+        c.op(op::ACONST_NULL);
+        c.insn(Insn::Method(
+            op::INVOKESPECIAL,
+            companion_name.clone(),
+            "<init>".to_owned(),
+            "(Lkotlin/jvm/internal/DefaultConstructorMarker;)V".to_owned(),
+            false,
+        ));
+        c.insn(Insn::Field(
+            op::PUTSTATIC,
+            name.clone(),
+            "Companion".to_owned(),
+            format!("L{companion_name};"),
+        ));
+        for initialized in &companion_properties {
+            let Some(initializer) = &initialized.initializer else {
+                return Err(format!(
+                    "value class {name}: a companion property has no value"
+                ));
+            };
+            c.line(initialized.line);
+            let pushed = code::expression(&mut c, facades, initializer)?;
+            if pushed != STRING {
+                return Err(format!(
+                    "value class {name}: a companion value has another type"
+                ));
+            }
+            c.insn(Insn::Field(
+                op::PUTSTATIC,
+                name.clone(),
+                initialized.symbol.name.clone(),
+                STRING.to_owned(),
+            ));
+        }
+        c.op(op::RETURN);
+        let end = c.new_label();
+        c.mark(end);
+        methods.push(method(
+            op::ACC_STATIC,
+            "<clinit>",
+            "()V".to_owned(),
+            c,
+            end,
+            Vec::new(),
+            Vec::new(),
+        ));
+    }
+
     let parameter = ValueParameter {
         alias: None,
         vararg_element: None,
@@ -530,8 +655,11 @@ pub fn value_class<'a>(checked: &CheckedClass<'a>, source_file: &str) -> Result<
         &functions,
         &[],
         &[],
-        None,
-        &[],
+        companion_name.is_some().then_some("Companion"),
+        &companion_name
+            .iter()
+            .map(|_| "Companion".to_owned())
+            .collect::<Vec<_>>(),
         None,
         0,
         false,
@@ -549,7 +677,9 @@ pub fn value_class<'a>(checked: &CheckedClass<'a>, source_file: &str) -> Result<
         source_file: Some(source_file.to_owned()),
         source_debug: None,
         outer: None,
-        inner_classes: Vec::new(),
+        inner_classes: companion
+            .map(|companion| vec![crate::class::inner_class_entry(&companion.symbol.id)])
+            .unwrap_or_default(),
         visible_annotations: vec![
             annotation("Lkotlin/jvm/JvmInline;"),
             metadata_annotation(CLASS_KIND, d1, d2),

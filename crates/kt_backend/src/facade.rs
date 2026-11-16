@@ -1130,6 +1130,7 @@ pub fn lower_function<'a>(
         .iter()
         .any(|value| value.vararg_element.is_some());
     let jvm_descriptor = descriptor.clone();
+    let mangled = (code::method_name(symbol) != symbol.name).then(|| code::method_name(symbol));
     let any_override = if symbol.flags.is_override {
         any_member_flags(&symbol.name, &descriptor)
     } else {
@@ -1158,7 +1159,7 @@ pub fn lower_function<'a>(
             } else {
                 op::ACC_PUBLIC | op::ACC_STATIC | op::ACC_FINAL
             },
-        name: symbol.name.clone(),
+        name: code::method_name(symbol),
         descriptor,
         signature: generic_signature(symbol, &names, &scope, facades)?,
         exceptions: Vec::new(),
@@ -1179,7 +1180,6 @@ pub fn lower_function<'a>(
         },
     };
     let signature = FunctionSignature {
-        jvm_name: None,
         receiver: symbol
             .receiver
             .as_ref()
@@ -1250,8 +1250,12 @@ pub fn lower_function<'a>(
             &symbol.return_type,
         ),
         return_alias: function.return_alias.clone(),
-        jvm_descriptor: (has_vararg || erases_type_parameter(symbol, &scope))
-            .then_some(jvm_descriptor),
+        jvm_descriptor: (has_vararg
+            || erases_type_parameter(symbol, &scope)
+            || mangled.is_some()
+            || crate::mangle::is_value(&symbol.return_type))
+        .then_some(jvm_descriptor),
+        jvm_name: mangled,
         version_requirement: symbol.flags.inline
             && symbol.params.iter().any(|value| {
                 value.vararg_element.is_none() && crate::lambda::is_function_type(&value.ty)

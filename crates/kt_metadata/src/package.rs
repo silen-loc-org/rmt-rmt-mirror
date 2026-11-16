@@ -125,6 +125,7 @@ pub(crate) fn type_parameter_message(
         TypeParamRef::Class(index) => message.int32(FIELD_TYPE_PARAMETER, *index),
     }
 }
+const FIELD_JVM_METHOD_SIGNATURE_NAME: u32 = 1;
 const FIELD_JVM_METHOD_SIGNATURE_DESC: u32 = 2;
 const FIELD_VALUE_PARAMETER_FLAGS: u32 = 1;
 
@@ -424,6 +425,10 @@ pub fn encode_file_facade(
             }
             parameters.push(value);
         }
+        let jvm_name = function
+            .jvm_name
+            .as_ref()
+            .map(|name| strings.string_index(name));
         let jvm_signature = function
             .jvm_descriptor
             .as_ref()
@@ -450,6 +455,9 @@ pub fn encode_file_facade(
         }
         if let Some(index) = jvm_signature {
             let mut signature = Message::new();
+            if let Some(name) = jvm_name {
+                signature.int32(FIELD_JVM_METHOD_SIGNATURE_NAME, name);
+            }
             signature.int32(FIELD_JVM_METHOD_SIGNATURE_DESC, index);
             message.message(FIELD_FUNCTION_JVM_SIGNATURE, signature);
         }

@@ -571,6 +571,21 @@ pub fn set_value_classes(classes: HashMap<String, String>) {
     VALUE_CLASSES.with(|table| *table.borrow_mut() = classes);
 }
 
+/// The JVM name of a function: its name, with the mangling suffix when a parameter is a value class
+/// (`show-75PUH38`, see `mangle`).
+pub fn method_name(function: &FunctionSymbol<'_>) -> String {
+    match crate::mangle::suffix(
+        function
+            .receiver
+            .iter()
+            .chain(function.params.iter().map(|parameter| &parameter.ty)),
+        &Type::unit(),
+    ) {
+        Some(suffix) => format!("{}-{suffix}", function.name),
+        None => function.name.clone(),
+    }
+}
+
 /// The underlying descriptor of a value class of the module, if the class is one.
 pub fn value_class_underlying(id: &ClassId) -> Option<String> {
     VALUE_CLASSES.with(|table| table.borrow().get(&id.internal_name()).cloned())
@@ -678,17 +693,6 @@ pub fn parameter_descriptor(parameter: &ValueParam) -> Result<String, String> {
 
 /// The descriptor of a function's parameters and return type, from its signature.
 pub fn function_descriptor<'a>(function: &FunctionSymbol<'a>) -> Result<String, String> {
-    let value_class = function
-        .receiver
-        .iter()
-        .chain(function.params.iter().map(|parameter| &parameter.ty))
-        .chain(std::iter::once(&function.return_type))
-        .any(is_value_class_type);
-    if value_class {
-        return Err(
-            "a value class in a signature is not lowered yet (its mangled name)".to_owned(),
-        );
-    }
     let mut text = String::from("(");
     if let Some(receiver) = &function.receiver {
         text.push_str(&descriptor(receiver)?);
@@ -1731,7 +1735,10 @@ fn get_property<'a>(
         let (owner, name) = if java_name != named.internal_name() {
             (java_name, symbol.name.clone())
         } else {
-            (named.internal_name(), getter_name(&symbol.name))
+            (
+                named.internal_name(),
+                crate::mangle::getter_name(&symbol.name, &symbol.ty),
+            )
         };
         let interface = owner_is_interface(facades, &named);
         code.insn(Insn::Method(
@@ -2110,7 +2117,7 @@ fn call_member<'a>(
         code.insn(Insn::Method(
             op::INVOKESTATIC,
             declaring.internal_name(),
-            format!("{}$default", function.name),
+            format!("{}$default", method_name(function)),
             format!(
                 "(L{};{}I{OBJECT_DESCRIPTOR}){return_part}",
                 declaring.internal_name(),
@@ -2123,7 +2130,7 @@ fn call_member<'a>(
     code.insn(Insn::Method(
         opcode,
         owner,
-        function.name.clone(),
+        method_name(function),
         descriptor.clone(),
         opcode == op::INVOKEINTERFACE,
     ));
@@ -2179,7 +2186,7 @@ fn call_member_extension<'a>(
     code.insn(Insn::Method(
         opcode,
         jvm_name(&owner.internal_name()),
-        function.name.clone(),
+        method_name(function),
         descriptor.clone(),
         interface,
     ));
@@ -2215,7 +2222,7 @@ fn call_static_member<'a>(
         code.insn(Insn::Method(
             op::INVOKESTATIC,
             owner,
-            function.name.clone(),
+            method_name(function),
             descriptor.clone(),
             false,
         ));
@@ -2225,7 +2232,7 @@ fn call_static_member<'a>(
         code.insn(Insn::Method(
             op::INVOKESTATIC,
             owner,
-            format!("{}$default", function.name),
+            format!("{}$default", method_name(function)),
             format!(
                 "({}I{OBJECT_DESCRIPTOR}){return_part}",
                 &descriptor[1..close]
@@ -2268,7 +2275,7 @@ fn call_static_extension<'a>(
         code.insn(Insn::Method(
             op::INVOKESTATIC,
             owner.to_owned(),
-            function.name.clone(),
+            method_name(function),
             descriptor,
             false,
         ));
@@ -2282,7 +2289,7 @@ fn call_static_extension<'a>(
         code.insn(Insn::Method(
             op::INVOKESTATIC,
             owner.to_owned(),
-            format!("{}$default", function.name),
+            format!("{}$default", method_name(function)),
             format!("{parameters}I{OBJECT_DESCRIPTOR}){return_part}"),
             false,
         ));
@@ -2305,7 +2312,7 @@ fn call_static<'a>(
     code.insn(Insn::Method(
         op::INVOKESTATIC,
         owner.to_owned(),
-        function.name.clone(),
+        method_name(function),
         descriptor.clone(),
         false,
     ));
@@ -2342,7 +2349,7 @@ fn call_source_function<'a>(
         code.insn(Insn::Method(
             op::INVOKESTATIC,
             facade.clone(),
-            function.name.clone(),
+            method_name(function),
             descriptor,
             false,
         ));
@@ -2357,7 +2364,7 @@ fn call_source_function<'a>(
         code.insn(Insn::Method(
             op::INVOKESTATIC,
             facade.clone(),
-            format!("{}$default", function.name),
+            format!("{}$default", method_name(function)),
             format!("{parameters}I{OBJECT_DESCRIPTOR}){return_part}"),
             false,
         ));

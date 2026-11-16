@@ -9,6 +9,7 @@ mod facade;
 mod inline;
 mod lambda;
 mod library;
+mod mangle;
 mod module;
 mod value;
 
@@ -83,9 +84,20 @@ pub fn compile<'a>(
                 } else {
                     Vec::new()
                 };
-            let mut class =
-                class::class(checked, &source_file, &shared, module, &sealed_subclasses)
-                    .map_err(|error| format!("{}: {error}", checked.symbol.id.internal_name()))?;
+            let companion = checked.symbol.companion.as_ref().and_then(|id| {
+                check.classes[index]
+                    .iter()
+                    .find(|class| class.symbol.id.internal_name() == id.internal_name())
+            });
+            let mut class = class::class(
+                checked,
+                companion,
+                &source_file,
+                &shared,
+                module,
+                &sealed_subclasses,
+            )
+            .map_err(|error| format!("{}: {error}", checked.symbol.id.internal_name()))?;
             referenced_nested(&mut class, &nested);
             outputs.push(Output {
                 path: format!("{}.class", class.name),

@@ -33,6 +33,7 @@ fn index_id(index: usize) -> u32 {
 /// The class file of a source class, as a tree. `facades` names the facade of every source file.
 pub fn class<'a>(
     checked: &CheckedClass<'a>,
+    companion: Option<&CheckedClass<'a>>,
     source_file: &str,
     facades: &Module<'a>,
     module: Option<&str>,
@@ -47,7 +48,7 @@ pub fn class<'a>(
     };
     let class_names = metadata_type_parameters(symbol);
     if symbol.is_value {
-        return crate::value::value_class(checked, source_file);
+        return crate::value::value_class(checked, companion, source_file, facades);
     }
     if symbol.kind == ClassKind::Interface {
         return interface_class(checked, source_file, facades, module, sealed_subclasses);
@@ -1485,17 +1486,31 @@ fn companion_class<'a>(
         .supertypes
         .iter()
         .all(|ty| matches!(ty, Type::Class { id, .. } if id.internal_name() == "kotlin/Any"));
+    // The properties of a companion of a value class are its value class's values, which the
+    // getters return from the outer class's static fields.
+    let value_properties = symbol.properties.iter().all(|property| {
+        !property.is_var
+            && property.receiver.is_none()
+            && property
+                .declaration
+                .is_none_or(|declaration| declaration.getter.is_none())
+            && matches!(&property.ty, Type::Class { id, nullable: false, .. } if crate::code::value_class_underlying(id).is_some())
+    });
     if symbol.visibility != Visibility::Public
         || symbol.modality != Modality::Final
         || !symbol.type_params.is_empty()
         || !symbol.nested.is_empty()
-        || !symbol.properties.is_empty()
+        || !(symbol.properties.is_empty() || value_properties)
         || !only_any
     {
         return Err(format!(
             "companion {name}: only companions without properties, nested classes or supertypes are lowered yet"
         ));
     }
+    let outer = name
+        .rsplit_once('$')
+        .map(|(outer, _)| outer.to_owned())
+        .unwrap_or_default();
     let [constructor] = symbol.constructors.as_slice() else {
         return Err(format!("companion {name}: one constructor is expected"));
     };
@@ -1530,6 +1545,41 @@ fn companion_class<'a>(
         signatures.push(signature);
     }
     methods.extend(lambdas);
+    let mut property_signatures = Vec::new();
+    for property in &symbol.properties {
+        let getter = crate::mangle::getter_name(&property.name, &property.ty);
+        let descriptor = code::descriptor(&property.ty)?;
+        let line = checked
+            .property_initializers
+            .iter()
+            .find(|initialized| initialized.symbol.name == property.name)
+            .map_or(checked.line, |initialized| initialized.line);
+        let mut code = value_getter_code(&name, &outer, &property.name, &descriptor, line);
+        let end = code.new_label();
+        code.mark(end);
+        methods.push(data::method(
+            op::ACC_PUBLIC | op::ACC_FINAL,
+            &getter,
+            format!("(){descriptor}"),
+            code,
+            end,
+            vec![annotation(NOT_NULL)],
+            Vec::new(),
+        ));
+        property_signatures.push(PropertySignature {
+            has_field: true,
+            getter_flags: 0,
+            arguments: Vec::new(),
+            type_parameter: None,
+            field_descriptor: Some(descriptor.clone()),
+            flags: 0,
+            name: property.name.clone(),
+            class_name: code::metadata_class(&property.ty)?,
+            nullable: false,
+            getter_name: getter,
+            getter_descriptor: format!("(){descriptor}"),
+        });
+    }
     let mut fields = Vec::new();
     if interface_outer {
         // The companion of an interface is a singleton, which the interface's field refers to.
@@ -1559,7 +1609,7 @@ fn companion_class<'a>(
             descriptor: "()V".to_owned(),
             flags: PRIVATE_VISIBILITY,
         }),
-        &[],
+        &property_signatures,
         &signatures,
         &[],
         &[],
@@ -2250,5 +2300,38 @@ fn anonymous_constructor(
         visible_parameter_annotations: Vec::new(),
         invisible_parameter_annotations: Vec::new(),
         code: Some(code.finish(end)),
+    }
+}
+
+/// The body of a value class companion's getter: the value of the outer class's static field, read
+/// through its `access$getX$cp` accessor.
+fn value_getter_code<'a>(
+    class: &str,
+    outer: &str,
+    property: &str,
+    descriptor: &str,
+    line: u32,
+) -> Code<'a> {
+    let mut code = Code::default();
+    let start = code.new_label();
+    code.mark(start);
+    code.this_local(class, start);
+    code.line(line);
+    code.insn(Insn::Method(
+        op::INVOKESTATIC,
+        outer.to_owned(),
+        format!("access$get{}$cp", capitalize_name(property)),
+        format!("(){descriptor}"),
+        false,
+    ));
+    code.return_value(descriptor);
+    code
+}
+
+fn capitalize_name(name: &str) -> String {
+    let mut chars = name.chars();
+    match chars.next() {
+        Some(first) => first.to_uppercase().chain(chars).collect(),
+        None => String::new(),
     }
 }
