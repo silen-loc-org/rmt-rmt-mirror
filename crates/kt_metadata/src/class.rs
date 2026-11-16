@@ -35,6 +35,7 @@ const FIELD_VALUE_PARAMETER_FLAGS: u32 = 1;
 const FIELD_PROPERTY_NAME: u32 = 2;
 const FIELD_PROPERTY_RETURN_TYPE: u32 = 3;
 const FIELD_PROPERTY_SIGNATURE: u32 = 100;
+const FIELD_PROPERTY_FLAGS: u32 = 11;
 const FIELD_PROPERTY_SIGNATURE_FIELD: u32 = 1;
 const FIELD_PROPERTY_SIGNATURE_GETTER: u32 = 3;
 const FIELD_TYPE_CLASS_NAME: u32 = 6;
@@ -84,6 +85,9 @@ pub struct ConstructorSignature {
 /// A property with a backing field and a getter, as the metadata describes it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PropertySignature {
+    /// The flags of the property, when they are not the public default (`518`): a private property
+    /// has `514`, and 0 means the default.
+    pub flags: i32,
     pub name: String,
     /// JVM internal name of the property type, such as `kotlin/String`.
     pub class_name: String,
@@ -170,14 +174,20 @@ pub fn encode_class(
             FIELD_PROPERTY_RETURN_TYPE,
             type_message(&mut strings, property.nullable, &property.class_name),
         );
-        let getter = method_signature(
-            &mut strings,
-            &property.getter_name,
-            &property.getter_descriptor,
-        );
+        if property.flags != 0 {
+            message.int32(FIELD_PROPERTY_FLAGS, property.flags);
+        }
         let mut jvm = Message::new();
         jvm.message(FIELD_PROPERTY_SIGNATURE_FIELD, Message::new());
-        jvm.message(FIELD_PROPERTY_SIGNATURE_GETTER, getter);
+        // A private property has no getter, which its metadata does not name.
+        if !property.getter_name.is_empty() {
+            let getter = method_signature(
+                &mut strings,
+                &property.getter_name,
+                &property.getter_descriptor,
+            );
+            jvm.message(FIELD_PROPERTY_SIGNATURE_GETTER, getter);
+        }
         message.message(FIELD_PROPERTY_SIGNATURE, jvm);
         property_messages.push(message);
     }

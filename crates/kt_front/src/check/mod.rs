@@ -101,6 +101,8 @@ pub struct CheckedClass<'a> {
     /// may name the primary constructor's parameters (ids `0..n`, in declaration order).
     pub super_call: Option<Expr<'a>>,
     pub functions: Vec<CheckedFunction<'a>>,
+    /// The body properties of the class, in declaration order, with their initializers.
+    pub property_initializers: Vec<CheckedProperty<'a>>,
     /// The default value of each primary constructor parameter that has one, in order (the
     /// parameters are the ids `0..n`).
     pub constructor_defaults: Vec<Option<Expr<'a>>>,
@@ -515,6 +517,7 @@ impl<'s, 'a> Checker<'s, 'a> {
         let mut bodies = 0;
         let mut secondary_index = 0;
         let mut checked_functions = Vec::new();
+        let mut property_initializers = Vec::new();
         // The supertype list's constructor arguments and delegates see the class's header scope
         // with the primary constructor's parameters.
         let elements = self.class_elements(&class, false)?;
@@ -589,8 +592,16 @@ impl<'s, 'a> Checker<'s, 'a> {
                             .cloned()
                         {
                             bodies += 1;
+                            let line = property.line;
                             self.with_constructor_parameters(&class, declaration, |checker| {
-                                checker.check_property(&symbol).map(|_| ())
+                                checker.check_property(&symbol)?;
+                                let initializer = checker.last_initializer.take();
+                                property_initializers.push(CheckedProperty {
+                                    symbol,
+                                    line,
+                                    initializer,
+                                });
+                                Ok(())
                             })?;
                         }
                     }
@@ -651,6 +662,7 @@ impl<'s, 'a> Checker<'s, 'a> {
             functions: checked_functions,
             captures: Vec::new(),
             constructor_defaults,
+            property_initializers,
         });
         Ok(bodies)
     }
@@ -895,6 +907,7 @@ impl<'s, 'a> Checker<'s, 'a> {
             functions: checked_functions,
             captures: captures.clone(),
             constructor_defaults: Vec::new(),
+            property_initializers: Vec::new(),
         });
         Ok((id, bodies, captures))
     }

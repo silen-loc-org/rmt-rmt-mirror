@@ -95,6 +95,11 @@ pub struct FunctionFlags {
     pub tailrec: bool,
     /// A static method (Java static, or `@JvmStatic`).
     pub is_static: bool,
+    /// `@JvmStatic`: a member of an object or companion that the JVM has as a static method. It is
+    /// still a member for Kotlin, so `is_static` stays false.
+    pub jvm_static: bool,
+    /// `@JvmOverloads`: the JVM overloads that leave out the trailing defaulted parameters.
+    pub jvm_overloads: bool,
     pub is_override: bool,
 }
 

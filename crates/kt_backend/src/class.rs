@@ -108,12 +108,20 @@ pub fn class<'a>(
     // Each property must come from a constructor parameter, and be a read-only one.
     let parameters: Vec<&kt_front::symbols::ValueParam> = constructor.params.iter().collect();
     for property in &symbol.properties {
-        if property.constructor_parameter.is_none()
-            || property.is_var
+        let initialized = checked
+            .property_initializers
+            .iter()
+            .any(|initialized| initialized.symbol.name == property.name);
+        let custom_getter = property
+            .declaration
+            .is_some_and(|declaration| declaration.getter.is_some());
+        if property.is_var
             || property.receiver.is_some()
+            || (property.constructor_parameter.is_none() && !initialized)
+            || (property.constructor_parameter.is_none() && custom_getter)
         {
             return Err(format!(
-                "class {name}: only `val` constructor properties are lowered yet"
+                "class {name}: only `val` properties with an initializer or a constructor parameter are lowered yet"
             ));
         }
     }
@@ -175,14 +183,22 @@ pub fn class<'a>(
             invisible_annotations: invisible,
         });
         let getter = crate::code::getter_name(&property.name);
+        let private = property.visibility == Visibility::Private;
         property_signatures.push(PropertySignature {
+            flags: if private { 514 } else { 0 },
             name: property.name.clone(),
             class_name: code::metadata_class(&property.ty)?,
             nullable: code::is_nullable(&property.ty),
-            getter_name: getter.clone(),
+            getter_name: if private {
+                String::new()
+            } else {
+                getter.clone()
+            },
             getter_descriptor: format!("(){descriptor}"),
         });
-        getters.push((property.clone(), getter, descriptor));
+        if property.visibility != Visibility::Private {
+            getters.push((property.clone(), getter, descriptor));
+        }
     }
 
     let constructor_descriptor = format!(
@@ -192,13 +208,20 @@ pub fn class<'a>(
             .map(|parameter| code::descriptor(&parameter.ty))
             .collect::<Result<String, _>>()?
     );
+    let constructor_properties: Vec<_> = symbol
+        .properties
+        .iter()
+        .filter(|property| property.constructor_parameter.is_some())
+        .cloned()
+        .collect();
     methods.push(constructor_method(
         &name,
         checked.line,
         &parameters,
         &constructor_descriptor,
-        symbol.properties.as_slice(),
+        constructor_properties.as_slice(),
         checked.super_call.as_ref(),
+        &checked.property_initializers,
         facades,
         private_constructor,
     )?);
@@ -212,13 +235,12 @@ pub fn class<'a>(
         )?);
     }
     for (property, getter, descriptor) in &getters {
-        methods.push(getter_method(
-            &name,
-            checked.line,
-            property,
-            getter,
-            descriptor,
-        ));
+        // A getter is on the line of its property, or of the class for a constructor property.
+        let line = property
+            .declaration
+            .filter(|_| property.constructor_parameter.is_none())
+            .map_or(checked.line, |declaration| declaration.line);
+        methods.push(getter_method(&name, line, property, getter, descriptor));
     }
 
     let mut signatures = Vec::new();
@@ -232,6 +254,7 @@ pub fn class<'a>(
             facades,
             Some(&name),
         )?);
+        methods.extend(crate::facade::overload_methods(function, &name)?);
         signatures.push(signature);
     }
     if symbol.is_data {
@@ -387,6 +410,7 @@ fn constructor_method<'a>(
     descriptor: &str,
     properties: &[std::rc::Rc<kt_front::symbols::PropertySymbol<'a>>],
     super_call: Option<&Expr<'a>>,
+    initializers: &[kt_front::check::CheckedProperty<'a>],
     facades: &Module<'a>,
     private: bool,
 ) -> Result<MethodNode, String> {
@@ -493,6 +517,38 @@ fn constructor_method<'a>(
             descriptor,
         ));
     }
+    // In an initializer, a constructor property is read from its field, which is set by now.
+    for (index, property) in parameters_of_properties(parameters, properties) {
+        code.slots.remove(&index_id(index));
+        code.captured_fields.insert(
+            index_id(index),
+            (property.name.clone(), code::descriptor(&property.ty)?),
+        );
+    }
+    for initialized in initializers {
+        let Some(initializer) = &initialized.initializer else {
+            continue;
+        };
+        let descriptor = code::descriptor(&initialized.symbol.ty)?;
+        code.line(initialized.line);
+        code.insn(Insn::Var(op::ALOAD, 0));
+        let saved = code.save_slots();
+        let pushed = code::expression(&mut code, facades, initializer)?;
+        if pushed != descriptor && !(pushed.starts_with('L') && descriptor.starts_with('L')) {
+            return Err(format!(
+                "{}: the initializer does not have the type of the property",
+                initialized.symbol.name
+            ));
+        }
+        code.insn(Insn::Field(
+            op::PUTFIELD,
+            class.to_owned(),
+            initialized.symbol.name.clone(),
+            descriptor,
+        ));
+        code.free_temporaries(saved);
+    }
+    code.line(line);
     code.op(op::RETURN);
     let end = code.new_label();
     code.mark(end);
@@ -1208,6 +1264,7 @@ fn companion_class<'a>(
         "()V",
         &[],
         None,
+        &[],
         facades,
         true,
     )?];
@@ -1759,6 +1816,22 @@ fn constructor_default_method<'a>(
         invisible_parameter_annotations: Vec::new(),
         code: Some(code.finish(end)),
     })
+}
+
+/// The constructor parameters that are also properties, by their index.
+fn parameters_of_properties<'p, 'a>(
+    parameters: &[&kt_front::symbols::ValueParam],
+    properties: &'p [std::rc::Rc<kt_front::symbols::PropertySymbol<'a>>],
+) -> Vec<(usize, &'p kt_front::symbols::PropertySymbol<'a>)> {
+    properties
+        .iter()
+        .filter_map(|property| {
+            parameters
+                .iter()
+                .position(|parameter| parameter.name == property.name)
+                .map(|index| (index, property.as_ref()))
+        })
+        .collect()
 }
 
 /// The constructor of an anonymous object: package-private, it stores its captured values in their

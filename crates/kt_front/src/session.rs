@@ -503,6 +503,8 @@ impl<'a> Session<'a> {
                 external: m::function_flags::is_external(flags),
                 tailrec: m::function_flags::is_tailrec(flags),
                 is_static: false,
+                jvm_static: false,
+                jvm_overloads: false,
                 is_override: m::function_flags::member_kind(flags) == 1,
                 body_class: None,
             },
@@ -1743,6 +1745,8 @@ impl<'a> Session<'a> {
                 external: modifiers.has("external"),
                 tailrec: modifiers.has("tailrec"),
                 is_static: false,
+                jvm_static: has_annotation(modifiers, "JvmStatic"),
+                jvm_overloads: has_annotation(modifiers, "JvmOverloads"),
                 is_override: modifiers.has("override"),
                 body_class: None,
             },
@@ -2017,6 +2021,14 @@ fn modality_of(modality: MModality) -> Modality {
         MModality::Abstract => Modality::Abstract,
         MModality::Sealed => Modality::Sealed,
     }
+}
+
+/// Whether a declaration has an annotation with this simple name, such as `JvmStatic`.
+fn has_annotation(modifiers: &Modifiers, name: &str) -> bool {
+    modifiers.annotations.iter().any(|annotation| {
+        matches!(&annotation.ty, kt_parse::ast::TypeRef::Named { parts, .. }
+            if parts.last().is_some_and(|part| part.name == name))
+    })
 }
 
 fn visibility_of_modifiers(modifiers: &Modifiers, default: Visibility) -> Visibility {

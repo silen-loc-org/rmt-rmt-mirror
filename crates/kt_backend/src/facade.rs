@@ -387,7 +387,9 @@ pub fn default_method<'a>(
         code.line(declaration.line);
     }
     // A member's `$default` method takes the receiver first, as a static method.
-    let receiver = match instance {
+    // A static member's `$default` method has no receiver.
+    let member = instance.filter(|_| !symbol.flags.jvm_static);
+    let receiver = match member {
         Some(class) => {
             let slot = code.temporary(&format!("L{class};"));
             code.this_class = Some(class.to_owned());
@@ -433,7 +435,7 @@ pub fn default_method<'a>(
     for (slot, parameter_descriptor) in &slots {
         code.load(parameter_descriptor, *slot);
     }
-    match instance {
+    match member {
         Some(_) => code.insn(Insn::Method(
             op::INVOKEVIRTUAL,
             owner.clone(),
@@ -455,7 +457,7 @@ pub fn default_method<'a>(
     let parameters = &descriptor[..descriptor
         .rfind(')')
         .expect("a descriptor has a closing parenthesis")];
-    let parameters = match instance {
+    let parameters = match member {
         Some(class) => format!("(L{class};{}", &parameters[1..]),
         None => parameters.to_owned(),
     };
@@ -585,6 +587,118 @@ pub fn interface_default_method<'a>(
         invisible_parameter_annotations: Vec::new(),
         code: Some(code.finish(end)),
     }))
+}
+
+/// The `@JvmOverloads` methods of a class member with defaults: one for each run of trailing
+/// defaulted parameters that is left out. Each checks its parameters, and calls the `$default`
+/// method with placeholders for the parameters it leaves out.
+pub fn overload_methods<'a>(
+    function: &CheckedFunction<'a>,
+    class: &str,
+) -> Result<Vec<MethodNode>, String> {
+    let symbol = &function.symbol;
+    if !symbol.flags.jvm_overloads || !function.body.defaults.iter().any(Option::is_some) {
+        return Ok(Vec::new());
+    }
+    let is_static = symbol.flags.jvm_static;
+    let descriptor = code::function_descriptor(symbol)?;
+    let close = descriptor
+        .rfind(')')
+        .expect("a descriptor has a closing parenthesis");
+    let return_descriptor = descriptor[close + 1..].to_owned();
+    let parameters = &descriptor[1..close];
+    let count = symbol.params.len();
+    let trailing = function
+        .body
+        .defaults
+        .iter()
+        .rev()
+        .take_while(|default| default.is_some())
+        .count();
+    let mut methods = Vec::new();
+    for omitted in 1..=trailing {
+        let kept = count - omitted;
+        let mut code = Code::default();
+        let start = code.new_label();
+        code.mark(start);
+        if !is_static {
+            code.this_local(class, start);
+        }
+        let mut slots = Vec::new();
+        let mut kept_descriptor = String::new();
+        for value in &symbol.params[..kept] {
+            let parameter_descriptor = code::parameter_descriptor(value)?;
+            let slot = code.anonymous_parameter(&value.name, &parameter_descriptor, start);
+            kept_descriptor.push_str(&parameter_descriptor);
+            slots.push((
+                slot,
+                parameter_descriptor,
+                value.name.clone(),
+                value.ty.clone(),
+            ));
+        }
+        for (slot, _, name, ty) in &slots {
+            if nullability(ty) == Some(NOT_NULL) {
+                code.insn(Insn::Var(op::ALOAD, i32::from(*slot)));
+                code.insn(Insn::Ldc(Constant::String(name.clone())));
+                code.insn(Insn::Method(
+                    op::INVOKESTATIC,
+                    "kotlin/jvm/internal/Intrinsics".to_owned(),
+                    "checkNotNullParameter".to_owned(),
+                    "(Ljava/lang/Object;Ljava/lang/String;)V".to_owned(),
+                    false,
+                ));
+            }
+        }
+        let mut call_descriptor = String::from("(");
+        if !is_static {
+            code.insn(Insn::Var(op::ALOAD, 0));
+            call_descriptor.push_str(&format!("L{class};"));
+        }
+        for (index, value) in symbol.params.iter().enumerate() {
+            if index < kept {
+                let (slot, parameter_descriptor, _, _) = &slots[index];
+                code.load(parameter_descriptor, *slot);
+            } else {
+                code::placeholder(&mut code, &code::parameter_descriptor(value)?)?;
+            }
+        }
+        let mask: u32 = (kept..count).map(|index| 1 << index).sum();
+        code.push_int(mask as i32);
+        code.op(op::ACONST_NULL);
+        call_descriptor.push_str(parameters);
+        call_descriptor.push_str(&format!("I{OBJECT}){return_descriptor}"));
+        code.insn(Insn::Method(
+            op::INVOKESTATIC,
+            class.to_owned(),
+            format!("{}$default", symbol.name),
+            call_descriptor,
+            false,
+        ));
+        code.return_value(&return_descriptor);
+        let end = code.new_label();
+        code.mark(end);
+        let private = symbol.visibility == Visibility::Private;
+        let access = match (is_static, private) {
+            (true, true) => op::ACC_PRIVATE | op::ACC_STATIC | op::ACC_FINAL,
+            (true, false) => op::ACC_PUBLIC | op::ACC_STATIC | op::ACC_FINAL,
+            (false, true) => op::ACC_PRIVATE | op::ACC_FINAL,
+            (false, false) => op::ACC_PUBLIC | op::ACC_FINAL,
+        };
+        methods.push(MethodNode {
+            access,
+            name: symbol.name.clone(),
+            descriptor: format!("({kept_descriptor}){return_descriptor}"),
+            signature: None,
+            exceptions: Vec::new(),
+            visible_annotations: Vec::new(),
+            invisible_annotations: Vec::new(),
+            visible_parameter_annotations: Vec::new(),
+            invisible_parameter_annotations: Vec::new(),
+            code: Some(code.finish(end)),
+        });
+    }
+    Ok(methods)
 }
 
 /// The `$default` method of `DefaultImpls`: it passes its arguments on to the interface's
@@ -767,9 +881,11 @@ pub fn lower_function<'a>(
     let names = type_parameter_names(symbol)?;
 
     let descriptor = code::function_descriptor(symbol)?;
-    let open = instance.is_some() && symbol.modality == Modality::Open;
+    // A `@JvmStatic` member of a class is a static method of it, without a receiver.
+    let is_static = instance.is_some() && symbol.flags.jvm_static;
+    let open = instance.is_some() && !is_static && symbol.modality == Modality::Open;
     let private = symbol.visibility == Visibility::Private;
-    let abstract_member = instance.is_some() && symbol.modality == Modality::Abstract;
+    let abstract_member = instance.is_some() && !is_static && symbol.modality == Modality::Abstract;
     let return_descriptor = &descriptor[descriptor
         .rfind(')')
         .expect("a descriptor has a closing parenthesis")
@@ -788,7 +904,7 @@ pub fn lower_function<'a>(
     }
     let start = code.new_label();
     code.mark(start);
-    if let Some(owner) = instance {
+    if let Some(owner) = instance.filter(|_| !is_static) {
         code.this_local(owner, start);
         code.captured_fields = fields.captured.clone();
         code.outer_field = fields.outer.clone();
@@ -939,6 +1055,12 @@ pub fn lower_function<'a>(
         access: varargs
             | if abstract_member {
                 op::ACC_PUBLIC | op::ACC_ABSTRACT
+            } else if is_static {
+                if private {
+                    op::ACC_PRIVATE | op::ACC_STATIC | op::ACC_FINAL
+                } else {
+                    op::ACC_PUBLIC | op::ACC_STATIC | op::ACC_FINAL
+                }
             } else if instance.is_some() {
                 if private {
                     op::ACC_PRIVATE | op::ACC_FINAL

@@ -711,6 +711,12 @@ fn expression_value<'a>(
             {
                 return call_static(code, facades, function, &class.internal_name(), args);
             }
+            if let (None, Origin::Source { .. }, Owner::Class(_)) =
+                (dispatch, &function.origin, &function.owner)
+                && function.flags.jvm_static
+            {
+                return call_static_member(code, facades, function, args);
+            }
             Err(format!(
                 "unsupported call of `{}` at line {}",
                 function.name,
@@ -1461,7 +1467,7 @@ const OBJECT_DESCRIPTOR: &str = "Ljava/lang/Object;";
 const MARKER_DESCRIPTOR: &str = "Lkotlin/jvm/internal/DefaultConstructorMarker;";
 const UNIT_OBJECT: &str = "Lkotlin/Unit;";
 
-fn placeholder<'a>(code: &mut Code<'a>, descriptor: &str) -> Result<(), String> {
+pub fn placeholder<'a>(code: &mut Code<'a>, descriptor: &str) -> Result<(), String> {
     match descriptor {
         "I" | "Z" | "C" => code.push_int(0),
         d if d.starts_with('L') => code.op(op::ACONST_NULL),
@@ -1575,6 +1581,10 @@ fn call_member<'a>(
     owner: &str,
     args: &[Argument<'a>],
 ) -> Result<String, String> {
+    if function.flags.jvm_static {
+        // A `@JvmStatic` member of an object is a static method: the object is not passed.
+        return call_static_member(code, facades, function, args);
+    }
     expression(code, facades, receiver)?;
     let mask = arguments(code, facades, function, args)?;
     let descriptor = function_descriptor(function)?;
@@ -1640,6 +1650,52 @@ fn call_member<'a>(
         .expect("a descriptor has a closing parenthesis")
         + 1..]
         .to_owned())
+}
+
+/// A `@JvmStatic` member called as a static method of its class, with the mask and marker of its
+/// `$default` method when a parameter is left to its default.
+fn call_static_member<'a>(
+    code: &mut Code<'a>,
+    facades: &Module<'a>,
+    function: &FunctionSymbol<'a>,
+    args: &[Argument<'a>],
+) -> Result<String, String> {
+    let Owner::Class(declaring) = &function.owner else {
+        return Err(format!(
+            "{}: a member of a class is expected",
+            function.name
+        ));
+    };
+    let mask = arguments(code, facades, function, args)?;
+    let descriptor = function_descriptor(function)?;
+    let close = descriptor
+        .rfind(')')
+        .expect("a descriptor has a closing parenthesis");
+    let return_part = &descriptor[close + 1..];
+    let owner = declaring.internal_name();
+    if mask == 0 {
+        code.insn(Insn::Method(
+            op::INVOKESTATIC,
+            owner,
+            function.name.clone(),
+            descriptor.clone(),
+            false,
+        ));
+    } else {
+        code.push_int(mask as i32);
+        code.op(op::ACONST_NULL);
+        code.insn(Insn::Method(
+            op::INVOKESTATIC,
+            owner,
+            format!("{}$default", function.name),
+            format!(
+                "({}I{OBJECT_DESCRIPTOR}){return_part}",
+                &descriptor[1..close]
+            ),
+            false,
+        ));
+    }
+    Ok(return_part.to_owned())
 }
 
 /// A library extension function: a static method of its facade whose first parameter is the
