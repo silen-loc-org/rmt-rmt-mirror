@@ -653,6 +653,10 @@ fn constant(code: &mut Code, value: &kt_front::fir::Constant) -> Result<String, 
             code.push_int(i32::from(*flag));
             Ok("Z".to_owned())
         }
+        C::Char(unit) => {
+            code.push_int(i32::from(*unit));
+            Ok("C".to_owned())
+        }
         C::Null => {
             code.op(op::ACONST_NULL);
             Ok("Ljava/lang/Object;".to_owned())
@@ -753,18 +757,33 @@ pub fn getter_name(property: &str) -> String {
 
 /// The arguments of a call, in order. An argument whose class is a subclass of the parameter's
 /// class is cast to the parameter's class, as kotlinc does; `null` and `Any` parameters are not.
+///
+/// A parameter left to its default pushes a placeholder (`0` or `null`), and its bit is set in the
+/// returned mask, which the call passes to the function's `$default` method.
 pub fn arguments(
     code: &mut Code,
     facades: &[String],
     function: &FunctionSymbol<'_>,
     args: &[Argument<'_>],
-) -> Result<(), String> {
+) -> Result<u32, String> {
+    let mut mask = 0;
     for (index, argument) in args.iter().enumerate() {
-        let Argument::Value(value) = argument else {
-            return Err(format!(
-                "{}: only plain arguments are lowered yet",
-                function.name
-            ));
+        let value = match argument {
+            Argument::Value(value) => value,
+            Argument::Default => {
+                let parameter = function.params.get(index).ok_or_else(|| {
+                    format!("{}: a default argument has no parameter", function.name)
+                })?;
+                placeholder(code, &descriptor(&parameter.ty)?)?;
+                mask |= 1 << index;
+                continue;
+            }
+            Argument::Vararg(_) => {
+                return Err(format!(
+                    "{}: vararg arguments are not lowered yet",
+                    function.name
+                ));
+            }
         };
         // A smart cast passed on as its declared type needs no cast: the operand is passed.
         let value = match value {
@@ -780,7 +799,35 @@ pub fn arguments(
             checkcast_parameter(code, value, &pushed, &parameter.ty)?;
         }
     }
+    Ok(mask)
+}
+
+/// The value that a call pushes for a parameter it leaves to its default: `0` for a primitive
+/// that is an `int` on the JVM, and `null` for a reference.
+const OBJECT_DESCRIPTOR: &str = "Ljava/lang/Object;";
+
+fn placeholder(code: &mut Code, descriptor: &str) -> Result<(), String> {
+    match descriptor {
+        "I" | "Z" | "C" => code.push_int(0),
+        d if d.starts_with('L') => code.op(op::ACONST_NULL),
+        other => {
+            return Err(format!(
+                "a default argument of type {other} is not lowered yet"
+            ));
+        }
+    }
     Ok(())
+}
+
+/// Rejects a default argument where the call does not pass a mask (members, constructors, Java).
+fn no_defaults(mask: u32, name: &str) -> Result<(), String> {
+    if mask == 0 {
+        Ok(())
+    } else {
+        Err(format!(
+            "{name}: default arguments are not lowered here yet"
+        ))
+    }
 }
 
 fn checkcast_parameter(
@@ -826,7 +873,8 @@ fn new_instance(
     let owner = class.internal_name();
     code.insn(Insn::Type(op::NEW, owner.clone()));
     code.op(op::DUP);
-    arguments(code, facades, constructor, args)?;
+    let mask = arguments(code, facades, constructor, args)?;
+    no_defaults(mask, &constructor.name)?;
     let descriptor = function_descriptor(constructor)?;
     let parameters = &descriptor[..descriptor
         .rfind(')')
@@ -852,7 +900,8 @@ fn call_member(
     args: &[Argument<'_>],
 ) -> Result<String, String> {
     expression(code, facades, receiver)?;
-    arguments(code, facades, function, args)?;
+    let mask = arguments(code, facades, function, args)?;
+    no_defaults(mask, &function.name)?;
     let descriptor = function_descriptor(function)?;
     // A `super` call is not virtual; any other call goes to the receiver's static class, as kotlinc
     // names it even for a member inherited from a superclass.
@@ -889,7 +938,8 @@ fn call_static(
     owner: &str,
     args: &[Argument<'_>],
 ) -> Result<String, String> {
-    arguments(code, facades, function, args)?;
+    let mask = arguments(code, facades, function, args)?;
+    no_defaults(mask, &function.name)?;
     let descriptor = function_descriptor(function)?;
     code.insn(Insn::Method(
         op::INVOKESTATIC,
@@ -915,20 +965,39 @@ fn call_source_function(
     let facade = facades
         .get(file)
         .ok_or_else(|| format!("{}: the file of the function is unknown", function.name))?;
-    arguments(code, facades, function, args)?;
+    let mask = arguments(code, facades, function, args)?;
     let descriptor = function_descriptor(function)?;
-    code.insn(Insn::Method(
-        op::INVOKESTATIC,
-        facade.clone(),
-        function.name.clone(),
-        descriptor.clone(),
-        false,
-    ));
-    Ok(descriptor[descriptor
+    let return_part = descriptor[descriptor
         .rfind(')')
         .expect("a descriptor has a closing parenthesis")
         + 1..]
-        .to_owned())
+        .to_owned();
+    if mask == 0 {
+        code.insn(Insn::Method(
+            op::INVOKESTATIC,
+            facade.clone(),
+            function.name.clone(),
+            descriptor,
+            false,
+        ));
+    } else {
+        // A call with defaults passes the mask of the defaulted parameters and a `null` marker to
+        // the `$default` method, which computes the defaults and calls the function.
+        let parameters = &descriptor[..descriptor
+            .rfind(')')
+            .expect("a descriptor has a closing parenthesis")];
+        code.push_int(mask as i32);
+        code.op(op::ACONST_NULL);
+        code.insn(Insn::Method(
+            op::INVOKESTATIC,
+            facade.clone(),
+            format!("{}$default", function.name),
+            format!("{parameters}I{OBJECT_DESCRIPTOR}){return_part}"),
+            false,
+        ));
+        return Ok(return_part);
+    }
+    Ok(return_part)
 }
 
 /// `println(value)` on `System.out`. A parameter or local is loaded after `System.out`; an `Int`

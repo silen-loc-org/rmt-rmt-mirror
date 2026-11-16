@@ -208,6 +208,7 @@ pub fn class(
     for function in &checked.functions {
         let (method, signature) = lower_function(function, facades, Some(&name))?;
         methods.push(method);
+        methods.extend(crate::facade::default_method(function, facades)?);
         signatures.push(signature);
     }
     if symbol.is_data {
@@ -402,7 +403,10 @@ fn constructor_method(
         Some(Expr::New {
             constructor, args, ..
         }) => {
-            code::arguments(&mut code, facades, constructor, args)?;
+            let mask = code::arguments(&mut code, facades, constructor, args)?;
+            if mask != 0 {
+                return Err("default arguments of a superclass are not lowered yet".to_owned());
+            }
             let owner = match &constructor.owner {
                 Owner::Class(class) => class.internal_name(),
                 _ => return Err("a superclass constructor of a class is expected".to_owned()),
@@ -559,6 +563,7 @@ fn interface_class(
         }
         let (method, signature) = lower_function(function, facades, Some(&name))?;
         methods.push(method);
+        methods.extend(crate::facade::default_method(function, facades)?);
         signatures.push(signature);
     }
     let (d1, d2) = encode_class(
@@ -1126,6 +1131,7 @@ fn companion_class(
     for function in &checked.functions {
         let (method, signature) = lower_function(function, facades, Some(&name))?;
         methods.push(method);
+        methods.extend(crate::facade::default_method(function, facades)?);
         signatures.push(signature);
     }
     methods.push(sealed_marker_constructor(&name));

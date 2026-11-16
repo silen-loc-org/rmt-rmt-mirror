@@ -2533,6 +2533,7 @@ impl<'s, 'a> Checker<'s, 'a> {
                 crate::fir::Body {
                     locals: Vec::new(),
                     parameters: Vec::new(),
+                    defaults: Vec::new(),
                     body: None,
                 },
                 symbol.return_type.clone(),
@@ -2601,6 +2602,7 @@ impl<'s, 'a> Checker<'s, 'a> {
             crate::fir::Body {
                 locals: Vec::new(),
                 parameters,
+                defaults: Vec::new(),
                 body,
             },
             ty,

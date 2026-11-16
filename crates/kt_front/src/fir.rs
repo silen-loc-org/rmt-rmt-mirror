@@ -122,6 +122,8 @@ pub struct Catch<'a> {
 pub struct Body<'a> {
     pub locals: Vec<Local>,
     pub parameters: Vec<LocalId>,
+    /// The default value of each parameter, in order, for the parameters that have one.
+    pub defaults: Vec<Option<Expr<'a>>>,
     pub body: Option<Expr<'a>>,
 }
 

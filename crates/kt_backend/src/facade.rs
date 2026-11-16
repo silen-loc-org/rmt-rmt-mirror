@@ -7,7 +7,7 @@ use kt_asm::symbols::Constant;
 use kt_asm::tree::{AnnotationNode, ClassNode, CodeNode, Insn, LocalVariableNode, MethodNode};
 use kt_front::check::CheckedFunction;
 use kt_front::fir::Expr;
-use kt_front::symbols::Modality;
+use kt_front::symbols::{Modality, Origin, Owner, Visibility};
 use kt_metadata::{
     ABSTRACT_MODALITY, DEFAULT_FLAGS, FunctionSignature, METADATA_VERSION, OPEN_MODALITY,
     ValueParameter, encode_file_facade,
@@ -54,6 +54,7 @@ pub fn class(
     for function in functions {
         let (method, signature) = lower_function(function, facades, None)?;
         methods.push(method);
+        methods.extend(default_method(function, facades)?);
         signatures.push(signature);
     }
     if functions
@@ -112,6 +113,7 @@ fn strings(values: Vec<String>) -> AnnotationValue {
     AnnotationValue::Array(values.into_iter().map(AnnotationValue::String).collect())
 }
 
+const OBJECT: &str = "Ljava/lang/Object;";
 const NOT_NULL: &str = "Lorg/jetbrains/annotations/NotNull;";
 const NULLABLE: &str = "Lorg/jetbrains/annotations/Nullable;";
 
@@ -136,6 +138,108 @@ pub fn annotation(descriptor: &str) -> AnnotationNode {
 
 /// A top-level function: its parameters are checked for `null` (`Intrinsics.checkNotNullParameter`)
 /// and annotated, its body is lowered, and its metadata signature is returned.
+/// The `$default` method of a top-level function with defaults: it takes the arguments, an `int`
+/// mask of the parameters that were left out, and a `null` marker. Each defaulted parameter whose
+/// bit is set takes its default value, then the function is called. kotlinc makes it public unless
+/// the function is private, and writes no line numbers or local variable names for it.
+pub fn default_method(
+    function: &CheckedFunction<'_>,
+    facades: &[String],
+) -> Result<Option<MethodNode>, String> {
+    let symbol = &function.symbol;
+    if !function.body.defaults.iter().any(Option::is_some) {
+        return Ok(None);
+    }
+    if !matches!(symbol.owner, Owner::Package { .. }) {
+        return Err(format!(
+            "{}: default arguments of members are not lowered yet",
+            symbol.name
+        ));
+    }
+    let Origin::Source { file } = symbol.origin else {
+        return Err(format!(
+            "{}: the file of the function is unknown",
+            symbol.name
+        ));
+    };
+    let owner = facades
+        .get(file)
+        .ok_or_else(|| format!("{}: the file of the function is unknown", symbol.name))?;
+    let descriptor = code::function_descriptor(symbol)?;
+    let return_descriptor = &descriptor[descriptor
+        .rfind(')')
+        .expect("a descriptor has a closing parenthesis")
+        + 1..];
+    let mut code = Code::default();
+    let start = code.new_label();
+    code.mark(start);
+    if let Some(declaration) = symbol.declaration {
+        code.line(declaration.line);
+    }
+    let mut slots = Vec::new();
+    for (value, id) in symbol.params.iter().zip(&function.body.parameters) {
+        let parameter_descriptor = code::descriptor(&value.ty)?;
+        let slot = code.temporary(&parameter_descriptor);
+        code.alias(*id, slot, &parameter_descriptor);
+        slots.push((slot, parameter_descriptor));
+    }
+    let mask = code.temporary("I");
+    let _marker = code.temporary("Ljava/lang/Object;");
+    for (index, default) in function.body.defaults.iter().enumerate() {
+        let Some(default) = default else {
+            continue;
+        };
+        let (slot, parameter_descriptor) = &slots[index];
+        let unchanged = code.new_label();
+        code.load("I", mask);
+        code.push_int(1 << index);
+        code.op(op::IAND);
+        code.insn(Insn::Jump(op::IFEQ, unchanged));
+        let pushed = code::expression(&mut code, facades, default)?;
+        if pushed != *parameter_descriptor {
+            return Err(format!(
+                "{}: the default of a parameter does not have its type",
+                symbol.name
+            ));
+        }
+        code.store(parameter_descriptor, *slot);
+        code.mark(unchanged);
+    }
+    for (slot, parameter_descriptor) in &slots {
+        code.load(parameter_descriptor, *slot);
+    }
+    code.insn(Insn::Method(
+        op::INVOKESTATIC,
+        owner.clone(),
+        symbol.name.clone(),
+        descriptor.clone(),
+        false,
+    ));
+    code.return_value(return_descriptor);
+    let end = code.new_label();
+    code.mark(end);
+    let parameters = &descriptor[..descriptor
+        .rfind(')')
+        .expect("a descriptor has a closing parenthesis")];
+    let private = symbol.visibility == Visibility::Private;
+    Ok(Some(MethodNode {
+        access: if private {
+            op::ACC_STATIC | op::ACC_SYNTHETIC
+        } else {
+            op::ACC_PUBLIC | op::ACC_STATIC | op::ACC_SYNTHETIC
+        },
+        name: format!("{}$default", symbol.name),
+        descriptor: format!("{parameters}I{OBJECT}){return_descriptor}"),
+        signature: None,
+        exceptions: Vec::new(),
+        visible_annotations: Vec::new(),
+        invisible_annotations: Vec::new(),
+        visible_parameter_annotations: Vec::new(),
+        invisible_parameter_annotations: Vec::new(),
+        code: Some(code.finish(end)),
+    }))
+}
+
 pub fn lower_function(
     function: &CheckedFunction<'_>,
     facades: &[String],
@@ -151,15 +255,16 @@ pub fn lower_function(
     if symbol
         .params
         .iter()
-        .any(|parameter| parameter.has_default || parameter.vararg_element.is_some())
+        .any(|parameter| parameter.vararg_element.is_some())
     {
         return Err(format!(
-            "{}: default and vararg parameters are not lowered yet",
+            "{}: vararg parameters are not lowered yet",
             symbol.name
         ));
     }
     let descriptor = code::function_descriptor(symbol)?;
     let open = instance.is_some() && symbol.modality == Modality::Open;
+    let private = symbol.visibility == Visibility::Private;
     let abstract_member = instance.is_some() && symbol.modality == Modality::Abstract;
     let return_descriptor = &descriptor[descriptor
         .rfind(')')
@@ -188,7 +293,7 @@ pub fn lower_function(
         .params
         .iter()
         .zip(&function.body.parameters)
-        .filter(|_| !abstract_member)
+        .filter(|_| !abstract_member && !private)
     {
         if nullability(&value.ty) == Some(NOT_NULL) {
             let (slot, _) = code.slot_of(*id);
@@ -241,7 +346,7 @@ pub fn lower_function(
     let code_node = code.finish(end);
 
     let return_annotations: Vec<AnnotationNode> = nullability(&symbol.return_type)
-        .filter(|d| *d == NOT_NULL)
+        .filter(|d| *d == NOT_NULL && !private)
         .map(annotation)
         .into_iter()
         .collect();
@@ -249,11 +354,15 @@ pub fn lower_function(
         access: if abstract_member {
             op::ACC_PUBLIC | op::ACC_ABSTRACT
         } else if instance.is_some() {
-            if open {
+            if private {
+                op::ACC_PRIVATE | op::ACC_FINAL
+            } else if open {
                 op::ACC_PUBLIC
             } else {
                 op::ACC_PUBLIC | op::ACC_FINAL
             }
+        } else if private {
+            op::ACC_PRIVATE | op::ACC_STATIC | op::ACC_FINAL
         } else {
             op::ACC_PUBLIC | op::ACC_STATIC | op::ACC_FINAL
         },
@@ -264,7 +373,9 @@ pub fn lower_function(
         visible_annotations: Vec::new(),
         invisible_annotations: return_annotations,
         visible_parameter_annotations: Vec::new(),
-        invisible_parameter_annotations: if parameter_annotations.iter().any(|a| !a.is_empty()) {
+        invisible_parameter_annotations: if !private
+            && parameter_annotations.iter().any(|a| !a.is_empty())
+        {
             parameter_annotations
         } else {
             Vec::new()
@@ -288,7 +399,7 @@ pub fn lower_function(
                     nullable: code::is_nullable(&value.ty),
                     type_parameter: None,
                     arguments: Vec::new(),
-                    declares_default: false,
+                    declares_default: value.has_default,
                     alias: None,
                     vararg_element: None,
                 })
@@ -301,13 +412,14 @@ pub fn lower_function(
         return_alias: None,
         jvm_descriptor: None,
         version_requirement: false,
-        flags: if abstract_member {
-            DEFAULT_FLAGS + ABSTRACT_MODALITY
-        } else if open {
-            DEFAULT_FLAGS + OPEN_MODALITY
-        } else {
-            DEFAULT_FLAGS
-        },
+        flags: visibility_flags(symbol.visibility)
+            + if abstract_member {
+                ABSTRACT_MODALITY
+            } else if open {
+                OPEN_MODALITY
+            } else {
+                0
+            },
     };
     Ok((method, signature))
 }
@@ -351,5 +463,15 @@ fn entry_point(facade: &str) -> MethodNode {
         visible_parameter_annotations: Vec::new(),
         invisible_parameter_annotations: Vec::new(),
         code: Some(code),
+    }
+}
+
+/// The metadata flags of a visibility: the default, `DEFAULT_FLAGS`, is public. Internal is 0 and
+/// private is 2, as the old codegen writes them.
+fn visibility_flags(visibility: Visibility) -> i32 {
+    match visibility {
+        Visibility::Private => 2,
+        Visibility::Internal => 0,
+        _ => DEFAULT_FLAGS,
     }
 }

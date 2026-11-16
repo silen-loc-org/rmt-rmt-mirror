@@ -754,6 +754,7 @@ impl<'s, 'a> Checker<'s, 'a> {
                 Body {
                     locals: Vec::new(),
                     parameters: Vec::new(),
+                    defaults: Vec::new(),
                     body: None,
                 },
                 symbol.return_type.clone(),
@@ -796,10 +797,12 @@ impl<'s, 'a> Checker<'s, 'a> {
                 label: symbol.name.clone().into(),
             }));
         }
+        let mut defaults = Vec::new();
         for (parameter, value) in declaration.parameters.iter().zip(&symbol.params) {
-            if let Some(default) = &parameter.default {
-                self.expr(default, Some(&value.ty))?;
-            }
+            defaults.push(match &parameter.default {
+                Some(default) => Some(self.expr(default, Some(&value.ty))?),
+                None => None,
+            });
         }
         let implicit = declaration.return_type.is_none()
             && matches!(declaration.body, Some(FunctionBody::Expression(_)));
@@ -834,6 +837,7 @@ impl<'s, 'a> Checker<'s, 'a> {
         let result = Body {
             locals: std::mem::take(&mut self.locals),
             parameters,
+            defaults,
             body,
         };
         self.locals = saved_locals;
