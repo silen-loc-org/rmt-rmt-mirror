@@ -18,7 +18,7 @@ pub use package::{
     DATA_CLASS, DECLARES_DEFAULT_VALUE, DEFAULT_FLAGS, FunctionSignature, METADATA_VERSION,
     OPEN_MODALITY, OPERATOR_FUNCTION, PROJECTION_IN, PROJECTION_OUT, PackagePropertySignature,
     RETURN_VALUE_STATUS, SYNTHESIZED_MEMBER, TypeAliasSignature, TypeArgRef, TypeParamRef,
-    TypeParameterSignature, TypeSignature, ValueParameter, encode_file_facade,
+    TypeParameterSignature, TypeSignature, VALUE_CLASS, ValueParameter, encode_file_facade,
 };
 
 pub use reader::{

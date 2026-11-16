@@ -134,6 +134,8 @@ pub const DEFAULT_FLAGS: i32 = 6;
 pub const OPEN_MODALITY: i32 = 16;
 /// The bit of a class that is a data class.
 pub const DATA_CLASS: i32 = 1 << 10;
+/// The bit of a class that is a value class (`value class`, or `@JvmInline value class`).
+pub const VALUE_CLASS: i32 = 1 << 13;
 /// The bit of a function that is an operator.
 pub const OPERATOR_FUNCTION: i32 = 1 << 8;
 /// The member kind of a function that the compiler generates: 3 in bits 6 and 7.
@@ -203,6 +205,9 @@ pub struct FunctionSignature {
     /// The JVM descriptor of a generic function, which the metadata states because it cannot be
     /// derived from the types.
     pub jvm_descriptor: Option<String>,
+    /// The JVM name of the function when it is not the function's own, such as `equals-impl` for
+    /// the `equals` of a value class; the metadata then writes the name with the descriptor.
+    pub jvm_name: Option<String>,
     /// Whether the function records the version requirement that kotlinc gives an inline function
     /// with a function-typed parameter: entry 0 of the file's version requirement table.
     pub version_requirement: bool,
@@ -473,6 +478,7 @@ mod tests {
 
     fn unit_function(name: &str) -> FunctionSignature {
         FunctionSignature {
+            jvm_name: None,
             receiver: None,
             name: name.to_owned(),
             type_parameters: Vec::new(),

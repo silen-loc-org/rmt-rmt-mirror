@@ -46,6 +46,9 @@ pub fn class<'a>(
         ..Fields::default()
     };
     let class_names = metadata_type_parameters(symbol);
+    if symbol.is_value {
+        return crate::value::value_class(checked, source_file);
+    }
     if symbol.kind == ClassKind::Interface {
         return interface_class(checked, source_file, facades, module, sealed_subclasses);
     }
@@ -401,6 +404,7 @@ pub fn class<'a>(
         &[],
         &interface_metadata,
         Some(&ConstructorSignature {
+            jvm_name: None,
             parameters: value_parameters,
             descriptor: constructor_descriptor,
             // The metadata records a sealed class's private constructor as protected, and an
@@ -421,6 +425,8 @@ pub fn class<'a>(
         0,
         false,
         &class_names,
+        None,
+        &[],
     );
     // The nested classes of the class, in declaration order, and the class itself when it is nested.
     let mut inner_classes: Vec<InnerClassNode> = symbol
@@ -866,6 +872,8 @@ fn interface_class<'a>(
         INTERFACE_JVM_FLAGS,
         false,
         &metadata_type_parameters(symbol),
+        None,
+        &[],
     );
     let mut inner_classes = Vec::new();
     if let Some(companion) = &symbol.companion {
@@ -1021,6 +1029,7 @@ fn enum_class<'a>(
         std::slice::from_ref(&name),
         &[],
         Some(&ConstructorSignature {
+            jvm_name: None,
             parameters: Vec::new(),
             descriptor: ENUM_CONSTRUCTOR_DESCRIPTOR.to_owned(),
             flags: PRIVATE_VISIBILITY,
@@ -1034,6 +1043,8 @@ fn enum_class<'a>(
         module,
         0,
         false,
+        &[],
+        None,
         &[],
     );
     Ok(ClassNode {
@@ -1539,6 +1550,7 @@ fn companion_class<'a>(
         &[],
         &[],
         Some(&ConstructorSignature {
+            jvm_name: None,
             parameters: Vec::new(),
             descriptor: "()V".to_owned(),
             flags: PRIVATE_VISIBILITY,
@@ -1552,6 +1564,8 @@ fn companion_class<'a>(
         module,
         0,
         false,
+        &[],
+        None,
         &[],
     );
     Ok(ClassNode {
@@ -2030,6 +2044,8 @@ fn anonymous_class<'a>(
         module,
         0,
         true,
+        &[],
+        None,
         &[],
     );
     let outer = match &checked.enclosing {

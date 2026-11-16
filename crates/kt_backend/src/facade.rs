@@ -1179,6 +1179,7 @@ pub fn lower_function<'a>(
         },
     };
     let signature = FunctionSignature {
+        jvm_name: None,
         receiver: symbol
             .receiver
             .as_ref()

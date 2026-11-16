@@ -118,6 +118,18 @@ impl<'a> Module<'a> {
         classpath: &'a Classpath,
     ) -> Self {
         crate::code::set_type_param_bounds(&check.type_params);
+        let value_classes = check
+            .classes
+            .iter()
+            .flatten()
+            .filter(|class| class.symbol.is_value)
+            .filter_map(|class| {
+                let property = class.symbol.properties.first()?;
+                let underlying = crate::code::descriptor(&property.ty).ok()?;
+                Some((class.symbol.id.internal_name(), underlying))
+            })
+            .collect();
+        crate::code::set_value_classes(value_classes);
         let interfaces = check
             .classes
             .iter()

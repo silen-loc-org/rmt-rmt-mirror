@@ -10,6 +10,7 @@ mod inline;
 mod lambda;
 mod library;
 mod module;
+mod value;
 
 use kt_front::check::ModuleCheck;
 

@@ -560,6 +560,27 @@ thread_local! {
     static TYPE_PARAM_BOUNDS: RefCell<Vec<Vec<Type>>> = const { RefCell::new(Vec::new()) };
 }
 
+thread_local! {
+    /// The module's value classes, by internal name, with the descriptor of their underlying value.
+    /// Set by `set_value_classes`; a non-null value of such a class is that descriptor.
+    static VALUE_CLASSES: RefCell<HashMap<String, String>> = RefCell::new(HashMap::new());
+}
+
+/// Sets the value classes of the module: each with the descriptor of its underlying value.
+pub fn set_value_classes(classes: HashMap<String, String>) {
+    VALUE_CLASSES.with(|table| *table.borrow_mut() = classes);
+}
+
+/// The underlying descriptor of a value class of the module, if the class is one.
+pub fn value_class_underlying(id: &ClassId) -> Option<String> {
+    VALUE_CLASSES.with(|table| table.borrow().get(&id.internal_name()).cloned())
+}
+
+/// Whether a type is a non-null value class of the module: its values are the underlying value.
+pub fn is_value_class_type(ty: &Type) -> bool {
+    matches!(ty, Type::Class { id, nullable: false, .. } if value_class_underlying(id).is_some())
+}
+
 /// Sets the upper bounds of the type parameters of the module, by id, for their erasure.
 pub fn set_type_param_bounds(params: &[kt_front::symbols::TypeParamData]) {
     TYPE_PARAM_BOUNDS.with(|table| {
@@ -598,6 +619,13 @@ pub fn descriptor(ty: &Type) -> Result<String, String> {
                 _ => OBJECT_DESCRIPTOR.to_owned(),
             }
         )),
+        Type::Class {
+            id,
+            nullable: false,
+            ..
+        } if value_class_underlying(id).is_some() => {
+            Ok(value_class_underlying(id).unwrap_or_default())
+        }
         Type::Class { id, nullable, .. } => Ok(match id.internal_name().as_str() {
             "kotlin/ByteArray" => "[B".to_owned(),
             "kotlin/ShortArray" => "[S".to_owned(),
@@ -650,6 +678,17 @@ pub fn parameter_descriptor(parameter: &ValueParam) -> Result<String, String> {
 
 /// The descriptor of a function's parameters and return type, from its signature.
 pub fn function_descriptor<'a>(function: &FunctionSymbol<'a>) -> Result<String, String> {
+    let value_class = function
+        .receiver
+        .iter()
+        .chain(function.params.iter().map(|parameter| &parameter.ty))
+        .chain(std::iter::once(&function.return_type))
+        .any(is_value_class_type);
+    if value_class {
+        return Err(
+            "a value class in a signature is not lowered yet (its mangled name)".to_owned(),
+        );
+    }
     let mut text = String::from("(");
     if let Some(receiver) = &function.receiver {
         text.push_str(&descriptor(receiver)?);
@@ -670,6 +709,22 @@ pub fn expression<'a>(
     facades: &Module<'a>,
     expr: &Expr<'a>,
 ) -> Result<String, String> {
+    if let Expr::Call {
+        dispatch,
+        extension,
+        function,
+        ..
+    } = expr
+        && [dispatch, extension]
+            .into_iter()
+            .flatten()
+            .any(|receiver| is_value_class_type(&receiver.ty()))
+    {
+        return Err(format!(
+            "{}: a member call on a value class is not lowered yet",
+            function.name
+        ));
+    }
     code.call_result = match expr {
         Expr::Call { .. } => descriptor(&expr.ty()).ok(),
         _ => None,
@@ -1135,6 +1190,10 @@ fn expression_value<'a>(
             Ok(descriptor)
         }
         Expr::Super { class, .. } => load_this(code, class),
+        Expr::GetProperty {
+            dispatch: Some(receiver),
+            ..
+        } if is_value_class_type(&receiver.ty()) => expression(code, facades, receiver),
         Expr::GetProperty {
             property, dispatch, ..
         } => get_property(code, facades, property, dispatch.as_deref()),
@@ -1930,6 +1989,30 @@ fn new_instance<'a>(
     let Owner::Class(class) = &constructor.owner else {
         return Err("a constructor of a class is expected".to_owned());
     };
+    if let Some(underlying) = value_class_underlying(class) {
+        // A value class is built by its static `constructor-impl`, which checks the value.
+        let [Argument::Value(value)] = args else {
+            return Err(format!(
+                "{}: a value class takes one value",
+                constructor.name
+            ));
+        };
+        let pushed = expression(code, facades, value)?;
+        if pushed != underlying {
+            return Err(format!(
+                "{}: the value of a value class has another type",
+                constructor.name
+            ));
+        }
+        code.insn(Insn::Method(
+            op::INVOKESTATIC,
+            class.internal_name(),
+            "constructor-impl".to_owned(),
+            format!("({underlying}){underlying}"),
+            false,
+        ));
+        return Ok(underlying);
+    }
     let owner = class.internal_name();
     code.insn(Insn::Type(op::NEW, owner.clone()));
     code.op(op::DUP);

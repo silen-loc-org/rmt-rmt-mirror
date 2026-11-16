@@ -71,7 +71,7 @@ fn generic_member_signature(ty: &Type, scope: &TypeScope) -> Result<Option<Strin
     }
 }
 
-fn method(
+pub(crate) fn method(
     access: i32,
     name: &str,
     descriptor: String,
@@ -721,6 +721,7 @@ fn function(
     flags: i32,
 ) -> Result<FunctionSignature, String> {
     Ok(FunctionSignature {
+        jvm_name: None,
         receiver: None,
         return_nullable: code::is_marked_nullable(return_type),
         ..function_named(name, parameters, &code::metadata_class(return_type)?, flags)
@@ -728,13 +729,14 @@ fn function(
 }
 
 /// A non-null member with the given parameters that returns a value of the named class.
-fn function_named(
+pub(crate) fn function_named(
     name: &str,
     parameters: Vec<ValueParameter>,
     return_type: &str,
     flags: i32,
 ) -> FunctionSignature {
     FunctionSignature {
+        jvm_name: None,
         receiver: None,
         return_alias: None,
         type_parameters: Vec::new(),

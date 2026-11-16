@@ -26,6 +26,9 @@ const FIELD_CONSTRUCTOR_VALUE_PARAMETER: u32 = 2;
 const FIELD_CLASS_SEALED_SUBCLASS: u32 = 16;
 const FIELD_CLASS_ENUM_ENTRY: u32 = 13;
 const FIELD_CLASS_JVM_FLAGS: u32 = 104;
+const FIELD_CLASS_INLINE_UNDERLYING_PROPERTY: u32 = 17;
+const FIELD_CLASS_ANNOTATION: u32 = 25;
+const FIELD_ANNOTATION_ID: u32 = 1;
 const FIELD_ENUM_ENTRY_NAME: u32 = 1;
 const FIELD_CONSTRUCTOR_SIGNATURE: u32 = 100;
 /// The module name, written only when it is not the default `main`.
@@ -85,6 +88,9 @@ pub const ENUM_HAS_ENTRIES: i32 = 1 << 15;
 pub struct ConstructorSignature {
     pub parameters: Vec<ValueParameter>,
     pub descriptor: String,
+    /// The JVM name of the constructor when it is not `<init>`, such as `constructor-impl` for a
+    /// value class.
+    pub jvm_name: Option<String>,
     /// The flags of the constructor: its visibility. kotlinc leaves out the default.
     pub flags: i32,
 }
@@ -139,6 +145,8 @@ pub fn encode_class(
     jvm_class_flags: i32,
     local: bool,
     type_parameters: &[(String, i32)],
+    value_property: Option<&str>,
+    annotations: &[String],
 ) -> (Vec<String>, Vec<String>) {
     let mut strings = StringTable::default();
     let mut class = Message::new();
@@ -193,7 +201,8 @@ pub fn encode_class(
             let value = value_parameter(&mut strings, parameter);
             message.message(FIELD_CONSTRUCTOR_VALUE_PARAMETER, value);
         }
-        let signature = method_signature(&mut strings, "<init>", &constructor.descriptor);
+        let name = constructor.jvm_name.as_deref().unwrap_or("<init>");
+        let signature = method_signature(&mut strings, name, &constructor.descriptor);
         message.message(FIELD_CONSTRUCTOR_SIGNATURE, signature);
         message
     });
@@ -283,6 +292,9 @@ pub fn encode_class(
         }
         if let Some(descriptor) = &function.jvm_descriptor {
             let mut signature = Message::new();
+            if let Some(name) = &function.jvm_name {
+                signature.int32(FIELD_METHOD_SIGNATURE_NAME, strings.string_index(name));
+            }
             signature.int32(
                 FIELD_METHOD_SIGNATURE_DESC,
                 strings.string_index(descriptor),
@@ -329,6 +341,18 @@ pub fn encode_class(
     }
     if jvm_class_flags != 0 {
         class.int32(FIELD_CLASS_JVM_FLAGS, jvm_class_flags);
+    }
+    // The underlying property of a value class, and its class annotations (`JvmInline`).
+    if let Some(property) = value_property {
+        class.int32(
+            FIELD_CLASS_INLINE_UNDERLYING_PROPERTY,
+            strings.string_index(property),
+        );
+    }
+    for annotation in annotations {
+        let mut message = Message::new();
+        message.int32(FIELD_ANNOTATION_ID, strings.class_name_index(annotation));
+        class.message(FIELD_CLASS_ANNOTATION, message);
     }
     if local {
         // A local class (an anonymous object) names itself in the string table's local names.
