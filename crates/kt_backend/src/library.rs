@@ -51,6 +51,11 @@ struct SmapRange {
 }
 
 impl Smap {
+    /// Whether the class has no source map (no `SourceDebugExtension`).
+    fn is_absent(&self) -> bool {
+        self.ranges.is_empty()
+    }
+
     fn parse(text: &str) -> Result<Smap, String> {
         let mut files = Vec::new();
         let mut ranges = Vec::new();
@@ -606,7 +611,9 @@ pub fn expand<'a>(
     for (index, parameter) in passed.iter().enumerate() {
         if let Passed::Value(value) = parameter {
             let pushed = expression(code, facades, value)?;
-            checkcast_parameter(code, value, &pushed, &types[index])?;
+            if !matches!(types[index], Type::Param { .. }) {
+                checkcast_parameter(code, value, &pushed, &types[index])?;
+            }
             code.store(&descriptors[index], new_slot(slot_of[index]));
         }
     }
@@ -793,6 +800,9 @@ fn line_runs(
     call_line: u32,
     library: &LibraryMethod,
 ) -> Result<LineMap, String> {
+    if library.smap.is_absent() {
+        return fake_lines(facades, file, call_line, library);
+    }
     let mut lines_by_label = HashMap::new();
     let mut virt_of_line: HashMap<u32, u32> = HashMap::new();
     let mut runs: Vec<LineRun> = Vec::new();
@@ -836,6 +846,53 @@ fn line_runs(
     Ok(LineMap {
         lines_by_label,
         virt_of_line,
+    })
+}
+
+/// The lines of a library method without a source map: kotlinc maps all of them to one line of its
+/// fake file, `kotlin/jvm/internal/FakeKt`, which comes after the file's lines and is the same line
+/// for every expansion of the file.
+fn fake_lines(
+    facades: &Module<'_>,
+    file: usize,
+    call_line: u32,
+    library: &LibraryMethod,
+) -> Result<LineMap, String> {
+    let source = facades.source_id(file, "fake.kt", "kotlin/jvm/internal/FakeKt");
+    let known = facades
+        .ranges(file)
+        .iter()
+        .find(|range| range.file == source)
+        .map(|range| range.virt);
+    let (virt, runs) = match known {
+        Some(virt) => (virt, Vec::new()),
+        None => {
+            let virt = facades.next_line(file);
+            (
+                virt,
+                vec![LineRun {
+                    source,
+                    first: 1,
+                    count: 1,
+                    virt,
+                }],
+            )
+        }
+    };
+    facades.commit_runs(file, call_line, &runs);
+    Ok(LineMap {
+        lines_by_label: library
+            .code
+            .lines
+            .iter()
+            .map(|(label, output)| (*label, *output))
+            .collect(),
+        virt_of_line: library
+            .code
+            .lines
+            .iter()
+            .map(|(_, output)| (*output, virt))
+            .collect(),
     })
 }
 

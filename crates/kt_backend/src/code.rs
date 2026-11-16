@@ -89,7 +89,12 @@ pub struct Code<'a> {
     pub(crate) receiver_name: Option<String>,
     /// In a member of an anonymous object, the extension receivers it reads from fields, by key.
     pub(crate) receiver_fields: HashMap<u32, (String, String)>,
+    /// The descriptor of a receiver that is already on the stack, read by the next `STACKED` load.
+    pub(crate) stacked: Option<String>,
 }
+
+/// The local that stands for a receiver already on the stack, in a safe call.
+const STACKED: LocalId = LocalId::MAX;
 
 impl<'a> Code<'a> {
     pub fn new_label(&mut self) -> usize {
@@ -487,7 +492,13 @@ pub fn descriptor(ty: &Type) -> Result<String, String> {
         // A type parameter is erased to `Object` (its bound is `Any?` unless declared otherwise).
         Type::Param { .. } => Ok(OBJECT_DESCRIPTOR.to_owned()),
         Type::Flexible(lower, _) => descriptor(lower),
-        Type::Class { id, .. } => Ok(match id.internal_name().as_str() {
+        Type::Class { id, nullable, .. } => Ok(match id.internal_name().as_str() {
+            "kotlin/Int" if *nullable => "Ljava/lang/Integer;".to_owned(),
+            "kotlin/Boolean" if *nullable => "Ljava/lang/Boolean;".to_owned(),
+            "kotlin/Char" if *nullable => "Ljava/lang/Character;".to_owned(),
+            "kotlin/Long" if *nullable => "Ljava/lang/Long;".to_owned(),
+            "kotlin/Double" if *nullable => "Ljava/lang/Double;".to_owned(),
+            "kotlin/Float" if *nullable => "Ljava/lang/Float;".to_owned(),
             "kotlin/Unit" | "kotlin/Nothing" => "V".to_owned(),
             "kotlin/Int" => "I".to_owned(),
             "kotlin/Boolean" => "Z".to_owned(),
@@ -552,6 +563,10 @@ pub fn expression<'a>(
         let wanted = descriptor(&expr.ty())?;
         if matches!(wanted.as_str(), "I" | "Z" | "C" | "J" | "D" | "F") {
             return crate::lambda::unbox_result(code, &wanted);
+        }
+        // An inlined library call leaves the value of its lambda, which has the call's type.
+        if function.flags.inline && function.flags.body_class.is_some() && wanted.starts_with('L') {
+            return Ok(wanted);
         }
     }
     Ok(pushed)
@@ -744,6 +759,22 @@ fn expression_value<'a>(
                 function.name
             )),
         },
+        Expr::Call { safe: true, .. } => safe_call(code, facades, expr),
+        Expr::GetProperty {
+            property,
+            dispatch: Some(receiver),
+            safe: true,
+            ty,
+            line,
+            ..
+        } => safe_access(code, facades, receiver, |stacked| Expr::GetProperty {
+            property: property.clone(),
+            dispatch: Some(Box::new(stacked)),
+            extension: None,
+            safe: false,
+            ty: ty.clone(),
+            line: *line,
+        }),
         Expr::Elvis { left, right, .. } => {
             // `left ?: right`: the left value stays when it is not null, else it is popped and the
             // right value is computed.
@@ -2695,8 +2726,95 @@ pub fn local_descriptor<'a>(code: &Code<'a>, id: LocalId) -> Result<String, Stri
         .ok_or_else(|| "a local variable is not lowered yet".to_owned())
 }
 
+/// A safe access `receiver?.f(args)` or `receiver?.p`: the receiver is tested with `dup; ifnull`,
+/// and the access takes the value that stays on the stack. A null receiver is the result: its `pop`
+/// and `aconst_null`. `access` builds the access on the stacked receiver.
+fn safe_access<'a>(
+    code: &mut Code<'a>,
+    facades: &Module<'a>,
+    receiver: &Expr<'a>,
+    access: impl FnOnce(Expr<'a>) -> Expr<'a>,
+) -> Result<String, String> {
+    let receiver_descriptor = expression(code, facades, receiver)?;
+    code.op(op::DUP);
+    let null = code.new_label();
+    let end = code.new_label();
+    code.insn(Insn::Jump(op::IFNULL, null));
+    let stacked = Expr::GetLocal {
+        id: STACKED,
+        ty: receiver.ty(),
+        line: receiver.line(),
+    };
+    let plain = access(stacked);
+    code.stacked = Some(receiver_descriptor);
+    let result = expression(code, facades, &plain)?;
+    if code.stacked.take().is_some() {
+        return Err("a safe access does not use its receiver".to_owned());
+    }
+    if result == "V" {
+        return Err("a safe access with no value is not lowered yet".to_owned());
+    }
+    let result = crate::lambda::box_value(code, &result);
+    code.insn(Insn::Jump(op::GOTO, end));
+    code.mark(null);
+    code.op(op::POP);
+    code.op(op::ACONST_NULL);
+    code.mark(end);
+    Ok(result)
+}
+
+/// A safe call `receiver?.f(args)`, as a safe access of the call on the stacked receiver.
+fn safe_call<'a>(
+    code: &mut Code<'a>,
+    facades: &Module<'a>,
+    expr: &Expr<'a>,
+) -> Result<String, String> {
+    let Expr::Call {
+        function,
+        dispatch,
+        extension,
+        type_args,
+        args,
+        ty,
+        line,
+        ..
+    } = expr
+    else {
+        return Err("a safe call is a call".to_owned());
+    };
+    let receiver = dispatch
+        .as_deref()
+        .or(extension.as_deref())
+        .ok_or_else(|| format!("a safe call of `{}` has no receiver", function.name))?;
+    let on_dispatch = dispatch.is_some();
+    safe_access(code, facades, receiver, |stacked| {
+        let stacked = Box::new(stacked);
+        let (dispatch, extension) = if on_dispatch {
+            (Some(stacked), None)
+        } else {
+            (None, Some(stacked))
+        };
+        Expr::Call {
+            function: function.clone(),
+            dispatch,
+            extension,
+            type_args: type_args.clone(),
+            args: args.clone(),
+            safe: false,
+            ty: ty.clone(),
+            line: *line,
+        }
+    })
+}
+
 /// Loads the value of a local: from its slot, or in a member of an anonymous object from its field.
 pub fn load_local<'a>(code: &mut Code<'a>, id: LocalId) -> Result<String, String> {
+    if id == STACKED {
+        return code
+            .stacked
+            .take()
+            .ok_or_else(|| "a receiver on the stack is missing".to_owned());
+    }
     if let Some((slot, descriptor)) = code.slots.get(&id).cloned() {
         code.load(&descriptor, slot);
         return Ok(descriptor);

@@ -532,7 +532,7 @@ pub fn lower_function<'a>(
     }
     let return_annotations: Vec<AnnotationNode> = nullability(&symbol.return_type)
         .filter(|_| annotated)
-        .filter(|d| *d == NOT_NULL && !private)
+        .filter(|_| !private)
         .map(annotation)
         .into_iter()
         .collect();
