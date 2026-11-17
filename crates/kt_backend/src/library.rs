@@ -507,6 +507,8 @@ fn stack_under_call(insns: &[Insn], call: usize) -> Result<Vec<Kind>, String> {
 enum Passed<'r, 'a> {
     Value(&'r Expr<'a>),
     Lambda(Rc<Lambda<'a>>),
+    /// The arguments of a `vararg` parameter, built into its array.
+    Vararg(&'r [(bool, Expr<'a>)]),
 }
 
 /// The library slots that the body of a method stores into (by a store or an `iinc`).
@@ -762,6 +764,12 @@ pub fn expand<'a>(
         ));
     }
     for (argument, parameter) in args.iter().zip(&function.params) {
+        if let Argument::Vararg(elements) = argument {
+            descriptors.push(code::parameter_descriptor(parameter)?);
+            types.push(parameter.ty.clone());
+            passed.push(Passed::Vararg(elements));
+            continue;
+        }
         let Argument::Value(value) = argument else {
             return Err(format!(
                 "{}: only plain arguments of a library inline function are lowered yet",
@@ -818,7 +826,7 @@ pub fn expand<'a>(
     let unit_expansion = passed.iter().any(|parameter| match parameter {
         Passed::Lambda(lambda) => lambda::function_types(&lambda.ty)
             .is_ok_and(|(_, ret)| matches!(&ret, Type::Class { id, .. } if id.internal_name() == "kotlin/Unit")),
-        Passed::Value(_) => false,
+        Passed::Value(_) | Passed::Vararg(_) => false,
     });
     for (index, parameter) in passed.iter().enumerate() {
         if let Passed::Lambda(lambda) = parameter {
@@ -889,6 +897,10 @@ pub fn expand<'a>(
                 descriptors[index].clone()
             };
             code.store(&stored, new_slot(slot_of[index]));
+        }
+        if let Passed::Vararg(elements) = parameter {
+            code::vararg_array(code, facades, function, elements)?;
+            code.store(&descriptors[index], new_slot(slot_of[index]));
         }
     }
 

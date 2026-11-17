@@ -15,7 +15,7 @@ use kt_metadata::{
 };
 
 use crate::code::{self, Code, TypeScope};
-use crate::facade::annotation;
+use crate::facade::{annotation, nullability};
 use crate::module::Module;
 
 const NOT_NULL: &str = "Lorg/jetbrains/annotations/NotNull;";
@@ -26,19 +26,16 @@ const STRING_BUILDER: &str = "java/lang/StringBuilder";
 /// The class flag of a data class, which kotlinc records in the metadata.
 pub const CLASS_FLAG: i32 = DATA_CLASS;
 
-/// The descriptor of a property of a data class: `I` or `Ljava/lang/String;`. Other types, and
-/// nullable properties, are not lowered yet.
+/// The descriptor of a property of a data class: `I`, `Ljava/lang/Long;` for a nullable `Long`, or a
+/// reference. Other types are not lowered yet.
 fn property_descriptor<'a>(property: &PropertySymbol<'a>) -> Result<String, String> {
     let descriptor = code::descriptor(&property.ty)?;
-    let supported = match &property.ty {
-        Type::Class { nullable, .. } | Type::Param { nullable, .. } => !nullable,
-        _ => false,
-    };
+    let supported = matches!(&property.ty, Type::Class { .. } | Type::Param { .. });
     if supported {
         Ok(descriptor)
     } else {
         Err(format!(
-            "data class property {}: only non-null properties are lowered yet",
+            "data class property {}: only class and type parameter properties are lowered yet",
             property.name
         ))
     }
@@ -55,9 +52,39 @@ fn non_null_reference(ty: &Type) -> bool {
     ) && code::descriptor(ty).is_ok_and(|descriptor| descriptor.starts_with('L'))
 }
 
-/// Whether a property's value may be null (a type parameter), which `hashCode` checks.
+/// Whether a property's value may be null (a nullable type or a type parameter), which `hashCode`
+/// checks.
 fn may_be_null(ty: &Type) -> bool {
-    matches!(ty, Type::Param { .. })
+    matches!(ty, Type::Param { .. } | Type::Class { nullable: true, .. })
+}
+
+/// The owner of the `hashCode` that a property's value is hashed with, as kotlinc picks it: a
+/// `String` is a `String`, a boxed primitive, an interface or `Any` is an `Object`, and another class
+/// is its own (`Tag.hashCode`).
+fn hash_owner<'a>(module: &Module<'a>, ty: &Type, descriptor: &str) -> Result<String, String> {
+    const BOXED: [&str; 8] = [
+        "Ljava/lang/Integer;",
+        "Ljava/lang/Long;",
+        "Ljava/lang/Double;",
+        "Ljava/lang/Float;",
+        "Ljava/lang/Boolean;",
+        "Ljava/lang/Character;",
+        "Ljava/lang/Short;",
+        "Ljava/lang/Byte;",
+    ];
+    if descriptor == STRING {
+        return Ok("java/lang/String".to_owned());
+    }
+    match ty {
+        Type::Class { id, .. }
+            if id.internal_name() != "kotlin/Any"
+                && !BOXED.contains(&descriptor)
+                && !code::owner_is_interface(module, id) =>
+        {
+            Ok(code::jvm_name(&id.internal_name()))
+        }
+        _ => Ok("java/lang/Object".to_owned()),
+    }
 }
 
 /// The `Signature` of a member's type that is generic (a class with type arguments, or a type
@@ -129,7 +156,7 @@ pub fn members<'a>(
     methods.push(copy(class, properties, &descriptors, scope, module)?);
     methods.push(copy_default(class, properties, &descriptors));
     methods.push(to_string(class, properties, &descriptors));
-    methods.push(hash_code(class, properties, &descriptors));
+    methods.push(hash_code(class, properties, &descriptors, module)?);
     methods.push(equals(class, properties, &descriptors));
     Ok(methods)
 }
@@ -157,11 +184,7 @@ fn component(
     code.return_value(descriptor);
     let end = code.new_label();
     code.mark(end);
-    let annotations = if non_null_reference(ty) {
-        vec![annotation(NOT_NULL)]
-    } else {
-        Vec::new()
-    };
+    let annotations = nullability(ty).map(annotation).into_iter().collect();
     let mut method = method(
         op::ACC_PUBLIC | op::ACC_FINAL,
         &format!("component{}", index + 1),
@@ -196,11 +219,12 @@ fn copy<'a>(
     let mut parameter_annotations = Vec::new();
     for (property, descriptor) in properties.iter().zip(descriptors) {
         slots.push(code.anonymous_parameter(&property.name, descriptor, start));
-        parameter_annotations.push(if non_null_reference(&property.ty) {
-            vec![annotation(NOT_NULL)]
-        } else {
-            Vec::new()
-        });
+        parameter_annotations.push(
+            nullability(&property.ty)
+                .map(annotation)
+                .into_iter()
+                .collect(),
+        );
     }
     for ((property, _), slot) in properties.iter().zip(descriptors).zip(&slots) {
         if non_null_reference(&property.ty) {
@@ -424,7 +448,8 @@ fn hash_code<'a>(
     class: &str,
     properties: &[Rc<PropertySymbol<'a>>],
     descriptors: &[String],
-) -> MethodNode {
+    module: &Module<'a>,
+) -> Result<MethodNode, String> {
     let mut code = Code::default();
     let start = code.new_label();
     code.mark(start);
@@ -437,6 +462,7 @@ fn hash_code<'a>(
             code.op(op::IMUL);
         }
         let nullable = may_be_null(&property.ty);
+        let owner = hash_owner(module, &property.ty, descriptor)?;
         let nonnull = code.new_label();
         let done = code.new_label();
         code.insn(Insn::Var(op::ALOAD, 0));
@@ -461,14 +487,14 @@ fn hash_code<'a>(
             ));
             code.insn(Insn::Method(
                 op::INVOKEVIRTUAL,
-                "java/lang/Object".to_owned(),
+                owner,
                 "hashCode".to_owned(),
                 "()I".to_owned(),
                 false,
             ));
             code.mark(done);
         } else {
-            hash_of_value(&mut code, descriptor);
+            hash_of_value(&mut code, descriptor, &owner);
         }
         if index > 0 {
             code.op(op::IADD);
@@ -483,7 +509,7 @@ fn hash_code<'a>(
     code.return_value("I");
     let end = code.new_label();
     code.mark(end);
-    method(
+    Ok(method(
         op::ACC_PUBLIC,
         "hashCode",
         "()I".to_owned(),
@@ -491,11 +517,11 @@ fn hash_code<'a>(
         end,
         Vec::new(),
         Vec::new(),
-    )
+    ))
 }
 
 /// The `hashCode` of the value on the stack, as its wrapper class computes it for a primitive.
-fn hash_of_value<'a>(code: &mut Code<'a>, descriptor: &str) {
+fn hash_of_value<'a>(code: &mut Code<'a>, descriptor: &str, owner: &str) {
     let (owner, method, parameter) = match descriptor {
         "I" => ("java/lang/Integer", "hashCode", "I"),
         "J" => ("java/lang/Long", "hashCode", "J"),
@@ -503,8 +529,7 @@ fn hash_of_value<'a>(code: &mut Code<'a>, descriptor: &str) {
         "F" => ("java/lang/Float", "hashCode", "F"),
         "Z" => ("java/lang/Boolean", "hashCode", "Z"),
         "C" => ("java/lang/Character", "hashCode", "C"),
-        STRING => ("java/lang/String", "hashCode", ""),
-        _ => ("java/lang/Object", "hashCode", ""),
+        _ => (owner, "hashCode", ""),
     };
     if parameter.is_empty() {
         code.insn(Insn::Method(
@@ -642,7 +667,9 @@ pub fn metadata<'a>(
         component.return_arguments = code::type_argument_refs(scope, scope, &property.ty)?;
         component.return_type_parameter =
             code::type_parameter_reference(scope, scope, &property.ty);
-        if component.return_type_parameter.is_some() {
+        if component.return_type_parameter.is_some()
+            || crate::facade::nullable_primitive(&property.ty)
+        {
             component.jvm_descriptor = Some(format!("(){}", code::descriptor(&property.ty)?));
         }
         functions.push(component);
@@ -659,11 +686,12 @@ pub fn metadata<'a>(
     copy.return_arguments = (0..scope.len())
         .map(|index| TypeArgRef::Param(TypeParamRef::Class(index as i32)))
         .collect();
-    // A type parameter's erasure is written as the JVM descriptor of `copy`.
-    if properties
-        .iter()
-        .any(|property| code::scoped_type_parameter(&property.ty, scope).is_some())
-    {
+    // A type parameter's erasure, and a nullable primitive's box, are written as the JVM descriptor of `copy`.
+    // A nullable primitive is boxed in `copy`, which the metadata's own types do not say.
+    if properties.iter().any(|property| {
+        code::scoped_type_parameter(&property.ty, scope).is_some()
+            || crate::facade::nullable_primitive(&property.ty)
+    }) {
         let parameters = properties
             .iter()
             .map(|property| code::descriptor(&property.ty))

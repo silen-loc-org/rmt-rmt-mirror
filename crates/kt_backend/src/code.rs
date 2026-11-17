@@ -668,6 +668,10 @@ pub fn descriptor(ty: &Type) -> Result<String, String> {
             "kotlin/Long" if *nullable => "Ljava/lang/Long;".to_owned(),
             "kotlin/Double" if *nullable => "Ljava/lang/Double;".to_owned(),
             "kotlin/Float" if *nullable => "Ljava/lang/Float;".to_owned(),
+            "kotlin/Short" if *nullable => "Ljava/lang/Short;".to_owned(),
+            "kotlin/Byte" if *nullable => "Ljava/lang/Byte;".to_owned(),
+            "kotlin/Short" => "S".to_owned(),
+            "kotlin/Byte" => "B".to_owned(),
             "kotlin/Unit" | "kotlin/Nothing" => "V".to_owned(),
             "kotlin/Int" => "I".to_owned(),
             "kotlin/Boolean" => "Z".to_owned(),
@@ -1223,6 +1227,17 @@ fn expression_value<'a>(
             Ok(descriptor)
         }
         Expr::Super { class, .. } => load_this(code, class),
+        // `Char.code` is an extension property: a `Char` is an `int` on the stack, so it is the value.
+        Expr::GetProperty {
+            property: kt_front::fir::PropertyTarget::Property(symbol),
+            extension: Some(receiver),
+            ..
+        } if symbol.name == "code"
+            && matches!(&receiver.ty(), Type::Class { id, .. } if id.internal_name() == "kotlin/Char") =>
+        {
+            expression(code, facades, receiver)?;
+            Ok("I".to_owned())
+        }
         Expr::GetProperty {
             dispatch: Some(receiver),
             ..
@@ -1694,6 +1709,13 @@ fn get_property<'a>(
     dispatch: Option<&Expr<'a>>,
 ) -> Result<String, String> {
     if let (kt_front::fir::PropertyTarget::Property(symbol), Some(receiver)) = (property, dispatch)
+        && symbol.name == "code"
+        && matches!(&receiver.ty(), Type::Class { id, .. } if id.internal_name() == "kotlin/Char")
+    {
+        // A `Char` is an `int` on the stack, so its code is the value itself.
+        return expression(code, facades, receiver);
+    }
+    if let (kt_front::fir::PropertyTarget::Property(symbol), Some(receiver)) = (property, dispatch)
         && symbol.name == "size"
         && matches!(&receiver.ty(), Type::Class { id, .. } if id.internal_name() == "kotlin/Array")
     {
@@ -1894,7 +1916,11 @@ pub fn arguments<'a>(
         if let Some(parameter) = function.params.get(index) {
             // A primitive passed for a type parameter is boxed, as the erased parameter takes an object;
             // a reference is cast to the erasure of the parameter (its first bound).
-            if matches!(parameter.ty, Type::Param { .. }) && !pushed.starts_with('L') {
+            // A primitive passed for a reference parameter (a type parameter, or a nullable `Int?`) is boxed.
+            if !pushed.starts_with('L')
+                && (matches!(parameter.ty, Type::Param { .. })
+                    || descriptor(&parameter.ty)?.starts_with('L'))
+            {
                 crate::lambda::box_value(code, &pushed);
                 continue;
             }
@@ -1919,7 +1945,7 @@ fn platform_java_field<'a>(value: &'a Expr<'_>) -> Option<&'a str> {
 /// The array of a `vararg` parameter: an empty one is `anewarray` of no elements; otherwise the
 /// array is kept in a temporary while each element is stored, as kotlinc does. Reference elements
 /// only; spread arguments (`*array`) are not lowered yet.
-fn vararg_array<'a>(
+pub(crate) fn vararg_array<'a>(
     code: &mut Code<'a>,
     facades: &Module<'a>,
     function: &FunctionSymbol<'a>,
@@ -2004,7 +2030,11 @@ fn vararg_array<'a>(
     for (index, (_, value)) in elements.iter().enumerate() {
         code.load(&array, slot);
         code.push_int(i32::try_from(index).expect("too many arguments"));
-        expression(code, facades, value)?;
+        let pushed = expression(code, facades, value)?;
+        // A primitive stored in an array of references is boxed first.
+        if element_descriptor.starts_with('L') && !pushed.starts_with('L') {
+            crate::lambda::box_value(code, &pushed);
+        }
         code.op(store);
     }
     code.load(&array, slot);

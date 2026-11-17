@@ -23,6 +23,7 @@ use crate::data::method;
 const OBJECT_DESCRIPTOR: &str = "Ljava/lang/Object;";
 use crate::facade::{
     CLASS_KIND, JAVA_8_MAJOR_VERSION, annotation, lower_function, metadata_annotation, nullability,
+    nullable_primitive,
 };
 
 const NOT_NULL: &str = "Lorg/jetbrains/annotations/NotNull;";
@@ -221,7 +222,8 @@ pub fn class<'a>(
             ),
             arguments: code::type_argument_refs(&class_scope, &class_scope, &property.ty)?,
             field_descriptor: (has_field
-                && code::scoped_type_parameter(&property.ty, &class_scope).is_some())
+                && (code::scoped_type_parameter(&property.ty, &class_scope).is_some()
+                    || nullable_primitive(&property.ty)))
             .then(|| descriptor.clone()),
             flags: if private { 514 } else { 0 },
             name: property.name.clone(),

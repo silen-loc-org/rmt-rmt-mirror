@@ -1387,7 +1387,7 @@ fn visibility_flags(visibility: Visibility) -> i32 {
 
 /// Whether a type is a nullable primitive class (`Int?`): the JVM boxes it, which Kotlin's type does
 /// not say, so kotlinc writes the JVM signature of a function that has one.
-fn nullable_primitive(ty: &kt_front::types::Type) -> bool {
+pub(crate) fn nullable_primitive(ty: &kt_front::types::Type) -> bool {
     matches!(
         ty,
         kt_front::types::Type::Class { id, nullable: true, .. }
