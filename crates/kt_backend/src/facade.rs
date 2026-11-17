@@ -259,6 +259,7 @@ fn property_initializer<'a>(
         let descriptor = code::descriptor(&property.symbol.ty)?;
         let saved = code.save_slots();
         code.set_names(&property.locals);
+        code.lambda_count = 0;
         let function = std::mem::replace(&mut code.function_name, property.symbol.name.clone());
         let pushed = code::expression(&mut code, facades, initializer);
         code.function_name = function;

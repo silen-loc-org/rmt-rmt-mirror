@@ -207,6 +207,7 @@ pub fn class<'a>(
         // A property with a getter expression and no initializer has no backing field. A delegated
         // property's field holds its delegate, `name$delegate`, which is a `Lazy`.
         let delegate = delegate_of(checked, &property.name);
+        let overriding = overrides(property);
         if delegate.is_some() && property.visibility == Visibility::Private {
             return Err(format!(
                 "class {name}: private delegated properties are not lowered yet"
@@ -260,6 +261,7 @@ pub fn class<'a>(
                 || delegate.is_some()
             {
                 0x40 | (visibility_bits(property.visibility) << 1)
+                    | if overriding { OPEN_BITS } else { 0 }
             } else {
                 0
             },
@@ -276,9 +278,11 @@ pub fn class<'a>(
                 .then(|| descriptor.clone())
             }),
             flags: if delegate.is_some() {
-                DELEGATED_PROPERTY_FLAGS
+                DELEGATED_PROPERTY_FLAGS | if overriding { OPEN_BITS } else { 0 }
             } else if private {
                 514
+            } else if overriding {
+                518 | OPEN_BITS
             } else {
                 0
             },
@@ -895,6 +899,7 @@ fn constructor_method<'a>(
     }
     for initialized in initializers {
         code.set_names(&initialized.locals);
+        code.lambda_count = 0;
         if let Some(delegate) = &initialized.delegate {
             let field = format!("{}$delegate", initialized.symbol.name);
             let lazy = delegate_descriptor(&initialized.symbol.name, delegate)?;
@@ -1023,7 +1028,7 @@ fn getter_method<'a>(
         .into_iter()
         .collect();
     Ok(MethodNode {
-        access: op::ACC_PUBLIC | op::ACC_FINAL,
+        access: getter_access(property),
         name: getter.to_owned(),
         descriptor: format!("(){descriptor}"),
         signature: None,
@@ -1085,7 +1090,7 @@ fn delegated_getter<'a>(
     let end = code.new_label();
     code.mark(end);
     Ok(MethodNode {
-        access: op::ACC_PUBLIC | op::ACC_FINAL,
+        access: getter_access(property),
         name: getter.to_owned(),
         descriptor: format!("(){descriptor}"),
         signature: None,
@@ -1099,6 +1104,25 @@ fn delegated_getter<'a>(
         invisible_parameter_annotations: Vec::new(),
         code: Some(code.finish(end)),
     })
+}
+
+/// Whether a property is an `override`, which is open, and whose getter is not final.
+fn overrides(property: &kt_front::symbols::PropertySymbol<'_>) -> bool {
+    property
+        .declaration
+        .is_some_and(|declaration| declaration.modifiers.has("override"))
+        || property
+            .constructor_parameter
+            .is_some_and(|parameter| parameter.modifiers.has("override"))
+}
+
+/// The access of a getter: an `override` getter is open, the others are final.
+fn getter_access(property: &kt_front::symbols::PropertySymbol<'_>) -> i32 {
+    if overrides(property) {
+        op::ACC_PUBLIC
+    } else {
+        op::ACC_PUBLIC | op::ACC_FINAL
+    }
 }
 
 /// The delegate of a property written as `by expr`, from the checked initializers.

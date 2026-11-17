@@ -1021,6 +1021,10 @@ fn expression_value<'a>(
         Expr::Comparison { .. } | Expr::Equality { .. } | Expr::And { .. } | Expr::Or { .. } => {
             condition_value(code, facades, expr)
         }
+        Expr::TypeOp {
+            operator: kt_front::fir::TypeOperator::Is | kt_front::fir::TypeOperator::NotIs,
+            ..
+        } => condition_value(code, facades, expr),
         Expr::Call {
             function,
             dispatch: None,
@@ -3618,6 +3622,28 @@ fn jump<'a>(
             code.mark(skip);
             Ok(())
         }
+        Expr::TypeOp {
+            operator,
+            operand,
+            target,
+            ..
+        } if matches!(
+            operator,
+            kt_front::fir::TypeOperator::Is | kt_front::fir::TypeOperator::NotIs
+        ) =>
+        {
+            let negated = matches!(operator, kt_front::fir::TypeOperator::NotIs);
+            instance_test(code, facades, operand, target)?;
+            code.insn(Insn::Jump(
+                if when_true != negated {
+                    op::IFNE
+                } else {
+                    op::IFEQ
+                },
+                label,
+            ));
+            Ok(())
+        }
         other => {
             let descriptor = expression(code, facades, other)?;
             if descriptor != "Z" {
@@ -3630,6 +3656,36 @@ fn jump<'a>(
             Ok(())
         }
     }
+}
+
+/// `x is T` as a Boolean on the stack: `instanceof`, and for a nullable `T` a `null` is a match, as
+/// kotlinc tests it (`dup; ifnonnull; pop; iconst_1`).
+fn instance_test<'a>(
+    code: &mut Code<'a>,
+    facades: &Module<'a>,
+    operand: &Expr<'a>,
+    target: &Type,
+) -> Result<(), String> {
+    let pushed = expression(code, facades, operand)?;
+    if !pushed.starts_with('L') {
+        return Err("a type check of a primitive value is not lowered yet".to_owned());
+    }
+    let class = class_internal_name(target)?;
+    if is_nullable(target) {
+        let non_null = code.new_label();
+        let end = code.new_label();
+        code.op(op::DUP);
+        code.insn(Insn::Jump(op::IFNONNULL, non_null));
+        code.op(op::POP);
+        code.push_int(1);
+        code.insn(Insn::Jump(op::GOTO, end));
+        code.mark(non_null);
+        code.insn(Insn::Type(op::INSTANCEOF, class));
+        code.mark(end);
+    } else {
+        code.insn(Insn::Type(op::INSTANCEOF, class));
+    }
+    Ok(())
 }
 
 /// Whether an operand of an equality is a reference: a class value, or the `null` constant.
