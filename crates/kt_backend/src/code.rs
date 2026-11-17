@@ -268,11 +268,12 @@ impl<'a> Code<'a> {
         let slot = self.next_slot;
         self.slots.insert(id, (slot, descriptor.to_owned()));
         let node = LocalVariableNode {
-            name: self
-                .names
-                .get(&id)
-                .cloned()
-                .unwrap_or_else(|| "<local>".to_owned()),
+            name: match self.names.get(&id).map(String::as_str) {
+                // An unused local is named `<unused var>` in the table, as kotlinc names it.
+                Some("_") => "<unused var>".to_owned(),
+                Some(name) => name.to_owned(),
+                None => "<local>".to_owned(),
+            },
             descriptor: descriptor.to_owned(),
             signature: None,
             start,
@@ -580,6 +581,11 @@ pub fn set_value_classes(classes: HashMap<String, String>) {
 /// The JVM name of a function: its name, with the mangling suffix when a parameter is a value class
 /// (`show-75PUH38`, see `mangle`).
 pub fn method_name(function: &FunctionSymbol<'_>) -> String {
+    // A function of a library may have another JVM name, from `@JvmName` in its metadata.
+    let name = function
+        .jvm_name
+        .clone()
+        .unwrap_or_else(|| function.name.clone());
     match crate::mangle::suffix(
         function
             .receiver
@@ -587,8 +593,8 @@ pub fn method_name(function: &FunctionSymbol<'_>) -> String {
             .chain(function.params.iter().map(|parameter| &parameter.ty)),
         &Type::unit(),
     ) {
-        Some(suffix) => format!("{}-{suffix}", function.name),
-        None => function.name.clone(),
+        Some(suffix) => format!("{name}-{suffix}"),
+        None => name,
     }
 }
 
@@ -891,9 +897,10 @@ fn expression_value<'a>(
             {
                 return call_static(code, facades, function, &class.internal_name(), args);
             }
+            // A `@JvmStatic` member, or a static of a source class such as an enum's `valueOf`.
             if let (None, Origin::Source { .. }, Owner::Class(_)) =
                 (dispatch, &function.origin, &function.owner)
-                && function.flags.jvm_static
+                && (function.flags.jvm_static || function.flags.is_static)
             {
                 return call_static_member(code, facades, function, args);
             }
@@ -1186,6 +1193,14 @@ fn expression_value<'a>(
             ));
             Ok(format!("L{name};"))
         }
+        // A companion used inside its own class is `this`, as kotlinc loads it.
+        Expr::Object {
+            class,
+            companion_of: Some(_),
+            ..
+        } if code.this_class.as_deref() == Some(class.internal_name().as_str()) => {
+            load_this(code, class)
+        }
         Expr::Object {
             class,
             companion_of,
@@ -1274,9 +1289,22 @@ fn expression_value<'a>(
         Expr::Return { value, line, .. } => {
             match value {
                 Some(value) => {
-                    let descriptor = expression(code, facades, value)?;
+                    let mut descriptor = expression(code, facades, value)?;
                     if is_control_flow(value) {
                         code.line(*line);
+                    }
+                    // A primitive returned from a function whose result is boxed (`Int?`) is boxed.
+                    let wanted = code
+                        .function_descriptor
+                        .rfind(')')
+                        .map(|close| code.function_descriptor[close + 1..].to_owned());
+                    if let Some(wanted) = wanted
+                        && !descriptor.starts_with('L')
+                        && wanted.starts_with('L')
+                        && crate::lambda::boxed(&descriptor) == wanted
+                    {
+                        crate::lambda::box_value(code, &descriptor);
+                        descriptor = wanted;
                     }
                     code.return_value(&descriptor);
                 }
@@ -1665,6 +1693,36 @@ fn get_property<'a>(
     property: &kt_front::fir::PropertyTarget<'a>,
     dispatch: Option<&Expr<'a>>,
 ) -> Result<String, String> {
+    if let (kt_front::fir::PropertyTarget::Property(symbol), Some(receiver)) = (property, dispatch)
+        && symbol.name == "size"
+        && matches!(&receiver.ty(), Type::Class { id, .. } if id.internal_name() == "kotlin/Array")
+    {
+        // The size of an array is its length.
+        expression(code, facades, receiver)?;
+        code.op(op::ARRAYLENGTH);
+        return Ok("I".to_owned());
+    }
+    if let kt_front::fir::PropertyTarget::Property(symbol) = property
+        && symbol.java_field
+        && symbol.is_static
+        && dispatch.is_none()
+    {
+        // A static field of a Java class is read with `getstatic`.
+        let Owner::Class(class) = &symbol.owner else {
+            return Err(format!(
+                "the Java field {} of a package is not lowered yet",
+                symbol.name
+            ));
+        };
+        let descriptor = descriptor(&symbol.ty)?;
+        code.insn(Insn::Field(
+            op::GETSTATIC,
+            jvm_name(&class.internal_name()),
+            symbol.name.clone(),
+            descriptor.clone(),
+        ));
+        return Ok(descriptor);
+    }
     let kt_front::fir::PropertyTarget::Property(symbol) = property else {
         // A Java getter seen as a property: `invokevirtual` of the getter on the receiver.
         let kt_front::fir::PropertyTarget::JavaAccessor { getter, .. } = property else {
@@ -1817,6 +1875,22 @@ pub fn arguments<'a>(
             other => other,
         };
         let pushed = expression(code, facades, value)?;
+        if let Some(parameter) = function.params.get(index)
+            && let Some(name) = platform_java_field(value)
+            && pushed.starts_with('L')
+            && !is_nullable(&parameter.ty)
+        {
+            // A platform value of a Java field passed to a non-null parameter is checked, as kotlinc does.
+            code.op(op::DUP);
+            code.insn(Insn::Ldc(Constant::String(name.to_owned())));
+            code.insn(Insn::Method(
+                op::INVOKESTATIC,
+                "kotlin/jvm/internal/Intrinsics".to_owned(),
+                "checkNotNullExpressionValue".to_owned(),
+                "(Ljava/lang/Object;Ljava/lang/String;)V".to_owned(),
+                false,
+            ));
+        }
         if let Some(parameter) = function.params.get(index) {
             // A primitive passed for a type parameter is boxed, as the erased parameter takes an object;
             // a reference is cast to the erasure of the parameter (its first bound).
@@ -1828,6 +1902,18 @@ pub fn arguments<'a>(
         }
     }
     Ok(mask)
+}
+
+/// The name of a static Java field read as a platform value (`Instant.EPOCH`), if the expression is one.
+fn platform_java_field<'a>(value: &'a Expr<'_>) -> Option<&'a str> {
+    match value {
+        Expr::GetProperty {
+            property: kt_front::fir::PropertyTarget::Property(symbol),
+            dispatch: None,
+            ..
+        } if symbol.java_field && matches!(symbol.ty, Type::Flexible(..)) => Some(&symbol.name),
+        _ => None,
+    }
 }
 
 /// The array of a `vararg` parameter: an empty one is `anewarray` of no elements; otherwise the
@@ -2221,6 +2307,10 @@ fn call_member_extension<'a>(
         ));
     };
     expression(code, facades, dispatch)?;
+    // A stacked receiver of a safe call is under the dispatch receiver that was just pushed.
+    if matches!(extension, Expr::GetLocal { id, .. } if *id == STACKED) {
+        code.op(op::SWAP);
+    }
     let receiver_type = function
         .receiver
         .as_ref()
@@ -2552,7 +2642,7 @@ fn try_expression<'a>(
     code.mark(start);
     code.line(line);
     code.op(op::NOP);
-    let value = expression(code, facades, body)?;
+    let value = part_value(code, facades, body, result)?;
     store_value(code, &value, result, value_slot)?;
     let body_end = code.new_label();
     code.mark(body_end);
@@ -2561,7 +2651,10 @@ fn try_expression<'a>(
         finally_copy(code, facades, finally)?;
         code.line(finally_end(finally));
     }
-    code.insn(Insn::Jump(op::GOTO, end));
+    // A body that returns leaves no path to the end, so kotlinc writes no jump there.
+    if finally.is_some() || !ends_with_return(body) {
+        code.insn(Insn::Jump(op::GOTO, end));
+    }
     let mut handler_ranges = Vec::new();
     for (index, catch) in catches.iter().enumerate() {
         let handler = code.new_label();
@@ -2579,7 +2672,7 @@ fn try_expression<'a>(
         code.store(&exception, caught);
         let after = code.here();
         code.declare(catch.parameter, &exception, after, false);
-        let value = expression(code, facades, &catch.body)?;
+        let value = part_value(code, facades, &catch.body, result)?;
         store_value(code, &value, result, value_slot)?;
         let catch_end = code.new_label();
         code.mark(catch_end);
@@ -2590,7 +2683,7 @@ fn try_expression<'a>(
             finally_copy(code, facades, finally)?;
             code.line(finally_end(finally));
         }
-        if finally.is_some() || index + 1 < catches.len() {
+        if finally.is_some() || (index + 1 < catches.len() && !ends_with_return(&catch.body)) {
             code.insn(Insn::Jump(op::GOTO, end));
         }
     }
@@ -2645,13 +2738,41 @@ fn store_value<'a>(
     slot: Option<u16>,
 ) -> Result<(), String> {
     match slot {
-        Some(slot) if value == result => {
+        Some(slot) if value == result || (value.starts_with('L') && result.starts_with('L')) => {
             code.store(result, slot);
             Ok(())
         }
         None if value == "V" => Ok(()),
+        // A statement's `try` drops the value of each part.
+        None => {
+            discard(code, value);
+            Ok(())
+        }
         _ => Err("a part of a try does not have the type of the try".to_owned()),
     }
+}
+
+/// The value of a part of a `try`. An empty block has no value: nothing is pushed when the `try`
+/// has none, and `Unit` otherwise.
+fn part_value<'a>(
+    code: &mut Code<'a>,
+    facades: &Module<'a>,
+    part: &Expr<'a>,
+    result: &str,
+) -> Result<String, String> {
+    if matches!(part, Expr::Block { statements, .. } if statements.is_empty()) {
+        if result == "V" {
+            return Ok("V".to_owned());
+        }
+        code.insn(Insn::Field(
+            op::GETSTATIC,
+            "kotlin/Unit".to_owned(),
+            "INSTANCE".to_owned(),
+            "Lkotlin/Unit;".to_owned(),
+        ));
+        return Ok("Lkotlin/Unit;".to_owned());
+    }
+    expression(code, facades, part)
 }
 
 /// The statements of a `finally` block, copied where kotlinc copies them (their values are dropped).
@@ -3624,6 +3745,25 @@ pub fn statement<'a>(
             }
             Ok(())
         }
+        Statement::Expr(Expr::Try {
+            body,
+            catches,
+            finally,
+            line,
+            ..
+        }) => try_expression(
+            code,
+            facades,
+            TryParts {
+                body,
+                catches,
+                finally: finally.as_deref(),
+                result: "V",
+                line: *line,
+                copy_line: false,
+            },
+        )
+        .map(|_| ()),
         Statement::Expr(expr) => {
             if !is_empty_vararg_call(expr) {
                 code.line(expr.line());
@@ -3722,7 +3862,7 @@ pub fn statement<'a>(
                 return Err("destructuring in a for loop is not lowered yet".to_owned());
             }
             let Some((start, last)) = int_range(iterable) else {
-                return Err("a for loop over this iterable is not lowered yet".to_owned());
+                return element_loop(code, facades, *loop_key, *variable, iterable, body, *line);
             };
             counted_loop(
                 code, facades, *loop_key, *variable, start, last, body, *line,
@@ -3901,6 +4041,146 @@ fn counted_loop<'a>(
         code.insn(Insn::Jump(op::IF_ICMPEQ, finish));
         code.insn(Insn::Iinc(i32::from(counter), 1));
         code.insn(Insn::Jump(op::GOTO, body_start));
+    }
+    code.mark(finish);
+    code.close_scope(scope, finish);
+    Ok(())
+}
+
+/// A `for` over an `Iterable`, which calls its iterator, or over an array of references, which indexes
+/// it, as kotlinc compiles them. The loop variable is the element, cast to its class.
+fn element_loop<'a>(
+    code: &mut Code<'a>,
+    facades: &Module<'a>,
+    loop_key: u32,
+    variable: LocalId,
+    iterable: &Expr<'a>,
+    body: &Expr<'a>,
+    line: u32,
+) -> Result<(), String> {
+    code.line(line);
+    let scope = code.open_scope();
+    let ty = iterable.ty();
+    let is_array = matches!(&ty, Type::Class { id, .. } if id.internal_name() == "kotlin/Array");
+    let element = match &ty {
+        Type::Class { args, .. } => match args.first() {
+            Some(TypeArg::Type(Variance::In, _)) | None => {
+                Type::simple(kt_front::names::ClassId::new("kotlin", "Any"))
+            }
+            Some(TypeArg::Type(_, element)) => element.clone(),
+            Some(TypeArg::Star) => {
+                return Err("a for loop over a star-projected type is not lowered yet".to_owned());
+            }
+        },
+        _ => return Err("a for loop over this iterable is not lowered yet".to_owned()),
+    };
+    let element_descriptor = descriptor(&element)?;
+    let finish = code.new_label();
+    if is_array {
+        let array_descriptor = descriptor(&ty)?;
+        if !array_descriptor.starts_with("[L") && !array_descriptor.starts_with("[[") {
+            return Err("a for loop over an array of primitives is not lowered yet".to_owned());
+        }
+        let array = match iterable {
+            Expr::GetLocal { id, .. } if code.slots.contains_key(id) => code.slot_of(*id).0,
+            other => {
+                if expression(code, facades, other)? != array_descriptor {
+                    return Err(
+                        "a for loop over an array of another type is not lowered yet".to_owned(),
+                    );
+                }
+                let array = code.temporary(&array_descriptor);
+                code.store(&array_descriptor, array);
+                array
+            }
+        };
+        let index = code.temporary("I");
+        code.push_int(0);
+        code.store("I", index);
+        code.load(&array_descriptor, array);
+        code.op(op::ARRAYLENGTH);
+        let length = code.temporary("I");
+        code.store("I", length);
+        let increment = code.new_label();
+        let head = code.here();
+        code.set_loop(loop_key, increment, finish);
+        code.load("I", index);
+        code.load("I", length);
+        code.insn(Insn::Jump(op::IF_ICMPGE, finish));
+        code.load(&array_descriptor, array);
+        code.load("I", index);
+        code.op(op::AALOAD);
+        let inner = code.open_scope();
+        let slot = code.next_slot();
+        code.store(&element_descriptor, slot);
+        let start = code.here();
+        code.declare(variable, &element_descriptor, start, false);
+        branch(code, facades, body)?;
+        let end = code.new_label();
+        code.mark(end);
+        code.close_scope(inner, end);
+        code.mark(increment);
+        code.line_at(increment, line);
+        code.insn(Insn::Iinc(i32::from(index), 1));
+        code.insn(Insn::Jump(op::GOTO, head));
+    } else {
+        let class = erased_class(&ty)
+            .ok_or_else(|| "a for loop over this iterable is not lowered yet".to_owned())?;
+        let iterable_descriptor = descriptor(&ty)?;
+        if expression(code, facades, iterable)? != iterable_descriptor {
+            return Err(
+                "a for loop over an iterable of another type is not lowered yet".to_owned(),
+            );
+        }
+        let (opcode, owner, interface) = if owner_is_interface(facades, &class) {
+            (op::INVOKEINTERFACE, jvm_name(&class.internal_name()), true)
+        } else {
+            (op::INVOKEVIRTUAL, jvm_name(&class.internal_name()), false)
+        };
+        code.insn(Insn::Method(
+            opcode,
+            owner,
+            "iterator".to_owned(),
+            "()Ljava/util/Iterator;".to_owned(),
+            interface,
+        ));
+        let iterator = code.temporary("Ljava/util/Iterator;");
+        code.store("Ljava/util/Iterator;", iterator);
+        let head = code.here();
+        code.set_loop(loop_key, head, finish);
+        code.load("Ljava/util/Iterator;", iterator);
+        code.insn(Insn::Method(
+            op::INVOKEINTERFACE,
+            "java/util/Iterator".to_owned(),
+            "hasNext".to_owned(),
+            "()Z".to_owned(),
+            true,
+        ));
+        code.insn(Insn::Jump(op::IFEQ, finish));
+        code.load("Ljava/util/Iterator;", iterator);
+        code.insn(Insn::Method(
+            op::INVOKEINTERFACE,
+            "java/util/Iterator".to_owned(),
+            "next".to_owned(),
+            "()Ljava/lang/Object;".to_owned(),
+            true,
+        ));
+        if element_descriptor != "Ljava/lang/Object;" {
+            code.insn(Insn::Type(
+                op::CHECKCAST,
+                element_descriptor[1..element_descriptor.len() - 1].to_owned(),
+            ));
+        }
+        let inner = code.open_scope();
+        let slot = code.next_slot();
+        code.store(&element_descriptor, slot);
+        let start = code.here();
+        code.declare(variable, &element_descriptor, start, false);
+        branch(code, facades, body)?;
+        let end = code.new_label();
+        code.mark(end);
+        code.close_scope(inner, end);
+        code.insn(Insn::Jump(op::GOTO, head));
     }
     code.mark(finish);
     code.close_scope(scope, finish);
@@ -4360,17 +4640,19 @@ fn safe_call_with<'a>(
     else {
         return Err("a safe call is a call".to_owned());
     };
-    let receiver = dispatch
+    let receiver = extension
         .as_deref()
-        .or(extension.as_deref())
+        .or(dispatch.as_deref())
         .ok_or_else(|| format!("a safe call of `{}` has no receiver", function.name))?;
-    let on_dispatch = dispatch.is_some();
+    // The explicit receiver of `?.` is the extension receiver when there is one: a member extension
+    // of an implicit dispatch receiver (a companion) is called on it.
+    let on_dispatch = dispatch.is_some() && extension.is_none();
     safe_access(code, facades, receiver, fallback, |stacked| {
         let stacked = Box::new(stacked);
         let (dispatch, extension) = if on_dispatch {
             (Some(stacked), None)
         } else {
-            (None, Some(stacked))
+            (dispatch.clone(), Some(stacked))
         };
         Expr::Call {
             function: function.clone(),

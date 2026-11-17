@@ -1284,8 +1284,13 @@ pub fn lower_function<'a>(
             || erases_type_parameter(symbol, &scope)
             || mangled.is_some()
             || crate::mangle::is_value(&symbol.return_type)
-            || boxed_result)
-            .then_some(jvm_descriptor),
+            || boxed_result
+            || nullable_primitive(&symbol.return_type)
+            || symbol
+                .params
+                .iter()
+                .any(|value| nullable_primitive(&value.ty)))
+        .then_some(jvm_descriptor),
         jvm_name: mangled,
         version_requirement: symbol.flags.inline
             && symbol.params.iter().any(|value| {
@@ -1378,4 +1383,18 @@ fn visibility_flags(visibility: Visibility) -> i32 {
         Visibility::Internal => 0,
         _ => DEFAULT_FLAGS,
     }
+}
+
+/// Whether a type is a nullable primitive class (`Int?`): the JVM boxes it, which Kotlin's type does
+/// not say, so kotlinc writes the JVM signature of a function that has one.
+fn nullable_primitive(ty: &kt_front::types::Type) -> bool {
+    matches!(
+        ty,
+        kt_front::types::Type::Class { id, nullable: true, .. }
+            if id.package == "kotlin"
+                && matches!(
+                    id.relative.as_str(),
+                    "Int" | "Long" | "Boolean" | "Char" | "Double" | "Float" | "Short" | "Byte"
+                )
+    )
 }

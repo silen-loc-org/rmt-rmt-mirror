@@ -38,6 +38,7 @@ const FIELD_METHOD_SIGNATURE_DESC: u32 = 2;
 const FIELD_FUNCTION_NAME: u32 = 2;
 const FIELD_FUNCTION_JVM_SIGNATURE: u32 = 100;
 const FIELD_FUNCTION_RETURN_TYPE: u32 = 3;
+const FIELD_FUNCTION_RECEIVER_TYPE: u32 = 5;
 const FIELD_FUNCTION_VALUE_PARAMETER: u32 = 6;
 const FIELD_FUNCTION_FLAGS: u32 = 9;
 const FIELD_VALUE_PARAMETER_FLAGS: u32 = 1;
@@ -218,6 +219,10 @@ fn function_message(strings: &mut StringTable, function: &FunctionSignature) -> 
             strings.string_index(descriptor),
         );
         message.message(FIELD_FUNCTION_JVM_SIGNATURE, signature);
+    }
+    if let Some(receiver) = &function.receiver {
+        let receiver_type = value_type_message(strings, receiver);
+        message.message(FIELD_FUNCTION_RECEIVER_TYPE, receiver_type);
     }
     message
 }

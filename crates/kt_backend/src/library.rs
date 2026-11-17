@@ -802,7 +802,11 @@ pub fn expand<'a>(
     }
     let result = code::descriptor(&function.return_type)?;
     let descriptor = format!("({}){result}", descriptors.concat());
-    let library = facades.library_method(&part, &function.name, &descriptor)?;
+    let jvm_name = function
+        .jvm_name
+        .clone()
+        .unwrap_or_else(|| function.name.clone());
+    let library = facades.library_method(&part, &jvm_name, &descriptor)?;
 
     let mut slot_of = Vec::new();
     let mut next_parameter = 0;

@@ -1088,7 +1088,7 @@ fn enum_class<'a>(
     methods.push(enum_build_values(&name, entries, &array));
     methods.push(enum_initializer(
         &name,
-        checked.line,
+        checked.entry_line,
         entries,
         &array,
         entries_descriptor,

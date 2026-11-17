@@ -549,6 +549,10 @@ impl MethodWriter {
         } = *variable;
         let start_offset = self.labels[start].bytecode_offset;
         let length = self.labels[end].bytecode_offset - start_offset;
+        // A variable whose scope is empty has no entry, as kotlinc writes none.
+        if length == 0 {
+            return;
+        }
         if let Some(signature) = signature {
             let name_index = symbols.add_constant_utf8(name);
             let signature_index = symbols.add_constant_utf8(signature);
