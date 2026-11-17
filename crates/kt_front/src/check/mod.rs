@@ -225,6 +225,8 @@ pub struct CheckedProperty<'a> {
     pub getter: Option<Expr<'a>>,
     /// The expression of a delegate written as `by expr`, which the constructor stores.
     pub delegate: Option<Expr<'a>>,
+    /// The locals of the initializer, its lambdas' parameters among them, by id.
+    pub locals: Vec<Local>,
 }
 
 /// Checks every body of the module.
@@ -447,12 +449,14 @@ impl<'s, 'a> Checker<'s, 'a> {
                         let initializer = self.last_initializer.take();
                         let getter = self.last_getter.take();
                         let delegate = self.last_delegate.take();
+                        let locals = self.locals.clone();
                         self.properties.push(CheckedProperty {
                             symbol,
                             line: property.line,
                             initializer,
                             getter,
                             delegate,
+                            locals,
                         });
                     }
                 }
@@ -645,12 +649,14 @@ impl<'s, 'a> Checker<'s, 'a> {
                                     let initializer = checker.last_initializer.take();
                                     let getter = checker.last_getter.take();
                                     let delegate = checker.last_delegate.take();
+                                    let locals = checker.locals.clone();
                                     property_initializers.push(CheckedProperty {
                                         symbol,
                                         line,
                                         initializer,
                                         getter,
                                         delegate,
+                                        locals,
                                     });
                                     Ok(())
                                 },

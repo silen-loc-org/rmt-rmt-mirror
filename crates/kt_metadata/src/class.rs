@@ -152,14 +152,12 @@ fn property_message(strings: &mut StringTable, property: &PropertySignature) -> 
             if property.nullable {
                 ty.int32(FIELD_TYPE_NULLABLE, 1);
             }
+            let class_name = strings.class_name_index(&property.class_name);
             for argument in &property.arguments {
                 let type_argument = type_argument_message(strings, argument);
                 ty.message(FIELD_TYPE_ARGUMENT, type_argument);
             }
-            ty.int32(
-                FIELD_TYPE_CLASS_NAME,
-                strings.class_name_index(&property.class_name),
-            );
+            ty.int32(FIELD_TYPE_CLASS_NAME, class_name);
             ty
         }
     };

@@ -894,6 +894,7 @@ fn constructor_method<'a>(
         );
     }
     for initialized in initializers {
+        code.set_names(&initialized.locals);
         if let Some(delegate) = &initialized.delegate {
             let field = format!("{}$delegate", initialized.symbol.name);
             let lazy = delegate_descriptor(&initialized.symbol.name, delegate)?;

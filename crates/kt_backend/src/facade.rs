@@ -114,7 +114,9 @@ pub fn class<'a>(
         .iter()
         .any(|property| property.initializer.is_some())
     {
-        methods.push(property_initializer(facade, properties, facades)?);
+        let (initializer, initializer_lambdas) = property_initializer(facade, properties, facades)?;
+        methods.extend(initializer_lambdas);
+        methods.push(initializer);
     }
     let property_signatures = properties
         .iter()
@@ -225,8 +227,9 @@ fn property_initializer<'a>(
     facade: &str,
     properties: &[CheckedProperty<'a>],
     facades: &Module<'a>,
-) -> Result<MethodNode, String> {
+) -> Result<(MethodNode, Vec<MethodNode>), String> {
     let mut code = Code::default();
+    code.owner = facade.to_owned();
     let start = code.new_label();
     code.mark(start);
     if let Some(file) = properties
@@ -255,7 +258,11 @@ fn property_initializer<'a>(
         code.line(initializer.line());
         let descriptor = code::descriptor(&property.symbol.ty)?;
         let saved = code.save_slots();
-        let pushed = code::expression(&mut code, facades, initializer)?;
+        code.set_names(&property.locals);
+        let function = std::mem::replace(&mut code.function_name, property.symbol.name.clone());
+        let pushed = code::expression(&mut code, facades, initializer);
+        code.function_name = function;
+        let pushed = pushed?;
         if pushed != descriptor && !(pushed.starts_with('L') && descriptor.starts_with('L')) {
             return Err(format!(
                 "{}: the initializer does not have the type of the property",
@@ -273,18 +280,22 @@ fn property_initializer<'a>(
     code.op(op::RETURN);
     let end = code.new_label();
     code.mark(end);
-    Ok(MethodNode {
-        access: op::ACC_STATIC,
-        name: "<clinit>".to_owned(),
-        descriptor: "()V".to_owned(),
-        signature: None,
-        exceptions: Vec::new(),
-        visible_annotations: Vec::new(),
-        invisible_annotations: Vec::new(),
-        visible_parameter_annotations: Vec::new(),
-        invisible_parameter_annotations: Vec::new(),
-        code: Some(code.finish(end)),
-    })
+    let lambdas = std::mem::take(&mut code.lambdas);
+    Ok((
+        MethodNode {
+            access: op::ACC_STATIC,
+            name: "<clinit>".to_owned(),
+            descriptor: "()V".to_owned(),
+            signature: None,
+            exceptions: Vec::new(),
+            visible_annotations: Vec::new(),
+            invisible_annotations: Vec::new(),
+            visible_parameter_annotations: Vec::new(),
+            invisible_parameter_annotations: Vec::new(),
+            code: Some(code.finish(end)),
+        },
+        lambdas,
+    ))
 }
 
 /// The `kotlin.Metadata` annotation of a class file: its kind, its metadata version, and the
