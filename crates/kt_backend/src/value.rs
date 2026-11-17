@@ -599,6 +599,7 @@ pub fn value_class<'a>(
     let property_signature = PropertySignature {
         declared: 0,
         has_field: true,
+        field_name: None,
         getter_flags: 0,
         arguments: Vec::new(),
         type_parameter: None,

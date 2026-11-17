@@ -28,6 +28,7 @@ use crate::facade::{
 };
 
 const NOT_NULL: &str = "Lorg/jetbrains/annotations/NotNull;";
+const LAZY: &str = "Lkotlin/Lazy;";
 
 /// The id of the primary constructor's parameter at `index`: the checker declares them first.
 fn index_id(index: usize) -> u32 {
@@ -51,6 +52,20 @@ pub fn class<'a>(
         ..Fields::default()
     };
     let class_names = metadata_type_parameters(symbol);
+    let delegated = symbol.properties.iter().any(|property| {
+        property
+            .declaration
+            .is_some_and(|declaration| declaration.delegate.is_some())
+    });
+    if delegated
+        && (symbol.is_value
+            || symbol.visibility == Visibility::Local
+            || !matches!(symbol.kind, ClassKind::Class | ClassKind::Object))
+    {
+        return Err(format!(
+            "class {name}: delegated properties are lowered only in classes and objects yet"
+        ));
+    }
     if symbol.is_value {
         return crate::value::value_class(checked, companion, source_file, facades);
     }
@@ -189,20 +204,45 @@ pub fn class<'a>(
             .map(annotation)
             .into_iter()
             .collect();
-        // A property with a getter expression and no initializer has no backing field.
-        let has_field = property.constructor_parameter.is_some()
+        // A property with a getter expression and no initializer has no backing field. A delegated
+        // property's field holds its delegate, `name$delegate`, which is a `Lazy`.
+        let delegate = delegate_of(checked, &property.name);
+        if delegate.is_some() && property.visibility == Visibility::Private {
+            return Err(format!(
+                "class {name}: private delegated properties are not lowered yet"
+            ));
+        }
+        let delegate_field = delegate
+            .map(|delegate| delegate_descriptor(&property.name, delegate))
+            .transpose()?;
+        let has_field = delegate.is_some()
+            || property.constructor_parameter.is_some()
             || checked.property_initializers.iter().any(|initialized| {
                 initialized.symbol.name == property.name && initialized.initializer.is_some()
             });
         if has_field {
+            let (field_name, field_descriptor, signature, annotations) = match &delegate_field {
+                Some(lazy) => (
+                    format!("{}$delegate", property.name),
+                    lazy.clone(),
+                    None,
+                    vec![annotation("Lorg/jetbrains/annotations/NotNull;")],
+                ),
+                None => (
+                    property.name.clone(),
+                    descriptor.clone(),
+                    generic_property_signature(&property.ty, &class_scope)?,
+                    invisible,
+                ),
+            };
             fields.push(FieldNode {
                 access: op::ACC_PRIVATE | op::ACC_FINAL,
-                name: property.name.clone(),
-                descriptor: descriptor.clone(),
-                signature: generic_property_signature(&property.ty, &class_scope)?,
+                name: field_name,
+                descriptor: field_descriptor,
+                signature,
                 constant: None::<Constant>,
                 visible_annotations: Vec::new(),
-                invisible_annotations: invisible,
+                invisible_annotations: annotations,
             });
         }
         let getter = crate::code::getter_name(&property.name);
@@ -212,8 +252,13 @@ pub fn class<'a>(
                 .declaration
                 .map_or(0, |declaration| declaration.line),
             has_field,
+            field_name: delegate_field
+                .as_ref()
+                .map(|_| format!("{}$delegate", property.name)),
             // A written getter is not the default: its flags are that and its visibility.
-            getter_flags: if property.declaration.is_some_and(|d| d.getter.is_some()) {
+            getter_flags: if property.declaration.is_some_and(|d| d.getter.is_some())
+                || delegate.is_some()
+            {
                 0x40 | (visibility_bits(property.visibility) << 1)
             } else {
                 0
@@ -224,11 +269,19 @@ pub fn class<'a>(
                 &property.ty,
             ),
             arguments: code::type_argument_refs(&class_scope, &class_scope, &property.ty)?,
-            field_descriptor: (has_field
-                && (code::scoped_type_parameter(&property.ty, &class_scope).is_some()
-                    || nullable_primitive(&property.ty)))
-            .then(|| descriptor.clone()),
-            flags: if private { 514 } else { 0 },
+            field_descriptor: delegate_field.clone().or_else(|| {
+                (has_field
+                    && (code::scoped_type_parameter(&property.ty, &class_scope).is_some()
+                        || nullable_primitive(&property.ty)))
+                .then(|| descriptor.clone())
+            }),
+            flags: if delegate.is_some() {
+                DELEGATED_PROPERTY_FLAGS
+            } else if private {
+                514
+            } else {
+                0
+            },
             name: property.name.clone(),
             class_name: code::metadata_class(&property.ty)?,
             nullable: code::is_marked_nullable(&property.ty),
@@ -257,7 +310,7 @@ pub fn class<'a>(
         .filter(|property| property.constructor_parameter.is_some())
         .cloned()
         .collect();
-    let mut constructor = constructor_method(
+    let (mut constructor, constructor_lambdas) = constructor_method(
         &name,
         checked.line,
         &parameters,
@@ -304,7 +357,11 @@ pub fn class<'a>(
             .iter()
             .find(|initialized| initialized.symbol.name == property.name)
             .and_then(|initialized| initialized.getter.as_ref());
-        let mut method = getter_method(&name, line, property, getter, descriptor, body, facades)?;
+        let mut method = if delegate_of(checked, &property.name).is_some() {
+            delegated_getter(&name, line, property, getter, descriptor)?
+        } else {
+            getter_method(&name, line, property, getter, descriptor, body, facades)?
+        };
         method.signature = generic_property_signature(&property.ty, &class_scope)?
             .map(|signature| format!("(){signature}"));
         methods.push(method);
@@ -314,7 +371,7 @@ pub fn class<'a>(
     }
 
     let mut signatures = Vec::new();
-    let mut lambdas = Vec::new();
+    let mut lambdas = constructor_lambdas;
     // A class that implements a function type: its `invoke` overrides the generic `invoke`, so it
     // returns the boxed result, and the generic `invoke` is a bridge to it.
     let function_arity = symbol
@@ -723,8 +780,9 @@ fn constructor_method<'a>(
     initializers: &[kt_front::check::CheckedProperty<'a>],
     facades: &Module<'a>,
     private: bool,
-) -> Result<MethodNode, String> {
+) -> Result<(MethodNode, Vec<MethodNode>), String> {
     let mut code = Code::default();
+    code.owner = class.to_owned();
     let start = code.new_label();
     code.mark(start);
     code.this_local(class, start);
@@ -836,6 +894,28 @@ fn constructor_method<'a>(
         );
     }
     for initialized in initializers {
+        if let Some(delegate) = &initialized.delegate {
+            let field = format!("{}$delegate", initialized.symbol.name);
+            let lazy = delegate_descriptor(&initialized.symbol.name, delegate)?;
+            code.line(initialized.line);
+            code.insn(Insn::Var(op::ALOAD, 0));
+            let saved = code.save_slots();
+            let function = std::mem::replace(
+                &mut code.function_name,
+                format!("{}_delegate", initialized.symbol.name),
+            );
+            let pushed = code::expression(&mut code, facades, delegate)?;
+            code.function_name = function;
+            if pushed != lazy {
+                return Err(format!(
+                    "{}: the delegate does not have the type of the delegate field",
+                    initialized.symbol.name
+                ));
+            }
+            code.insn(Insn::Field(op::PUTFIELD, class.to_owned(), field, lazy));
+            code.free_temporaries(saved);
+            continue;
+        }
         let Some(initializer) = &initialized.initializer else {
             continue;
         };
@@ -843,7 +923,10 @@ fn constructor_method<'a>(
         code.line(initialized.line);
         code.insn(Insn::Var(op::ALOAD, 0));
         let saved = code.save_slots();
-        let pushed = code::expression(&mut code, facades, initializer)?;
+        let function = std::mem::replace(&mut code.function_name, initialized.symbol.name.clone());
+        let pushed = code::expression(&mut code, facades, initializer);
+        code.function_name = function;
+        let pushed = pushed?;
         if pushed != descriptor && !(pushed.starts_with('L') && descriptor.starts_with('L')) {
             return Err(format!(
                 "{}: the initializer does not have the type of the property",
@@ -862,29 +945,33 @@ fn constructor_method<'a>(
     code.op(op::RETURN);
     let end = code.new_label();
     code.mark(end);
-    Ok(MethodNode {
-        access: if private {
-            op::ACC_PRIVATE
-        } else {
-            op::ACC_PUBLIC
+    let lambdas = std::mem::take(&mut code.lambdas);
+    Ok((
+        MethodNode {
+            access: if private {
+                op::ACC_PRIVATE
+            } else {
+                op::ACC_PUBLIC
+            },
+            name: "<init>".to_owned(),
+            descriptor: descriptor.to_owned(),
+            signature: None,
+            exceptions: Vec::new(),
+            visible_annotations: Vec::new(),
+            invisible_annotations: Vec::new(),
+            visible_parameter_annotations: Vec::new(),
+            invisible_parameter_annotations: if parameter_annotations
+                .iter()
+                .any(|a: &Vec<_>| !a.is_empty())
+            {
+                parameter_annotations
+            } else {
+                Vec::new()
+            },
+            code: Some(code.finish(end)),
         },
-        name: "<init>".to_owned(),
-        descriptor: descriptor.to_owned(),
-        signature: None,
-        exceptions: Vec::new(),
-        visible_annotations: Vec::new(),
-        invisible_annotations: Vec::new(),
-        visible_parameter_annotations: Vec::new(),
-        invisible_parameter_annotations: if parameter_annotations
-            .iter()
-            .any(|a: &Vec<_>| !a.is_empty())
-        {
-            parameter_annotations
-        } else {
-            Vec::new()
-        },
-        code: Some(code.finish(end)),
-    })
+        lambdas,
+    ))
 }
 
 /// `public final T getName() { return this.name; }`: the field, read in the class, with the line of
@@ -948,6 +1035,90 @@ fn getter_method<'a>(
     })
 }
 
+/// `public final T getName() { return this.name$delegate.getValue(); }`: the delegate is kept in a
+/// temporary while its `getValue` is called, and the result is cast to the property's type.
+fn delegated_getter<'a>(
+    class: &str,
+    line: u32,
+    property: &kt_front::symbols::PropertySymbol<'a>,
+    getter: &str,
+    descriptor: &str,
+) -> Result<MethodNode, String> {
+    if !descriptor.starts_with('L') {
+        return Err(format!(
+            "{}: a delegated property of a primitive type is not lowered yet",
+            property.name
+        ));
+    }
+    let mut code = Code::default();
+    let start = code.new_label();
+    code.mark(start);
+    code.this_local(class, start);
+    code.line(line);
+    code.insn(Insn::Var(op::ALOAD, 0));
+    code.insn(Insn::Field(
+        op::GETFIELD,
+        class.to_owned(),
+        format!("{}$delegate", property.name),
+        LAZY.to_owned(),
+    ));
+    let slot = code.temporary(LAZY);
+    code.store(LAZY, slot);
+    code.load(LAZY, slot);
+    code.insn(Insn::Method(
+        op::INVOKEINTERFACE,
+        "kotlin/Lazy".to_owned(),
+        "getValue".to_owned(),
+        format!("(){OBJECT_DESCRIPTOR}"),
+        true,
+    ));
+    if let Some(internal) = descriptor
+        .strip_prefix('L')
+        .and_then(|rest| rest.strip_suffix(';'))
+        .filter(|internal| *internal != "java/lang/Object")
+    {
+        code.insn(Insn::Type(op::CHECKCAST, internal.to_owned()));
+    }
+    code.line_again(line);
+    code.return_value(descriptor);
+    let end = code.new_label();
+    code.mark(end);
+    Ok(MethodNode {
+        access: op::ACC_PUBLIC | op::ACC_FINAL,
+        name: getter.to_owned(),
+        descriptor: format!("(){descriptor}"),
+        signature: None,
+        exceptions: Vec::new(),
+        visible_annotations: Vec::new(),
+        invisible_annotations: nullability(&property.ty)
+            .map(annotation)
+            .into_iter()
+            .collect(),
+        visible_parameter_annotations: Vec::new(),
+        invisible_parameter_annotations: Vec::new(),
+        code: Some(code.finish(end)),
+    })
+}
+
+/// The delegate of a property written as `by expr`, from the checked initializers.
+fn delegate_of<'c, 'a>(checked: &'c CheckedClass<'a>, name: &str) -> Option<&'c Expr<'a>> {
+    checked
+        .property_initializers
+        .iter()
+        .find(|initialized| initialized.symbol.name == name)
+        .and_then(|initialized| initialized.delegate.as_ref())
+}
+
+/// The descriptor of the field that holds a delegate: only `lazy`, a `Lazy`, is lowered.
+fn delegate_descriptor(name: &str, delegate: &Expr<'_>) -> Result<String, String> {
+    match delegate.ty() {
+        Type::Class { id, .. } if id.internal_name() == "kotlin/Lazy" => Ok(LAZY.to_owned()),
+        _ => Err(format!(
+            "{name}: delegates other than `lazy` are not lowered yet"
+        )),
+    }
+}
+
 fn code_load_opcode(descriptor: &str) -> i32 {
     match descriptor {
         "J" => op::LLOAD,
@@ -961,6 +1132,8 @@ fn code_load_opcode(descriptor: &str) -> i32 {
 /// The modality bits of an open and of an abstract property's flags.
 const OPEN_BITS: i32 = 1 << 4;
 const ABSTRACT_BITS: i32 = 2 << 4;
+/// The flags of a public final property with a getter (`518`) that is delegated (`isDelegated`).
+const DELEGATED_PROPERTY_FLAGS: i32 = 518 | (1 << 15);
 
 /// The getters of an interface's properties, as functions of the interface: an abstract getter for a
 /// property without a getter expression, and a default one whose body is the getter expression. They
@@ -1132,6 +1305,7 @@ fn interface_class<'a>(
                 .declaration
                 .map_or(0, |declaration| declaration.line),
             has_field: false,
+            field_name: None,
             getter_flags: if default_getter {
                 0x40 | (visibility_bits(property.visibility) << 1) | OPEN_BITS
             } else {
@@ -1928,17 +2102,20 @@ fn companion_class<'a>(
             "companion {name}: constructor parameters are not lowered yet"
         ));
     }
-    let mut methods = vec![constructor_method(
-        &name,
-        checked.line,
-        &[],
-        "()V",
-        &[],
-        None,
-        &[],
-        facades,
-        true,
-    )?];
+    let mut methods = vec![
+        constructor_method(
+            &name,
+            checked.line,
+            &[],
+            "()V",
+            &[],
+            None,
+            &[],
+            facades,
+            true,
+        )?
+        .0,
+    ];
     let mut signatures = Vec::new();
     let mut lambdas = Vec::new();
     for function in &checked.functions {
@@ -1983,6 +2160,7 @@ fn companion_class<'a>(
                 .declaration
                 .map_or(0, |declaration| declaration.line),
             has_field: true,
+            field_name: None,
             getter_flags: 0,
             arguments: Vec::new(),
             type_parameter: None,

@@ -63,6 +63,16 @@ pub fn class<'a>(
     let mut fields = Vec::new();
     let mut methods = Vec::new();
     for property in properties {
+        if property
+            .symbol
+            .declaration
+            .is_some_and(|declaration| declaration.delegate.is_some())
+        {
+            return Err(format!(
+                "{}: delegated top-level properties are not lowered yet",
+                property.symbol.name
+            ));
+        }
         let descriptor = code::descriptor(&property.symbol.ty)?;
         fields.push(FieldNode {
             access: op::ACC_PRIVATE | op::ACC_STATIC | op::ACC_FINAL,

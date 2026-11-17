@@ -105,6 +105,8 @@ pub struct PropertySignature {
     pub declared: u32,
     /// Whether the property has a backing field, which its JVM signature names.
     pub has_field: bool,
+    /// The name of the backing field, when it is not the property's (`payload$delegate`).
+    pub field_name: Option<String>,
     /// The getter's flags when the getter is written (not the default), such as `70` for a public
     /// getter that is not the default; 0 for the default getter.
     pub getter_flags: i32,
@@ -176,6 +178,9 @@ fn property_message(strings: &mut StringTable, property: &PropertySignature) -> 
     let field = match &property.field_descriptor {
         Some(descriptor) => {
             let mut field = Message::new();
+            if let Some(name) = &property.field_name {
+                field.int32(FIELD_METHOD_SIGNATURE_NAME, strings.string_index(name));
+            }
             field.int32(
                 FIELD_METHOD_SIGNATURE_DESC,
                 strings.string_index(descriptor),

@@ -2739,6 +2739,40 @@ impl<'s, 'a> Checker<'s, 'a> {
         expected: Option<&Type>,
         label: Option<String>,
     ) -> Result<Expr<'a>, String> {
+        let hidden = self.hide_constructor_parameters();
+        let result = self.lambda_body(lambda, expected, label);
+        self.restore_scopes(hidden);
+        result
+    }
+
+    /// Removes the constructor parameters of a property initializer from the scopes, so that a
+    /// lambda in the initializer reads the property. Returns them with their positions.
+    fn hide_constructor_parameters(&mut self) -> Vec<(usize, LocalScope<'a>)> {
+        let mut hidden = Vec::new();
+        let mut kept = Vec::new();
+        for (index, scope) in std::mem::take(&mut self.scopes).into_iter().enumerate() {
+            if scope.hidden_in_lambdas {
+                hidden.push((index, scope));
+            } else {
+                kept.push(scope);
+            }
+        }
+        self.scopes = kept;
+        hidden
+    }
+
+    fn restore_scopes(&mut self, hidden: Vec<(usize, LocalScope<'a>)>) {
+        for (index, scope) in hidden {
+            self.scopes.insert(index, scope);
+        }
+    }
+
+    fn lambda_body(
+        &mut self,
+        lambda: &'a ast::Lambda,
+        expected: Option<&Type>,
+        label: Option<String>,
+    ) -> Result<Expr<'a>, String> {
         let expected = match expected {
             Some(Type::Flexible(lower, _)) => Some(lower.as_ref().clone()),
             other => other.cloned(),

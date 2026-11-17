@@ -69,6 +69,9 @@ pub struct LocalScope<'a> {
     pub values: HashMap<String, LocalId>,
     pub functions: HashMap<String, Vec<Rc<FunctionSymbol<'a>>>>,
     pub classes: HashMap<String, ClassId>,
+    /// Whether the scope holds the constructor parameters of a property initializer, which a lambda
+    /// in the initializer does not see: the lambda reads the property instead.
+    pub hidden_in_lambdas: bool,
 }
 
 /// Where a `return` goes: the function or lambda, its label, and its return type (`None` while it
@@ -153,6 +156,8 @@ pub struct Checker<'s, 'a> {
     pub last_initializer: Option<Expr<'a>>,
     /// The expression of the last property's getter, when it is written as `get() = expr`.
     pub last_getter: Option<Expr<'a>>,
+    /// The checked delegate of the last property, when it is written as `by expr`.
+    pub last_delegate: Option<Expr<'a>>,
     /// The function whose body is being checked, and how many anonymous objects each function has
     /// declared, which number their classes.
     pub enclosing: Option<Rc<FunctionSymbol<'a>>>,
@@ -218,6 +223,8 @@ pub struct CheckedProperty<'a> {
     pub initializer: Option<Expr<'a>>,
     /// The expression of a getter written as `get() = expr`, which the getter returns.
     pub getter: Option<Expr<'a>>,
+    /// The expression of a delegate written as `by expr`, which the constructor stores.
+    pub delegate: Option<Expr<'a>>,
 }
 
 /// Checks every body of the module.
@@ -290,6 +297,7 @@ impl<'s, 'a> Checker<'s, 'a> {
             properties: Vec::new(),
             last_initializer: None,
             last_getter: None,
+            last_delegate: None,
             enclosing: None,
             anonymous_count: HashMap::new(),
             context,
@@ -438,11 +446,13 @@ impl<'s, 'a> Checker<'s, 'a> {
                         self.check_property(&symbol)?;
                         let initializer = self.last_initializer.take();
                         let getter = self.last_getter.take();
+                        let delegate = self.last_delegate.take();
                         self.properties.push(CheckedProperty {
                             symbol,
                             line: property.line,
                             initializer,
                             getter,
+                            delegate,
                         });
                     }
                 }
@@ -557,7 +567,7 @@ impl<'s, 'a> Checker<'s, 'a> {
         self.tower.extend(elements);
         let mut super_call = None;
         let mut constructor_defaults = Vec::new();
-        self.with_constructor_parameters(&class, declaration, |checker| {
+        self.with_constructor_parameters(&class, declaration, false, |checker| {
             if let (Some(primary), Some(constructor)) =
                 (&declaration.primary_constructor, class.constructors.first())
             {
@@ -626,23 +636,30 @@ impl<'s, 'a> Checker<'s, 'a> {
                         {
                             bodies += 1;
                             let line = property.line;
-                            self.with_constructor_parameters(&class, declaration, |checker| {
-                                checker.check_property(&symbol)?;
-                                let initializer = checker.last_initializer.take();
-                                let getter = checker.last_getter.take();
-                                property_initializers.push(CheckedProperty {
-                                    symbol,
-                                    line,
-                                    initializer,
-                                    getter,
-                                });
-                                Ok(())
-                            })?;
+                            self.with_constructor_parameters(
+                                &class,
+                                declaration,
+                                true,
+                                |checker| {
+                                    checker.check_property(&symbol)?;
+                                    let initializer = checker.last_initializer.take();
+                                    let getter = checker.last_getter.take();
+                                    let delegate = checker.last_delegate.take();
+                                    property_initializers.push(CheckedProperty {
+                                        symbol,
+                                        line,
+                                        initializer,
+                                        getter,
+                                        delegate,
+                                    });
+                                    Ok(())
+                                },
+                            )?;
                         }
                     }
                     Member::Initializer(block) => {
                         bodies += 1;
-                        self.with_constructor_parameters(&class, declaration, |checker| {
+                        self.with_constructor_parameters(&class, declaration, false, |checker| {
                             checker.check_initializer(block)
                         })?;
                     }
@@ -719,11 +736,15 @@ impl<'s, 'a> Checker<'s, 'a> {
         &mut self,
         class: &ClassSymbol<'a>,
         declaration: &'a ClassDeclaration,
+        hidden_in_lambdas: bool,
         f: impl FnOnce(&mut Self) -> Result<(), String>,
     ) -> Result<(), String> {
         let saved_locals = std::mem::take(&mut self.locals);
         let saved_scopes = std::mem::take(&mut self.scopes);
-        self.scopes.push(LocalScope::default());
+        self.scopes.push(LocalScope {
+            hidden_in_lambdas,
+            ..LocalScope::default()
+        });
         if let (Some(primary), Some(constructor)) =
             (&declaration.primary_constructor, class.constructors.first())
         {
@@ -1161,6 +1182,7 @@ impl<'s, 'a> Checker<'s, 'a> {
         let mut ty = symbol.ty.clone();
         self.last_initializer = None;
         self.last_getter = None;
+        self.last_delegate = None;
         self.scopes.push(LocalScope::default());
         if let Some(value) = &declaration.initializer {
             self.targets.push(ReturnTarget {
@@ -1183,6 +1205,7 @@ impl<'s, 'a> Checker<'s, 'a> {
             if !declared {
                 ty = value;
             }
+            self.last_delegate = Some(checked);
         }
         for accessor in [&declaration.getter, &declaration.setter]
             .into_iter()
