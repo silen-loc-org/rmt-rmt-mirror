@@ -1791,10 +1791,12 @@ fn get_property<'a>(
         )
     })?;
     // A property with a getter and no backing field is read through its getter.
-    let has_field = symbol.constructor_parameter.is_some()
-        || !symbol.declaration.is_some_and(|declaration| {
-            declaration.getter.is_some() && declaration.initializer.is_none()
-        });
+    // An interface's property has no backing field: it is read through its getter.
+    let has_field = !owner_is_interface(facades, class)
+        && (symbol.constructor_parameter.is_some()
+            || !symbol.declaration.is_some_and(|declaration| {
+                declaration.getter.is_some() && declaration.initializer.is_none()
+            }));
     let inside = has_field
         && matches!(receiver, Expr::This { .. })
         && code.this_class.as_deref() == Some(owner.as_str());

@@ -7,8 +7,9 @@ use crate::module::Module;
 use kt_asm::opcodes as op;
 use kt_asm::symbols::Constant;
 use kt_asm::tree::{ClassNode, FieldNode, InnerClassNode, Insn, MethodNode};
-use kt_front::check::CheckedClass;
+use kt_front::check::{CheckedClass, CheckedFunction};
 use kt_front::fir::{Capture, Expr};
+use kt_front::symbols::FunctionSymbol;
 use kt_front::symbols::{ClassKind, Modality, Origin, Owner, Visibility};
 use kt_front::types::{Type, Variance};
 use kt_metadata::{
@@ -957,7 +958,60 @@ fn code_load_opcode(descriptor: &str) -> i32 {
     }
 }
 
-/// An interface: an abstract interface with no constructor and no properties, whose member
+/// The modality bits of an open and of an abstract property's flags.
+const OPEN_BITS: i32 = 1 << 4;
+const ABSTRACT_BITS: i32 = 2 << 4;
+
+/// The getters of an interface's properties, as functions of the interface: an abstract getter for a
+/// property without a getter expression, and a default one whose body is the getter expression. They
+/// are lowered with the interface's functions, but their metadata is the property's.
+fn interface_getters<'a>(checked: &CheckedClass<'a>) -> Vec<CheckedFunction<'a>> {
+    checked
+        .symbol
+        .properties
+        .iter()
+        .map(|property| {
+            let body = checked
+                .property_initializers
+                .iter()
+                .find(|initialized| initialized.symbol.name == property.name)
+                .and_then(|initialized| initialized.getter.clone());
+            let symbol = FunctionSymbol {
+                name: code::getter_name(&property.name),
+                owner: property.owner.clone(),
+                type_params: Vec::new(),
+                receiver: None,
+                params: Vec::new(),
+                return_type: property.ty.clone(),
+                visibility: property.visibility,
+                modality: if body.is_some() {
+                    Modality::Open
+                } else {
+                    Modality::Abstract
+                },
+                flags: Default::default(),
+                jvm_name: None,
+                jvm_descriptor: None,
+                origin: property.origin,
+                declaration: None,
+                contract: Default::default(),
+            };
+            CheckedFunction {
+                symbol: std::rc::Rc::new(symbol),
+                body: kt_front::fir::Body {
+                    locals: Vec::new(),
+                    parameters: Vec::new(),
+                    defaults: Vec::new(),
+                    body,
+                },
+                parameter_aliases: Vec::new(),
+                return_alias: None,
+            }
+        })
+        .collect()
+}
+
+/// An interface: an abstract interface with no constructor, whose member
 /// functions are all abstract (its default methods are not lowered yet).
 fn interface_class<'a>(
     checked: &CheckedClass<'a>,
@@ -991,12 +1045,11 @@ fn interface_class<'a>(
             .nested
             .iter()
             .any(|nested| Some(nested) != companion_simple_name(symbol).as_ref())
-        || !symbol.properties.is_empty()
         || !symbol.constructors.is_empty()
         || !only_interfaces
     {
         return Err(format!(
-            "interface {name}: only public interfaces without properties, and at most a companion, are lowered yet"
+            "interface {name}: only public interfaces without constructors, and at most a companion, are lowered yet"
         ));
     }
     let mut fields = Vec::new();
@@ -1014,6 +1067,15 @@ fn interface_class<'a>(
     let mut methods = Vec::new();
     let mut signatures = Vec::new();
     let mut lambdas = Vec::new();
+    let getters = interface_getters(checked);
+    for function in &getters {
+        let (method, produced, _) = lower_function(function, facades, Some(&name), &class_fields)?;
+        methods.push(method);
+        lambdas.extend(produced);
+        methods.extend(crate::facade::interface_default_method(
+            &name, function, facades,
+        )?);
+    }
     for function in &checked.functions {
         let (method, produced, signature) =
             lower_function(function, facades, Some(&name), &class_fields)?;
@@ -1026,9 +1088,9 @@ fn interface_class<'a>(
     }
     methods.extend(lambdas);
     // Each default method is called through the interface by a bridge, which `$DefaultImpls` calls.
-    for function in checked
-        .functions
+    for function in getters
         .iter()
+        .chain(&checked.functions)
         .filter(|f| f.symbol.modality != Modality::Abstract)
     {
         let descriptor = code::function_descriptor(&function.symbol)?;
@@ -1052,7 +1114,45 @@ fn interface_class<'a>(
         ));
     }
     let impls = default_impls_id(&symbol.id);
-    let has_defaults = checked.functions.iter().any(|f| {
+    let mut property_signatures = Vec::new();
+    for property in &symbol.properties {
+        let descriptor = code::descriptor(&property.ty)?;
+        // An abstract property is `final` in the interface's flags with its modality (`ABSTRACT`, 32);
+        // a default getter is open (16), and its getter is written with that modality too.
+        let default_getter = checked.property_initializers.iter().any(|initialized| {
+            initialized.symbol.name == property.name && initialized.getter.is_some()
+        });
+        let modality = if default_getter {
+            OPEN_BITS
+        } else {
+            ABSTRACT_BITS
+        };
+        property_signatures.push(PropertySignature {
+            declared: property
+                .declaration
+                .map_or(0, |declaration| declaration.line),
+            has_field: false,
+            getter_flags: if default_getter {
+                0x40 | (visibility_bits(property.visibility) << 1) | OPEN_BITS
+            } else {
+                0
+            },
+            type_parameter: code::type_parameter_reference(
+                &class_scope,
+                &class_scope,
+                &property.ty,
+            ),
+            arguments: code::type_argument_refs(&class_scope, &class_scope, &property.ty)?,
+            field_descriptor: None,
+            flags: 518 + modality,
+            name: property.name.clone(),
+            class_name: code::metadata_class(&property.ty)?,
+            nullable: code::is_marked_nullable(&property.ty),
+            getter_name: code::getter_name(&property.name),
+            getter_descriptor: format!("(){descriptor}"),
+        });
+    }
+    let has_defaults = getters.iter().chain(&checked.functions).any(|f| {
         f.symbol.modality != Modality::Abstract || f.body.defaults.iter().any(Option::is_some)
     });
     let modality = if symbol.modality == kt_front::symbols::Modality::Sealed {
@@ -1068,7 +1168,7 @@ fn interface_class<'a>(
         &interface_metadata,
         None,
         &[],
-        &[],
+        &property_signatures,
         &signatures,
         sealed_subclasses,
         &[],
@@ -1975,13 +2075,13 @@ pub fn default_impls(
     if symbol.kind != ClassKind::Interface {
         return Ok(None);
     }
-    let defaults: Vec<_> = checked
-        .functions
+    let getters = interface_getters(checked);
+    let functions: Vec<&CheckedFunction<'_>> = getters.iter().chain(&checked.functions).collect();
+    let defaults: Vec<_> = functions
         .iter()
         .filter(|f| f.symbol.modality != Modality::Abstract)
         .collect();
-    let with_defaults = checked
-        .functions
+    let with_defaults = functions
         .iter()
         .any(|f| f.body.defaults.iter().any(Option::is_some));
     if defaults.is_empty() && !with_defaults {
@@ -1989,7 +2089,7 @@ pub fn default_impls(
     }
     let interface = symbol.id.internal_name();
     let mut methods = Vec::new();
-    for function in &checked.functions {
+    for function in functions {
         if function.symbol.modality == Modality::Abstract {
             if let Some(method) = crate::facade::default_impls_forwarder(&interface, function)? {
                 methods.push(method);
@@ -2002,10 +2102,19 @@ pub fn default_impls(
             ));
         }
         let descriptor = code::function_descriptor(&function.symbol)?;
+        // A getter has no declaration of its own: its property's line is the method's.
         let line = function
             .symbol
             .declaration
-            .map_or(checked.line, |declaration| declaration.line);
+            .map(|declaration| declaration.line)
+            .or_else(|| {
+                symbol
+                    .properties
+                    .iter()
+                    .find(|property| code::getter_name(&property.name) == function.symbol.name)
+                    .map(|property| property.declaration.map_or(checked.line, |d| d.line))
+            })
+            .unwrap_or(checked.line);
         methods.push(default_impls_method(
             &interface,
             &function.symbol.name,
