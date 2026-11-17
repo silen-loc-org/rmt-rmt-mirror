@@ -17,7 +17,7 @@ use kt_metadata::{
     PROTECTED_VISIBILITY, PropertySignature, SEALED_MODALITY, ValueParameter, encode_class,
 };
 
-use crate::code::{self, Code, Fields};
+use crate::code::{self, Code, Fields, TypeScope};
 use crate::data;
 use crate::data::method;
 const OBJECT_DESCRIPTOR: &str = "Ljava/lang/Object;";
@@ -112,9 +112,11 @@ pub fn class<'a>(
     } else {
         DEFAULT_FLAGS
     };
-    let [constructor] = symbol.constructors.as_slice() else {
+    // The constructors are the primary one, then the secondary ones in source order.
+    if symbol.constructors.len() != checked.secondary.len() + 1 {
         return Err(format!("class {name}: one primary constructor is expected"));
-    };
+    }
+    let constructor = &symbol.constructors[0];
     // Each property must come from a constructor parameter, and be a read-only one.
     let parameters: Vec<&kt_front::symbols::ValueParam> = constructor.params.iter().collect();
     for property in &symbol.properties {
@@ -306,6 +308,9 @@ pub fn class<'a>(
             .map(|signature| format!("(){signature}"));
         methods.push(method);
     }
+    for secondary in &checked.secondary {
+        methods.push(secondary_constructor(&name, secondary, facades)?);
+    }
 
     let mut signatures = Vec::new();
     let mut lambdas = Vec::new();
@@ -471,6 +476,11 @@ pub fn class<'a>(
             }
         }
     }
+    let secondary_signatures = checked
+        .secondary
+        .iter()
+        .map(|secondary| secondary_signature(secondary, &class_scope))
+        .collect::<Result<Vec<_>, String>>()?;
     let (d1, d2) = encode_class(
         &name,
         class_flags,
@@ -489,6 +499,7 @@ pub fn class<'a>(
                 (false, _) => DEFAULT_FLAGS,
             },
         }),
+        &secondary_signatures,
         &property_signatures,
         &signatures,
         sealed_subclasses,
@@ -580,6 +591,126 @@ fn object_initializer(class: &str) -> MethodNode {
 /// `public Foo(String name) { checkNotNullParameter; super(); this.name = name; }`: the parameters
 /// are null-checked as kotlinc checks them, the super constructor is called, and each `val` is
 /// stored in its field. The line of the class declaration is set at the super call.
+/// A secondary constructor: its parameters are checked as the primary's are, the `this(...)` (or
+/// `super(...)`) call is made on `this`, and then the body runs. A `vararg` parameter makes the
+/// method `ACC_VARARGS`. The line is the delegation's, as kotlinc sets it.
+fn secondary_constructor<'a>(
+    class: &str,
+    checked: &kt_front::check::CheckedConstructor<'a>,
+    facades: &Module<'a>,
+) -> Result<MethodNode, String> {
+    let symbol = &checked.symbol;
+    let mut code = Code::default();
+    let start = code.new_label();
+    code.mark(start);
+    code.this_local(class, start);
+    code.set_names(&checked.locals);
+    let mut descriptors = Vec::new();
+    for (parameter, id) in symbol.params.iter().zip(&checked.parameters) {
+        let descriptor = code::parameter_descriptor(parameter)?;
+        code.parameter(*id, &descriptor, start);
+        descriptors.push(descriptor);
+    }
+    let mut parameter_annotations = Vec::new();
+    for (parameter, id) in symbol.params.iter().zip(&checked.parameters) {
+        parameter_annotations.push(
+            nullability(&parameter.ty)
+                .map(annotation)
+                .into_iter()
+                .collect(),
+        );
+        if nullability(&parameter.ty) == Some(NOT_NULL) {
+            let (slot, _) = code.slot_of(*id);
+            code.insn(Insn::Var(op::ALOAD, i32::from(slot)));
+            code.insn(Insn::Ldc(Constant::String(parameter.name.clone())));
+            code.insn(Insn::Method(
+                op::INVOKESTATIC,
+                "kotlin/jvm/internal/Intrinsics".to_owned(),
+                "checkNotNullParameter".to_owned(),
+                "(Ljava/lang/Object;Ljava/lang/String;)V".to_owned(),
+                false,
+            ));
+        }
+    }
+    let delegation = checked.delegation.as_ref().ok_or_else(|| {
+        format!("{class}: a secondary constructor without a delegation is not lowered yet")
+    })?;
+    let Expr::New {
+        constructor,
+        args,
+        line,
+        ..
+    } = delegation
+    else {
+        return Err(format!(
+            "{class}: a delegation of a constructor is expected"
+        ));
+    };
+    let Owner::Class(target) = &constructor.owner else {
+        return Err(format!("{class}: a constructor of a class is expected"));
+    };
+    code.line(*line);
+    code.insn(Insn::Var(op::ALOAD, 0));
+    let mask = code::arguments(&mut code, facades, constructor, args)?;
+    if mask != 0 {
+        return Err(format!(
+            "{class}: default arguments of a delegation are not lowered yet"
+        ));
+    }
+    let target_descriptor = {
+        let descriptor = code::function_descriptor(constructor)?;
+        format!("{}V", &descriptor[..=descriptor.rfind(')').unwrap_or(0)])
+    };
+    code.insn(Insn::Method(
+        op::INVOKESPECIAL,
+        target.internal_name(),
+        "<init>".to_owned(),
+        target_descriptor,
+        false,
+    ));
+    if let Some(body) = &checked.body {
+        match body {
+            Expr::Block {
+                statements,
+                end_line,
+                ..
+            } => {
+                for statement in statements {
+                    code::statement(&mut code, facades, statement)?;
+                }
+                // The return is on the closing brace's line, as a function's is.
+                code.line(*end_line);
+            }
+            _ => {
+                return Err(format!(
+                    "{class}: a constructor body that is not a block is not lowered yet"
+                ));
+            }
+        }
+    }
+    code.op(op::RETURN);
+    let end = code.new_label();
+    code.mark(end);
+    let vararg = symbol
+        .params
+        .last()
+        .is_some_and(|parameter| parameter.vararg_element.is_some());
+    let access = match symbol.visibility {
+        Visibility::Private => op::ACC_PRIVATE,
+        Visibility::Protected => op::ACC_PROTECTED,
+        _ => op::ACC_PUBLIC,
+    } | if vararg { op::ACC_VARARGS } else { 0 };
+    Ok(method(
+        access,
+        "<init>",
+        format!("({})V", descriptors.concat()),
+        code,
+        end,
+        Vec::new(),
+        parameter_annotations,
+    ))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn constructor_method<'a>(
     class: &str,
@@ -937,6 +1068,7 @@ fn interface_class<'a>(
         &interface_metadata,
         None,
         &[],
+        &[],
         &signatures,
         sealed_subclasses,
         &[],
@@ -1108,6 +1240,7 @@ fn enum_class<'a>(
             descriptor: ENUM_CONSTRUCTOR_DESCRIPTOR.to_owned(),
             flags: PRIVATE_VISIBILITY,
         }),
+        &[],
         &[],
         &[],
         &[],
@@ -1792,6 +1925,7 @@ fn companion_class<'a>(
             descriptor: "()V".to_owned(),
             flags: PRIVATE_VISIBILITY,
         }),
+        &[],
         &property_signatures,
         &signatures,
         &[],
@@ -2273,6 +2407,7 @@ fn anonymous_class<'a>(
         &interface_metadata,
         None,
         &[],
+        &[],
         &signatures,
         &[],
         &[],
@@ -2484,6 +2619,68 @@ fn anonymous_constructor(
         invisible_parameter_annotations: Vec::new(),
         code: Some(code.finish(end)),
     }
+}
+
+/// The constructor flag of a secondary constructor (`IS_SECONDARY`).
+const SECONDARY_CONSTRUCTOR_FLAG: i32 = 1 << 4;
+
+/// The metadata of a secondary constructor: its value parameters (a `vararg` has its element class),
+/// its JVM descriptor, and its visibility.
+fn secondary_signature<'a>(
+    checked: &kt_front::check::CheckedConstructor<'a>,
+    class_scope: &TypeScope,
+) -> Result<ConstructorSignature, String> {
+    let symbol = &checked.symbol;
+    let parameters = symbol
+        .params
+        .iter()
+        .map(|parameter| {
+            // A `vararg` is an `Array` of its element, which is also its element class.
+            let (class_name, arguments, vararg_element) = match &parameter.vararg_element {
+                Some(element) => (
+                    "kotlin/Array".to_owned(),
+                    vec![kt_metadata::TypeArgRef::Class(code::metadata_class(
+                        element,
+                    )?)],
+                    Some(code::metadata_class(element)?),
+                ),
+                None => (
+                    code::metadata_class(&parameter.ty)?,
+                    code::type_argument_refs(class_scope, class_scope, &parameter.ty)?,
+                    None,
+                ),
+            };
+            Ok(ValueParameter {
+                name: parameter.name.clone(),
+                class_name,
+                nullable: code::is_marked_nullable(&parameter.ty),
+                type_parameter: code::type_parameter_reference(
+                    class_scope,
+                    class_scope,
+                    &parameter.ty,
+                ),
+                arguments,
+                declares_default: parameter.has_default,
+                alias: None,
+                vararg_element,
+            })
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+    Ok(ConstructorSignature {
+        jvm_name: None,
+        parameters,
+        descriptor: {
+            let descriptor = code::function_descriptor(symbol)?;
+            format!("{}V", &descriptor[..=descriptor.rfind(')').unwrap_or(0)])
+        },
+        // A secondary constructor carries the flag that tells it from the primary one.
+        flags: SECONDARY_CONSTRUCTOR_FLAG
+            + match symbol.visibility {
+                Visibility::Private => PRIVATE_VISIBILITY,
+                Visibility::Protected => PROTECTED_VISIBILITY,
+                _ => DEFAULT_FLAGS,
+            },
+    })
 }
 
 /// The body of a value class companion's getter: the value of the outer class's static field, read

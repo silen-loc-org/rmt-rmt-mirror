@@ -191,6 +191,10 @@ pub fn unbox_result<'a>(code: &mut Code<'a>, descriptor: &str) -> Result<String,
                 code.insn(Insn::Type(op::CHECKCAST, d[1..d.len() - 1].to_owned()));
             }
         }
+        // An array is cast by its descriptor, which is its internal name.
+        d if d.starts_with('[') => {
+            code.insn(Insn::Type(op::CHECKCAST, d.to_owned()));
+        }
         other => {
             return Err(format!(
                 "a result of type {other} of a function value is not lowered yet"
@@ -281,7 +285,11 @@ fn lower_body<'a>(
 
 /// The value of a lambda body, cast to the result of its function type when it is a reference of
 /// another type (a `String` for a `CharSequence` result, as kotlinc casts it).
-fn checkcast_result(code: &mut Code<'_>, pushed: &str, wanted: &str) -> Result<(), String> {
+pub(crate) fn checkcast_result(
+    code: &mut Code<'_>,
+    pushed: &str,
+    wanted: &str,
+) -> Result<(), String> {
     if pushed == wanted {
         return Ok(());
     }

@@ -66,6 +66,11 @@ const FIELD_TYPE_PARAMETER: u32 = 7;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TypeArgRef {
     Class(String),
+    /// A class with its own type arguments, such as `Pair<String, String>` in `List<Pair<...>>`.
+    Generic {
+        class: String,
+        arguments: Vec<TypeArgRef>,
+    },
     Param(TypeParamRef),
     Projected {
         projection: i32,
@@ -93,6 +98,16 @@ pub(crate) fn type_argument_message(strings: &mut StringTable, argument: &TypeAr
     match plain {
         TypeArgRef::Class(name) => {
             argument_type.int32(FIELD_TYPE_CLASS_NAME, strings.class_name_index(name))
+        }
+        TypeArgRef::Generic { class, arguments } => {
+            // The arguments are numbered before the class, as the other class types number them.
+            for argument in arguments {
+                argument_type.message(
+                    FIELD_TYPE_ARGUMENT,
+                    type_argument_message(strings, argument),
+                );
+            }
+            argument_type.int32(FIELD_TYPE_CLASS_NAME, strings.class_name_index(class));
         }
         TypeArgRef::Param(reference) => {
             type_parameter_message(&mut argument_type, strings, reference)

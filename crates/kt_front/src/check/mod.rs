@@ -90,6 +90,19 @@ pub enum FlowKey {
     Member(Box<FlowKey>, usize),
 }
 
+/// A secondary constructor of a class, checked: its parameters are locals of its body, its
+/// `this(...)` or `super(...)` call is an `Expr::New` with the checked arguments, and its body.
+pub struct CheckedConstructor<'a> {
+    /// The constructor's symbol, whose parameters are those of the declaration, in order.
+    pub symbol: Rc<FunctionSymbol<'a>>,
+    /// The locals of the parameters, in order, then the locals of the body.
+    pub parameters: Vec<LocalId>,
+    pub locals: Vec<Local>,
+    /// The delegation call (`this(...)`, or `super(...)` in a class without a primary constructor).
+    pub delegation: Option<Expr<'a>>,
+    pub body: Option<Expr<'a>>,
+}
+
 /// A class with the bodies of its member functions, checked.
 pub struct CheckedClass<'a> {
     pub symbol: Rc<ClassSymbol<'a>>,
@@ -114,6 +127,9 @@ pub struct CheckedClass<'a> {
     /// The values an anonymous object takes from its enclosing code: its constructor's parameters,
     /// in order. Empty for other classes.
     pub captures: Vec<Capture>,
+    /// The secondary constructors, in source order. Their symbols follow the primary constructor's
+    /// (`symbol.constructors`).
+    pub secondary: Vec<CheckedConstructor<'a>>,
 }
 
 /// The outer class of a companion object, which holds it in a field. `None` for other classes.
@@ -532,6 +548,7 @@ impl<'s, 'a> Checker<'s, 'a> {
         self.context = self.session.class_context(id)?;
         let mut bodies = 0;
         let mut secondary_index = 0;
+        let mut secondary = Vec::new();
         let mut checked_functions = Vec::new();
         let mut property_initializers = Vec::new();
         // The supertype list's constructor arguments and delegates see the class's header scope
@@ -632,11 +649,12 @@ impl<'s, 'a> Checker<'s, 'a> {
                     Member::SecondaryConstructor(constructor) => {
                         bodies += 1;
                         let offset = usize::from(declaration.primary_constructor.is_some());
-                        self.check_secondary_constructor(
+                        let checked = self.check_secondary_constructor(
                             &class,
                             constructor,
                             offset + secondary_index,
                         )?;
+                        secondary.push(checked);
                         secondary_index += 1;
                     }
                     Member::Declaration(Declaration::Class(nested)) => {
@@ -691,6 +709,7 @@ impl<'s, 'a> Checker<'s, 'a> {
             captures: Vec::new(),
             constructor_defaults,
             property_initializers,
+            secondary,
         });
         Ok(bodies)
     }
@@ -765,25 +784,37 @@ impl<'s, 'a> Checker<'s, 'a> {
         class: &ClassSymbol<'a>,
         constructor: &'a ast::SecondaryConstructor,
         index: usize,
-    ) -> Result<(), String> {
+    ) -> Result<CheckedConstructor<'a>, String> {
         let saved_locals = std::mem::take(&mut self.locals);
         let saved_scopes = std::mem::take(&mut self.scopes);
         self.scopes.push(LocalScope::default());
         // Constructors are stored primary first, then the secondary ones in source order.
-        let symbol = class.constructors.get(index).cloned();
+        let symbol = class.constructors.get(index).cloned().ok_or_else(|| {
+            format!(
+                "{}: a secondary constructor has no symbol",
+                class.id.relative
+            )
+        })?;
+        let mut parameters = Vec::new();
         for (index, parameter) in constructor.parameters.iter().enumerate() {
             let ty = symbol
-                .as_ref()
-                .and_then(|s| s.params.get(index))
+                .params
+                .get(index)
                 .map(|p| p.ty.clone())
                 .unwrap_or(Type::Error);
-            self.declare_local(&parameter.name, ty, LocalKind::Parameter, parameter.line);
+            parameters.push(self.declare_local(
+                &parameter.name,
+                ty,
+                LocalKind::Parameter,
+                parameter.line,
+            ));
             if let Some(default) = &parameter.default {
                 self.expr(default, None)?;
             }
         }
-        if let Some(delegation) = &constructor.delegation {
-            let target = if delegation.this {
+        let mut delegation = None;
+        if let Some(call) = &constructor.delegation {
+            let target = if call.this {
                 Some(Type::simple(class.id.clone()))
             } else {
                 class.supertypes.first().cloned()
@@ -797,21 +828,36 @@ impl<'s, 'a> Checker<'s, 'a> {
                         .unwrap_or_default(),
                     None => Vec::new(),
                 };
-                self.resolve_constructor_call(
+                delegation = Some(self.resolve_constructor_call(
                     &constructors,
                     &target,
-                    &delegation.arguments,
+                    &call.arguments,
                     None,
-                    delegation.line,
-                )?;
+                    call.line,
+                )?);
             }
         }
-        if let Some(body) = &constructor.body {
-            self.check_initializer(body)?;
+        let mut body = None;
+        if let Some(block) = &constructor.body {
+            let key = self.key();
+            self.targets.push(ReturnTarget {
+                key,
+                label: None,
+                expected: Some(Type::unit()),
+                returned: Vec::new(),
+            });
+            body = Some(self.block(block, None, true)?);
+            self.targets.pop();
         }
-        self.locals = saved_locals;
+        let locals = std::mem::replace(&mut self.locals, saved_locals);
         self.scopes = saved_scopes;
-        Ok(())
+        Ok(CheckedConstructor {
+            symbol,
+            parameters,
+            locals,
+            delegation,
+            body,
+        })
     }
 
     /// The anonymous class of an enum entry's body or an object expression: registered with its
@@ -940,6 +986,7 @@ impl<'s, 'a> Checker<'s, 'a> {
             captures: captures.clone(),
             constructor_defaults: Vec::new(),
             property_initializers: Vec::new(),
+            secondary: Vec::new(),
         });
         Ok((id, bodies, captures))
     }

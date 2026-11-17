@@ -1413,9 +1413,8 @@ fn inline_lambda<'a>(
         code.close_scope(scope, body_end);
         usize::from(popped)
     } else {
-        if pushed != result {
-            return Err("a lambda body does not have the type of its function type".to_owned());
-        }
+        // A reference of another type (a generic getter's `Object`) is cast to the result.
+        crate::lambda::checkcast_result(code, &pushed, &result)?;
         let body_end = code.here();
         code.close_scope(scope, body_end);
         match unboxing(&result, following) {

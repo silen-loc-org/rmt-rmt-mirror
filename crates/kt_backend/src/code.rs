@@ -4396,7 +4396,15 @@ pub fn type_argument_refs(
             TypeArg::Type(use_site, argument) => {
                 let plain = match type_parameter_reference(class_scope, scope, argument) {
                     Some(reference) => kt_metadata::TypeArgRef::Param(reference),
-                    None => kt_metadata::TypeArgRef::Class(metadata_class(argument)?),
+                    None => match argument {
+                        Type::Class { args, .. } if !args.is_empty() => {
+                            kt_metadata::TypeArgRef::Generic {
+                                class: metadata_class(argument)?,
+                                arguments: type_argument_refs(class_scope, scope, argument)?,
+                            }
+                        }
+                        _ => kt_metadata::TypeArgRef::Class(metadata_class(argument)?),
+                    },
                 };
                 Ok(match use_site {
                     Variance::Invariant => plain,

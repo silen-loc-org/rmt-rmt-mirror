@@ -41,6 +41,7 @@ const FIELD_FUNCTION_RETURN_TYPE: u32 = 3;
 const FIELD_FUNCTION_RECEIVER_TYPE: u32 = 5;
 const FIELD_FUNCTION_VALUE_PARAMETER: u32 = 6;
 const FIELD_FUNCTION_FLAGS: u32 = 9;
+const FIELD_VALUE_PARAMETER_VARARG_ELEMENT_TYPE: u32 = 4;
 const FIELD_VALUE_PARAMETER_FLAGS: u32 = 1;
 const FIELD_PROPERTY_NAME: u32 = 2;
 const FIELD_PROPERTY_RETURN_TYPE: u32 = 3;
@@ -194,6 +195,22 @@ fn property_message(strings: &mut StringTable, property: &PropertySignature) -> 
     message
 }
 
+/// The `Constructor` message of a constructor, numbering its strings.
+fn constructor_message(strings: &mut StringTable, constructor: &ConstructorSignature) -> Message {
+    let mut message = Message::new();
+    if constructor.flags != DEFAULT_FLAGS {
+        message.int32(FIELD_CONSTRUCTOR_FLAGS, constructor.flags);
+    }
+    for parameter in &constructor.parameters {
+        let value = value_parameter(strings, parameter);
+        message.message(FIELD_CONSTRUCTOR_VALUE_PARAMETER, value);
+    }
+    let name = constructor.jvm_name.as_deref().unwrap_or("<init>");
+    let signature = method_signature(strings, name, &constructor.descriptor);
+    message.message(FIELD_CONSTRUCTOR_SIGNATURE, signature);
+    message
+}
+
 /// The `Function` message of a function, numbering its strings.
 fn function_message(strings: &mut StringTable, function: &FunctionSignature) -> Message {
     let mut message = Message::new();
@@ -235,6 +252,7 @@ pub fn encode_class(
     superclass_arguments: &[String],
     interfaces: &[(String, Vec<TypeArgRef>)],
     constructor: Option<&ConstructorSignature>,
+    secondary_constructors: &[ConstructorSignature],
     properties: &[PropertySignature],
     functions: &[FunctionSignature],
     sealed_subclasses: &[String],
@@ -292,20 +310,12 @@ pub fn encode_class(
         class.message(FIELD_CLASS_SUPERTYPE, supertype);
     }
 
-    let constructor_message = constructor.map(|constructor| {
-        let mut message = Message::new();
-        if constructor.flags != DEFAULT_FLAGS {
-            message.int32(FIELD_CONSTRUCTOR_FLAGS, constructor.flags);
-        }
-        for parameter in &constructor.parameters {
-            let value = value_parameter(&mut strings, parameter);
-            message.message(FIELD_CONSTRUCTOR_VALUE_PARAMETER, value);
-        }
-        let name = constructor.jvm_name.as_deref().unwrap_or("<init>");
-        let signature = method_signature(&mut strings, name, &constructor.descriptor);
-        message.message(FIELD_CONSTRUCTOR_SIGNATURE, signature);
-        message
-    });
+    let primary_message =
+        constructor.map(|constructor| constructor_message(&mut strings, constructor));
+    let secondary_messages: Vec<Message> = secondary_constructors
+        .iter()
+        .map(|constructor| constructor_message(&mut strings, constructor))
+        .collect();
 
     // The strings of the members are numbered in the order of their declarations, as kotlinc numbers
     // them: a property and a function are ordered by their lines, and a property comes first on a tie.
@@ -331,7 +341,10 @@ pub fn encode_class(
         }
     }
 
-    if let Some(message) = constructor_message {
+    if let Some(message) = primary_message {
+        class.message(FIELD_CLASS_CONSTRUCTOR, message);
+    }
+    for message in secondary_messages {
         class.message(FIELD_CLASS_CONSTRUCTOR, message);
     }
     for message in function_messages {
@@ -404,6 +417,11 @@ fn value_parameter(strings: &mut StringTable, parameter: &ValueParameter) -> Mes
         FIELD_VALUE_PARAMETER_TYPE,
         value_type_message(strings, parameter),
     );
+    if let Some(element) = &parameter.vararg_element {
+        let mut element_type = Message::new();
+        element_type.int32(FIELD_TYPE_CLASS_NAME, strings.class_name_index(element));
+        value.message(FIELD_VALUE_PARAMETER_VARARG_ELEMENT_TYPE, element_type);
+    }
     value
 }
 
