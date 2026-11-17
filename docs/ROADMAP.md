@@ -114,7 +114,7 @@ decide or that cannot be worked around, as described in `AGENTS.md`.
 | 15r7 | `apply`: the receiver copy, its line entries, and the marker line after the copy, as kotlinc writes them | `apply15r7` | planned |
 | 15r8 | `@JvmOverloads` on constructors and functions with defaults, with the annotation rules that go with it | `ovl15r8` | planned |
 | 15r9 | Interfaces with members that need more than the current shapes: split into 15r9a to 15r9c | `iface15r9` | split |
-| 15r9a | Default members of an interface with parameters (a `DefaultImpls` method with the receiver first) | `iface15r9a` | planned |
+| 15r9a | Default members of an interface with parameters: the access bridge `access$name$jd` takes the parameters, `DefaultImpls` checks each non-null reference parameter (`checkNotNullParameter` before its line) and marks it `@NotNull`, and a class that inherits the default gets a bridge with the parameters. Done (fixture `iface15r9a`, byte-identical); the parameter list of each default is in `Module::interface_defaults` | `iface15r9a` | done |
 | 15r9b | Interfaces extending interfaces: an inherited default method is bridged in the implementing class | `iface15r9b` | planned |
 | 15r9c | Default methods of library interfaces (a class implementing `Iterable`, `Comparable`, `Closeable` with defaults) | `iface15r9c` | planned |
 | 15r10 | Enums: split into 15r10a to 15r10c | `enum15r10` | split |

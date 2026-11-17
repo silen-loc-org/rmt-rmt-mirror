@@ -61,6 +61,10 @@ struct FileLines {
     sources: Vec<(String, String)>,
 }
 
+/// A default method of an interface: its name, its descriptor, and its parameters with their
+/// descriptors and whether each is checked for `null` on entry.
+pub type DefaultMethod = (String, String, Vec<(String, String, bool)>);
+
 pub struct Module<'a> {
     facades: Vec<String>,
     inline: HashMap<usize, InlineBody<'a>>,
@@ -72,7 +76,7 @@ pub struct Module<'a> {
     /// Whether each library class named as a supertype is an interface, from its class file.
     library_interfaces: RefCell<HashMap<String, bool>>,
     /// The default methods (with a body) of each interface of the module: name and descriptor.
-    interface_defaults: HashMap<String, Vec<(String, String)>>,
+    interface_defaults: HashMap<String, Vec<DefaultMethod>>,
     /// The internal names of the anonymous objects of the module.
     anonymous: std::collections::HashSet<String>,
     /// The synthetic classes of the callable references lowered so far, written with their file.
@@ -162,9 +166,9 @@ impl<'a> Module<'a> {
                     .iter()
                     .filter(|function| function.symbol.modality != Modality::Abstract)
                     .filter_map(|function| {
-                        crate::code::function_descriptor(&function.symbol)
-                            .ok()
-                            .map(|descriptor| (function.symbol.name.clone(), descriptor))
+                        let descriptor = crate::code::function_descriptor(&function.symbol).ok()?;
+                        let parameters = crate::code::parameter_list(&function.symbol).ok()?;
+                        Some((function.symbol.name.clone(), descriptor, parameters))
                     })
                     .collect();
                 (class.symbol.id.internal_name(), defaults)
@@ -319,7 +323,7 @@ impl<'a> Module<'a> {
     }
 
     /// The default methods of an interface of the module: name and descriptor.
-    pub fn interface_defaults(&self, internal: &str) -> Vec<(String, String)> {
+    pub fn interface_defaults(&self, internal: &str) -> Vec<DefaultMethod> {
         self.interface_defaults
             .get(internal)
             .cloned()

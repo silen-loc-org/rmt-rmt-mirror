@@ -707,6 +707,23 @@ pub fn parameter_descriptor(parameter: &ValueParam) -> Result<String, String> {
     }
 }
 
+/// The name, the descriptor and whether it is checked for `null` on entry (a non-null reference) of
+/// each parameter of a function, in order.
+pub fn parameter_list(
+    function: &FunctionSymbol<'_>,
+) -> Result<Vec<(String, String, bool)>, String> {
+    function
+        .params
+        .iter()
+        .map(|parameter| {
+            let descriptor = parameter_descriptor(parameter)?;
+            let checked = !is_nullable(&parameter.ty)
+                && (descriptor.starts_with('L') || descriptor.starts_with('['));
+            Ok((parameter.name.clone(), descriptor, checked))
+        })
+        .collect()
+}
+
 /// The descriptor of a function's parameters and return type, from its signature.
 pub fn function_descriptor<'a>(function: &FunctionSymbol<'a>) -> Result<String, String> {
     let mut text = String::from("(");

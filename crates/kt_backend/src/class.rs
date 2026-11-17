@@ -521,7 +521,7 @@ pub fn class<'a>(
         &class_scope,
     )?;
     for interface in &interfaces {
-        for (method, descriptor) in facades.interface_defaults(interface) {
+        for (method, descriptor, parameters) in facades.interface_defaults(interface) {
             let own = checked.functions.iter().any(|function| {
                 function.symbol.name == method
                     && code::function_descriptor(&function.symbol).ok().as_deref()
@@ -533,6 +533,7 @@ pub fn class<'a>(
                     interface,
                     &method,
                     &descriptor,
+                    &parameters,
                     checked.line,
                 ));
             }
@@ -1292,15 +1293,12 @@ fn interface_class<'a>(
         .filter(|f| f.symbol.modality != Modality::Abstract)
     {
         let descriptor = code::function_descriptor(&function.symbol)?;
-        if !function.symbol.params.is_empty() {
-            return Err(format!(
-                "interface {name}: default methods with parameters are not lowered yet"
-            ));
-        }
+        let parameters = code::parameter_list(&function.symbol)?;
         methods.push(default_access_bridge(
             &name,
             &function.symbol.name,
             &descriptor,
+            &parameters,
             checked.line,
         ));
     }
@@ -2299,12 +2297,8 @@ pub fn default_impls(
             }
             continue;
         }
-        if !function.symbol.params.is_empty() {
-            return Err(format!(
-                "interface {interface}: default methods with parameters are not lowered yet"
-            ));
-        }
         let descriptor = code::function_descriptor(&function.symbol)?;
+        let parameters = code::parameter_list(&function.symbol)?;
         // A getter has no declaration of its own: its property's line is the method's.
         let line = function
             .symbol
@@ -2322,6 +2316,7 @@ pub fn default_impls(
             &interface,
             &function.symbol.name,
             &descriptor,
+            &parameters,
             line,
         ));
         if let Some(method) = crate::facade::default_impls_forwarder(&interface, function)? {
@@ -2347,14 +2342,41 @@ pub fn default_impls(
     }))
 }
 
-/// `public static synthetic R access$name$jd(Iface $this)`: a default method called through the
-/// interface, which `$DefaultImpls` calls. Only methods without parameters are lowered.
-fn default_access_bridge(interface: &str, name: &str, descriptor: &str, line: u32) -> MethodNode {
+/// The return descriptor of a method descriptor.
+fn result_of(descriptor: &str) -> &str {
+    &descriptor[descriptor
+        .rfind(')')
+        .expect("a descriptor has a closing parenthesis")
+        + 1..]
+}
+
+/// `public static R access$name$jd(Iface $this, params...)` in the interface: calls the default
+/// method of the interface with the parameters, which `$DefaultImpls` calls.
+fn default_access_bridge(
+    interface: &str,
+    name: &str,
+    descriptor: &str,
+    parameters: &[(String, String, bool)],
+    line: u32,
+) -> MethodNode {
+    let result = result_of(descriptor);
+    let receiver = format!("L{interface};");
+    let arguments: String = parameters
+        .iter()
+        .map(|(_, parameter, _)| parameter.as_str())
+        .collect();
     let mut code = Code::default();
     let start = code.new_label();
     code.mark(start);
-    let this = code.anonymous_parameter("$this", &format!("L{interface};"), start);
+    let this = code.anonymous_parameter("$this", &receiver, start);
+    let slots: Vec<u16> = parameters
+        .iter()
+        .map(|(name, parameter, _)| code.anonymous_parameter(name, parameter, start))
+        .collect();
     code.insn(Insn::Var(op::ALOAD, i32::from(this)));
+    for (slot, (_, parameter, _)) in slots.iter().zip(parameters) {
+        code.load(parameter, *slot);
+    }
     code.line(line);
     code.insn(Insn::Method(
         op::INVOKESPECIAL,
@@ -2363,14 +2385,13 @@ fn default_access_bridge(interface: &str, name: &str, descriptor: &str, line: u3
         descriptor.to_owned(),
         true,
     ));
-    let result = &descriptor[2..];
     code.return_value(result);
     let end = code.new_label();
     code.mark(end);
     MethodNode {
         access: op::ACC_PUBLIC | op::ACC_STATIC | op::ACC_SYNTHETIC,
         name: format!("access${name}$jd"),
-        descriptor: format!("(L{interface};){result}"),
+        descriptor: format!("({receiver}{arguments}){result}"),
         signature: None,
         exceptions: Vec::new(),
         visible_annotations: Vec::new(),
@@ -2381,22 +2402,53 @@ fn default_access_bridge(interface: &str, name: &str, descriptor: &str, line: u3
     }
 }
 
-/// `public static R name(Iface $this)` in `$DefaultImpls`: calls the interface's access bridge.
-fn default_impls_method(interface: &str, name: &str, descriptor: &str, line: u32) -> MethodNode {
-    let result = &descriptor[2..];
+/// `public static R name(Iface $this, params...)` in `$DefaultImpls`: calls the interface's access
+/// bridge with the same parameters.
+fn default_impls_method(
+    interface: &str,
+    name: &str,
+    descriptor: &str,
+    parameters: &[(String, String, bool)],
+    line: u32,
+) -> MethodNode {
+    let result = result_of(descriptor);
     let receiver = format!("L{interface};");
+    let arguments: String = parameters
+        .iter()
+        .map(|(_, parameter, _)| parameter.as_str())
+        .collect();
     let not_null = crate::facade::annotation("Lorg/jetbrains/annotations/NotNull;");
     let mut code = Code::default();
     let start = code.new_label();
     code.mark(start);
     let this = code.anonymous_parameter("$this", &receiver, start);
+    let slots: Vec<u16> = parameters
+        .iter()
+        .map(|(name, parameter, _)| code.anonymous_parameter(name, parameter, start))
+        .collect();
+    for (slot, (name, parameter, checked)) in slots.iter().zip(parameters) {
+        if *checked {
+            code.insn(Insn::Var(code_load_opcode(parameter), i32::from(*slot)));
+            code.insn(Insn::Ldc(Constant::String(name.clone())));
+            code.insn(Insn::Method(
+                op::INVOKESTATIC,
+                "kotlin/jvm/internal/Intrinsics".to_owned(),
+                "checkNotNullParameter".to_owned(),
+                "(Ljava/lang/Object;Ljava/lang/String;)V".to_owned(),
+                false,
+            ));
+        }
+    }
     code.line(line);
     code.insn(Insn::Var(op::ALOAD, i32::from(this)));
+    for (slot, (_, parameter, _)) in slots.iter().zip(parameters) {
+        code.load(parameter, *slot);
+    }
     code.insn(Insn::Method(
         op::INVOKESTATIC,
         interface.to_owned(),
         format!("access${name}$jd"),
-        format!("({receiver}){result}"),
+        format!("({receiver}{arguments}){result}"),
         true,
     ));
     code.return_value(result);
@@ -2407,7 +2459,7 @@ fn default_impls_method(interface: &str, name: &str, descriptor: &str, line: u32
     MethodNode {
         access: op::ACC_PUBLIC | op::ACC_STATIC | op::ACC_DEPRECATED,
         name: name.to_owned(),
-        descriptor: format!("({receiver}){result}"),
+        descriptor: format!("({receiver}{arguments}){result}"),
         signature: None,
         exceptions: Vec::new(),
         visible_annotations: vec![crate::facade::annotation("Ljava/lang/Deprecated;")],
@@ -2417,7 +2469,15 @@ fn default_impls_method(interface: &str, name: &str, descriptor: &str, line: u32
             Vec::new()
         },
         visible_parameter_annotations: Vec::new(),
-        invisible_parameter_annotations: vec![vec![not_null]],
+        invisible_parameter_annotations: std::iter::once(vec![not_null.clone()])
+            .chain(parameters.iter().map(|(_, _, checked)| {
+                if *checked {
+                    vec![not_null.clone()]
+                } else {
+                    Vec::new()
+                }
+            }))
+            .collect(),
         code: Some(code.finish(end)),
     }
 }
@@ -2429,15 +2489,26 @@ fn inherited_default_bridge(
     interface: &str,
     name: &str,
     descriptor: &str,
+    parameters: &[(String, String, bool)],
     line: u32,
 ) -> MethodNode {
-    let result = &descriptor[2..];
+    let result = &descriptor[descriptor
+        .rfind(')')
+        .expect("a descriptor has a closing parenthesis")
+        + 1..];
     let mut code = Code::default();
     let start = code.new_label();
     code.mark(start);
     code.this_local(class, start);
+    let slots: Vec<u16> = parameters
+        .iter()
+        .map(|(name, parameter, _)| code.anonymous_parameter(name, parameter, start))
+        .collect();
     code.line(line);
     code.insn(Insn::Var(op::ALOAD, 0));
+    for (slot, (_, parameter, _)) in slots.iter().zip(parameters) {
+        code.load(parameter, *slot);
+    }
     code.insn(Insn::Method(
         op::INVOKESPECIAL,
         interface.to_owned(),
@@ -2463,7 +2534,18 @@ fn inherited_default_bridge(
             Vec::new()
         },
         visible_parameter_annotations: Vec::new(),
-        invisible_parameter_annotations: Vec::new(),
+        invisible_parameter_annotations: parameters
+            .iter()
+            .map(|(_, _, checked)| {
+                if *checked {
+                    vec![crate::facade::annotation(
+                        "Lorg/jetbrains/annotations/NotNull;",
+                    )]
+                } else {
+                    Vec::new()
+                }
+            })
+            .collect(),
         code: Some(code.finish(end)),
     }
 }
@@ -2694,7 +2776,7 @@ fn anonymous_class<'a>(
     }
     methods.extend(lambdas);
     for interface in &interfaces {
-        for (method, descriptor) in facades.interface_defaults(interface) {
+        for (method, descriptor, parameters) in facades.interface_defaults(interface) {
             let own = checked.functions.iter().any(|function| {
                 function.symbol.name == method
                     && code::function_descriptor(&function.symbol).ok().as_deref()
@@ -2706,6 +2788,7 @@ fn anonymous_class<'a>(
                     interface,
                     &method,
                     &descriptor,
+                    &parameters,
                     checked.line,
                 ));
             }
