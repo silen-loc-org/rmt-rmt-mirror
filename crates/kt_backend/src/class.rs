@@ -2519,7 +2519,7 @@ fn capitalize_name(name: &str) -> String {
 
 /// The bridge of a generic member that a class overrides with a specific one: it takes the erased
 /// parameters, casts each to the override's parameter type, and returns the override's result.
-fn function_bridge(
+pub(crate) fn function_bridge(
     class: &str,
     line: u32,
     erased: &str,

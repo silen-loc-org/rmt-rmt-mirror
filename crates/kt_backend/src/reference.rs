@@ -1,0 +1,431 @@
+//! Callable references to a member function of a class, used as a function value (`Cookie::keyValue`
+//! as an argument), as kotlinc 2.4 compiles them for JVM 8: a `final synthetic` class that extends
+//! `FunctionReferenceImpl` and implements `FunctionN`, named after the enclosing method
+//! (`MainKt$pick$1`). Its `INSTANCE` is the value, and its `invoke` calls the member. A member whose
+//! trailing parameters have defaults that the function type leaves out is called through its
+//! `$default` method, and the class extends `AdaptedFunctionReference`.
+
+use kt_asm::annotation::AnnotationValue;
+use kt_asm::opcodes as op;
+use kt_asm::symbols::Constant;
+use kt_asm::tree::{AnnotationNode, ClassNode, FieldNode, InnerClassNode, Insn};
+use kt_front::symbols::{FunctionSymbol, Owner};
+use kt_front::types::{Type, TypeArg};
+use kt_metadata::METADATA_VERSION;
+
+use crate::class::function_bridge;
+use crate::code::{self, Code};
+use crate::data::method;
+use crate::facade::JAVA_8_MAJOR_VERSION;
+use crate::lambda::{boxed, function_types};
+use crate::module::Module;
+
+const SUPER: &str = "kotlin/jvm/internal/FunctionReferenceImpl";
+const ADAPTED_SUPER: &str = "kotlin/jvm/internal/AdaptedFunctionReference";
+const OBJECT: &str = "Ljava/lang/Object;";
+const INTRINSICS: &str = "kotlin/jvm/internal/Intrinsics";
+/// The class flags of a reference class: `final`, `super` and `synthetic`.
+const CLASS_ACCESS: i32 = op::ACC_FINAL | op::ACC_SUPER | op::ACC_SYNTHETIC;
+/// The `InnerClasses` flags of a reference class, which is anonymous: `static final synthetic`.
+const INNER_ACCESS: i32 = op::ACC_STATIC | op::ACC_FINAL | op::ACC_SYNTHETIC;
+/// The `kotlin.Metadata` kind of a synthetic class, and its extra flags.
+const SYNTHETIC_KIND: i32 = 3;
+const SYNTHETIC_EXTRA_FLAGS: i32 = 1328;
+
+/// The value of an unbound reference to a member function, which is the `INSTANCE` of its synthetic
+/// class, checked to the function type. Returns the descriptor of the function type's interface.
+pub fn reference_instance<'a>(
+    code: &mut Code<'a>,
+    facades: &Module<'a>,
+    function: &FunctionSymbol<'a>,
+    ty: &Type,
+    line: u32,
+) -> Result<String, String> {
+    let Owner::Class(declaring) = &function.owner else {
+        return Err(format!(
+            "{}: a reference to a function that is not a member of a class is not lowered yet",
+            function.name
+        ));
+    };
+    if function.receiver.is_some() || function.flags.jvm_static {
+        return Err(format!(
+            "{}: a reference to an extension or a static member is not lowered yet",
+            function.name
+        ));
+    }
+    let (params, _) = match ty {
+        Type::Class { id, args, .. }
+            if id.package == "kotlin.reflect" && id.relative.starts_with("KFunction") =>
+        {
+            let mut types = args
+                .iter()
+                .map(|argument| match argument {
+                    TypeArg::Type(_, argument) => Ok(argument.clone()),
+                    TypeArg::Star => {
+                        Err("a star-projected reference type is not lowered yet".to_owned())
+                    }
+                })
+                .collect::<Result<Vec<_>, String>>()?;
+            let returned = types
+                .pop()
+                .ok_or_else(|| "a function reference type has no result".to_owned())?;
+            (types, returned)
+        }
+        other => function_types(other)?,
+    };
+    // The function type takes the receiver, then the first parameters; the rest must have defaults.
+    let provided = params.len().saturating_sub(1);
+    let omitted = function.params.get(provided..).unwrap_or_default();
+    if params.is_empty()
+        || provided > function.params.len()
+        || omitted
+            .iter()
+            .any(|parameter| !parameter.has_default || parameter.vararg_element.is_some())
+    {
+        return Err(format!(
+            "{}: a reference with a different number of parameters is not lowered yet",
+            function.name
+        ));
+    }
+    let owner = declaring.internal_name();
+    let owner_interface = code::owner_is_interface(facades, declaring);
+    let member_descriptor = code::function_descriptor(function)?;
+    let member_return = member_descriptor[member_descriptor
+        .rfind(')')
+        .expect("a descriptor has a closing parenthesis")
+        + 1..]
+        .to_owned();
+    if !is_reference(&member_return) {
+        return Err(format!(
+            "{}: a reference to a member with a primitive or unit result is not lowered yet",
+            function.name
+        ));
+    }
+    let interface = format!("kotlin/jvm/functions/Function{}", params.len());
+    let outer = code.owner.clone();
+    let method_name = code.function_name.clone();
+    let number = facades.next_reference(&outer, &method_name);
+    let name = format!("{outer}${method_name}${number}");
+    let class = reference_class(&ReferenceClass {
+        name: &name,
+        owner: &owner,
+        owner_interface,
+        interface: &interface,
+        superclass: if omitted.is_empty() {
+            SUPER
+        } else {
+            ADAPTED_SUPER
+        },
+        function,
+        provided,
+        params: &params,
+        member_descriptor: &member_descriptor,
+        line,
+        outer: &outer,
+        method: &method_name,
+        enclosing: &code.function_descriptor,
+    })?;
+    facades.add_synthetic(class);
+    code.insn(Insn::Field(
+        op::GETSTATIC,
+        name.clone(),
+        "INSTANCE".to_owned(),
+        format!("L{name};"),
+    ));
+    code.insn(Insn::Type(op::CHECKCAST, interface.clone()));
+    Ok(format!("L{interface};"))
+}
+
+/// Whether a descriptor is an object or an array, which is what a reference class can pass.
+fn is_reference(descriptor: &str) -> bool {
+    descriptor.starts_with('L') || descriptor.starts_with('[')
+}
+
+/// What a reference class is made of.
+struct ReferenceClass<'r, 'a> {
+    name: &'r str,
+    owner: &'r str,
+    owner_interface: bool,
+    interface: &'r str,
+    superclass: &'r str,
+    function: &'r FunctionSymbol<'a>,
+    /// The number of the member's parameters that the function type passes; the others are defaults.
+    provided: usize,
+    /// The parameter types of the function type: the receiver, then the parameters.
+    params: &'r [Type],
+    member_descriptor: &'r str,
+    line: u32,
+    outer: &'r str,
+    method: &'r str,
+    enclosing: &'r str,
+}
+
+fn reference_class<'a>(class: &ReferenceClass<'_, 'a>) -> Result<ClassNode, String> {
+    let name = class.name;
+    let function = class.function;
+    let jvm_name = code::method_name(function);
+    let descriptor = class.member_descriptor;
+    let member_return = descriptor[descriptor
+        .rfind(')')
+        .expect("a descriptor has a closing parenthesis")
+        + 1..]
+        .to_owned();
+
+    // The parameters of `invoke`: the receiver, then the parameters that the function type passes.
+    let mut parameters = vec![(format!("L{};", class.owner), true)];
+    for (value, ty) in function
+        .params
+        .iter()
+        .zip(class.params.iter().skip(1))
+        .take(class.provided)
+    {
+        let value_descriptor = code::parameter_descriptor(value)?;
+        if !is_reference(&value_descriptor) {
+            return Err(format!(
+                "{}: a reference to a member with a primitive parameter is not lowered yet",
+                function.name
+            ));
+        }
+        let non_null = matches!(
+            ty,
+            Type::Class {
+                nullable: false,
+                ..
+            }
+        );
+        parameters.push((value_descriptor, non_null));
+    }
+    let invoke_descriptor = invoke_descriptor_of(&parameters, &member_return);
+    let erased = format!("({}){OBJECT}", OBJECT.repeat(parameters.len()));
+
+    let mut arguments = Vec::new();
+    for ty in class.params.iter() {
+        if let Type::Class { args, .. } = ty
+            && !args.is_empty()
+        {
+            return Err(format!(
+                "{}: a reference of a generic type argument is not lowered yet",
+                function.name
+            ));
+        }
+        arguments.push(boxed(&code::descriptor(ty)?));
+    }
+    arguments.push(boxed(&member_return));
+    let signature = format!(
+        "L{};L{}<{}>;",
+        class.superclass,
+        class.interface,
+        arguments.concat()
+    );
+
+    let mut init = Code::default();
+    let start = init.new_label();
+    init.mark(start);
+    init.this_local(name, start);
+    init.insn(Insn::Var(op::ALOAD, 0));
+    init.push_int(class.params.len() as i32);
+    init.insn(Insn::Ldc(Constant::Class(class.owner.to_owned())));
+    init.insn(Insn::Ldc(Constant::String(function.name.clone())));
+    init.insn(Insn::Ldc(Constant::String(format!(
+        "{jvm_name}{descriptor}"
+    ))));
+    init.push_int(0);
+    init.insn(Insn::Method(
+        op::INVOKESPECIAL,
+        class.superclass.to_owned(),
+        "<init>".to_owned(),
+        "(ILjava/lang/Class;Ljava/lang/String;Ljava/lang/String;I)V".to_owned(),
+        false,
+    ));
+    init.op(op::RETURN);
+    let end = init.new_label();
+    init.mark(end);
+    let constructor = method(
+        0,
+        "<init>",
+        "()V".to_owned(),
+        init,
+        end,
+        Vec::new(),
+        Vec::new(),
+    );
+
+    let mut invoke = Code::default();
+    let start = invoke.new_label();
+    invoke.mark(start);
+    invoke.this_local(name, start);
+    let mut slots = Vec::new();
+    for (index, (parameter, _)) in parameters.iter().enumerate() {
+        slots.push(invoke.anonymous_parameter(&format!("p{index}"), parameter, start));
+    }
+    for (index, (slot, (_, non_null))) in slots.iter().zip(&parameters).enumerate() {
+        if *non_null {
+            invoke.insn(Insn::Var(op::ALOAD, i32::from(*slot)));
+            invoke.insn(Insn::Ldc(Constant::String(format!("p{index}"))));
+            invoke.insn(Insn::Method(
+                op::INVOKESTATIC,
+                INTRINSICS.to_owned(),
+                "checkNotNullParameter".to_owned(),
+                "(Ljava/lang/Object;Ljava/lang/String;)V".to_owned(),
+                false,
+            ));
+        }
+    }
+    invoke.line(class.line);
+    for slot in &slots {
+        invoke.insn(Insn::Var(op::ALOAD, i32::from(*slot)));
+    }
+    // The omitted parameters are placeholders that the `$default` method ignores, under their bit of
+    // the mask.
+    let mut mask = 0;
+    for (index, parameter) in function.params.iter().enumerate().skip(class.provided) {
+        code::placeholder(&mut invoke, &code::descriptor(&parameter.ty)?)?;
+        mask |= 1 << index;
+    }
+    if mask == 0 {
+        let opcode = if class.owner_interface {
+            op::INVOKEINTERFACE
+        } else {
+            op::INVOKEVIRTUAL
+        };
+        invoke.insn(Insn::Method(
+            opcode,
+            class.owner.to_owned(),
+            jvm_name.clone(),
+            descriptor.to_owned(),
+            class.owner_interface,
+        ));
+    } else {
+        invoke.push_int(mask);
+        invoke.op(op::ACONST_NULL);
+        invoke.insn(Insn::Method(
+            op::INVOKESTATIC,
+            class.owner.to_owned(),
+            format!("{jvm_name}$default"),
+            format!(
+                "(L{};{}I{OBJECT}){member_return}",
+                class.owner,
+                &descriptor[1..descriptor
+                    .rfind(')')
+                    .expect("a descriptor has a closing parenthesis")]
+            ),
+            class.owner_interface,
+        ));
+    }
+    invoke.return_value(&member_return);
+    let end = invoke.new_label();
+    invoke.mark(end);
+    let invoke_method = method(
+        op::ACC_PUBLIC | op::ACC_FINAL,
+        "invoke",
+        invoke_descriptor.clone(),
+        invoke,
+        end,
+        Vec::new(),
+        Vec::new(),
+    );
+
+    let bridge = function_bridge(
+        name,
+        class.line,
+        &erased,
+        &invoke_descriptor,
+        &parameters
+            .iter()
+            .map(|(parameter, _)| parameter.clone())
+            .collect::<Vec<_>>(),
+    )?;
+
+    let mut clinit = Code::default();
+    let start = clinit.new_label();
+    clinit.mark(start);
+    clinit.insn(Insn::Type(op::NEW, name.to_owned()));
+    clinit.op(op::DUP);
+    clinit.insn(Insn::Method(
+        op::INVOKESPECIAL,
+        name.to_owned(),
+        "<init>".to_owned(),
+        "()V".to_owned(),
+        false,
+    ));
+    clinit.insn(Insn::Field(
+        op::PUTSTATIC,
+        name.to_owned(),
+        "INSTANCE".to_owned(),
+        format!("L{name};"),
+    ));
+    clinit.op(op::RETURN);
+    let end = clinit.new_label();
+    clinit.mark(end);
+    let initializer = method(
+        op::ACC_STATIC,
+        "<clinit>",
+        "()V".to_owned(),
+        clinit,
+        end,
+        Vec::new(),
+        Vec::new(),
+    );
+
+    Ok(ClassNode {
+        version: JAVA_8_MAJOR_VERSION,
+        access: CLASS_ACCESS,
+        name: name.to_owned(),
+        signature: Some(signature),
+        super_name: Some(class.superclass.to_owned()),
+        interfaces: vec![class.interface.to_owned()],
+        source_file: None,
+        source_debug: None,
+        outer: Some((
+            class.outer.to_owned(),
+            Some((class.method.to_owned(), class.enclosing.to_owned())),
+        )),
+        inner_classes: vec![InnerClassNode {
+            name: name.to_owned(),
+            outer: None,
+            inner: None,
+            access: INNER_ACCESS,
+        }],
+        visible_annotations: vec![synthetic_metadata()],
+        invisible_annotations: Vec::new(),
+        fields: vec![FieldNode {
+            access: op::ACC_PUBLIC | op::ACC_STATIC | op::ACC_FINAL,
+            name: "INSTANCE".to_owned(),
+            descriptor: format!("L{name};"),
+            signature: None,
+            constant: None,
+            visible_annotations: Vec::new(),
+            invisible_annotations: Vec::new(),
+        }],
+        methods: vec![constructor, invoke_method, bridge, initializer],
+    })
+}
+
+/// The descriptor of `invoke`: the receiver and the passed parameters, and the member's result.
+fn invoke_descriptor_of(parameters: &[(String, bool)], returned: &str) -> String {
+    let parameters: String = parameters
+        .iter()
+        .map(|(parameter, _)| parameter.as_str())
+        .collect();
+    format!("({parameters}){returned}")
+}
+
+/// The `kotlin.Metadata` of a synthetic class: its kind and version, and no data.
+fn synthetic_metadata() -> AnnotationNode {
+    AnnotationNode {
+        descriptor: "Lkotlin/Metadata;".to_owned(),
+        values: vec![
+            (
+                "mv".to_owned(),
+                AnnotationValue::Array(
+                    METADATA_VERSION
+                        .iter()
+                        .map(|version| AnnotationValue::Int(*version))
+                        .collect(),
+                ),
+            ),
+            ("k".to_owned(), AnnotationValue::Int(SYNTHETIC_KIND)),
+            ("xi".to_owned(), AnnotationValue::Int(SYNTHETIC_EXTRA_FLAGS)),
+        ],
+    }
+}

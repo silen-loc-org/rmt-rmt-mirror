@@ -60,6 +60,9 @@ pub struct Code<'a> {
     /// its lambdas), which the lambdas of the method are numbered within.
     pub owner: String,
     pub function_name: String,
+    /// The descriptor of the method being lowered, which a callable reference names as its
+    /// enclosing method.
+    pub function_descriptor: String,
     /// The file that the method is in, and the inline function being expanded (empty outside of one),
     /// with the first line of its body and the first virtual line that the body's lines map to.
     pub file: usize,
@@ -998,6 +1001,12 @@ fn expression_value<'a>(
             ));
             Ok("Z".to_owned())
         }
+        Expr::CallableReference {
+            target: kt_front::fir::CallableTarget::Function(function),
+            bound: None,
+            ty,
+            line,
+        } => crate::reference::reference_instance(code, facades, function, ty, *line),
         Expr::Comparison { .. } | Expr::Equality { .. } | Expr::And { .. } | Expr::Or { .. } => {
             condition_value(code, facades, expr)
         }
@@ -2063,7 +2072,7 @@ fn new_instance<'a>(
 
 /// A member function of a source class, called on its receiver with `invokevirtual`.
 /// Whether a class type is an interface, whose members are called with `invokeinterface`.
-fn owner_is_interface(facades: &Module<'_>, id: &kt_front::names::ClassId) -> bool {
+pub(crate) fn owner_is_interface(facades: &Module<'_>, id: &kt_front::names::ClassId) -> bool {
     facades.is_interface(&id.internal_name())
 }
 

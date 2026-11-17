@@ -75,6 +75,10 @@ pub struct Module<'a> {
     interface_defaults: HashMap<String, Vec<(String, String)>>,
     /// The internal names of the anonymous objects of the module.
     anonymous: std::collections::HashSet<String>,
+    /// The synthetic classes of the callable references lowered so far, written with their file.
+    synthetic: RefCell<Vec<kt_asm::tree::ClassNode>>,
+    /// How many references each enclosing method has, by its class and name.
+    references: RefCell<HashMap<String, u32>>,
     /// The type parameters of the module, by id, with their final bounds.
     type_params: Vec<TypeParamData>,
     /// The declared variance of the type parameters of each class of the module.
@@ -235,6 +239,8 @@ impl<'a> Module<'a> {
             library_interfaces: RefCell::new(HashMap::new()),
             interface_defaults,
             anonymous,
+            synthetic: RefCell::new(Vec::new()),
+            references: RefCell::new(HashMap::new()),
             source_variance,
             function_arities,
             library_variance: RefCell::new(HashMap::new()),
@@ -318,6 +324,41 @@ impl<'a> Module<'a> {
             .get(internal)
             .cloned()
             .unwrap_or_default()
+    }
+
+    /// The next number of a callable reference in a method (`Owner$method$1`, `Owner$method$2`).
+    pub fn next_reference(&self, outer: &str, method: &str) -> u32 {
+        let mut references = self.references.borrow_mut();
+        let count = references.entry(format!("{outer}${method}")).or_insert(0);
+        *count += 1;
+        *count
+    }
+
+    /// The `InnerClasses` entries of the synthetic classes recorded so far, for the class that
+    /// refers to them.
+    pub fn synthetic_entries(&self) -> Vec<kt_asm::tree::InnerClassNode> {
+        self.synthetic
+            .borrow()
+            .iter()
+            .map(|class| kt_asm::tree::InnerClassNode {
+                name: class.name.clone(),
+                outer: None,
+                inner: None,
+                access: kt_asm::opcodes::ACC_STATIC
+                    | kt_asm::opcodes::ACC_FINAL
+                    | kt_asm::opcodes::ACC_SYNTHETIC,
+            })
+            .collect()
+    }
+
+    /// Records a synthetic class that a lowering produced.
+    pub fn add_synthetic(&self, class: kt_asm::tree::ClassNode) {
+        self.synthetic.borrow_mut().push(class);
+    }
+
+    /// The synthetic classes recorded since the last call, in order.
+    pub fn take_synthetic(&self) -> Vec<kt_asm::tree::ClassNode> {
+        std::mem::take(&mut *self.synthetic.borrow_mut())
     }
 
     /// The arity of the function type that a class of the module implements, if it does.

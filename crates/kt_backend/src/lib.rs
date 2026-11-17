@@ -11,6 +11,7 @@ mod lambda;
 mod library;
 mod mangle;
 mod module;
+mod reference;
 mod value;
 
 use kt_front::check::ModuleCheck;
@@ -98,7 +99,7 @@ pub fn compile<'a>(
                 &sealed_subclasses,
             )
             .map_err(|error| format!("{}: {error}", checked.symbol.id.internal_name()))?;
-            referenced_nested(&mut class, &nested);
+            referenced_nested(&mut class, &nested, &shared.synthetic_entries());
             outputs.push(Output {
                 path: format!("{}.class", class.name),
                 bytes: class.to_bytes(),
@@ -110,6 +111,7 @@ pub fn compile<'a>(
                 });
             }
         }
+        push_synthetic(&shared, &mut outputs, &source_file);
         let functions = &check.functions[index];
         let properties = &check.properties[index];
         if functions.is_empty() && properties.is_empty() {
@@ -134,7 +136,7 @@ pub fn compile<'a>(
             module,
             &type_aliases,
         )?;
-        referenced_nested(&mut class, &nested);
+        referenced_nested(&mut class, &nested, &shared.synthetic_entries());
         if let Some(text) = source_map(&shared, index, &facade, &source_file, file.lines) {
             class.source_debug = Some(text.clone());
             class
@@ -153,6 +155,7 @@ pub fn compile<'a>(
             path: format!("{facade}.class"),
             bytes: class.to_bytes(),
         });
+        push_synthetic(&shared, &mut outputs, &source_file);
     }
     let mut parts: Vec<(String, Vec<String>)> = Vec::new();
     for (index, file) in files.iter().enumerate() {
@@ -238,7 +241,11 @@ fn count_suffix(count: u32) -> String {
 
 /// Adds the `InnerClasses` entry of each nested class that the class refers to, in the order of
 /// the first reference, as kotlinc does.
-fn referenced_nested(class: &mut kt_asm::tree::ClassNode, nested: &[kt_asm::tree::InnerClassNode]) {
+fn referenced_nested(
+    class: &mut kt_asm::tree::ClassNode,
+    nested: &[kt_asm::tree::InnerClassNode],
+    synthetic: &[kt_asm::tree::InnerClassNode],
+) {
     use kt_asm::tree::Insn;
     let mut owners = Vec::new();
     for method in &class.methods {
@@ -256,7 +263,11 @@ fn referenced_nested(class: &mut kt_asm::tree::ClassNode, nested: &[kt_asm::tree
         }
     }
     for owner in owners {
-        let Some(entry) = nested.iter().find(|entry| entry.name == owner) else {
+        let Some(entry) = nested
+            .iter()
+            .chain(synthetic)
+            .find(|entry| entry.name == owner)
+        else {
             continue;
         };
         if !class.inner_classes.iter().any(|known| known.name == owner) {
@@ -280,4 +291,16 @@ fn subclasses_in_file(
         })
         .map(|class| class.symbol.id.internal_name())
         .collect()
+}
+
+/// Writes the synthetic classes that the lowering of a file recorded (its callable references),
+/// with the file's source name.
+fn push_synthetic(shared: &module::Module<'_>, outputs: &mut Vec<Output>, source_file: &str) {
+    for mut class in shared.take_synthetic() {
+        class.source_file = Some(source_file.to_owned());
+        outputs.push(Output {
+            path: format!("{}.class", class.name),
+            bytes: class.to_bytes(),
+        });
+    }
 }

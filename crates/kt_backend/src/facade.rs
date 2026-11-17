@@ -1003,6 +1003,7 @@ pub fn lower_function<'a>(
         (None, _) => String::new(),
     };
     code.function_name = symbol.name.clone();
+    code.function_descriptor = descriptor.clone();
     if let Origin::Source { file } = &symbol.origin {
         code.file = *file;
     }
