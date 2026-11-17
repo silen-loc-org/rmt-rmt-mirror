@@ -204,6 +204,9 @@ pub fn class<'a>(
         let getter = crate::code::getter_name(&property.name);
         let private = property.visibility == Visibility::Private;
         property_signatures.push(PropertySignature {
+            declared: property
+                .declaration
+                .map_or(0, |declaration| declaration.line),
             has_field,
             // A written getter is not the default: its flags are that and its visibility.
             getter_flags: if property.declaration.is_some_and(|d| d.getter.is_some()) {
@@ -407,8 +410,17 @@ pub fn class<'a>(
     if object {
         methods.push(object_initializer(&name));
     }
-    if let Some((companion, field)) = companion_field_init.first() {
-        methods.push(companion_initializer(&name, companion, field));
+    if let Some((companion_name, field)) = companion_field_init.first() {
+        match companion {
+            Some(companion_checked) => {
+                let (statics, accessors, initializer) =
+                    companion_statics(checked, companion_checked, facades)?;
+                fields.extend(statics);
+                methods.extend(accessors);
+                methods.push(initializer);
+            }
+            None => methods.push(companion_initializer(&name, companion_name, field)),
+        }
     }
 
     let value_parameters = parameters
@@ -1382,6 +1394,113 @@ fn enum_initializer(
 }
 
 /// The simple name of a class's companion object: `Companion` for an unnamed one.
+/// The statics that a companion's properties need in the outer class, for a companion that has
+/// properties: a `private static final` field for each, typed as the property, an
+/// `access$getX$cp` accessor for each (read by the companion's getters), and the `<clinit>` that
+/// creates the companion, then each property from its initializer, at the initializer's line.
+fn companion_statics<'a>(
+    outer: &CheckedClass<'a>,
+    companion: &CheckedClass<'a>,
+    facades: &Module<'a>,
+) -> Result<(Vec<FieldNode>, Vec<MethodNode>, MethodNode), String> {
+    let name = outer.symbol.id.internal_name();
+    let companion_name = companion.symbol.id.internal_name();
+    let field = companion_simple_name(&outer.symbol)
+        .ok_or_else(|| format!("{name}: a companion is expected"))?;
+    let mut statics = Vec::new();
+    let mut accessors = Vec::new();
+    let mut code = Code::default();
+    let start = code.new_label();
+    code.mark(start);
+    code.insn(Insn::Type(op::NEW, companion_name.clone()));
+    code.op(op::DUP);
+    code.op(op::ACONST_NULL);
+    code.insn(Insn::Method(
+        op::INVOKESPECIAL,
+        companion_name.clone(),
+        "<init>".to_owned(),
+        "(Lkotlin/jvm/internal/DefaultConstructorMarker;)V".to_owned(),
+        false,
+    ));
+    code.insn(Insn::Field(
+        op::PUTSTATIC,
+        name.clone(),
+        field,
+        format!("L{companion_name};"),
+    ));
+    for initialized in &companion.property_initializers {
+        let property = &initialized.symbol;
+        if property.is_var || property.receiver.is_some() || initialized.getter.is_some() {
+            return Err(format!(
+                "companion {companion_name}: only read-only properties with an initializer are lowered yet"
+            ));
+        }
+        let Some(initializer) = &initialized.initializer else {
+            return Err(format!(
+                "companion {companion_name}: a property without an initializer is not lowered yet"
+            ));
+        };
+        let descriptor = code::descriptor(&property.ty)?;
+        let invisible = nullability(&property.ty)
+            .map(annotation)
+            .into_iter()
+            .collect::<Vec<_>>();
+        statics.push(FieldNode {
+            access: op::ACC_PRIVATE | op::ACC_STATIC | op::ACC_FINAL,
+            name: property.name.clone(),
+            descriptor: descriptor.clone(),
+            signature: None,
+            constant: None::<Constant>,
+            visible_annotations: Vec::new(),
+            invisible_annotations: invisible.clone(),
+        });
+        let mut accessor = Code::default();
+        let accessor_start = accessor.new_label();
+        accessor.mark(accessor_start);
+        accessor.line(outer.start_line);
+        accessor.insn(Insn::Field(
+            op::GETSTATIC,
+            name.clone(),
+            property.name.clone(),
+            descriptor.clone(),
+        ));
+        accessor.return_value(&descriptor);
+        let accessor_end = accessor.new_label();
+        accessor.mark(accessor_end);
+        accessors.push(method(
+            op::ACC_PUBLIC | op::ACC_FINAL | op::ACC_STATIC | op::ACC_SYNTHETIC,
+            &format!("access$get{}$cp", capitalize_name(&property.name)),
+            format!("(){descriptor}"),
+            accessor,
+            accessor_end,
+            Vec::new(),
+            Vec::new(),
+        ));
+        code.line(initialized.line);
+        let pushed = code::expression(&mut code, facades, initializer)?;
+        code::checkcast_parameter(&mut code, initializer, &pushed, &property.ty)?;
+        code.insn(Insn::Field(
+            op::PUTSTATIC,
+            name.clone(),
+            property.name.clone(),
+            descriptor,
+        ));
+    }
+    code.op(op::RETURN);
+    let end = code.new_label();
+    code.mark(end);
+    let initializer = method(
+        op::ACC_STATIC,
+        "<clinit>",
+        "()V".to_owned(),
+        code,
+        end,
+        Vec::new(),
+        Vec::new(),
+    );
+    Ok((statics, accessors, initializer))
+}
+
 fn companion_simple_name<'a>(symbol: &kt_front::symbols::ClassSymbol<'a>) -> Option<String> {
     symbol.companion.as_ref().map(|companion| {
         companion
@@ -1549,7 +1668,7 @@ fn companion_class<'a>(
             && property
                 .declaration
                 .is_none_or(|declaration| declaration.getter.is_none())
-            && matches!(&property.ty, Type::Class { id, nullable: false, .. } if crate::code::value_class_underlying(id).is_some())
+            && !matches!(&property.ty, Type::Param { .. })
     });
     if symbol.visibility != Visibility::Public
         || symbol.modality != Modality::Final
@@ -1618,15 +1737,22 @@ fn companion_class<'a>(
             format!("(){descriptor}"),
             code,
             end,
-            vec![annotation(NOT_NULL)],
+            nullability(&property.ty)
+                .map(annotation)
+                .into_iter()
+                .collect(),
             Vec::new(),
         ));
         property_signatures.push(PropertySignature {
+            declared: property
+                .declaration
+                .map_or(0, |declaration| declaration.line),
             has_field: true,
             getter_flags: 0,
             arguments: Vec::new(),
             type_parameter: None,
-            field_descriptor: Some(descriptor.clone()),
+            // The field's descriptor is written when the value class erases to another type.
+            field_descriptor: crate::mangle::is_value(&property.ty).then(|| descriptor.clone()),
             flags: 0,
             name: property.name.clone(),
             class_name: code::metadata_class(&property.ty)?,

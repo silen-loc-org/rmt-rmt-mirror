@@ -597,6 +597,7 @@ pub fn value_class<'a>(
         flags: DEFAULT_FLAGS,
     };
     let property_signature = PropertySignature {
+        declared: 0,
         has_field: true,
         getter_flags: 0,
         arguments: Vec::new(),
@@ -700,6 +701,7 @@ fn mangled_function(
     jvm_descriptor: String,
 ) -> FunctionSignature {
     FunctionSignature {
+        declared: u32::MAX,
         jvm_descriptor: Some(jvm_descriptor),
         jvm_name: Some(jvm_name.to_owned()),
         flags: DEFAULT_FLAGS + SYNTHESIZED_MEMBER + OPEN_MODALITY + RETURN_VALUE_STATUS + flags,

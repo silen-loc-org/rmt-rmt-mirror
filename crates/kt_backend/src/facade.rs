@@ -1208,6 +1208,7 @@ pub fn lower_function<'a>(
         },
     };
     let signature = FunctionSignature {
+        declared: symbol.declaration.map_or(0, |declaration| declaration.line),
         receiver: symbol
             .receiver
             .as_ref()

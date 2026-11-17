@@ -206,6 +206,9 @@ pub struct FunctionSignature {
     /// The JVM descriptor of a generic function, which the metadata states because it cannot be
     /// derived from the types.
     pub jvm_descriptor: Option<String>,
+    /// The source line of the function's declaration, which orders its strings among the members'
+    /// (0 for a member that is not declared in the source, which comes first).
+    pub declared: u32,
     /// The JVM name of the function when it is not the function's own, such as `equals-impl` for
     /// the `equals` of a value class; the metadata then writes the name with the descriptor.
     pub jvm_name: Option<String>,
@@ -486,6 +489,7 @@ mod tests {
 
     fn unit_function(name: &str) -> FunctionSignature {
         FunctionSignature {
+            declared: 0,
             jvm_name: None,
             receiver: None,
             name: name.to_owned(),

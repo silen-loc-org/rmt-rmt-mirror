@@ -98,6 +98,9 @@ pub struct ConstructorSignature {
 /// A property with a backing field and a getter, as the metadata describes it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PropertySignature {
+    /// The source line of the property's declaration, which orders its strings among the members
+    /// (0 for a constructor property, which comes first).
+    pub declared: u32,
     /// Whether the property has a backing field, which its JVM signature names.
     pub has_field: bool,
     /// The getter's flags when the getter is written (not the default), such as `70` for a public
@@ -127,6 +130,98 @@ pub struct PropertySignature {
 /// Strings are numbered in the order kotlinc requests them: the constructor, then the properties,
 /// then the functions, then the companion object's name. The messages themselves are written in
 /// field-number order.
+/// The `Property` message of a property, numbering its strings.
+fn property_message(strings: &mut StringTable, property: &PropertySignature) -> Message {
+    let mut message = Message::new();
+    message.int32(FIELD_PROPERTY_NAME, strings.string_index(&property.name));
+    let return_type = match &property.type_parameter {
+        Some(reference) => {
+            let mut ty = Message::new();
+            if property.nullable {
+                ty.int32(FIELD_TYPE_NULLABLE, 1);
+            }
+            type_parameter_message(&mut ty, strings, reference);
+            ty
+        }
+        None => {
+            let mut ty = Message::new();
+            if property.nullable {
+                ty.int32(FIELD_TYPE_NULLABLE, 1);
+            }
+            for argument in &property.arguments {
+                let type_argument = type_argument_message(strings, argument);
+                ty.message(FIELD_TYPE_ARGUMENT, type_argument);
+            }
+            ty.int32(
+                FIELD_TYPE_CLASS_NAME,
+                strings.class_name_index(&property.class_name),
+            );
+            ty
+        }
+    };
+    message.message(FIELD_PROPERTY_RETURN_TYPE, return_type);
+    if property.getter_flags != 0 {
+        message.int32(FIELD_PROPERTY_GETTER_FLAGS, property.getter_flags);
+    }
+    if property.flags != 0 {
+        message.int32(FIELD_PROPERTY_FLAGS, property.flags);
+    }
+    // The getter's names are numbered before the field's, as kotlinc numbers them.
+    // A private property has no getter, which its metadata does not name.
+    let getter = (!property.getter_name.is_empty())
+        .then(|| method_signature(strings, &property.getter_name, &property.getter_descriptor));
+    // The field's name is the property's, which kotlinc leaves out.
+    let field = match &property.field_descriptor {
+        Some(descriptor) => {
+            let mut field = Message::new();
+            field.int32(
+                FIELD_METHOD_SIGNATURE_DESC,
+                strings.string_index(descriptor),
+            );
+            field
+        }
+        None => Message::new(),
+    };
+    let mut jvm = Message::new();
+    if property.has_field {
+        jvm.message(FIELD_PROPERTY_SIGNATURE_FIELD, field);
+    }
+    if let Some(getter) = getter {
+        jvm.message(FIELD_PROPERTY_SIGNATURE_GETTER, getter);
+    }
+    message.message(FIELD_PROPERTY_SIGNATURE, jvm);
+    message
+}
+
+/// The `Function` message of a function, numbering its strings.
+fn function_message(strings: &mut StringTable, function: &FunctionSignature) -> Message {
+    let mut message = Message::new();
+    message.int32(FIELD_FUNCTION_NAME, strings.string_index(&function.name));
+    message.message(
+        FIELD_FUNCTION_RETURN_TYPE,
+        return_type_message(strings, function),
+    );
+    for parameter in &function.parameters {
+        let value = value_parameter(strings, parameter);
+        message.message(FIELD_FUNCTION_VALUE_PARAMETER, value);
+    }
+    if function.flags != DEFAULT_FLAGS {
+        message.int32(FIELD_FUNCTION_FLAGS, function.flags);
+    }
+    if let Some(descriptor) = &function.jvm_descriptor {
+        let mut signature = Message::new();
+        if let Some(name) = &function.jvm_name {
+            signature.int32(FIELD_METHOD_SIGNATURE_NAME, strings.string_index(name));
+        }
+        signature.int32(
+            FIELD_METHOD_SIGNATURE_DESC,
+            strings.string_index(descriptor),
+        );
+        message.message(FIELD_FUNCTION_JVM_SIGNATURE, signature);
+    }
+    message
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn encode_class(
     internal_name: &str,
@@ -207,101 +302,28 @@ pub fn encode_class(
         message
     });
 
+    // The strings of the members are numbered in the order of their declarations, as kotlinc numbers
+    // them: a property and a function are ordered by their lines, and a property comes first on a tie.
+    let mut members: Vec<(u32, u8, usize)> = properties
+        .iter()
+        .enumerate()
+        .map(|(index, property)| (property.declared, 0, index))
+        .chain(
+            functions
+                .iter()
+                .enumerate()
+                .map(|(index, function)| (function.declared, 1, index)),
+        )
+        .collect();
+    members.sort_by_key(|(declared, kind, _)| (*declared, *kind));
     let mut property_messages = Vec::with_capacity(properties.len());
-    for property in properties {
-        let mut message = Message::new();
-        message.int32(FIELD_PROPERTY_NAME, strings.string_index(&property.name));
-        let return_type = match &property.type_parameter {
-            Some(reference) => {
-                let mut ty = Message::new();
-                if property.nullable {
-                    ty.int32(FIELD_TYPE_NULLABLE, 1);
-                }
-                type_parameter_message(&mut ty, &mut strings, reference);
-                ty
-            }
-            None => {
-                let mut ty = Message::new();
-                if property.nullable {
-                    ty.int32(FIELD_TYPE_NULLABLE, 1);
-                }
-                for argument in &property.arguments {
-                    let type_argument = type_argument_message(&mut strings, argument);
-                    ty.message(FIELD_TYPE_ARGUMENT, type_argument);
-                }
-                ty.int32(
-                    FIELD_TYPE_CLASS_NAME,
-                    strings.class_name_index(&property.class_name),
-                );
-                ty
-            }
-        };
-        message.message(FIELD_PROPERTY_RETURN_TYPE, return_type);
-        if property.getter_flags != 0 {
-            message.int32(FIELD_PROPERTY_GETTER_FLAGS, property.getter_flags);
-        }
-        if property.flags != 0 {
-            message.int32(FIELD_PROPERTY_FLAGS, property.flags);
-        }
-        // The getter's names are numbered before the field's, as kotlinc numbers them.
-        // A private property has no getter, which its metadata does not name.
-        let getter = (!property.getter_name.is_empty()).then(|| {
-            method_signature(
-                &mut strings,
-                &property.getter_name,
-                &property.getter_descriptor,
-            )
-        });
-        // The field's name is the property's, which kotlinc leaves out.
-        let field = match &property.field_descriptor {
-            Some(descriptor) => {
-                let mut field = Message::new();
-                field.int32(
-                    FIELD_METHOD_SIGNATURE_DESC,
-                    strings.string_index(descriptor),
-                );
-                field
-            }
-            None => Message::new(),
-        };
-        let mut jvm = Message::new();
-        if property.has_field {
-            jvm.message(FIELD_PROPERTY_SIGNATURE_FIELD, field);
-        }
-        if let Some(getter) = getter {
-            jvm.message(FIELD_PROPERTY_SIGNATURE_GETTER, getter);
-        }
-        message.message(FIELD_PROPERTY_SIGNATURE, jvm);
-        property_messages.push(message);
-    }
-
     let mut function_messages = Vec::with_capacity(functions.len());
-    for function in functions {
-        let mut message = Message::new();
-        message.int32(FIELD_FUNCTION_NAME, strings.string_index(&function.name));
-        message.message(
-            FIELD_FUNCTION_RETURN_TYPE,
-            return_type_message(&mut strings, function),
-        );
-        for parameter in &function.parameters {
-            let value = value_parameter(&mut strings, parameter);
-            message.message(FIELD_FUNCTION_VALUE_PARAMETER, value);
+    for (_, kind, index) in members {
+        if kind == 0 {
+            property_messages.push(property_message(&mut strings, &properties[index]));
+        } else {
+            function_messages.push(function_message(&mut strings, &functions[index]));
         }
-        if function.flags != DEFAULT_FLAGS {
-            message.int32(FIELD_FUNCTION_FLAGS, function.flags);
-        }
-        if let Some(descriptor) = &function.jvm_descriptor {
-            let mut signature = Message::new();
-            if let Some(name) = &function.jvm_name {
-                signature.int32(FIELD_METHOD_SIGNATURE_NAME, strings.string_index(name));
-            }
-            signature.int32(
-                FIELD_METHOD_SIGNATURE_DESC,
-                strings.string_index(descriptor),
-            );
-            message.message(FIELD_FUNCTION_JVM_SIGNATURE, signature);
-        }
-        function_messages.push(message);
     }
 
     if let Some(message) = constructor_message {

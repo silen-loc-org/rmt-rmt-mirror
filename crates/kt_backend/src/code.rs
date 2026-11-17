@@ -998,7 +998,9 @@ fn expression_value<'a>(
             ));
             Ok("Z".to_owned())
         }
-        Expr::Comparison { .. } | Expr::Equality { .. } => condition_value(code, facades, expr),
+        Expr::Comparison { .. } | Expr::Equality { .. } | Expr::And { .. } | Expr::Or { .. } => {
+            condition_value(code, facades, expr)
+        }
         Expr::Call {
             function,
             dispatch: None,

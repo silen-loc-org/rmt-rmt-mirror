@@ -721,6 +721,7 @@ fn function(
     flags: i32,
 ) -> Result<FunctionSignature, String> {
     Ok(FunctionSignature {
+        declared: u32::MAX,
         jvm_name: None,
         receiver: None,
         return_nullable: code::is_marked_nullable(return_type),
@@ -736,6 +737,7 @@ pub(crate) fn function_named(
     flags: i32,
 ) -> FunctionSignature {
     FunctionSignature {
+        declared: u32::MAX,
         jvm_name: None,
         receiver: None,
         return_alias: None,
