@@ -1025,7 +1025,7 @@ pub fn expand<'a>(
             && descriptors[index].starts_with('L')
             && let Some((local_slot, local_descriptor)) = code.slots.get(id).cloned()
             && local_descriptor.starts_with('L')
-            && !code.is_parameter(local_slot)
+            && first_load(&library.code) == Some(slot_of[index])
         {
             aliases.insert(slot_of[index], local_slot);
         }

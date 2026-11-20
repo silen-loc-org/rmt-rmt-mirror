@@ -31,6 +31,8 @@ const NOT_NULL: &str = "Lorg/jetbrains/annotations/NotNull;";
 const LAZY: &str = "Lkotlin/Lazy;";
 
 /// The id of the primary constructor's parameter at `index`: the checker declares them first.
+const MARKER_DESCRIPTOR: &str = "Lkotlin/jvm/internal/DefaultConstructorMarker;";
+
 fn index_id(index: usize) -> u32 {
     u32::try_from(index).expect("a constructor has fewer parameters than u32::MAX")
 }
@@ -51,7 +53,7 @@ pub fn class<'a>(
         type_params: class_scope.clone(),
         ..Fields::default()
     };
-    let class_names = metadata_type_parameters(symbol);
+    let class_names = metadata_type_parameters(symbol, facades, &class_scope)?;
     let delegated = symbol.properties.iter().any(|property| {
         property
             .declaration
@@ -324,6 +326,7 @@ pub fn class<'a>(
         &constructor_descriptor,
         constructor_properties.as_slice(),
         checked.super_call.as_ref(),
+        &checked.super_locals,
         &checked.property_initializers,
         facades,
         private_constructor,
@@ -785,6 +788,7 @@ fn constructor_method<'a>(
     descriptor: &str,
     properties: &[std::rc::Rc<kt_front::symbols::PropertySymbol<'a>>],
     super_call: Option<&Expr<'a>>,
+    super_locals: &[kt_front::fir::Local],
     initializers: &[kt_front::check::CheckedProperty<'a>],
     facades: &Module<'a>,
     private: bool,
@@ -851,10 +855,12 @@ fn constructor_method<'a>(
         Some(Expr::New {
             constructor, args, ..
         }) => {
-            let mask = code::arguments(&mut code, facades, constructor, args)?;
-            if mask != 0 {
-                return Err("default arguments of a superclass are not lowered yet".to_owned());
-            }
+            // A lambda among the arguments of the superclass call is named after the constructor.
+            code.set_names(super_locals);
+            let function = std::mem::replace(&mut code.function_name, "_init_".to_owned());
+            let mask = code::arguments(&mut code, facades, constructor, args);
+            code.function_name = function;
+            let mask = mask?;
             let owner = match &constructor.owner {
                 Owner::Class(class) => class.internal_name(),
                 _ => return Err("a superclass constructor of a class is expected".to_owned()),
@@ -864,13 +870,29 @@ fn constructor_method<'a>(
                 .rfind(')')
                 .expect("a descriptor has a closing parenthesis")
                 + 1];
-            code.insn(Insn::Method(
-                op::INVOKESPECIAL,
-                owner,
-                "<init>".to_owned(),
-                format!("{parameters}V"),
-                false,
-            ));
+            if mask != 0 {
+                // The superclass's synthetic constructor takes the mask and a `null` marker.
+                code.push_int(mask as i32);
+                code.op(op::ACONST_NULL);
+                code.insn(Insn::Method(
+                    op::INVOKESPECIAL,
+                    owner,
+                    "<init>".to_owned(),
+                    format!(
+                        "{}I{MARKER_DESCRIPTOR})V",
+                        &parameters[..parameters.len() - 1]
+                    ),
+                    false,
+                ));
+            } else {
+                code.insn(Insn::Method(
+                    op::INVOKESPECIAL,
+                    owner,
+                    "<init>".to_owned(),
+                    format!("{parameters}V"),
+                    false,
+                ));
+            }
         }
         _ => code.insn(Insn::Method(
             op::INVOKESPECIAL,
@@ -1439,7 +1461,7 @@ fn interface_class<'a>(
         module,
         INTERFACE_JVM_FLAGS,
         false,
-        &metadata_type_parameters(symbol),
+        &metadata_type_parameters(symbol, facades, &class_scope)?,
         None,
         &[],
     );
@@ -2349,6 +2371,7 @@ fn companion_class<'a>(
             &[],
             None,
             &[],
+            &[],
             facades,
             true,
         )?
@@ -2874,12 +2897,6 @@ fn generic_needed(ty: &Type, scope: &[(kt_front::types::TypeParamId, String)]) -
 fn class_type_scope(
     symbol: &kt_front::symbols::ClassSymbol<'_>,
 ) -> Result<Vec<(kt_front::types::TypeParamId, String)>, String> {
-    if symbol.type_params_bounded {
-        return Err(format!(
-            "class {}: bounded type parameters are not lowered yet",
-            symbol.id.internal_name()
-        ));
-    }
     Ok(symbol
         .type_params
         .iter()
@@ -2890,17 +2907,23 @@ fn class_type_scope(
 
 /// The type parameters of a class as the metadata writes them: the name and the `Variance` (`in` is
 /// 0, `out` is 1, invariant is 2).
-fn metadata_type_parameters(symbol: &kt_front::symbols::ClassSymbol<'_>) -> Vec<(String, i32)> {
+fn metadata_type_parameters(
+    symbol: &kt_front::symbols::ClassSymbol<'_>,
+    facades: &Module<'_>,
+    scope: &[(kt_front::types::TypeParamId, String)],
+) -> Result<Vec<(String, i32, Vec<kt_metadata::TypeSignature>)>, String> {
     symbol
         .type_param_names
         .iter()
-        .map(|(name, variance)| {
+        .zip(&symbol.type_params)
+        .map(|((name, variance), id)| {
             let variance = match variance {
                 Variance::In => 0,
                 Variance::Out => 1,
                 Variance::Invariant => 2,
             };
-            (name.clone(), variance)
+            let bounds = crate::facade::metadata_bounds(&facades.type_param_bounds(*id), scope)?;
+            Ok((name.clone(), variance, bounds))
         })
         .collect()
 }
@@ -2918,8 +2941,13 @@ fn class_signature(
         return Ok(base);
     }
     let mut text = String::from("<");
-    for (_, name) in scope {
-        text.push_str(&format!("{name}:Ljava/lang/Object;"));
+    for (id, name) in scope {
+        text.push_str(&crate::facade::type_parameter_signature(
+            name,
+            &facades.type_param_bounds(*id),
+            scope,
+            facades,
+        )?);
     }
     text.push('>');
     match base {
@@ -2941,13 +2969,24 @@ fn supertype_signature(
             |ty| matches!(ty, Type::Class { id, .. } if facades.is_interface(&id.internal_name())),
         )
         .collect();
-    if !interfaces
-        .iter()
-        .any(|ty| matches!(ty, Type::Class { args, .. } if !args.is_empty()))
+    // A generic superclass (`Factory<String>`) is written in the signature as well.
+    let generic_superclass = supertypes.iter().find(|ty| {
+        matches!(ty, Type::Class { id, args, .. }
+            if !facades.is_interface(&id.internal_name())
+                && id.internal_name() != "kotlin/Any"
+                && !args.is_empty())
+    });
+    if generic_superclass.is_none()
+        && !interfaces
+            .iter()
+            .any(|ty| matches!(ty, Type::Class { args, .. } if !args.is_empty()))
     {
         return Ok(None);
     }
-    let mut text = format!("L{superclass};");
+    let mut text = match generic_superclass {
+        Some(ty) => code::supertype_generic(ty, scope)?,
+        None => format!("L{superclass};"),
+    };
     for ty in interfaces {
         text.push_str(&code::supertype_generic(ty, scope)?);
     }

@@ -123,6 +123,8 @@ pub struct CheckedClass<'a> {
     /// The superclass constructor call with the checked arguments, an `Expr::New` whose arguments
     /// may name the primary constructor's parameters (ids `0..n`, in declaration order).
     pub super_call: Option<Expr<'a>>,
+    /// The table of the locals that the superclass call's arguments declare, by id.
+    pub super_locals: Vec<Local>,
     pub functions: Vec<CheckedFunction<'a>>,
     /// The body properties of the class, in declaration order, with their initializers.
     pub property_initializers: Vec<CheckedProperty<'a>>,
@@ -573,6 +575,7 @@ impl<'s, 'a> Checker<'s, 'a> {
         self.tower.extend(elements);
         let mut super_call = None;
         let mut constructor_defaults = Vec::new();
+        let mut super_locals = Vec::new();
         self.with_constructor_parameters(&class, declaration, false, |checker| {
             if let (Some(primary), Some(constructor)) =
                 (&declaration.primary_constructor, class.constructors.first())
@@ -587,6 +590,8 @@ impl<'s, 'a> Checker<'s, 'a> {
             for (supertype, ty) in declaration.supertypes.iter().zip(&class.supertypes) {
                 if let Some(arguments) = &supertype.arguments {
                     super_call = checker.check_super_call(ty, arguments, supertype.line)?;
+                    // The table of the locals that the arguments declare (a lambda's `it`).
+                    super_locals = checker.locals.clone();
                 }
                 if let Some(delegate) = &supertype.delegate {
                     checker.expr(delegate, Some(ty))?;
@@ -733,6 +738,7 @@ impl<'s, 'a> Checker<'s, 'a> {
                 .map_or(declaration.line, |annotation| annotation.line),
             enclosing: None,
             super_call,
+            super_locals,
             functions: checked_functions,
             captures: Vec::new(),
             constructor_defaults,
@@ -1015,6 +1021,7 @@ impl<'s, 'a> Checker<'s, 'a> {
             start_line: line,
             enclosing: self.enclosing.clone(),
             super_call: None,
+            super_locals: Vec::new(),
             functions: checked_functions,
             captures: captures.clone(),
             constructor_defaults: Vec::new(),

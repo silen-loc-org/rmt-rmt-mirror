@@ -1,8 +1,9 @@
 use crate::bit_encoding::encode_bytes;
 use crate::package::{
     DECLARES_DEFAULT_VALUE, DEFAULT_FLAGS, FIELD_TYPE_ARGUMENT, FIELD_TYPE_PARAMETER_ID,
-    FIELD_TYPE_PARAMETER_NAME, FunctionSignature, TypeArgRef, ValueParameter, return_type_message,
-    type_argument_message, type_parameter_message, value_type_message,
+    FIELD_TYPE_PARAMETER_NAME, FIELD_TYPE_PARAMETER_UPPER_BOUND, FunctionSignature, TypeArgRef,
+    TypeSignature, ValueParameter, bound_message, return_type_message, type_argument_message,
+    type_parameter_message, value_type_message,
 };
 use crate::proto::Message;
 use crate::string_table::StringTable;
@@ -265,7 +266,7 @@ pub fn encode_class(
     module_name: Option<&str>,
     jvm_class_flags: i32,
     local: bool,
-    type_parameters: &[(String, i32)],
+    type_parameters: &[(String, i32, Vec<TypeSignature>)],
     value_property: Option<&str>,
     annotations: &[String],
 ) -> (Vec<String>, Vec<String>) {
@@ -281,13 +282,17 @@ pub fn encode_class(
         strings.nested_class_index(internal_name)
     };
     class.int32(FIELD_CLASS_FQ_NAME, fq_name);
-    for (id, (name, variance)) in type_parameters.iter().enumerate() {
+    for (id, (name, variance, bounds)) in type_parameters.iter().enumerate() {
         let mut parameter = Message::new();
         parameter.int32(FIELD_TYPE_PARAMETER_ID, id as i32);
         parameter.int32(FIELD_TYPE_PARAMETER_NAME, strings.string_index(name));
         // The variance is written unless it is invariant, which is the default (`2`).
         if *variance != VARIANCE_INVARIANT {
             parameter.int32(FIELD_TYPE_PARAMETER_VARIANCE, *variance);
+        }
+        for bound in bounds {
+            let ty = bound_message(&mut strings, bound);
+            parameter.message(FIELD_TYPE_PARAMETER_UPPER_BOUND, ty);
         }
         class.message(FIELD_CLASS_TYPE_PARAMETER, parameter);
     }

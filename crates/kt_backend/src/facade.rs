@@ -928,7 +928,7 @@ fn is_any_bound(bound: &kt_front::types::Type) -> bool {
 
 /// A type parameter in a `Signature`: `T:Ljava/lang/Object;` without a bound, `T:LC;` for a class
 /// bound and `T::LI;` for an interface bound (kotlinc's two colons).
-fn type_parameter_signature(
+pub(crate) fn type_parameter_signature(
     name: &str,
     bounds: &[kt_front::types::Type],
     scope: &[(kt_front::types::TypeParamId, String)],
@@ -950,7 +950,7 @@ fn type_parameter_signature(
 }
 
 /// The upper bounds of a type parameter as the metadata writes them, without `Any`.
-fn metadata_bounds(
+pub(crate) fn metadata_bounds(
     bounds: &[kt_front::types::Type],
     scope: &[(kt_front::types::TypeParamId, String)],
 ) -> Result<Vec<kt_metadata::TypeSignature>, String> {

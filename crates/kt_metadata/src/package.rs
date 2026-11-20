@@ -54,7 +54,7 @@ const FIELD_FUNCTION_TYPE_PARAMETER: u32 = 4;
 const FIELD_FUNCTION_JVM_SIGNATURE: u32 = 100;
 pub(crate) const FIELD_TYPE_PARAMETER_ID: u32 = 1;
 pub(crate) const FIELD_TYPE_PARAMETER_NAME: u32 = 2;
-const FIELD_TYPE_PARAMETER_UPPER_BOUND: u32 = 5;
+pub(crate) const FIELD_TYPE_PARAMETER_UPPER_BOUND: u32 = 5;
 /// The name of the type parameter a `Type` refers to.
 pub(crate) const FIELD_TYPE_PARAMETER_NAME_REFERENCE: u32 = 9;
 /// The `Type` field of a type parameter of the class (its index), as opposed to a parameter of the

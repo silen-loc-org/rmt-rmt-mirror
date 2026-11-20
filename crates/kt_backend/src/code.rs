@@ -304,13 +304,6 @@ impl<'a> Code<'a> {
         self.slots.insert(id, (slot, descriptor.to_owned()));
     }
 
-    /// Whether a slot holds a parameter of the method.
-    pub fn is_parameter(&self, slot: u16) -> bool {
-        self.parameters
-            .iter()
-            .any(|node| node.index == i32::from(slot))
-    }
-
     /// The slot that the next local or temporary gets.
     pub fn next_slot(&self) -> u16 {
         self.next_slot
