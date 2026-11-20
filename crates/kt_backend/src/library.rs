@@ -549,7 +549,7 @@ fn first_load(code: &CodeNode) -> Option<u32> {
             continue;
         }
         if let Insn::Var(opcode, slot) = &insns[index]
-            && *opcode == op::ALOAD
+            && (op::ILOAD..=op::ALOAD).contains(opcode)
         {
             return Some(*slot as u32);
         }
@@ -1011,11 +1011,12 @@ pub fn expand<'a>(
     for (index, parameter) in passed.iter().enumerate() {
         if let Passed::Value(Expr::GetLocal { id, .. }) = parameter
             && !stored.contains(&slot_of[index])
-            && loads.get(&slot_of[index]) == Some(&1)
+            && loads.contains_key(&slot_of[index])
             && matches!(types[index], Type::Class { .. })
-            && descriptors[index].starts_with('L')
             && let Some((local_slot, local_descriptor)) = code.slots.get(id).cloned()
-            && local_descriptor.starts_with('L')
+            && (local_descriptor.starts_with('L')
+                || crate::code::is_value_class_type(&types[index]))
+            && local_descriptor == descriptors[index]
             && first_load(&library.code) == Some(slot_of[index])
         {
             aliases.insert(slot_of[index], local_slot);

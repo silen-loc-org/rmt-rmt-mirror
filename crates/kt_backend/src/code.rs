@@ -785,6 +785,7 @@ pub fn expression<'a>(
         function,
         ..
     } = expr
+        && !function.flags.inline
         && [dispatch, extension]
             .into_iter()
             .flatten()
