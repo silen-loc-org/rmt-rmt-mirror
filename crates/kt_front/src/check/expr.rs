@@ -1941,6 +1941,12 @@ impl<'s, 'a> Checker<'s, 'a> {
         for entry in entries {
             let mut conditions = Vec::new();
             let mut on_true = HashMap::new();
+            // The conditions see what the failed branches before them ruled out.
+            let mut before: HashMap<FlowKey, Type> = HashMap::new();
+            for falses in &accumulated_false {
+                before.extend(falses.clone());
+            }
+            self.flow.push(before);
             for condition in &entry.conditions {
                 let checked = match (condition, &subject_checked) {
                     (ast::WhenCondition::Expression(value), Some((id, _, _))) => {
@@ -2017,6 +2023,7 @@ impl<'s, 'a> Checker<'s, 'a> {
                 }
                 conditions.push(checked);
             }
+            self.flow.pop();
             if entry.conditions.is_empty() {
                 has_else = true;
             }

@@ -207,3 +207,21 @@ pub struct ClassSymbol<'a> {
     /// The internal name of the class file, such as `java/util/Map$Entry`.
     pub jvm_name: String,
 }
+
+thread_local! {
+    /// The underlying type of each value class read from a library, by internal name.
+    static LIBRARY_VALUE_CLASSES: std::cell::RefCell<std::collections::HashMap<String, Type>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
+/// Records the underlying type of a value class read from a library (`Duration` is `Long`).
+pub fn set_library_value_class(internal: &str, underlying: Type) {
+    LIBRARY_VALUE_CLASSES.with(|table| {
+        table.borrow_mut().insert(internal.to_owned(), underlying);
+    });
+}
+
+/// The underlying type of a value class read from a library, by internal name.
+pub fn library_value_class(internal: &str) -> Option<Type> {
+    LIBRARY_VALUE_CLASSES.with(|table| table.borrow().get(internal).cloned())
+}

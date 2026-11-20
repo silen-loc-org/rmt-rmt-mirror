@@ -588,11 +588,12 @@ pub fn set_value_classes(classes: HashMap<String, String>) {
 /// The JVM name of a function: its name, with the mangling suffix when a parameter is a value class
 /// (`show-75PUH38`, see `mangle`).
 pub fn method_name(function: &FunctionSymbol<'_>) -> String {
-    // A function of a library may have another JVM name, from `@JvmName` in its metadata.
-    let name = function
-        .jvm_name
-        .clone()
-        .unwrap_or_else(|| function.name.clone());
+    // A function of a library may have its JVM name in its metadata, which is final (a mangled
+    // name carries its suffix already).
+    if let Some(name) = &function.jvm_name {
+        return name.clone();
+    }
+    let name = function.name.clone();
     match crate::mangle::suffix(
         function
             .receiver
@@ -607,7 +608,12 @@ pub fn method_name(function: &FunctionSymbol<'_>) -> String {
 
 /// The underlying descriptor of a value class of the module, if the class is one.
 pub fn value_class_underlying(id: &ClassId) -> Option<String> {
-    VALUE_CLASSES.with(|table| table.borrow().get(&id.internal_name()).cloned())
+    VALUE_CLASSES
+        .with(|table| table.borrow().get(&id.internal_name()).cloned())
+        .or_else(|| {
+            kt_front::symbols::library_value_class(&id.internal_name())
+                .and_then(|ty| descriptor(&ty).ok())
+        })
 }
 
 /// Whether a type is a non-null value class of the module: its values are the underlying value.
@@ -762,6 +768,17 @@ pub fn expression<'a>(
     facades: &Module<'a>,
     expr: &Expr<'a>,
 ) -> Result<String, String> {
+    if let Expr::Call {
+        dispatch: Some(receiver),
+        function,
+        args,
+        ..
+    } = expr
+        && is_value_class_type(&receiver.ty())
+        && matches!((&function.owner, receiver.ty()), (Owner::Class(class), Type::Class { id, .. }) if class == &id)
+    {
+        return call_value_member(code, facades, receiver, function, args);
+    }
     if let Expr::Call {
         dispatch,
         extension,
@@ -960,9 +977,12 @@ fn expression_value<'a>(
                 return call_static_member(code, facades, function, args);
             }
             Err(format!(
-                "unsupported call of `{}` at line {}",
+                "unsupported call of `{}` at line {} {:?} {:?} {}",
                 function.name,
-                expr.line()
+                expr.line(),
+                function.origin,
+                function.owner,
+                dispatch.is_some()
             ))
         }
         Expr::Template { parts, .. } => {
@@ -2070,7 +2090,27 @@ pub fn arguments<'a>(
             } => &**operand,
             other => other,
         };
-        let pushed = expression(code, facades, value)?;
+        let mut pushed = expression(code, facades, value)?;
+        // A value class passed as its underlying value (a boxed one is unboxed first).
+        if let Some(parameter) = function.params.get(index)
+            && let Type::Class {
+                id,
+                nullable: false,
+                ..
+            } = &parameter.ty
+            && let Some(underlying) = value_class_underlying(id)
+            && pushed == format!("L{};", id.internal_name())
+            && descriptor(&parameter.ty)? == underlying
+        {
+            code.insn(Insn::Method(
+                op::INVOKEVIRTUAL,
+                id.internal_name(),
+                "unbox-impl".to_owned(),
+                format!("(){underlying}"),
+                false,
+            ));
+            pushed = underlying;
+        }
         if let Some(parameter) = function.params.get(index)
             && let Some(name) = platform_java_field(value)
             && pushed.starts_with('L')
@@ -2095,7 +2135,7 @@ pub fn arguments<'a>(
                 && (matches!(parameter.ty, Type::Param { .. })
                     || descriptor(&parameter.ty)?.starts_with('L'))
             {
-                crate::lambda::box_value(code, &pushed);
+                box_for(code, &pushed, &parameter.ty);
                 continue;
             }
             checkcast_parameter(code, value, &pushed, &parameter.ty)?;
@@ -2669,6 +2709,56 @@ fn call_member_extension<'a>(
 
 /// A `@JvmStatic` member called as a static method of its class, with the mask and marker of its
 /// `$default` method when a parameter is left to its default.
+/// A member of a value class called on its value: the member is a static method of the class, named
+/// after the function, which takes the underlying value of the receiver, then the parameters, as
+/// kotlinc calls it (`Duration.compareTo-LRDsOJo(JJ)I`).
+fn call_value_member<'a>(
+    code: &mut Code<'a>,
+    facades: &Module<'a>,
+    receiver: &Expr<'a>,
+    function: &FunctionSymbol<'a>,
+    args: &[Argument<'a>],
+) -> Result<String, String> {
+    let Owner::Class(class) = &function.owner else {
+        return Err(format!(
+            "{}: a member of a class is expected",
+            function.name
+        ));
+    };
+    let class_name = class.internal_name();
+    let underlying = value_class_underlying(class).ok_or_else(|| {
+        format!(
+            "{}: the underlying type of the value class is unknown",
+            function.name
+        )
+    })?;
+    let pushed = expression(code, facades, receiver)?;
+    if pushed.starts_with('L') {
+        code.insn(Insn::Method(
+            op::INVOKEVIRTUAL,
+            class_name.clone(),
+            "unbox-impl".to_owned(),
+            format!("(){underlying}"),
+            false,
+        ));
+    }
+    let mask = arguments(code, facades, function, args)?;
+    no_defaults(mask, &function.name)?;
+    let mut parameters = String::new();
+    for parameter in &function.params {
+        parameters.push_str(&parameter_descriptor(parameter)?);
+    }
+    let returned = descriptor(&function.return_type)?;
+    code.insn(Insn::Method(
+        op::INVOKESTATIC,
+        class_name,
+        method_name(function),
+        format!("({underlying}{parameters}){returned}"),
+        false,
+    ));
+    Ok(returned)
+}
+
 fn call_static_member<'a>(
     code: &mut Code<'a>,
     facades: &Module<'a>,
@@ -3795,6 +3885,56 @@ fn if_statement<'a>(
     Ok(())
 }
 
+/// Whether a comparison's operands are not primitives, so that it is the `compareTo` call of the
+/// left operand (`Duration`'s `compareTo`, a `String`'s) rather than an `int` comparison.
+fn is_object_comparison(left: &Expr<'_>, compare_to: &Option<Rc<FunctionSymbol<'_>>>) -> bool {
+    compare_to.is_some()
+        && (is_value_class_type(&left.ty())
+            || !matches!(
+                descriptor(&left.ty()).as_deref(),
+                Ok("I" | "Z" | "C" | "B" | "S" | "J" | "F" | "D")
+            ))
+}
+
+/// Boxes a primitive pushed for a value of type `ty`: a value class is boxed by its `box-impl`, any
+/// other type by its wrapper.
+pub fn box_for<'a>(code: &mut Code<'a>, pushed: &str, ty: &Type) -> String {
+    if let Type::Class { id, .. } = ty
+        && value_class_underlying(id).as_deref() == Some(pushed)
+    {
+        let class = id.internal_name();
+        code.insn(Insn::Method(
+            op::INVOKESTATIC,
+            class.clone(),
+            "box-impl".to_owned(),
+            format!("({pushed})L{class};"),
+            false,
+        ));
+        return format!("L{class};");
+    }
+    crate::lambda::box_value(code, pushed)
+}
+
+/// The `compareTo` call of a comparison of objects: the left operand is its receiver, and it yields
+/// the `int` that the comparison tests against zero.
+fn compare_call<'a>(
+    left: &Expr<'a>,
+    right: &Expr<'a>,
+    function: &Rc<FunctionSymbol<'a>>,
+    line: u32,
+) -> Expr<'a> {
+    Expr::Call {
+        function: Rc::clone(function),
+        dispatch: Some(Box::new(left.clone())),
+        extension: None,
+        type_args: Vec::new(),
+        args: vec![Argument::Value(right.clone())],
+        safe: false,
+        ty: Type::int(),
+        line,
+    }
+}
+
 /// A branch of an `if`: a block's statements, or one expression as a statement.
 /// A comparison as a value: `1` when it holds and `0` when it does not, by the jumps of the
 /// condition (a false comparison jumps to the `0`).
@@ -3896,9 +4036,18 @@ fn jump<'a>(
             operator,
             left,
             right,
-            ..
-        } if is_int_zero(right) => {
-            expression(code, facades, left)?;
+            compare_to,
+            line,
+        } if is_int_zero(right) || is_object_comparison(left, compare_to) => {
+            match compare_to {
+                Some(function) if is_object_comparison(left, compare_to) => {
+                    let call = compare_call(left, right, function, *line);
+                    expression(code, facades, &call)?;
+                }
+                _ => {
+                    expression(code, facades, left)?;
+                }
+            }
             let opcode = match (operator, when_true) {
                 (Cmp::Less, true) | (Cmp::GreaterOrEqual, false) => op::IFLT,
                 (Cmp::Less, false) | (Cmp::GreaterOrEqual, true) => op::IFGE,

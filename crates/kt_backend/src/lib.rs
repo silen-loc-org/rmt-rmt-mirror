@@ -296,6 +296,22 @@ fn referenced_nested(
             }
         }
     }
+    // A library's companion that the class reads is a public static final nested class, which the
+    // class lists (`Duration.Companion`).
+    let mut nested = nested.to_vec();
+    for owner in &owners {
+        if owner.ends_with("$Companion") && !nested.iter().any(|entry| &entry.name == owner) {
+            let outer = owner.rsplit_once('$').map(|(outer, _)| outer.to_owned());
+            nested.push(kt_asm::tree::InnerClassNode {
+                name: owner.clone(),
+                outer,
+                inner: Some("Companion".to_owned()),
+                access: kt_asm::opcodes::ACC_PUBLIC
+                    | kt_asm::opcodes::ACC_STATIC
+                    | kt_asm::opcodes::ACC_FINAL,
+            });
+        }
+    }
     // A nested class brings its outer classes, which the class file lists too, outermost first.
     for owner in owners {
         let mut chain = Vec::new();

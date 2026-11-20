@@ -887,6 +887,11 @@ impl<'a> Session<'a> {
         if kind == ClassKind::Enum {
             self.add_enum_members(id, &owner, &mut functions, &mut properties, origin);
         }
+        if class.is_value()
+            && let Some(underlying) = properties.first()
+        {
+            set_library_value_class(&id.internal_name(), underlying.ty.clone());
+        }
         ClassSymbol {
             id: id.clone(),
             kind,
