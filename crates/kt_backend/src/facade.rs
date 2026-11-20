@@ -363,6 +363,10 @@ pub fn nullability(ty: &kt_front::types::Type) -> Option<&'static str> {
     if matches!(ty, kt_front::types::Type::Param { .. }) {
         return (!code::is_nullable(ty)).then_some(NOT_NULL);
     }
+    // A function that returns `Nothing` returns `java.lang.Void`, a non-null reference.
+    if code::is_nothing(ty) {
+        return Some(NOT_NULL);
+    }
     if !code::descriptor(ty).is_ok_and(|d| d.starts_with('L') || d.starts_with('[')) {
         return None;
     }

@@ -691,6 +691,61 @@ fn reference_lambda<'a>(
     })
 }
 
+/// The lambda that a reference to a member property stands for, `{ receiver -> receiver.property }`:
+/// the reference's type is a `KProperty1`, whose arguments are the receiver's and the value's types.
+fn property_lambda<'a>(
+    property: &Rc<kt_front::symbols::PropertySymbol<'a>>,
+    ty: &Type,
+    line: u32,
+) -> Result<Lambda<'a>, String> {
+    let Type::Class {
+        args,
+        nullable: false,
+        ..
+    } = ty
+    else {
+        return Err(format!("a reference of type {ty:?} is not lowered yet"));
+    };
+    if args.len() != 2 {
+        return Err(format!(
+            "a reference to property {} takes a receiver",
+            property.name
+        ));
+    }
+    let ty = &Type::Class {
+        id: kt_front::names::ClassId::new("kotlin", "Function1".to_owned()),
+        args: args.clone(),
+        nullable: false,
+        extension: false,
+    };
+    let (params, ret) = lambda::function_types(ty)?;
+    let id = reference_local_id();
+    let receiver = Expr::GetLocal {
+        id,
+        ty: params[0].clone(),
+        line,
+    };
+    let body = Expr::GetProperty {
+        property: kt_front::fir::PropertyTarget::Property(Rc::clone(property)),
+        dispatch: Some(Box::new(receiver)),
+        extension: None,
+        safe: false,
+        ty: ret.clone(),
+        line,
+    };
+    Ok(Lambda {
+        key: 0,
+        parameters: vec![id],
+        receiver: None,
+        return_type: ret,
+        ty: ty.clone(),
+        body: Box::new(body),
+        line,
+        captures: Vec::new(),
+        from_reference: true,
+    })
+}
+
 /// The number of local variable slots that a library method uses, from its instructions and tables.
 fn local_count(code: &CodeNode) -> u32 {
     let mut count = 0;
@@ -882,10 +937,22 @@ pub fn expand<'a>(
                 }
                 Passed::Lambda(Rc::new(lambda))
             }
+            Expr::CallableReference {
+                target: CallableTarget::Property(property),
+                bound: None,
+                ty,
+                line,
+            } => {
+                let lambda = property_lambda(property, ty, *line)?;
+                for (index, id) in lambda.parameters.iter().enumerate() {
+                    code.names.insert(*id, format!("p{index}"));
+                }
+                Passed::Lambda(Rc::new(lambda))
+            }
             other => Passed::Value(other),
         });
     }
-    let result = code::descriptor(&function.return_type)?;
+    let result = code::return_descriptor(&function.return_type)?;
     let descriptor = format!("({}){result}", descriptors.concat());
     let jvm_name = function
         .jvm_name
@@ -1572,8 +1639,29 @@ fn unboxing(result: &str, following: &[Insn]) -> Option<()> {
     }
 }
 
-/// The value of a lambda's body, in the caller's code: its statements, then its value at its line.
+/// The value of a lambda's body, in the caller's code: its statements, then its value at its line. A
+/// generic value that the lambda returns as a class is cast to it, as kotlinc casts the result.
 fn lambda_value<'a>(
+    code: &mut Code<'a>,
+    facades: &Module<'a>,
+    lambda: &Lambda<'a>,
+) -> Result<String, String> {
+    let pushed = lambda_body_value(code, facades, lambda)?;
+    if pushed == OBJECT
+        && let Ok(wanted) = code::descriptor(&lambda.return_type)
+        && wanted.starts_with('L')
+        && wanted != OBJECT
+    {
+        code.insn(Insn::Type(
+            op::CHECKCAST,
+            wanted[1..wanted.len() - 1].to_owned(),
+        ));
+        return Ok(wanted);
+    }
+    Ok(pushed)
+}
+
+fn lambda_body_value<'a>(
     code: &mut Code<'a>,
     facades: &Module<'a>,
     lambda: &Lambda<'a>,

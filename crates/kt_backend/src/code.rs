@@ -741,8 +741,17 @@ pub fn function_descriptor<'a>(function: &FunctionSymbol<'a>) -> Result<String, 
         text.push_str(&parameter_descriptor(parameter)?);
     }
     text.push(')');
-    text.push_str(&descriptor(&function.return_type)?);
+    text.push_str(&return_descriptor(&function.return_type)?);
     Ok(text)
+}
+
+/// The descriptor of a function's result. A function that returns `Nothing` returns `java.lang.Void`,
+/// as kotlinc declares it.
+pub(crate) fn return_descriptor(ty: &Type) -> Result<String, String> {
+    if is_nothing(ty) {
+        return Ok("Ljava/lang/Void;".to_owned());
+    }
+    descriptor(ty)
 }
 
 /// Lowers an expression. Returns the descriptor of the value it leaves on the stack, or `V`.
@@ -1171,7 +1180,10 @@ fn expression_value<'a>(
             code.insn(Insn::Jump(op::IFNONNULL, end));
             code.op(op::POP);
             let right_descriptor = expression(code, facades, right)?;
-            if right_descriptor != descriptor && !right_descriptor.starts_with('L') {
+            if right_descriptor != descriptor
+                && !right_descriptor.starts_with('L')
+                && !is_nothing(&right.ty())
+            {
                 return Err("the sides of an elvis have different types".to_owned());
             }
             code.mark(end);
@@ -2922,6 +2934,7 @@ fn store_value<'a>(
             code.store(result, slot);
             Ok(())
         }
+        Some(_) if value == "V" => Ok(()),
         None if value == "V" => Ok(()),
         // A statement's `try` drops the value of each part.
         None => {
@@ -3011,8 +3024,26 @@ fn is_unit(ty: &Type) -> bool {
     matches!(ty, Type::Class { id, .. } if id.internal_name() == "kotlin/Unit")
 }
 
-fn is_nothing(ty: &Type) -> bool {
+pub(crate) fn is_nothing(ty: &Type) -> bool {
     matches!(ty, Type::Class { id, .. } if id.internal_name() == "kotlin/Nothing")
+}
+
+/// The end of a path that a call of a function returning `Nothing` does not leave: kotlinc throws a
+/// `KotlinNothingValueException` after the call, as the code after it is unreachable.
+fn nothing_value_exception(code: &mut Code<'_>) {
+    code.insn(Insn::Type(
+        op::NEW,
+        "kotlin/KotlinNothingValueException".to_owned(),
+    ));
+    code.op(op::DUP);
+    code.insn(Insn::Method(
+        op::INVOKESPECIAL,
+        "kotlin/KotlinNothingValueException".to_owned(),
+        "<init>".to_owned(),
+        "()V".to_owned(),
+        false,
+    ));
+    code.op(op::ATHROW);
 }
 
 /// The value of one `when` condition over the subject: `temporary == constant`.
@@ -3047,7 +3078,10 @@ fn when_branch<'a>(
     match result {
         Some(descriptor) => {
             let pushed = expression(code, facades, body)?;
-            if pushed != descriptor && !(pushed.starts_with('L') && descriptor.starts_with('L')) {
+            if pushed != descriptor
+                && !(pushed.starts_with('L') && descriptor.starts_with('L'))
+                && !is_nothing(&body.ty())
+            {
                 return Err("the branches of a when have different types".to_owned());
             }
             Ok(())
@@ -3578,6 +3612,9 @@ fn branch<'a>(code: &mut Code<'a>, facades: &Module<'a>, expr: &Expr<'a>) -> Res
         other => {
             let pushed = expression(code, facades, other)?;
             discard(code, &pushed);
+            if matches!(other, Expr::Call { .. }) && is_nothing(&other.ty()) {
+                nothing_value_exception(code);
+            }
             Ok(())
         }
     }
@@ -3595,6 +3632,7 @@ fn discard<'a>(code: &mut Code<'a>, descriptor: &str) {
 fn ends_with_return<'a>(expr: &Expr<'a>) -> bool {
     match expr {
         Expr::Return { .. } | Expr::Throw { .. } => true,
+        Expr::Call { .. } if is_nothing(&expr.ty()) => true,
         Expr::Block { statements, .. } => {
             matches!(statements.last(), Some(Statement::Expr(last)) if ends_with_return(last))
         }
@@ -4003,6 +4041,11 @@ pub fn statement<'a>(
             let saved = code.save_slots();
             let pushed = expression(code, facades, expr)?;
             discard(code, &pushed);
+            // A call of a function that returns `Nothing` is followed by kotlinc's exception for a
+            // value that cannot come back, which ends the path.
+            if matches!(expr, Expr::Call { .. }) && is_nothing(&expr.ty()) {
+                nothing_value_exception(code);
+            }
             code.free_temporaries(saved);
             Ok(())
         }
@@ -4835,7 +4878,10 @@ fn safe_access<'a>(
     code.mark(null);
     code.op(op::POP);
     let right = expression(code, facades, fallback)?;
-    if right != result && !(right.starts_with('L') && result.starts_with('L')) {
+    if right != result
+        && !(right.starts_with('L') && result.starts_with('L'))
+        && !is_nothing(&fallback.ty())
+    {
         return Err("the sides of an elvis have different types".to_owned());
     }
     code.mark(end);
