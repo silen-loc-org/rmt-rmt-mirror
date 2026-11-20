@@ -3687,15 +3687,17 @@ fn instance_when<'a>(
     exhaustive: bool,
     line: u32,
 ) -> Result<(), String> {
-    let checks: Vec<Option<InstanceCheck<'_, 'a>>> = branches
+    let checks: Vec<Vec<InstanceCheck<'_, 'a>>> = branches
         .iter()
-        .map(|branch| match branch.conditions.as_slice() {
-            [] => Ok(None),
-            [condition] => instance_check(condition, temporary).map(Some),
-            _ => Err("a when branch with several conditions is not lowered yet".to_owned()),
+        .map(|branch| {
+            branch
+                .conditions
+                .iter()
+                .map(|condition| instance_check(condition, temporary))
+                .collect::<Result<_, _>>()
         })
         .collect::<Result<_, _>>()?;
-    let check_count = checks.iter().filter(|check| check.is_some()).count();
+    let check_count: usize = checks.iter().map(Vec::len).sum();
     if local && check_count >= 2 {
         code.load(&descriptor, slot);
         let copy = code.temporary(&descriptor);
@@ -3704,38 +3706,52 @@ fn instance_when<'a>(
     }
     code.alias(temporary, slot, &descriptor);
     let end = code.new_label();
-    let else_index = checks.iter().position(Option::is_none);
-    let last_check = checks.iter().rposition(Option::is_some);
+    let else_index = checks.iter().position(Vec::is_empty);
+    let last_check = checks.iter().rposition(|check| !check.is_empty());
     for (index, branch) in branches.iter().enumerate() {
-        let Some(check) = &checks[index] else {
+        if checks[index].is_empty() {
             continue;
-        };
-        if check_count == 1 {
-            code.load(&descriptor, slot);
-            code.line(branch.line);
-        } else {
-            code.line(branch.line);
-            code.load(&descriptor, slot);
         }
-        let negated = match check {
-            InstanceCheck::Type(class, negated) => {
-                code.insn(Insn::Type(op::INSTANCEOF, class.clone()));
-                *negated
-            }
-            InstanceCheck::Equals(object, negated) => {
-                expression(code, facades, object)?;
-                code.insn(Insn::Method(
-                    op::INVOKESTATIC,
-                    "kotlin/jvm/internal/Intrinsics".to_owned(),
-                    "areEqual".to_owned(),
-                    "(Ljava/lang/Object;Ljava/lang/Object;)Z".to_owned(),
-                    false,
-                ));
-                *negated
-            }
-        };
         let next = code.new_label();
-        code.insn(Insn::Jump(if negated { op::IFNE } else { op::IFEQ }, next));
+        // A branch with several conditions jumps to its body at the first one that holds.
+        let body = code.new_label();
+        for (position, check) in checks[index].iter().enumerate() {
+            if check_count == 1 {
+                code.load(&descriptor, slot);
+                code.line(branch.line);
+            } else if position == 0 {
+                code.line(branch.line);
+                code.load(&descriptor, slot);
+            } else {
+                code.load(&descriptor, slot);
+            }
+            let negated = match check {
+                InstanceCheck::Type(class, negated) => {
+                    code.insn(Insn::Type(op::INSTANCEOF, class.clone()));
+                    *negated
+                }
+                InstanceCheck::Equals(object, negated) => {
+                    expression(code, facades, object)?;
+                    code.insn(Insn::Method(
+                        op::INVOKESTATIC,
+                        "kotlin/jvm/internal/Intrinsics".to_owned(),
+                        "areEqual".to_owned(),
+                        "(Ljava/lang/Object;Ljava/lang/Object;)Z".to_owned(),
+                        false,
+                    ));
+                    *negated
+                }
+            };
+            if checks[index].len() == 1 {
+                code.insn(Insn::Jump(if negated { op::IFNE } else { op::IFEQ }, next));
+            } else {
+                code.insn(Insn::Jump(if negated { op::IFEQ } else { op::IFNE }, body));
+            }
+        }
+        if checks[index].len() > 1 {
+            code.insn(Insn::Jump(op::GOTO, next));
+            code.mark(body);
+        }
         when_branch(code, facades, &branch.body, result)?;
         let falls_into_end = else_index.is_none() && Some(index) == last_check && !exhaustive;
         if !ends_with_return(&branch.body) && !falls_into_end {
