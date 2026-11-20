@@ -4349,6 +4349,27 @@ fn ends_with_return<'a>(expr: &Expr<'a>) -> bool {
 
 /// Jumps to `label` when the condition is `when_true`, and falls through otherwise. Comparisons of
 /// `Int` and `Boolean` values are one `if_icmp`; `&&` and `||` jump as kotlinc does.
+/// The bounds of an `Int` range literal `lo..hi`, when the range is one.
+fn int_range_bounds<'r, 'a>(range: &'r Expr<'a>) -> Option<(&'r Expr<'a>, &'r Expr<'a>)> {
+    match range {
+        Expr::Call {
+            function,
+            dispatch: Some(low),
+            args,
+            ..
+        } if function.name == "rangeTo"
+            && matches!(descriptor(&low.ty()).as_deref(), Ok("I"))
+            && matches!(args.as_slice(), [Argument::Value(high)] if matches!(descriptor(&high.ty()).as_deref(), Ok("I"))) =>
+        {
+            let [Argument::Value(high)] = args.as_slice() else {
+                return None;
+            };
+            Some((&**low, high))
+        }
+        _ => None,
+    }
+}
+
 fn jump<'a>(
     code: &mut Code<'a>,
     facades: &Module<'a>,
@@ -4358,6 +4379,41 @@ fn jump<'a>(
 ) -> Result<(), String> {
     use kt_front::fir::{ComparisonOperator as Cmp, EqualityOperator as Eq};
     match condition {
+        // `x in lo..hi` on `Int`s is two comparisons, as kotlinc makes them, not a range.
+        Expr::Call {
+            function,
+            dispatch: Some(range),
+            args,
+            ..
+        } if function.name == "contains"
+            && matches!(args.as_slice(), [Argument::Value(_)])
+            && int_range_bounds(range).is_some() =>
+        {
+            let [Argument::Value(value)] = args.as_slice() else {
+                unreachable!("checked by the guard")
+            };
+            let (low, high) = int_range_bounds(range).expect("checked by the guard");
+            let pushed = expression(code, facades, value)?;
+            if pushed != "I" {
+                return Err(
+                    "a range check of a value that is not an Int is not lowered yet".to_owned(),
+                );
+            }
+            let slot = code.temporary("I");
+            code.store("I", slot);
+            let outside = if when_true { code.new_label() } else { label };
+            code.load("I", slot);
+            expression(code, facades, low)?;
+            code.insn(Insn::Jump(op::IF_ICMPLT, outside));
+            code.load("I", slot);
+            expression(code, facades, high)?;
+            code.insn(Insn::Jump(op::IF_ICMPGT, outside));
+            if when_true {
+                code.insn(Insn::Jump(op::GOTO, label));
+                code.mark(outside);
+            }
+            Ok(())
+        }
         Expr::Comparison {
             operator,
             left,

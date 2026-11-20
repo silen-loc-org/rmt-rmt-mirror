@@ -1629,6 +1629,19 @@ impl<'s, 'a> Checker<'s, 'a> {
                 }
             }
         }
+        // The expected type of the call constrains its result before the lambdas are checked, so a
+        // lambda's result type (`R` of `(T) -> R`) is known to the lambda's body.
+        if let Some(expected) = expected
+            && function_type_parts(expected).is_some()
+            && inference.mentions_unfixed(&return_type)
+        {
+            inference.add_subtype(&return_type, expected)?;
+            let mut variables = Vec::new();
+            inference.variables_in(&return_type, &mut variables);
+            for variable in variables {
+                inference.fix_if_constrained(variable)?;
+            }
+        }
         // Lambdas whose input types are known go first; a lambda waits while its inputs depend on
         // another lambda's result (FIR postpones such arguments until their inputs are ready).
         while !pending.is_empty() {
