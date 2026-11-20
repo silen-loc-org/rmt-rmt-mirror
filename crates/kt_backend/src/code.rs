@@ -800,13 +800,22 @@ pub fn expression<'a>(
         Expr::Call { .. } => descriptor(&expr.ty()).ok(),
         _ => None,
     };
-    let pushed = expression_value(code, facades, expr).map_err(|error| {
+    let mut pushed = expression_value(code, facades, expr).map_err(|error| {
         if error.contains("(line ") {
             error
         } else {
             format!("{error} (line {})", expr.line())
         }
     })?;
+    // An elvis of a primitive type whose wrapper was pushed (a boxed right side) is unboxed.
+    if let Expr::Elvis { ty, .. } = expr
+        && let Ok(wanted) = descriptor(ty)
+        && !wanted.starts_with('L')
+        && pushed.starts_with('L')
+        && crate::lambda::boxed(&wanted) == pushed
+    {
+        pushed = unbox_wrapper(code, &wanted);
+    }
     if let Expr::Call { function, .. } = expr
         && matches!(function.return_type, Type::Param { .. })
         && pushed == OBJECT_DESCRIPTOR
@@ -3901,6 +3910,27 @@ fn is_object_comparison(left: &Expr<'_>, compare_to: &Option<Rc<FunctionSymbol<'
                 descriptor(&left.ty()).as_deref(),
                 Ok("I" | "Z" | "C" | "B" | "S" | "J" | "F" | "D")
             ))
+}
+
+/// Unboxes the wrapper on the stack to the primitive `wanted` (`Boolean` to `Z`).
+fn unbox_wrapper<'a>(code: &mut Code<'a>, wanted: &str) -> String {
+    let (wrapper, method) = match wanted {
+        "I" => ("java/lang/Integer", "intValue"),
+        "Z" => ("java/lang/Boolean", "booleanValue"),
+        "C" => ("java/lang/Character", "charValue"),
+        "J" => ("java/lang/Long", "longValue"),
+        "D" => ("java/lang/Double", "doubleValue"),
+        _ => ("java/lang/Float", "floatValue"),
+    };
+    code.insn(Insn::Type(op::CHECKCAST, wrapper.to_owned()));
+    code.insn(Insn::Method(
+        op::INVOKEVIRTUAL,
+        wrapper.to_owned(),
+        method.to_owned(),
+        format!("(){wanted}"),
+        false,
+    ));
+    wanted.to_owned()
 }
 
 /// Boxes a primitive pushed for a value of type `ty`: a value class is boxed by its `box-impl`, any
