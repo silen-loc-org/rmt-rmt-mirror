@@ -1166,6 +1166,16 @@ fn expression_value<'a>(
         } => {
             crate::reference::constructor_reference_instance(code, facades, constructor, ty, *line)
         }
+        // A reference to a member property, as a function value, is the lambda that reads it.
+        Expr::CallableReference {
+            target: kt_front::fir::CallableTarget::Property(property),
+            bound: None,
+            ty,
+            line,
+        } => {
+            let lambda = crate::library::property_lambda(property, ty, *line)?;
+            crate::lambda::lambda(code, facades, &lambda)
+        }
         Expr::CallableReference {
             target: kt_front::fir::CallableTarget::Function(function),
             bound: Some(receiver),

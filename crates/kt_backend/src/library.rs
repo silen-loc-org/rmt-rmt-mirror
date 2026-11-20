@@ -697,7 +697,7 @@ fn reference_lambda<'a>(
 
 /// The lambda that a reference to a member property stands for, `{ receiver -> receiver.property }`:
 /// the reference's type is a `KProperty1`, whose arguments are the receiver's and the value's types.
-fn property_lambda<'a>(
+pub(crate) fn property_lambda<'a>(
     property: &Rc<kt_front::symbols::PropertySymbol<'a>>,
     ty: &Type,
     line: u32,

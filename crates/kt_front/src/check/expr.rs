@@ -3046,6 +3046,10 @@ impl<'s, 'a> Checker<'s, 'a> {
                     (Some(Box::new(value)), Some(ty))
                 }
                 Qualifier::Class(id) => {
+                    let object = matches!(
+                        self.session.class(&id)?,
+                        Some(class) if matches!(class.kind, ClassKind::Object | ClassKind::Companion)
+                    );
                     let ty = match self.session.class(&id)? {
                         Some(class) => Type::class(
                             id.clone(),
@@ -3053,8 +3057,20 @@ impl<'s, 'a> Checker<'s, 'a> {
                         ),
                         None => Type::simple(id.clone()),
                     };
-                    class_qualifier = Some(id);
-                    (None, Some(ty))
+                    if object {
+                        // A reference through an `object` (or a companion) is bound to that object.
+                        let object_type = Type::simple(id.clone());
+                        let value = Expr::Object {
+                            class: id.clone(),
+                            companion_of: super::companion_of(self.session, &id),
+                            ty: object_type.clone(),
+                            line,
+                        };
+                        (Some(Box::new(value)), Some(object_type))
+                    } else {
+                        class_qualifier = Some(id);
+                        (None, Some(ty))
+                    }
                 }
                 Qualifier::Package(_) => (None, None),
             },
