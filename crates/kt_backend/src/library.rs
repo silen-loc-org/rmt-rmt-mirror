@@ -688,6 +688,7 @@ fn reference_lambda<'a>(
         line,
         captures: Vec::new(),
         from_reference: true,
+        sam: None,
     })
 }
 
@@ -743,6 +744,7 @@ fn property_lambda<'a>(
         line,
         captures: Vec::new(),
         from_reference: true,
+        sam: None,
     })
 }
 

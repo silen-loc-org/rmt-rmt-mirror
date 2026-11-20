@@ -1748,11 +1748,20 @@ impl<'s, 'a> Checker<'s, 'a> {
             return Ok(call);
         }
         if candidate.sam.is_some() {
-            // `Filter { ... }`: the lambda converted to the interface.
-            let value = match call_args.pop() {
+            // `Filter { ... }`: the lambda converted to the interface, which is its abstract method.
+            let mut value = match call_args.pop() {
                 Some(Argument::Value(value)) => value,
                 _ => Checker::error_expr(line),
             };
+            if let Expr::Lambda(lambda) = &value {
+                let mut converted = (**lambda).clone();
+                converted.sam = self.sam_method(&return_type)?;
+                // The lambda is the interface's method, so its function type is the method's.
+                if let Some(function) = self.sam_function_type(&return_type)? {
+                    converted.ty = function;
+                }
+                value = Expr::Lambda(Rc::new(converted));
+            }
             return Ok(Expr::TypeOp {
                 operator: crate::fir::TypeOperator::SmartCast,
                 operand: Box::new(value),

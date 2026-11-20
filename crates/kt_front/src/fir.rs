@@ -159,6 +159,9 @@ pub struct Lambda<'a> {
     pub captures: Vec<Capture>,
     /// Whether the lambda stands for a reference to a function (`f::g`), which has no lines of its own.
     pub from_reference: bool,
+    /// The abstract method of the functional interface that the lambda is converted to, when it is
+    /// not a function type (`Filter { ... }`).
+    pub sam: Option<Rc<FunctionSymbol<'a>>>,
 }
 
 #[derive(Clone)]

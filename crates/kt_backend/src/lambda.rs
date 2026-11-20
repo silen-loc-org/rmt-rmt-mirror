@@ -8,7 +8,7 @@ use kt_asm::opcodes as op;
 use kt_asm::symbols::{Constant, Handle};
 use kt_asm::tree::{Insn, MethodNode};
 use kt_front::fir::{Argument, Capture, Expr, Lambda, Statement};
-use kt_front::symbols::FunctionSymbol;
+use kt_front::symbols::{FunctionSymbol, Owner};
 use kt_front::types::{Type, TypeArg};
 
 use crate::code::{
@@ -257,6 +257,10 @@ fn lower_body<'a>(
             }
             code.line(value.line());
             let pushed = expression(code, facades, value)?;
+            // A value that is `Nothing` (a labeled return, a throw) has returned already.
+            if pushed == "V" {
+                return Ok(());
+            }
             checkcast_result(code, &pushed, return_descriptor)?;
             code.return_value(return_descriptor);
             Ok(())
@@ -434,8 +438,25 @@ pub fn lambda<'a>(
             }
         }
     }
-    let interface = function_interface(&lambda.ty)?;
-    let erased = format!("({})Ljava/lang/Object;", OBJECT.repeat(params.len()));
+    // A lambda converted to a functional interface implements its abstract method, with its own
+    // descriptor; a function type's lambda implements `invoke` of `FunctionN`, erased to `Object`.
+    let (interface, method, erased) = match &lambda.sam {
+        Some(sam) => {
+            let Owner::Class(owner) = &sam.owner else {
+                return Err("a functional interface of a lambda is not a class".to_owned());
+            };
+            (
+                format!("L{};", owner.internal_name()),
+                code::method_name(sam),
+                code::function_descriptor(sam)?,
+            )
+        }
+        None => (
+            function_interface(&lambda.ty)?,
+            "invoke".to_owned(),
+            format!("({})Ljava/lang/Object;", OBJECT.repeat(params.len())),
+        ),
+    };
     let instantiated = format!(
         "({})",
         parameter_descriptors
@@ -458,7 +479,7 @@ pub fn lambda<'a>(
         is_interface: false,
     };
     code.insn(Insn::InvokeDynamic(
-        "invoke".to_owned(),
+        method,
         format!("({}){interface}", captured_descriptors.concat()),
         bootstrap,
         vec![

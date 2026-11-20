@@ -2806,6 +2806,11 @@ impl<'s, 'a> Checker<'s, 'a> {
             },
             None => None,
         };
+        // A lambda for a functional interface that is not a function type implements its method.
+        let sam = match &expected {
+            Some(ty) if function_type_parts(ty).is_none() => self.sam_method(ty)?,
+            _ => None,
+        };
         let (receiver, expected_params, expected_result) = match parts {
             Some((receiver, params, result)) => (receiver, params, Some(result)),
             None => (None, Vec::new(), None),
@@ -2952,6 +2957,7 @@ impl<'s, 'a> Checker<'s, 'a> {
             line: lambda.line,
             captures: Vec::new(),
             from_reference: false,
+            sam,
         };
         value.captures = Captures::of_lambda(&self.locals, &value, &self.local_captures);
         Ok(Expr::Lambda(Rc::new(value)))
@@ -2986,6 +2992,7 @@ impl<'s, 'a> Checker<'s, 'a> {
             line: function.line,
             captures: Vec::new(),
             from_reference: false,
+            sam: None,
         };
         value.captures = Captures::of_lambda(&self.locals, &value, &self.local_captures);
         Ok(Expr::Lambda(Rc::new(value)))
