@@ -4160,7 +4160,9 @@ fn jump<'a>(
             left,
             right,
             ..
-        } if is_reference_operand(left) && is_reference_operand(right) => {
+        } if (is_reference_operand(left) && is_reference_operand(right))
+            || is_mixed_equality(left, right) =>
+        {
             reference_equality(code, facades, *operator, left, right, label, when_true)
         }
         Expr::Equality {
@@ -4311,6 +4313,27 @@ fn instance_test<'a>(
 }
 
 /// Whether an operand of an equality is a reference: a class value, or the `null` constant.
+/// A `==` of a reference and a primitive value (`Boolean?` and `true`): the primitive is boxed to
+/// compare with `Intrinsics.areEqual`, as the reference is.
+fn is_mixed_equality(left: &Expr<'_>, right: &Expr<'_>) -> bool {
+    let primitive = |expr: &Expr<'_>| matches!(descriptor(&expr.ty()), Ok(d) if !d.starts_with('L') && d != "V");
+    (is_reference_operand(left) && primitive(right))
+        || (primitive(left) && is_reference_operand(right))
+}
+
+/// An operand of a reference equality: a primitive is boxed to its type's wrapper.
+fn reference_operand<'a>(
+    code: &mut Code<'a>,
+    facades: &Module<'a>,
+    expr: &Expr<'a>,
+) -> Result<(), String> {
+    let pushed = expression(code, facades, expr)?;
+    if !pushed.starts_with('L') {
+        box_for(code, &pushed, &expr.ty());
+    }
+    Ok(())
+}
+
 fn is_reference_operand(expr: &Expr<'_>) -> bool {
     matches!(
         expr,
@@ -4369,8 +4392,8 @@ fn reference_equality<'a>(
         ));
         return Ok(());
     }
-    expression(code, facades, left)?;
-    expression(code, facades, right)?;
+    reference_operand(code, facades, left)?;
+    reference_operand(code, facades, right)?;
     if matches!(operator, Eq::Identity | Eq::NotIdentity) {
         code.insn(Insn::Jump(
             if jump_when_equal {
