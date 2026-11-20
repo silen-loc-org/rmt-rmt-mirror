@@ -920,6 +920,36 @@ fn expression_value<'a>(
             if dispatch.is_none() && function.flags.inline && facades.inline(function).is_some() {
                 return crate::inline::expand(code, facades, function, args, *line);
             }
+            // A conversion of a primitive (`n.toByte()`) is its conversion instruction, as kotlinc has it.
+            if let (Some(receiver), Origin::Builtin | Origin::Kotlin, Owner::Class(_)) =
+                (dispatch, &function.origin, &function.owner)
+                && args.is_empty()
+                && let Some(target) = primitive_conversion_target(&function.name)
+                && let Ok(source) = descriptor(&receiver.ty())
+                && matches!(source.as_str(), "I" | "J" | "F" | "D" | "B" | "S" | "C")
+            {
+                // A conversion of an `Int` literal is folded, as kotlinc folds it (`0x8b.toByte()`).
+                if let Expr::Const {
+                    value: kt_front::fir::Constant::Int(number),
+                    ..
+                } = &**receiver
+                {
+                    let folded = match target {
+                        "B" => Some(i32::from(*number as i8)),
+                        "S" => Some(i32::from(*number as i16)),
+                        "C" => Some(i32::from(*number as u16)),
+                        "I" => Some(*number),
+                        _ => None,
+                    };
+                    if let Some(folded) = folded {
+                        code.push_int(folded);
+                        return Ok(target.to_owned());
+                    }
+                }
+                let pushed = expression(code, facades, receiver)?;
+                convert_primitive(code, &pushed, target);
+                return Ok(target.to_owned());
+            }
             if let (None, Owner::Local(key)) = (dispatch, &function.owner) {
                 return call_local(code, facades, function, *key, None, args);
             }
@@ -989,6 +1019,23 @@ fn expression_value<'a>(
                     &class.internal_name(),
                     args,
                 );
+            }
+            // A primitive array builtin of the stdlib (`byteArrayOf(...)`) is the array of its
+            // elements, made as a `vararg` is.
+            if let (
+                None,
+                Origin::Builtin,
+                Owner::Package {
+                    package,
+                    facade: None,
+                },
+            ) = (dispatch, &function.origin, &function.owner)
+                && package == "kotlin"
+                && function.name.ends_with("ArrayOf")
+                && let [Argument::Vararg(elements, _)] = args.as_slice()
+            {
+                vararg_array(code, facades, function, elements, None)?;
+                return descriptor(&expr.ty());
             }
             // A `@JvmStatic` member, or a static of a source class such as an enum's `valueOf`.
             if let (None, Origin::Source { .. }, Owner::Class(_)) =
@@ -1614,7 +1661,15 @@ fn constant<'a>(code: &mut Code<'a>, value: &kt_front::fir::Constant) -> Result<
             }
             Ok("F".to_owned())
         }
-        other => Err(format!("unsupported constant {other:?}")),
+        // A `Byte` or `Short` constant is an `int` on the stack, as kotlinc pushes it.
+        C::Byte(number) => {
+            code.push_int(i32::from(*number));
+            Ok("B".to_owned())
+        }
+        C::Short(number) => {
+            code.push_int(i32::from(*number));
+            Ok("S".to_owned())
+        }
     }
 }
 
@@ -1923,7 +1978,7 @@ fn get_property<'a>(
     }
     if let (kt_front::fir::PropertyTarget::Property(symbol), Some(receiver)) = (property, dispatch)
         && symbol.name == "size"
-        && matches!(&receiver.ty(), Type::Class { id, .. } if id.internal_name() == "kotlin/Array")
+        && matches!(&receiver.ty(), Type::Class { id, .. } if matches!(id.internal_name().as_str(), "kotlin/Array" | "kotlin/ByteArray" | "kotlin/IntArray" | "kotlin/LongArray" | "kotlin/ShortArray" | "kotlin/CharArray" | "kotlin/BooleanArray" | "kotlin/FloatArray" | "kotlin/DoubleArray"))
     {
         // The size of an array is its length.
         expression(code, facades, receiver)?;
@@ -2986,6 +3041,69 @@ fn call_companion_static<'a>(
 }
 
 /// A call of a local function, which is a static method of its file's facade (see `lower_function`).
+/// The descriptor a `toX()` conversion of a primitive gives, by the name of the conversion.
+fn primitive_conversion_target(name: &str) -> Option<&'static str> {
+    match name {
+        "toByte" => Some("B"),
+        "toShort" => Some("S"),
+        "toChar" => Some("C"),
+        "toInt" => Some("I"),
+        "toLong" => Some("J"),
+        "toFloat" => Some("F"),
+        "toDouble" => Some("D"),
+        _ => None,
+    }
+}
+
+/// Converts the primitive on the stack from `source` to the primitive `target`, by the instructions
+/// kotlinc uses (`i2b`, `l2i` then `i2s`). `B`, `S` and `C` are ints on the stack.
+fn convert_primitive<'a>(code: &mut Code<'a>, source: &str, target: &str) {
+    let mut from = match source {
+        "B" | "S" | "C" => "I",
+        other => other,
+    };
+    let steps: &[(&str, i32)] = match (from, target) {
+        (a, b) if a == b => &[],
+        ("I", "J") => &[("J", op::I2L)],
+        ("I", "F") => &[("F", op::I2F)],
+        ("I", "D") => &[("D", op::I2D)],
+        ("J", "I") => &[("I", op::L2I)],
+        ("J", "F") => &[("F", op::L2F)],
+        ("J", "D") => &[("D", op::L2D)],
+        ("F", "I") => &[("I", op::F2I)],
+        ("F", "J") => &[("J", op::F2L)],
+        ("F", "D") => &[("D", op::F2D)],
+        ("D", "I") => &[("I", op::D2I)],
+        ("D", "J") => &[("J", op::D2L)],
+        ("D", "F") => &[("F", op::D2F)],
+        _ => &[],
+    };
+    for (next, opcode) in steps {
+        code.op(*opcode);
+        from = next;
+    }
+    // A narrower integer type is the int conversion of its value.
+    let narrow = match target {
+        "B" => Some(op::I2B),
+        "S" => Some(op::I2S),
+        "C" => Some(op::I2C),
+        _ => None,
+    };
+    if let Some(opcode) = narrow {
+        if from == "J" || from == "F" || from == "D" {
+            let to_int = match from {
+                "J" => op::L2I,
+                "F" => op::F2I,
+                _ => op::D2I,
+            };
+            code.op(to_int);
+        }
+        if !(source == target) {
+            code.op(opcode);
+        }
+    }
+}
+
 fn call_local<'a>(
     code: &mut Code<'a>,
     facades: &Module<'a>,
