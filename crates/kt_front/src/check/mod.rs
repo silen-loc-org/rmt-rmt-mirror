@@ -140,6 +140,10 @@ pub struct CheckedClass<'a> {
     /// The secondary constructors, in source order. Their symbols follow the primary constructor's
     /// (`symbol.constructors`).
     pub secondary: Vec<CheckedConstructor<'a>>,
+    /// The checked constructor call of each enum entry that has arguments, in entry order.
+    pub entry_calls: Vec<Option<Expr<'a>>>,
+    /// The table of the locals that the entries' arguments declare (a lambda's `it`).
+    pub entry_locals: Vec<Local>,
 }
 
 /// The outer class of a companion object, which holds it in a field. `None` for other classes.
@@ -582,6 +586,8 @@ impl<'s, 'a> Checker<'s, 'a> {
         let mut super_call = None;
         let mut constructor_defaults = Vec::new();
         let mut super_locals = Vec::new();
+        let mut entry_calls: Vec<Option<Expr<'a>>> = Vec::new();
+        let mut entry_locals: Vec<Local> = Vec::new();
         self.with_constructor_parameters(&class, declaration, false, |checker| {
             if let (Some(primary), Some(constructor)) =
                 (&declaration.primary_constructor, class.constructors.first())
@@ -605,11 +611,15 @@ impl<'s, 'a> Checker<'s, 'a> {
             }
             if let Some(body) = &declaration.body {
                 for entry in &body.enum_entries {
-                    if let Some(arguments) = &entry.arguments {
-                        let class_type = Type::simple(id.clone());
-                        checker.check_super_call(&class_type, arguments, entry.line)?;
-                    }
+                    entry_calls.push(match &entry.arguments {
+                        Some(arguments) => {
+                            let class_type = Type::simple(id.clone());
+                            checker.check_super_call(&class_type, arguments, entry.line)?
+                        }
+                        None => None,
+                    });
                 }
+                entry_locals = checker.locals.clone();
             }
             Ok(())
         })?;
@@ -752,6 +762,8 @@ impl<'s, 'a> Checker<'s, 'a> {
             constructor_defaults,
             property_initializers,
             secondary,
+            entry_calls,
+            entry_locals,
         });
         Ok(bodies)
     }
@@ -1059,6 +1071,8 @@ impl<'s, 'a> Checker<'s, 'a> {
             constructor_defaults: Vec::new(),
             property_initializers: Vec::new(),
             secondary: Vec::new(),
+            entry_calls: Vec::new(),
+            entry_locals: Vec::new(),
         });
         // The creation passes the captures, then the values of the superclass call, as the constructor takes them.
         let passed = captures.into_iter().chain(super_captures).collect();

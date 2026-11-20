@@ -1599,10 +1599,12 @@ fn enum_class<'a>(
             .iter()
             .any(|nested| Some(nested) != companion_simple_name(symbol).as_ref())
         || symbol.is_inner
-        || symbol
-            .properties
-            .iter()
-            .any(|property| property.name != "entries" || property.declaration.is_some())
+        || symbol.properties.iter().any(|property| {
+            property.name != "entries"
+                && (property.constructor_parameter.is_none()
+                    || property.visibility != Visibility::Private
+                    || property.is_var)
+        })
         || symbol
             .supertypes
             .iter()
@@ -1615,11 +1617,12 @@ fn enum_class<'a>(
     let [constructor] = symbol.constructors.as_slice() else {
         return Err(format!("enum {name}: one primary constructor is expected"));
     };
-    if !constructor.params.is_empty() {
-        return Err(format!(
-            "enum {name}: constructor parameters are not lowered yet"
-        ));
-    }
+    let parameter_descriptors: String = constructor
+        .params
+        .iter()
+        .map(|parameter| code::descriptor(&parameter.ty))
+        .collect::<Result<_, _>>()?;
+    let enum_constructor_descriptor = format!("(Ljava/lang/String;I{parameter_descriptors})V");
     let entries = &symbol.enum_entries;
     let companion_info = match (&symbol.companion, companion) {
         (None, _) => None,
@@ -1661,6 +1664,24 @@ fn enum_class<'a>(
         visible_annotations: Vec::new(),
         invisible_annotations: Vec::new(),
     }));
+    // A constructor property is a private field, which the constructor stores.
+    let property_fields: Vec<(String, String)> = symbol
+        .properties
+        .iter()
+        .filter(|property| property.constructor_parameter.is_some())
+        .map(|property| Ok((property.name.clone(), code::descriptor(&property.ty)?)))
+        .collect::<Result<_, String>>()?;
+    for (field, descriptor) in &property_fields {
+        fields.push(FieldNode {
+            access: op::ACC_PRIVATE | op::ACC_FINAL,
+            name: field.clone(),
+            descriptor: descriptor.clone(),
+            signature: None,
+            constant: None::<Constant>,
+            visible_annotations: Vec::new(),
+            invisible_annotations: Vec::new(),
+        });
+    }
     let synthetic = op::ACC_PRIVATE | op::ACC_STATIC | op::ACC_FINAL | op::ACC_SYNTHETIC;
     for (field, descriptor) in [
         ("$VALUES", array.as_str()),
@@ -1677,7 +1698,32 @@ fn enum_class<'a>(
         });
     }
 
-    let mut methods = vec![enum_constructor(&name, checked.line)];
+    let parameters: Vec<(String, String)> = constructor
+        .params
+        .iter()
+        .map(|parameter| Ok((parameter.name.clone(), code::descriptor(&parameter.ty)?)))
+        .collect::<Result<_, String>>()?;
+    let stored: Vec<Option<(String, String)>> = constructor
+        .params
+        .iter()
+        .map(|parameter| {
+            symbol
+                .properties
+                .iter()
+                .find(|property| {
+                    property.constructor_parameter.is_some() && property.name == parameter.name
+                })
+                .map(|property| Ok((property.name.clone(), code::descriptor(&property.ty)?)))
+                .transpose()
+        })
+        .collect::<Result<_, String>>()?;
+    let mut methods = vec![enum_constructor(
+        &name,
+        checked.line,
+        &parameters,
+        &stored,
+        &enum_constructor_descriptor,
+    )];
     let mut signatures = Vec::new();
     for function in &checked.functions {
         let (method, produced, signature) =
@@ -1696,7 +1742,7 @@ fn enum_class<'a>(
     methods.push(enum_value_of(&name));
     methods.push(enum_get_entries(&name, entries_descriptor));
     methods.push(enum_build_values(&name, entries, &array));
-    methods.push(enum_initializer(
+    let (initializer, lambdas) = enum_initializer(
         &name,
         checked.entry_line,
         &checked.entry_lines,
@@ -1706,7 +1752,15 @@ fn enum_class<'a>(
         companion_info
             .as_ref()
             .map(|(companion_name, field)| (companion_name.as_str(), field.as_str())),
-    ));
+        &EnumArguments {
+            calls: &checked.entry_calls,
+            locals: &checked.entry_locals,
+            constructor: &enum_constructor_descriptor,
+            facades,
+        },
+    )?;
+    methods.extend(lambdas);
+    methods.push(initializer);
 
     let visibility = if private {
         PRIVATE_VISIBILITY
@@ -1764,13 +1818,31 @@ const ENUM_CONSTRUCTOR_DESCRIPTOR: &str = "(Ljava/lang/String;I)V";
 
 /// `private C(String $enum$name, int $enum$ordinal) { super($enum$name, $enum$ordinal); }`, with the
 /// generic signature `()V` that leaves the two synthetic parameters out.
-fn enum_constructor(class: &str, line: u32) -> MethodNode {
+/// The arguments of the enum entries, and what they are lowered with.
+struct EnumArguments<'r, 'a> {
+    calls: &'r [Option<Expr<'a>>],
+    locals: &'r [kt_front::fir::Local],
+    constructor: &'r str,
+    facades: &'r Module<'a>,
+}
+
+fn enum_constructor(
+    class: &str,
+    line: u32,
+    parameters: &[(String, String)],
+    stored: &[Option<(String, String)>],
+    descriptor: &str,
+) -> MethodNode {
     let mut code = Code::default();
     let start = code.new_label();
     code.mark(start);
     code.this_local(class, start);
     let name_slot = code.anonymous_parameter("$enum$name", "Ljava/lang/String;", start);
     let ordinal_slot = code.anonymous_parameter("$enum$ordinal", "I", start);
+    let slots: Vec<u16> = parameters
+        .iter()
+        .map(|(name, descriptor)| code.anonymous_parameter(name, descriptor, start))
+        .collect();
     code.line(line);
     code.insn(Insn::Var(op::ALOAD, 0));
     code.insn(Insn::Var(op::ALOAD, i32::from(name_slot)));
@@ -1782,14 +1854,30 @@ fn enum_constructor(class: &str, line: u32) -> MethodNode {
         ENUM_CONSTRUCTOR_DESCRIPTOR.to_owned(),
         false,
     ));
+    for ((_, descriptor), (slot, store)) in parameters.iter().zip(slots.iter().zip(stored)) {
+        if let Some((field, field_descriptor)) = store {
+            code.insn(Insn::Var(op::ALOAD, 0));
+            code.load(descriptor, *slot);
+            code.insn(Insn::Field(
+                op::PUTFIELD,
+                class.to_owned(),
+                field.clone(),
+                field_descriptor.clone(),
+            ));
+        }
+    }
     code.op(op::RETURN);
     let end = code.new_label();
     code.mark(end);
     MethodNode {
         access: op::ACC_PRIVATE,
         name: "<init>".to_owned(),
-        descriptor: ENUM_CONSTRUCTOR_DESCRIPTOR.to_owned(),
-        signature: Some("()V".to_owned()),
+        descriptor: descriptor.to_owned(),
+        signature: if parameters.is_empty() {
+            Some("()V".to_owned())
+        } else {
+            None
+        },
         exceptions: Vec::new(),
         visible_annotations: Vec::new(),
         invisible_annotations: Vec::new(),
@@ -1936,6 +2024,10 @@ fn enum_build_values(class: &str, entries: &[String], array: &str) -> MethodNode
 
 /// `static { A = new C("A", 0); ...; $VALUES = $values(); $ENTRIES = EnumEntriesKt.enumEntries(...); }`,
 /// with the line of the class declaration at its start.
+/// The static initializer of an enum: each entry is made with its arguments, then the `$VALUES`
+/// and `$ENTRIES`. Returns it with the lambda methods of the entries' arguments (named after
+/// `_init_`, as kotlinc names them).
+#[allow(clippy::too_many_arguments)]
 fn enum_initializer(
     class: &str,
     line: u32,
@@ -1944,8 +2036,10 @@ fn enum_initializer(
     array: &str,
     entries_descriptor: &str,
     companion: Option<(&str, &str)>,
-) -> MethodNode {
+    arguments: &EnumArguments<'_, '_>,
+) -> Result<(MethodNode, Vec<MethodNode>), String> {
     let mut code = Code::default();
+    code.owner = class.to_owned();
     let start = code.new_label();
     code.mark(start);
     code.line(line);
@@ -1955,13 +2049,35 @@ fn enum_initializer(
         code.op(op::DUP);
         code.insn(Insn::Ldc(Constant::String(entry.clone())));
         code.push_int(i32::try_from(index).expect("too many entries"));
-        code.insn(Insn::Method(
-            op::INVOKESPECIAL,
-            class.to_owned(),
-            "<init>".to_owned(),
-            ENUM_CONSTRUCTOR_DESCRIPTOR.to_owned(),
-            false,
-        ));
+        match arguments.calls.get(index).and_then(Option::as_ref) {
+            Some(Expr::New {
+                constructor, args, ..
+            }) => {
+                code.set_names(arguments.locals);
+                let function = std::mem::replace(&mut code.function_name, "_init_".to_owned());
+                let mask = code::arguments(&mut code, arguments.facades, constructor, args);
+                code.function_name = function;
+                if mask? != 0 {
+                    return Err(format!(
+                        "enum {class}: default arguments of an entry are not lowered yet"
+                    ));
+                }
+                code.insn(Insn::Method(
+                    op::INVOKESPECIAL,
+                    class.to_owned(),
+                    "<init>".to_owned(),
+                    arguments.constructor.to_owned(),
+                    false,
+                ));
+            }
+            _ => code.insn(Insn::Method(
+                op::INVOKESPECIAL,
+                class.to_owned(),
+                "<init>".to_owned(),
+                ENUM_CONSTRUCTOR_DESCRIPTOR.to_owned(),
+                false,
+            )),
+        }
         code.insn(Insn::Field(
             op::PUTSTATIC,
             class.to_owned(),
@@ -2023,18 +2139,22 @@ fn enum_initializer(
     code.op(op::RETURN);
     let end = code.new_label();
     code.mark(end);
-    MethodNode {
-        access: op::ACC_STATIC,
-        name: "<clinit>".to_owned(),
-        descriptor: "()V".to_owned(),
-        signature: None,
-        exceptions: Vec::new(),
-        visible_annotations: Vec::new(),
-        invisible_annotations: Vec::new(),
-        visible_parameter_annotations: Vec::new(),
-        invisible_parameter_annotations: Vec::new(),
-        code: Some(code.finish(end)),
-    }
+    let lambdas = std::mem::take(&mut code.lambdas);
+    Ok((
+        MethodNode {
+            access: op::ACC_STATIC,
+            name: "<clinit>".to_owned(),
+            descriptor: "()V".to_owned(),
+            signature: None,
+            exceptions: Vec::new(),
+            visible_annotations: Vec::new(),
+            invisible_annotations: Vec::new(),
+            visible_parameter_annotations: Vec::new(),
+            invisible_parameter_annotations: Vec::new(),
+            code: Some(code.finish(end)),
+        },
+        lambdas,
+    ))
 }
 
 /// The simple name of a class's companion object: `Companion` for an unnamed one.
