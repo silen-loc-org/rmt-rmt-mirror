@@ -509,6 +509,8 @@ enum Passed<'r, 'a> {
     Lambda(Rc<Lambda<'a>>),
     /// The arguments of a `vararg` parameter, built into its array.
     Vararg(&'r [(bool, Expr<'a>)]),
+    /// A parameter left to its default, with the index of the parameter.
+    Default(usize),
 }
 
 /// The library slots that the body of a method stores into (by a store or an `iinc`).
@@ -722,6 +724,75 @@ fn simple_name(internal: &str) -> &str {
     internal.rsplit('/').next().unwrap_or(internal)
 }
 
+/// The code that the `$default` method of a library inline function runs for a parameter that is left
+/// to its default: the instructions between the test of its mask bit and its store, without the store.
+/// kotlinc's inliner expands this code at the call.
+fn default_value(
+    method: &CodeNode,
+    mask_slot: u32,
+    bit: i32,
+    store: i32,
+) -> Result<Vec<Insn>, String> {
+    let insns = &method.insns;
+    let malformed = || format!("the default of the mask bit {bit} is not a plain value");
+    let test = (3..insns.len())
+        .find(|&k| {
+            matches!(insns[k], Insn::Jump(op::IFEQ, _))
+                && matches!(insns[k - 1], Insn::Op(op::IAND))
+                && int_constant(&insns[k - 2]) == Some(bit)
+                && matches!(insns[k - 3], Insn::Var(op::ILOAD, slot) if slot == mask_slot as i32)
+        })
+        .ok_or_else(malformed)?;
+    let Insn::Jump(_, target) = insns[test] else {
+        return Err(malformed());
+    };
+    let end = (test + 1..insns.len())
+        .find(|&k| matches!(insns[k], Insn::Label(label) if label == target))
+        .ok_or_else(malformed)?;
+    let body = &insns[test + 1..end];
+    let Some((last, value)) = body.split_last() else {
+        return Err(malformed());
+    };
+    let Insn::Var(op::ASTORE, slot) = last else {
+        return Err(malformed());
+    };
+    if *slot != store
+        || value.iter().any(|insn| {
+            matches!(
+                insn,
+                Insn::Var(..)
+                    | Insn::Iinc(..)
+                    | Insn::Label(_)
+                    | Insn::Jump(..)
+                    | Insn::TableSwitch { .. }
+                    | Insn::LookupSwitch { .. }
+            )
+        })
+    {
+        return Err(malformed());
+    }
+    Ok(value.to_vec())
+}
+
+/// Whether the value that a return at `index` returns is the result of a call that yields a value: the
+/// instruction before the return is a call with a non-void result.
+fn returns_call_value(insns: &[Insn], index: usize) -> bool {
+    matches!(
+        insns[..index].iter().rev().find(|insn| !matches!(insn, Insn::Label(_))),
+        Some(Insn::Method(_, _, _, descriptor, _)) if !descriptor.ends_with('V')
+    )
+}
+
+fn int_constant(insn: &Insn) -> Option<i32> {
+    match insn {
+        Insn::Op(opcode) if (op::ICONST_0..=op::ICONST_5).contains(opcode) => {
+            Some(opcode - op::ICONST_0)
+        }
+        Insn::IntOp(op::BIPUSH | op::SIPUSH, value) => Some(*value),
+        _ => None,
+    }
+}
+
 /// Expands a call of an inline function of a library. The receiver (of an extension) and the value
 /// arguments are evaluated into the slots of the method's parameters, and the lambda literals are
 /// given to the body as the lambda parameters are called. Returns the descriptor of the result.
@@ -763,11 +834,17 @@ pub fn expand<'a>(
             function.name
         ));
     }
-    for (argument, parameter) in args.iter().zip(&function.params) {
+    for (index, (argument, parameter)) in args.iter().zip(&function.params).enumerate() {
         if let Argument::Vararg(elements) = argument {
             descriptors.push(code::parameter_descriptor(parameter)?);
             types.push(parameter.ty.clone());
             passed.push(Passed::Vararg(elements));
+            continue;
+        }
+        if let Argument::Default = argument {
+            descriptors.push(code::parameter_descriptor(parameter)?);
+            types.push(parameter.ty.clone());
+            passed.push(Passed::Default(index));
             continue;
         }
         let Argument::Value(value) = argument else {
@@ -822,11 +899,32 @@ pub fn expand<'a>(
         slot_of.push(next_parameter);
         next_parameter += Kind::width(descriptor);
     }
+    let mut defaults: HashMap<usize, Vec<Insn>> = HashMap::new();
+    if passed
+        .iter()
+        .any(|parameter| matches!(parameter, Passed::Default(_)))
+    {
+        let default_descriptor = format!("({}I{OBJECT}){result}", descriptors.concat());
+        let default_method =
+            facades.library_method(&part, &format!("{jvm_name}$default"), &default_descriptor)?;
+        for (index, parameter) in passed.iter().enumerate() {
+            if let Passed::Default(parameter_index) = parameter {
+                let bit = 1i32 << *parameter_index;
+                let value = default_value(
+                    &default_method.code,
+                    next_parameter,
+                    bit,
+                    slot_of[index] as i32,
+                )?;
+                defaults.insert(index, value);
+            }
+        }
+    }
     let mut lambda_slots: HashMap<u32, Rc<Lambda<'a>>> = HashMap::new();
     let unit_expansion = passed.iter().any(|parameter| match parameter {
         Passed::Lambda(lambda) => lambda::function_types(&lambda.ty)
             .is_ok_and(|(_, ret)| matches!(&ret, Type::Class { id, .. } if id.internal_name() == "kotlin/Unit")),
-        Passed::Value(_) | Passed::Vararg(_) => false,
+        Passed::Value(_) | Passed::Vararg(_) | Passed::Default(_) => false,
     });
     for (index, parameter) in passed.iter().enumerate() {
         if let Passed::Lambda(lambda) = parameter {
@@ -852,6 +950,7 @@ pub fn expand<'a>(
             && descriptors[index].starts_with('L')
             && let Some((local_slot, local_descriptor)) = code.slots.get(id).cloned()
             && local_descriptor.starts_with('L')
+            && !code.is_parameter(local_slot)
         {
             aliases.insert(slot_of[index], local_slot);
         }
@@ -902,6 +1001,12 @@ pub fn expand<'a>(
             code::vararg_array(code, facades, function, elements)?;
             code.store(&descriptors[index], new_slot(slot_of[index]));
         }
+        if let Passed::Default(_) = parameter {
+            for insn in &defaults[&index] {
+                code.insn(insn.clone());
+            }
+            code.store(&descriptors[index], new_slot(slot_of[index]));
+        }
     }
 
     let LineMap {
@@ -926,6 +1031,9 @@ pub fn expand<'a>(
         .locals
         .iter()
         .filter(|local| !lambda_slots.contains_key(&(local.index as u32)))
+        // An `@InlineOnly` function's parameters have no entries in the caller's table (kotlinc,
+        // `reader` in `kotlin/io/ByteStreamsKt`); an inline function's do (`$this$map$iv`).
+        .filter(|local| !(library.inline_only && (local.index as u32) < next_parameter))
         .collect();
     let insns = &library.code.insns;
     let last_real = insns
@@ -1071,7 +1179,11 @@ pub fn expand<'a>(
                 if index == last_real {
                     // A value returned after a call that yields a value ends with a `nop`; a `Unit`
                     // lambda's expansion does not.
-                    if *opcode == op::ARETURN && !unit_expansion && !code.in_reference {
+                    if *opcode == op::ARETURN
+                        && !unit_expansion
+                        && !code.in_reference
+                        && (!library.inline_only || returns_call_value(insns, index))
+                    {
                         code.op(op::NOP);
                     }
                     // The return of the expansion is on the call's line; a reference has no lines.
