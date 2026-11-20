@@ -628,7 +628,9 @@ fn reference_lambda<'a>(
         })
         .collect();
     // A constructor reference has no receiver: its values are the constructor's arguments.
+    // A static member (a companion's or a Java class's static method) has no receiver.
     let (receiver, rest) = if !constructor
+        && !function.flags.is_static
         && (function.receiver.is_some() || matches!(function.owner, Owner::Class(_)))
     {
         let (first, rest) = values

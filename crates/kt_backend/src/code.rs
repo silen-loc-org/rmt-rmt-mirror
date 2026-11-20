@@ -5305,17 +5305,27 @@ fn safe_access<'a>(
     code: &mut Code<'a>,
     facades: &Module<'a>,
     receiver: &Expr<'a>,
+    smart: Option<Type>,
     fallback: Option<&Expr<'a>>,
     access: impl FnOnce(Expr<'a>) -> Expr<'a>,
 ) -> Result<String, String> {
-    let receiver_descriptor = expression(code, facades, receiver)?;
+    let mut receiver_descriptor = expression(code, facades, receiver)?;
     code.op(op::DUP);
     let null = code.new_label();
     let end = code.new_label();
     code.insn(Insn::Jump(op::IFNULL, null));
+    // A smart cast of the receiver to a primitive (`Long?` to `Long`) is unboxed once it is not null.
+    let ty = smart.clone().unwrap_or_else(|| receiver.ty());
+    if let Some(target) = &smart
+        && receiver_descriptor.starts_with('L')
+        && let Ok(wanted) = descriptor(target)
+        && !wanted.starts_with('L')
+    {
+        receiver_descriptor = crate::lambda::unbox_result(code, &wanted)?;
+    }
     let stacked = Expr::GetLocal {
         id: STACKED,
-        ty: receiver.ty(),
+        ty,
         line: receiver.line(),
     };
     let plain = access(stacked);
@@ -5371,7 +5381,7 @@ fn safe_property_with<'a>(
     line: u32,
     fallback: Option<&Expr<'a>>,
 ) -> Result<String, String> {
-    safe_access(code, facades, receiver, fallback, |stacked| {
+    safe_access(code, facades, receiver, None, fallback, |stacked| {
         Expr::GetProperty {
             property: property.clone(),
             dispatch: Some(Box::new(stacked)),
@@ -5402,14 +5412,27 @@ fn safe_call_with<'a>(
     else {
         return Err("a safe call is a call".to_owned());
     };
-    let receiver = extension
+    let mut receiver = extension
         .as_deref()
         .or(dispatch.as_deref())
         .ok_or_else(|| format!("a safe call of `{}` has no receiver", function.name))?;
+    // The receiver is tested for `null` as it is: a smart cast to its non-null type comes after the test.
+    let mut smart = None;
+    while let Expr::TypeOp {
+        operator: kt_front::fir::TypeOperator::SmartCast,
+        operand,
+        target,
+        ..
+    } = receiver
+        && descriptor(target).is_ok_and(|wanted| !wanted.starts_with('L'))
+    {
+        smart = Some(target.clone());
+        receiver = operand;
+    }
     // The explicit receiver of `?.` is the extension receiver when there is one: a member extension
     // of an implicit dispatch receiver (a companion) is called on it.
     let on_dispatch = dispatch.is_some() && extension.is_none();
-    safe_access(code, facades, receiver, fallback, |stacked| {
+    safe_access(code, facades, receiver, smart, fallback, |stacked| {
         let stacked = Box::new(stacked);
         let (dispatch, extension) = if on_dispatch {
             (Some(stacked), None)
