@@ -578,6 +578,17 @@ thread_local! {
     /// The module's value classes, by internal name, with the descriptor of their underlying value.
     /// Set by `set_value_classes`; a non-null value of such a class is that descriptor.
     static VALUE_CLASSES: RefCell<HashMap<String, String>> = RefCell::new(HashMap::new());
+    static OBJECT_CLASSES: RefCell<std::collections::HashSet<String>> = RefCell::new(std::collections::HashSet::new());
+}
+
+/// Sets the `object` classes of the module, whose `this` is the singleton `INSTANCE`.
+pub fn set_object_classes(classes: std::collections::HashSet<String>) {
+    OBJECT_CLASSES.with(|table| *table.borrow_mut() = classes);
+}
+
+/// Whether a class of the module is an `object`.
+pub fn is_object_class(internal: &str) -> bool {
+    OBJECT_CLASSES.with(|table| table.borrow().contains(internal))
 }
 
 /// Sets the value classes of the module: each with the descriptor of its underlying value.
@@ -5267,9 +5278,20 @@ pub fn load_this<'a>(code: &mut Code<'a>, class: &ClassId) -> Result<String, Str
     let name = class.internal_name();
     let descriptor = format!("L{name};");
     let slot = code.this_slot;
-    if code.this_class.as_deref() == Some(name.as_str()) {
-        let slot = slot.ok_or_else(|| format!("`this` of {name} is not available here"))?;
+    if code.this_class.as_deref() == Some(name.as_str())
+        && let Some(slot) = slot
+    {
         code.load(&descriptor, slot);
+        return Ok(descriptor);
+    }
+    // An object's `this` outside its own methods is its singleton, as kotlinc reads it.
+    if is_object_class(&name) {
+        code.insn(Insn::Field(
+            op::GETSTATIC,
+            name.clone(),
+            "INSTANCE".to_owned(),
+            descriptor.clone(),
+        ));
         return Ok(descriptor);
     }
     match (code.outer_field.clone(), slot, code.this_class.clone()) {

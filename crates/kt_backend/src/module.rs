@@ -152,6 +152,14 @@ impl<'a> Module<'a> {
             })
             .collect();
         crate::code::set_value_classes(value_classes);
+        let objects = check
+            .classes
+            .iter()
+            .flatten()
+            .filter(|class| class.symbol.kind == ClassKind::Object)
+            .map(|class| class.symbol.id.internal_name())
+            .collect();
+        crate::code::set_object_classes(objects);
         let interfaces = check
             .classes
             .iter()
