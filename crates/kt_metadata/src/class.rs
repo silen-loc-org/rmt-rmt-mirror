@@ -52,6 +52,7 @@ const FIELD_PROPERTY_FLAGS: u32 = 11;
 const FIELD_PROPERTY_GETTER_FLAGS: u32 = 7;
 const FIELD_PROPERTY_SIGNATURE_FIELD: u32 = 1;
 const FIELD_PROPERTY_SIGNATURE_GETTER: u32 = 3;
+const FIELD_PROPERTY_SIGNATURE_SETTER: u32 = 4;
 const FIELD_TYPE_CLASS_NAME: u32 = 6;
 const FIELD_TYPE_NULLABLE: u32 = 3;
 const FIELD_VALUE_PARAMETER_NAME: u32 = 2;
@@ -128,6 +129,9 @@ pub struct PropertySignature {
     pub nullable: bool,
     pub getter_name: String,
     pub getter_descriptor: String,
+    /// The setter of a `var` that has one (`setX`), and its descriptor; empty when there is none.
+    pub setter_name: String,
+    pub setter_descriptor: String,
 }
 
 /// Encodes the `Class` message of a class with the given superclass, which is `kotlin/Any` for a
@@ -174,6 +178,9 @@ fn property_message(strings: &mut StringTable, property: &PropertySignature) -> 
     // A private property has no getter, which its metadata does not name.
     let getter = (!property.getter_name.is_empty())
         .then(|| method_signature(strings, &property.getter_name, &property.getter_descriptor));
+    // The setter's names are numbered after the getter's, before the field's.
+    let setter = (!property.setter_name.is_empty())
+        .then(|| method_signature(strings, &property.setter_name, &property.setter_descriptor));
     // The field's name is the property's, which kotlinc leaves out.
     let field = match &property.field_descriptor {
         Some(descriptor) => {
@@ -195,6 +202,9 @@ fn property_message(strings: &mut StringTable, property: &PropertySignature) -> 
     }
     if let Some(getter) = getter {
         jvm.message(FIELD_PROPERTY_SIGNATURE_GETTER, getter);
+    }
+    if let Some(setter) = setter {
+        jvm.message(FIELD_PROPERTY_SIGNATURE_SETTER, setter);
     }
     message.message(FIELD_PROPERTY_SIGNATURE, jvm);
     message

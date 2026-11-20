@@ -610,6 +610,8 @@ pub fn value_class<'a>(
         nullable: false,
         getter_name: getter.clone(),
         getter_descriptor: format!("(){STRING}"),
+        setter_name: String::new(),
+        setter_descriptor: String::new(),
     };
     let functions = vec![
         mangled_function(

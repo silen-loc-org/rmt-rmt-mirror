@@ -1740,6 +1740,12 @@ fn set_property<'a>(
     dispatch: Option<&Expr<'a>>,
     value: &Expr<'a>,
 ) -> Result<(), String> {
+    if let kt_front::fir::PropertyTarget::Property(symbol) = property
+        && symbol.origin != Origin::Java
+        && let Owner::Class(owner) = &symbol.owner
+    {
+        return set_source_property(code, facades, symbol, owner, dispatch, value);
+    }
     let kt_front::fir::PropertyTarget::JavaAccessor {
         setter: Some(setter),
         ..
@@ -1774,6 +1780,53 @@ fn set_property<'a>(
         setter.name.clone(),
         function_descriptor(setter)?,
         interface,
+    ));
+    Ok(())
+}
+
+/// An assignment to a `var` of a source class: inside the class (on its `this`) the field is stored
+/// directly; any other value of the class goes through its setter, as kotlinc does.
+fn set_source_property<'a>(
+    code: &mut Code<'a>,
+    facades: &Module<'a>,
+    symbol: &kt_front::symbols::PropertySymbol<'a>,
+    owner: &ClassId,
+    dispatch: Option<&Expr<'a>>,
+    value: &Expr<'a>,
+) -> Result<(), String> {
+    let receiver =
+        dispatch.ok_or_else(|| format!("the property {} needs a receiver", symbol.name))?;
+    let descriptor = descriptor(&symbol.ty)?;
+    let owner_name = owner.internal_name();
+    let inside = matches!(receiver, Expr::This { .. })
+        && code.this_class.as_deref() == Some(owner_name.as_str());
+    if inside {
+        load_this(code, owner)?;
+        let pushed = expression(code, facades, value)?;
+        checkcast_parameter(code, value, &pushed, &symbol.ty)?;
+        code.insn(Insn::Field(
+            op::PUTFIELD,
+            owner_name,
+            symbol.name.clone(),
+            descriptor,
+        ));
+        return Ok(());
+    }
+    if symbol.visibility == kt_front::symbols::Visibility::Private {
+        return Err(format!(
+            "assigning the private property {} of another class is not lowered yet",
+            symbol.name
+        ));
+    }
+    expression(code, facades, receiver)?;
+    let pushed = expression(code, facades, value)?;
+    checkcast_parameter(code, value, &pushed, &symbol.ty)?;
+    code.insn(Insn::Method(
+        op::INVOKEVIRTUAL,
+        owner_name,
+        setter_name(&symbol.name),
+        format!("({descriptor})V"),
+        false,
     ));
     Ok(())
 }
@@ -2072,6 +2125,15 @@ fn get_property<'a>(
 }
 
 /// The JVM name of the getter of a property: `get` and the name with a capital first letter.
+/// The JVM name of a property's setter: `setX`.
+pub fn setter_name(property: &str) -> String {
+    let mut chars = property.chars();
+    match chars.next() {
+        Some(first) => format!("set{}{}", first.to_uppercase(), chars.as_str()),
+        None => "set".to_owned(),
+    }
+}
+
 pub fn getter_name(property: &str) -> String {
     let mut chars = property.chars();
     match chars.next() {

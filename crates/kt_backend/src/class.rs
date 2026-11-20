@@ -164,13 +164,12 @@ pub fn class<'a>(
         let getter_expression = checked.property_initializers.iter().any(|initialized| {
             initialized.symbol.name == property.name && initialized.getter.is_some()
         });
-        if property.is_var
-            || property.receiver.is_some()
+        if property.receiver.is_some()
             || (property.constructor_parameter.is_none() && !initialized && !getter_expression)
             || (custom_getter && !getter_expression && property.constructor_parameter.is_none())
         {
             return Err(format!(
-                "class {name}: only `val` properties with an initializer or a constructor parameter are lowered yet"
+                "class {name}: only properties with an initializer or a constructor parameter are lowered yet"
             ));
         }
     }
@@ -255,7 +254,12 @@ pub fn class<'a>(
                 ),
             };
             fields.push(FieldNode {
-                access: op::ACC_PRIVATE | op::ACC_FINAL,
+                // A `var`'s field is not final.
+                access: if property.is_var {
+                    op::ACC_PRIVATE
+                } else {
+                    op::ACC_PRIVATE | op::ACC_FINAL
+                },
                 name: field_name,
                 descriptor: field_descriptor,
                 signature,
@@ -295,7 +299,8 @@ pub fn class<'a>(
                         || nullable_primitive(&property.ty)))
                 .then(|| descriptor.clone())
             }),
-            flags: if delegate.is_some() {
+            // A `var` sets the `IS_VAR` flag.
+            flags: (if delegate.is_some() {
                 DELEGATED_PROPERTY_FLAGS | if overriding { OPEN_BITS } else { 0 }
             } else if private {
                 514
@@ -303,7 +308,13 @@ pub fn class<'a>(
                 518 | OPEN_BITS
             } else {
                 0
-            },
+            })
+            .max(if property.is_var && !private { 518 } else { 0 })
+                | if property.is_var {
+                    IS_VAR_BIT | HAS_SETTER_BIT
+                } else {
+                    0
+                },
             name: property.name.clone(),
             class_name: code::metadata_class(&property.ty)?,
             nullable: code::is_marked_nullable(&property.ty),
@@ -313,6 +324,17 @@ pub fn class<'a>(
                 getter.clone()
             },
             getter_descriptor: format!("(){descriptor}"),
+            // A `var` has a setter, unless it is private (then its field is written directly).
+            setter_name: if property.is_var && !private {
+                crate::code::setter_name(&property.name)
+            } else {
+                String::new()
+            },
+            setter_descriptor: if property.is_var && !private {
+                format!("({descriptor})V")
+            } else {
+                String::new()
+            },
         });
         if property.visibility != Visibility::Private {
             getters.push((property.clone(), getter, descriptor));
@@ -387,6 +409,21 @@ pub fn class<'a>(
         };
         method.signature = generic_property_signature(&property.ty, &class_scope)?
             .map(|signature| format!("(){signature}"));
+        methods.push(method);
+    }
+    for property in symbol
+        .properties
+        .iter()
+        .filter(|p| p.is_var && p.visibility != Visibility::Private)
+    {
+        let descriptor = code::descriptor(&property.ty)?;
+        let line = property
+            .declaration
+            .filter(|_| property.constructor_parameter.is_none())
+            .map_or(checked.line, |declaration| declaration.line);
+        let mut method = setter_method(&name, line, property, &descriptor);
+        method.signature = generic_property_signature(&property.ty, &class_scope)?
+            .map(|signature| format!("({signature})V"));
         methods.push(method);
     }
     for secondary in &checked.secondary {
@@ -898,6 +935,20 @@ fn constructor_method<'a>(
         let Some(initializer) = &initialized.initializer else {
             continue;
         };
+        // A `var` with a default constant as its initializer is not stored, as kotlinc does not store it.
+        if initialized.symbol.is_var
+            && matches!(
+                initializer,
+                Expr::Const {
+                    value: kt_front::fir::Constant::Int(0)
+                        | kt_front::fir::Constant::Boolean(false)
+                        | kt_front::fir::Constant::Null,
+                    ..
+                }
+            )
+        {
+            continue;
+        }
         let descriptor = code::descriptor(&initialized.symbol.ty)?;
         code.line(initialized.line);
         code.insn(Insn::Var(op::ALOAD, 0));
@@ -955,6 +1006,57 @@ fn constructor_method<'a>(
 
 /// `public final T getName() { return this.name; }`: the field, read in the class, with the line of
 /// the class declaration.
+/// `public void setX(T value)`: a `value` that is not null is checked as `<set-?>`, then stored in the
+/// field.
+fn setter_method(
+    class: &str,
+    line: u32,
+    property: &kt_front::symbols::PropertySymbol<'_>,
+    descriptor: &str,
+) -> MethodNode {
+    let mut code = Code::default();
+    let start = code.new_label();
+    code.mark(start);
+    code.this_local(class, start);
+    let slot = code.anonymous_parameter("<set-?>", descriptor, start);
+    code.line(line);
+    if nullability(&property.ty) == Some(NOT_NULL) && descriptor.starts_with('L') {
+        code.insn(Insn::Var(op::ALOAD, i32::from(slot)));
+        code.insn(Insn::Ldc(Constant::String("<set-?>".to_owned())));
+        code.insn(Insn::Method(
+            op::INVOKESTATIC,
+            "kotlin/jvm/internal/Intrinsics".to_owned(),
+            "checkNotNullParameter".to_owned(),
+            "(Ljava/lang/Object;Ljava/lang/String;)V".to_owned(),
+            false,
+        ));
+    }
+    code.insn(Insn::Var(op::ALOAD, 0));
+    code.load(descriptor, slot);
+    code.insn(Insn::Field(
+        op::PUTFIELD,
+        class.to_owned(),
+        property.name.clone(),
+        descriptor.to_owned(),
+    ));
+    code.op(op::RETURN);
+    let end = code.new_label();
+    code.mark(end);
+    let setter = crate::code::setter_name(&property.name);
+    MethodNode {
+        access: op::ACC_PUBLIC | op::ACC_FINAL,
+        name: setter,
+        descriptor: format!("({descriptor})V"),
+        signature: None,
+        exceptions: Vec::new(),
+        visible_annotations: Vec::new(),
+        invisible_annotations: Vec::new(),
+        visible_parameter_annotations: Vec::new(),
+        invisible_parameter_annotations: Vec::new(),
+        code: Some(code.finish(end)),
+    }
+}
+
 fn getter_method<'a>(
     class: &str,
     line: u32,
@@ -1378,6 +1480,8 @@ fn interface_class<'a>(
             nullable: code::is_marked_nullable(&property.ty),
             getter_name: code::getter_name(&property.name),
             getter_descriptor: format!("(){descriptor}"),
+            setter_name: String::new(),
+            setter_descriptor: String::new(),
         });
     }
     let has_defaults = getters.iter().chain(&checked.functions).any(|f| {
@@ -2479,6 +2583,8 @@ fn companion_class<'a>(
                 nullable: false,
                 getter_name: getter,
                 getter_descriptor: format!("(){descriptor}"),
+                setter_name: String::new(),
+                setter_descriptor: String::new(),
             });
             continue;
         }
@@ -2521,6 +2627,8 @@ fn companion_class<'a>(
             nullable: false,
             getter_name: getter,
             getter_descriptor: format!("(){descriptor}"),
+            setter_name: String::new(),
+            setter_descriptor: String::new(),
         });
     }
     let mut fields = Vec::new();
@@ -2924,6 +3032,11 @@ fn visibility_bits(visibility: Visibility) -> i32 {
         _ => 3,
     }
 }
+
+/// The `IS_VAR` flag of a property, which a `var` sets.
+const IS_VAR_BIT: i32 = 1 << 8;
+/// The `HAS_SETTER` flag of a property, which a `var` sets (the default flags are 518).
+const HAS_SETTER_BIT: i32 = 1 << 10;
 
 /// The `Signature` of a field or a getter of a property type that is generic, or a type parameter.
 fn generic_property_signature(
