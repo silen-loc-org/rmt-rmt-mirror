@@ -98,6 +98,8 @@ pub struct Module<'a> {
     class_lines: HashMap<String, u32>,
     /// The facade and the method name of each local function that is lowered, by the checker's key.
     local_functions: RefCell<HashMap<u32, (String, String)>>,
+    /// The outer class and the field that holds the instance, of each companion object of the module.
+    companions: HashMap<String, (String, String)>,
 }
 
 /// The declared variance of a class's type parameters (`in`, `out` or invariant), and whether the
@@ -256,6 +258,19 @@ impl<'a> Module<'a> {
             library_variance: RefCell::new(HashMap::new()),
             members: RefCell::new(Vec::new()),
             local_functions: RefCell::new(HashMap::new()),
+            companions: check
+                .classes
+                .iter()
+                .flatten()
+                .filter_map(|class| {
+                    let companion = class.symbol.companion.as_ref()?;
+                    let field = crate::class::companion_simple_name(&class.symbol)?;
+                    Some((
+                        companion.internal_name(),
+                        (class.symbol.id.internal_name(), field),
+                    ))
+                })
+                .collect(),
             class_lines: check
                 .classes
                 .iter()
@@ -398,6 +413,11 @@ impl<'a> Module<'a> {
             .filter(|(name, _)| name == owner)
             .map(|(_, member)| member.clone())
             .collect()
+    }
+
+    /// The outer class and the field that holds the instance, when the class is a companion object.
+    pub fn companion_of(&self, internal: &str) -> Option<(String, String)> {
+        self.companions.get(internal).cloned()
     }
 
     /// Records the owner and the method name of a local function, by the checker's key.

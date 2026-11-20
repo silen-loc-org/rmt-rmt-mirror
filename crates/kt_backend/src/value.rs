@@ -703,6 +703,7 @@ fn mangled_function(
     jvm_descriptor: String,
 ) -> FunctionSignature {
     FunctionSignature {
+        annotations: Vec::new(),
         declared: u32::MAX,
         jvm_descriptor: Some(jvm_descriptor),
         jvm_name: Some(jvm_name.to_owned()),

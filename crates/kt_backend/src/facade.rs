@@ -1013,7 +1013,10 @@ pub fn lower_function<'a>(
         descriptor
     };
     // A `@JvmStatic` member of a class is a static method of it, without a receiver.
-    let is_static = instance.is_some() && symbol.flags.jvm_static;
+    // A `@JvmStatic` member of a companion is an instance method of the companion; the outer class has
+    // its static method.
+    let is_static = instance.is_some_and(|class| facades.companion_of(class).is_none())
+        && symbol.flags.jvm_static;
     let open = instance.is_some() && !is_static && symbol.modality == Modality::Open;
     let private = symbol.visibility == Visibility::Private || fields.local_name.is_some();
     let abstract_member = instance.is_some() && !is_static && symbol.modality == Modality::Abstract;
@@ -1269,7 +1272,11 @@ pub fn lower_function<'a>(
         descriptor,
         signature: generic_signature(symbol, &names, &scope, facades)?,
         exceptions: Vec::new(),
-        visible_annotations: Vec::new(),
+        visible_annotations: if symbol.flags.jvm_static && instance.is_some() {
+            vec![annotation("Lkotlin/jvm/JvmStatic;")]
+        } else {
+            Vec::new()
+        },
         invisible_annotations: return_annotations,
         visible_parameter_annotations: Vec::new(),
         invisible_parameter_annotations: if !private
@@ -1286,6 +1293,11 @@ pub fn lower_function<'a>(
         },
     };
     let signature = FunctionSignature {
+        annotations: if symbol.flags.jvm_static && instance.is_some() {
+            vec!["kotlin/jvm/JvmStatic".to_owned()]
+        } else {
+            Vec::new()
+        },
         declared: symbol.declaration.map_or(0, |declaration| declaration.line),
         receiver: symbol
             .receiver

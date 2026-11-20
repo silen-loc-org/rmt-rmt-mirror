@@ -41,13 +41,39 @@ pub fn reference_instance<'a>(
     ty: &Type,
     line: u32,
 ) -> Result<String, String> {
+    reference_value(code, facades, function, ty, line, None)
+}
+
+/// The value of a reference to a member function bound to a receiver (`companion::f`, `Tag::of` with
+/// the companion object): an instance of the synthetic class, which takes the receiver in its
+/// constructor and keeps it in the `receiver` field of `FunctionReferenceImpl`.
+pub fn bound_reference_instance<'a>(
+    code: &mut Code<'a>,
+    facades: &Module<'a>,
+    function: &FunctionSymbol<'a>,
+    ty: &Type,
+    receiver: &kt_front::fir::Expr<'a>,
+    line: u32,
+) -> Result<String, String> {
+    reference_value(code, facades, function, ty, line, Some(receiver))
+}
+
+fn reference_value<'a>(
+    code: &mut Code<'a>,
+    facades: &Module<'a>,
+    function: &FunctionSymbol<'a>,
+    ty: &Type,
+    line: u32,
+    bound: Option<&kt_front::fir::Expr<'a>>,
+) -> Result<String, String> {
     let Owner::Class(declaring) = &function.owner else {
         return Err(format!(
             "{}: a reference to a function that is not a member of a class is not lowered yet",
             function.name
         ));
     };
-    if function.receiver.is_some() || function.flags.jvm_static {
+    // A `@JvmStatic` member of a companion is called on the companion, as a bound reference does.
+    if function.receiver.is_some() || (function.flags.jvm_static && bound.is_none()) {
         return Err(format!(
             "{}: a reference to an extension or a static member is not lowered yet",
             function.name
@@ -73,8 +99,13 @@ pub fn reference_instance<'a>(
         }
         other => function_types(other)?,
     };
-    // The function type takes the receiver, then the first parameters; the rest must have defaults.
-    let provided = params.len().saturating_sub(1);
+    // The function type takes the receiver, then the first parameters, unless the reference is bound
+    // to its receiver; the rest must have defaults.
+    let provided = if bound.is_some() {
+        params.len()
+    } else {
+        params.len().saturating_sub(1)
+    };
     let omitted = function.params.get(provided..).unwrap_or_default();
     if params.is_empty()
         || provided > function.params.len()
@@ -107,6 +138,7 @@ pub fn reference_instance<'a>(
     let number = facades.next_reference(&outer, &method_name);
     let name = format!("{outer}${method_name}${number}");
     let class = reference_class(&ReferenceClass {
+        bound: bound.is_some(),
         name: &name,
         owner: &owner,
         owner_interface,
@@ -126,12 +158,26 @@ pub fn reference_instance<'a>(
         enclosing: &code.function_descriptor,
     })?;
     facades.add_synthetic(class);
-    code.insn(Insn::Field(
-        op::GETSTATIC,
-        name.clone(),
-        "INSTANCE".to_owned(),
-        format!("L{name};"),
-    ));
+    match bound {
+        None => code.insn(Insn::Field(
+            op::GETSTATIC,
+            name.clone(),
+            "INSTANCE".to_owned(),
+            format!("L{name};"),
+        )),
+        Some(receiver) => {
+            code.insn(Insn::Type(op::NEW, name.clone()));
+            code.op(op::DUP);
+            code::expression(code, facades, receiver)?;
+            code.insn(Insn::Method(
+                op::INVOKESPECIAL,
+                name.clone(),
+                "<init>".to_owned(),
+                format!("({OBJECT})V"),
+                false,
+            ));
+        }
+    }
     code.insn(Insn::Type(op::CHECKCAST, interface.clone()));
     Ok(format!("L{interface};"))
 }
@@ -143,6 +189,8 @@ fn is_reference(descriptor: &str) -> bool {
 
 /// What a reference class is made of.
 struct ReferenceClass<'r, 'a> {
+    /// Whether the reference is bound to a receiver, which its constructor takes.
+    bound: bool,
     name: &'r str,
     owner: &'r str,
     owner_interface: bool,
@@ -172,11 +220,16 @@ fn reference_class<'a>(class: &ReferenceClass<'_, 'a>) -> Result<ClassNode, Stri
         .to_owned();
 
     // The parameters of `invoke`: the receiver, then the parameters that the function type passes.
-    let mut parameters = vec![(format!("L{};", class.owner), true)];
+    let mut parameters = if class.bound {
+        Vec::new()
+    } else {
+        vec![(format!("L{};", class.owner), true)]
+    };
+    let skipped = usize::from(!class.bound);
     for (value, ty) in function
         .params
         .iter()
-        .zip(class.params.iter().skip(1))
+        .zip(class.params.iter().skip(skipped))
         .take(class.provided)
     {
         let value_descriptor = code::parameter_descriptor(value)?;
@@ -224,6 +277,10 @@ fn reference_class<'a>(class: &ReferenceClass<'_, 'a>) -> Result<ClassNode, Stri
     init.this_local(name, start);
     init.insn(Insn::Var(op::ALOAD, 0));
     init.push_int(class.params.len() as i32);
+    if class.bound {
+        let receiver = init.anonymous_parameter("receiver0", OBJECT, start);
+        init.insn(Insn::Var(op::ALOAD, i32::from(receiver)));
+    }
     init.insn(Insn::Ldc(Constant::Class(class.owner.to_owned())));
     init.insn(Insn::Ldc(Constant::String(function.name.clone())));
     init.insn(Insn::Ldc(Constant::String(format!(
@@ -234,7 +291,12 @@ fn reference_class<'a>(class: &ReferenceClass<'_, 'a>) -> Result<ClassNode, Stri
         op::INVOKESPECIAL,
         class.superclass.to_owned(),
         "<init>".to_owned(),
-        "(ILjava/lang/Class;Ljava/lang/String;Ljava/lang/String;I)V".to_owned(),
+        if class.bound {
+            "(ILjava/lang/Object;Ljava/lang/Class;Ljava/lang/String;Ljava/lang/String;I)V"
+                .to_owned()
+        } else {
+            "(ILjava/lang/Class;Ljava/lang/String;Ljava/lang/String;I)V".to_owned()
+        },
         false,
     ));
     init.op(op::RETURN);
@@ -243,7 +305,11 @@ fn reference_class<'a>(class: &ReferenceClass<'_, 'a>) -> Result<ClassNode, Stri
     let constructor = method(
         0,
         "<init>",
-        "()V".to_owned(),
+        if class.bound {
+            format!("({OBJECT})V")
+        } else {
+            "()V".to_owned()
+        },
         init,
         end,
         Vec::new(),
@@ -271,7 +337,22 @@ fn reference_class<'a>(class: &ReferenceClass<'_, 'a>) -> Result<ClassNode, Stri
             ));
         }
     }
-    invoke.line(class.line);
+    if !class.bound {
+        invoke.line(class.line);
+    }
+    if class.bound {
+        // The bound receiver is read from the `receiver` field, which `FunctionReferenceImpl` has, on
+        // the line of the reference.
+        invoke.insn(Insn::Var(op::ALOAD, 0));
+        invoke.insn(Insn::Field(
+            op::GETFIELD,
+            name.to_owned(),
+            "receiver".to_owned(),
+            OBJECT.to_owned(),
+        ));
+        invoke.insn(Insn::Type(op::CHECKCAST, class.owner.to_owned()));
+        invoke.line(class.line);
+    }
     for slot in &slots {
         invoke.insn(Insn::Var(op::ALOAD, i32::from(*slot)));
     }
@@ -336,6 +417,7 @@ fn reference_class<'a>(class: &ReferenceClass<'_, 'a>) -> Result<ClassNode, Stri
             .collect::<Vec<_>>(),
     )?;
 
+    // An unbound reference is a singleton: its `INSTANCE` is made by the static initializer.
     let mut clinit = Code::default();
     let start = clinit.new_label();
     clinit.mark(start);
@@ -388,16 +470,24 @@ fn reference_class<'a>(class: &ReferenceClass<'_, 'a>) -> Result<ClassNode, Stri
         }],
         visible_annotations: vec![synthetic_metadata()],
         invisible_annotations: Vec::new(),
-        fields: vec![FieldNode {
-            access: op::ACC_PUBLIC | op::ACC_STATIC | op::ACC_FINAL,
-            name: "INSTANCE".to_owned(),
-            descriptor: format!("L{name};"),
-            signature: None,
-            constant: None,
-            visible_annotations: Vec::new(),
-            invisible_annotations: Vec::new(),
-        }],
-        methods: vec![constructor, invoke_method, bridge, initializer],
+        fields: if class.bound {
+            Vec::new()
+        } else {
+            vec![FieldNode {
+                access: op::ACC_PUBLIC | op::ACC_STATIC | op::ACC_FINAL,
+                name: "INSTANCE".to_owned(),
+                descriptor: format!("L{name};"),
+                signature: None,
+                constant: None,
+                visible_annotations: Vec::new(),
+                invisible_annotations: Vec::new(),
+            }]
+        },
+        methods: if class.bound {
+            vec![constructor, invoke_method, bridge]
+        } else {
+            vec![constructor, invoke_method, bridge, initializer]
+        },
     })
 }
 

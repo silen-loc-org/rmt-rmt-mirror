@@ -230,6 +230,8 @@ pub struct FunctionSignature {
     /// Whether the function records the version requirement that kotlinc gives an inline function
     /// with a function-typed parameter: entry 0 of the file's version requirement table.
     pub version_requirement: bool,
+    /// The class names of the annotations on the function (`kotlin/jvm/JvmStatic`).
+    pub annotations: Vec<String>,
     /// The flags of the function: its visibility, modality and kind, as the metadata encodes them.
     /// kotlinc leaves out the default, `DEFAULT_FLAGS`.
     pub flags: i32,
@@ -504,6 +506,7 @@ mod tests {
 
     fn unit_function(name: &str) -> FunctionSignature {
         FunctionSignature {
+            annotations: Vec::new(),
             declared: 0,
             jvm_name: None,
             receiver: None,

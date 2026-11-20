@@ -829,15 +829,6 @@ fn default_value(
     Ok(value.to_vec())
 }
 
-/// Whether the value that a return at `index` returns is the result of a call that yields a value: the
-/// instruction before the return is a call with a non-void result.
-fn returns_call_value(insns: &[Insn], index: usize) -> bool {
-    matches!(
-        insns[..index].iter().rev().find(|insn| !matches!(insn, Insn::Label(_))),
-        Some(Insn::Method(_, _, _, descriptor, _)) if !descriptor.ends_with('V')
-    )
-}
-
 fn int_constant(insn: &Insn) -> Option<i32> {
     match insn {
         Insn::Op(opcode) if (op::ICONST_0..=op::ICONST_5).contains(opcode) => {
@@ -1257,7 +1248,7 @@ pub fn expand<'a>(
                     if *opcode == op::ARETURN
                         && !unit_expansion
                         && !code.in_reference
-                        && (!library.inline_only || returns_call_value(insns, index))
+                        && !library.inline_only
                     {
                         code.op(op::NOP);
                     }

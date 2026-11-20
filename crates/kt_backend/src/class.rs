@@ -485,6 +485,9 @@ pub fn class<'a>(
     if object {
         methods.push(object_initializer(&name));
     }
+    if let Some(companion_checked) = companion {
+        methods.extend(jvm_static_bridges(checked, companion_checked)?);
+    }
     if let Some((companion_name, field)) = companion_field_init.first() {
         match companion {
             Some(companion_checked) => {
@@ -1990,6 +1993,85 @@ fn enum_initializer(
 }
 
 /// The simple name of a class's companion object: `Companion` for an unnamed one.
+/// The static method of the outer class for each `@JvmStatic` member of its companion: it reads the
+/// companion from its field and calls the member on it, as kotlinc writes it.
+fn jvm_static_bridges<'a>(
+    outer: &CheckedClass<'a>,
+    companion: &CheckedClass<'a>,
+) -> Result<Vec<MethodNode>, String> {
+    let outer_name = outer.symbol.id.internal_name();
+    let companion_name = companion.symbol.id.internal_name();
+    let field = companion_simple_name(&outer.symbol)
+        .ok_or_else(|| format!("{outer_name}: a companion is expected"))?;
+    let mut bridges = Vec::new();
+    for function in &companion.functions {
+        let symbol = &function.symbol;
+        if !symbol.flags.jvm_static {
+            continue;
+        }
+        let descriptor = code::function_descriptor(symbol)?;
+        let return_descriptor = descriptor[descriptor
+            .rfind(')')
+            .expect("a descriptor has a closing parenthesis")
+            + 1..]
+            .to_owned();
+        let mut code = Code::default();
+        let start = code.new_label();
+        code.mark(start);
+        code.insn(Insn::Field(
+            op::GETSTATIC,
+            outer_name.clone(),
+            field.clone(),
+            format!("L{companion_name};"),
+        ));
+        let mut slots = Vec::new();
+        let mut parameter_annotations = Vec::new();
+        for value in &symbol.params {
+            let parameter_descriptor = code::parameter_descriptor(value)?;
+            let slot = code.anonymous_parameter(&value.name, &parameter_descriptor, start);
+            slots.push((slot, parameter_descriptor));
+            parameter_annotations.push(
+                nullability(&value.ty)
+                    .map(annotation)
+                    .into_iter()
+                    .collect::<Vec<_>>(),
+            );
+        }
+        for (slot, parameter_descriptor) in &slots {
+            code.load(parameter_descriptor, *slot);
+        }
+        code.insn(Insn::Method(
+            op::INVOKEVIRTUAL,
+            companion_name.clone(),
+            code::method_name(symbol),
+            descriptor.clone(),
+            false,
+        ));
+        if let Some(declaration) = symbol.declaration {
+            code.line(declaration.line);
+        }
+        code.return_value(&return_descriptor);
+        let end = code.new_label();
+        code.mark(end);
+        bridges.push(MethodNode {
+            access: op::ACC_PUBLIC | op::ACC_STATIC | op::ACC_FINAL,
+            name: code::method_name(symbol),
+            descriptor,
+            signature: None,
+            exceptions: Vec::new(),
+            visible_annotations: vec![annotation("Lkotlin/jvm/JvmStatic;")],
+            invisible_annotations: nullability(&symbol.return_type)
+                .map(annotation)
+                .into_iter()
+                .collect(),
+            visible_parameter_annotations: Vec::new(),
+            invisible_parameter_annotations: parameter_annotations,
+            code: Some(code.finish(end)),
+        });
+    }
+    Ok(bridges)
+}
+
 /// The statics that a companion's properties need in the outer class, for a companion that has
 /// properties: a `private static final` field for each, typed as the property, an
 /// `access$getX$cp` accessor for each (read by the companion's getters), and the `<clinit>` that
@@ -2163,7 +2245,7 @@ fn companion_statics<'a>(
     Ok((statics, ordered, initializer))
 }
 
-fn companion_simple_name<'a>(symbol: &kt_front::symbols::ClassSymbol<'a>) -> Option<String> {
+pub fn companion_simple_name<'a>(symbol: &kt_front::symbols::ClassSymbol<'a>) -> Option<String> {
     symbol.companion.as_ref().map(|companion| {
         companion
             .relative

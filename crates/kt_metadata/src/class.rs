@@ -40,6 +40,7 @@ const FIELD_FUNCTION_NAME: u32 = 2;
 const FIELD_FUNCTION_JVM_SIGNATURE: u32 = 100;
 const FIELD_FUNCTION_RETURN_TYPE: u32 = 3;
 const FIELD_FUNCTION_RECEIVER_TYPE: u32 = 5;
+const FIELD_FUNCTION_ANNOTATION: u32 = 12;
 const FIELD_FUNCTION_VALUE_PARAMETER: u32 = 6;
 const FIELD_FUNCTION_FLAGS: u32 = 9;
 const FIELD_VALUE_PARAMETER_VARARG_ELEMENT_TYPE: u32 = 4;
@@ -227,8 +228,14 @@ fn function_message(strings: &mut StringTable, function: &FunctionSignature) -> 
         let value = value_parameter(strings, parameter);
         message.message(FIELD_FUNCTION_VALUE_PARAMETER, value);
     }
-    if function.flags != DEFAULT_FLAGS {
-        message.int32(FIELD_FUNCTION_FLAGS, function.flags);
+    // The flag `hasAnnotations` (bit 0) is set when the function has annotations.
+    let flags = if function.annotations.is_empty() {
+        function.flags
+    } else {
+        function.flags | 1
+    };
+    if flags != DEFAULT_FLAGS {
+        message.int32(FIELD_FUNCTION_FLAGS, flags);
     }
     if let Some(descriptor) = &function.jvm_descriptor {
         let mut signature = Message::new();
@@ -244,6 +251,11 @@ fn function_message(strings: &mut StringTable, function: &FunctionSignature) -> 
     if let Some(receiver) = &function.receiver {
         let receiver_type = value_type_message(strings, receiver);
         message.message(FIELD_FUNCTION_RECEIVER_TYPE, receiver_type);
+    }
+    for annotation in &function.annotations {
+        let mut value = Message::new();
+        value.int32(FIELD_ANNOTATION_ID, strings.class_name_index(annotation));
+        message.message(FIELD_FUNCTION_ANNOTATION, value);
     }
     message
 }

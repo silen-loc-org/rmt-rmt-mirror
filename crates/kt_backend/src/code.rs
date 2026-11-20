@@ -932,6 +932,21 @@ fn expression_value<'a>(
             {
                 return call_static(code, facades, function, &class.internal_name(), args);
             }
+            // A `@JvmStatic` member of a companion is called on the companion object, which the outer
+            // class holds in its field.
+            if let (None, Origin::Source { .. }, Owner::Class(class)) =
+                (dispatch, &function.origin, &function.owner)
+                && function.flags.jvm_static
+                && facades.companion_of(&class.internal_name()).is_some()
+            {
+                return call_companion_static(
+                    code,
+                    facades,
+                    function,
+                    &class.internal_name(),
+                    args,
+                );
+            }
             // A `@JvmStatic` member, or a static of a source class such as an enum's `valueOf`.
             if let (None, Origin::Source { .. }, Owner::Class(_)) =
                 (dispatch, &function.origin, &function.owner)
@@ -1049,6 +1064,14 @@ fn expression_value<'a>(
             ty,
             line,
         } => crate::reference::reference_instance(code, facades, function, ty, *line),
+        Expr::CallableReference {
+            target: kt_front::fir::CallableTarget::Function(function),
+            bound: Some(receiver),
+            ty,
+            line,
+        } => {
+            crate::reference::bound_reference_instance(code, facades, function, ty, receiver, *line)
+        }
         Expr::Comparison { .. } | Expr::Equality { .. } | Expr::And { .. } | Expr::Or { .. } => {
             condition_value(code, facades, expr)
         }
@@ -2388,7 +2411,7 @@ fn call_member<'a>(
     owner: &str,
     args: &[Argument<'a>],
 ) -> Result<String, String> {
-    if function.flags.jvm_static {
+    if function.flags.jvm_static && facades.companion_of(owner).is_none() {
         // A `@JvmStatic` member of an object is a static method: the object is not passed.
         return call_static_member(code, facades, function, args);
     }
@@ -2706,6 +2729,41 @@ fn call_static_extension<'a>(
 
 /// A static method of a Java class: the class is named by its internal name, and the descriptor
 /// comes from the parameter and return types.
+/// A `@JvmStatic` member of a companion, called through the class name: an instance call on the
+/// companion, which kotlinc reads from its outer class's field.
+fn call_companion_static<'a>(
+    code: &mut Code<'a>,
+    facades: &Module<'a>,
+    function: &FunctionSymbol<'a>,
+    companion: &str,
+    args: &[Argument<'a>],
+) -> Result<String, String> {
+    let (outer, field) = facades
+        .companion_of(companion)
+        .ok_or_else(|| format!("{}: a companion is expected", function.name))?;
+    code.insn(Insn::Field(
+        op::GETSTATIC,
+        outer,
+        field,
+        format!("L{companion};"),
+    ));
+    let mask = arguments(code, facades, function, args)?;
+    no_defaults(mask, &function.name)?;
+    let descriptor = function_descriptor(function)?;
+    code.insn(Insn::Method(
+        op::INVOKEVIRTUAL,
+        companion.to_owned(),
+        method_name(function),
+        descriptor.clone(),
+        false,
+    ));
+    Ok(descriptor[descriptor
+        .rfind(')')
+        .expect("a descriptor has a closing parenthesis")
+        + 1..]
+        .to_owned())
+}
+
 /// A call of a local function, which is a static method of its file's facade (see `lower_function`).
 fn call_local<'a>(
     code: &mut Code<'a>,

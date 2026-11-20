@@ -114,7 +114,7 @@ pub fn compile<'a>(
                 });
             }
         }
-        push_synthetic(&shared, &mut outputs, &source_file);
+        push_synthetic(&shared, &mut outputs, &source_file, &nested);
         let functions = &check.functions[index];
         let properties = &check.properties[index];
         if functions.is_empty() && properties.is_empty() {
@@ -159,7 +159,7 @@ pub fn compile<'a>(
             bytes: Vec::new(),
         });
         pending.push((outputs.len() - 1, class));
-        push_synthetic(&shared, &mut outputs, &source_file);
+        push_synthetic(&shared, &mut outputs, &source_file, &nested);
     }
     // The members that other classes use of a class's private members are added once every class
     // of the module is lowered, so that all the requests are known.
@@ -269,8 +269,13 @@ fn referenced_nested(
         for insn in &code.insns {
             match insn {
                 Insn::Type(_, name) => owners.push(name.clone()),
-                Insn::Field(_, owner, _, _) | Insn::Method(_, owner, _, _, _) => {
-                    owners.push(owner.clone())
+                Insn::Field(_, owner, _, descriptor) => {
+                    owners.push(owner.clone());
+                    owners.extend(descriptor_classes(descriptor));
+                }
+                Insn::Method(_, owner, _, descriptor, _) => {
+                    owners.push(owner.clone());
+                    owners.extend(descriptor_classes(descriptor));
                 }
                 _ => {}
             }
@@ -288,6 +293,20 @@ fn referenced_nested(
             class.inner_classes.push(entry.clone());
         }
     }
+}
+
+/// The internal names of the classes that a descriptor names (`Ljava/lang/String;` is one).
+fn descriptor_classes(descriptor: &str) -> Vec<String> {
+    let mut names = Vec::new();
+    let mut rest = descriptor;
+    while let Some(start) = rest.find('L') {
+        let Some(end) = rest[start..].find(';') else {
+            break;
+        };
+        names.push(rest[start + 1..start + end].to_owned());
+        rest = &rest[start + end + 1..];
+    }
+    names
 }
 
 /// The classes of the file that extend `checked`, in declaration order: a sealed class's subclasses.
@@ -309,9 +328,15 @@ fn subclasses_in_file(
 
 /// Writes the synthetic classes that the lowering of a file recorded (its callable references),
 /// with the file's source name.
-fn push_synthetic(shared: &module::Module<'_>, outputs: &mut Vec<Output>, source_file: &str) {
+fn push_synthetic(
+    shared: &module::Module<'_>,
+    outputs: &mut Vec<Output>,
+    source_file: &str,
+    nested: &[kt_asm::tree::InnerClassNode],
+) {
     for mut class in shared.take_synthetic() {
         class.source_file = Some(source_file.to_owned());
+        referenced_nested(&mut class, nested, &shared.synthetic_entries());
         outputs.push(Output {
             path: format!("{}.class", class.name),
             bytes: class.to_bytes(),

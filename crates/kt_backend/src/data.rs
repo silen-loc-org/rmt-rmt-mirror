@@ -749,6 +749,7 @@ fn function(
     flags: i32,
 ) -> Result<FunctionSignature, String> {
     Ok(FunctionSignature {
+        annotations: Vec::new(),
         declared: u32::MAX,
         jvm_name: None,
         receiver: None,
@@ -765,6 +766,7 @@ pub(crate) fn function_named(
     flags: i32,
 ) -> FunctionSignature {
     FunctionSignature {
+        annotations: Vec::new(),
         declared: u32::MAX,
         jvm_name: None,
         receiver: None,
