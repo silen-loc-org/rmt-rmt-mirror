@@ -2,10 +2,11 @@
 //! A local of the enclosing code is captured by value, and so is the `this` of the enclosing class.
 //! The captures are in the order they are first used, as kotlinc passes them.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use crate::fir::{Argument, Body, Capture, Expr, Lambda, Local, LocalId, Statement, ThisTarget};
 use crate::names::ClassId;
+use crate::symbols::Owner;
 use crate::types::Type;
 
 /// Collects the captures of one lambda or anonymous object. The `own` class of an anonymous object
@@ -16,17 +17,25 @@ pub struct Captures<'l> {
     declared: HashSet<LocalId>,
     declared_receivers: HashSet<u32>,
     uses: Vec<Capture>,
+    /// The captures of the local functions declared before, by the checker's key: a call of one of
+    /// them takes these values too.
+    callees: &'l HashMap<u32, Vec<Capture>>,
 }
 
 impl<'l> Captures<'l> {
     /// The captures of a lambda, from its parameters and body.
-    pub fn of_lambda(locals: &'l [Local], lambda: &Lambda<'_>) -> Vec<Capture> {
+    pub fn of_lambda(
+        locals: &'l [Local],
+        lambda: &Lambda<'_>,
+        callees: &'l HashMap<u32, Vec<Capture>>,
+    ) -> Vec<Capture> {
         let mut captures = Captures {
             locals,
             own: None,
             declared: HashSet::new(),
             declared_receivers: HashSet::from([lambda.key]),
             uses: Vec::new(),
+            callees,
         };
         captures.declared.extend(lambda.parameters.iter().copied());
         captures.expr(&lambda.body);
@@ -34,17 +43,43 @@ impl<'l> Captures<'l> {
     }
 
     /// The captures of an anonymous object with the class `own`, from the bodies of its members.
-    pub fn of_members(locals: &'l [Local], own: ClassId, bodies: &[&Body<'_>]) -> Vec<Capture> {
+    pub fn of_members(
+        locals: &'l [Local],
+        own: ClassId,
+        bodies: &[&Body<'_>],
+        callees: &'l HashMap<u32, Vec<Capture>>,
+    ) -> Vec<Capture> {
         let mut captures = Captures {
             locals,
             own: Some(own),
             declared: HashSet::new(),
             declared_receivers: HashSet::new(),
             uses: Vec::new(),
+            callees,
         };
         for body in bodies {
             captures.body(body);
         }
+        captures.finish()
+    }
+
+    /// The captures of a local function, from its parameters and body. Its receiver, if it is an
+    /// extension, is the receiver with the key.
+    pub fn of_local(
+        locals: &'l [Local],
+        body: &Body<'_>,
+        receiver: Option<u32>,
+        callees: &'l HashMap<u32, Vec<Capture>>,
+    ) -> Vec<Capture> {
+        let mut captures = Captures {
+            locals,
+            own: None,
+            declared: HashSet::new(),
+            declared_receivers: receiver.into_iter().collect(),
+            uses: Vec::new(),
+            callees,
+        };
+        captures.body(body);
         captures.finish()
     }
 
@@ -215,11 +250,22 @@ impl<'l> Captures<'l> {
             },
             Expr::Super { class, .. } => self.this(class),
             Expr::Call {
+                function,
                 dispatch,
                 extension,
                 args,
                 ..
             } => {
+                if let Owner::Local(key) = &function.owner {
+                    let callees = self.callees;
+                    for capture in callees.get(key).into_iter().flatten() {
+                        match capture {
+                            Capture::Local { id, .. } => self.local(*id),
+                            Capture::Receiver { key, ty } => self.receiver(*key, ty),
+                            Capture::This => self.this_use(),
+                        }
+                    }
+                }
                 self.optional(dispatch.as_deref());
                 self.optional(extension.as_deref());
                 for argument in args {

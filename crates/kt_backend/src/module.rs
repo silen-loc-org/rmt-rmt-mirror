@@ -10,7 +10,7 @@ use std::rc::Rc;
 
 use kt_front::Classpath;
 use kt_front::check::{CheckedFunction, ModuleCheck};
-use kt_front::fir::{Expr, Local, LocalId, Statement};
+use kt_front::fir::{Capture, Expr, Local, LocalId, Statement};
 use kt_front::names::ClassId;
 use kt_front::symbols::TypeParamData;
 use kt_front::symbols::{ClassKind, FunctionSymbol, Modality};
@@ -22,6 +22,9 @@ use crate::library::{self, LibraryMethod};
 const ACC_INTERFACE: i32 = 0x0200;
 
 /// A function declared `inline`: its body, with the lines that its virtual lines map from.
+/// A lowered local function: its owner, its method name, and the values it takes first.
+pub type LocalFunction = (String, String, Vec<Capture>);
+
 pub struct InlineBody<'a> {
     pub name: String,
     pub locals: Vec<Local>,
@@ -97,7 +100,7 @@ pub struct Module<'a> {
     /// The line where the declaration of each class of the module starts, by internal name.
     class_lines: HashMap<String, u32>,
     /// The facade and the method name of each local function that is lowered, by the checker's key.
-    local_functions: RefCell<HashMap<u32, (String, String)>>,
+    local_functions: RefCell<HashMap<u32, LocalFunction>>,
     /// The outer class and the field that holds the instance, of each companion object of the module.
     companions: HashMap<String, (String, String)>,
 }
@@ -421,14 +424,14 @@ impl<'a> Module<'a> {
     }
 
     /// Records the owner and the method name of a local function, by the checker's key.
-    pub fn register_local(&self, key: u32, owner: &str, name: &str) {
+    pub fn register_local(&self, key: u32, owner: &str, name: &str, captures: Vec<Capture>) {
         self.local_functions
             .borrow_mut()
-            .insert(key, (owner.to_owned(), name.to_owned()));
+            .insert(key, (owner.to_owned(), name.to_owned(), captures));
     }
 
     /// The owner and the method name of a local function that has been lowered.
-    pub fn local_function(&self, key: u32) -> Option<(String, String)> {
+    pub fn local_function(&self, key: u32) -> Option<LocalFunction> {
         self.local_functions.borrow().get(&key).cloned()
     }
 

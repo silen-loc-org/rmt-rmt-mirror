@@ -10,7 +10,7 @@ use kt_asm::tree::{
 };
 use kt_front::check::CheckedFunction;
 use kt_front::check::CheckedProperty;
-use kt_front::fir::{Expr, Statement};
+use kt_front::fir::{Capture, Expr, Statement};
 use kt_front::symbols::{FunctionSymbol, Modality, Origin, Owner, Visibility};
 use kt_metadata::{
     ABSTRACT_MODALITY, DEFAULT_FLAGS, FUNCTION_FLAG_INLINE, FunctionSignature, METADATA_VERSION,
@@ -387,6 +387,18 @@ pub fn annotation(descriptor: &str) -> AnnotationNode {
 
 /// A top-level function: its parameters are checked for `null` (`Intrinsics.checkNotNullParameter`)
 /// and annotated, its body is lowered, and its metadata signature is returned.
+/// The descriptor of a local function that takes values of the code around it: they are its first
+/// parameters, before the receiver and the declared ones.
+pub fn with_local_captures(descriptor: &str, captures: &[Capture]) -> Result<String, String> {
+    let mut prefix = String::new();
+    for capture in captures {
+        if let Capture::Local { ty, .. } = capture {
+            prefix.push_str(&code::descriptor(ty)?);
+        }
+    }
+    Ok(format!("({prefix}{}", &descriptor[1..]))
+}
+
 /// The `$default` method of a top-level function with defaults: it takes the arguments, an `int`
 /// mask of the parameters that were left out, and a `null` marker. Each defaulted parameter whose
 /// bit is set takes its default value, then the function is called. kotlinc makes it public unless
@@ -1013,7 +1025,8 @@ pub fn lower_function<'a>(
             .zip(names.iter().cloned()),
     );
 
-    let descriptor = code::function_descriptor(symbol)?;
+    let descriptor =
+        with_local_captures(&code::function_descriptor(symbol)?, &fields.local_captures)?;
     // The result of an override of a generic member is boxed when it is a primitive.
     let returned = descriptor[descriptor
         .rfind(')')
@@ -1046,17 +1059,18 @@ pub fn lower_function<'a>(
         .expect("a descriptor has a closing parenthesis")
         + 1..];
 
-    // A local function of a static function is a private static method of the file's facade, named
-    // after the function and its own name (`f$g`), lowered before the body, which calls it.
+    // A local function of a function is a private static method of the file's facade, or of the
+    // class of a member, named after the function and its own name (`f$g`), lowered before the body,
+    // which calls it.
     let mut local_methods = Vec::new();
-    if instance.is_none()
-        && let Origin::Source { file } = &symbol.origin
+    if let Origin::Source { file } = &symbol.origin
         && let Some(Expr::Block { statements, .. }) = &function.body.body
     {
         for statement in statements {
             let Statement::Function {
                 function: local,
                 body,
+                captures,
                 ..
             } = statement
             else {
@@ -1065,7 +1079,10 @@ pub fn lower_function<'a>(
             let Owner::Local(key) = local.owner else {
                 continue;
             };
-            let owner = facades.get(*file).cloned().unwrap_or_default();
+            let owner = match instance {
+                Some(class) => class.to_owned(),
+                None => facades.get(*file).cloned().unwrap_or_default(),
+            };
             let name = format!("{}${}", symbol.name, local.name);
             // The local's names are in the enclosing body's table, as it is checked in place.
             let checked = CheckedFunction {
@@ -1074,12 +1091,23 @@ pub fn lower_function<'a>(
                 parameter_aliases: Vec::new(),
                 return_alias: None,
             };
+            if captures
+                .iter()
+                .any(|capture| !matches!(capture, Capture::Local { .. }))
+            {
+                return Err(format!(
+                    "{}: a local function that takes a receiver or `this` is not lowered yet",
+                    local.name
+                ));
+            }
             let fields = Fields {
                 local_name: Some(name.clone()),
+                local_owner: Some(owner.clone()),
+                local_captures: captures.clone(),
                 ..Fields::default()
             };
             let (method, produced, _) = lower_function(&checked, facades, None, &fields)?;
-            facades.register_local(key, &owner, &name);
+            facades.register_local(key, &owner, &name, captures.clone());
             local_methods.push(method);
             local_methods.extend(produced);
         }
@@ -1089,10 +1117,14 @@ pub fn lower_function<'a>(
     code.set_names(&function.body.locals);
     code.owner = match (instance, &symbol.origin) {
         (Some(class), _) => class.to_owned(),
+        (None, _) if fields.local_owner.is_some() => fields.local_owner.clone().unwrap_or_default(),
         (None, Origin::Source { file }) => facades.get(*file).cloned().unwrap_or_default(),
         (None, _) => String::new(),
     };
-    code.function_name = symbol.name.clone();
+    code.function_name = fields
+        .local_name
+        .clone()
+        .unwrap_or_else(|| symbol.name.clone());
     code.function_descriptor = descriptor.clone();
     if let Origin::Source { file } = &symbol.origin {
         code.file = *file;
@@ -1109,6 +1141,14 @@ pub fn lower_function<'a>(
         code.receiver_name = Some(symbol.name.clone());
     }
     let mut parameter_annotations = Vec::new();
+    for capture in &fields.local_captures {
+        if let Capture::Local { id, name, ty } = capture {
+            let descriptor = code::descriptor(ty)?;
+            let slot = code.anonymous_parameter(&format!("${name}"), &descriptor, start);
+            code.alias(*id, slot, &descriptor);
+            parameter_annotations.push(Vec::new());
+        }
+    }
     if let Some(receiver) = &symbol.receiver {
         let slot = code.anonymous_parameter(
             &format!(

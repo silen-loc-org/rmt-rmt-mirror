@@ -39,6 +39,11 @@ pub struct Fields {
     pub boxed_return: bool,
     /// The JVM name of a local function lowered as a private static method of its file's facade.
     pub local_name: Option<String>,
+    /// The class of a local function lowered as a method of a member's class, else its facade.
+    pub local_owner: Option<String>,
+    /// The values of the code around a local function that its body takes: parameters before the
+    /// others, in order.
+    pub local_captures: Vec<Capture>,
 }
 
 /// The type parameters that a `Signature` names: each id with its declared name.
@@ -2808,12 +2813,25 @@ fn call_local<'a>(
     receiver: Option<&Expr<'a>>,
     args: &[Argument<'a>],
 ) -> Result<String, String> {
-    let (owner, name) = facades.local_function(key).ok_or_else(|| {
+    let (owner, name, captures) = facades.local_function(key).ok_or_else(|| {
         format!(
             "{}: a local function is called before it is lowered",
             function.name
         )
     })?;
+    for capture in &captures {
+        match capture {
+            Capture::Local { id, .. } => {
+                load_local(code, *id)?;
+            }
+            _ => {
+                return Err(format!(
+                    "{}: a local function that takes a receiver or `this` is not lowered yet",
+                    function.name
+                ));
+            }
+        }
+    }
     if let Some(receiver) = receiver {
         let receiver_type = function.receiver.as_ref().ok_or_else(|| {
             format!(
@@ -2829,7 +2847,8 @@ fn call_local<'a>(
     }
     let mask = arguments(code, facades, function, args)?;
     no_defaults(mask, &function.name)?;
-    let descriptor = function_descriptor(function)?;
+    let descriptor =
+        crate::facade::with_local_captures(&function_descriptor(function)?, &captures)?;
     code.insn(Insn::Method(
         op::INVOKESTATIC,
         owner,

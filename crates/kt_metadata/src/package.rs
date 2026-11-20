@@ -426,6 +426,11 @@ pub fn encode_file_facade(
             type_parameters.push(message);
         }
         let return_type = return_type_message(&mut strings, function);
+        // The receiver's type is numbered before the value parameters, as kotlinc numbers it.
+        let receiver_type = function
+            .receiver
+            .as_ref()
+            .map(|receiver| value_type_message(&mut strings, receiver));
         let mut parameters = Vec::with_capacity(function.parameters.len());
         for parameter in &function.parameters {
             let mut value = Message::new();
@@ -460,8 +465,7 @@ pub fn encode_file_facade(
         for type_parameter in type_parameters {
             message.message(FIELD_FUNCTION_TYPE_PARAMETER, type_parameter);
         }
-        if let Some(receiver) = &function.receiver {
-            let receiver_type = value_type_message(&mut strings, receiver);
+        if let Some(receiver_type) = receiver_type {
             message.message(FIELD_FUNCTION_RECEIVER_TYPE, receiver_type);
         }
         for value in parameters {

@@ -10,8 +10,8 @@ use super::lookup;
 use super::{Checker, FlowKey, LocalScope, Receiver, ReceiverValue, ReturnTarget, TowerElement};
 use crate::captures::Captures;
 use crate::fir::{
-    Argument, Catch, ComparisonOperator, Constant, EqualityOperator, Expr, Lambda, LocalId,
-    LocalKind, PropertyTarget, Statement, ThisTarget, TypeOperator, WhenBranch,
+    Argument, Capture, Catch, ComparisonOperator, Constant, EqualityOperator, Expr, Lambda,
+    LocalId, LocalKind, PropertyTarget, Statement, ThisTarget, TypeOperator, WhenBranch,
 };
 use crate::names::ClassId;
 use crate::relations::is_nothing;
@@ -2270,13 +2270,17 @@ impl<'s, 'a> Checker<'s, 'a> {
                 );
                 let saved_scopes = self.scopes.clone();
                 let saved_locals = self.locals.clone();
-                let (body, _) = self.check_local_function(&symbol)?;
+                let (body, _, captures) = self.check_local_function(&symbol)?;
+                if let Owner::Local(key) = symbol.owner {
+                    self.local_captures.insert(key, captures.clone());
+                }
                 self.scopes = saved_scopes;
                 self.locals = saved_locals;
                 Statement::Function {
                     id,
                     function: symbol,
                     body,
+                    captures,
                 }
             }
             ast::Statement::Declaration(ast::Declaration::Class(class)) => {
@@ -2521,19 +2525,27 @@ impl<'s, 'a> Checker<'s, 'a> {
     fn check_local_function(
         &mut self,
         symbol: &Rc<FunctionSymbol<'a>>,
-    ) -> Result<(crate::fir::Body<'a>, Type), String> {
-        // A local function sees the enclosing scopes: check it in place.
+    ) -> Result<(crate::fir::Body<'a>, Type, Vec<Capture>), String> {
+        // A local function sees the enclosing scopes: check it in place. Its receiver is the key.
         let saved_scopes = self.scopes.clone();
         let saved_locals = self.locals.clone();
-        let result = self.check_function_in_place(symbol);
+        let key = self.key();
+        let result = self.check_function_in_place(symbol, key);
+        let captures = match &result {
+            Ok((body, _)) => {
+                Captures::of_local(&self.locals, body, Some(key), &self.local_captures)
+            }
+            Err(_) => Vec::new(),
+        };
         self.scopes = saved_scopes;
         self.locals = saved_locals;
-        result
+        result.map(|(body, ty)| (body, ty, captures))
     }
 
     fn check_function_in_place(
         &mut self,
         symbol: &Rc<FunctionSymbol<'a>>,
+        key: u32,
     ) -> Result<(crate::fir::Body<'a>, Type), String> {
         let Some(declaration) = symbol.declaration else {
             return Ok((
@@ -2552,7 +2564,6 @@ impl<'s, 'a> Checker<'s, 'a> {
             self.context.params.push((parameter.name.clone(), *id));
         }
         self.scopes.push(LocalScope::default());
-        let key = self.key();
         let mut parameters = Vec::new();
         for (parameter, value) in declaration.parameters.iter().zip(&symbol.params) {
             parameters.push(self.declare_local(
@@ -2935,7 +2946,7 @@ impl<'s, 'a> Checker<'s, 'a> {
             captures: Vec::new(),
             from_reference: false,
         };
-        value.captures = Captures::of_lambda(&self.locals, &value);
+        value.captures = Captures::of_lambda(&self.locals, &value, &self.local_captures);
         Ok(Expr::Lambda(Rc::new(value)))
     }
 
@@ -2951,7 +2962,7 @@ impl<'s, 'a> Checker<'s, 'a> {
             &self.context,
             Origin::Source { file: self.file },
         )?);
-        let (body, ty) = self.check_local_function(&symbol)?;
+        let (body, ty, _) = self.check_local_function(&symbol)?;
         let params: Vec<Type> = symbol.params.iter().map(|p| p.ty.clone()).collect();
         let function_type = Type::function(symbol.receiver.clone(), params, ty.clone());
         let _ = expected;
@@ -2969,7 +2980,7 @@ impl<'s, 'a> Checker<'s, 'a> {
             captures: Vec::new(),
             from_reference: false,
         };
-        value.captures = Captures::of_lambda(&self.locals, &value);
+        value.captures = Captures::of_lambda(&self.locals, &value, &self.local_captures);
         Ok(Expr::Lambda(Rc::new(value)))
     }
 

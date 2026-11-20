@@ -413,11 +413,12 @@ pub enum Statement<'a> {
         body: Expr<'a>,
         line: u32,
     },
-    /// A local function.
+    /// A local function, with the values of the code around it that its body takes.
     Function {
         id: LocalId,
         function: Rc<FunctionSymbol<'a>>,
         body: Body<'a>,
+        captures: Vec<Capture>,
     },
 }
 

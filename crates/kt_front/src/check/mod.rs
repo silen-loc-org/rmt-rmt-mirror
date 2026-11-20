@@ -169,6 +169,8 @@ pub struct Checker<'s, 'a> {
     /// declared, which number their classes.
     pub enclosing: Option<Rc<FunctionSymbol<'a>>>,
     pub anonymous_count: HashMap<String, u32>,
+    /// The captures of each local function checked so far, by the checker's key.
+    pub local_captures: HashMap<u32, Vec<Capture>>,
     pub context: TypeContext,
     pub locals: Vec<Local>,
     pub scopes: Vec<LocalScope<'a>>,
@@ -309,6 +311,7 @@ impl<'s, 'a> Checker<'s, 'a> {
             last_delegate: None,
             enclosing: None,
             anonymous_count: HashMap::new(),
+            local_captures: HashMap::new(),
             context,
             locals: Vec::new(),
             scopes: Vec::new(),
@@ -1018,7 +1021,8 @@ impl<'s, 'a> Checker<'s, 'a> {
         }
         self.tower = saved_tower;
         let bodies_of: Vec<&Body<'a>> = checked_functions.iter().map(|f| &f.body).collect();
-        let captures = Captures::of_members(&self.locals, id.clone(), &bodies_of);
+        let captures =
+            Captures::of_members(&self.locals, id.clone(), &bodies_of, &self.local_captures);
         // The values that the superclass call takes (a local of the code around the object) are
         // constructor parameters; those that the members do not use are not fields.
         let super_body = super_call.as_ref().map(|call| Body {
@@ -1028,14 +1032,16 @@ impl<'s, 'a> Checker<'s, 'a> {
             body: Some(call.clone()),
         });
         let super_captures = match &super_body {
-            Some(body) => Captures::of_members(&self.locals, id.clone(), &[body])
-                .into_iter()
-                .filter(|capture| {
-                    !captures
-                        .iter()
-                        .any(|known| capture_key(known) == capture_key(capture))
-                })
-                .collect(),
+            Some(body) => {
+                Captures::of_members(&self.locals, id.clone(), &[body], &self.local_captures)
+                    .into_iter()
+                    .filter(|capture| {
+                        !captures
+                            .iter()
+                            .any(|known| capture_key(known) == capture_key(capture))
+                    })
+                    .collect()
+            }
             None => Vec::new(),
         };
         self.classes.push(CheckedClass {
