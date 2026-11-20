@@ -69,7 +69,8 @@ pub enum PropertyTarget<'a> {
 pub enum Argument<'a> {
     Value(Expr<'a>),
     /// The arguments of a `vararg` parameter; spread arguments are marked.
-    Vararg(Vec<(bool, Expr<'a>)>),
+    /// The elements of a `vararg`, and the element type that the call inferred for it.
+    Vararg(Vec<(bool, Expr<'a>)>, Option<Type>),
     /// A parameter left to its default value.
     Default,
 }

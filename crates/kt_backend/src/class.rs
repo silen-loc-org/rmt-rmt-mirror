@@ -109,7 +109,9 @@ pub fn class<'a>(
     let private = symbol.visibility == Visibility::Private;
     if !matches!(symbol.kind, ClassKind::Class | ClassKind::Object)
         || !(symbol.modality == Modality::Final || open || abstract_class)
-        || !(symbol.visibility == Visibility::Public || private)
+        || !(symbol.visibility == Visibility::Public
+            || symbol.visibility == Visibility::Internal
+            || private)
         || !symbol.enum_entries.is_empty()
         || symbol.is_inner
         || (superclass.is_some() && !matches!(checked.super_call, Some(Expr::New { .. })))
@@ -121,8 +123,11 @@ pub fn class<'a>(
     let super_name = superclass
         .clone()
         .unwrap_or_else(|| "java/lang/Object".to_owned());
+    // An internal class is public in the class file, and internal in its metadata (visibility 0).
     let visibility = if private {
         PRIVATE_VISIBILITY
+    } else if symbol.visibility == Visibility::Internal {
+        0
     } else {
         DEFAULT_FLAGS
     };

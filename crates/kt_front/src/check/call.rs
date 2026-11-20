@@ -1719,7 +1719,10 @@ impl<'s, 'a> Checker<'s, 'a> {
                         .take()
                         .unwrap_or_else(|| Checker::error_expr(line));
                     if param.vararg_element.is_some() {
-                        Argument::Vararg(vec![(args[*index].spread, value)])
+                        Argument::Vararg(
+                            vec![(args[*index].spread, value)],
+                            param.vararg_element.as_ref().map(|t| inference.apply(t)),
+                        )
                     } else {
                         Argument::Value(value)
                     }
@@ -1736,6 +1739,7 @@ impl<'s, 'a> Checker<'s, 'a> {
                             )
                         })
                         .collect(),
+                    param.vararg_element.as_ref().map(|t| inference.apply(t)),
                 ),
                 Mapped::Default => Argument::Default,
             });

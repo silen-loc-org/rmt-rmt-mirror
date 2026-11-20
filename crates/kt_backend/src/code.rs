@@ -2103,8 +2103,8 @@ pub fn arguments<'a>(
                 mask |= 1 << index;
                 continue;
             }
-            Argument::Vararg(elements) => {
-                vararg_array(code, facades, function, elements)?;
+            Argument::Vararg(elements, element) => {
+                vararg_array(code, facades, function, elements, element.as_ref())?;
                 continue;
             }
         };
@@ -2203,6 +2203,7 @@ pub(crate) fn vararg_array<'a>(
     facades: &Module<'a>,
     function: &FunctionSymbol<'a>,
     elements: &[(bool, Expr<'a>)],
+    inferred: Option<&Type>,
 ) -> Result<(), String> {
     let parameter = function
         .params
@@ -2227,7 +2228,18 @@ pub(crate) fn vararg_array<'a>(
         ));
     }
     // A generic element type is the type of the arguments (kotlinc's inferred type), which must agree.
-    let element_descriptor = if matches!(element, Type::Param { .. }) {
+    let element_descriptor = if let Some(inferred) = inferred
+        && matches!(element, Type::Param { .. })
+        && !matches!(inferred, Type::Param { .. } | Type::Error)
+    {
+        // The element type the call inferred (`CharSequence` for a `String` and a `StringBuilder`).
+        let wanted = descriptor(inferred)?;
+        if wanted.starts_with('L') || wanted.starts_with('[') {
+            wanted
+        } else {
+            crate::lambda::boxed(&wanted)
+        }
+    } else if matches!(element, Type::Param { .. }) {
         match elements.first() {
             Some((_, first)) => {
                 let wanted = descriptor(&first.ty())?;
@@ -2297,7 +2309,7 @@ pub(crate) fn vararg_array<'a>(
 /// Whether a call starts with an empty `vararg` array. Such a call's code begins with the array,
 /// which emits no line of its own, so kotlinc sets the call's line at the call instead.
 fn starts_with_empty_vararg<'a>(args: &[Argument<'a>]) -> bool {
-    matches!(args.first(), Some(Argument::Vararg(elements)) if elements.is_empty())
+    matches!(args.first(), Some(Argument::Vararg(elements, _)) if elements.is_empty())
 }
 
 /// Whether an expression is a call that starts with an empty `vararg` argument.
@@ -2552,16 +2564,12 @@ fn call_member<'a>(
     // calls it). From another class it is called through the owner's static accessor, which takes
     // the receiver as its first argument.
     let mut name = method_name(function);
+    // A private member with defaults is called through its `$default` method, which is static.
     if function.visibility == kt_front::symbols::Visibility::Private
+        && mask == 0
         && let Owner::Class(declaring) = &function.owner
     {
         if code.this_class.as_deref() != Some(declaring.internal_name().as_str()) {
-            if mask != 0 {
-                return Err(format!(
-                    "{}: a private member with default arguments is not lowered yet",
-                    function.name
-                ));
-            }
             facades.request_member(
                 &declaring.internal_name(),
                 crate::access::Synthetic::Call {
@@ -2574,12 +2582,6 @@ fn call_member<'a>(
             opcode = op::INVOKESTATIC;
             owner = declaring.internal_name();
         } else {
-            if mask != 0 {
-                return Err(format!(
-                    "{}: a private member with default arguments is not lowered yet",
-                    function.name
-                ));
-            }
             opcode = op::INVOKESPECIAL;
             owner = declaring.internal_name();
         }

@@ -159,7 +159,7 @@ impl<'l> Captures<'l> {
     fn argument(&mut self, argument: &Argument<'_>) {
         match argument {
             Argument::Value(value) => self.expr(value),
-            Argument::Vararg(values) => {
+            Argument::Vararg(values, _) => {
                 for (_, value) in values {
                     self.expr(value);
                 }

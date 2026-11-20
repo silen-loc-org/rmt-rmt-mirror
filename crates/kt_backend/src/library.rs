@@ -647,6 +647,7 @@ fn reference_lambda<'a>(
         if parameter.vararg_element.is_some() {
             args.push(Argument::Vararg(
                 remaining.by_ref().map(|value| (false, value)).collect(),
+                None,
             ));
         } else {
             let value = remaining.next().ok_or_else(|| {
@@ -885,7 +886,7 @@ pub fn expand<'a>(
         ));
     }
     for (index, (argument, parameter)) in args.iter().zip(&function.params).enumerate() {
-        if let Argument::Vararg(elements) = argument {
+        if let Argument::Vararg(elements, _) = argument {
             descriptors.push(code::parameter_descriptor(parameter)?);
             types.push(parameter.ty.clone());
             passed.push(Passed::Vararg(elements));
@@ -1069,7 +1070,7 @@ pub fn expand<'a>(
             code.store(&stored, new_slot(slot_of[index]));
         }
         if let Passed::Vararg(elements) = parameter {
-            code::vararg_array(code, facades, function, elements)?;
+            code::vararg_array(code, facades, function, elements, None)?;
             code.store(&descriptors[index], new_slot(slot_of[index]));
         }
         if let Passed::Default(_) = parameter {
