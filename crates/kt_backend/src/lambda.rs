@@ -68,11 +68,13 @@ fn invoke_implementor<'a>(
         }
         other => code::descriptor(other)?,
     };
-    if wanted != OBJECT {
+    if wanted != OBJECT && wanted.starts_with('L') {
         code.insn(Insn::Type(
             op::CHECKCAST,
             wanted[1..wanted.len() - 1].to_owned(),
         ));
+    } else if wanted.starts_with('[') {
+        code.insn(Insn::Type(op::CHECKCAST, wanted.clone()));
     }
     unbox_result(code, &wanted)
 }

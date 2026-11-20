@@ -1031,7 +1031,7 @@ fn expression_value<'a>(
                 },
             ) = (dispatch, &function.origin, &function.owner)
                 && package == "kotlin"
-                && function.name.ends_with("ArrayOf")
+                && (function.name.ends_with("ArrayOf") || function.name == "arrayOf")
                 && let [Argument::Vararg(elements, _)] = args.as_slice()
             {
                 vararg_array(code, facades, function, elements, None)?;
@@ -2338,12 +2338,6 @@ pub(crate) fn vararg_array<'a>(
             function.name
         )
     })?;
-    if elements.iter().any(|(spread, _)| *spread) {
-        return Err(format!(
-            "{}: spread arguments are not lowered yet",
-            function.name
-        ));
-    }
     // A generic element type is the type of the arguments (kotlinc's inferred type), which must agree.
     let element_descriptor = if let Some(inferred) = inferred
         && matches!(element, Type::Param { .. })
@@ -2378,6 +2372,9 @@ pub(crate) fn vararg_array<'a>(
     // A primitive element is an array of its primitive type (`newarray`, then the typed store); a
     // reference or array element is an `anewarray` of its class or array descriptor.
     let array = format!("[{element_descriptor}");
+    if elements.iter().any(|(spread, _)| *spread) {
+        return spread_array(code, facades, elements, &element_descriptor, &array);
+    }
     let (create, store) = match element_descriptor.as_str() {
         "Z" => (Some(4), op::BASTORE),
         "C" => (Some(5), op::CASTORE),
@@ -2420,6 +2417,89 @@ pub(crate) fn vararg_array<'a>(
         code.op(store);
     }
     code.load(&array, slot);
+    Ok(())
+}
+
+/// The array of a `vararg` with spread arguments (`*array`). A single spread is a copy of the array
+/// (`Arrays.copyOf`); other arguments go through a `SpreadBuilder`, which adds each value and each
+/// spread array, and then makes the array (`toArray`). Reference elements only.
+fn spread_array<'a>(
+    code: &mut Code<'a>,
+    facades: &Module<'a>,
+    elements: &[(bool, Expr<'a>)],
+    element_descriptor: &str,
+    array: &str,
+) -> Result<(), String> {
+    if !element_descriptor.starts_with('L') {
+        return Err("a spread of a primitive array is not lowered yet".to_owned());
+    }
+    if let [(true, value)] = elements {
+        // An array made by `arrayOf(...)` is fresh, so it is passed as it is.
+        if matches!(value, Expr::Call { function, .. } if function.name == "arrayOf") {
+            expression(code, facades, value)?;
+            return Ok(());
+        }
+        // The array is pushed twice, for its length, as kotlinc pushes it.
+        if !matches!(value, Expr::GetLocal { .. }) {
+            return Err("a spread of a computed array is not lowered yet".to_owned());
+        }
+        expression(code, facades, value)?;
+        expression(code, facades, value)?;
+        code.op(op::ARRAYLENGTH);
+        code.insn(Insn::Method(
+            op::INVOKESTATIC,
+            "java/util/Arrays".to_owned(),
+            "copyOf".to_owned(),
+            "([Ljava/lang/Object;I)[Ljava/lang/Object;".to_owned(),
+            false,
+        ));
+        code.insn(Insn::Type(op::CHECKCAST, array.to_owned()));
+        return Ok(());
+    }
+    const BUILDER: &str = "kotlin/jvm/internal/SpreadBuilder";
+    let builder = format!("L{BUILDER};");
+    let slot = code.temporary(&builder);
+    code.insn(Insn::Type(op::NEW, BUILDER.to_owned()));
+    code.op(op::DUP);
+    code.push_int(i32::try_from(elements.len()).expect("too many arguments"));
+    code.insn(Insn::Method(
+        op::INVOKESPECIAL,
+        BUILDER.to_owned(),
+        "<init>".to_owned(),
+        "(I)V".to_owned(),
+        false,
+    ));
+    code.store(&builder, slot);
+    for (spread, value) in elements {
+        code.load(&builder, slot);
+        expression(code, facades, value)?;
+        code.insn(Insn::Method(
+            op::INVOKEVIRTUAL,
+            BUILDER.to_owned(),
+            if *spread { "addSpread" } else { "add" }.to_owned(),
+            "(Ljava/lang/Object;)V".to_owned(),
+            false,
+        ));
+    }
+    code.load(&builder, slot);
+    code.load(&builder, slot);
+    code.insn(Insn::Method(
+        op::INVOKEVIRTUAL,
+        BUILDER.to_owned(),
+        "size".to_owned(),
+        "()I".to_owned(),
+        false,
+    ));
+    let element_name = element_descriptor[1..element_descriptor.len() - 1].to_owned();
+    code.insn(Insn::Type(op::ANEWARRAY, element_name));
+    code.insn(Insn::Method(
+        op::INVOKEVIRTUAL,
+        BUILDER.to_owned(),
+        "toArray".to_owned(),
+        "([Ljava/lang/Object;)[Ljava/lang/Object;".to_owned(),
+        false,
+    ));
+    code.insn(Insn::Type(op::CHECKCAST, array.to_owned()));
     Ok(())
 }
 
