@@ -107,7 +107,7 @@ fn reference_value<'a>(
         params.len().saturating_sub(1)
     };
     let omitted = function.params.get(provided..).unwrap_or_default();
-    if params.is_empty()
+    if (params.is_empty() && bound.is_none())
         || provided > function.params.len()
         || omitted
             .iter()
@@ -168,7 +168,33 @@ fn reference_value<'a>(
         Some(receiver) => {
             code.insn(Insn::Type(op::NEW, name.clone()));
             code.op(op::DUP);
+            // The receiver of a bound reference is checked for `null`. A local is loaded, checked and
+            // loaded again, as kotlinc does; another value is checked on a copy.
+            let local = matches!(receiver, kt_front::fir::Expr::GetLocal { .. });
+            let checked = matches!(receiver.ty(), Type::Flexible(..))
+                || matches!(receiver.ty(), Type::Class { nullable: true, .. });
             code::expression(code, facades, receiver)?;
+            if !checked {
+                // A value of a Kotlin type that is not null is not checked.
+            } else if local {
+                code.insn(Insn::Method(
+                    op::INVOKESTATIC,
+                    "kotlin/jvm/internal/Intrinsics".to_owned(),
+                    "checkNotNull".to_owned(),
+                    "(Ljava/lang/Object;)V".to_owned(),
+                    false,
+                ));
+                code::expression(code, facades, receiver)?;
+            } else {
+                code.op(op::DUP);
+                code.insn(Insn::Method(
+                    op::INVOKESTATIC,
+                    "kotlin/jvm/internal/Intrinsics".to_owned(),
+                    "checkNotNull".to_owned(),
+                    "(Ljava/lang/Object;)V".to_owned(),
+                    false,
+                ));
+            }
             code.insn(Insn::Method(
                 op::INVOKESPECIAL,
                 name.clone(),

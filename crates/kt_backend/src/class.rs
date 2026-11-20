@@ -2424,12 +2424,11 @@ fn companion_class<'a>(
     if symbol.visibility != Visibility::Public
         || symbol.modality != Modality::Final
         || !symbol.type_params.is_empty()
-        || !symbol.nested.is_empty()
         || !(symbol.properties.is_empty() || value_properties || delegated)
         || !only_any
     {
         return Err(format!(
-            "companion {name}: only companions without properties, nested classes or supertypes are lowered yet"
+            "companion {name}: only companions without properties or supertypes are lowered yet"
         ));
     }
     let outer = name
@@ -2591,7 +2590,7 @@ fn companion_class<'a>(
         &[],
         &[],
         None,
-        &[],
+        &symbol.nested,
         module,
         0,
         false,
@@ -3276,7 +3275,11 @@ fn constructor_default_method<'a>(
         code.push_int(1 << index);
         code.op(op::IAND);
         code.insn(Insn::Jump(op::IFEQ, unchanged));
-        let pushed = code::default_value(&mut code, facades, default, parameter_descriptor)?;
+        let non_null = parameters
+            .get(index)
+            .is_some_and(|parameter| !code::is_nullable(&parameter.ty));
+        let pushed =
+            code::default_value(&mut code, facades, default, parameter_descriptor, non_null)?;
         if pushed != *parameter_descriptor
             && !(pushed.starts_with('L') && parameter_descriptor.starts_with('L'))
         {

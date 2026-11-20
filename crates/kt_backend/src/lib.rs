@@ -101,7 +101,17 @@ pub fn compile<'a>(
                 &sealed_subclasses,
             )
             .map_err(|error| format!("{}: {error}", checked.symbol.id.internal_name()))?;
+            // The nested classes that the class declares are listed too.
+            for simple in &checked.symbol.nested {
+                let name = format!("{}${simple}", class.name);
+                if let Some(entry) = nested.iter().find(|entry| entry.name == name)
+                    && !class.inner_classes.iter().any(|known| known.name == name)
+                {
+                    class.inner_classes.push(entry.clone());
+                }
+            }
             referenced_nested(&mut class, &nested, &shared.synthetic_entries());
+            outer_classes_first(&mut class, &nested);
             outputs.push(Output {
                 path: format!("{}.class", class.name),
                 bytes: Vec::new(),
@@ -281,17 +291,60 @@ fn referenced_nested(
             }
         }
     }
+    // A nested class brings its outer classes, which the class file lists too, outermost first.
     for owner in owners {
-        let Some(entry) = nested
+        let mut chain = Vec::new();
+        let mut name = owner.as_str();
+        while let Some(entry) = nested
             .iter()
             .chain(synthetic)
-            .find(|entry| entry.name == owner)
-        else {
-            continue;
-        };
-        if !class.inner_classes.iter().any(|known| known.name == owner) {
-            class.inner_classes.push(entry.clone());
+            .find(|entry| entry.name == name)
+        {
+            chain.push(entry);
+            match name.rfind('$') {
+                Some(index) => name = &name[..index],
+                None => break,
+            }
         }
+        for entry in chain.into_iter().rev() {
+            if !class
+                .inner_classes
+                .iter()
+                .any(|known| known.name == entry.name)
+            {
+                class.inner_classes.push(entry.clone());
+            }
+        }
+    }
+}
+
+/// A nested class lists its outer classes before itself in `InnerClasses`, as kotlinc does; the classes
+/// it declares come after.
+fn outer_classes_first(
+    class: &mut kt_asm::tree::ClassNode,
+    nested: &[kt_asm::tree::InnerClassNode],
+) {
+    let mut chain = Vec::new();
+    let mut name = class.name.as_str();
+    while let Some(index) = name.rfind('$') {
+        name = &name[..index];
+        if let Some(entry) = nested.iter().find(|entry| entry.name == name) {
+            chain.push(entry.clone());
+        }
+    }
+    if chain.is_empty() {
+        return;
+    }
+    class
+        .inner_classes
+        .retain(|entry| !chain.iter().any(|outer| outer.name == entry.name));
+    let at = class
+        .inner_classes
+        .iter()
+        .position(|entry| entry.name == class.name)
+        .unwrap_or(0);
+    for (offset, entry) in chain.into_iter().rev().enumerate() {
+        class.inner_classes.insert(at + offset, entry);
     }
 }
 

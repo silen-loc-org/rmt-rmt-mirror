@@ -1272,6 +1272,12 @@ fn expression_value<'a>(
             companion_of,
             ..
         } => {
+            // Inside the object, its instance is the `this` of the member, as kotlinc reads it.
+            if companion_of.is_none()
+                && code.this_class.as_deref() == Some(class.internal_name().as_str())
+            {
+                return load_this(code, class);
+            }
             let descriptor = format!("L{};", class.internal_name());
             let (owner, field) = match companion_of {
                 Some(outer) => (
@@ -2094,6 +2100,18 @@ pub fn arguments<'a>(
 }
 
 /// The name of a static Java field read as a platform value (`Instant.EPOCH`), if the expression is one.
+/// The text that kotlinc names a platform value by in its null check: the name of a Java field, or the
+/// name of a Java method with its arguments left out (`systemUTC(...)`).
+fn platform_text(value: &Expr<'_>) -> Option<String> {
+    if !matches!(value.ty(), Type::Flexible(..)) {
+        return None;
+    }
+    match value {
+        Expr::Call { function, .. } => Some(format!("{}(...)", function.name)),
+        _ => platform_java_field(value).map(str::to_owned),
+    }
+}
+
 fn platform_java_field<'a>(value: &'a Expr<'_>) -> Option<&'a str> {
     match value {
         Expr::GetProperty {
@@ -2229,8 +2247,25 @@ pub fn default_value<'a>(
     facades: &Module<'a>,
     default: &Expr<'a>,
     parameter_descriptor: &str,
+    non_null: bool,
 ) -> Result<String, String> {
     let pushed = expression(code, facades, default)?;
+    // A platform value (of a Java method or field) given to a non-null parameter is checked, as kotlinc
+    // does, under the text of the call.
+    if non_null
+        && pushed.starts_with('L')
+        && let Some(text) = platform_text(default)
+    {
+        code.op(op::DUP);
+        code.insn(Insn::Ldc(Constant::String(text)));
+        code.insn(Insn::Method(
+            op::INVOKESTATIC,
+            "kotlin/jvm/internal/Intrinsics".to_owned(),
+            "checkNotNullExpressionValue".to_owned(),
+            "(Ljava/lang/Object;Ljava/lang/String;)V".to_owned(),
+            false,
+        ));
+    }
     if !pushed.starts_with('L') && parameter_descriptor.starts_with('L') {
         return Ok(crate::lambda::box_value(code, &pushed));
     }

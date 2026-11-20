@@ -1297,7 +1297,15 @@ impl<'s, 'a> Checker<'s, 'a> {
                         }
                         self.lambda_fits(lambda, &target)?
                     }
-                    PreValue::Deferred(_) => true,
+                    // A callable reference is a function, so a concrete class that is neither a function
+                    // type, a SAM interface nor `Any` does not take it.
+                    PreValue::Deferred(_) => {
+                        let target = inference.apply(&target);
+                        !(matches!(&target, Type::Class { id, .. } if id.internal_name() != "kotlin/Any")
+                            && function_type_parts(&target).is_none()
+                            && self.sam_method(&target)?.is_none()
+                            && !inference.mentions_unfixed(&target))
+                    }
                 };
                 if !ok {
                     return Ok(None);
