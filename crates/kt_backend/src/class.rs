@@ -558,11 +558,11 @@ pub fn class<'a>(
             parameters: value_parameters,
             descriptor: constructor_descriptor,
             // The metadata records a sealed class's private constructor as protected, and an
-            // object's as private.
-            flags: match (private_constructor, object) {
-                (true, true) => PRIVATE_VISIBILITY,
-                (true, false) => PROTECTED_VISIBILITY,
-                (false, _) => DEFAULT_FLAGS,
+            // object's and other classes' as private.
+            flags: match (private_constructor, object, sealed) {
+                (true, true, _) | (true, false, false) => PRIVATE_VISIBILITY,
+                (true, false, true) => PROTECTED_VISIBILITY,
+                (false, _, _) => DEFAULT_FLAGS,
             },
         }),
         &secondary_signatures,
@@ -801,15 +801,18 @@ fn constructor_method<'a>(
         let slot = code.anonymous_parameter(&parameter.name, &parameter_descriptor, start);
         code.alias(index_id(slots.len()), slot, &parameter_descriptor);
         slots.push(slot);
-        parameter_annotations.push(
+        // A private constructor's parameters are neither checked nor annotated, as kotlinc writes them.
+        parameter_annotations.push(if private {
+            Vec::new()
+        } else {
             nullability(&parameter.ty)
                 .map(annotation)
                 .into_iter()
-                .collect(),
-        );
+                .collect()
+        });
     }
     for (parameter, slot) in parameters.iter().zip(&slots) {
-        if nullability(&parameter.ty) == Some(NOT_NULL) {
+        if !private && nullability(&parameter.ty) == Some(NOT_NULL) {
             code.insn(Insn::Var(op::ALOAD, i32::from(*slot)));
             code.insn(Insn::Ldc(Constant::String(parameter.name.clone())));
             code.insn(Insn::Method(

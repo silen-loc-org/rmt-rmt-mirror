@@ -2,6 +2,7 @@
 //! tree model and writer of `kt_asm`. It is the only back end: it replaced the subset pipeline of
 //! the syntax tree (step 15g4c).
 
+mod access;
 mod class;
 mod code;
 mod data;
@@ -68,6 +69,7 @@ pub fn compile<'a>(
         )
         .collect();
     let mut outputs = Vec::new();
+    let mut pending = Vec::new();
     for (index, file) in files.iter().enumerate() {
         if let Some(errors) = check.errors.get(index).filter(|errors| !errors.is_empty()) {
             let first = &errors[0];
@@ -102,8 +104,9 @@ pub fn compile<'a>(
             referenced_nested(&mut class, &nested, &shared.synthetic_entries());
             outputs.push(Output {
                 path: format!("{}.class", class.name),
-                bytes: class.to_bytes(),
+                bytes: Vec::new(),
             });
+            pending.push((outputs.len() - 1, class));
             if let Some(impls) = class::default_impls(checked, &source_file)? {
                 outputs.push(Output {
                     path: format!("{}.class", impls.name),
@@ -153,9 +156,20 @@ pub fn compile<'a>(
         }
         outputs.push(Output {
             path: format!("{facade}.class"),
-            bytes: class.to_bytes(),
+            bytes: Vec::new(),
         });
+        pending.push((outputs.len() - 1, class));
         push_synthetic(&shared, &mut outputs, &source_file);
+    }
+    // The members that other classes use of a class's private members are added once every class
+    // of the module is lowered, so that all the requests are known.
+    for (index, mut class) in pending {
+        let members = shared.members_of(&class.name);
+        if !members.is_empty() {
+            let line = shared.class_line(&class.name);
+            access::add_members(&mut class, &members, line);
+        }
+        outputs[index].bytes = class.to_bytes();
     }
     let mut parts: Vec<(String, Vec<String>)> = Vec::new();
     for (index, file) in files.iter().enumerate() {

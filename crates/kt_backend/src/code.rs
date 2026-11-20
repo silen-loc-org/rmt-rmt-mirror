@@ -1329,6 +1329,14 @@ fn expression_value<'a>(
             if_statement(code, facades, condition, then, otherwise.as_deref())?;
             Ok("V".to_owned())
         }
+        Expr::Throw { value, line } => {
+            expression(code, facades, value)?;
+            if is_control_flow(value) {
+                code.line(*line);
+            }
+            code.op(op::ATHROW);
+            Ok("V".to_owned())
+        }
         Expr::Return { value, line, .. } => {
             match value {
                 Some(value) => {
@@ -1831,6 +1839,10 @@ fn get_property<'a>(
     let inside = has_field
         && matches!(receiver, Expr::This { .. })
         && code.this_class.as_deref() == Some(owner.as_str());
+    let private_field = has_field
+        && !inside
+        && symbol.visibility == kt_front::symbols::Visibility::Private
+        && code.this_class.as_deref() != Some(owner.as_str());
     if inside {
         load_this(code, class)?;
         code.insn(Insn::Field(
@@ -1838,6 +1850,23 @@ fn get_property<'a>(
             owner,
             symbol.name.clone(),
             descriptor.clone(),
+        ));
+    } else if private_field {
+        // A private field read from another class goes through the owner's static accessor.
+        expression(code, facades, receiver)?;
+        facades.request_member(
+            &owner,
+            crate::access::Synthetic::Field {
+                field: symbol.name.clone(),
+                descriptor: descriptor.clone(),
+            },
+        );
+        code.insn(Insn::Method(
+            op::INVOKESTATIC,
+            owner.clone(),
+            crate::access::field_accessor(&symbol.name),
+            format!("(L{owner};){descriptor}"),
+            false,
         ));
     } else {
         // The length of a string literal is a constant, which kotlinc folds.
@@ -2211,6 +2240,39 @@ fn new_instance<'a>(
         .rfind(')')
         .expect("a descriptor has a closing parenthesis")
         + 1];
+    if constructor.visibility == kt_front::symbols::Visibility::Private
+        && code.this_class.as_deref() != Some(owner.as_str())
+    {
+        // A private constructor called from another class goes through the constructor that the
+        // owner holds for it, which takes the `DefaultConstructorMarker` after the parameters.
+        if mask != 0 {
+            return Err(format!(
+                "{}: a private constructor with default arguments is not lowered yet",
+                constructor.name
+            ));
+        }
+        let target = format!("{parameters}V");
+        facades.request_member(
+            &owner,
+            crate::access::Synthetic::Constructor {
+                descriptor: target.clone(),
+                names: constructor
+                    .params
+                    .iter()
+                    .map(|param| param.name.clone())
+                    .collect(),
+            },
+        );
+        code.op(op::ACONST_NULL);
+        code.insn(Insn::Method(
+            op::INVOKESPECIAL,
+            owner,
+            "<init>".to_owned(),
+            crate::access::marked_constructor(&target),
+            false,
+        ));
+        return self::descriptor(ty);
+    }
     if mask == 0 {
         code.insn(Insn::Method(
             op::INVOKESPECIAL,
@@ -2262,7 +2324,7 @@ fn call_member<'a>(
     let boxed_invoke = function.name == "invoke"
         && matches!(&function.owner, Owner::Class(declaring)
             if facades.function_arity(&declaring.internal_name()) == Some(function.params.len()));
-    let descriptor = if boxed_invoke {
+    let mut descriptor = if boxed_invoke {
         boxed_function_descriptor(function)?
     } else {
         function_descriptor(function)?
@@ -2283,24 +2345,40 @@ fn call_member<'a>(
         },
     };
     // A private member is called directly, with `invokespecial`, from its own class (as kotlinc
-    // calls it). From another class it needs a synthetic accessor, which is not lowered yet.
+    // calls it). From another class it is called through the owner's static accessor, which takes
+    // the receiver as its first argument.
+    let mut name = method_name(function);
     if function.visibility == kt_front::symbols::Visibility::Private
         && let Owner::Class(declaring) = &function.owner
     {
         if code.this_class.as_deref() != Some(declaring.internal_name().as_str()) {
-            return Err(format!(
-                "{}: a private member called from another class is not lowered yet",
-                function.name
-            ));
+            if mask != 0 {
+                return Err(format!(
+                    "{}: a private member with default arguments is not lowered yet",
+                    function.name
+                ));
+            }
+            facades.request_member(
+                &declaring.internal_name(),
+                crate::access::Synthetic::Call {
+                    name: name.clone(),
+                    descriptor: descriptor.clone(),
+                },
+            );
+            name = crate::access::call_accessor(&name);
+            descriptor = format!("(L{};{}", declaring.internal_name(), &descriptor[1..]);
+            opcode = op::INVOKESTATIC;
+            owner = declaring.internal_name();
+        } else {
+            if mask != 0 {
+                return Err(format!(
+                    "{}: a private member with default arguments is not lowered yet",
+                    function.name
+                ));
+            }
+            opcode = op::INVOKESPECIAL;
+            owner = declaring.internal_name();
         }
-        if mask != 0 {
-            return Err(format!(
-                "{}: a private member with default arguments is not lowered yet",
-                function.name
-            ));
-        }
-        opcode = op::INVOKESPECIAL;
-        owner = declaring.internal_name();
     }
     if mask != 0 {
         if opcode == op::INVOKESPECIAL {
@@ -2340,7 +2418,7 @@ fn call_member<'a>(
     code.insn(Insn::Method(
         opcode,
         owner,
-        method_name(function),
+        name,
         descriptor.clone(),
         opcode == op::INVOKEINTERFACE,
     ));
@@ -3516,7 +3594,7 @@ fn discard<'a>(code: &mut Code<'a>, descriptor: &str) {
 
 fn ends_with_return<'a>(expr: &Expr<'a>) -> bool {
     match expr {
-        Expr::Return { .. } => true,
+        Expr::Return { .. } | Expr::Throw { .. } => true,
         Expr::Block { statements, .. } => {
             matches!(statements.last(), Some(Statement::Expr(last)) if ends_with_return(last))
         }

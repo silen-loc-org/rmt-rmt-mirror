@@ -92,6 +92,10 @@ pub struct Module<'a> {
     function_arities: HashMap<String, usize>,
     /// The declared variance of each library class that is named, read once.
     library_variance: RefCell<HashMap<String, ClassVariance>>,
+    /// The members that other classes use of each owner's private members, in the order requested.
+    members: RefCell<Vec<(String, crate::access::Synthetic)>>,
+    /// The line where the declaration of each class of the module starts, by internal name.
+    class_lines: HashMap<String, u32>,
 }
 
 /// The declared variance of a class's type parameters (`in`, `out` or invariant), and whether the
@@ -248,6 +252,13 @@ impl<'a> Module<'a> {
             source_variance,
             function_arities,
             library_variance: RefCell::new(HashMap::new()),
+            members: RefCell::new(Vec::new()),
+            class_lines: check
+                .classes
+                .iter()
+                .flatten()
+                .map(|class| (class.symbol.id.internal_name(), class.start_line))
+                .collect(),
             type_params: check.type_params.clone(),
         }
     }
@@ -363,6 +374,32 @@ impl<'a> Module<'a> {
     /// The synthetic classes recorded since the last call, in order.
     pub fn take_synthetic(&self) -> Vec<kt_asm::tree::ClassNode> {
         std::mem::take(&mut *self.synthetic.borrow_mut())
+    }
+
+    /// Records that a class uses a private member of `owner`, which the owner holds as `member`.
+    pub fn request_member(&self, owner: &str, member: crate::access::Synthetic) {
+        let mut members = self.members.borrow_mut();
+        if !members
+            .iter()
+            .any(|(name, existing)| name == owner && *existing == member)
+        {
+            members.push((owner.to_owned(), member));
+        }
+    }
+
+    /// The members that other classes use of `owner`'s private members, in the order requested.
+    pub fn members_of(&self, owner: &str) -> Vec<crate::access::Synthetic> {
+        self.members
+            .borrow()
+            .iter()
+            .filter(|(name, _)| name == owner)
+            .map(|(_, member)| member.clone())
+            .collect()
+    }
+
+    /// The line where the declaration of a class of the module starts.
+    pub fn class_line(&self, owner: &str) -> u32 {
+        self.class_lines.get(owner).copied().unwrap_or(1)
     }
 
     /// The arity of the function type that a class of the module implements, if it does.

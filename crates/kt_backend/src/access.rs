@@ -1,0 +1,237 @@
+//! The synthetic members that a class holds for another class's use of one of its private members,
+//! as kotlinc's `SyntheticAccessorLowering` writes them: `access$name` for a private method,
+//! `access$getX$p` for a private field, and a public constructor with a `DefaultConstructorMarker`
+//! for a private constructor. A class that uses the member requests it from the owner, and the owner
+//! gets the members after its own, in the order of the requests.
+
+use kt_asm::opcodes as op;
+use kt_asm::tree::{ClassNode, Insn, LocalVariableNode, MethodNode};
+
+use crate::code::{Code, getter_name};
+
+const MARKER: &str = "Lkotlin/jvm/internal/DefaultConstructorMarker;";
+const STATIC_ACCESS: i32 = op::ACC_PUBLIC | op::ACC_STATIC | op::ACC_FINAL | op::ACC_SYNTHETIC;
+
+/// A member that an owner class holds for another class: the private member it reaches.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Synthetic {
+    /// The private method `name` with `descriptor`, its parameters and result without the receiver.
+    Call { name: String, descriptor: String },
+    /// The private field `field` of type `descriptor`.
+    Field { field: String, descriptor: String },
+    /// The private constructor with `descriptor`, and the names of its parameters.
+    Constructor {
+        descriptor: String,
+        names: Vec<String>,
+    },
+}
+
+/// The name of the static accessor of a private method: `access$name`.
+pub fn call_accessor(name: &str) -> String {
+    format!("access${name}")
+}
+
+/// The name of the static accessor of a private field: `access$getX$p`.
+pub fn field_accessor(field: &str) -> String {
+    format!("access${}$p", getter_name(field))
+}
+
+/// The descriptor of the constructor that takes the `DefaultConstructorMarker` after its parameters.
+pub fn marked_constructor(descriptor: &str) -> String {
+    let close = descriptor
+        .rfind(')')
+        .expect("a descriptor has a closing parenthesis");
+    format!("{}{MARKER})V", &descriptor[..close])
+}
+
+/// The parameter descriptors and the result of a method descriptor.
+fn split(descriptor: &str) -> (Vec<String>, String) {
+    let close = descriptor
+        .rfind(')')
+        .expect("a descriptor has a closing parenthesis");
+    let mut params = Vec::new();
+    let mut rest = &descriptor[1..close];
+    while !rest.is_empty() {
+        let length = parameter_length(rest);
+        params.push(rest[..length].to_owned());
+        rest = &rest[length..];
+    }
+    (params, descriptor[close + 1..].to_owned())
+}
+
+/// The length of the first type descriptor of `text`.
+fn parameter_length(text: &str) -> usize {
+    match text.as_bytes()[0] {
+        b'[' => 1 + parameter_length(&text[1..]),
+        b'L' => {
+            text.find(';')
+                .expect("a class descriptor ends with a semicolon")
+                + 1
+        }
+        _ => 1,
+    }
+}
+
+fn width(descriptor: &str) -> u16 {
+    if descriptor == "J" || descriptor == "D" {
+        2
+    } else {
+        1
+    }
+}
+
+/// Loads the receiver (slot 0) and the parameters of `params` after it, for a call.
+fn load_arguments(code: &mut Code<'_>, receiver: &str, params: &[String]) {
+    code.load(receiver, 0);
+    let mut slot = 1;
+    for param in params {
+        code.load(param, slot);
+        slot += width(param);
+    }
+}
+
+/// The member of `owner` that a request asks for. Its line is the owner's declaration line, which
+/// kotlinc gives the call; the receiver is named `$this` in the table.
+pub fn member(owner: &str, synthetic: &Synthetic, line: u32) -> MethodNode {
+    let receiver = format!("L{owner};");
+    let mut code = Code::default();
+    let start = code.new_label();
+    code.mark(start);
+    let (name, access, descriptor, this_name) = match synthetic {
+        Synthetic::Call { name, descriptor } => {
+            let (params, result) = split(descriptor);
+            load_arguments(&mut code, &receiver, &params);
+            code.line(line);
+            code.insn(Insn::Method(
+                op::INVOKESPECIAL,
+                owner.to_owned(),
+                name.clone(),
+                descriptor.clone(),
+                false,
+            ));
+            code.return_value(&result);
+            (
+                call_accessor(name),
+                STATIC_ACCESS,
+                format!("({receiver}{}", &descriptor[1..]),
+                "$this",
+            )
+        }
+        Synthetic::Field { field, descriptor } => {
+            code.line(line);
+            code.load(&receiver, 0);
+            code.insn(Insn::Field(
+                op::GETFIELD,
+                owner.to_owned(),
+                field.clone(),
+                descriptor.clone(),
+            ));
+            code.return_value(descriptor);
+            (
+                field_accessor(field),
+                STATIC_ACCESS,
+                format!("({receiver}){descriptor}"),
+                "$this",
+            )
+        }
+        Synthetic::Constructor { descriptor, names } => {
+            let (params, _) = split(descriptor);
+            load_arguments(&mut code, &receiver, &params);
+            code.insn(Insn::Method(
+                op::INVOKESPECIAL,
+                owner.to_owned(),
+                "<init>".to_owned(),
+                descriptor.clone(),
+                false,
+            ));
+            code.return_value("V");
+            let end = code.new_label();
+            code.mark(end);
+            let mut body = code.finish(end);
+            body.locals.push(LocalVariableNode {
+                name: "this".to_owned(),
+                descriptor: receiver,
+                signature: None,
+                start,
+                end,
+                index: 0,
+            });
+            let mut slot = 1;
+            for (name, param) in names.iter().zip(&params) {
+                body.locals.push(LocalVariableNode {
+                    name: name.clone(),
+                    descriptor: param.clone(),
+                    signature: None,
+                    start,
+                    end,
+                    index: i32::from(slot),
+                });
+                slot += width(param);
+            }
+            body.locals.push(LocalVariableNode {
+                name: "$constructor_marker".to_owned(),
+                descriptor: MARKER.to_owned(),
+                signature: None,
+                start,
+                end,
+                index: i32::from(slot),
+            });
+            return MethodNode {
+                access: op::ACC_PUBLIC | op::ACC_SYNTHETIC,
+                name: "<init>".to_owned(),
+                descriptor: marked_constructor(descriptor),
+                signature: None,
+                exceptions: Vec::new(),
+                visible_annotations: Vec::new(),
+                invisible_annotations: Vec::new(),
+                visible_parameter_annotations: Vec::new(),
+                invisible_parameter_annotations: Vec::new(),
+                code: Some(body),
+            };
+        }
+    };
+    let end = code.new_label();
+    code.mark(end);
+    let mut body = code.finish(end);
+    body.locals.push(LocalVariableNode {
+        name: this_name.to_owned(),
+        descriptor: receiver,
+        signature: None,
+        start,
+        end,
+        index: 0,
+    });
+    MethodNode {
+        access,
+        name,
+        descriptor,
+        signature: None,
+        exceptions: Vec::new(),
+        visible_annotations: Vec::new(),
+        invisible_annotations: Vec::new(),
+        visible_parameter_annotations: Vec::new(),
+        invisible_parameter_annotations: Vec::new(),
+        code: Some(body),
+    }
+}
+
+/// Adds the members that other classes use to `class`, after its own members and before its static
+/// initializer. A marker constructor that the class has comes last, as kotlinc writes it.
+pub fn add_members(class: &mut ClassNode, members: &[Synthetic], line: u32) {
+    let owner = class.name.clone();
+    let mut at = class
+        .methods
+        .iter()
+        .position(|method| method.name == "<clinit>")
+        .unwrap_or(class.methods.len());
+    if at > 0
+        && class.methods[at - 1].name == "<init>"
+        && class.methods[at - 1].descriptor == format!("({MARKER})V")
+    {
+        at -= 1;
+    }
+    for synthetic in members {
+        class.methods.insert(at, member(&owner, synthetic, line));
+        at += 1;
+    }
+}
