@@ -459,17 +459,21 @@ impl<'s, 'a> Checker<'s, 'a> {
                                         ty: Type::simple(object.clone()),
                                         line,
                                     };
+                                    // A static member of a Java class (`import java.net.URLDecoder.decode`)
+                                    // takes no receiver.
                                     level.extend(found.functions.into_iter().map(|f| Candidate {
-                                        dispatch: Some(receiver.clone()),
+                                        dispatch: (!f.flags.is_static).then(|| receiver.clone()),
                                         ..plain(f)
                                     }));
                                     for property in found.properties {
                                         let property_type = self.property_type(&property)?;
+                                        let is_static = property.is_static;
                                         let getter = Expr::GetProperty {
                                             property: crate::fir::PropertyTarget::Property(
                                                 property,
                                             ),
-                                            dispatch: Some(Box::new(receiver.clone())),
+                                            dispatch: (!is_static)
+                                                .then(|| Box::new(receiver.clone())),
                                             extension: None,
                                             safe: false,
                                             ty: property_type,

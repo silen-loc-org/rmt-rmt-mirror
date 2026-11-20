@@ -1134,7 +1134,7 @@ fn getter_method<'a>(
 /// The value of a delegate on the stack, which a getter returns: the delegate is kept in a temporary
 /// while its `getValue` is called, the result is cast to the property's type, and the return is on
 /// the line of the property.
-fn delegate_value(code: &mut Code<'_>, line: u32, descriptor: &str) {
+pub(crate) fn delegate_value(code: &mut Code<'_>, line: u32, descriptor: &str) {
     let slot = code.temporary(LAZY);
     code.store(LAZY, slot);
     code.load(LAZY, slot);
@@ -1614,9 +1614,7 @@ fn enum_class<'a>(
         || symbol.is_inner
         || symbol.properties.iter().any(|property| {
             property.name != "entries"
-                && (property.constructor_parameter.is_none()
-                    || property.visibility != Visibility::Private
-                    || property.is_var)
+                && (property.constructor_parameter.is_none() || property.is_var)
         })
         || symbol
             .supertypes
@@ -1750,6 +1748,24 @@ fn enum_class<'a>(
         )?);
         methods.extend(crate::facade::overload_methods(function, &name)?);
         signatures.push(signature);
+    }
+    // A public constructor property has a getter; a private one is read in the class.
+    for property in symbol
+        .properties
+        .iter()
+        .filter(|property| property.constructor_parameter.is_some())
+        .filter(|property| property.visibility != Visibility::Private)
+    {
+        let descriptor = code::descriptor(&property.ty)?;
+        methods.push(getter_method(
+            &name,
+            checked.line,
+            property,
+            &code::getter_name(&property.name),
+            &descriptor,
+            None,
+            facades,
+        )?);
     }
     methods.push(enum_values(&name, &array));
     methods.push(enum_value_of(&name));
@@ -3356,6 +3372,11 @@ fn anonymous_class<'a>(
             Capture::This => {
                 let outer = match checked.enclosing.as_ref().map(|e| &e.owner) {
                     Some(Owner::Class(class)) => class.internal_name(),
+                    None if checked.property_owner.is_some() => checked
+                        .property_owner
+                        .as_ref()
+                        .map(|class| class.internal_name())
+                        .unwrap_or_default(),
                     _ => {
                         return Err(format!(
                             "{name}: an anonymous object that uses the `this` of a function is not lowered yet"

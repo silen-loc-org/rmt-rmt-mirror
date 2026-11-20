@@ -690,20 +690,14 @@ pub(crate) fn reference_lambda<'a>(
                     .find(|(parameter, _)| is_param(&parameter.ty))
                     .map(|(_, ty)| ty.clone())
             };
-            // A type that is still the function's own type parameter is not inferred: the expected
-            // type of the reference would give it.
+            // A type argument that the reference's type does not give is not read by the call, which is
+            // not reified in it; the checker gives the receiver's type arguments, and the rest is `Any`.
             match inferred {
                 Some(Type::Param { id: found, .. }) if function.type_params.contains(&found) => {
-                    Err(format!(
-                        "a type argument of {} is not inferred yet",
-                        function.name
-                    ))
+                    Ok::<Type, String>(Type::simple(kt_front::names::ClassId::new("kotlin", "Any")))
                 }
                 Some(ty) => Ok(ty),
-                None => Err(format!(
-                    "a type argument of {} is not inferred yet",
-                    function.name
-                )),
+                None => Ok(Type::simple(kt_front::names::ClassId::new("kotlin", "Any"))),
             }
         })
         .collect::<Result<_, _>>()?;
@@ -800,6 +794,45 @@ pub(crate) fn property_lambda<'a>(
         from_reference: true,
         sam: None,
     })
+}
+
+/// The arrays of a library body that are made for a reified type parameter: kotlinc's
+/// `reifiedOperationMarker` (operation 0, `arrayOfNulls<T>`) before its `anewarray` becomes an
+/// `anewarray` of the call's type argument, which is `element`.
+fn reified_arrays(insns: &[Insn], element: Option<&Type>) -> Vec<Insn> {
+    let Some(element) = element.and_then(|ty| code::descriptor(ty).ok()) else {
+        return insns.to_vec();
+    };
+    let element = element
+        .strip_prefix('L')
+        .and_then(|rest| rest.strip_suffix(';'))
+        .map(str::to_owned)
+        .unwrap_or(element);
+    let mut out = Vec::with_capacity(insns.len());
+    let mut index = 0;
+    while index < insns.len() {
+        if let (
+            Insn::Op(op::ICONST_0),
+            Some(Insn::Ldc(Constant::String(marker))),
+            Some(Insn::Method(op::INVOKESTATIC, owner, name, _, _)),
+            Some(Insn::Type(op::ANEWARRAY, _)),
+        ) = (
+            &insns[index],
+            insns.get(index + 1),
+            insns.get(index + 2),
+            insns.get(index + 3),
+        ) && marker.ends_with('?')
+            && owner == INTRINSICS
+            && name == "reifiedOperationMarker"
+        {
+            out.push(Insn::Type(op::ANEWARRAY, element.clone()));
+            index += 4;
+            continue;
+        }
+        out.push(insns[index].clone());
+        index += 1;
+    }
+    out
 }
 
 /// The number of local variable slots that a library method uses, from its instructions and tables.
@@ -902,6 +935,7 @@ pub fn expand<'a>(
     code: &mut Code<'a>,
     facades: &Module<'a>,
     function: &FunctionSymbol<'a>,
+    type_args: &[Type],
     receiver: Option<&Expr<'a>>,
     args: &[Argument<'a>],
     call_line: u32,
@@ -1152,7 +1186,8 @@ pub fn expand<'a>(
         // `reader` in `kotlin/io/ByteStreamsKt`); an inline function's do (`$this$map$iv`).
         .filter(|local| !(library.inline_only && (local.index as u32) < next_parameter))
         .collect();
-    let insns = &library.code.insns;
+    let rewritten = reified_arrays(&library.code.insns, type_args.first());
+    let insns = &rewritten;
     let last_real = insns
         .iter()
         .rposition(|insn| !matches!(insn, Insn::Label(_)))
@@ -1541,12 +1576,6 @@ fn inline_lambda<'a>(
     let result = code::descriptor(&return_type)?;
     let unit = result == "V"
         || matches!(&return_type, Type::Class { id, .. } if id.internal_name() == "kotlin/Unit");
-    if below.len() > 1 {
-        return Err(
-            "more than one value under a lambda of a library inline function is not lowered yet"
-                .to_owned(),
-        );
-    }
     let scope = code.open_scope();
     let parameter_slots: Vec<u16> = match alias {
         Some(slot) => vec![slot],
@@ -1556,9 +1585,11 @@ fn inline_lambda<'a>(
             .collect(),
     };
     let marker_slot = code.temporary("I");
-    let spill = below
-        .first()
-        .map(|kind| (code.temporary(kind.descriptor()), *kind));
+    // The values under the lambda are spilled to temporaries while its body runs, the top first.
+    let spills: Vec<(u16, Kind)> = below
+        .iter()
+        .map(|kind| (code.temporary(kind.descriptor()), *kind))
+        .collect();
     if alias.is_none() {
         // The values are on the stack in order, so the last parameter is the top of the stack.
         for (index, descriptor) in descriptors.iter().enumerate().rev() {
@@ -1578,8 +1609,8 @@ fn inline_lambda<'a>(
             code.store(descriptor, parameter_slots[index]);
         }
     }
-    if let Some((slot, kind)) = spill {
-        code.store(kind.descriptor(), slot);
+    for (slot, kind) in &spills {
+        code.store(kind.descriptor(), *slot);
     }
     let parameter_start = code.here();
     code.push_int(0);
@@ -1655,8 +1686,9 @@ fn inline_lambda<'a>(
     if !unit && consumed == 0 && !result.starts_with('L') && expected != Some(result.as_str()) {
         lambda::box_value(code, &result);
     }
-    if let Some((slot, kind)) = spill {
-        code.load(kind.descriptor(), slot);
+    // The result is on top; each spilled value, from the bottom, goes back under it.
+    for (slot, kind) in spills.iter().rev() {
+        code.load(kind.descriptor(), *slot);
         code.op(op::SWAP);
     }
     Ok(consumed)
@@ -1717,6 +1749,16 @@ fn lambda_body_value<'a>(
     lambda: &Lambda<'a>,
 ) -> Result<String, String> {
     match lambda.body.as_ref() {
+        // An empty body is the `Unit` object, as the value of a lambda whose result is `Unit`.
+        Expr::Block { statements, .. } if statements.is_empty() => {
+            code.insn(Insn::Field(
+                op::GETSTATIC,
+                "kotlin/Unit".to_owned(),
+                "INSTANCE".to_owned(),
+                "Lkotlin/Unit;".to_owned(),
+            ));
+            Ok("Lkotlin/Unit;".to_owned())
+        }
         Expr::Block { statements, .. } => {
             let Some((Statement::Expr(value), rest)) = statements.split_last() else {
                 return Err(

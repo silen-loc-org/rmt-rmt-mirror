@@ -3051,6 +3051,76 @@ impl<'s, 'a> Checker<'s, 'a> {
         })
     }
 
+    /// Binds the type parameters of a declared receiver (`Collection<T>`) to the type that the receiver
+    /// has (`List<String>`), through the supertypes of that type.
+    fn bind_receiver(
+        &self,
+        pattern: &Type,
+        actual: &Type,
+        substitution: &mut HashMap<TypeParamId, TypeArg>,
+    ) -> Result<(), String> {
+        match pattern {
+            Type::Param { .. } => bind_type_parameters(pattern, actual, substitution),
+            Type::Class { id, args, .. } => {
+                let Some((_, map)) = lookup::hierarchy(self.session, actual)?
+                    .into_iter()
+                    .find(|(found, _)| found == id)
+                else {
+                    return Ok(());
+                };
+                let params = self
+                    .session
+                    .class(id)?
+                    .map(|class| class.type_params.clone())
+                    .unwrap_or_default();
+                for (argument, param) in args.iter().zip(params) {
+                    if let (TypeArg::Type(_, argument), Some(TypeArg::Type(_, actual))) =
+                        (argument, map.get(&param))
+                    {
+                        self.bind_receiver(argument, actual, substitution)?;
+                    }
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    /// Whether a callable reference to a function can take the expected parameters: each parameter that
+    /// the function declares must accept the expected type, where a type parameter must accept it within
+    /// its bounds (`L.of()` with `L : LensBuilder` does not take a `String`).
+    fn reference_fits(
+        &self,
+        function: &FunctionSymbol<'a>,
+        takes_receiver: bool,
+        expected_receiver: Option<&Type>,
+        expected_params: &[Type],
+    ) -> Result<bool, String> {
+        let mut declared: Vec<&Type> = Vec::new();
+        if takes_receiver {
+            declared.extend(function.receiver.iter());
+        }
+        declared.extend(function.params.iter().map(|p| &p.ty));
+        let mut expected: Vec<&Type> = expected_receiver.into_iter().collect();
+        expected.extend(expected_params.iter());
+        for (declared, expected) in declared.into_iter().zip(expected) {
+            let fits = match declared {
+                Type::Param { id, .. } => {
+                    let mut fits = true;
+                    for bound in self.session.type_param(*id).bounds.clone() {
+                        fits &= self.session.is_subtype(expected, &bound)?;
+                    }
+                    fits
+                }
+                other => self.session.is_subtype(expected, other)?,
+            };
+            if !fits {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
     fn callable_reference(
         &mut self,
         receiver: Option<&'a ast::Expr>,
@@ -3226,6 +3296,28 @@ impl<'s, 'a> Checker<'s, 'a> {
                 if !candidates.is_empty() {
                     break;
                 }
+                // An explicit import of a member of an `object` or a companion (`import ...Uri.Companion.of`)
+                // is bound to that object, as a reference through it is.
+                if *kind == lookup::ImportKind::ExplicitSimple {
+                    for (object, found) in
+                        lookup::imported_object_members(self.session, self.file, name)?
+                    {
+                        if found.functions.is_empty() {
+                            continue;
+                        }
+                        bound = Some(Box::new(Expr::Object {
+                            class: object.clone(),
+                            companion_of: super::companion_of(self.session, &object),
+                            ty: Type::simple(object.clone()),
+                            line,
+                        }));
+                        candidates.extend(found.functions.into_iter().map(|f| (f, false)));
+                        break;
+                    }
+                }
+                if !candidates.is_empty() {
+                    break;
+                }
                 let found =
                     lookup::importing_scope_callables(self.session, self.file, *kind, name)?;
                 candidates.extend(found.functions.into_iter().map(|f| {
@@ -3298,20 +3390,40 @@ impl<'s, 'a> Checker<'s, 'a> {
         let chosen = match &expected_parts {
             Some((expected_receiver, params, _)) => {
                 let wanted = params.len() + usize::from(expected_receiver.is_some());
-                candidates
-                    .iter()
-                    .find(|(f, takes_receiver)| {
-                        f.params.len() + usize::from(*takes_receiver) == wanted
+                let mut fitting = None;
+                for candidate in &candidates {
+                    if candidate.0.params.len() + usize::from(candidate.1) == wanted
+                        && self.reference_fits(
+                            &candidate.0,
+                            candidate.1,
+                            expected_receiver.as_ref(),
+                            params,
+                        )?
+                    {
+                        fitting = Some(candidate.clone());
+                        break;
+                    }
+                }
+                fitting
+                    .or_else(|| {
+                        candidates
+                            .iter()
+                            .find(|(f, takes_receiver)| {
+                                f.params.len() + usize::from(*takes_receiver) == wanted
+                            })
+                            .cloned()
                     })
                     .or_else(|| {
-                        candidates.iter().find(|(f, takes_receiver)| {
-                            wanted
-                                .checked_sub(usize::from(*takes_receiver))
-                                .is_some_and(|w| adapts_to(&f.params, w))
-                        })
+                        candidates
+                            .iter()
+                            .find(|(f, takes_receiver)| {
+                                wanted
+                                    .checked_sub(usize::from(*takes_receiver))
+                                    .is_some_and(|w| adapts_to(&f.params, w))
+                            })
+                            .cloned()
                     })
-                    .or_else(|| candidates.first())
-                    .cloned()
+                    .or_else(|| candidates.first().cloned())
             }
             None => candidates.first().cloned(),
         };
@@ -3330,7 +3442,16 @@ impl<'s, 'a> Checker<'s, 'a> {
         if let Some((_, expected_params, expected_return)) = &expected_parts {
             let function_return = self.function_return_type(&function)?;
             bind_type_parameters(&function_return, expected_return, &mut substitution);
-            for (parameter, expected) in function.params.iter().zip(expected_params) {
+            // An unbound extension takes its receiver as the first expected parameter.
+            let mut expected_values: &[Type] = expected_params;
+            if takes_receiver
+                && let Some(receiver) = &function.receiver
+                && let Some((first, rest)) = expected_params.split_first()
+            {
+                self.bind_receiver(receiver, first, &mut substitution)?;
+                expected_values = rest;
+            }
+            for (parameter, expected) in function.params.iter().zip(expected_values) {
                 bind_type_parameters(&parameter.ty, expected, &mut substitution);
             }
         }

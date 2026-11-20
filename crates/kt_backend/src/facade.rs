@@ -19,6 +19,8 @@ use kt_metadata::{
 };
 use std::rc::Rc;
 
+const LAZY: &str = "Lkotlin/Lazy;";
+
 use crate::code::{self, Code, Fields};
 
 /// Class file version of Java 8, the default JVM target of kotlinc 2.4.
@@ -64,17 +66,23 @@ pub fn class<'a>(
     let mut fields = Vec::new();
     let mut methods = Vec::new();
     for property in properties {
-        if property
-            .symbol
-            .declaration
-            .is_some_and(|declaration| declaration.delegate.is_some())
-        {
-            return Err(format!(
-                "{}: delegated top-level properties are not lowered yet",
-                property.symbol.name
-            ));
-        }
         let descriptor = code::descriptor(&property.symbol.ty)?;
+        if property.delegate.is_some() {
+            // A delegated property keeps its delegate in a `Lazy` field, and reads it through `getValue`.
+            fields.push(FieldNode {
+                access: op::ACC_PRIVATE | op::ACC_STATIC | op::ACC_FINAL,
+                name: format!("{}$delegate", property.symbol.name),
+                descriptor: LAZY.to_owned(),
+                signature: None,
+                constant: None,
+                visible_annotations: Vec::new(),
+                invisible_annotations: Vec::new(),
+            });
+            if property.symbol.visibility != Visibility::Private {
+                methods.push(delegated_property_getter(facade, property, &descriptor));
+            }
+            continue;
+        }
         fields.push(FieldNode {
             access: op::ACC_PRIVATE | op::ACC_STATIC | op::ACC_FINAL,
             name: property.symbol.name.clone(),
@@ -113,7 +121,7 @@ pub fn class<'a>(
     methods.extend(lambdas);
     if properties
         .iter()
-        .any(|property| property.initializer.is_some())
+        .any(|property| property.initializer.is_some() || property.delegate.is_some())
     {
         let (initializer, initializer_lambdas) = property_initializer(facade, properties, facades)?;
         methods.extend(initializer_lambdas);
@@ -167,6 +175,60 @@ pub fn class<'a>(
 }
 
 /// The static getter of a top-level property that is not private: `getX()` returns the field.
+/// The getter of a delegated top-level property: an extension's receiver is checked and is the first
+/// parameter, and the value is the `getValue` of the `Lazy` field.
+fn delegated_property_getter<'a>(
+    facade: &str,
+    property: &CheckedProperty<'a>,
+    descriptor: &str,
+) -> MethodNode {
+    let mut code = Code::default();
+    code.owner = facade.to_owned();
+    let start = code.new_label();
+    code.mark(start);
+    let mut parameters = String::new();
+    if let Some(receiver) = &property.symbol.receiver {
+        let receiver_descriptor = code::descriptor(receiver).unwrap_or_default();
+        if !code::is_nullable(receiver) {
+            code.insn(Insn::Var(op::ALOAD, 0));
+            code.insn(Insn::Ldc(Constant::String("<this>".to_owned())));
+            code.insn(Insn::Method(
+                op::INVOKESTATIC,
+                "kotlin/jvm/internal/Intrinsics".to_owned(),
+                "checkNotNullParameter".to_owned(),
+                "(Ljava/lang/Object;Ljava/lang/String;)V".to_owned(),
+                false,
+            ));
+        }
+        parameters = receiver_descriptor;
+    }
+    code.line(property.line);
+    code.insn(Insn::Field(
+        op::GETSTATIC,
+        facade.to_owned(),
+        format!("{}$delegate", property.symbol.name),
+        LAZY.to_owned(),
+    ));
+    crate::class::delegate_value(&mut code, property.line, descriptor);
+    let end = code.new_label();
+    code.mark(end);
+    MethodNode {
+        access: op::ACC_PUBLIC | op::ACC_STATIC | op::ACC_FINAL,
+        name: code::getter_name(&property.symbol.name),
+        descriptor: format!("({parameters}){descriptor}"),
+        signature: None,
+        exceptions: Vec::new(),
+        visible_annotations: Vec::new(),
+        invisible_annotations: nullability(&property.symbol.ty)
+            .map(annotation)
+            .into_iter()
+            .collect(),
+        visible_parameter_annotations: Vec::new(),
+        invisible_parameter_annotations: Vec::new(),
+        code: Some(code.finish(end)),
+    }
+}
+
 fn property_getter<'a>(
     facade: &str,
     property: &CheckedProperty<'a>,
@@ -244,6 +306,33 @@ fn property_initializer<'a>(
         code.file = file;
     }
     for property in properties {
+        if let Some(delegate) = &property.delegate {
+            code.line(delegate.line());
+            let saved = code.save_slots();
+            code.set_names(&property.locals);
+            code.lambda_count = 0;
+            let function = std::mem::replace(
+                &mut code.function_name,
+                format!("{}_delegate", property.symbol.name),
+            );
+            let pushed = code::expression(&mut code, facades, delegate);
+            code.function_name = function;
+            let pushed = pushed?;
+            if pushed != LAZY {
+                return Err(format!(
+                    "{}: the delegate does not have the type of the delegate field",
+                    property.symbol.name
+                ));
+            }
+            code.insn(Insn::Field(
+                op::PUTSTATIC,
+                facade.to_owned(),
+                format!("{}$delegate", property.symbol.name),
+                LAZY.to_owned(),
+            ));
+            code.free_temporaries(saved);
+            continue;
+        }
         let Some(initializer) = &property.initializer else {
             continue;
         };

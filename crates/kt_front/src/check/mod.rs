@@ -112,6 +112,8 @@ pub type OverridePairs<'a> = Vec<(Rc<FunctionSymbol<'a>>, Rc<FunctionSymbol<'a>>
 
 pub struct CheckedClass<'a> {
     pub symbol: Rc<ClassSymbol<'a>>,
+    /// For an anonymous object in a member property's initializer, the class of that property.
+    pub property_owner: Option<ClassId>,
     /// Each member function of the class with the supertype function it overrides, when the two
     /// erase differently (a bridge answers to the overridden erasure).
     pub overrides: OverridePairs<'a>,
@@ -180,6 +182,8 @@ pub struct Checker<'s, 'a> {
     pub enclosing: Option<Rc<FunctionSymbol<'a>>>,
     /// The class and the name of the member property whose initializer is being checked.
     pub property_scope: Option<(ClassId, String)>,
+    /// The key of the receiver of the function checked last, when it is an extension.
+    pub last_function_key: u32,
     pub anonymous_count: HashMap<String, u32>,
     /// The captures of each local function checked so far, by the checker's key.
     pub local_captures: HashMap<u32, Vec<Capture>>,
@@ -323,6 +327,7 @@ impl<'s, 'a> Checker<'s, 'a> {
             last_delegate: None,
             enclosing: None,
             property_scope: None,
+            last_function_key: 0,
             anonymous_count: HashMap::new(),
             local_captures: HashMap::new(),
             context,
@@ -756,6 +761,7 @@ impl<'s, 'a> Checker<'s, 'a> {
         self.classes.push(CheckedClass {
             symbol: class,
             overrides,
+            property_owner: None,
             line: declaration.line,
             entry_line: declaration
                 .body
@@ -944,6 +950,7 @@ impl<'s, 'a> Checker<'s, 'a> {
         super_call: Option<Expr<'a>>,
         line: u32,
     ) -> Result<(ClassId, usize, Vec<Capture>), String> {
+        let property_owner = self.property_scope.as_ref().map(|(class, _)| class.clone());
         let id = self.anonymous_class_id();
         let owner = Owner::Class(id.clone());
         let origin = Origin::Source { file: self.file };
@@ -1005,6 +1012,7 @@ impl<'s, 'a> Checker<'s, 'a> {
         }));
         let mut bodies = 0;
         let mut checked_functions = Vec::new();
+        let mut member_receivers: Vec<u32> = Vec::new();
         let mut property_initializers = Vec::new();
         for member in &body.members {
             match member {
@@ -1020,6 +1028,9 @@ impl<'s, 'a> Checker<'s, 'a> {
                     {
                         bodies += 1;
                         let (body, _) = self.check_function(&symbol)?;
+                        if symbol.receiver.is_some() {
+                            member_receivers.push(self.last_function_key);
+                        }
                         checked_functions.push(CheckedFunction {
                             symbol,
                             body,
@@ -1075,8 +1086,13 @@ impl<'s, 'a> Checker<'s, 'a> {
             .map(|f| &f.body)
             .chain(initializer_bodies.iter())
             .collect();
-        let captures =
-            Captures::of_members(&self.locals, id.clone(), &bodies_of, &self.local_captures);
+        let captures = Captures::of_members(
+            &self.locals,
+            id.clone(),
+            &bodies_of,
+            &member_receivers,
+            &self.local_captures,
+        );
         // The values that the superclass call takes (a local of the code around the object) are
         // constructor parameters; those that the members do not use are not fields.
         let super_body = super_call.as_ref().map(|call| Body {
@@ -1087,7 +1103,7 @@ impl<'s, 'a> Checker<'s, 'a> {
         });
         let super_captures = match &super_body {
             Some(body) => {
-                Captures::of_members(&self.locals, id.clone(), &[body], &self.local_captures)
+                Captures::of_members(&self.locals, id.clone(), &[body], &[], &self.local_captures)
                     .into_iter()
                     .filter(|capture| {
                         !captures
@@ -1102,6 +1118,7 @@ impl<'s, 'a> Checker<'s, 'a> {
         self.classes.push(CheckedClass {
             symbol: Rc::clone(&class),
             overrides,
+            property_owner,
             line,
             entry_line: line,
             entry_lines: Vec::new(),
@@ -1219,6 +1236,7 @@ impl<'s, 'a> Checker<'s, 'a> {
         }
         self.scopes.push(LocalScope::default());
         let key = self.key();
+        self.last_function_key = key;
         let mut parameters = Vec::new();
         for (parameter, value) in declaration.parameters.iter().zip(&symbol.params) {
             parameters.push(self.declare_local(
@@ -1266,7 +1284,7 @@ impl<'s, 'a> Checker<'s, 'a> {
             Some(FunctionBody::Expression(value)) => {
                 let checked = self.expr(value, expected.as_ref())?;
                 let ty = if implicit {
-                    checked.ty()
+                    self.approximate_anonymous(checked.ty(), symbol.visibility)?
                 } else {
                     symbol.return_type.clone()
                 };
@@ -1334,7 +1352,7 @@ impl<'s, 'a> Checker<'s, 'a> {
             let checked = self.expr(value, expected.as_ref())?;
             self.targets.pop();
             if !declared {
-                ty = checked.ty();
+                ty = self.approximate_anonymous(checked.ty(), symbol.visibility)?;
             }
             self.last_initializer = Some(checked);
         }
@@ -1427,6 +1445,38 @@ impl<'s, 'a> Checker<'s, 'a> {
             eprintln!("type val {} : {}", symbol.name, self.describe(&ty));
         }
         Ok(ty)
+    }
+
+    /// The type of a property whose initializer is an anonymous object: a property that is not private
+    /// has the object's supertype, as kotlinc approximates it, since the anonymous class is not visible
+    /// outside its declaration.
+    fn approximate_anonymous(
+        &self,
+        ty: Type,
+        visibility: crate::symbols::Visibility,
+    ) -> Result<Type, String> {
+        if visibility == crate::symbols::Visibility::Private {
+            return Ok(ty);
+        }
+        let Some(id) = ty.class_id() else {
+            return Ok(ty);
+        };
+        let Some(class) = self.session.class(id)? else {
+            return Ok(ty);
+        };
+        if class.visibility != crate::symbols::Visibility::Local {
+            return Ok(ty);
+        }
+        Ok(class
+            .supertypes
+            .iter()
+            .find(|supertype| {
+                supertype
+                    .class_id()
+                    .is_some_and(|id| id.internal_name() != "kotlin/Any")
+            })
+            .cloned()
+            .unwrap_or_else(|| Type::simple(crate::types::kotlin("Any").clone())))
     }
 
     /// The type of a delegated property's value: the result of the delegate's `getValue`.

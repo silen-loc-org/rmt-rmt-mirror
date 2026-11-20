@@ -277,7 +277,7 @@ impl<'a> Module<'a> {
             interface_defaults,
             anonymous,
             synthetic: RefCell::new(Vec::new()),
-            references: RefCell::new(HashMap::new()),
+            references: RefCell::new(anonymous_numbers(check)),
             source_variance,
             function_arities,
             library_variance: RefCell::new(HashMap::new()),
@@ -467,6 +467,29 @@ impl<'a> Module<'a> {
         self.function_arities.get(internal).copied()
     }
 
+    /// Whether a library class has a method of this name with no parameters, from its class file.
+    pub fn has_nullary_method(&self, internal: &str, name: &str) -> bool {
+        let Ok(Some(bytes)) = self.classpath.class_file(&crate::code::jvm_name(internal)) else {
+            return false;
+        };
+        kt_asm::reader::read_class(&bytes)
+            .methods
+            .iter()
+            .any(|method| method.name == name && method.descriptor.starts_with("()"))
+    }
+
+    /// The descriptor of a static field of a library class, from its class file.
+    pub fn static_field(&self, internal: &str, name: &str) -> Option<String> {
+        let Ok(Some(bytes)) = self.classpath.class_file(&crate::code::jvm_name(internal)) else {
+            return None;
+        };
+        kt_asm::reader::read_class(&bytes)
+            .fields
+            .into_iter()
+            .find(|field| field.name == name && field.access & 0x0008 != 0)
+            .map(|field| field.descriptor)
+    }
+
     /// Whether a class is an interface: a class of the module, or a library class whose class file
     /// has the interface flag.
     pub fn is_interface(&self, internal: &str) -> bool {
@@ -626,4 +649,23 @@ fn inline_body<'a>(function: &CheckedFunction<'a>) -> Option<InlineBody<'a>> {
         first_line,
         end_line,
     })
+}
+
+/// The numbers that the anonymous objects of the module already take in each method (`Custom$invoke$2`
+/// for the second one of `invoke`), so that the reference classes of the method are numbered after them.
+fn anonymous_numbers(check: &ModuleCheck<'_>) -> HashMap<String, u32> {
+    let mut numbers: HashMap<String, u32> = HashMap::new();
+    for class in check.classes.iter().flatten() {
+        if class.symbol.visibility != kt_front::symbols::Visibility::Local {
+            continue;
+        }
+        let name = class.symbol.id.internal_name();
+        if let Some((prefix, number)) = name.rsplit_once('$')
+            && let Ok(number) = number.parse::<u32>()
+        {
+            let count = numbers.entry(prefix.to_owned()).or_insert(0);
+            *count = (*count).max(number);
+        }
+    }
+    numbers
 }

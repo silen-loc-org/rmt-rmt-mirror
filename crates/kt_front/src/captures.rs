@@ -47,13 +47,14 @@ impl<'l> Captures<'l> {
         locals: &'l [Local],
         own: ClassId,
         bodies: &[&Body<'_>],
+        receivers: &[u32],
         callees: &'l HashMap<u32, Vec<Capture>>,
     ) -> Vec<Capture> {
         let mut captures = Captures {
             locals,
             own: Some(own),
             declared: HashSet::new(),
-            declared_receivers: HashSet::new(),
+            declared_receivers: receivers.iter().copied().collect(),
             uses: Vec::new(),
             callees,
         };

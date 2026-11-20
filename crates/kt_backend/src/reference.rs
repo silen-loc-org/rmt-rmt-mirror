@@ -352,15 +352,11 @@ fn reference_class<'a>(class: &ReferenceClass<'_, 'a>) -> Result<ClassNode, Stri
 
     let mut arguments = Vec::new();
     for ty in class.params.iter() {
-        if let Type::Class { args, .. } = ty
-            && !args.is_empty()
-        {
-            return Err(format!(
-                "{}: a reference of a generic type argument is not lowered yet",
-                function.name
-            ));
-        }
-        arguments.push(boxed(&code::descriptor(ty)?));
+        // A generic parameter is written in its generic form (`Ljava/util/List<...>;`), as a supertype.
+        arguments.push(match ty {
+            Type::Class { args, .. } if !args.is_empty() => code::supertype_generic(ty, &[])?,
+            _ => boxed(&code::descriptor(ty)?),
+        });
     }
     arguments.push(boxed(&member_return));
     let signature = format!(
@@ -517,16 +513,21 @@ fn reference_class<'a>(class: &ReferenceClass<'_, 'a>) -> Result<ClassNode, Stri
         Vec::new(),
     );
 
-    let bridge = function_bridge(
-        name,
-        class.line,
-        &erased,
-        &invoke_descriptor,
-        &parameters
-            .iter()
-            .map(|(parameter, _)| parameter.clone())
-            .collect::<Vec<_>>(),
-    )?;
+    // The bridge of the function type's `invoke` is left out when the member already has its erasure.
+    let bridge = if erased == invoke_descriptor {
+        None
+    } else {
+        Some(function_bridge(
+            name,
+            class.line,
+            &erased,
+            &invoke_descriptor,
+            &parameters
+                .iter()
+                .map(|(parameter, _)| parameter.clone())
+                .collect::<Vec<_>>(),
+        )?)
+    };
 
     // An unbound reference is a singleton: its `INSTANCE` is made by the static initializer.
     let mut clinit = Code::default();
@@ -594,10 +595,13 @@ fn reference_class<'a>(class: &ReferenceClass<'_, 'a>) -> Result<ClassNode, Stri
                 invisible_annotations: Vec::new(),
             }]
         },
-        methods: if class.bound {
-            vec![constructor, invoke_method, bridge]
-        } else {
-            vec![constructor, invoke_method, bridge, initializer]
+        methods: {
+            let mut methods = vec![constructor, invoke_method];
+            methods.extend(bridge);
+            if !class.bound {
+                methods.push(initializer);
+            }
+            methods
         },
     })
 }

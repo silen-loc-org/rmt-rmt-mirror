@@ -247,6 +247,17 @@ fn lower_body<'a>(
             code.return_value(UNIT);
             Ok(())
         }
+        // An empty body of a lambda whose result is a nullable `Unit` returns the `Unit` object.
+        Expr::Block { statements, .. } if statements.is_empty() => {
+            code.insn(Insn::Field(
+                op::GETSTATIC,
+                "kotlin/Unit".to_owned(),
+                "INSTANCE".to_owned(),
+                UNIT.to_owned(),
+            ));
+            code.return_value(return_descriptor);
+            Ok(())
+        }
         Expr::Block { statements, .. } => {
             // The last statement is the value of the lambda.
             let Some((Statement::Expr(value), rest)) = statements.split_last() else {
@@ -571,7 +582,11 @@ pub fn invoke<'a>(
     ));
     // A `Unit` result is the object that is dropped: it is popped without a cast.
     let result = match &ret {
-        Type::Class { id, .. } if id.internal_name() == "kotlin/Unit" => "V".to_owned(),
+        Type::Class {
+            id,
+            nullable: false,
+            ..
+        } if id.internal_name() == "kotlin/Unit" => "V".to_owned(),
         other => code::descriptor(other)?,
     };
     unbox_result(code, &result)

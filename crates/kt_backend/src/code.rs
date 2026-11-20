@@ -704,6 +704,8 @@ pub fn descriptor(ty: &Type) -> Result<String, String> {
             "kotlin/Byte" if *nullable => "Ljava/lang/Byte;".to_owned(),
             "kotlin/Short" => "S".to_owned(),
             "kotlin/Byte" => "B".to_owned(),
+            // A nullable `Unit` is the `Unit` object, not a `void`.
+            "kotlin/Unit" if *nullable => "Lkotlin/Unit;".to_owned(),
             "kotlin/Unit" | "kotlin/Nothing" => "V".to_owned(),
             "kotlin/Int" => "I".to_owned(),
             "kotlin/Boolean" => "Z".to_owned(),
@@ -915,7 +917,9 @@ fn expression_value<'a>(
                 return println(code, facades, args, *line);
             }
             if dispatch.is_none() && function.flags.inline && function.flags.body_class.is_some() {
-                return crate::library::expand(code, facades, function, None, args, *line);
+                return crate::library::expand(
+                    code, facades, function, type_args, None, args, *line,
+                );
             }
             if let (Some(receiver), Owner::Class(class)) = (dispatch, &function.owner)
                 && class.internal_name() == "kotlin/Int"
@@ -1124,6 +1128,61 @@ fn expression_value<'a>(
             code.insn(Insn::Type(op::CHECKCAST, class_internal_name(target)?));
             Ok(wanted)
         }
+        // `x as? T` for a type parameter is not checked: the value stays, and `null` stays `null`.
+        Expr::TypeOp {
+            operator: kt_front::fir::TypeOperator::SafeAs,
+            operand,
+            target: Type::Param { .. },
+            ..
+        } => {
+            let pushed = expression(code, facades, operand)?;
+            if !pushed.starts_with('L') {
+                return Err(
+                    "a safe cast to a type parameter of a primitive is not lowered yet".to_owned(),
+                );
+            }
+            let end = code.new_label();
+            code.op(op::DUP);
+            code.insn(Insn::Jump(op::IFNONNULL, end));
+            code.op(op::POP);
+            code.op(op::ACONST_NULL);
+            code.mark(end);
+            Ok(pushed)
+        }
+        // `x as? T`: the value when it is a `T`, else `null`, as kotlinc tests it with `instanceof`.
+        Expr::TypeOp {
+            operator: kt_front::fir::TypeOperator::SafeAs,
+            operand,
+            target,
+            ..
+        } => {
+            let descriptor = descriptor(target)?;
+            if !descriptor.starts_with('L') {
+                return Err("a safe cast to a primitive type is not lowered yet".to_owned());
+            }
+            // A computed operand is evaluated once, into a temporary that both pushes read.
+            let temporary = match operand.as_ref() {
+                Expr::GetLocal { .. } => None,
+                other => {
+                    let pushed = expression(code, facades, other)?;
+                    let slot = code.temporary(&pushed);
+                    code.store(&pushed, slot);
+                    Some((slot, pushed))
+                }
+            };
+            let null = code.new_label();
+            let end = code.new_label();
+            push_safe_operand(code, facades, operand, &temporary)?;
+            code.insn(Insn::Type(op::INSTANCEOF, class_internal_name(target)?));
+            code.insn(Insn::Jump(op::IFEQ, null));
+            push_safe_operand(code, facades, operand, &temporary)?;
+            code.insn(Insn::Type(op::CHECKCAST, class_internal_name(target)?));
+            code.insn(Insn::Jump(op::GOTO, end));
+            code.mark(null);
+            code.op(op::ACONST_NULL);
+            code.mark(end);
+            Ok(descriptor)
+        }
         Expr::TypeOp {
             operator: kt_front::fir::TypeOperator::As,
             operand,
@@ -1283,12 +1342,21 @@ fn expression_value<'a>(
             function,
             dispatch: None,
             extension: Some(receiver),
+            type_args,
             args,
             safe: false,
             line,
             ..
         } if function.flags.inline && function.flags.body_class.is_some() => {
-            crate::library::expand(code, facades, function, Some(receiver), args, *line)
+            crate::library::expand(
+                code,
+                facades,
+                function,
+                type_args,
+                Some(receiver),
+                args,
+                *line,
+            )
         }
         Expr::Call {
             function,
@@ -1537,6 +1605,13 @@ fn expression_value<'a>(
             }
             Ok("Ljava/lang/Class;".to_owned())
         }
+        // `T::class` as a value is a `KClass`.
+        Expr::ClassLiteral {
+            class,
+            bound: None,
+            reified,
+            ..
+        } => kclass_value(code, class, reified.as_deref()),
         Expr::GetProperty {
             property: kt_front::fir::PropertyTarget::Property(symbol),
             extension: Some(receiver),
@@ -1548,6 +1623,77 @@ fn expression_value<'a>(
                 unreachable!("the guard matches a class literal")
             };
             class_java(code, class, reified.as_deref())
+        }
+        // A library's top-level extension property (`KClass.java`) is read through its static getter.
+        Expr::GetProperty {
+            property: kt_front::fir::PropertyTarget::Property(symbol),
+            extension: Some(receiver),
+            ..
+        } if matches!(symbol.origin, Origin::Kotlin)
+            && matches!(
+                &symbol.owner,
+                Owner::Package {
+                    facade: Some(_),
+                    ..
+                }
+            ) =>
+        {
+            let Owner::Package {
+                facade: Some(facade),
+                ..
+            } = &symbol.owner
+            else {
+                unreachable!("the guard matches a facade")
+            };
+            let receiver_descriptor = match &symbol.receiver {
+                Some(ty) => descriptor(ty)?,
+                None => return Err(format!("{}: a property without a receiver", symbol.name)),
+            };
+            expression(code, facades, receiver)?;
+            let descriptor = descriptor(&symbol.ty)?;
+            let getter = symbol
+                .getter_jvm
+                .as_ref()
+                .and_then(|(name, _)| name.clone())
+                .unwrap_or_else(|| getter_name(&symbol.name));
+            code.insn(Insn::Method(
+                op::INVOKESTATIC,
+                facade.clone(),
+                getter,
+                format!("({receiver_descriptor}){descriptor}"),
+                false,
+            ));
+            Ok(descriptor)
+        }
+        // A top-level extension property is read through its static getter, which takes the receiver.
+        Expr::GetProperty {
+            property: kt_front::fir::PropertyTarget::Property(symbol),
+            extension: Some(receiver),
+            ..
+        } if matches!(symbol.owner, Owner::Package { .. })
+            && matches!(symbol.origin, Origin::Source { .. }) =>
+        {
+            let Origin::Source { file } = symbol.origin else {
+                unreachable!("the guard matches a source property")
+            };
+            let facade = facades
+                .get(file)
+                .ok_or_else(|| format!("{}: the file of the property is unknown", symbol.name))?
+                .clone();
+            let receiver_descriptor = match &symbol.receiver {
+                Some(ty) => descriptor(ty)?,
+                None => return Err(format!("{}: a property without a receiver", symbol.name)),
+            };
+            expression(code, facades, receiver)?;
+            let descriptor = descriptor(&symbol.ty)?;
+            code.insn(Insn::Method(
+                op::INVOKESTATIC,
+                facade,
+                getter_name(&symbol.name),
+                format!("({receiver_descriptor}){descriptor}"),
+                false,
+            ));
+            Ok(descriptor)
         }
         Expr::GetProperty {
             dispatch: Some(receiver),
@@ -1981,11 +2127,41 @@ fn class_java<'a>(
     class: &Type,
     reified: Option<&str>,
 ) -> Result<String, String> {
+    class_literal(code, class, reified, true)?;
+    Ok("Ljava/lang/Class;".to_owned())
+}
+
+/// `T::class` as a `KClass`: the `Class` of the type, through `Reflection.getOrCreateKotlinClass`.
+fn kclass_value<'a>(
+    code: &mut Code<'a>,
+    class: &Type,
+    reified: Option<&str>,
+) -> Result<String, String> {
+    class_literal(code, class, reified, false)?;
+    code.insn(Insn::Method(
+        op::INVOKESTATIC,
+        "kotlin/jvm/internal/Reflection".to_owned(),
+        "getOrCreateKotlinClass".to_owned(),
+        "(Ljava/lang/Class;)Lkotlin/reflect/KClass;".to_owned(),
+        false,
+    ));
+    Ok("Lkotlin/reflect/KClass;".to_owned())
+}
+
+/// The `Class` of a class literal. A reified `T` is the class of its call's type argument when the
+/// function is inlined, else kotlinc's `reifiedOperationMarker` (operation 4) and an `Object` constant,
+/// which `cast` casts to `Class` for `.java`.
+fn class_literal<'a>(
+    code: &mut Code<'a>,
+    class: &Type,
+    reified: Option<&str>,
+    cast: bool,
+) -> Result<(), String> {
     if let Type::Param { id, .. } = class {
         if let Some((_, argument)) = code.reified.iter().find(|(param, _)| param == id).cloned() {
             let name = class_constant_name(&descriptor(&argument)?);
             code.insn(Insn::Ldc(Constant::Class(name)));
-            return Ok("Ljava/lang/Class;".to_owned());
+            return Ok(());
         }
         let name = reified.unwrap_or("T");
         code.push_int(4);
@@ -1998,12 +2174,24 @@ fn class_java<'a>(
             false,
         ));
         code.insn(Insn::Ldc(Constant::Class("java/lang/Object".to_owned())));
-        code.insn(Insn::Type(op::CHECKCAST, "java/lang/Class".to_owned()));
-        return Ok("Ljava/lang/Class;".to_owned());
+        if cast {
+            code.insn(Insn::Type(op::CHECKCAST, "java/lang/Class".to_owned()));
+        }
+        return Ok(());
     }
-    let name = class_constant_name(&descriptor(class)?);
-    code.insn(Insn::Ldc(Constant::Class(name)));
-    Ok("Ljava/lang/Class;".to_owned())
+    let descriptor = descriptor(class)?;
+    if descriptor.len() == 1 && descriptor != "V" {
+        // A primitive class literal is the primitive's `TYPE` field, as kotlinc reads it.
+        code.insn(Insn::Field(
+            op::GETSTATIC,
+            class_constant_name(&descriptor),
+            "TYPE".to_owned(),
+            "Ljava/lang/Class;".to_owned(),
+        ));
+        return Ok(());
+    }
+    code.insn(Insn::Ldc(Constant::Class(class_constant_name(&descriptor))));
+    Ok(())
 }
 
 /// The name of a class constant for a type's descriptor: the internal name of a class, the
@@ -2056,7 +2244,20 @@ fn package_property<'a>(
         .ok_or_else(|| format!("{}: the file of the property is unknown", symbol.name))?
         .clone();
     let descriptor = descriptor(&symbol.ty)?;
-    if file == code.file {
+    let delegated = symbol
+        .declaration
+        .is_some_and(|declaration| declaration.delegate.is_some());
+    if delegated && symbol.visibility == kt_front::symbols::Visibility::Private {
+        // A private delegated property has no getter: its `Lazy` field is read, and its value unwrapped.
+        code.insn(Insn::Field(
+            op::GETSTATIC,
+            facade,
+            format!("{}$delegate", symbol.name),
+            "Lkotlin/Lazy;".to_owned(),
+        ));
+        let line = symbol.declaration.map_or(0, |declaration| declaration.line);
+        crate::class::delegate_value(code, line, &descriptor);
+    } else if file == code.file && !delegated {
         code.insn(Insn::Field(
             op::GETSTATIC,
             facade,
@@ -2350,6 +2551,19 @@ fn get_property<'a>(
         ));
         return Ok(descriptor);
     }
+    // A `@JvmField` of a library object is a static field of its class, which kotlinc reads with
+    // `getstatic` and no receiver.
+    if matches!(symbol.origin, Origin::Kotlin)
+        && let Some(field) = facades.static_field(&owner, &symbol.name)
+    {
+        code.insn(Insn::Field(
+            op::GETSTATIC,
+            owner,
+            symbol.name.clone(),
+            field.clone(),
+        ));
+        return Ok(field);
+    }
     let receiver = dispatch.ok_or_else(|| {
         format!(
             "property {} without a receiver is not lowered yet",
@@ -2434,7 +2648,10 @@ fn get_property<'a>(
         // property's own name; a Kotlin property has its getter. The receiver's class names it.
         let named = receiver_class(receiver).unwrap_or_else(|| class.clone());
         let java_name = jvm_name(&named.internal_name());
-        let (owner, name) = if java_name != named.internal_name() {
+        let (owner, name) = if java_name != named.internal_name()
+            && matches!(symbol.origin, Origin::Builtin)
+            && facades.has_nullary_method(&java_name, &symbol.name)
+        {
             (java_name, symbol.name.clone())
         } else if class.internal_name() == "kotlin/Enum"
             || (class.internal_name().starts_with("kotlin/collections/") && symbol.name == "size")
@@ -2444,7 +2661,7 @@ fn get_property<'a>(
             (named.internal_name(), symbol.name.clone())
         } else {
             (
-                named.internal_name(),
+                java_name,
                 crate::mangle::getter_name(&symbol.name, &symbol.ty),
             )
         };
@@ -2743,12 +2960,18 @@ fn spread_array<'a>(
             expression(code, facades, value)?;
             return Ok(());
         }
-        // The array is pushed twice, for its length, as kotlinc pushes it.
-        if !matches!(value, Expr::GetLocal { .. }) {
-            return Err("a spread of a computed array is not lowered yet".to_owned());
+        // The array is pushed twice, for its length, as kotlinc pushes it. A computed array is first
+        // stored in a local, which is then pushed.
+        if matches!(value, Expr::GetLocal { .. }) {
+            expression(code, facades, value)?;
+            expression(code, facades, value)?;
+        } else {
+            let pushed = expression(code, facades, value)?;
+            let slot = code.temporary(&pushed);
+            code.store(&pushed, slot);
+            code.load(&pushed, slot);
+            code.load(&pushed, slot);
         }
-        expression(code, facades, value)?;
-        expression(code, facades, value)?;
         code.op(op::ARRAYLENGTH);
         code.insn(Insn::Method(
             op::INVOKESTATIC,
@@ -6134,4 +6357,20 @@ pub fn load_local<'a>(code: &mut Code<'a>, id: LocalId) -> Result<String, String
         descriptor.clone(),
     ));
     Ok(descriptor)
+}
+
+/// Pushes the operand of a safe cast: the temporary that holds a computed operand, else the operand.
+fn push_safe_operand<'a>(
+    code: &mut Code<'a>,
+    facades: &Module<'a>,
+    operand: &Expr<'a>,
+    temporary: &Option<(u16, String)>,
+) -> Result<(), String> {
+    match temporary {
+        Some((slot, pushed)) => code.load(pushed, *slot),
+        None => {
+            expression(code, facades, operand)?;
+        }
+    }
+    Ok(())
 }
