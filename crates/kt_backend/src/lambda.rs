@@ -318,9 +318,6 @@ pub fn lambda<'a>(
     facades: &Module<'a>,
     lambda: &Lambda<'a>,
 ) -> Result<String, String> {
-    if lambda.receiver.is_some() {
-        return Err("lambdas with a receiver are not lowered yet".to_owned());
-    }
     let (params, ret) = function_types(&lambda.ty)?;
     let name = if code.is_lambda {
         format!("{}${}", code.function_name, code.lambda_count)
@@ -366,13 +363,35 @@ pub fn lambda<'a>(
         }
     }
     let mut parameter_descriptors = Vec::new();
-    for (id, ty) in lambda.parameters.iter().zip(&params) {
+    // A lambda with a receiver takes it first, as its function type's first parameter; `this` of
+    // the lambda is that parameter.
+    let declared = if let Some(receiver) = &lambda.receiver {
+        let descriptor = code::descriptor(receiver)?;
+        let slot = body.anonymous_parameter("$receiver", &descriptor, start);
+        body.receiver = Some(slot);
+        if descriptor.starts_with('L') && !code::is_nullable(receiver) {
+            body.insn(Insn::Var(op::ALOAD, i32::from(slot)));
+            body.insn(Insn::Ldc(Constant::String("<this>".to_owned())));
+            body.insn(Insn::Method(
+                op::INVOKESTATIC,
+                "kotlin/jvm/internal/Intrinsics".to_owned(),
+                "checkNotNullParameter".to_owned(),
+                "(Ljava/lang/Object;Ljava/lang/String;)V".to_owned(),
+                false,
+            ));
+        }
+        parameter_descriptors.push(descriptor);
+        &params[1..]
+    } else {
+        &params[..]
+    };
+    for (id, ty) in lambda.parameters.iter().zip(declared) {
         let descriptor = code::descriptor(ty)?;
         body.parameter(*id, &descriptor, start);
         parameter_descriptors.push(descriptor);
     }
     // A non-null reference parameter is checked on entry, as a parameter of a function is.
-    for (id, ty) in lambda.parameters.iter().zip(&params) {
+    for (id, ty) in lambda.parameters.iter().zip(declared) {
         let Some((slot, descriptor)) = body.slots.get(id).cloned() else {
             continue;
         };

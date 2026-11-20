@@ -578,17 +578,18 @@ thread_local! {
     /// The module's value classes, by internal name, with the descriptor of their underlying value.
     /// Set by `set_value_classes`; a non-null value of such a class is that descriptor.
     static VALUE_CLASSES: RefCell<HashMap<String, String>> = RefCell::new(HashMap::new());
-    static OBJECT_CLASSES: RefCell<std::collections::HashSet<String>> = RefCell::new(std::collections::HashSet::new());
+    static OBJECT_CLASSES: RefCell<HashMap<String, (String, String)>> = RefCell::new(HashMap::new());
 }
 
-/// Sets the `object` classes of the module, whose `this` is the singleton `INSTANCE`.
-pub fn set_object_classes(classes: std::collections::HashSet<String>) {
+/// Sets the singleton classes of the module: an `object` is its own `INSTANCE`, and a companion is
+/// its outer class's field (`Companion`). Each class maps to the owner and the field of its singleton.
+pub fn set_object_classes(classes: HashMap<String, (String, String)>) {
     OBJECT_CLASSES.with(|table| *table.borrow_mut() = classes);
 }
 
-/// Whether a class of the module is an `object`.
-pub fn is_object_class(internal: &str) -> bool {
-    OBJECT_CLASSES.with(|table| table.borrow().contains(internal))
+/// The owner and the static field that hold a singleton class's instance, if it is one.
+pub fn object_singleton(internal: &str) -> Option<(String, String)> {
+    OBJECT_CLASSES.with(|table| table.borrow().get(internal).cloned())
 }
 
 /// Sets the value classes of the module: each with the descriptor of its underlying value.
@@ -1172,6 +1173,23 @@ fn expression_value<'a>(
             operator: kt_front::fir::TypeOperator::Is | kt_front::fir::TypeOperator::NotIs,
             ..
         } => condition_value(code, facades, expr),
+        // An extension function value (`"a".f(1)`) takes its receiver as its first argument.
+        Expr::Call {
+            function,
+            dispatch: Some(value),
+            extension: Some(extension),
+            args,
+            safe: false,
+            ty,
+            ..
+        } if function.name == "invoke"
+            && matches!(&function.owner, Owner::Class(class) if class.package == "kotlin"
+                && class.relative.starts_with("Function")) =>
+        {
+            let mut with_receiver = vec![Argument::Value((**extension).clone())];
+            with_receiver.extend(args.iter().cloned());
+            crate::lambda::invoke(code, facades, value, function, &with_receiver, ty)
+        }
         Expr::Call {
             function,
             dispatch: None,
@@ -5602,14 +5620,10 @@ pub fn load_this<'a>(code: &mut Code<'a>, class: &ClassId) -> Result<String, Str
         code.load(&descriptor, slot);
         return Ok(descriptor);
     }
-    // An object's `this` outside its own methods is its singleton, as kotlinc reads it.
-    if is_object_class(&name) {
-        code.insn(Insn::Field(
-            op::GETSTATIC,
-            name.clone(),
-            "INSTANCE".to_owned(),
-            descriptor.clone(),
-        ));
+    // An object's (or a companion's) `this` outside its own methods is its singleton, as kotlinc
+    // reads it.
+    if let Some((owner, field)) = object_singleton(&name) {
+        code.insn(Insn::Field(op::GETSTATIC, owner, field, descriptor.clone()));
         return Ok(descriptor);
     }
     match (code.outer_field.clone(), slot, code.this_class.clone()) {

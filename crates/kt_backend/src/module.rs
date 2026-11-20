@@ -152,14 +152,28 @@ impl<'a> Module<'a> {
             })
             .collect();
         crate::code::set_value_classes(value_classes);
-        let objects = check
+        let singletons = check
             .classes
             .iter()
             .flatten()
-            .filter(|class| class.symbol.kind == ClassKind::Object)
-            .map(|class| class.symbol.id.internal_name())
+            .filter_map(|class| match class.symbol.kind {
+                ClassKind::Object => Some((
+                    class.symbol.id.internal_name(),
+                    (class.symbol.id.internal_name(), "INSTANCE".to_owned()),
+                )),
+                ClassKind::Companion => {
+                    let (outer, simple) = class.symbol.id.relative.rsplit_once('.')?;
+                    let outer =
+                        kt_front::names::ClassId::new(class.symbol.id.package.clone(), outer);
+                    Some((
+                        class.symbol.id.internal_name(),
+                        (outer.internal_name(), simple.to_owned()),
+                    ))
+                }
+                _ => None,
+            })
             .collect();
-        crate::code::set_object_classes(objects);
+        crate::code::set_object_classes(singletons);
         let interfaces = check
             .classes
             .iter()
