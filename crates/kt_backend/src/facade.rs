@@ -450,7 +450,7 @@ pub fn default_method<'a>(
         code.push_int(1 << index);
         code.op(op::IAND);
         code.insn(Insn::Jump(op::IFEQ, unchanged));
-        let pushed = code::expression(&mut code, facades, default)?;
+        let pushed = code::default_value(&mut code, facades, default, parameter_descriptor)?;
         if pushed != *parameter_descriptor
             && !(pushed.starts_with('L') && parameter_descriptor.starts_with('L'))
         {
@@ -576,7 +576,7 @@ pub fn interface_default_method<'a>(
         code.push_int(1 << index);
         code.op(op::IAND);
         code.insn(Insn::Jump(op::IFEQ, unchanged));
-        let pushed = code::expression(&mut code, facades, default)?;
+        let pushed = code::default_value(&mut code, facades, default, parameter_descriptor)?;
         if pushed != *parameter_descriptor
             && !(pushed.starts_with('L') && parameter_descriptor.starts_with('L'))
         {

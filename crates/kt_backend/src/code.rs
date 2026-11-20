@@ -2085,6 +2085,21 @@ const OBJECT_DESCRIPTOR: &str = "Ljava/lang/Object;";
 const MARKER_DESCRIPTOR: &str = "Lkotlin/jvm/internal/DefaultConstructorMarker;";
 const UNIT_OBJECT: &str = "Lkotlin/Unit;";
 
+/// The value of a parameter's default: a primitive default of a reference parameter (`Int? = 0`) is
+/// boxed, as kotlinc boxes it.
+pub fn default_value<'a>(
+    code: &mut Code<'a>,
+    facades: &Module<'a>,
+    default: &Expr<'a>,
+    parameter_descriptor: &str,
+) -> Result<String, String> {
+    let pushed = expression(code, facades, default)?;
+    if !pushed.starts_with('L') && parameter_descriptor.starts_with('L') {
+        return Ok(crate::lambda::box_value(code, &pushed));
+    }
+    Ok(pushed)
+}
+
 pub fn placeholder<'a>(code: &mut Code<'a>, descriptor: &str) -> Result<(), String> {
     match descriptor {
         "I" | "Z" | "C" => code.push_int(0),

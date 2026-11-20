@@ -76,7 +76,7 @@ pub fn class<'a>(
         return anonymous_class(checked, source_file, facades, module);
     }
     if symbol.kind == ClassKind::Enum {
-        return enum_class(checked, source_file, module);
+        return enum_class(checked, companion, source_file, module);
     }
     if symbol.kind == ClassKind::Companion {
         return companion_class(checked, source_file, facades, module);
@@ -1446,6 +1446,7 @@ fn sealed_marker_constructor(class: &str) -> MethodNode {
 /// synthetic `$values`, which the static initializer calls to build the array.
 fn enum_class<'a>(
     checked: &CheckedClass<'a>,
+    companion: Option<&CheckedClass<'a>>,
     source_file: &str,
     module: Option<&str>,
 ) -> Result<ClassNode, String> {
@@ -1456,9 +1457,10 @@ fn enum_class<'a>(
     if symbol.modality != Modality::Final
         || symbol.visibility != Visibility::Public
         || !symbol.type_params.is_empty()
-        || !symbol.nested.is_empty()
-        || symbol.companion.is_some()
-        || symbol.is_data
+        || symbol
+            .nested
+            .iter()
+            .any(|nested| Some(nested) != companion_simple_name(symbol).as_ref())
         || symbol.is_inner
         || symbol
             .properties
@@ -1483,19 +1485,46 @@ fn enum_class<'a>(
         ));
     }
     let entries = &symbol.enum_entries;
+    let companion_info = match (&symbol.companion, companion) {
+        (None, _) => None,
+        (Some(_), Some(companion))
+            if companion.functions.is_empty()
+                && companion.property_initializers.is_empty()
+                && companion.symbol.properties.is_empty() =>
+        {
+            Some((
+                companion.symbol.id.internal_name(),
+                companion_simple_name(symbol).unwrap_or_default(),
+            ))
+        }
+        (Some(_), _) => {
+            return Err(format!(
+                "enum {name}: a companion with members is not lowered yet"
+            ));
+        }
+    };
 
-    let mut fields: Vec<FieldNode> = entries
-        .iter()
-        .map(|entry| FieldNode {
-            access: op::ACC_PUBLIC | op::ACC_STATIC | op::ACC_FINAL | op::ACC_ENUM,
-            name: entry.clone(),
-            descriptor: format!("L{name};"),
+    let mut fields: Vec<FieldNode> = Vec::new();
+    if let Some((companion_name, field)) = &companion_info {
+        fields.push(FieldNode {
+            access: op::ACC_PUBLIC | op::ACC_STATIC | op::ACC_FINAL,
+            name: field.clone(),
+            descriptor: format!("L{companion_name};"),
             signature: None,
             constant: None::<Constant>,
             visible_annotations: Vec::new(),
-            invisible_annotations: Vec::new(),
-        })
-        .collect();
+            invisible_annotations: vec![annotation("Lorg/jetbrains/annotations/NotNull;")],
+        });
+    }
+    fields.extend(entries.iter().map(|entry| FieldNode {
+        access: op::ACC_PUBLIC | op::ACC_STATIC | op::ACC_FINAL | op::ACC_ENUM,
+        name: entry.clone(),
+        descriptor: format!("L{name};"),
+        signature: None,
+        constant: None::<Constant>,
+        visible_annotations: Vec::new(),
+        invisible_annotations: Vec::new(),
+    }));
     let synthetic = op::ACC_PRIVATE | op::ACC_STATIC | op::ACC_FINAL | op::ACC_SYNTHETIC;
     for (field, descriptor) in [
         ("$VALUES", array.as_str()),
@@ -1523,6 +1552,9 @@ fn enum_class<'a>(
         entries,
         &array,
         entries_descriptor,
+        companion_info
+            .as_ref()
+            .map(|(companion_name, field)| (companion_name.as_str(), field.as_str())),
     ));
 
     let (d1, d2) = encode_class(
@@ -1542,8 +1574,8 @@ fn enum_class<'a>(
         &[],
         &[],
         entries,
-        None,
-        &[],
+        companion_info.as_ref().map(|(_, field)| field.as_str()),
+        &symbol.nested,
         module,
         0,
         false,
@@ -1751,6 +1783,7 @@ fn enum_initializer(
     entries: &[String],
     array: &str,
     entries_descriptor: &str,
+    companion: Option<(&str, &str)>,
 ) -> MethodNode {
     let mut code = Code::default();
     let start = code.new_label();
@@ -1808,6 +1841,24 @@ fn enum_initializer(
         "$ENTRIES".to_owned(),
         entries_descriptor.to_owned(),
     ));
+    if let Some((companion, field)) = companion {
+        code.insn(Insn::Type(op::NEW, companion.to_owned()));
+        code.op(op::DUP);
+        code.op(op::ACONST_NULL);
+        code.insn(Insn::Method(
+            op::INVOKESPECIAL,
+            companion.to_owned(),
+            "<init>".to_owned(),
+            "(Lkotlin/jvm/internal/DefaultConstructorMarker;)V".to_owned(),
+            false,
+        ));
+        code.insn(Insn::Field(
+            op::PUTSTATIC,
+            class.to_owned(),
+            field.to_owned(),
+            format!("L{companion};"),
+        ));
+    }
     code.op(op::RETURN);
     let end = code.new_label();
     code.mark(end);
@@ -2901,7 +2952,7 @@ fn constructor_default_method<'a>(
         code.push_int(1 << index);
         code.op(op::IAND);
         code.insn(Insn::Jump(op::IFEQ, unchanged));
-        let pushed = code::expression(&mut code, facades, default)?;
+        let pushed = code::default_value(&mut code, facades, default, parameter_descriptor)?;
         if pushed != *parameter_descriptor
             && !(pushed.starts_with('L') && parameter_descriptor.starts_with('L'))
         {
