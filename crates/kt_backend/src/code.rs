@@ -891,6 +891,18 @@ fn expression_value<'a>(
         }
         Expr::Call {
             function,
+            dispatch: None,
+            extension: None,
+            type_args,
+            args,
+            ..
+        } if function.name == "enumValues"
+            && matches!(&function.owner, Owner::Package { package, facade: None } if package == "kotlin") =>
+        {
+            enum_values(code, type_args, args)
+        }
+        Expr::Call {
+            function,
             dispatch,
             extension: None,
             type_args,
@@ -1121,6 +1133,19 @@ fn expression_value<'a>(
             // `x as T` checks a non-null `T` with `Intrinsics.checkNotNull`, then casts.
             let pushed = expression(code, facades, operand)?;
             let wanted = descriptor(target)?;
+            // An unchecked cast to a type parameter is only the cast to its erasure, as kotlinc has it.
+            if let Type::Param { .. } = target {
+                if pushed != wanted && wanted.starts_with('L') {
+                    code.insn(Insn::Type(
+                        op::CHECKCAST,
+                        wanted
+                            .trim_start_matches('L')
+                            .trim_end_matches(';')
+                            .to_owned(),
+                    ));
+                }
+                return Ok(wanted);
+            }
             if !wanted.starts_with('L') {
                 return Err("a cast to a primitive type is not lowered yet".to_owned());
             }
@@ -1898,6 +1923,53 @@ fn enum_value_of<'a>(
     } else {
         descriptor(ty)?
     })
+}
+
+/// `enumValues<T>()`: the `values()` of the enum class of `T`. In a method, the class is kotlinc's
+/// `reifiedOperationMarker` (operation 5) and an empty `Enum[]` that the inlined call replaces.
+fn enum_values<'a>(
+    code: &mut Code<'a>,
+    type_args: &[Type],
+    args: &[Argument<'a>],
+) -> Result<String, String> {
+    let ([argument], []) = (type_args, args) else {
+        return Err("enumValues takes one type argument and no value".to_owned());
+    };
+    let class = match argument {
+        Type::Param { id, .. } => code
+            .reified
+            .iter()
+            .find(|(param, _)| param == id)
+            .map(|(_, argument)| argument.clone()),
+        other => Some(other.clone()),
+    };
+    match class {
+        Some(class) => {
+            let name = class_constant_name(&descriptor(&class)?);
+            code.insn(Insn::Method(
+                op::INVOKESTATIC,
+                name.clone(),
+                "values".to_owned(),
+                format!("()[L{name};"),
+                false,
+            ));
+            Ok(format!("[L{name};"))
+        }
+        None => {
+            code.push_int(5);
+            code.insn(Insn::Ldc(Constant::String("T".to_owned())));
+            code.insn(Insn::Method(
+                op::INVOKESTATIC,
+                "kotlin/jvm/internal/Intrinsics".to_owned(),
+                "reifiedOperationMarker".to_owned(),
+                "(ILjava/lang/String;)V".to_owned(),
+                false,
+            ));
+            code.push_int(0);
+            code.insn(Insn::Type(op::ANEWARRAY, "java/lang/Enum".to_owned()));
+            Ok("[Ljava/lang/Enum;".to_owned())
+        }
+    }
 }
 
 /// `T::class.java`: the class constant of the class, the wrapper for a primitive. A reified `T` takes
@@ -3022,7 +3094,6 @@ fn call_member<'a>(
                 function.name
             ));
         }
-        let interface = opcode == op::INVOKEINTERFACE;
         // A member with defaults is called through its static `$default` method, which takes the
         // receiver first, the mask and a `null` marker.
         let Owner::Class(declaring) = &function.owner else {
@@ -3046,7 +3117,7 @@ fn call_member<'a>(
                 declaring.internal_name(),
                 &descriptor[1..close]
             ),
-            interface,
+            owner_is_interface(facades, declaring),
         ));
         return Ok(return_part.to_owned());
     }

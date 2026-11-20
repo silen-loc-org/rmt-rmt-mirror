@@ -7,8 +7,8 @@ use std::rc::Rc;
 
 use crate::names::ClassId;
 use crate::session::{Session, substitute};
-use crate::symbols::{ClassKind, FunctionSymbol, Origin, Owner, PropertySymbol};
-use crate::types::{Type, TypeArg, TypeParamId};
+use crate::symbols::{ClassKind, ClassSymbol, FunctionSymbol, Origin, Owner, PropertySymbol};
+use crate::types::{Type, TypeArg, TypeParamId, Variance};
 
 /// A member found in a type: the symbol, and the substitution of the class that declares it as
 /// seen from the type (`List<String>` sees `E` of `Collection` as `String`).
@@ -134,6 +134,50 @@ pub fn hierarchy(session: &Session<'_>, ty: &Type) -> Result<Vec<(ClassId, Subst
 
 /// The member functions named `name` of a type: the nearest declaration of each signature (an
 /// override hides what it overrides). Static Java methods are left out.
+/// The declarations of the supertypes that a member function of a class overrides, by the same
+/// signature. A bridge of the class answers to the erasure of each one that differs.
+pub fn overridden_functions<'a>(
+    session: &Session<'a>,
+    class: &ClassSymbol<'a>,
+    function: &FunctionSymbol<'a>,
+) -> Result<Vec<Rc<FunctionSymbol<'a>>>, String> {
+    let ty = Type::class(
+        class.id.clone(),
+        class
+            .type_params
+            .iter()
+            .map(|id| {
+                TypeArg::Type(
+                    Variance::Invariant,
+                    Type::Param {
+                        id: *id,
+                        nullable: false,
+                    },
+                )
+            })
+            .collect(),
+    );
+    let key = signature_key(session, function, &HashMap::new());
+    let mut out: Vec<Rc<FunctionSymbol<'a>>> = Vec::new();
+    for (id, map) in hierarchy(session, &ty)?.into_iter().skip(1) {
+        let Some(owner) = session.class(&id)? else {
+            continue;
+        };
+        for candidate in owner
+            .functions
+            .iter()
+            .filter(|f| f.name == function.name && !f.flags.is_static)
+        {
+            if signature_key(session, candidate, &map) == key
+                && !out.iter().any(|known| Rc::ptr_eq(known, candidate))
+            {
+                out.push(Rc::clone(candidate));
+            }
+        }
+    }
+    Ok(out)
+}
+
 pub fn member_functions<'a>(
     session: &Session<'a>,
     ty: &Type,
@@ -179,7 +223,9 @@ pub fn member_functions<'a>(
                         found[index].symbol = Rc::new(FunctionSymbol {
                             contract: Rc::clone(&nearest.contract),
                             name: nearest.name.clone(),
-                            owner: nearest.owner.clone(),
+                            // The defaults are those of the declaration they come from, whose
+                            // `$default` method is called.
+                            owner: function.owner.clone(),
                             type_params: nearest.type_params.clone(),
                             receiver: nearest.receiver.clone(),
                             params,

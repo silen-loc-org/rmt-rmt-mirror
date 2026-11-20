@@ -532,6 +532,7 @@ pub fn class<'a>(
     }
     // The generic `invoke` bridge follows the members of a data object, as kotlinc orders them.
     methods.extend(invoke_bridge);
+    override_bridges(checked, &name, &mut methods)?;
     if object {
         methods.push(object_initializer(&name));
     }
@@ -833,6 +834,81 @@ fn secondary_constructor<'a>(
     ))
 }
 
+/// Runs the initializers of the body properties in the constructor, in declaration order: each
+/// delegate is created, and each initializer is stored in its field.
+fn initialize_properties<'a>(
+    code: &mut Code<'a>,
+    class: &str,
+    facades: &Module<'a>,
+    initializers: &[kt_front::check::CheckedProperty<'a>],
+) -> Result<(), String> {
+    for initialized in initializers {
+        code.set_names(&initialized.locals);
+        code.lambda_count = 0;
+        if let Some(delegate) = &initialized.delegate {
+            let field = format!("{}$delegate", initialized.symbol.name);
+            let lazy = delegate_descriptor(&initialized.symbol.name, delegate)?;
+            code.line(initialized.line);
+            code.insn(Insn::Var(op::ALOAD, 0));
+            let saved = code.save_slots();
+            let function = std::mem::replace(
+                &mut code.function_name,
+                format!("{}_delegate", initialized.symbol.name),
+            );
+            let pushed = code::expression(code, facades, delegate)?;
+            code.function_name = function;
+            if pushed != lazy {
+                return Err(format!(
+                    "{}: the delegate does not have the type of the delegate field",
+                    initialized.symbol.name
+                ));
+            }
+            code.insn(Insn::Field(op::PUTFIELD, class.to_owned(), field, lazy));
+            code.free_temporaries(saved);
+            continue;
+        }
+        let Some(initializer) = &initialized.initializer else {
+            continue;
+        };
+        // A `var` with a default constant as its initializer is not stored, as kotlinc does not store it.
+        if initialized.symbol.is_var
+            && matches!(
+                initializer,
+                Expr::Const {
+                    value: kt_front::fir::Constant::Int(0)
+                        | kt_front::fir::Constant::Boolean(false)
+                        | kt_front::fir::Constant::Null,
+                    ..
+                }
+            )
+        {
+            continue;
+        }
+        let descriptor = code::descriptor(&initialized.symbol.ty)?;
+        code.line(initialized.line);
+        code.insn(Insn::Var(op::ALOAD, 0));
+        let saved = code.save_slots();
+        let function = std::mem::replace(&mut code.function_name, initialized.symbol.name.clone());
+        let pushed = code::expression(code, facades, initializer);
+        code.function_name = function;
+        let pushed = pushed?;
+        if pushed != descriptor && !(pushed.starts_with('L') && descriptor.starts_with('L')) {
+            return Err(format!(
+                "{}: the initializer does not have the type of the property",
+                initialized.symbol.name
+            ));
+        }
+        code.insn(Insn::Field(
+            op::PUTFIELD,
+            class.to_owned(),
+            initialized.symbol.name.clone(),
+            descriptor,
+        ));
+        code.free_temporaries(saved);
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn constructor_method<'a>(
     class: &str,
@@ -907,70 +983,7 @@ fn constructor_method<'a>(
             (property.name.clone(), code::descriptor(&property.ty)?),
         );
     }
-    for initialized in initializers {
-        code.set_names(&initialized.locals);
-        code.lambda_count = 0;
-        if let Some(delegate) = &initialized.delegate {
-            let field = format!("{}$delegate", initialized.symbol.name);
-            let lazy = delegate_descriptor(&initialized.symbol.name, delegate)?;
-            code.line(initialized.line);
-            code.insn(Insn::Var(op::ALOAD, 0));
-            let saved = code.save_slots();
-            let function = std::mem::replace(
-                &mut code.function_name,
-                format!("{}_delegate", initialized.symbol.name),
-            );
-            let pushed = code::expression(&mut code, facades, delegate)?;
-            code.function_name = function;
-            if pushed != lazy {
-                return Err(format!(
-                    "{}: the delegate does not have the type of the delegate field",
-                    initialized.symbol.name
-                ));
-            }
-            code.insn(Insn::Field(op::PUTFIELD, class.to_owned(), field, lazy));
-            code.free_temporaries(saved);
-            continue;
-        }
-        let Some(initializer) = &initialized.initializer else {
-            continue;
-        };
-        // A `var` with a default constant as its initializer is not stored, as kotlinc does not store it.
-        if initialized.symbol.is_var
-            && matches!(
-                initializer,
-                Expr::Const {
-                    value: kt_front::fir::Constant::Int(0)
-                        | kt_front::fir::Constant::Boolean(false)
-                        | kt_front::fir::Constant::Null,
-                    ..
-                }
-            )
-        {
-            continue;
-        }
-        let descriptor = code::descriptor(&initialized.symbol.ty)?;
-        code.line(initialized.line);
-        code.insn(Insn::Var(op::ALOAD, 0));
-        let saved = code.save_slots();
-        let function = std::mem::replace(&mut code.function_name, initialized.symbol.name.clone());
-        let pushed = code::expression(&mut code, facades, initializer);
-        code.function_name = function;
-        let pushed = pushed?;
-        if pushed != descriptor && !(pushed.starts_with('L') && descriptor.starts_with('L')) {
-            return Err(format!(
-                "{}: the initializer does not have the type of the property",
-                initialized.symbol.name
-            ));
-        }
-        code.insn(Insn::Field(
-            op::PUTFIELD,
-            class.to_owned(),
-            initialized.symbol.name.clone(),
-            descriptor,
-        ));
-        code.free_temporaries(saved);
-    }
+    initialize_properties(&mut code, class, facades, initializers)?;
     code.line(line);
     code.op(op::RETURN);
     let end = code.new_label();
@@ -3390,7 +3403,33 @@ fn anonymous_class<'a>(
             generic: parameter_generic_signature(ty, facades)?,
         });
     }
-    let mut methods = vec![anonymous_constructor(
+    // The body properties with an initializer are fields, set by the constructor after the superclass
+    // call, as a named class's are.
+    for initialized in &checked.property_initializers {
+        if initialized.delegate.is_some() {
+            return Err(format!(
+                "{}: a delegated property of an anonymous object is not lowered yet",
+                initialized.symbol.name
+            ));
+        }
+        if initialized.initializer.is_none() {
+            continue;
+        }
+        field_nodes.push(FieldNode {
+            access: if initialized.symbol.is_var {
+                op::ACC_PRIVATE
+            } else {
+                op::ACC_PRIVATE | op::ACC_FINAL
+            },
+            name: initialized.symbol.name.clone(),
+            descriptor: code::descriptor(&initialized.symbol.ty)?,
+            signature: None,
+            constant: None::<Constant>,
+            visible_annotations: Vec::new(),
+            invisible_annotations: Vec::new(),
+        });
+    }
+    let (constructor, constructor_lambdas) = anonymous_constructor(
         &name,
         checked.line,
         &captured_values,
@@ -3399,10 +3438,12 @@ fn anonymous_class<'a>(
             !matches!(call, Expr::New { constructor, .. }
                 if matches!(&constructor.owner, Owner::Class(class) if class.internal_name() == "kotlin/Any"))
         }),
+        &checked.property_initializers,
         facades,
-    )?];
+    )?;
+    let mut methods = vec![constructor];
     let mut signatures = Vec::new();
-    let mut lambdas = Vec::new();
+    let mut lambdas = constructor_lambdas;
     for function in &checked.functions {
         let (method, produced, signature) =
             lower_function(function, facades, Some(&name), &fields)?;
@@ -3411,6 +3452,7 @@ fn anonymous_class<'a>(
         signatures.push(signature);
     }
     methods.extend(lambdas);
+    override_bridges(checked, &name, &mut methods)?;
     for interface in &interfaces {
         for (method, descriptor, parameters) in facades.interface_defaults(interface) {
             let own = checked.functions.iter().any(|function| {
@@ -3711,9 +3753,11 @@ fn anonymous_constructor<'a>(
     line: u32,
     captured: &[AnonymousParameter],
     super_call: Option<&Expr<'a>>,
+    initializers: &[kt_front::check::CheckedProperty<'a>],
     facades: &Module<'a>,
-) -> Result<MethodNode, String> {
+) -> Result<(MethodNode, Vec<MethodNode>), String> {
     let mut code = Code::default();
+    code.owner = class.to_owned();
     let start = code.new_label();
     code.mark(start);
     code.this_local(class, start);
@@ -3757,11 +3801,20 @@ fn anonymous_constructor<'a>(
     }
     code.line(line);
     super_constructor_call(&mut code, super_call, &[], facades)?;
+    code.function_descriptor = format!(
+        "({})V",
+        captured
+            .iter()
+            .map(|p| p.descriptor.as_str())
+            .collect::<String>()
+    );
+    initialize_properties(&mut code, class, facades, initializers)?;
     code.op(op::RETURN);
     let end = code.new_label();
     code.mark(end);
+    let lambdas = std::mem::take(&mut code.lambdas);
     let descriptor: String = captured.iter().map(|p| p.descriptor.as_str()).collect();
-    Ok(MethodNode {
+    let constructor = MethodNode {
         access: 0,
         name: "<init>".to_owned(),
         descriptor: format!("({descriptor})V"),
@@ -3772,7 +3825,8 @@ fn anonymous_constructor<'a>(
         visible_parameter_annotations: Vec::new(),
         invisible_parameter_annotations: Vec::new(),
         code: Some(code.finish(end)),
-    })
+    };
+    Ok((constructor, lambdas))
 }
 
 /// The constructor flag of a secondary constructor (`IS_SECONDARY`).
@@ -3868,6 +3922,117 @@ fn capitalize_name(name: &str) -> String {
         Some(first) => first.to_uppercase().chain(chars).collect(),
         None => String::new(),
     }
+}
+
+/// The bridges of the members that override a generic supertype member and erase differently: each
+/// answers to the supertype's erasure, as kotlinc writes it.
+fn override_bridges(
+    checked: &CheckedClass<'_>,
+    name: &str,
+    methods: &mut Vec<MethodNode>,
+) -> Result<(), String> {
+    for (own, overridden) in &checked.overrides {
+        let target = code::function_descriptor(own)?;
+        let erased = code::function_descriptor(overridden)?;
+        let method = code::method_name(own);
+        if erased == target
+            || methods
+                .iter()
+                .any(|known| known.name == method && known.descriptor == erased)
+        {
+            continue;
+        }
+        methods.push(override_bridge(
+            name,
+            checked.line,
+            &method,
+            &erased,
+            &target,
+        )?);
+    }
+    Ok(())
+}
+
+/// The bridge of an override whose erasure differs from the overridden member's: it takes the
+/// overridden erasure's parameters, casts each to the override's, and returns the override's result.
+fn override_bridge(
+    class: &str,
+    line: u32,
+    name: &str,
+    erased: &str,
+    target: &str,
+) -> Result<MethodNode, String> {
+    let parameters = descriptor_parameters(erased);
+    let target_parameters = descriptor_parameters(target);
+    let mut code = Code::default();
+    let start = code.new_label();
+    code.mark(start);
+    code.this_local(class, start);
+    code.line(line);
+    let mut slots = Vec::new();
+    for (index, parameter) in parameters.iter().enumerate() {
+        slots.push(code.anonymous_parameter(&format!("p{}", index + 1), parameter, start));
+    }
+    code.insn(Insn::Var(op::ALOAD, 0));
+    for ((slot, parameter), wanted) in slots.iter().zip(&parameters).zip(&target_parameters) {
+        code.load(parameter, *slot);
+        if parameter != wanted {
+            match wanted
+                .strip_prefix('L')
+                .and_then(|rest| rest.strip_suffix(';'))
+            {
+                Some(internal) => {
+                    code.insn(Insn::Type(op::CHECKCAST, internal.to_owned()));
+                }
+                None => {
+                    return Err(format!(
+                        "a bridge of a primitive parameter {wanted} is not lowered yet"
+                    ));
+                }
+            }
+        }
+    }
+    code.insn(Insn::Method(
+        op::INVOKEVIRTUAL,
+        class.to_owned(),
+        name.to_owned(),
+        target.to_owned(),
+        false,
+    ));
+    code.return_value(&erased[erased.rfind(')').unwrap_or(0) + 1..]);
+    let end = code.new_label();
+    code.mark(end);
+    Ok(method(
+        op::ACC_PUBLIC | op::ACC_BRIDGE | op::ACC_SYNTHETIC,
+        name,
+        erased.to_owned(),
+        code,
+        end,
+        Vec::new(),
+        Vec::new(),
+    ))
+}
+
+/// The descriptors of the parameters of a method descriptor, in order.
+fn descriptor_parameters(descriptor: &str) -> Vec<String> {
+    let inner = &descriptor[1..descriptor.rfind(')').unwrap_or(1)];
+    let bytes = inner.as_bytes();
+    let mut parameters = Vec::new();
+    let mut index = 0;
+    while index < bytes.len() {
+        let start = index;
+        while bytes[index] == b'[' {
+            index += 1;
+        }
+        if bytes[index] == b'L' {
+            while bytes[index] != b';' {
+                index += 1;
+            }
+        }
+        index += 1;
+        parameters.push(inner[start..index].to_owned());
+    }
+    parameters
 }
 
 /// The bridge of a generic member that a class overrides with a specific one: it takes the erased

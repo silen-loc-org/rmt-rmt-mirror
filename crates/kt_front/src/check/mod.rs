@@ -107,8 +107,14 @@ pub struct CheckedConstructor<'a> {
 }
 
 /// A class with the bodies of its member functions, checked.
+/// A member function of a class and the supertype function that it overrides.
+pub type OverridePairs<'a> = Vec<(Rc<FunctionSymbol<'a>>, Rc<FunctionSymbol<'a>>)>;
+
 pub struct CheckedClass<'a> {
     pub symbol: Rc<ClassSymbol<'a>>,
+    /// Each member function of the class with the supertype function it overrides, when the two
+    /// erase differently (a bridge answers to the overridden erasure).
+    pub overrides: OverridePairs<'a>,
     /// The line of the class declaration.
     pub line: u32,
     /// The line where the class declaration starts: its first annotation's, else `line`.
@@ -172,6 +178,8 @@ pub struct Checker<'s, 'a> {
     /// The function whose body is being checked, and how many anonymous objects each function has
     /// declared, which number their classes.
     pub enclosing: Option<Rc<FunctionSymbol<'a>>>,
+    /// The class and the name of the member property whose initializer is being checked.
+    pub property_scope: Option<(ClassId, String)>,
     pub anonymous_count: HashMap<String, u32>,
     /// The captures of each local function checked so far, by the checker's key.
     pub local_captures: HashMap<u32, Vec<Capture>>,
@@ -314,6 +322,7 @@ impl<'s, 'a> Checker<'s, 'a> {
             last_getter: None,
             last_delegate: None,
             enclosing: None,
+            property_scope: None,
             anonymous_count: HashMap::new(),
             local_captures: HashMap::new(),
             context,
@@ -668,7 +677,13 @@ impl<'s, 'a> Checker<'s, 'a> {
                                 declaration,
                                 true,
                                 |checker| {
-                                    checker.check_property(&symbol)?;
+                                    checker.property_scope = match &symbol.owner {
+                                        Owner::Class(id) => Some((id.clone(), symbol.name.clone())),
+                                        _ => None,
+                                    };
+                                    let checked = checker.check_property(&symbol);
+                                    checker.property_scope = None;
+                                    checked?;
                                     let initializer = checker.last_initializer.take();
                                     let getter = checker.last_getter.take();
                                     let delegate = checker.last_delegate.take();
@@ -737,8 +752,10 @@ impl<'s, 'a> Checker<'s, 'a> {
         }
         self.tower = saved_tower;
         self.context = saved_context;
+        let overrides = self.overrides(&class)?;
         self.classes.push(CheckedClass {
             symbol: class,
+            overrides,
             line: declaration.line,
             entry_line: declaration
                 .body
@@ -988,6 +1005,7 @@ impl<'s, 'a> Checker<'s, 'a> {
         }));
         let mut bodies = 0;
         let mut checked_functions = Vec::new();
+        let mut property_initializers = Vec::new();
         for member in &body.members {
             match member {
                 Member::Declaration(Declaration::Function(function)) => {
@@ -1021,7 +1039,16 @@ impl<'s, 'a> Checker<'s, 'a> {
                         .cloned()
                     {
                         bodies += 1;
+                        let line = property.line;
                         self.check_property(&symbol)?;
+                        property_initializers.push(CheckedProperty {
+                            symbol,
+                            line,
+                            initializer: self.last_initializer.take(),
+                            getter: self.last_getter.take(),
+                            delegate: self.last_delegate.take(),
+                            locals: self.locals.clone(),
+                        });
                     }
                 }
                 Member::Initializer(block) => {
@@ -1032,7 +1059,22 @@ impl<'s, 'a> Checker<'s, 'a> {
             }
         }
         self.tower = saved_tower;
-        let bodies_of: Vec<&Body<'a>> = checked_functions.iter().map(|f| &f.body).collect();
+        // The initializers of the body properties are bodies too: what they take is captured.
+        let initializer_bodies: Vec<Body<'a>> = property_initializers
+            .iter()
+            .filter_map(|initialized: &CheckedProperty<'a>| initialized.initializer.as_ref())
+            .map(|initializer| Body {
+                locals: Vec::new(),
+                parameters: Vec::new(),
+                defaults: Vec::new(),
+                body: Some(initializer.clone()),
+            })
+            .collect();
+        let bodies_of: Vec<&Body<'a>> = checked_functions
+            .iter()
+            .map(|f| &f.body)
+            .chain(initializer_bodies.iter())
+            .collect();
         let captures =
             Captures::of_members(&self.locals, id.clone(), &bodies_of, &self.local_captures);
         // The values that the superclass call takes (a local of the code around the object) are
@@ -1056,8 +1098,10 @@ impl<'s, 'a> Checker<'s, 'a> {
             }
             None => Vec::new(),
         };
+        let overrides = self.overrides(&class)?;
         self.classes.push(CheckedClass {
             symbol: Rc::clone(&class),
+            overrides,
             line,
             entry_line: line,
             entry_lines: Vec::new(),
@@ -1069,7 +1113,7 @@ impl<'s, 'a> Checker<'s, 'a> {
             functions: checked_functions,
             captures: captures.clone(),
             constructor_defaults: Vec::new(),
-            property_initializers: Vec::new(),
+            property_initializers,
             secondary: Vec::new(),
             entry_calls: Vec::new(),
             entry_locals: Vec::new(),
@@ -1079,30 +1123,52 @@ impl<'s, 'a> Checker<'s, 'a> {
         Ok((id, bodies, passed))
     }
 
+    /// The member functions of a class that override a supertype function, with that function.
+    fn overrides(&self, class: &ClassSymbol<'a>) -> Result<OverridePairs<'a>, String> {
+        let mut pairs = Vec::new();
+        for function in class
+            .functions
+            .iter()
+            .filter(|f| !f.flags.is_static && f.visibility != crate::symbols::Visibility::Private)
+        {
+            for overridden in lookup::overridden_functions(self.session, class, function)? {
+                pairs.push((Rc::clone(function), overridden));
+            }
+        }
+        Ok(pairs)
+    }
+
     /// The class of an anonymous object declared in the function being checked, named as kotlinc
     /// names it: the enclosing class (the file facade for a top-level function), the function, and
     /// the number of the object in that function, as `MainKt$makeNamed$1`.
     fn anonymous_class_id(&mut self) -> ClassId {
-        let Some(enclosing) = self.enclosing.clone() else {
-            let key = self.key();
-            return ClassId::new("<anonymous>", key.to_string());
-        };
-        let (package, outer) = match &enclosing.owner {
-            Owner::Class(class) => (class.package.clone(), class.relative.clone()),
-            _ => {
-                let package = self.session.module.files[self.file].package();
-                let path = &self.session.module.files[self.file].path;
-                let source = std::path::Path::new(path)
-                    .file_name()
-                    .and_then(|name| name.to_str())
-                    .unwrap_or_default();
-                (package, facade_simple_name(source))
+        // In a member property's initializer, the property is the scope: `Spec$multi$1`.
+        let (package, outer, name) = match (self.enclosing.clone(), self.property_scope.clone()) {
+            (Some(enclosing), _) => {
+                let (package, outer) = match &enclosing.owner {
+                    Owner::Class(class) => (class.package.clone(), class.relative.clone()),
+                    _ => {
+                        let package = self.session.module.files[self.file].package();
+                        let path = &self.session.module.files[self.file].path;
+                        let source = std::path::Path::new(path)
+                            .file_name()
+                            .and_then(|name| name.to_str())
+                            .unwrap_or_default();
+                        (package, facade_simple_name(source))
+                    }
+                };
+                (package, outer, enclosing.name.clone())
+            }
+            (None, Some((class, name))) => (class.package.clone(), class.relative.clone(), name),
+            (None, None) => {
+                let key = self.key();
+                return ClassId::new("<anonymous>", key.to_string());
             }
         };
-        let prefix = format!("{package}/{outer}${}", enclosing.name);
+        let prefix = format!("{package}/{outer}${name}");
         let count = self.anonymous_count.entry(prefix).or_insert(0);
         *count += 1;
-        ClassId::new(package, format!("{outer}${}${count}", enclosing.name))
+        ClassId::new(package, format!("{outer}${name}${count}"))
     }
 
     // ---- functions and properties ----

@@ -231,6 +231,7 @@ fn property_initializer<'a>(
 ) -> Result<(MethodNode, Vec<MethodNode>), String> {
     let mut code = Code::default();
     code.owner = facade.to_owned();
+    code.function_descriptor = "()V".to_owned();
     let start = code.new_label();
     code.mark(start);
     if let Some(file) = properties
