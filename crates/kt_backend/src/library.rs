@@ -953,7 +953,15 @@ pub fn expand<'a>(
         });
     }
     let result = code::return_descriptor(&function.return_type)?;
-    let descriptor = format!("({}){result}", descriptors.concat());
+    // The metadata's JVM descriptor states the parameters a value class is passed as (`J` for a
+    // `Duration`), which the computed descriptor does not know.
+    let descriptor = match &function.jvm_descriptor {
+        Some(stated) if crate::access::split(stated).0.len() == descriptors.len() => {
+            descriptors = crate::access::split(stated).0;
+            stated.clone()
+        }
+        _ => format!("({}){result}", descriptors.concat()),
+    };
     let jvm_name = function
         .jvm_name
         .clone()

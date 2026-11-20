@@ -37,6 +37,8 @@ pub struct Fields {
     /// Whether the member overrides a generic member of a function type, so that its result is
     /// boxed (`invoke(String)Integer` for `(String) -> Int`).
     pub boxed_return: bool,
+    /// The JVM name of a local function lowered as a private static method of its file's facade.
+    pub local_name: Option<String>,
 }
 
 /// The type parameters that a `Signature` names: each id with its declared name.
@@ -882,6 +884,9 @@ fn expression_value<'a>(
             if dispatch.is_none() && function.flags.inline && facades.inline(function).is_some() {
                 return crate::inline::expand(code, facades, function, args, *line);
             }
+            if let (None, Owner::Local(key)) = (dispatch, &function.owner) {
+                return call_local(code, facades, function, *key, None, args);
+            }
             if let (None, Origin::Source { file }, Owner::Package { .. }) =
                 (dispatch, &function.origin, &function.owner)
             {
@@ -1077,6 +1082,7 @@ fn expression_value<'a>(
             safe: false,
             ..
         } => match &function.owner {
+            Owner::Local(key) => call_local(code, facades, function, *key, Some(receiver), args),
             Owner::Package {
                 facade: Some(facade),
                 ..
@@ -1277,6 +1283,31 @@ fn expression_value<'a>(
         {
             expression(code, facades, receiver)?;
             Ok("I".to_owned())
+        }
+        // `value.javaClass` is the `getClass()` of the value, as kotlinc calls it on `Object`; a safe
+        // read of a null value is null.
+        Expr::GetProperty {
+            property: kt_front::fir::PropertyTarget::Property(symbol),
+            extension: Some(receiver),
+            safe,
+            ..
+        } if symbol.name == "javaClass" => {
+            expression(code, facades, receiver)?;
+            if *safe {
+                let null = code.new_label();
+                let end = code.new_label();
+                code.op(op::DUP);
+                code.insn(Insn::Jump(op::IFNULL, null));
+                code.get_class();
+                code.insn(Insn::Jump(op::GOTO, end));
+                code.mark(null);
+                code.op(op::POP);
+                code.op(op::ACONST_NULL);
+                code.mark(end);
+            } else {
+                code.get_class();
+            }
+            Ok("Ljava/lang/Class;".to_owned())
         }
         Expr::GetProperty {
             dispatch: Some(receiver),
@@ -1832,6 +1863,22 @@ fn get_property<'a>(
     };
     let owner = class.internal_name();
     let descriptor = descriptor(&symbol.ty)?;
+    // The entries of an enum class are read through its static `getEntries()`, which kotlinc calls
+    // without a receiver.
+    if dispatch.is_none()
+        && symbol.name == "entries"
+        && symbol.declaration.is_none()
+        && descriptor == "Lkotlin/enums/EnumEntries;"
+    {
+        code.insn(Insn::Method(
+            op::INVOKESTATIC,
+            owner,
+            "getEntries".to_owned(),
+            format!("(){descriptor}"),
+            false,
+        ));
+        return Ok(descriptor);
+    }
     let receiver = dispatch.ok_or_else(|| {
         format!(
             "property {} without a receiver is not lowered yet",
@@ -1851,12 +1898,28 @@ fn get_property<'a>(
     let inside = has_field
         && matches!(receiver, Expr::This { .. })
         && code.this_class.as_deref() == Some(owner.as_str());
+    // A final property of the class read through any other value of the class is read from its field
+    // too, as kotlinc does inside the class.
+    let through_value = has_field
+        && !inside
+        && symbol.modality == kt_front::symbols::Modality::Final
+        && code.this_class.as_deref() == Some(owner.as_str())
+        && matches!(&receiver.ty(), Type::Class { id, .. } if id.internal_name() == owner);
     let private_field = has_field
         && !inside
+        && !through_value
         && symbol.visibility == kt_front::symbols::Visibility::Private
         && code.this_class.as_deref() != Some(owner.as_str());
     if inside {
         load_this(code, class)?;
+        code.insn(Insn::Field(
+            op::GETFIELD,
+            owner,
+            symbol.name.clone(),
+            descriptor.clone(),
+        ));
+    } else if through_value {
+        expression(code, facades, receiver)?;
         code.insn(Insn::Field(
             op::GETFIELD,
             owner,
@@ -1902,6 +1965,12 @@ fn get_property<'a>(
         let java_name = jvm_name(&named.internal_name());
         let (owner, name) = if java_name != named.internal_name() {
             (java_name, symbol.name.clone())
+        } else if class.internal_name() == "kotlin/Enum"
+            || (class.internal_name().starts_with("kotlin/collections/") && symbol.name == "size")
+        {
+            // `name` and `ordinal` are the Java methods `name()` and `ordinal()` of `java.lang.Enum`, and
+            // `size` is `size()` of the collections.
+            (named.internal_name(), symbol.name.clone())
         } else {
             (
                 named.internal_name(),
@@ -2644,6 +2713,51 @@ fn call_static_extension<'a>(
 
 /// A static method of a Java class: the class is named by its internal name, and the descriptor
 /// comes from the parameter and return types.
+/// A call of a local function, which is a static method of its file's facade (see `lower_function`).
+fn call_local<'a>(
+    code: &mut Code<'a>,
+    facades: &Module<'a>,
+    function: &FunctionSymbol<'a>,
+    key: u32,
+    receiver: Option<&Expr<'a>>,
+    args: &[Argument<'a>],
+) -> Result<String, String> {
+    let (owner, name) = facades.local_function(key).ok_or_else(|| {
+        format!(
+            "{}: a local function is called before it is lowered",
+            function.name
+        )
+    })?;
+    if let Some(receiver) = receiver {
+        let receiver_type = function.receiver.as_ref().ok_or_else(|| {
+            format!(
+                "{}: an extension function has a receiver type",
+                function.name
+            )
+        })?;
+        let pushed = expression(code, facades, receiver)?;
+        let wanted = descriptor(receiver_type)?;
+        if pushed != wanted {
+            checkcast_parameter(code, receiver, &pushed, receiver_type)?;
+        }
+    }
+    let mask = arguments(code, facades, function, args)?;
+    no_defaults(mask, &function.name)?;
+    let descriptor = function_descriptor(function)?;
+    code.insn(Insn::Method(
+        op::INVOKESTATIC,
+        owner,
+        name,
+        descriptor.clone(),
+        false,
+    ));
+    Ok(descriptor[descriptor
+        .rfind(')')
+        .expect("a descriptor has a closing parenthesis")
+        + 1..]
+        .to_owned())
+}
+
 fn call_static<'a>(
     code: &mut Code<'a>,
     facades: &Module<'a>,
@@ -3028,6 +3142,19 @@ pub(crate) fn is_nothing(ty: &Type) -> bool {
     matches!(ty, Type::Class { id, .. } if id.internal_name() == "kotlin/Nothing")
 }
 
+impl Code<'_> {
+    /// `Object.getClass()` on the value on the stack.
+    fn get_class(&mut self) {
+        self.insn(Insn::Method(
+            op::INVOKEVIRTUAL,
+            "java/lang/Object".to_owned(),
+            "getClass".to_owned(),
+            "()Ljava/lang/Class;".to_owned(),
+            false,
+        ));
+    }
+}
+
 /// The end of a path that a call of a function returning `Nothing` does not leave: kotlinc throws a
 /// `KotlinNothingValueException` after the call, as the code after it is unreachable.
 fn nothing_value_exception(code: &mut Code<'_>) {
@@ -3077,7 +3204,15 @@ fn when_branch<'a>(
 ) -> Result<(), String> {
     match result {
         Some(descriptor) => {
-            let pushed = expression(code, facades, body)?;
+            let mut pushed = expression(code, facades, body)?;
+            // A primitive value of a `when` whose result is its wrapper (`Int?`) is boxed.
+            if !pushed.starts_with('L')
+                && descriptor.starts_with('L')
+                && crate::lambda::boxed(&pushed) == descriptor
+            {
+                crate::lambda::box_value(code, &pushed);
+                pushed = descriptor.to_owned();
+            }
             if pushed != descriptor
                 && !(pushed.starts_with('L') && descriptor.starts_with('L'))
                 && !is_nothing(&body.ty())
@@ -3429,6 +3564,7 @@ fn instance_when<'a>(
 /// with dots, such as `java.net.HttpURLConnection`.
 fn kotlin_name(ty: &Type) -> Result<String, String> {
     match ty {
+        Type::Class { id, .. } if id.package.is_empty() => Ok(format!("<root>.{}", id.relative)),
         Type::Class { id, .. } => Ok(format!("{}.{}", id.package, id.relative).replace('/', ".")),
         other => Err(format!("a cast to {other:?} is not lowered yet")),
     }
@@ -4034,6 +4170,8 @@ pub fn statement<'a>(
             },
         )
         .map(|_| ()),
+        // A local function is lowered with its file's methods, before the body that calls it.
+        Statement::Function { .. } => Ok(()),
         Statement::Expr(expr) => {
             if !is_empty_vararg_call(expr) {
                 code.line(expr.line());

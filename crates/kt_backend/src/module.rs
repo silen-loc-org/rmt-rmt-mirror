@@ -96,6 +96,8 @@ pub struct Module<'a> {
     members: RefCell<Vec<(String, crate::access::Synthetic)>>,
     /// The line where the declaration of each class of the module starts, by internal name.
     class_lines: HashMap<String, u32>,
+    /// The facade and the method name of each local function that is lowered, by the checker's key.
+    local_functions: RefCell<HashMap<u32, (String, String)>>,
 }
 
 /// The declared variance of a class's type parameters (`in`, `out` or invariant), and whether the
@@ -253,6 +255,7 @@ impl<'a> Module<'a> {
             function_arities,
             library_variance: RefCell::new(HashMap::new()),
             members: RefCell::new(Vec::new()),
+            local_functions: RefCell::new(HashMap::new()),
             class_lines: check
                 .classes
                 .iter()
@@ -395,6 +398,18 @@ impl<'a> Module<'a> {
             .filter(|(name, _)| name == owner)
             .map(|(_, member)| member.clone())
             .collect()
+    }
+
+    /// Records the owner and the method name of a local function, by the checker's key.
+    pub fn register_local(&self, key: u32, owner: &str, name: &str) {
+        self.local_functions
+            .borrow_mut()
+            .insert(key, (owner.to_owned(), name.to_owned()));
+    }
+
+    /// The owner and the method name of a local function that has been lowered.
+    pub fn local_function(&self, key: u32) -> Option<(String, String)> {
+        self.local_functions.borrow().get(&key).cloned()
     }
 
     /// The line where the declaration of a class of the module starts.

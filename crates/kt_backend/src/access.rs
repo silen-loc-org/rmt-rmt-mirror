@@ -45,7 +45,7 @@ pub fn marked_constructor(descriptor: &str) -> String {
 }
 
 /// The parameter descriptors and the result of a method descriptor.
-fn split(descriptor: &str) -> (Vec<String>, String) {
+pub(crate) fn split(descriptor: &str) -> (Vec<String>, String) {
     let close = descriptor
         .rfind(')')
         .expect("a descriptor has a closing parenthesis");

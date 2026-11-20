@@ -2605,9 +2605,11 @@ impl<'s, 'a> Checker<'s, 'a> {
             self.session
                 .set_inferred_type(declaration as *const _ as usize, ty.clone());
         }
+        // The table of the locals as the function leaves it: a local function's locals are in the
+        // enclosing table, which the checker restores after it.
         Ok((
             crate::fir::Body {
-                locals: Vec::new(),
+                locals: self.locals.clone(),
                 parameters,
                 defaults: Vec::new(),
                 body,

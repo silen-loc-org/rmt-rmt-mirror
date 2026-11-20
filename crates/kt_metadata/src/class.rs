@@ -320,6 +320,17 @@ pub fn encode_class(
         .map(|constructor| constructor_message(&mut strings, constructor))
         .collect();
 
+    // The enum entries are numbered after the constructors and before the members, as kotlinc numbers
+    // them; their messages are written after the members.
+    let entry_messages: Vec<Message> = enum_entries
+        .iter()
+        .map(|entry| {
+            let mut message = Message::new();
+            message.int32(FIELD_ENUM_ENTRY_NAME, strings.string_index(entry));
+            message
+        })
+        .collect();
+
     // The strings of the members are numbered in the order of their declarations, as kotlinc numbers
     // them: a property and a function are ordered by their lines, and a property comes first on a tie.
     let mut members: Vec<(u32, u8, usize)> = properties
@@ -356,9 +367,7 @@ pub fn encode_class(
     for message in property_messages {
         class.message(FIELD_CLASS_PROPERTY, message);
     }
-    for entry in enum_entries {
-        let mut message = Message::new();
-        message.int32(FIELD_ENUM_ENTRY_NAME, strings.string_index(entry));
+    for message in entry_messages {
         class.message(FIELD_CLASS_ENUM_ENTRY, message);
     }
     if let Some(name) = companion_object {

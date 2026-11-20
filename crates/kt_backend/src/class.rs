@@ -79,7 +79,7 @@ pub fn class<'a>(
         return anonymous_class(checked, source_file, facades, module);
     }
     if symbol.kind == ClassKind::Enum {
-        return enum_class(checked, companion, source_file, module);
+        return enum_class(checked, companion, source_file, module, facades);
     }
     if symbol.kind == ClassKind::Companion {
         return companion_class(checked, source_file, facades, module);
@@ -1070,13 +1070,18 @@ fn delegate_value(code: &mut Code<'_>, line: u32, descriptor: &str) {
         .filter(|internal| *internal != "java/lang/Object")
     {
         code.insn(Insn::Type(op::CHECKCAST, internal.to_owned()));
+    } else if !descriptor.starts_with('L') {
+        // A primitive value is unboxed from its wrapper, which the delegate returns.
+        crate::lambda::unbox_result(code, descriptor).expect("a primitive descriptor is unboxed");
     }
     code.line_again(line);
     code.return_value(descriptor);
 }
 
-/// `private T getName()` of a companion's private delegated property: the delegate is read from the
-/// outer class's `access$getName$delegate$cp` accessor, which the outer class holds.
+/// `T getName()` of a companion's delegated property: the delegate is read from the outer class's
+/// `access$getName$delegate$cp` accessor, which the outer class holds. A public getter is `final` and
+/// annotated with its result's nullability; a private one has no annotation.
+#[allow(clippy::too_many_arguments)]
 fn companion_delegated_getter(
     companion: &str,
     outer: &str,
@@ -1084,6 +1089,7 @@ fn companion_delegated_getter(
     property: &kt_front::symbols::PropertySymbol<'_>,
     getter: &str,
     descriptor: &str,
+    public: bool,
 ) -> MethodNode {
     let mut code = Code::default();
     let start = code.new_label();
@@ -1101,14 +1107,25 @@ fn companion_delegated_getter(
     let end = code.new_label();
     code.mark(end);
     MethodNode {
-        access: op::ACC_PRIVATE | op::ACC_FINAL,
+        access: if public {
+            op::ACC_PUBLIC | op::ACC_FINAL
+        } else {
+            op::ACC_PRIVATE | op::ACC_FINAL
+        },
         name: getter.to_owned(),
         descriptor: format!("(){descriptor}"),
         signature: None,
         exceptions: Vec::new(),
         visible_annotations: Vec::new(),
         // A private getter has no `NotNull` annotation, as kotlinc leaves it out.
-        invisible_annotations: Vec::new(),
+        invisible_annotations: if public {
+            nullability(&property.ty)
+                .map(annotation)
+                .into_iter()
+                .collect()
+        } else {
+            Vec::new()
+        },
         visible_parameter_annotations: Vec::new(),
         invisible_parameter_annotations: Vec::new(),
         code: Some(code.finish(end)),
@@ -1123,12 +1140,6 @@ fn delegated_getter<'a>(
     getter: &str,
     descriptor: &str,
 ) -> Result<MethodNode, String> {
-    if !descriptor.starts_with('L') {
-        return Err(format!(
-            "{}: a delegated property of a primitive type is not lowered yet",
-            property.name
-        ));
-    }
     let mut code = Code::default();
     let start = code.new_label();
     code.mark(start);
@@ -1503,13 +1514,15 @@ fn enum_class<'a>(
     companion: Option<&CheckedClass<'a>>,
     source_file: &str,
     module: Option<&str>,
+    facades: &Module<'a>,
 ) -> Result<ClassNode, String> {
     let symbol = &checked.symbol;
     let name = symbol.id.internal_name();
     let array = format!("[L{name};");
     let entries_descriptor = "Lkotlin/enums/EnumEntries;";
+    let private = symbol.visibility == Visibility::Private;
     if symbol.modality != Modality::Final
-        || symbol.visibility != Visibility::Public
+        || !(private || symbol.visibility == Visibility::Public)
         || !symbol.type_params.is_empty()
         || symbol
             .nested
@@ -1520,14 +1533,13 @@ fn enum_class<'a>(
             .properties
             .iter()
             .any(|property| property.name != "entries" || property.declaration.is_some())
-        || !checked.functions.is_empty()
         || symbol
             .supertypes
             .iter()
             .any(|ty| !matches!(ty, Type::Class { id, .. } if id.internal_name() == "kotlin/Enum"))
     {
         return Err(format!(
-            "enum {name}: only public enums without properties, member functions or nested classes are lowered yet"
+            "enum {name}: only enums without properties or nested classes are lowered yet"
         ));
     }
     let [constructor] = symbol.constructors.as_slice() else {
@@ -1596,6 +1608,20 @@ fn enum_class<'a>(
     }
 
     let mut methods = vec![enum_constructor(&name, checked.line)];
+    let mut signatures = Vec::new();
+    for function in &checked.functions {
+        let (method, produced, signature) =
+            lower_function(function, facades, Some(&name), &Fields::default())?;
+        methods.push(method);
+        methods.extend(produced);
+        methods.extend(crate::facade::default_method(
+            function,
+            facades,
+            Some(&name),
+        )?);
+        methods.extend(crate::facade::overload_methods(function, &name)?);
+        signatures.push(signature);
+    }
     methods.push(enum_values(&name, &array));
     methods.push(enum_value_of(&name));
     methods.push(enum_get_entries(&name, entries_descriptor));
@@ -1603,6 +1629,7 @@ fn enum_class<'a>(
     methods.push(enum_initializer(
         &name,
         checked.entry_line,
+        &checked.entry_lines,
         entries,
         &array,
         entries_descriptor,
@@ -1611,9 +1638,14 @@ fn enum_class<'a>(
             .map(|(companion_name, field)| (companion_name.as_str(), field.as_str())),
     ));
 
+    let visibility = if private {
+        PRIVATE_VISIBILITY
+    } else {
+        DEFAULT_FLAGS
+    };
     let (d1, d2) = encode_class(
         &name,
-        DEFAULT_FLAGS + ENUM_KIND + ENUM_HAS_ENTRIES,
+        visibility + ENUM_KIND + ENUM_HAS_ENTRIES,
         "kotlin/Enum",
         std::slice::from_ref(&name),
         &[],
@@ -1625,7 +1657,7 @@ fn enum_class<'a>(
         }),
         &[],
         &[],
-        &[],
+        &signatures,
         &[],
         entries,
         companion_info.as_ref().map(|(_, field)| field.as_str()),
@@ -1639,7 +1671,10 @@ fn enum_class<'a>(
     );
     Ok(ClassNode {
         version: JAVA_8_MAJOR_VERSION,
-        access: op::ACC_PUBLIC | op::ACC_FINAL | op::ACC_SUPER | op::ACC_ENUM,
+        access: if private { 0 } else { op::ACC_PUBLIC }
+            | op::ACC_FINAL
+            | op::ACC_SUPER
+            | op::ACC_ENUM,
         name: name.clone(),
         signature: Some(format!("Ljava/lang/Enum<L{name};>;")),
         super_name: Some("java/lang/Enum".to_owned()),
@@ -1834,6 +1869,7 @@ fn enum_build_values(class: &str, entries: &[String], array: &str) -> MethodNode
 fn enum_initializer(
     class: &str,
     line: u32,
+    entry_lines: &[u32],
     entries: &[String],
     array: &str,
     entries_descriptor: &str,
@@ -1844,6 +1880,7 @@ fn enum_initializer(
     code.mark(start);
     code.line(line);
     for (index, entry) in entries.iter().enumerate() {
+        code.line(entry_lines.get(index).copied().unwrap_or(line));
         code.insn(Insn::Type(op::NEW, class.to_owned()));
         code.op(op::DUP);
         code.insn(Insn::Ldc(Constant::String(entry.clone())));
@@ -2335,17 +2372,13 @@ fn companion_class<'a>(
     let mut property_signatures = Vec::new();
     for property in &symbol.properties {
         if let Some(delegate) = delegate_of(checked, &property.name) {
-            if property.visibility != Visibility::Private {
-                return Err(format!(
-                    "companion {name}: public delegated properties are not lowered yet"
-                ));
-            }
             delegate_descriptor(&property.name, delegate)?;
             let getter = crate::mangle::getter_name(&property.name, &property.ty);
             let descriptor = code::descriptor(&property.ty)?;
             let line = property
                 .declaration
                 .map_or(checked.line, |declaration| declaration.line);
+            let public = property.visibility != Visibility::Private;
             methods.push(companion_delegated_getter(
                 &name,
                 &outer,
@@ -2353,6 +2386,7 @@ fn companion_class<'a>(
                 property,
                 &getter,
                 &descriptor,
+                public,
             ));
             property_signatures.push(PropertySignature {
                 declared: line,
@@ -2362,8 +2396,12 @@ fn companion_class<'a>(
                 type_parameter: None,
                 field_descriptor: Some(LAZY.to_owned()),
                 getter_flags: 0x40 | (visibility_bits(property.visibility) << 1),
-                // A private property that is delegated (`isDelegated`).
-                flags: 514 | (1 << 15),
+                // A delegated property (`isDelegated`), private or public.
+                flags: if property.visibility == Visibility::Private {
+                    514
+                } else {
+                    518
+                } | (1 << 15),
                 name: property.name.clone(),
                 class_name: code::metadata_class(&property.ty)?,
                 nullable: false,

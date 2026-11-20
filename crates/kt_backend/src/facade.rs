@@ -10,13 +10,14 @@ use kt_asm::tree::{
 };
 use kt_front::check::CheckedFunction;
 use kt_front::check::CheckedProperty;
-use kt_front::fir::Expr;
+use kt_front::fir::{Expr, Statement};
 use kt_front::symbols::{FunctionSymbol, Modality, Origin, Owner, Visibility};
 use kt_metadata::{
     ABSTRACT_MODALITY, DEFAULT_FLAGS, FUNCTION_FLAG_INLINE, FunctionSignature, METADATA_VERSION,
     OPEN_MODALITY, OPERATOR_FUNCTION, RETURN_VALUE_STATUS, TypeAliasSignature, ValueParameter,
     encode_file_facade,
 };
+use std::rc::Rc;
 
 use crate::code::{self, Code, Fields};
 
@@ -1014,12 +1015,51 @@ pub fn lower_function<'a>(
     // A `@JvmStatic` member of a class is a static method of it, without a receiver.
     let is_static = instance.is_some() && symbol.flags.jvm_static;
     let open = instance.is_some() && !is_static && symbol.modality == Modality::Open;
-    let private = symbol.visibility == Visibility::Private;
+    let private = symbol.visibility == Visibility::Private || fields.local_name.is_some();
     let abstract_member = instance.is_some() && !is_static && symbol.modality == Modality::Abstract;
     let return_descriptor = &descriptor[descriptor
         .rfind(')')
         .expect("a descriptor has a closing parenthesis")
         + 1..];
+
+    // A local function of a static function is a private static method of the file's facade, named
+    // after the function and its own name (`f$g`), lowered before the body, which calls it.
+    let mut local_methods = Vec::new();
+    if instance.is_none()
+        && let Origin::Source { file } = &symbol.origin
+        && let Some(Expr::Block { statements, .. }) = &function.body.body
+    {
+        for statement in statements {
+            let Statement::Function {
+                function: local,
+                body,
+                ..
+            } = statement
+            else {
+                continue;
+            };
+            let Owner::Local(key) = local.owner else {
+                continue;
+            };
+            let owner = facades.get(*file).cloned().unwrap_or_default();
+            let name = format!("{}${}", symbol.name, local.name);
+            // The local's names are in the enclosing body's table, as it is checked in place.
+            let checked = CheckedFunction {
+                symbol: Rc::clone(local),
+                body: body.clone(),
+                parameter_aliases: Vec::new(),
+                return_alias: None,
+            };
+            let fields = Fields {
+                local_name: Some(name.clone()),
+                ..Fields::default()
+            };
+            let (method, produced, _) = lower_function(&checked, facades, None, &fields)?;
+            facades.register_local(key, &owner, &name);
+            local_methods.push(method);
+            local_methods.extend(produced);
+        }
+    }
 
     let mut code = Code::default();
     code.set_names(&function.body.locals);
@@ -1047,7 +1087,14 @@ pub fn lower_function<'a>(
     let mut parameter_annotations = Vec::new();
     if let Some(receiver) = &symbol.receiver {
         let slot = code.anonymous_parameter(
-            &format!("$this${}", symbol.name),
+            &format!(
+                "$this${}",
+                // kotlinc writes a `$` of a local function's name as `_u24`.
+                fields
+                    .local_name
+                    .as_deref()
+                    .map_or_else(|| symbol.name.clone(), |name| name.replace('$', "_u24"))
+            ),
             &code::descriptor(receiver)?,
             start,
         );
@@ -1155,7 +1202,8 @@ pub fn lower_function<'a>(
     }
     let end = code.new_label();
     code.mark(end);
-    let lambdas = std::mem::take(&mut code.lambdas);
+    let mut lambdas = std::mem::take(&mut code.lambdas);
+    lambdas.extend(local_methods);
     let code_node = code.finish(end);
 
     // kotlinc writes no nullability annotations on the members of an anonymous object.
@@ -1214,7 +1262,10 @@ pub fn lower_function<'a>(
             } else {
                 op::ACC_PUBLIC | op::ACC_STATIC | op::ACC_FINAL
             },
-        name: code::method_name(symbol),
+        name: fields
+            .local_name
+            .clone()
+            .unwrap_or_else(|| code::method_name(symbol)),
         descriptor,
         signature: generic_signature(symbol, &names, &scope, facades)?,
         exceptions: Vec::new(),

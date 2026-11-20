@@ -116,6 +116,8 @@ pub struct CheckedClass<'a> {
     /// The line of the first enum entry (the class's line for a class without entries), which an
     /// enum's static initializer is at.
     pub entry_line: u32,
+    /// The line of each enum entry, in order.
+    pub entry_lines: Vec<u32>,
     /// For an anonymous object, the function whose body declares it (its `EnclosingMethod`).
     pub enclosing: Option<Rc<FunctionSymbol<'a>>>,
     /// The superclass constructor call with the checked arguments, an `Expr::New` whose arguments
@@ -721,6 +723,9 @@ impl<'s, 'a> Checker<'s, 'a> {
                 .as_ref()
                 .and_then(|body| body.enum_entries.first())
                 .map_or(declaration.line, |entry| entry.line),
+            entry_lines: declaration.body.as_ref().map_or_else(Vec::new, |body| {
+                body.enum_entries.iter().map(|entry| entry.line).collect()
+            }),
             start_line: declaration
                 .modifiers
                 .annotations
@@ -1006,6 +1011,7 @@ impl<'s, 'a> Checker<'s, 'a> {
             symbol: Rc::clone(&class),
             line,
             entry_line: line,
+            entry_lines: Vec::new(),
             start_line: line,
             enclosing: self.enclosing.clone(),
             super_call: None,
