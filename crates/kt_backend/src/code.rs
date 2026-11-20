@@ -1159,6 +1159,14 @@ fn expression_value<'a>(
             line,
         } => crate::reference::reference_instance(code, facades, function, ty, *line),
         Expr::CallableReference {
+            target: kt_front::fir::CallableTarget::Constructor(constructor),
+            bound: None,
+            ty,
+            line,
+        } => {
+            crate::reference::constructor_reference_instance(code, facades, constructor, ty, *line)
+        }
+        Expr::CallableReference {
             target: kt_front::fir::CallableTarget::Function(function),
             bound: Some(receiver),
             ty,

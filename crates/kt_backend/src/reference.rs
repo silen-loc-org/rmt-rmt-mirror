@@ -58,6 +58,18 @@ pub fn bound_reference_instance<'a>(
     reference_value(code, facades, function, ty, line, Some(receiver))
 }
 
+/// The value of a reference to a constructor (`::TraceId`): an instance of a synthetic class whose
+/// `invoke` makes the object with the constructor.
+pub fn constructor_reference_instance<'a>(
+    code: &mut Code<'a>,
+    facades: &Module<'a>,
+    constructor: &FunctionSymbol<'a>,
+    ty: &Type,
+    line: u32,
+) -> Result<String, String> {
+    reference_value_of(code, facades, constructor, ty, line, None, true)
+}
+
 fn reference_value<'a>(
     code: &mut Code<'a>,
     facades: &Module<'a>,
@@ -65,6 +77,19 @@ fn reference_value<'a>(
     ty: &Type,
     line: u32,
     bound: Option<&kt_front::fir::Expr<'a>>,
+) -> Result<String, String> {
+    reference_value_of(code, facades, function, ty, line, bound, false)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn reference_value_of<'a>(
+    code: &mut Code<'a>,
+    facades: &Module<'a>,
+    function: &FunctionSymbol<'a>,
+    ty: &Type,
+    line: u32,
+    bound: Option<&kt_front::fir::Expr<'a>>,
+    constructor: bool,
 ) -> Result<String, String> {
     let Owner::Class(declaring) = &function.owner else {
         return Err(format!(
@@ -101,7 +126,7 @@ fn reference_value<'a>(
     };
     // The function type takes the receiver, then the first parameters, unless the reference is bound
     // to its receiver; the rest must have defaults.
-    let provided = if bound.is_some() {
+    let provided = if bound.is_some() || constructor {
         params.len()
     } else {
         params.len().saturating_sub(1)
@@ -121,11 +146,24 @@ fn reference_value<'a>(
     let owner = declaring.internal_name();
     let owner_interface = code::owner_is_interface(facades, declaring);
     let member_descriptor = code::function_descriptor(function)?;
-    let member_return = member_descriptor[member_descriptor
-        .rfind(')')
-        .expect("a descriptor has a closing parenthesis")
-        + 1..]
-        .to_owned();
+    // A constructor's JVM descriptor returns `void`, whatever the type of the object it makes.
+    let member_descriptor = if constructor {
+        let close = member_descriptor
+            .rfind(')')
+            .expect("a descriptor has a closing parenthesis");
+        format!("{}V", &member_descriptor[..=close])
+    } else {
+        member_descriptor
+    };
+    let member_return = if constructor {
+        format!("L{owner};")
+    } else {
+        member_descriptor[member_descriptor
+            .rfind(')')
+            .expect("a descriptor has a closing parenthesis")
+            + 1..]
+            .to_owned()
+    };
     if !is_reference(&member_return) {
         return Err(format!(
             "{}: a reference to a member with a primitive or unit result is not lowered yet",
@@ -138,6 +176,7 @@ fn reference_value<'a>(
     let number = facades.next_reference(&outer, &method_name);
     let name = format!("{outer}${method_name}${number}");
     let class = reference_class(&ReferenceClass {
+        constructor,
         bound: bound.is_some(),
         name: &name,
         owner: &owner,
@@ -215,6 +254,8 @@ fn is_reference(descriptor: &str) -> bool {
 
 /// What a reference class is made of.
 struct ReferenceClass<'r, 'a> {
+    /// Whether the reference is to a constructor, whose `invoke` makes the object.
+    constructor: bool,
     /// Whether the reference is bound to a receiver, which its constructor takes.
     bound: bool,
     name: &'r str,
@@ -237,21 +278,29 @@ struct ReferenceClass<'r, 'a> {
 fn reference_class<'a>(class: &ReferenceClass<'_, 'a>) -> Result<ClassNode, String> {
     let name = class.name;
     let function = class.function;
-    let jvm_name = code::method_name(function);
+    let jvm_name = if class.constructor {
+        "<init>".to_owned()
+    } else {
+        code::method_name(function)
+    };
     let descriptor = class.member_descriptor;
-    let member_return = descriptor[descriptor
-        .rfind(')')
-        .expect("a descriptor has a closing parenthesis")
-        + 1..]
-        .to_owned();
+    let member_return = if class.constructor {
+        format!("L{};", class.owner)
+    } else {
+        descriptor[descriptor
+            .rfind(')')
+            .expect("a descriptor has a closing parenthesis")
+            + 1..]
+            .to_owned()
+    };
 
     // The parameters of `invoke`: the receiver, then the parameters that the function type passes.
-    let mut parameters = if class.bound {
+    let mut parameters = if class.bound || class.constructor {
         Vec::new()
     } else {
         vec![(format!("L{};", class.owner), true)]
     };
-    let skipped = usize::from(!class.bound);
+    let skipped = usize::from(!class.bound && !class.constructor);
     for (value, ty) in function
         .params
         .iter()
@@ -308,7 +357,7 @@ fn reference_class<'a>(class: &ReferenceClass<'_, 'a>) -> Result<ClassNode, Stri
         init.insn(Insn::Var(op::ALOAD, i32::from(receiver)));
     }
     init.insn(Insn::Ldc(Constant::Class(class.owner.to_owned())));
-    init.insn(Insn::Ldc(Constant::String(function.name.clone())));
+    init.insn(Insn::Ldc(Constant::String(jvm_name.clone())));
     init.insn(Insn::Ldc(Constant::String(format!(
         "{jvm_name}{descriptor}"
     ))));
@@ -363,6 +412,10 @@ fn reference_class<'a>(class: &ReferenceClass<'_, 'a>) -> Result<ClassNode, Stri
             ));
         }
     }
+    if class.constructor {
+        invoke.insn(Insn::Type(op::NEW, class.owner.to_owned()));
+        invoke.op(op::DUP);
+    }
     if !class.bound {
         invoke.line(class.line);
     }
@@ -389,7 +442,15 @@ fn reference_class<'a>(class: &ReferenceClass<'_, 'a>) -> Result<ClassNode, Stri
         code::placeholder(&mut invoke, &code::descriptor(&parameter.ty)?)?;
         mask |= 1 << index;
     }
-    if mask == 0 {
+    if mask == 0 && class.constructor {
+        invoke.insn(Insn::Method(
+            op::INVOKESPECIAL,
+            class.owner.to_owned(),
+            "<init>".to_owned(),
+            descriptor.to_owned(),
+            false,
+        ));
+    } else if mask == 0 {
         let opcode = if class.owner_interface {
             op::INVOKEINTERFACE
         } else {
