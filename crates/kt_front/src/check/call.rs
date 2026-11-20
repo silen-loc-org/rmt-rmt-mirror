@@ -1301,6 +1301,12 @@ impl<'s, 'a> Checker<'s, 'a> {
                     // type, a SAM interface nor `Any` does not take it.
                     PreValue::Deferred(_) => {
                         let target = inference.apply(&target);
+                        // A reference that a SAM interface takes is converted, as a lambda is.
+                        if function_type_parts(&target).is_none()
+                            && self.sam_method(&target)?.is_some()
+                        {
+                            sam_conversions += 1;
+                        }
                         !(matches!(&target, Type::Class { id, .. } if id.internal_name() != "kotlin/Any")
                             && function_type_parts(&target).is_none()
                             && self.sam_method(&target)?.is_none()
