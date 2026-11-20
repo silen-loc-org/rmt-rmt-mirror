@@ -1227,7 +1227,13 @@ fn expression_value<'a>(
             code.op(op::DUP);
             code.insn(Insn::Jump(op::IFNONNULL, end));
             code.op(op::POP);
-            let right_descriptor = expression(code, facades, right)?;
+            let mut right_descriptor = expression(code, facades, right)?;
+            // A primitive that is the wrapper of the left side's type is boxed to it.
+            if !right_descriptor.starts_with('L')
+                && crate::lambda::boxed(&right_descriptor) == descriptor
+            {
+                right_descriptor = crate::lambda::box_value(code, &right_descriptor);
+            }
             if right_descriptor != descriptor
                 && !right_descriptor.starts_with('L')
                 && !is_nothing(&right.ty())
@@ -5270,7 +5276,11 @@ fn safe_access<'a>(
     code.insn(Insn::Jump(op::GOTO, end));
     code.mark(null);
     code.op(op::POP);
-    let right = expression(code, facades, fallback)?;
+    let mut right = expression(code, facades, fallback)?;
+    // A primitive that is the wrapper of the left side's type is boxed to it.
+    if !right.starts_with('L') && crate::lambda::boxed(&right) == result {
+        right = crate::lambda::box_value(code, &right);
+    }
     if right != result
         && !(right.starts_with('L') && result.starts_with('L'))
         && !is_nothing(&fallback.ty())
