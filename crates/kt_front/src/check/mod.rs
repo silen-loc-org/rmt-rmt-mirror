@@ -125,6 +125,9 @@ pub struct CheckedClass<'a> {
     pub super_call: Option<Expr<'a>>,
     /// The table of the locals that the superclass call's arguments declare, by id.
     pub super_locals: Vec<Local>,
+    /// The captures that only the superclass call of an anonymous object takes: constructor
+    /// parameters, which are not fields.
+    pub super_captures: Vec<Capture>,
     pub functions: Vec<CheckedFunction<'a>>,
     /// The body properties of the class, in declaration order, with their initializers.
     pub property_initializers: Vec<CheckedProperty<'a>>,
@@ -712,6 +715,7 @@ impl<'s, 'a> Checker<'s, 'a> {
                         .check_anonymous_members(
                             entry_body,
                             vec![Type::simple(id.clone())],
+                            None,
                             entry.line,
                         )?
                         .1;
@@ -739,6 +743,7 @@ impl<'s, 'a> Checker<'s, 'a> {
             enclosing: None,
             super_call,
             super_locals,
+            super_captures: Vec::new(),
             functions: checked_functions,
             captures: Vec::new(),
             constructor_defaults,
@@ -904,6 +909,7 @@ impl<'s, 'a> Checker<'s, 'a> {
         &mut self,
         body: &'a ast::ClassBody,
         supertypes: Vec<Type>,
+        super_call: Option<Expr<'a>>,
         line: u32,
     ) -> Result<(ClassId, usize, Vec<Capture>), String> {
         let id = self.anonymous_class_id();
@@ -1013,6 +1019,25 @@ impl<'s, 'a> Checker<'s, 'a> {
         self.tower = saved_tower;
         let bodies_of: Vec<&Body<'a>> = checked_functions.iter().map(|f| &f.body).collect();
         let captures = Captures::of_members(&self.locals, id.clone(), &bodies_of);
+        // The values that the superclass call takes (a local of the code around the object) are
+        // constructor parameters; those that the members do not use are not fields.
+        let super_body = super_call.as_ref().map(|call| Body {
+            locals: Vec::new(),
+            parameters: Vec::new(),
+            defaults: Vec::new(),
+            body: Some(call.clone()),
+        });
+        let super_captures = match &super_body {
+            Some(body) => Captures::of_members(&self.locals, id.clone(), &[body])
+                .into_iter()
+                .filter(|capture| {
+                    !captures
+                        .iter()
+                        .any(|known| capture_key(known) == capture_key(capture))
+                })
+                .collect(),
+            None => Vec::new(),
+        };
         self.classes.push(CheckedClass {
             symbol: Rc::clone(&class),
             line,
@@ -1020,15 +1045,18 @@ impl<'s, 'a> Checker<'s, 'a> {
             entry_lines: Vec::new(),
             start_line: line,
             enclosing: self.enclosing.clone(),
-            super_call: None,
+            super_call,
             super_locals: Vec::new(),
+            super_captures: super_captures.clone(),
             functions: checked_functions,
             captures: captures.clone(),
             constructor_defaults: Vec::new(),
             property_initializers: Vec::new(),
             secondary: Vec::new(),
         });
-        Ok((id, bodies, captures))
+        // The creation passes the captures, then the values of the superclass call, as the constructor takes them.
+        let passed = captures.into_iter().chain(super_captures).collect();
+        Ok((id, bodies, passed))
     }
 
     /// The class of an anonymous object declared in the function being checked, named as kotlinc
@@ -1124,7 +1152,14 @@ impl<'s, 'a> Checker<'s, 'a> {
         let mut defaults = Vec::new();
         for (parameter, value) in declaration.parameters.iter().zip(&symbol.params) {
             defaults.push(match &parameter.default {
-                Some(default) => Some(self.expr(default, Some(&value.ty))?),
+                Some(default) => {
+                    // A lambda that is a default takes a number of the function's anonymous classes,
+                    // before the body's, as kotlinc numbers it.
+                    if matches!(default, ast::Expr::Lambda(_)) {
+                        let _ = self.anonymous_class_id();
+                    }
+                    Some(self.expr(default, Some(&value.ty))?)
+                }
                 None => None,
             });
         }
@@ -1486,4 +1521,13 @@ fn facade_simple_name(source_file: &str) -> String {
     };
     name.push_str("Kt");
     name
+}
+
+/// The kind and the id of a capture, which identify it.
+fn capture_key(capture: &Capture) -> (u8, u32) {
+    match capture {
+        Capture::Local { id, .. } => (0, *id),
+        Capture::Receiver { key, .. } => (1, *key),
+        Capture::This => (2, 0),
+    }
 }

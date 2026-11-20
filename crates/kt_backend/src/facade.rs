@@ -395,10 +395,10 @@ pub fn default_method<'a>(
     function: &CheckedFunction<'a>,
     facades: &Module<'a>,
     instance: Option<&str>,
-) -> Result<Option<MethodNode>, String> {
+) -> Result<Vec<MethodNode>, String> {
     let symbol = &function.symbol;
     if !function.body.defaults.iter().any(Option::is_some) {
-        return Ok(None);
+        return Ok(Vec::new());
     }
     let owner = match (instance, &symbol.owner, symbol.origin) {
         (Some(class), _, _) => class.to_owned(),
@@ -419,6 +419,13 @@ pub fn default_method<'a>(
         .expect("a descriptor has a closing parenthesis")
         + 1..];
     let mut code = Code::default();
+    code.set_names(&function.body.locals);
+    code.owner = owner.clone();
+    code.function_name = symbol.name.clone();
+    code.function_descriptor = descriptor.clone();
+    if let Origin::Source { file } = &symbol.origin {
+        code.file = *file;
+    }
     let start = code.new_label();
     code.mark(start);
     if let Some(declaration) = symbol.declaration {
@@ -505,7 +512,9 @@ pub fn default_method<'a>(
         None => parameters.to_owned(),
     };
     let private = symbol.visibility == Visibility::Private;
-    Ok(Some(MethodNode {
+    // The lambdas of the default values are methods of the class, after the `$default` method.
+    let lambdas = std::mem::take(&mut code.lambdas);
+    let mut methods = vec![MethodNode {
         access: if private {
             op::ACC_STATIC | op::ACC_SYNTHETIC
         } else {
@@ -520,7 +529,9 @@ pub fn default_method<'a>(
         visible_parameter_annotations: Vec::new(),
         invisible_parameter_annotations: Vec::new(),
         code: Some(code.finish(end)),
-    }))
+    }];
+    methods.extend(lambdas);
+    Ok(methods)
 }
 
 /// The static `$default` method of an interface's member with defaults: it throws for a call of

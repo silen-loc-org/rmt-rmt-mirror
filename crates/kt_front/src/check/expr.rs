@@ -2980,14 +2980,11 @@ impl<'s, 'a> Checker<'s, 'a> {
         line: u32,
     ) -> Result<Expr<'a>, String> {
         let mut types = Vec::new();
+        let mut super_call = None;
         for supertype in supertypes {
             let ty = self.written_type(&supertype.ty);
-            if let Some(arguments) = &supertype.arguments
-                && let Some(id) = ty.class_id().cloned()
-                && let Some(class) = self.session.class(&id)?
-            {
-                let constructors = class.constructors.clone();
-                self.resolve_constructor_call(&constructors, &ty, arguments, None, supertype.line)?;
+            if let Some(arguments) = &supertype.arguments {
+                super_call = self.check_super_call(&ty, arguments, supertype.line)?;
             }
             types.push(ty);
         }
@@ -2997,7 +2994,7 @@ impl<'s, 'a> Checker<'s, 'a> {
             None => Box::leak(Box::new(empty)),
         };
         let end_line = body.end_line;
-        let (id, _, captures) = self.check_anonymous_members(body, types, line)?;
+        let (id, _, captures) = self.check_anonymous_members(body, types, super_call, line)?;
         Ok(Expr::AnonymousObject {
             class: id.clone(),
             ty: Type::simple(id),

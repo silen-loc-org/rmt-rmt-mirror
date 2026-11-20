@@ -104,9 +104,12 @@ pub fn class<'a>(
             .constructors
             .first()
             .is_some_and(|constructor| constructor.visibility == Visibility::Private);
+    // A private class is package-private in the class file (no `public`), with the private
+    // visibility in its metadata.
+    let private = symbol.visibility == Visibility::Private;
     if !matches!(symbol.kind, ClassKind::Class | ClassKind::Object)
         || !(symbol.modality == Modality::Final || open || abstract_class)
-        || symbol.visibility != Visibility::Public
+        || !(symbol.visibility == Visibility::Public || private)
         || !symbol.enum_entries.is_empty()
         || symbol.is_inner
         || (superclass.is_some() && !matches!(checked.super_call, Some(Expr::New { .. })))
@@ -118,20 +121,25 @@ pub fn class<'a>(
     let super_name = superclass
         .clone()
         .unwrap_or_else(|| "java/lang/Object".to_owned());
-    let class_flags = if object && symbol.is_data {
-        DEFAULT_FLAGS + OBJECT_KIND + data::CLASS_FLAG
-    } else if object {
-        DEFAULT_FLAGS + OBJECT_KIND
-    } else if symbol.is_data {
-        DEFAULT_FLAGS + data::CLASS_FLAG
-    } else if sealed {
-        DEFAULT_FLAGS + SEALED_MODALITY
-    } else if abstract_class {
-        DEFAULT_FLAGS + ABSTRACT_MODALITY
-    } else if open {
-        DEFAULT_FLAGS + OPEN_MODALITY
+    let visibility = if private {
+        PRIVATE_VISIBILITY
     } else {
         DEFAULT_FLAGS
+    };
+    let class_flags = if object && symbol.is_data {
+        visibility + OBJECT_KIND + data::CLASS_FLAG
+    } else if object {
+        visibility + OBJECT_KIND
+    } else if symbol.is_data {
+        visibility + data::CLASS_FLAG
+    } else if sealed {
+        visibility + SEALED_MODALITY
+    } else if abstract_class {
+        visibility + ABSTRACT_MODALITY
+    } else if open {
+        visibility + OPEN_MODALITY
+    } else {
+        visibility
     };
     // The constructors are the primary one, then the secondary ones in source order.
     if symbol.constructors.len() != checked.secondary.len() + 1 {
@@ -585,28 +593,28 @@ pub fn class<'a>(
         None,
         &[],
     );
-    // The nested classes of the class, in declaration order, and the class itself when it is nested.
-    let mut inner_classes: Vec<InnerClassNode> = symbol
-        .nested
-        .iter()
-        .map(|nested| {
-            inner_class_entry(&kt_front::names::ClassId::new(
-                symbol.id.package.clone(),
-                format!("{}.{nested}", symbol.id.relative),
-            ))
-        })
-        .collect();
+    // The class itself when it is nested, then the nested classes of the class in declaration order.
+    let mut inner_classes: Vec<InnerClassNode> = Vec::new();
     if symbol.id.relative.contains('.') {
         inner_classes.push(inner_class_entry(&symbol.id));
     }
+    inner_classes.extend(symbol.nested.iter().map(|nested| {
+        inner_class_entry(&kt_front::names::ClassId::new(
+            symbol.id.package.clone(),
+            format!("{}.{nested}", symbol.id.relative),
+        ))
+    }));
     Ok(ClassNode {
         version: JAVA_8_MAJOR_VERSION,
-        access: if abstract_class {
-            op::ACC_PUBLIC | op::ACC_SUPER | op::ACC_ABSTRACT
-        } else if open {
-            op::ACC_PUBLIC | op::ACC_SUPER
-        } else {
-            op::ACC_PUBLIC | op::ACC_FINAL | op::ACC_SUPER
+        access: {
+            let public = if private { 0 } else { op::ACC_PUBLIC };
+            if abstract_class {
+                public | op::ACC_SUPER | op::ACC_ABSTRACT
+            } else if open {
+                public | op::ACC_SUPER
+            } else {
+                public | op::ACC_FINAL | op::ACC_SUPER
+            }
         },
         name,
         signature,
@@ -832,79 +840,7 @@ fn constructor_method<'a>(
         }
     }
     code.line(line);
-    code.insn(Insn::Var(op::ALOAD, 0));
-    match super_call {
-        Some(Expr::New {
-            constructor, args, ..
-        }) if constructor.visibility == Visibility::Private => {
-            // A sealed superclass has a private constructor; its subclasses call the synthetic
-            // constructor that takes a `DefaultConstructorMarker`, which is passed as `null`.
-            if !args.is_empty() {
-                return Err("arguments of a sealed superclass are not lowered yet".to_owned());
-            }
-            let owner = match &constructor.owner {
-                Owner::Class(class) => class.internal_name(),
-                _ => return Err("a superclass constructor of a class is expected".to_owned()),
-            };
-            code.op(op::ACONST_NULL);
-            code.insn(Insn::Method(
-                op::INVOKESPECIAL,
-                owner,
-                "<init>".to_owned(),
-                "(Lkotlin/jvm/internal/DefaultConstructorMarker;)V".to_owned(),
-                false,
-            ));
-        }
-        Some(Expr::New {
-            constructor, args, ..
-        }) => {
-            // A lambda among the arguments of the superclass call is named after the constructor.
-            code.set_names(super_locals);
-            let function = std::mem::replace(&mut code.function_name, "_init_".to_owned());
-            let mask = code::arguments(&mut code, facades, constructor, args);
-            code.function_name = function;
-            let mask = mask?;
-            let owner = match &constructor.owner {
-                Owner::Class(class) => class.internal_name(),
-                _ => return Err("a superclass constructor of a class is expected".to_owned()),
-            };
-            let super_descriptor = code::function_descriptor(constructor)?;
-            let parameters = &super_descriptor[..super_descriptor
-                .rfind(')')
-                .expect("a descriptor has a closing parenthesis")
-                + 1];
-            if mask != 0 {
-                // The superclass's synthetic constructor takes the mask and a `null` marker.
-                code.push_int(mask as i32);
-                code.op(op::ACONST_NULL);
-                code.insn(Insn::Method(
-                    op::INVOKESPECIAL,
-                    owner,
-                    "<init>".to_owned(),
-                    format!(
-                        "{}I{MARKER_DESCRIPTOR})V",
-                        &parameters[..parameters.len() - 1]
-                    ),
-                    false,
-                ));
-            } else {
-                code.insn(Insn::Method(
-                    op::INVOKESPECIAL,
-                    owner,
-                    "<init>".to_owned(),
-                    format!("{parameters}V"),
-                    false,
-                ));
-            }
-        }
-        _ => code.insn(Insn::Method(
-            op::INVOKESPECIAL,
-            "java/lang/Object".to_owned(),
-            "<init>".to_owned(),
-            "()V".to_owned(),
-            false,
-        )),
-    }
+    super_constructor_call(&mut code, super_call, super_locals, facades)?;
     for property in properties {
         let slot = parameters
             .iter()
@@ -2276,6 +2212,33 @@ pub fn inner_class_entry(class: &kt_front::names::ClassId) -> InnerClassNode {
     }
 }
 
+/// The `InnerClasses` entry of a nested class with the flags of its declaration: its visibility, and
+/// `abstract` or `final` by its modality (an interface is abstract, an enum is an enum).
+pub fn nested_entry(symbol: &kt_front::symbols::ClassSymbol) -> InnerClassNode {
+    let visibility = match symbol.visibility {
+        Visibility::Private | Visibility::PrivateToThis => op::ACC_PRIVATE,
+        Visibility::Protected => op::ACC_PROTECTED,
+        _ => op::ACC_PUBLIC,
+    };
+    let modality = match symbol.kind {
+        ClassKind::Interface => op::ACC_ABSTRACT | op::ACC_INTERFACE,
+        _ => match symbol.modality {
+            Modality::Final => op::ACC_FINAL,
+            Modality::Abstract | Modality::Sealed => op::ACC_ABSTRACT,
+            Modality::Open => 0,
+        },
+    };
+    let kind = if symbol.kind == ClassKind::Enum {
+        op::ACC_ENUM
+    } else {
+        0
+    };
+    InnerClassNode {
+        access: visibility | op::ACC_STATIC | modality | kind,
+        ..inner_class_entry(&symbol.id)
+    }
+}
+
 /// `static { Outer.Companion = new Outer.Companion(null); }`, the static initializer of the outer
 /// class, which calls the companion's synthetic constructor with a `null` marker. No line numbers.
 /// The `<clinit>` of an interface: its `Companion` field is the companion's singleton.
@@ -2969,6 +2932,15 @@ fn generic_property_signature(
     }
 }
 
+/// The generic form of a parameter's type in a `Signature`, with the wildcards of its type arguments.
+fn parameter_generic_signature(ty: &Type, facades: &Module<'_>) -> Result<Option<String>, String> {
+    if generic_needed(ty, &[]) {
+        code::parameter_generic_descriptor(ty, &[], facades).map(Some)
+    } else {
+        Ok(None)
+    }
+}
+
 /// Whether a type is written in a `Signature`: a class with type arguments, or a type parameter.
 fn generic_needed(ty: &Type, scope: &[(kt_front::types::TypeParamId, String)]) -> bool {
     code::has_type_arguments(ty) || code::scoped_type_parameter(ty, scope).is_some()
@@ -3085,11 +3057,28 @@ fn anonymous_class<'a>(
     let symbol = &checked.symbol;
     let name = symbol.id.internal_name();
     let (interfaces, interface_metadata) = interface_supertypes(&symbol.supertypes, facades, &[])?;
-    let signature = supertype_signature("java/lang/Object", &symbol.supertypes, facades, &[])?;
+    let superclass = symbol
+        .supertypes
+        .iter()
+        .find_map(|ty| match ty {
+            Type::Class { id, .. }
+                if id.internal_name() != "kotlin/Any"
+                    && !facades.is_interface(&id.internal_name()) =>
+            {
+                Some(id.internal_name())
+            }
+            _ => None,
+        })
+        .unwrap_or_else(|| "java/lang/Object".to_owned());
+    let signature = supertype_signature(&superclass, &symbol.supertypes, facades, &[])?;
     let mut fields = Fields::default();
     let mut captured_values = Vec::new();
     let mut field_nodes = Vec::new();
     for capture in &checked.captures {
+        let local = match capture {
+            Capture::Local { id, .. } => Some(*id),
+            _ => None,
+        };
         let (field, parameter, descriptor) = match capture {
             Capture::Local { id, name, ty } => {
                 let descriptor = code::descriptor(ty)?;
@@ -3136,9 +3125,44 @@ fn anonymous_class<'a>(
             visible_annotations: Vec::new(),
             invisible_annotations: Vec::new(),
         });
-        captured_values.push((field, parameter, descriptor));
+        let generic = match capture {
+            Capture::Local { ty, .. } => parameter_generic_signature(ty, facades)?,
+            _ => None,
+        };
+        captured_values.push(AnonymousParameter {
+            field: Some(field),
+            parameter,
+            descriptor,
+            local,
+            generic,
+        });
     }
-    let mut methods = vec![anonymous_constructor(&name, checked.line, &captured_values)];
+    // A local that only the superclass call takes is a constructor parameter, without a field.
+    for capture in &checked.super_captures {
+        let Capture::Local { id, name, ty } = capture else {
+            return Err(format!(
+                "{name}: an anonymous object whose superclass call takes a receiver is not lowered yet"
+            ));
+        };
+        captured_values.push(AnonymousParameter {
+            field: None,
+            parameter: format!("${name}"),
+            descriptor: code::descriptor(ty)?,
+            local: Some(*id),
+            generic: parameter_generic_signature(ty, facades)?,
+        });
+    }
+    let mut methods = vec![anonymous_constructor(
+        &name,
+        checked.line,
+        &captured_values,
+        // `Any()` is the superclass call of `Object`, which the constructor calls with no arguments.
+        checked.super_call.as_ref().filter(|call| {
+            !matches!(call, Expr::New { constructor, .. }
+                if matches!(&constructor.owner, Owner::Class(class) if class.internal_name() == "kotlin/Any"))
+        }),
+        facades,
+    )?];
     let mut signatures = Vec::new();
     let mut lambdas = Vec::new();
     for function in &checked.functions {
@@ -3168,10 +3192,15 @@ fn anonymous_class<'a>(
             }
         }
     }
+    let super_name_metadata = if superclass == "java/lang/Object" {
+        "kotlin/Any".to_owned()
+    } else {
+        superclass.clone()
+    };
     let (d1, d2) = encode_class(
         &name,
         LOCAL_CLASS_FLAGS,
-        "kotlin/Any",
+        &super_name_metadata,
         &[],
         &interface_metadata,
         None,
@@ -3219,7 +3248,7 @@ fn anonymous_class<'a>(
         access: op::ACC_PUBLIC | op::ACC_FINAL | op::ACC_SUPER,
         name: name.clone(),
         signature,
-        super_name: Some("java/lang/Object".to_owned()),
+        super_name: Some(superclass),
         interfaces,
         source_file: Some(source_file.to_owned()),
         source_debug: None,
@@ -3344,54 +3373,168 @@ fn parameters_of_properties<'p, 'a>(
 
 /// The constructor of an anonymous object: package-private, it stores its captured values in their
 /// fields, then calls `super()`, at the object's line.
-fn anonymous_constructor(
+/// The call of the superclass constructor from a constructor: the superclass's own, a sealed one's
+/// synthetic one, or `Object`'s when the class has no superclass call.
+fn super_constructor_call<'a>(
+    code: &mut Code<'a>,
+    super_call: Option<&Expr<'a>>,
+    super_locals: &[kt_front::fir::Local],
+    facades: &Module<'a>,
+) -> Result<(), String> {
+    code.insn(Insn::Var(op::ALOAD, 0));
+    match super_call {
+        Some(Expr::New {
+            constructor, args, ..
+        }) if constructor.visibility == Visibility::Private => {
+            // A sealed superclass has a private constructor; its subclasses call the synthetic
+            // constructor that takes a `DefaultConstructorMarker`, which is passed as `null`.
+            if !args.is_empty() {
+                return Err("arguments of a sealed superclass are not lowered yet".to_owned());
+            }
+            let owner = match &constructor.owner {
+                Owner::Class(class) => class.internal_name(),
+                _ => return Err("a superclass constructor of a class is expected".to_owned()),
+            };
+            code.op(op::ACONST_NULL);
+            code.insn(Insn::Method(
+                op::INVOKESPECIAL,
+                owner,
+                "<init>".to_owned(),
+                "(Lkotlin/jvm/internal/DefaultConstructorMarker;)V".to_owned(),
+                false,
+            ));
+        }
+        Some(Expr::New {
+            constructor, args, ..
+        }) => {
+            // A lambda among the arguments of the superclass call is named after the constructor.
+            code.set_names(super_locals);
+            let function = std::mem::replace(&mut code.function_name, "_init_".to_owned());
+            let mask = code::arguments(code, facades, constructor, args);
+            code.function_name = function;
+            let mask = mask?;
+            let owner = match &constructor.owner {
+                Owner::Class(class) => class.internal_name(),
+                _ => return Err("a superclass constructor of a class is expected".to_owned()),
+            };
+            let super_descriptor = code::function_descriptor(constructor)?;
+            let parameters = &super_descriptor[..super_descriptor
+                .rfind(')')
+                .expect("a descriptor has a closing parenthesis")
+                + 1];
+            if mask != 0 {
+                // The superclass's synthetic constructor takes the mask and a `null` marker.
+                code.push_int(mask as i32);
+                code.op(op::ACONST_NULL);
+                code.insn(Insn::Method(
+                    op::INVOKESPECIAL,
+                    owner,
+                    "<init>".to_owned(),
+                    format!(
+                        "{}I{MARKER_DESCRIPTOR})V",
+                        &parameters[..parameters.len() - 1]
+                    ),
+                    false,
+                ));
+            } else {
+                code.insn(Insn::Method(
+                    op::INVOKESPECIAL,
+                    owner,
+                    "<init>".to_owned(),
+                    format!("{parameters}V"),
+                    false,
+                ));
+            }
+        }
+        _ => code.insn(Insn::Method(
+            op::INVOKESPECIAL,
+            "java/lang/Object".to_owned(),
+            "<init>".to_owned(),
+            "()V".to_owned(),
+            false,
+        )),
+    }
+    Ok(())
+}
+
+/// A constructor parameter of an anonymous object: a captured value (with its field, if the members
+/// use it) or a value that only the superclass call takes (without one).
+struct AnonymousParameter {
+    field: Option<String>,
+    parameter: String,
+    descriptor: String,
+    local: Option<kt_front::fir::LocalId>,
+    /// The generic form of the parameter's type, when a `Signature` writes it.
+    generic: Option<String>,
+}
+
+fn anonymous_constructor<'a>(
     class: &str,
     line: u32,
-    captured: &[(String, String, String)],
-) -> MethodNode {
+    captured: &[AnonymousParameter],
+    super_call: Option<&Expr<'a>>,
+    facades: &Module<'a>,
+) -> Result<MethodNode, String> {
     let mut code = Code::default();
     let start = code.new_label();
     code.mark(start);
     code.this_local(class, start);
     let slots: Vec<u16> = captured
         .iter()
-        .map(|(_, parameter, descriptor)| code.anonymous_parameter(parameter, descriptor, start))
+        .map(|parameter| {
+            code.anonymous_parameter(&parameter.parameter, &parameter.descriptor, start)
+        })
         .collect();
-    for ((field, _, descriptor), slot) in captured.iter().zip(slots) {
-        code.insn(Insn::Var(op::ALOAD, 0));
-        code.load(descriptor, slot);
-        code.insn(Insn::Field(
-            op::PUTFIELD,
-            class.to_owned(),
-            field.clone(),
-            descriptor.clone(),
-        ));
+    let signature = captured
+        .iter()
+        .any(|parameter| parameter.generic.is_some())
+        .then(|| {
+            let parameters: String = captured
+                .iter()
+                .map(|parameter| {
+                    parameter
+                        .generic
+                        .as_deref()
+                        .unwrap_or(&parameter.descriptor)
+                })
+                .collect();
+            format!("({parameters})V")
+        });
+    for (parameter, slot) in captured.iter().zip(&slots) {
+        if let Some(local) = parameter.local {
+            code.alias(local, *slot, &parameter.descriptor);
+        }
+    }
+    for (parameter, slot) in captured.iter().zip(slots) {
+        if let Some(field) = &parameter.field {
+            code.insn(Insn::Var(op::ALOAD, 0));
+            code.load(&parameter.descriptor, slot);
+            code.insn(Insn::Field(
+                op::PUTFIELD,
+                class.to_owned(),
+                field.clone(),
+                parameter.descriptor.clone(),
+            ));
+        }
     }
     code.line(line);
-    code.insn(Insn::Var(op::ALOAD, 0));
-    code.insn(Insn::Method(
-        op::INVOKESPECIAL,
-        "java/lang/Object".to_owned(),
-        "<init>".to_owned(),
-        "()V".to_owned(),
-        false,
-    ));
+    super_constructor_call(&mut code, super_call, &[], facades)?;
     code.op(op::RETURN);
     let end = code.new_label();
     code.mark(end);
-    let descriptor: String = captured.iter().map(|(_, _, d)| d.as_str()).collect();
-    MethodNode {
+    let descriptor: String = captured.iter().map(|p| p.descriptor.as_str()).collect();
+    Ok(MethodNode {
         access: 0,
         name: "<init>".to_owned(),
         descriptor: format!("({descriptor})V"),
-        signature: None,
+        signature,
         exceptions: Vec::new(),
         visible_annotations: Vec::new(),
         invisible_annotations: Vec::new(),
         visible_parameter_annotations: Vec::new(),
         invisible_parameter_annotations: Vec::new(),
         code: Some(code.finish(end)),
-    }
+    })
 }
 
 /// The constructor flag of a secondary constructor (`IS_SECONDARY`).

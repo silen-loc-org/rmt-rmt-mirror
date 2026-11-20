@@ -51,7 +51,7 @@ pub fn compile<'a>(
                 || (class.symbol.visibility != kt_front::symbols::Visibility::Local
                     && class.symbol.id.relative.contains('.'))
         })
-        .map(|class| class::inner_class_entry(&class.symbol.id))
+        .map(|class| class::nested_entry(&class.symbol))
         .chain(
             check
                 .classes
@@ -101,6 +101,11 @@ pub fn compile<'a>(
                 &sealed_subclasses,
             )
             .map_err(|error| format!("{}: {error}", checked.symbol.id.internal_name()))?;
+            for entry in &mut class.inner_classes {
+                if let Some(full) = nested.iter().find(|full| full.name == entry.name) {
+                    *entry = full.clone();
+                }
+            }
             // The nested classes that the class declares are listed too.
             for simple in &checked.symbol.nested {
                 let name = format!("{}${simple}", class.name);
