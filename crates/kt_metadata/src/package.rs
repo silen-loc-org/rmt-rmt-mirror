@@ -76,15 +76,22 @@ pub enum TypeArgRef {
         projection: i32,
         argument: Box<TypeArgRef>,
     },
+    /// A star projection (`Class<*>`): a projection with no type.
+    Star,
 }
 
 /// The projection of a type argument as the metadata writes it: `in` is 0, `out` is 1.
 pub const PROJECTION_IN: i32 = 0;
 pub const PROJECTION_OUT: i32 = 1;
+pub const PROJECTION_STAR: i32 = 3;
 
 /// The `TypeArgument` message of a type argument: its projection, when it has one, and its type.
 pub(crate) fn type_argument_message(strings: &mut StringTable, argument: &TypeArgRef) -> Message {
     let mut type_argument = Message::new();
+    if *argument == TypeArgRef::Star {
+        type_argument.int32(FIELD_ARGUMENT_PROJECTION, PROJECTION_STAR);
+        return type_argument;
+    }
     let mut plain = argument;
     if let TypeArgRef::Projected {
         projection,
@@ -112,7 +119,7 @@ pub(crate) fn type_argument_message(strings: &mut StringTable, argument: &TypeAr
         TypeArgRef::Param(reference) => {
             type_parameter_message(&mut argument_type, strings, reference)
         }
-        TypeArgRef::Projected { .. } => {}
+        TypeArgRef::Projected { .. } | TypeArgRef::Star => {}
     }
     type_argument.message(FIELD_ARGUMENT_TYPE, argument_type);
     type_argument

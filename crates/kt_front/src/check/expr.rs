@@ -18,7 +18,7 @@ use crate::relations::is_nothing;
 use crate::resolve::Classifier;
 use crate::session::{Session, substitute};
 use crate::symbols::{ClassKind, ContractCondition, ContractReturn, FunctionSymbol, Origin, Owner};
-use crate::types::{Type, TypeArg, Variance, kotlin};
+use crate::types::{Type, TypeArg, TypeParamId, Variance, kotlin};
 
 /// What a name in receiver position refers to: a value, a class (for its statics, nested classes,
 /// companion and enum entries), or a package.
@@ -459,6 +459,7 @@ impl<'s, 'a> Checker<'s, 'a> {
                 line,
             } => self.callable_reference(receiver.as_deref(), name, expected, *line)?,
             ast::Expr::ClassLiteral { receiver, line } => {
+                let mut reified = None;
                 let (class, bound) = match self.qualifier(receiver)? {
                     Qualifier::Class(id) => {
                         let class = self.session.class(&id)?;
@@ -466,6 +467,26 @@ impl<'s, 'a> Checker<'s, 'a> {
                             .map(|c| c.type_params.iter().map(|_| TypeArg::Star).collect())
                             .unwrap_or_default();
                         (Type::class(id, args), None)
+                    }
+                    Qualifier::Value(Expr::Const {
+                        value: Constant::Null,
+                        ty: Type::Param { id, .. },
+                        ..
+                    }) => {
+                        reified = self
+                            .context
+                            .params
+                            .iter()
+                            .rev()
+                            .find(|(_, param)| *param == id)
+                            .map(|(name, _)| name.clone());
+                        (
+                            Type::Param {
+                                id,
+                                nullable: false,
+                            },
+                            None,
+                        )
                     }
                     Qualifier::Value(value) => {
                         (value.ty().with_nullable(false), Some(Box::new(value)))
@@ -489,6 +510,7 @@ impl<'s, 'a> Checker<'s, 'a> {
                 Expr::ClassLiteral {
                     class,
                     bound,
+                    reified,
                     ty,
                     line: *line,
                 }
@@ -3299,10 +3321,19 @@ impl<'s, 'a> Checker<'s, 'a> {
         };
         // The reference's type is the referenced function's own signature, as a `KFunctionN`; the
         // receiver's type arguments are substituted, and a receiver that is not bound comes first.
-        let substitution = match &receiver_type {
+        let mut substitution = match &receiver_type {
             Some(ty) if function.receiver.is_none() => self.member_substitution(ty, &function)?,
             _ => HashMap::new(),
         };
+        // A generic function's type parameters are those of the expected function type, where it
+        // has them (`::enumValueOf` as `(String) -> T`).
+        if let Some((_, expected_params, expected_return)) = &expected_parts {
+            let function_return = self.function_return_type(&function)?;
+            bind_type_parameters(&function_return, expected_return, &mut substitution);
+            for (parameter, expected) in function.params.iter().zip(expected_params) {
+                bind_type_parameters(&parameter.ty, expected, &mut substitution);
+            }
+        }
         let return_type = substitute(&self.function_return_type(&function)?, &substitution);
         let mut params: Vec<Type> = Vec::new();
         if takes_receiver {
@@ -3343,6 +3374,38 @@ impl<'s, 'a> Checker<'s, 'a> {
             ty,
             line,
         })
+    }
+}
+
+/// Binds the type parameters that `pattern` has directly to the types they stand for in `actual`, as
+/// `T` in `(String) -> T` stands for the expected function type's result. A parameter that is already
+/// bound keeps its binding.
+fn bind_type_parameters(
+    pattern: &Type,
+    actual: &Type,
+    substitution: &mut HashMap<TypeParamId, TypeArg>,
+) {
+    match pattern {
+        Type::Param { id, .. } => {
+            substitution
+                .entry(*id)
+                .or_insert_with(|| TypeArg::Type(Variance::Invariant, actual.clone()));
+        }
+        Type::Class { args, .. } => {
+            if let Type::Class {
+                args: actual_args, ..
+            } = actual
+            {
+                for (argument, actual_argument) in args.iter().zip(actual_args) {
+                    if let (TypeArg::Type(_, argument), TypeArg::Type(_, actual_argument)) =
+                        (argument, actual_argument)
+                    {
+                        bind_type_parameters(argument, actual_argument, substitution);
+                    }
+                }
+            }
+        }
+        _ => {}
     }
 }
 

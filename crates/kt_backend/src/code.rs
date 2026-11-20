@@ -77,6 +77,9 @@ pub struct Code<'a> {
     pub line_map: Option<(u32, u32)>,
     /// The lambdas that the parameters of the inline function being expanded stand for.
     pub params: HashMap<LocalId, (u32, Rc<Lambda<'a>>)>,
+    /// The type arguments of the inline function being expanded, by its type parameter, which a
+    /// reified `T::class` takes.
+    pub reified: Vec<(TypeParamId, Type)>,
     /// The caller's state while an inline function is expanded, innermost last.
     pub frames: Vec<Frame<'a>>,
     /// The lambda methods of the body, in the order they were made, and how many lambdas so far.
@@ -110,6 +113,9 @@ pub struct Code<'a> {
     pub(crate) receiver_name: Option<String>,
     /// In a member of an anonymous object, the extension receivers it reads from fields, by key.
     pub(crate) receiver_fields: HashMap<u32, (String, String)>,
+    /// The extension receivers of the lambdas being inlined, by the lambda's key, with the slot that
+    /// holds each one in the expansion.
+    pub(crate) inline_receivers: HashMap<u32, (u16, String)>,
     /// The descriptor of a receiver that is already on the stack, read by the next `STACKED` load.
     pub(crate) stacked: Option<String>,
     /// The descriptor of the value that the call being lowered is expected to have, for an inlined
@@ -351,6 +357,7 @@ impl<'a> Code<'a> {
             this_class: self.this_class.clone(),
             outer_field: self.outer_field.clone(),
             receiver_name: self.receiver_name.clone(),
+            reified: self.reified.clone(),
             file: self.file,
             ..Code::default()
         }
@@ -871,8 +878,22 @@ fn expression_value<'a>(
         Expr::GetLocal { id, .. } => load_local(code, *id),
         Expr::Call {
             function,
+            dispatch: None,
+            extension: None,
+            type_args,
+            args,
+            ty,
+            ..
+        } if function.name == "enumValueOf"
+            && matches!(&function.owner, Owner::Package { package, facade: None } if package == "kotlin") =>
+        {
+            enum_value_of(code, facades, type_args, args, ty)
+        }
+        Expr::Call {
+            function,
             dispatch,
             extension: None,
+            type_args,
             args,
             safe: false,
             line,
@@ -919,7 +940,7 @@ fn expression_value<'a>(
                 return crate::lambda::invoke(code, facades, receiver, function, args, &expr.ty());
             }
             if dispatch.is_none() && function.flags.inline && facades.inline(function).is_some() {
-                return crate::inline::expand(code, facades, function, args, *line);
+                return crate::inline::expand(code, facades, function, type_args, args, *line);
             }
             // A conversion of a primitive (`n.toByte()`) is its conversion instruction, as kotlinc has it.
             if let (Some(receiver), Origin::Builtin | Origin::Kotlin, Owner::Class(_)) =
@@ -1151,6 +1172,31 @@ fn expression_value<'a>(
                 false,
             ));
             Ok("Z".to_owned())
+        }
+        // A reference to a top-level function (`String::toInt`), an extension, or a static member
+        // (`Period::parse`) is the lambda that calls it.
+        Expr::CallableReference {
+            target: kt_front::fir::CallableTarget::Function(function),
+            bound: None,
+            ty,
+            line,
+        } if crate::reference::needs_lambda(function) => {
+            let lambda = crate::library::reference_lambda(function, false, None, ty, *line)?;
+            crate::lambda::lambda(code, facades, &lambda)
+        }
+        // A member of a companion or an `object` (`Duration.Companion::parseIsoString`) is called on
+        // the singleton, which the lambda reads where it is.
+        Expr::CallableReference {
+            target: kt_front::fir::CallableTarget::Function(function),
+            bound: Some(receiver),
+            ty,
+            line,
+        } if matches!(receiver.as_ref(), Expr::Object { .. })
+            && crate::reference::needs_lambda(function) =>
+        {
+            let lambda =
+                crate::library::reference_lambda(function, false, Some(receiver), ty, *line)?;
+            crate::lambda::lambda(code, facades, &lambda)
         }
         Expr::CallableReference {
             target: kt_front::fir::CallableTarget::Function(function),
@@ -1467,6 +1513,18 @@ fn expression_value<'a>(
             Ok("Ljava/lang/Class;".to_owned())
         }
         Expr::GetProperty {
+            property: kt_front::fir::PropertyTarget::Property(symbol),
+            extension: Some(receiver),
+            ..
+        } if symbol.name == "java"
+            && matches!(receiver.as_ref(), Expr::ClassLiteral { bound: None, .. }) =>
+        {
+            let Expr::ClassLiteral { class, reified, .. } = receiver.as_ref() else {
+                unreachable!("the guard matches a class literal")
+            };
+            class_java(code, class, reified.as_deref())
+        }
+        Expr::GetProperty {
             dispatch: Some(receiver),
             ..
         } if is_value_class_type(&receiver.ty()) => expression(code, facades, receiver),
@@ -1774,6 +1832,129 @@ fn int_operation<'a>(
     }
     code.op(opcode);
     Ok("I".to_owned())
+}
+
+/// `enumValueOf<T>(name)`: `Enum.valueOf` of the class of `T`. In a method, the class is kotlinc's
+/// `reifiedOperationMarker` (operation 5) and a `null` that the inlined call replaces with the class.
+fn enum_value_of<'a>(
+    code: &mut Code<'a>,
+    facades: &Module<'a>,
+    type_args: &[Type],
+    args: &[Argument<'a>],
+    ty: &Type,
+) -> Result<String, String> {
+    let ([argument], [Argument::Value(name)]) = (type_args, args) else {
+        return Err("enumValueOf takes one type argument and a name".to_owned());
+    };
+    let class = match argument {
+        Type::Param { id, .. } => code
+            .reified
+            .iter()
+            .find(|(param, _)| param == id)
+            .map(|(_, argument)| argument.clone()),
+        other => Some(other.clone()),
+    };
+    match &class {
+        Some(class) => {
+            let name = class_constant_name(&descriptor(class)?);
+            code.insn(Insn::Ldc(Constant::Class(name)));
+        }
+        None => {
+            code.push_int(5);
+            code.insn(Insn::Ldc(Constant::String("T".to_owned())));
+            code.insn(Insn::Method(
+                op::INVOKESTATIC,
+                "kotlin/jvm/internal/Intrinsics".to_owned(),
+                "reifiedOperationMarker".to_owned(),
+                "(ILjava/lang/String;)V".to_owned(),
+                false,
+            ));
+            code.op(op::ACONST_NULL);
+        }
+    }
+    expression(code, facades, name)?;
+    code.insn(Insn::Method(
+        op::INVOKESTATIC,
+        "java/lang/Enum".to_owned(),
+        "valueOf".to_owned(),
+        "(Ljava/lang/Class;Ljava/lang/String;)Ljava/lang/Enum;".to_owned(),
+        false,
+    ));
+    // A class of a known type is cast to the result's class, as kotlinc does.
+    if class.is_some() && !matches!(ty, Type::Param { .. }) {
+        let wanted = descriptor(ty)?;
+        if wanted != "Ljava/lang/Enum;" {
+            code.insn(Insn::Type(
+                op::CHECKCAST,
+                wanted
+                    .trim_start_matches('L')
+                    .trim_end_matches(';')
+                    .to_owned(),
+            ));
+        }
+    }
+    Ok(if matches!(ty, Type::Param { .. }) {
+        "Ljava/lang/Enum;".to_owned()
+    } else {
+        descriptor(ty)?
+    })
+}
+
+/// `T::class.java`: the class constant of the class, the wrapper for a primitive. A reified `T` takes
+/// the class of the call's type argument, and outside an expansion it is kotlinc's
+/// `reifiedOperationMarker` (operation 4, the class of `T`) followed by an `Object` constant cast to
+/// `Class`.
+fn class_java<'a>(
+    code: &mut Code<'a>,
+    class: &Type,
+    reified: Option<&str>,
+) -> Result<String, String> {
+    if let Type::Param { id, .. } = class {
+        if let Some((_, argument)) = code.reified.iter().find(|(param, _)| param == id).cloned() {
+            let name = class_constant_name(&descriptor(&argument)?);
+            code.insn(Insn::Ldc(Constant::Class(name)));
+            return Ok("Ljava/lang/Class;".to_owned());
+        }
+        let name = reified.unwrap_or("T");
+        code.push_int(4);
+        code.insn(Insn::Ldc(Constant::String(name.to_owned())));
+        code.insn(Insn::Method(
+            op::INVOKESTATIC,
+            "kotlin/jvm/internal/Intrinsics".to_owned(),
+            "reifiedOperationMarker".to_owned(),
+            "(ILjava/lang/String;)V".to_owned(),
+            false,
+        ));
+        code.insn(Insn::Ldc(Constant::Class("java/lang/Object".to_owned())));
+        code.insn(Insn::Type(op::CHECKCAST, "java/lang/Class".to_owned()));
+        return Ok("Ljava/lang/Class;".to_owned());
+    }
+    let name = class_constant_name(&descriptor(class)?);
+    code.insn(Insn::Ldc(Constant::Class(name)));
+    Ok("Ljava/lang/Class;".to_owned())
+}
+
+/// The name of a class constant for a type's descriptor: the internal name of a class, the
+/// descriptor of an array, and the wrapper of a primitive (`Int` is `java/lang/Integer`).
+fn class_constant_name(descriptor: &str) -> String {
+    match descriptor {
+        "I" => "java/lang/Integer",
+        "Z" => "java/lang/Boolean",
+        "C" => "java/lang/Character",
+        "J" => "java/lang/Long",
+        "B" => "java/lang/Byte",
+        "S" => "java/lang/Short",
+        "F" => "java/lang/Float",
+        "D" => "java/lang/Double",
+        other if other.starts_with('[') => return other.to_owned(),
+        other => {
+            return other
+                .trim_start_matches('L')
+                .trim_end_matches(';')
+                .to_owned();
+        }
+    }
+    .to_owned()
 }
 
 /// A read of a `val` of a source class. Inside the class it is the field (`getfield`); elsewhere the
@@ -2233,6 +2414,92 @@ pub fn getter_name(property: &str) -> String {
     }
 }
 
+/// Pushes one argument for the parameter at `index` of a function, as a call passes it. Returns
+/// whether the argument is a default, whose placeholder is passed with its bit set in the mask.
+pub fn push_argument<'a>(
+    code: &mut Code<'a>,
+    facades: &Module<'a>,
+    function: &FunctionSymbol<'a>,
+    index: usize,
+    argument: &Argument<'a>,
+) -> Result<bool, String> {
+    let value = match argument {
+        Argument::Value(value) => value,
+        Argument::Default => {
+            let parameter = function
+                .params
+                .get(index)
+                .ok_or_else(|| format!("{}: a default argument has no parameter", function.name))?;
+            placeholder(code, &descriptor(&parameter.ty)?)?;
+            return Ok(true);
+        }
+        Argument::Vararg(elements, element) => {
+            vararg_array(code, facades, function, elements, element.as_ref())?;
+            return Ok(false);
+        }
+    };
+    // A smart cast passed on as its declared type needs no cast: the operand is passed.
+    let value = match value {
+        Expr::TypeOp {
+            operator: kt_front::fir::TypeOperator::SmartCast,
+            operand,
+            ..
+        } => &**operand,
+        other => other,
+    };
+    let mut pushed = expression(code, facades, value)?;
+    // A value class passed as its underlying value (a boxed one is unboxed first).
+    if let Some(parameter) = function.params.get(index)
+        && let Type::Class {
+            id,
+            nullable: false,
+            ..
+        } = &parameter.ty
+        && let Some(underlying) = value_class_underlying(id)
+        && pushed == format!("L{};", id.internal_name())
+        && descriptor(&parameter.ty)? == underlying
+    {
+        code.insn(Insn::Method(
+            op::INVOKEVIRTUAL,
+            id.internal_name(),
+            "unbox-impl".to_owned(),
+            format!("(){underlying}"),
+            false,
+        ));
+        pushed = underlying;
+    }
+    if let Some(parameter) = function.params.get(index)
+        && let Some(name) = platform_java_field(value)
+        && pushed.starts_with('L')
+        && !is_nullable(&parameter.ty)
+    {
+        // A platform value of a Java field passed to a non-null parameter is checked, as kotlinc does.
+        code.op(op::DUP);
+        code.insn(Insn::Ldc(Constant::String(name.to_owned())));
+        code.insn(Insn::Method(
+            op::INVOKESTATIC,
+            "kotlin/jvm/internal/Intrinsics".to_owned(),
+            "checkNotNullExpressionValue".to_owned(),
+            "(Ljava/lang/Object;Ljava/lang/String;)V".to_owned(),
+            false,
+        ));
+    }
+    if let Some(parameter) = function.params.get(index) {
+        // A primitive passed for a type parameter is boxed, as the erased parameter takes an object;
+        // a reference is cast to the erasure of the parameter (its first bound).
+        // A primitive passed for a reference parameter (a type parameter, or a nullable `Int?`) is boxed.
+        if !pushed.starts_with('L')
+            && (matches!(parameter.ty, Type::Param { .. })
+                || descriptor(&parameter.ty)?.starts_with('L'))
+        {
+            box_for(code, &pushed, &parameter.ty);
+            return Ok(false);
+        }
+        checkcast_parameter(code, value, &pushed, &parameter.ty)?;
+    }
+    Ok(false)
+}
+
 /// The arguments of a call, in order. An argument whose class is a subclass of the parameter's
 /// class is cast to the parameter's class, as kotlinc does; `null` and `Any` parameters are not.
 ///
@@ -2246,79 +2513,8 @@ pub fn arguments<'a>(
 ) -> Result<u32, String> {
     let mut mask = 0;
     for (index, argument) in args.iter().enumerate() {
-        let value = match argument {
-            Argument::Value(value) => value,
-            Argument::Default => {
-                let parameter = function.params.get(index).ok_or_else(|| {
-                    format!("{}: a default argument has no parameter", function.name)
-                })?;
-                placeholder(code, &descriptor(&parameter.ty)?)?;
-                mask |= 1 << index;
-                continue;
-            }
-            Argument::Vararg(elements, element) => {
-                vararg_array(code, facades, function, elements, element.as_ref())?;
-                continue;
-            }
-        };
-        // A smart cast passed on as its declared type needs no cast: the operand is passed.
-        let value = match value {
-            Expr::TypeOp {
-                operator: kt_front::fir::TypeOperator::SmartCast,
-                operand,
-                ..
-            } => &**operand,
-            other => other,
-        };
-        let mut pushed = expression(code, facades, value)?;
-        // A value class passed as its underlying value (a boxed one is unboxed first).
-        if let Some(parameter) = function.params.get(index)
-            && let Type::Class {
-                id,
-                nullable: false,
-                ..
-            } = &parameter.ty
-            && let Some(underlying) = value_class_underlying(id)
-            && pushed == format!("L{};", id.internal_name())
-            && descriptor(&parameter.ty)? == underlying
-        {
-            code.insn(Insn::Method(
-                op::INVOKEVIRTUAL,
-                id.internal_name(),
-                "unbox-impl".to_owned(),
-                format!("(){underlying}"),
-                false,
-            ));
-            pushed = underlying;
-        }
-        if let Some(parameter) = function.params.get(index)
-            && let Some(name) = platform_java_field(value)
-            && pushed.starts_with('L')
-            && !is_nullable(&parameter.ty)
-        {
-            // A platform value of a Java field passed to a non-null parameter is checked, as kotlinc does.
-            code.op(op::DUP);
-            code.insn(Insn::Ldc(Constant::String(name.to_owned())));
-            code.insn(Insn::Method(
-                op::INVOKESTATIC,
-                "kotlin/jvm/internal/Intrinsics".to_owned(),
-                "checkNotNullExpressionValue".to_owned(),
-                "(Ljava/lang/Object;Ljava/lang/String;)V".to_owned(),
-                false,
-            ));
-        }
-        if let Some(parameter) = function.params.get(index) {
-            // A primitive passed for a type parameter is boxed, as the erased parameter takes an object;
-            // a reference is cast to the erasure of the parameter (its first bound).
-            // A primitive passed for a reference parameter (a type parameter, or a nullable `Int?`) is boxed.
-            if !pushed.starts_with('L')
-                && (matches!(parameter.ty, Type::Param { .. })
-                    || descriptor(&parameter.ty)?.starts_with('L'))
-            {
-                box_for(code, &pushed, &parameter.ty);
-                continue;
-            }
-            checkcast_parameter(code, value, &pushed, &parameter.ty)?;
+        if push_argument(code, facades, function, index, argument)? {
+            mask |= 1 << index;
         }
     }
     Ok(mask)
@@ -5418,7 +5614,7 @@ fn generic_text(
                         }
                         text.push_str(&generic_argument(argument, module, scope)?)
                     }
-                    _ => return Err(format!("type argument {argument:?} is not lowered yet")),
+                    TypeArg::Star => text.push('*'),
                 }
             }
             text.push_str(">;");
@@ -5500,7 +5696,7 @@ pub fn type_argument_refs(
                     },
                 })
             }
-            other => Err(format!("type argument {other:?} is not lowered yet")),
+            TypeArg::Star => Ok(kt_metadata::TypeArgRef::Star),
         })
         .collect()
 }
@@ -5575,6 +5771,10 @@ fn string_operands<'b, 'a>(expr: &'b Expr<'a>, out: &mut Vec<&'b Expr<'a>>) {
 /// captured it, or a field of an anonymous object's member.
 pub fn load_receiver<'a>(code: &mut Code<'a>, key: u32, ty: &Type) -> Result<String, String> {
     let descriptor = descriptor(ty)?;
+    if let Some((slot, slot_descriptor)) = code.inline_receivers.get(&key).cloned() {
+        code.load(&slot_descriptor, slot);
+        return Ok(slot_descriptor);
+    }
     if let Some(slot) = code.receiver {
         code.load(&descriptor, slot);
         return Ok(descriptor);
@@ -5606,10 +5806,17 @@ pub fn receiver_capture_name<'a>(code: &Code<'a>, key: u32) -> Result<String, St
     if let Some((field, _)) = code.receiver_fields.get(&key) {
         return Ok(field.clone());
     }
-    code.receiver_name
-        .as_ref()
-        .map(|name| format!("$this_{name}"))
-        .ok_or_else(|| "a receiver is captured outside its function".to_owned())
+    if code.inline_receivers.contains_key(&key) {
+        return Ok(format!("$this_{}", code.callee));
+    }
+    if let Some(name) = &code.receiver_name {
+        return Ok(format!("$this_{name}"));
+    }
+    // The receiver of an inlined lambda with a receiver is the `this` slot of the expansion.
+    if code.receiver.is_some() {
+        return Ok(format!("$this_{}", code.callee));
+    }
+    Err("a receiver is captured outside its function".to_owned())
 }
 
 /// Loads the `this` of the code's own class, which is what a captured `this` holds.

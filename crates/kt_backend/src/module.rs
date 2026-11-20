@@ -595,31 +595,35 @@ fn inline_body<'a>(function: &CheckedFunction<'a>) -> Option<InlineBody<'a>> {
     if !function.symbol.flags.inline {
         return None;
     }
-    let Expr::Block {
-        statements,
-        end_line,
-        ..
-    } = function.body.body.as_ref()?
-    else {
-        return None;
+    let body = function.body.body.as_ref()?;
+    let (first_line, end_line) = match body {
+        Expr::Block {
+            statements,
+            end_line,
+            ..
+        } => {
+            let first_line = statements
+                .iter()
+                .find_map(|statement| match statement {
+                    Statement::Expr(expr) => Some(expr.line()),
+                    Statement::Local {
+                        value: Some(value), ..
+                    } => Some(value.line()),
+                    _ => None,
+                })
+                .unwrap_or(*end_line);
+            (first_line, *end_line)
+        }
+        // An expression body (`fun f() = ...`) is its one line.
+        other => (other.line(), other.line()),
     };
-    let first_line = statements
-        .iter()
-        .find_map(|statement| match statement {
-            Statement::Expr(expr) => Some(expr.line()),
-            Statement::Local {
-                value: Some(value), ..
-            } => Some(value.line()),
-            _ => None,
-        })
-        .unwrap_or(*end_line);
     Some(InlineBody {
         name: function.symbol.name.clone(),
         locals: function.body.locals.clone(),
         parameters: function.body.parameters.clone(),
-        body: function.body.body.clone()?,
+        body: body.clone(),
         return_type: function.symbol.return_type.clone(),
         first_line,
-        end_line: *end_line,
+        end_line,
     })
 }

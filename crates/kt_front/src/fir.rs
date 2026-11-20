@@ -353,10 +353,12 @@ pub enum Expr<'a> {
         ty: Type,
         line: u32,
     },
-    /// `T::class`: the class, or the class of a bound value.
+    /// `T::class`: the class, or the class of a bound value. `reified` is the name of a reified type
+    /// parameter, whose class is the type argument of the call.
     ClassLiteral {
         class: Type,
         bound: Option<Box<Expr<'a>>>,
+        reified: Option<String>,
         ty: Type,
         line: u32,
     },

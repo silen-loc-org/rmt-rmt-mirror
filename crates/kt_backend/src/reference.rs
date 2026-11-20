@@ -44,6 +44,30 @@ pub fn reference_instance<'a>(
     reference_value(code, facades, function, ty, line, None)
 }
 
+/// Whether an unbound reference to the function is lowered as the lambda that calls it, rather than
+/// as a synthetic class: a top-level function, an extension, a static member, or a member with a
+/// primitive (or value class) parameter or result, which the class does not take.
+pub fn needs_lambda(function: &FunctionSymbol<'_>) -> bool {
+    if matches!(function.owner, Owner::Package { .. })
+        || function.receiver.is_some()
+        || function.flags.is_static
+    {
+        return true;
+    }
+    let Ok(descriptor) = code::function_descriptor(function) else {
+        return false;
+    };
+    let Some(close) = descriptor.rfind(')') else {
+        return false;
+    };
+    // A parameter with a default that the function type leaves out is not passed at all.
+    let primitive_parameter = function.params.iter().any(|parameter| {
+        !parameter.has_default
+            && code::parameter_descriptor(parameter).is_ok_and(|d| !is_reference(&d))
+    });
+    primitive_parameter || !is_reference(&descriptor[close + 1..])
+}
+
 /// The value of a reference to a member function bound to a receiver (`companion::f`, `Tag::of` with
 /// the companion object): an instance of the synthetic class, which takes the receiver in its
 /// constructor and keeps it in the `receiver` field of `FunctionReferenceImpl`.

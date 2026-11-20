@@ -594,9 +594,10 @@ fn reference_local_id() -> LocalId {
 /// An unbound reference to a function, `f` in `map(String::f)`, as the lambda it stands for: its
 /// parameters pass to the function, and a receiver (an extension's or a member's) is the first one.
 /// kotlinc expands such a reference the same way when the function is inline.
-fn reference_lambda<'a>(
+pub(crate) fn reference_lambda<'a>(
     function: &Rc<FunctionSymbol<'a>>,
     constructor: bool,
+    bound: Option<&Expr<'a>>,
     ty: &Type,
     line: u32,
 ) -> Result<Lambda<'a>, String> {
@@ -629,7 +630,13 @@ fn reference_lambda<'a>(
         .collect();
     // A constructor reference has no receiver: its values are the constructor's arguments.
     // A static member (a companion's or a Java class's static method) has no receiver.
-    let (receiver, rest) = if !constructor
+    let receiver_taken = bound.is_none()
+        && !constructor
+        && !function.flags.is_static
+        && (function.receiver.is_some() || matches!(function.owner, Owner::Class(_)));
+    let (receiver, rest) = if bound.is_some() {
+        (None, values)
+    } else if !constructor
         && !function.flags.is_static
         && (function.receiver.is_some() || matches!(function.owner, Owner::Class(_)))
     {
@@ -649,13 +656,57 @@ fn reference_lambda<'a>(
                 remaining.by_ref().map(|value| (false, value)).collect(),
                 None,
             ));
-        } else {
-            let value = remaining.next().ok_or_else(|| {
-                format!("the reference to {} takes too few values", function.name)
-            })?;
+        } else if let Some(value) = remaining.next() {
             args.push(Argument::Value(value));
+        } else if parameter.has_default {
+            // A parameter that the function type does not pass is left to its default.
+            args.push(Argument::Default);
+        } else {
+            return Err(format!(
+                "the reference to {} takes too few values",
+                function.name
+            ));
         }
     }
+    // A type parameter of the function is the type that the function type gives where the function
+    // has the parameter itself, or its result (`::enumValueOf` as `(String) -> T`).
+    let value_types: Vec<Type> = if receiver_taken {
+        params[1..].to_vec()
+    } else {
+        params.clone()
+    };
+    let type_args: Vec<Type> = function
+        .type_params
+        .iter()
+        .map(|id| {
+            let is_param = |ty: &Type| matches!(ty, Type::Param { id: found, .. } if found == id);
+            let inferred = if is_param(&function.return_type) {
+                Some(ret.clone())
+            } else {
+                function
+                    .params
+                    .iter()
+                    .zip(&value_types)
+                    .find(|(parameter, _)| is_param(&parameter.ty))
+                    .map(|(_, ty)| ty.clone())
+            };
+            // A type that is still the function's own type parameter is not inferred: the expected
+            // type of the reference would give it.
+            match inferred {
+                Some(Type::Param { id: found, .. }) if function.type_params.contains(&found) => {
+                    Err(format!(
+                        "a type argument of {} is not inferred yet",
+                        function.name
+                    ))
+                }
+                Some(ty) => Ok(ty),
+                None => Err(format!(
+                    "a type argument of {} is not inferred yet",
+                    function.name
+                )),
+            }
+        })
+        .collect::<Result<_, _>>()?;
     let body = if constructor {
         Expr::New {
             constructor: Rc::clone(function),
@@ -667,14 +718,14 @@ fn reference_lambda<'a>(
     } else {
         let (dispatch, extension) = match (&function.owner, function.receiver.is_some()) {
             (_, true) => (None, receiver.map(Box::new)),
-            (Owner::Class(_), false) => (receiver.map(Box::new), None),
+            (Owner::Class(_), false) => (bound.cloned().or(receiver).map(Box::new), None),
             _ => (None, None),
         };
         Expr::Call {
             function: Rc::clone(function),
             dispatch,
             extension,
-            type_args: Vec::new(),
+            type_args,
             args,
             safe: false,
             ty: ret.clone(),
@@ -861,12 +912,6 @@ pub fn expand<'a>(
         .body_class
         .clone()
         .ok_or_else(|| format!("{}: a library function without its class", function.name))?;
-    if !code.frames.is_empty() {
-        return Err(format!(
-            "{}: an inline function of a library inside an inline function is not lowered yet",
-            function.name
-        ));
-    }
     let mut passed: Vec<Passed<'_, 'a>> = Vec::new();
     let mut descriptors: Vec<String> = Vec::new();
     let mut types: Vec<Type> = Vec::new();
@@ -914,7 +959,7 @@ pub fn expand<'a>(
                 ty,
                 line,
             } => {
-                let lambda = reference_lambda(function, true, ty, *line)?;
+                let lambda = reference_lambda(function, true, None, ty, *line)?;
                 for (index, id) in lambda.parameters.iter().enumerate() {
                     code.names.insert(*id, format!("p{index}"));
                 }
@@ -926,7 +971,7 @@ pub fn expand<'a>(
                 ty,
                 line,
             } => {
-                let lambda = reference_lambda(function, false, ty, *line)?;
+                let lambda = reference_lambda(function, false, None, ty, *line)?;
                 // kotlinc names the parameters of a reference `p0`, `p1`, ...
                 for (index, id) in lambda.parameters.iter().enumerate() {
                     code.names.insert(*id, format!("p{index}"));
