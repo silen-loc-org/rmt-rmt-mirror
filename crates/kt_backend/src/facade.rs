@@ -1332,9 +1332,12 @@ pub fn lower_function<'a>(
                 0
             }
             + any_override
-            // An override of a function type's `invoke` is an operator with a used result.
+            // An override of a function type's `invoke` is an operator with a used result; a declared
+            // operator is an operator.
             + if fields.boxed_return {
                 OPERATOR_FUNCTION + RETURN_VALUE_STATUS
+            } else if symbol.flags.operator {
+                OPERATOR_FUNCTION
             } else {
                 0
             },

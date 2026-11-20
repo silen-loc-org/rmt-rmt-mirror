@@ -1861,8 +1861,12 @@ fn get_property<'a>(
             )
         };
         let interface = owner_is_interface(facades, &named);
+        // A private getter is called with `invokespecial`, as kotlinc calls private members.
+        let private = symbol.visibility == kt_front::symbols::Visibility::Private;
         code.insn(Insn::Method(
-            if interface {
+            if private {
+                op::INVOKESPECIAL
+            } else if interface {
                 op::INVOKEINTERFACE
             } else {
                 op::INVOKEVIRTUAL
@@ -1870,7 +1874,7 @@ fn get_property<'a>(
             owner,
             name,
             format!("(){descriptor}"),
-            interface,
+            interface && !private,
         ));
     }
     Ok(descriptor)
@@ -2258,7 +2262,7 @@ fn call_member<'a>(
     };
     // A `super` call is not virtual; any other call goes to the receiver's static class, as kotlinc
     // names it even for a member inherited from a superclass.
-    let (opcode, owner) = match receiver {
+    let (mut opcode, mut owner) = match receiver {
         Expr::Super {
             ty: Type::Class { id, .. },
             ..
@@ -2271,6 +2275,26 @@ fn call_member<'a>(
             None => (op::INVOKEVIRTUAL, owner.to_owned()),
         },
     };
+    // A private member is called directly, with `invokespecial`, from its own class (as kotlinc
+    // calls it). From another class it needs a synthetic accessor, which is not lowered yet.
+    if function.visibility == kt_front::symbols::Visibility::Private
+        && let Owner::Class(declaring) = &function.owner
+    {
+        if code.this_class.as_deref() != Some(declaring.internal_name().as_str()) {
+            return Err(format!(
+                "{}: a private member called from another class is not lowered yet",
+                function.name
+            ));
+        }
+        if mask != 0 {
+            return Err(format!(
+                "{}: a private member with default arguments is not lowered yet",
+                function.name
+            ));
+        }
+        opcode = op::INVOKESPECIAL;
+        owner = declaring.internal_name();
+    }
     if mask != 0 {
         if opcode == op::INVOKESPECIAL {
             return Err(format!(

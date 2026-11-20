@@ -60,7 +60,10 @@ pub fn class<'a>(
     if delegated
         && (symbol.is_value
             || symbol.visibility == Visibility::Local
-            || !matches!(symbol.kind, ClassKind::Class | ClassKind::Object))
+            || !matches!(
+                symbol.kind,
+                ClassKind::Class | ClassKind::Object | ClassKind::Companion
+            ))
     {
         return Err(format!(
             "class {name}: delegated properties are lowered only in classes and objects yet"
@@ -1044,6 +1047,72 @@ fn getter_method<'a>(
 
 /// `public final T getName() { return this.name$delegate.getValue(); }`: the delegate is kept in a
 /// temporary while its `getValue` is called, and the result is cast to the property's type.
+/// The value of a delegate on the stack, which a getter returns: the delegate is kept in a temporary
+/// while its `getValue` is called, the result is cast to the property's type, and the return is on
+/// the line of the property.
+fn delegate_value(code: &mut Code<'_>, line: u32, descriptor: &str) {
+    let slot = code.temporary(LAZY);
+    code.store(LAZY, slot);
+    code.load(LAZY, slot);
+    code.insn(Insn::Method(
+        op::INVOKEINTERFACE,
+        "kotlin/Lazy".to_owned(),
+        "getValue".to_owned(),
+        format!("(){OBJECT_DESCRIPTOR}"),
+        true,
+    ));
+    if let Some(internal) = descriptor
+        .strip_prefix('L')
+        .and_then(|rest| rest.strip_suffix(';'))
+        .filter(|internal| *internal != "java/lang/Object")
+    {
+        code.insn(Insn::Type(op::CHECKCAST, internal.to_owned()));
+    }
+    code.line_again(line);
+    code.return_value(descriptor);
+}
+
+/// `private T getName()` of a companion's private delegated property: the delegate is read from the
+/// outer class's `access$getName$delegate$cp` accessor, which the outer class holds.
+fn companion_delegated_getter(
+    companion: &str,
+    outer: &str,
+    line: u32,
+    property: &kt_front::symbols::PropertySymbol<'_>,
+    getter: &str,
+    descriptor: &str,
+) -> MethodNode {
+    let mut code = Code::default();
+    let start = code.new_label();
+    code.mark(start);
+    code.this_local(companion, start);
+    code.line(line);
+    code.insn(Insn::Method(
+        op::INVOKESTATIC,
+        outer.to_owned(),
+        format!("access$get{}$delegate$cp", capitalize_name(&property.name)),
+        format!("(){LAZY}"),
+        false,
+    ));
+    delegate_value(&mut code, line, descriptor);
+    let end = code.new_label();
+    code.mark(end);
+    MethodNode {
+        access: op::ACC_PRIVATE | op::ACC_FINAL,
+        name: getter.to_owned(),
+        descriptor: format!("(){descriptor}"),
+        signature: None,
+        exceptions: Vec::new(),
+        visible_annotations: Vec::new(),
+        // A private getter has no `NotNull` annotation, as kotlinc leaves it out.
+        invisible_annotations: Vec::new(),
+        visible_parameter_annotations: Vec::new(),
+        invisible_parameter_annotations: Vec::new(),
+        code: Some(code.finish(end)),
+    }
+}
+
+/// The getter of a delegated property of a class: it reads the delegate field.
 fn delegated_getter<'a>(
     class: &str,
     line: u32,
@@ -1069,25 +1138,7 @@ fn delegated_getter<'a>(
         format!("{}$delegate", property.name),
         LAZY.to_owned(),
     ));
-    let slot = code.temporary(LAZY);
-    code.store(LAZY, slot);
-    code.load(LAZY, slot);
-    code.insn(Insn::Method(
-        op::INVOKEINTERFACE,
-        "kotlin/Lazy".to_owned(),
-        "getValue".to_owned(),
-        format!("(){OBJECT_DESCRIPTOR}"),
-        true,
-    ));
-    if let Some(internal) = descriptor
-        .strip_prefix('L')
-        .and_then(|rest| rest.strip_suffix(';'))
-        .filter(|internal| *internal != "java/lang/Object")
-    {
-        code.insn(Insn::Type(op::CHECKCAST, internal.to_owned()));
-    }
-    code.line_again(line);
-    code.return_value(descriptor);
+    delegate_value(&mut code, line, descriptor);
     let end = code.new_label();
     code.mark(end);
     Ok(MethodNode {
@@ -1893,6 +1944,7 @@ fn companion_statics<'a>(
     let mut statics = Vec::new();
     let mut accessors = Vec::new();
     let mut code = Code::default();
+    code.owner = name.clone();
     let start = code.new_label();
     code.mark(start);
     code.insn(Insn::Type(op::NEW, companion_name.clone()));
@@ -1917,6 +1969,69 @@ fn companion_statics<'a>(
             return Err(format!(
                 "companion {companion_name}: only read-only properties with an initializer are lowered yet"
             ));
+        }
+        if let Some(delegate) = &initialized.delegate {
+            delegate_descriptor(&property.name, delegate)?;
+            let field = format!("{}$delegate", property.name);
+            let argument = match generic_property_signature(&property.ty, &[])? {
+                Some(signature) => signature,
+                None => code::descriptor(&property.ty)?,
+            };
+            statics.push(FieldNode {
+                access: op::ACC_PRIVATE | op::ACC_STATIC | op::ACC_FINAL,
+                name: field.clone(),
+                descriptor: LAZY.to_owned(),
+                signature: Some(format!("Lkotlin/Lazy<{argument}>;")),
+                constant: None::<Constant>,
+                visible_annotations: Vec::new(),
+                invisible_annotations: vec![annotation(NOT_NULL)],
+            });
+            let mut accessor = Code::default();
+            let accessor_start = accessor.new_label();
+            accessor.mark(accessor_start);
+            accessor.line(outer.start_line);
+            accessor.insn(Insn::Field(
+                op::GETSTATIC,
+                name.clone(),
+                field.clone(),
+                LAZY.to_owned(),
+            ));
+            accessor.return_value(LAZY);
+            let accessor_end = accessor.new_label();
+            accessor.mark(accessor_end);
+            accessors.push(method(
+                op::ACC_PUBLIC | op::ACC_FINAL | op::ACC_STATIC | op::ACC_SYNTHETIC,
+                &format!("access$get{}$delegate$cp", capitalize_name(&property.name)),
+                format!("(){LAZY}"),
+                accessor,
+                accessor_end,
+                Vec::new(),
+                Vec::new(),
+            ));
+            // The delegate is made by a lambda of the outer class, in its static initializer.
+            code.line(initialized.line);
+            code.set_names(&initialized.locals);
+            code.lambda_count = 0;
+            let function = std::mem::replace(
+                &mut code.function_name,
+                format!("{}_delegate", property.name),
+            );
+            let pushed = code::expression(&mut code, facades, delegate);
+            code.function_name = function;
+            let pushed = pushed?;
+            if pushed != LAZY {
+                return Err(format!(
+                    "{}: the delegate does not have the type of the delegate field",
+                    property.name
+                ));
+            }
+            code.insn(Insn::Field(
+                op::PUTSTATIC,
+                name.clone(),
+                field,
+                LAZY.to_owned(),
+            ));
+            continue;
         }
         let Some(initializer) = &initialized.initializer else {
             return Err(format!(
@@ -1972,6 +2087,8 @@ fn companion_statics<'a>(
     code.op(op::RETURN);
     let end = code.new_label();
     code.mark(end);
+    let mut ordered = std::mem::take(&mut code.lambdas);
+    ordered.extend(accessors);
     let initializer = method(
         op::ACC_STATIC,
         "<clinit>",
@@ -1981,7 +2098,7 @@ fn companion_statics<'a>(
         Vec::new(),
         Vec::new(),
     );
-    Ok((statics, accessors, initializer))
+    Ok((statics, ordered, initializer))
 }
 
 fn companion_simple_name<'a>(symbol: &kt_front::symbols::ClassSymbol<'a>) -> Option<String> {
@@ -2153,11 +2270,18 @@ fn companion_class<'a>(
                 .is_none_or(|declaration| declaration.getter.is_none())
             && !matches!(&property.ty, Type::Param { .. })
     });
+    // The properties of a companion may also be private delegated ones, whose delegates are in the
+    // outer class.
+    let delegated = !symbol.properties.is_empty()
+        && symbol
+            .properties
+            .iter()
+            .all(|property| delegate_of(checked, &property.name).is_some());
     if symbol.visibility != Visibility::Public
         || symbol.modality != Modality::Final
         || !symbol.type_params.is_empty()
         || !symbol.nested.is_empty()
-        || !(symbol.properties.is_empty() || value_properties)
+        || !(symbol.properties.is_empty() || value_properties || delegated)
         || !only_any
     {
         return Err(format!(
@@ -2207,6 +2331,44 @@ fn companion_class<'a>(
     methods.extend(lambdas);
     let mut property_signatures = Vec::new();
     for property in &symbol.properties {
+        if let Some(delegate) = delegate_of(checked, &property.name) {
+            if property.visibility != Visibility::Private {
+                return Err(format!(
+                    "companion {name}: public delegated properties are not lowered yet"
+                ));
+            }
+            delegate_descriptor(&property.name, delegate)?;
+            let getter = crate::mangle::getter_name(&property.name, &property.ty);
+            let descriptor = code::descriptor(&property.ty)?;
+            let line = property
+                .declaration
+                .map_or(checked.line, |declaration| declaration.line);
+            methods.push(companion_delegated_getter(
+                &name,
+                &outer,
+                line,
+                property,
+                &getter,
+                &descriptor,
+            ));
+            property_signatures.push(PropertySignature {
+                declared: line,
+                has_field: true,
+                field_name: Some(format!("{}$delegate", property.name)),
+                arguments: Vec::new(),
+                type_parameter: None,
+                field_descriptor: Some(LAZY.to_owned()),
+                getter_flags: 0x40 | (visibility_bits(property.visibility) << 1),
+                // A private property that is delegated (`isDelegated`).
+                flags: 514 | (1 << 15),
+                name: property.name.clone(),
+                class_name: code::metadata_class(&property.ty)?,
+                nullable: false,
+                getter_name: getter,
+                getter_descriptor: format!("(){descriptor}"),
+            });
+            continue;
+        }
         let getter = crate::mangle::getter_name(&property.name, &property.ty);
         let descriptor = code::descriptor(&property.ty)?;
         let line = checked
