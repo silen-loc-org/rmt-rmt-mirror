@@ -551,7 +551,14 @@ fn reference_value_of<'a>(
     } else {
         None
     };
-    let source = enum_value.then(|| (facades.file_name(code.file), facades.line_count(code.file)));
+    // A copy is in the source file of the inline function that holds the reference.
+    let source_file = if copy { code.callee_file } else { code.file };
+    let source = enum_value.then(|| {
+        (
+            facades.file_name(source_file),
+            facades.line_count(source_file),
+        )
+    });
     // A reference whose type is still a type parameter of the function (a copy in an inline body that
     // has no call type) is reified by the function, as the reference class is.
     let reifies = enum_value && (!copy || matches!(result_type, Type::Param { .. }));

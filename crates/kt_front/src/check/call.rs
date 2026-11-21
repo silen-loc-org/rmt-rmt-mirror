@@ -407,8 +407,25 @@ impl<'s, 'a> Checker<'s, 'a> {
                     if let Some(class) = self.scopes[index].classes.get(name).cloned()
                         && let Some(symbol) = self.session.class(&class)?
                     {
+                        // The class's own type parameters, which the call infers (`BD<I, O>`).
+                        let class_type = Type::class(
+                            class.clone(),
+                            symbol
+                                .type_params
+                                .iter()
+                                .map(|p| {
+                                    TypeArg::Type(
+                                        Variance::Invariant,
+                                        Type::Param {
+                                            id: *p,
+                                            nullable: false,
+                                        },
+                                    )
+                                })
+                                .collect(),
+                        );
                         level.extend(symbol.constructors.iter().map(|c| Candidate {
-                            constructor_class: Some(Type::simple(class.clone())),
+                            constructor_class: Some(class_type.clone()),
                             ..plain(Rc::clone(c))
                         }));
                     }
@@ -1075,6 +1092,7 @@ impl<'s, 'a> Checker<'s, 'a> {
         class_type: &Type,
         arguments: &'a [ast::Argument],
         trailing: Option<&'a ast::Lambda>,
+        call_expected: Option<&Type>,
         line: u32,
     ) -> Result<Expr<'a>, String> {
         let args = self.pre_arguments(arguments, trailing)?;
@@ -1113,8 +1131,13 @@ impl<'s, 'a> Checker<'s, 'a> {
                 sam: None,
                 invoke: false,
             };
-            let expected = (!class_type.args().is_empty()).then_some(class_type);
-            if let Some(found) = self.applicable(candidate, &args, &[], expected)? {
+            // A class without type arguments takes its type from the expected type of the call.
+            let expected = if class_type.args().is_empty() {
+                call_expected.cloned()
+            } else {
+                Some(class_type.clone())
+            };
+            if let Some(found) = self.applicable(candidate, &args, &[], expected.as_ref())? {
                 applicable.push(found);
             }
         }
@@ -1129,8 +1152,12 @@ impl<'s, 'a> Checker<'s, 'a> {
             return Ok(Checker::error_expr(line));
         }
         let chosen = self.most_specific(applicable)?;
-        let expected = (!class_type.args().is_empty()).then_some(class_type);
-        self.complete(chosen, args, expected, line, "<init>")
+        let expected = if class_type.args().is_empty() {
+            call_expected.cloned()
+        } else {
+            Some(class_type.clone())
+        };
+        self.complete(chosen, args, expected.as_ref(), line, "<init>")
     }
 
     /// Calls `invoke` on a value: `value(args)`.
@@ -1604,6 +1631,24 @@ impl<'s, 'a> Checker<'s, 'a> {
         // Callable references before lambdas: a reference's signature can fix a lambda's
         // parameter types (FIR analyzes postponed arguments once their inputs are ready).
         let mut pending: Vec<(usize, Type)> = Vec::new();
+        // A class-typed expected type (`BD<String, T>` for `BD(::enumValueOf)`) constrains the call's
+        // variables before a callable reference is resolved, which needs them.
+        if let Some(expected) = expected
+            && !matches!(expected, Type::Error)
+            && function_type_parts(expected).is_none()
+            && !expected.is_class(&kotlin("Unit"))
+            && args
+                .iter()
+                .any(|arg| matches!(arg.value, PreValue::Deferred(_)))
+            && inference.mentions_unfixed(&return_type)
+        {
+            inference.add_subtype(&return_type, expected)?;
+            let mut variables = Vec::new();
+            inference.variables_in(&return_type, &mut variables);
+            for variable in variables {
+                inference.fix_if_constrained(variable)?;
+            }
+        }
         for pass in 0..2 {
             for (param, mapped) in params.iter().zip(&mapping) {
                 let indices: Vec<usize> = match mapped {

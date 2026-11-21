@@ -24,6 +24,7 @@ pub struct Frame<'a> {
     pub(crate) callee: String,
     pub(crate) callee_descriptor: String,
     pub(crate) callee_owner: String,
+    pub(crate) callee_file: usize,
     pub(crate) call_line: u32,
     pub(crate) inline_this: Option<(u16, String)>,
     pub(crate) line_map: Option<(u32, u32)>,
@@ -87,6 +88,8 @@ pub struct Code<'a> {
     /// The class that declares the inline function being expanded, or the caller's class for a top-level
     /// function.
     pub callee_owner: String,
+    /// The source file of the inline function being expanded.
+    pub callee_file: usize,
     /// How many expansions the code has made, which tells whether an expansion has a nested one.
     pub expansions: usize,
     /// The slot and descriptor of the receiver that the inline function's `this` reads, when it is a

@@ -1253,6 +1253,7 @@ impl<'s, 'a> Checker<'s, 'a> {
                                 &ty,
                                 arguments,
                                 trailing,
+                                None,
                                 line,
                             );
                         }
@@ -1340,7 +1341,14 @@ impl<'s, 'a> Checker<'s, 'a> {
                 );
             }
             let constructors = symbol.constructors.clone();
-            return self.resolve_constructor_call(&constructors, &ty, arguments, trailing, line);
+            return self.resolve_constructor_call(
+                &constructors,
+                &ty,
+                arguments,
+                trailing,
+                expected,
+                line,
+            );
         }
         let statics = lookup::static_functions(self.session, class, name)?;
         if !statics.is_empty() {

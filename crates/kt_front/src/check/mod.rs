@@ -929,6 +929,7 @@ impl<'s, 'a> Checker<'s, 'a> {
             ty,
             arguments,
             None,
+            None,
             line,
         )?))
     }
@@ -999,6 +1000,7 @@ impl<'s, 'a> Checker<'s, 'a> {
                     &constructors,
                     &target,
                     &call.arguments,
+                    None,
                     None,
                     call.line,
                 )?);

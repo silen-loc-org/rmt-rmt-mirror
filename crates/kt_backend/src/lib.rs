@@ -510,7 +510,10 @@ fn push_synthetic(
     nested: &[kt_asm::tree::InnerClassNode],
 ) {
     for mut class in shared.take_synthetic() {
-        class.source_file = Some(source_file.to_owned());
+        // A copy of a function in another file keeps that file as its source.
+        class
+            .source_file
+            .get_or_insert_with(|| source_file.to_owned());
         referenced_nested(&mut class, nested, &shared.synthetic_entries(), Scan::All);
         outputs.push(Output {
             path: format!("{}.class", class.name),

@@ -78,15 +78,24 @@ pub fn expand<'a>(
             }
         }
     }
-    // A member of a class other than the file's facade is a source of its own in the source map.
-    let source = match &callee.owner {
-        kt_front::symbols::Owner::Class(declaring)
-            if declaring.internal_name() != facades.facade_of(code.file) =>
-        {
-            let name = facades.file_name(code.file);
-            facades.source_id(code.file, &name, &declaring.internal_name())
-        }
-        _ => 1,
+    let callee_owner = match &callee.owner {
+        kt_front::symbols::Owner::Class(declaring) => declaring.internal_name(),
+        _ => match &callee.origin {
+            kt_front::symbols::Origin::Source { file } => facades.facade_of(*file).to_owned(),
+            _ => code.owner.clone(),
+        },
+    };
+    let callee_file = match &callee.origin {
+        kt_front::symbols::Origin::Source { file } => *file,
+        _ => code.file,
+    };
+    // A callee of another facade (a member of a class, or a top-level function of another file) is a source
+    // of its own in the source map, as kotlinc has it.
+    let source = if callee_owner != facades.facade_of(code.file) {
+        let name = facades.file_name(callee_file);
+        facades.source_id(code.file, &name, &callee_owner)
+    } else {
+        1
     };
     // The source map records the call that the outermost expansion is made at.
     let range_call_line = code
@@ -118,10 +127,6 @@ pub fn expand<'a>(
         code.name_local(name, descriptor, *slot, marker_start);
     }
     let callee_descriptor = code::function_descriptor(callee)?;
-    let callee_owner = match &callee.owner {
-        kt_front::symbols::Owner::Class(declaring) => declaring.internal_name(),
-        _ => code.owner.clone(),
-    };
     code.expansions += 1;
     code.frames.push(crate::code::Frame {
         slots: std::mem::take(&mut code.slots),
@@ -130,6 +135,7 @@ pub fn expand<'a>(
         callee: std::mem::replace(&mut code.callee, body.name.clone()),
         callee_descriptor: std::mem::replace(&mut code.callee_descriptor, callee_descriptor),
         callee_owner: std::mem::replace(&mut code.callee_owner, callee_owner),
+        callee_file: std::mem::replace(&mut code.callee_file, callee_file),
         call_line,
         inline_this: std::mem::replace(
             &mut code.inline_this,
@@ -169,6 +175,7 @@ pub fn expand<'a>(
     code.callee = frame.callee;
     code.callee_descriptor = frame.callee_descriptor;
     code.callee_owner = frame.callee_owner;
+    code.callee_file = frame.callee_file;
     code.inline_this = frame.inline_this;
     code.line_map = frame.line_map;
     code.params = frame.params;
