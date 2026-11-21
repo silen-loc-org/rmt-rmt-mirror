@@ -181,9 +181,18 @@ fn reference_value_of<'a>(
     };
     let interface = format!("kotlin/jvm/functions/Function{}", params.len());
     let outer = code.owner.clone();
+    // A reference that initializes a local is typed `kotlin/reflect/KFunction` there, as kotlinc
+    // types it, and is not cast to its function interface.
+    let reflect = code.reference_local.is_some();
     let method_name = code.function_name.clone();
-    let number = facades.next_reference(&outer, &method_name);
-    let name = format!("{outer}${method_name}${number}");
+    // A reference that initializes a local is named after the local, and numbered among the
+    // references of that name.
+    let name_part = match code.reference_local.take() {
+        Some(local) => format!("{method_name}${local}"),
+        None => method_name.clone(),
+    };
+    let number = facades.next_reference(&outer, &name_part);
+    let name = format!("{outer}${name_part}${number}");
     let class = reference_class(&ReferenceClass {
         constructor,
         bound: bound.is_some(),
@@ -251,6 +260,13 @@ fn reference_value_of<'a>(
                 false,
             ));
         }
+    }
+    if reflect {
+        code.insn(Insn::Type(
+            op::CHECKCAST,
+            "kotlin/reflect/KFunction".to_owned(),
+        ));
+        return Ok("Lkotlin/reflect/KFunction;".to_owned());
     }
     code.insn(Insn::Type(op::CHECKCAST, interface.clone()));
     Ok(format!("L{interface};"))

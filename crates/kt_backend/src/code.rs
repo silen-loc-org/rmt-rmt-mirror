@@ -88,6 +88,9 @@ pub struct Code<'a> {
     /// The lambda methods of the body, in the order they were made, and how many lambdas so far.
     pub lambdas: Vec<kt_asm::tree::MethodNode>,
     pub lambda_count: u32,
+    /// The source name of the local that the callable reference being lowered initializes, which
+    /// names the reference's class (`Owner$f$b$1` for `val b = f::bar` in `f`).
+    pub reference_local: Option<String>,
     /// Whether the code is the body of a lambda, whose lambdas are named after it (`main$lambda$0$0`).
     pub is_lambda: bool,
     /// The first slot that is free: locals and temporaries are allocated from it, and a scope frees
@@ -5562,6 +5565,11 @@ fn statement_after<'a>(
             } else {
                 code.line(value.line());
             }
+            let reference_local = match value {
+                Expr::CallableReference { .. } => code.names.get(id).cloned(),
+                _ => None,
+            };
+            code.reference_local = reference_local;
             // A `try` takes its temporary after the local's slot, as kotlinc allocates it. So does an
             // inline call, whose body's locals come after the local.
             let reserved = match value {
@@ -5598,6 +5606,7 @@ fn statement_after<'a>(
             }
             // A local of a supertype of the value's class is checked to that type, and has it.
             let descriptor = match code.types.get(id).cloned() {
+                _ if matches!(value, Expr::CallableReference { .. }) => pushed,
                 Some(declared)
                     if pushed.starts_with('L') && descriptor(&declared)?.starts_with('L') =>
                 {
