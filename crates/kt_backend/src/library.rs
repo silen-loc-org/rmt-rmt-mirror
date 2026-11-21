@@ -17,7 +17,7 @@ use kt_front::fir::{Argument, CallableTarget, Expr, Lambda, LocalId, Statement};
 use kt_front::symbols::{FunctionSymbol, Owner};
 use kt_front::types::Type;
 
-use crate::code::{self, Code, checkcast_parameter, expression, statement};
+use crate::code::{self, Code, block_statements, checkcast_parameter, expression};
 use crate::lambda;
 use crate::module::{LineRun, Module};
 
@@ -1765,9 +1765,7 @@ fn lambda_body_value<'a>(
                     "a lambda that returns a value needs a value as its last statement".to_owned(),
                 );
             };
-            for statement_ in rest {
-                statement(code, facades, statement_)?;
-            }
+            block_statements(code, facades, rest)?;
             code.line(value.line());
             expression(code, facades, value)
         }

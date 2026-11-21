@@ -13,7 +13,7 @@ use kt_front::fir::{Argument, Expr, Lambda, Statement};
 use kt_front::symbols::FunctionSymbol;
 use kt_front::types::Type;
 
-use crate::code::{self, Code, expression, statement};
+use crate::code::{self, Code, block_statements, expression};
 use crate::module::Module;
 
 /// Expands a call of an inline function. Only lambda literals are passed for its parameters, and
@@ -115,9 +115,7 @@ fn inline_body<'a>(
     };
     let unit = matches!(&body.return_type, kt_front::types::Type::Class { id, .. } if id.internal_name() == "kotlin/Unit");
     if unit {
-        for statement_ in statements {
-            statement(code, facades, statement_)?;
-        }
+        block_statements(code, facades, statements)?;
         return Ok("V".to_owned());
     }
     let Some((Statement::Expr(value), rest)) = statements.split_last() else {
@@ -126,9 +124,7 @@ fn inline_body<'a>(
                 .to_owned(),
         );
     };
-    for statement_ in rest {
-        statement(code, facades, statement_)?;
-    }
+    block_statements(code, facades, rest)?;
     code.line(value.line());
     let descriptor = expression(code, facades, value)?;
     Ok(descriptor)
@@ -215,9 +211,7 @@ fn lower_discarded<'a>(
 ) -> Result<(), String> {
     match body {
         Expr::Block { statements, .. } => {
-            for statement_ in statements {
-                statement(code, facades, statement_)?;
-            }
+            block_statements(code, facades, statements)?;
             Ok(())
         }
         other => {

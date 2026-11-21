@@ -55,6 +55,9 @@ pub struct Code<'a> {
     insns: Vec<Insn>,
     label_count: usize,
     lines: Vec<(usize, u32)>,
+    /// Whether the previous statement of the block is an expression of type `Unit`: kotlinc then
+    /// numbers the next statement even when it is on the line of that one.
+    after_unit: bool,
     /// The JVM slot and descriptor of each local of the body.
     pub(crate) slots: HashMap<LocalId, (u16, String)>,
     /// The source name of each local of the body, for the `LocalVariableTable`.
@@ -197,6 +200,13 @@ impl<'a> Code<'a> {
         if self.lines.last().is_none_or(|&(_, last)| last != line) {
             self.lines.push((label, line));
         }
+    }
+
+    /// A line entry for a statement that follows a `Unit` statement, even on the same line.
+    fn statement_line(&mut self, line: u32) {
+        let label = self.here();
+        let mapped = self.map_line(line);
+        self.lines.push((label, mapped));
     }
 
     pub fn op(&mut self, opcode: i32) {
@@ -1427,9 +1437,7 @@ fn expression_value<'a>(
             let Some((Statement::Expr(value), rest)) = statements.split_last() else {
                 return Err("a block without a value is not lowered yet".to_owned());
             };
-            for statement in rest {
-                self::statement(code, facades, statement)?;
-            }
+            block_statements(code, facades, rest)?;
             code.line(value.line());
             expression(code, facades, value)
         }
@@ -2354,6 +2362,12 @@ fn set_property<'a>(
     {
         return set_source_property(code, facades, symbol, owner, dispatch, value);
     }
+    if let kt_front::fir::PropertyTarget::Property(symbol) = property
+        && matches!(symbol.origin, Origin::Source { .. })
+        && let Owner::Package { .. } = &symbol.owner
+    {
+        return set_package_property(code, facades, symbol, dispatch, value);
+    }
     let kt_front::fir::PropertyTarget::JavaAccessor {
         setter: Some(setter),
         ..
@@ -2436,6 +2450,53 @@ fn set_source_property<'a>(
         format!("({descriptor})V"),
         false,
     ));
+    Ok(())
+}
+
+/// An assignment to a `var` of a source file: the field is stored in the file that declares it, and
+/// the setter is called from any other file.
+fn set_package_property<'a>(
+    code: &mut Code<'a>,
+    facades: &Module<'a>,
+    symbol: &kt_front::symbols::PropertySymbol<'a>,
+    dispatch: Option<&Expr<'a>>,
+    value: &Expr<'a>,
+) -> Result<(), String> {
+    if dispatch.is_some() {
+        return Err(format!(
+            "property {} with a receiver is not lowered yet",
+            symbol.name
+        ));
+    }
+    let Origin::Source { file } = symbol.origin else {
+        return Err(format!(
+            "assigning property {} of a library is not lowered yet",
+            symbol.name
+        ));
+    };
+    let facade = facades
+        .get(file)
+        .ok_or_else(|| format!("{}: the file of the property is unknown", symbol.name))?
+        .clone();
+    let descriptor = descriptor(&symbol.ty)?;
+    let pushed = expression(code, facades, value)?;
+    checkcast_parameter(code, value, &pushed, &symbol.ty)?;
+    if file == code.file {
+        code.insn(Insn::Field(
+            op::PUTSTATIC,
+            facade,
+            symbol.name.clone(),
+            descriptor,
+        ));
+    } else {
+        code.insn(Insn::Method(
+            op::INVOKESTATIC,
+            facade,
+            setter_name(&symbol.name),
+            format!("({descriptor})V"),
+            false,
+        ));
+    }
     Ok(())
 }
 
@@ -4172,9 +4233,7 @@ fn finally_copy<'a>(
 ) -> Result<(), String> {
     match finally {
         Expr::Block { statements, .. } => {
-            for statement in statements {
-                self::statement(code, facades, statement)?;
-            }
+            block_statements(code, facades, statements)?;
             Ok(())
         }
         other => {
@@ -4907,9 +4966,7 @@ fn branch<'a>(code: &mut Code<'a>, facades: &Module<'a>, expr: &Expr<'a>) -> Res
     match expr {
         Expr::Block { statements, .. } => {
             let scope = code.open_scope();
-            for statement_ in statements {
-                statement(code, facades, statement_)?;
-            }
+            block_statements(code, facades, statements)?;
             let end = code.here();
             code.close_scope(scope, end);
             Ok(())
@@ -5386,10 +5443,39 @@ fn wide_compare(descriptor: &str, greater: bool) -> Option<i32> {
 }
 
 /// A statement of a block. Each one starts a line; temporaries of a statement are freed after it.
+/// The statements of one block, in order: each one sees whether the statement before it in the same
+/// block is a `Unit` expression.
+pub fn block_statements<'a, 'b>(
+    code: &mut Code<'a>,
+    facades: &Module<'a>,
+    list: impl IntoIterator<Item = &'b Statement<'a>>,
+) -> Result<(), String>
+where
+    'a: 'b,
+{
+    code.after_unit = false;
+    for statement_ in list {
+        self::statement(code, facades, statement_)?;
+    }
+    Ok(())
+}
+
 pub fn statement<'a>(
     code: &mut Code<'a>,
     facades: &Module<'a>,
     statement: &Statement<'a>,
+) -> Result<(), String> {
+    let after_unit = std::mem::take(&mut code.after_unit);
+    let result = statement_after(code, facades, statement, after_unit);
+    code.after_unit = matches!(statement, Statement::Expr(expr) if is_unit(&expr.ty()));
+    result
+}
+
+fn statement_after<'a>(
+    code: &mut Code<'a>,
+    facades: &Module<'a>,
+    statement: &Statement<'a>,
+    after_unit: bool,
 ) -> Result<(), String> {
     match statement {
         Statement::Expr(Expr::If {
@@ -5403,9 +5489,7 @@ pub fn statement<'a>(
             if_statement(code, facades, condition, then, otherwise.as_deref())
         }
         Statement::Expr(Expr::Block { statements, .. }) => {
-            for inner in statements {
-                self::statement(code, facades, inner)?;
-            }
+            block_statements(code, facades, statements)?;
             Ok(())
         }
         Statement::Expr(Expr::Try {
@@ -5431,7 +5515,11 @@ pub fn statement<'a>(
         Statement::Function { .. } => Ok(()),
         Statement::Expr(expr) => {
             if !is_empty_vararg_call(expr) {
-                code.line(expr.line());
+                if after_unit {
+                    code.statement_line(expr.line());
+                } else {
+                    code.line(expr.line());
+                }
             }
             let saved = code.save_slots();
             let pushed = expression(code, facades, expr)?;
@@ -5448,7 +5536,11 @@ pub fn statement<'a>(
             id,
             value: Some(value),
         } => {
-            code.line(value.line());
+            if after_unit {
+                code.statement_line(value.line());
+            } else {
+                code.line(value.line());
+            }
             // A `try` takes its temporary after the local's slot, as kotlinc allocates it. So does an
             // inline call, whose body's locals come after the local.
             let reserved = match value {

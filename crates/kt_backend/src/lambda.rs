@@ -12,7 +12,8 @@ use kt_front::symbols::{FunctionSymbol, Owner};
 use kt_front::types::{Type, TypeArg};
 
 use crate::code::{
-    self, Code, expression, load_current_this, load_local, load_receiver, receiver_capture_name,
+    self, Code, block_statements, expression, load_current_this, load_local, load_receiver,
+    receiver_capture_name,
 };
 
 const OBJECT: &str = "Ljava/lang/Object;";
@@ -234,9 +235,7 @@ fn lower_body<'a>(
             end_line,
             ..
         } if return_descriptor == UNIT => {
-            for statement in statements {
-                code::statement(code, facades, statement)?;
-            }
+            block_statements(code, facades, statements)?;
             code.line_forced(*end_line);
             code.insn(Insn::Field(
                 op::GETSTATIC,
@@ -265,9 +264,7 @@ fn lower_body<'a>(
                     "a lambda that returns a value needs a value as its last statement".to_owned(),
                 );
             };
-            for statement in rest {
-                code::statement(code, facades, statement)?;
-            }
+            block_statements(code, facades, rest)?;
             code.line(value.line());
             let pushed = expression(code, facades, value)?;
             // A value that is `Nothing` (a labeled return, a throw) has returned already.
