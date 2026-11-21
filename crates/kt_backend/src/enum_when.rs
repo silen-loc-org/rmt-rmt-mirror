@@ -1,0 +1,363 @@
+//! `when` over an enum, as kotlinc compiles it: each entry that a `when` names is numbered in a
+//! synthetic `int[]` (`$EnumSwitchMapping$N` of `<Owner>$WhenMappings`), which `<clinit>` fills with
+//! the number of each entry's ordinal, one guarded by `NoSuchFieldError`; the `when` switches on the
+//! mapped ordinal of its subject.
+
+use kt_asm::opcodes as op;
+use kt_asm::tree::{ClassNode, FieldNode, Insn, MethodNode, TryCatchNode};
+use kt_front::fir::{EqualityOperator, Expr, LocalId, WhenBranch};
+
+use crate::code::{self, Code};
+use crate::module::Module;
+
+/// The mappings of one owner class (a file facade): its enum classes, each with its entries in the
+/// order the `when`s name them.
+#[derive(Clone, Default)]
+pub struct OwnerMappings {
+    pub owner: String,
+    pub enums: Vec<(String, Vec<String>)>,
+}
+
+/// The mapping class of an owner: `<Owner>$WhenMappings`.
+pub fn mapping_class_name(owner: &str) -> String {
+    format!("{owner}$WhenMappings")
+}
+
+/// The number of an entry of an enum class in the owner's mappings, and the field that holds its
+/// array. Numbers are assigned in the order the entries are first named.
+pub fn switch_value(
+    mappings: &mut Vec<OwnerMappings>,
+    owner: &str,
+    enum_class: &str,
+    entry: &str,
+) -> (String, i32) {
+    let position = match mappings.iter().position(|m| m.owner == owner) {
+        Some(index) => index,
+        None => {
+            mappings.push(OwnerMappings {
+                owner: owner.to_owned(),
+                enums: Vec::new(),
+            });
+            mappings.len() - 1
+        }
+    };
+    let owner_mappings = &mut mappings[position];
+    let enum_index = match owner_mappings
+        .enums
+        .iter()
+        .position(|(e, _)| e == enum_class)
+    {
+        Some(index) => index,
+        None => {
+            owner_mappings
+                .enums
+                .push((enum_class.to_owned(), Vec::new()));
+            owner_mappings.enums.len() - 1
+        }
+    };
+    let entries = &mut owner_mappings.enums[enum_index].1;
+    let value = match entries.iter().position(|e| e == entry) {
+        Some(index) => index,
+        None => {
+            entries.push(entry.to_owned());
+            entries.len() - 1
+        }
+    } as i32
+        + 1;
+    (format!("$EnumSwitchMapping${enum_index}"), value)
+}
+
+/// The mapping class of an owner, with one array per enum class and the `<clinit>` that fills them.
+pub fn mapping_class(owner: &OwnerMappings) -> ClassNode {
+    let class = mapping_class_name(&owner.owner);
+    let mut fields = Vec::new();
+    let mut code = Code::default();
+    let start = code.new_label();
+    code.mark(start);
+    for (index, (enum_class, entries)) in owner.enums.iter().enumerate() {
+        fields.push(FieldNode {
+            access: op::ACC_PUBLIC | op::ACC_STATIC | op::ACC_FINAL | op::ACC_SYNTHETIC,
+            name: format!("$EnumSwitchMapping${index}"),
+            descriptor: "[I".to_owned(),
+            signature: None,
+            constant: None,
+            visible_annotations: Vec::new(),
+            invisible_annotations: Vec::new(),
+        });
+        code.insn(Insn::Method(
+            op::INVOKESTATIC,
+            enum_class.clone(),
+            "values".to_owned(),
+            format!("()[L{enum_class};"),
+            false,
+        ));
+        code.op(op::ARRAYLENGTH);
+        code.insn(Insn::IntOp(op::NEWARRAY, 10));
+        let saved = code.save_slots();
+        let array = code.temporary("[I");
+        code.store("[I", array);
+        let exception = code.temporary("Ljava/lang/Throwable;");
+        for (number, entry) in entries.iter().enumerate() {
+            let after = code.new_label();
+            let guard = code.new_label();
+            code.mark(guard);
+            code.op(op::NOP);
+            code.load("[I", array);
+            code.insn(Insn::Field(
+                op::GETSTATIC,
+                enum_class.clone(),
+                entry.clone(),
+                format!("L{enum_class};"),
+            ));
+            code.insn(Insn::Method(
+                op::INVOKEVIRTUAL,
+                enum_class.clone(),
+                "ordinal".to_owned(),
+                "()I".to_owned(),
+                false,
+            ));
+            code.push_int(number as i32 + 1);
+            code.op(op::IASTORE);
+            let end_guard = code.new_label();
+            code.mark(end_guard);
+            code.insn(Insn::Jump(op::GOTO, after));
+            let handler = code.new_label();
+            code.mark(handler);
+            code.store("Ljava/lang/NoSuchFieldError;", exception);
+            code.mark(after);
+            code.handlers.push(TryCatchNode {
+                start: guard,
+                end: end_guard,
+                handler,
+                catch_type: Some("java/lang/NoSuchFieldError".to_owned()),
+            });
+        }
+        code.load("[I", array);
+        code.insn(Insn::Field(
+            op::PUTSTATIC,
+            class.clone(),
+            format!("$EnumSwitchMapping${index}"),
+            "[I".to_owned(),
+        ));
+        code.free_temporaries(saved);
+    }
+    code.op(op::RETURN);
+    let end = code.new_label();
+    code.mark(end);
+    let clinit = MethodNode {
+        access: op::ACC_STATIC,
+        name: "<clinit>".to_owned(),
+        descriptor: "()V".to_owned(),
+        signature: None,
+        exceptions: Vec::new(),
+        visible_annotations: Vec::new(),
+        invisible_annotations: Vec::new(),
+        visible_parameter_annotations: Vec::new(),
+        invisible_parameter_annotations: Vec::new(),
+        code: Some(code.finish(end)),
+    };
+    ClassNode {
+        version: crate::facade::JAVA_8_MAJOR_VERSION,
+        access: op::ACC_PUBLIC | op::ACC_FINAL | op::ACC_SUPER | op::ACC_SYNTHETIC,
+        name: class,
+        signature: None,
+        super_name: Some("java/lang/Object".to_owned()),
+        interfaces: Vec::new(),
+        source_file: None,
+        source_debug: None,
+        outer: None,
+        inner_classes: vec![mapping_entry(&owner.owner)],
+        visible_annotations: vec![mapping_metadata()],
+        invisible_annotations: Vec::new(),
+        fields,
+        methods: vec![clinit],
+    }
+}
+
+/// The `kotlin.Metadata` of a `$WhenMappings` class: a synthetic class with the extra flags of the
+/// other synthetic classes (`1328`), not the `$DefaultImpls` ones.
+fn mapping_metadata() -> kt_asm::tree::AnnotationNode {
+    let mut annotation = crate::facade::synthetic_metadata_annotation();
+    for (name, value) in &mut annotation.values {
+        if name == "xi" {
+            *value = kt_asm::annotation::AnnotationValue::Int(1328);
+        }
+    }
+    annotation
+}
+
+/// The `InnerClasses` entry of a `$WhenMappings` class: a public static final member of its owner.
+pub fn mapping_entry(owner: &str) -> kt_asm::tree::InnerClassNode {
+    kt_asm::tree::InnerClassNode {
+        name: mapping_class_name(owner),
+        outer: Some(owner.to_owned()),
+        inner: Some("WhenMappings".to_owned()),
+        access: op::ACC_PUBLIC | op::ACC_STATIC | op::ACC_FINAL | op::ACC_SYNTHETIC,
+    }
+}
+
+/// The enum entry that a `when` condition names, with its enum class, when the condition compares
+/// the subject with an entry.
+pub fn entry_condition<'a>(condition: &Expr<'a>, subject: LocalId) -> Option<(String, String)> {
+    match condition {
+        Expr::Equality {
+            operator: EqualityOperator::Equals,
+            left,
+            right,
+            ..
+        } => match (&**left, &**right) {
+            (Expr::GetLocal { id, .. }, Expr::EnumEntry { class, name, .. }) if *id == subject => {
+                Some((class.internal_name(), name.clone()))
+            }
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// `when` over an enum subject: the subject's ordinal, mapped through the owner's array, is the key
+/// of a `tableswitch` (or `lookupswitch`), and each branch is one number. An exhaustive `when`
+/// without `else` throws `NoWhenBranchMatchedException` by default.
+#[allow(clippy::too_many_arguments)]
+pub fn enum_when<'a>(
+    code: &mut Code<'a>,
+    facades: &Module<'a>,
+    temporary: LocalId,
+    slot: u16,
+    descriptor: &str,
+    branches: &[WhenBranch<'a>],
+    result: Option<&str>,
+    exhaustive: bool,
+    line: u32,
+    owner: &str,
+    enum_class: &str,
+) -> Result<(), String> {
+    let mut cases: Vec<(i32, usize)> = Vec::new();
+    let mut else_index = None;
+    for (index, branch) in branches.iter().enumerate() {
+        if branch.conditions.is_empty() {
+            else_index = Some(index);
+        }
+        for condition in &branch.conditions {
+            let (class, entry) = entry_condition(condition, temporary)
+                .ok_or_else(|| "a when over an enum takes entries only".to_owned())?;
+            if class != enum_class {
+                return Err("a when over an enum takes entries of its enum class".to_owned());
+            }
+            let (_, value) = facades.enum_switch(owner, &class, &entry);
+            if !cases.iter().any(|(case, _)| *case == value) {
+                cases.push((value, index));
+            }
+        }
+    }
+    let end = code.new_label();
+    let default_label = code.new_label();
+    let labels: Vec<usize> = branches.iter().map(|_| code.new_label()).collect();
+    let mut reachable = vec![false; branches.len()];
+    for (_, index) in &cases {
+        reachable[*index] = true;
+    }
+    let last_reachable = reachable.iter().rposition(|&reached| reached);
+    // Without an `else`, the last branch falls to the end, unless the default throws there.
+    let exit_is_next =
+        |index: usize| else_index.is_none() && !exhaustive && Some(index) == last_reachable;
+    let mapping_class = mapping_class_name(owner);
+    let (field, _) = facades.enum_switch(owner, enum_class, &entry_name_of(branches, temporary));
+    code.load(descriptor, slot);
+    code.insn(Insn::Field(
+        op::GETSTATIC,
+        mapping_class,
+        field,
+        "[I".to_owned(),
+    ));
+    code.op(op::SWAP);
+    code.insn(Insn::Method(
+        op::INVOKEVIRTUAL,
+        enum_class.to_owned(),
+        "ordinal".to_owned(),
+        "()I".to_owned(),
+        false,
+    ));
+    code.op(op::IALOAD);
+    let mut sorted: Vec<(i32, usize)> = cases
+        .iter()
+        .map(|&(value, index)| (value, labels[index]))
+        .collect();
+    sorted.sort_by_key(|&(value, _)| value);
+    let low = sorted.first().map_or(0, |s| s.0);
+    let high = sorted.last().map_or(0, |s| s.0);
+    let range = i64::from(high) - i64::from(low) + 1;
+    if range > 2 * sorted.len() as i64 {
+        code.insn(Insn::LookupSwitch {
+            default: default_label,
+            keys: sorted.iter().map(|&(value, _)| value).collect(),
+            labels: sorted.iter().map(|&(_, label)| label).collect(),
+        });
+    } else {
+        let targets = (0..range)
+            .map(|offset| {
+                let value = (i64::from(low) + offset) as i32;
+                sorted
+                    .iter()
+                    .find(|(case, _)| *case == value)
+                    .map_or(default_label, |&(_, label)| label)
+            })
+            .collect();
+        code.insn(Insn::TableSwitch {
+            min: low,
+            max: high,
+            default: default_label,
+            labels: targets,
+        });
+    }
+    for (index, branch) in branches.iter().enumerate() {
+        if !reachable[index] {
+            continue;
+        }
+        code.mark(labels[index]);
+        if !matches!(branch.body, Expr::Block { .. }) {
+            code.line(branch.line);
+        }
+        code::when_branch(code, facades, &branch.body, result)?;
+        if !code::ends_with_return(&branch.body) && !exit_is_next(index) {
+            code.insn(Insn::Jump(op::GOTO, end));
+        }
+    }
+    code.mark(default_label);
+    match else_index {
+        Some(index) => {
+            if !matches!(branches[index].body, Expr::Block { .. }) {
+                code.line(branches[index].line);
+            }
+            code::when_branch(code, facades, &branches[index].body, result)?;
+        }
+        None if exhaustive => {
+            code.line(line);
+            code.insn(Insn::Type(
+                op::NEW,
+                "kotlin/NoWhenBranchMatchedException".to_owned(),
+            ));
+            code.op(op::DUP);
+            code.insn(Insn::Method(
+                op::INVOKESPECIAL,
+                "kotlin/NoWhenBranchMatchedException".to_owned(),
+                "<init>".to_owned(),
+                "()V".to_owned(),
+                false,
+            ));
+            code.op(op::ATHROW);
+        }
+        None => {}
+    }
+    code.mark(end);
+    Ok(())
+}
+
+/// The entry of the first condition of a `when` (its mapping is the enum's array, whichever entry).
+fn entry_name_of(branches: &[WhenBranch<'_>], subject: LocalId) -> String {
+    branches
+        .iter()
+        .flat_map(|branch| branch.conditions.iter())
+        .find_map(|condition| entry_condition(condition, subject).map(|(_, entry)| entry))
+        .unwrap_or_default()
+}

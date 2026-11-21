@@ -6,6 +6,7 @@ mod access;
 mod class;
 mod code;
 mod data;
+mod enum_when;
 mod facade;
 mod inline;
 mod lambda;
@@ -167,6 +168,7 @@ pub fn compile<'a>(
             &type_aliases,
             &alias_deprecations,
         )?;
+        shared.add_enum_mappings(&facade);
         referenced_nested(&mut class, &nested, &shared.synthetic_entries());
         if let Some(text) = source_map(&shared, index, &facade, &source_file, file.lines) {
             class.source_debug = Some(text.clone());

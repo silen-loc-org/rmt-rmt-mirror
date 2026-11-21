@@ -84,6 +84,8 @@ pub struct Module<'a> {
     anonymous: std::collections::HashSet<String>,
     /// The synthetic classes of the callable references lowered so far, written with their file.
     synthetic: RefCell<Vec<kt_asm::tree::ClassNode>>,
+    /// The `when` mappings of each owner class, which become its `$WhenMappings` class.
+    enum_mappings: RefCell<Vec<crate::enum_when::OwnerMappings>>,
     /// How many references each enclosing method has, by its class and name.
     references: RefCell<HashMap<String, u32>>,
     /// The type parameters of the module, by id, with their final bounds.
@@ -278,6 +280,7 @@ impl<'a> Module<'a> {
             interface_defaults,
             anonymous,
             synthetic: RefCell::new(Vec::new()),
+            enum_mappings: RefCell::new(Vec::new()),
             references: RefCell::new(anonymous_numbers(check)),
             source_variance,
             function_arities,
@@ -399,18 +402,45 @@ impl<'a> Module<'a> {
         self.synthetic
             .borrow()
             .iter()
-            .map(|class| kt_asm::tree::InnerClassNode {
-                name: class.name.clone(),
-                outer: None,
-                inner: None,
-                access: kt_asm::opcodes::ACC_STATIC
-                    | kt_asm::opcodes::ACC_FINAL
-                    | kt_asm::opcodes::ACC_SYNTHETIC,
+            .map(|class| match class.name.strip_suffix("$WhenMappings") {
+                Some(owner) => crate::enum_when::mapping_entry(owner),
+                None => kt_asm::tree::InnerClassNode {
+                    name: class.name.clone(),
+                    outer: None,
+                    inner: None,
+                    access: kt_asm::opcodes::ACC_STATIC
+                        | kt_asm::opcodes::ACC_FINAL
+                        | kt_asm::opcodes::ACC_SYNTHETIC,
+                },
             })
             .collect()
     }
 
     /// Records a synthetic class that a lowering produced.
+    /// The number of an enum entry in the `when` mappings of an owner, and the mapping's field.
+    pub fn enum_switch(&self, owner: &str, enum_class: &str, entry: &str) -> (String, i32) {
+        crate::enum_when::switch_value(
+            &mut self.enum_mappings.borrow_mut(),
+            owner,
+            enum_class,
+            entry,
+        )
+    }
+
+    /// The `$WhenMappings` class of an owner, when a `when` of it switches on an enum: added to the
+    /// synthetic classes, so that the owner's `InnerClasses` names it.
+    pub fn add_enum_mappings(&self, owner: &str) {
+        let class = self
+            .enum_mappings
+            .borrow()
+            .iter()
+            .find(|m| m.owner == owner)
+            .map(crate::enum_when::mapping_class);
+        if let Some(class) = class {
+            self.add_synthetic(class);
+        }
+    }
+
     pub fn add_synthetic(&self, class: kt_asm::tree::ClassNode) {
         self.synthetic.borrow_mut().push(class);
     }

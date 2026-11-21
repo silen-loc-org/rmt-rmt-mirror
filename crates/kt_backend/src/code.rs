@@ -4363,7 +4363,7 @@ fn case_value<'a>(condition: &Expr<'a>, temporary: LocalId) -> Result<i32, Strin
 }
 
 /// One branch of a `when`: its value on the stack when the `when` has one, else its statements.
-fn when_branch<'a>(
+pub(crate) fn when_branch<'a>(
     code: &mut Code<'a>,
     facades: &Module<'a>,
     body: &Expr<'a>,
@@ -4475,6 +4475,12 @@ fn when_expression<'a>(
     };
     let saved = code.save_slots();
     let local = matches!(&**value, Expr::GetLocal { id, .. } if code.slots.contains_key(id));
+    // An enum subject, whose conditions name entries, switches through its mapping.
+    let enum_class = branches
+        .iter()
+        .flat_map(|branch| branch.conditions.iter())
+        .find_map(|condition| crate::enum_when::entry_condition(condition, *temporary))
+        .map(|(class, _)| class);
     let (slot, descriptor) = match &**value {
         Expr::GetLocal { id, .. } if code.slots.contains_key(id) => code.slot_of(*id),
         other => {
@@ -4486,6 +4492,23 @@ fn when_expression<'a>(
     };
     if descriptor == "I" {
         int_when(code, facades, *temporary, slot, branches, result)?;
+    } else if let Some(enum_class) = enum_class
+        && code.this_class.is_none()
+    {
+        let owner = code.owner.clone();
+        crate::enum_when::enum_when(
+            code,
+            facades,
+            *temporary,
+            slot,
+            &descriptor,
+            branches,
+            result,
+            exhaustive,
+            line,
+            &owner,
+            &enum_class,
+        )?;
     } else if descriptor.starts_with('L') {
         instance_when(
             code,
@@ -5017,7 +5040,7 @@ fn discard<'a>(code: &mut Code<'a>, descriptor: &str) {
     }
 }
 
-fn ends_with_return<'a>(expr: &Expr<'a>) -> bool {
+pub(crate) fn ends_with_return<'a>(expr: &Expr<'a>) -> bool {
     match expr {
         Expr::Return { .. } | Expr::Throw { .. } => true,
         Expr::Call { .. } if is_nothing(&expr.ty()) => true,
