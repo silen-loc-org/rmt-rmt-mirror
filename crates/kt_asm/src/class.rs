@@ -74,9 +74,10 @@ impl ClassWriter {
     /// declared in, if any.
     pub fn visit_outer_class(&mut self, owner: &str, method: Option<(&str, &str)>) {
         self.enclosing_class_index = self.symbols.add_constant_class(owner).index;
-        if let Some((name, descriptor)) = method {
-            self.enclosing_method_index = self.symbols.add_constant_name_and_type(name, descriptor);
-        }
+        self.enclosing_method_index = match method {
+            Some((name, descriptor)) => self.symbols.add_constant_name_and_type(name, descriptor),
+            None => 0,
+        };
     }
 
     /// `visit`: the class's version, access flags, name, signature, superclass and interfaces.

@@ -132,6 +132,9 @@ pub struct ClassNode {
     pub source_debug: Option<String>,
     /// The enclosing class and, for a local or anonymous class, its enclosing method.
     pub outer: Option<(String, Option<(String, String)>)>,
+    /// An enclosing class that the class file names before its methods, and then replaces with `outer`.
+    /// A copy of a library class keeps the entries of the library's enclosing class in its constant pool.
+    pub header_outer: Option<(String, Option<(String, String)>)>,
     pub inner_classes: Vec<InnerClassNode>,
     pub visible_annotations: Vec<AnnotationNode>,
     pub invisible_annotations: Vec<AnnotationNode>,
@@ -159,6 +162,12 @@ impl ClassNode {
             self.super_name.as_deref(),
             &interfaces,
         );
+        if let Some((owner, method)) = &self.header_outer {
+            let method = method
+                .as_ref()
+                .map(|(name, descriptor)| (name.as_str(), descriptor.as_str()));
+            writer.visit_outer_class(owner, method);
+        }
         for method in &self.methods {
             method.accept(&mut writer);
         }

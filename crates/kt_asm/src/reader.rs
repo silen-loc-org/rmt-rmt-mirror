@@ -771,6 +771,7 @@ pub fn read_class(bytes: &[u8]) -> ClassNode {
         source_file: None,
         source_debug: None,
         outer: None,
+        header_outer: None,
         inner_classes: Vec::new(),
         visible_annotations: Vec::new(),
         invisible_annotations: Vec::new(),

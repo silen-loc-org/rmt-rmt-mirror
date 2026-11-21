@@ -329,6 +329,7 @@ pub fn property_instance<'a>(
                 .method
                 .map(|method| (method, code.function_descriptor.clone())),
         )),
+        header_outer: None,
         inner_classes: vec![InnerClassNode {
             name: name.clone(),
             outer: None,
@@ -995,6 +996,7 @@ fn reference_class<'a>(
                 .method
                 .map(|method| (method.to_owned(), class.enclosing.to_owned())),
         )),
+        header_outer: None,
         inner_classes: vec![InnerClassNode {
             name: name.to_owned(),
             outer: None,

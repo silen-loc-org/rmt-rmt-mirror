@@ -320,6 +320,7 @@ pub fn class<'a>(
         source_file: Some(source_file.to_owned()),
         source_debug: None,
         outer: None,
+        header_outer: None,
         inner_classes: Vec::new(),
         visible_annotations: vec![metadata],
         invisible_annotations: Vec::new(),

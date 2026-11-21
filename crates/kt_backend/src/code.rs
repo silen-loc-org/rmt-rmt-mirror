@@ -214,6 +214,12 @@ impl<'a> Code<'a> {
         }
     }
 
+    /// A line entry at the current place, even when the line is the last one's.
+    pub fn raw_line(&mut self, line: u32) {
+        let label = self.here();
+        self.lines.push((label, line));
+    }
+
     /// A line entry for a statement that follows a `Unit` statement, even on the same line.
     fn statement_line(&mut self, line: u32) {
         let label = self.here();

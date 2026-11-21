@@ -59,6 +59,7 @@ pub struct LineRun {
 /// The virtual lines of one file: its next free line, its expansions in order, and the other
 /// source files its inlined code comes from, with their source map ids (from 2).
 struct FileLines {
+    name: String,
     next: u32,
     ranges: Vec<InlineRange>,
     sources: Vec<(String, String)>,
@@ -74,6 +75,10 @@ pub struct Module<'a> {
     files: RefCell<Vec<FileLines>>,
     classpath: &'a Classpath,
     libraries: RefCell<HashMap<(String, String, String), Rc<LibraryMethod>>>,
+    /// The anonymous classes of library inline bodies that the module copies (`$inlined$`), in order.
+    inlined: RefCell<Vec<crate::library::InlinedClass<'a>>>,
+    /// How many copies each name of an inline function has been given, by the name without its number.
+    inlined_names: RefCell<HashMap<String, u32>>,
     /// The internal names of the interfaces declared in the module.
     interfaces: std::collections::HashSet<String>,
     /// Whether each library class named as a supertype is an interface, from its class file.
@@ -137,6 +142,7 @@ impl<'a> Module<'a> {
     /// each file, from which the virtual lines of its inlined code start.
     pub fn new(
         facades: Vec<String>,
+        names: &[String],
         lines: &[u32],
         check: &ModuleCheck<'a>,
         classpath: &'a Classpath,
@@ -266,7 +272,9 @@ impl<'a> Module<'a> {
             files: RefCell::new(
                 lines
                     .iter()
-                    .map(|count| FileLines {
+                    .zip(names)
+                    .map(|(count, name)| FileLines {
+                        name: name.clone(),
                         next: count + 1,
                         ranges: Vec::new(),
                         sources: Vec::new(),
@@ -275,6 +283,8 @@ impl<'a> Module<'a> {
             ),
             classpath,
             libraries: RefCell::new(HashMap::new()),
+            inlined: RefCell::new(Vec::new()),
+            inlined_names: RefCell::new(HashMap::new()),
             interfaces,
             library_interfaces: RefCell::new(HashMap::new()),
             interface_defaults,
@@ -599,6 +609,11 @@ impl<'a> Module<'a> {
         }
     }
 
+    /// The name of a source file, as its source map names it.
+    pub fn file_name(&self, file: usize) -> String {
+        self.files.borrow()[file].name.clone()
+    }
+
     /// The source files that a file's inlined code comes from besides itself, with their facades.
     pub fn sources(&self, file: usize) -> Vec<(String, String)> {
         self.files.borrow()[file].sources.clone()
@@ -622,6 +637,34 @@ impl<'a> Module<'a> {
         let method = Rc::new(library::load(&bytes, part, name, descriptor)?);
         self.libraries.borrow_mut().insert(key, Rc::clone(&method));
         Ok(method)
+    }
+
+    /// Records a copy of a library's anonymous class for an inline body, named `Owner$f$$inlined$fn$N`
+    /// as kotlinc names it, and returns the name.
+    pub fn add_inlined(&self, class: crate::library::InlinedClass<'a>) -> String {
+        let base = format!("{}${}$$inlined${}", class.owner, class.method, class.callee);
+        let mut names = self.inlined_names.borrow_mut();
+        let count = names.entry(base.clone()).or_insert(0);
+        *count += 1;
+        let name = format!("{base}${count}");
+        let mut class = class;
+        class.name = name.clone();
+        self.inlined.borrow_mut().push(class);
+        name
+    }
+
+    /// The copies of library anonymous classes recorded so far, which are written after the facade.
+    pub fn take_inlined(&self) -> Vec<crate::library::InlinedClass<'a>> {
+        std::mem::take(&mut *self.inlined.borrow_mut())
+    }
+
+    /// The class file of a library class, read from the class path.
+    pub fn library_class(&self, part: &str) -> Result<kt_asm::tree::ClassNode, String> {
+        let bytes = self
+            .classpath
+            .class_file(part)?
+            .ok_or_else(|| format!("the class {part} of an inline function is not found"))?;
+        Ok(kt_asm::reader::read_class(&bytes))
     }
 
     /// The expansions recorded in a file, in order.

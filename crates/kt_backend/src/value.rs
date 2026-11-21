@@ -682,6 +682,7 @@ pub fn value_class<'a>(
         source_file: Some(source_file.to_owned()),
         source_debug: None,
         outer: None,
+        header_outer: None,
         inner_classes: companion
             .map(|companion| vec![crate::class::inner_class_entry(&companion.symbol.id)])
             .unwrap_or_default(),

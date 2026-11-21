@@ -42,7 +42,17 @@ pub fn compile<'a>(
         })
         .collect();
     let lines: Vec<u32> = files.iter().map(|file| file.lines).collect();
-    let shared = module::Module::new(facades, &lines, check, classpath);
+    let names: Vec<String> = files
+        .iter()
+        .map(|file| {
+            std::path::Path::new(&file.path)
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or_default()
+                .to_owned()
+        })
+        .collect();
+    let shared = module::Module::new(facades, &names, &lines, check, classpath);
     let nested: Vec<kt_asm::tree::InnerClassNode> = check
         .classes
         .iter()
@@ -145,6 +155,7 @@ pub fn compile<'a>(
             }
         }
         push_synthetic(&shared, &mut outputs, &source_file, &nested);
+        push_inlined(&shared, &mut outputs, &nested)?;
         let functions = &check.functions[index];
         let properties = &check.properties[index];
         if functions.is_empty() && properties.is_empty() && check.type_aliases[index].is_empty() {
@@ -210,6 +221,7 @@ pub fn compile<'a>(
         });
         pending.push((outputs.len() - 1, class));
         push_synthetic(&shared, &mut outputs, &source_file, &nested);
+        push_inlined(&shared, &mut outputs, &nested)?;
     }
     // The members that other classes use of a class's private members are added once every class
     // of the module is lowered, so that all the requests are known.
@@ -465,6 +477,29 @@ fn subclasses_in_file(
 
 /// Writes the synthetic classes that the lowering of a file recorded (its callable references),
 /// with the file's source name.
+/// The copies of library anonymous classes that the inline bodies of the file made, each with the
+/// nested classes it refers to.
+fn push_inlined(
+    shared: &module::Module<'_>,
+    outputs: &mut Vec<Output>,
+    nested: &[kt_asm::tree::InnerClassNode],
+) -> Result<(), String> {
+    loop {
+        let copies = shared.take_inlined();
+        if copies.is_empty() {
+            return Ok(());
+        }
+        for copy in &copies {
+            let mut class = library::inlined_class(shared, copy)?;
+            referenced_nested(&mut class, nested, &shared.synthetic_entries(), Scan::All);
+            outputs.push(Output {
+                path: format!("{}.class", class.name),
+                bytes: class.to_bytes(),
+            });
+        }
+    }
+}
+
 fn push_synthetic(
     shared: &module::Module<'_>,
     outputs: &mut Vec<Output>,
