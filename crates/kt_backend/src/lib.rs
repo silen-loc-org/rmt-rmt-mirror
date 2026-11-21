@@ -122,7 +122,7 @@ pub fn compile<'a>(
                 bytes: Vec::new(),
             });
             pending.push((outputs.len() - 1, class));
-            if let Some(impls) = class::default_impls(checked, &source_file)? {
+            if let Some(impls) = class::default_impls(checked, &source_file, &shared)? {
                 outputs.push(Output {
                     path: format!("{}.class", impls.name),
                     bytes: impls.to_bytes(),

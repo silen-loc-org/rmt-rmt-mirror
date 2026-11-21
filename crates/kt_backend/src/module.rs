@@ -207,6 +207,7 @@ impl<'a> Module<'a> {
                 (class.symbol.id.internal_name(), defaults)
             })
             .collect();
+        let interface_defaults = close_interface_defaults(check, interface_defaults);
         let mut inline = HashMap::new();
         for functions in &check.functions {
             for function in functions {
@@ -605,6 +606,63 @@ impl Deref for Module<'_> {
     fn deref(&self) -> &[String] {
         &self.facades
     }
+}
+
+/// The default methods of each interface of the module, with those it inherits from its module
+/// superinterfaces (not overridden), in kotlinc's order: its own first, then each superinterface's.
+fn close_interface_defaults(
+    check: &ModuleCheck<'_>,
+    own: HashMap<String, Vec<DefaultMethod>>,
+) -> HashMap<String, Vec<DefaultMethod>> {
+    let mut supers: HashMap<String, Vec<String>> = HashMap::new();
+    for class in check.classes.iter().flatten() {
+        if class.symbol.kind != ClassKind::Interface {
+            continue;
+        }
+        let names = class
+            .symbol
+            .supertypes
+            .iter()
+            .filter_map(|ty| match ty {
+                Type::Class { id, .. } if own.contains_key(&id.internal_name()) => {
+                    Some(id.internal_name())
+                }
+                _ => None,
+            })
+            .collect();
+        supers.insert(class.symbol.id.internal_name(), names);
+    }
+    let mut closed: HashMap<String, Vec<DefaultMethod>> = HashMap::new();
+    let mut names: Vec<String> = own.keys().cloned().collect();
+    names.sort();
+    for name in names {
+        close_one(&name, &own, &supers, &mut closed, &mut Vec::new());
+    }
+    closed
+}
+
+fn close_one(
+    name: &str,
+    own: &HashMap<String, Vec<DefaultMethod>>,
+    supers: &HashMap<String, Vec<String>>,
+    closed: &mut HashMap<String, Vec<DefaultMethod>>,
+    visiting: &mut Vec<String>,
+) {
+    if closed.contains_key(name) || visiting.iter().any(|v| v == name) {
+        return;
+    }
+    visiting.push(name.to_owned());
+    let mut defaults = own.get(name).cloned().unwrap_or_default();
+    for sup in supers.get(name).cloned().unwrap_or_default() {
+        close_one(&sup, own, supers, closed, visiting);
+        for method in closed.get(&sup).cloned().unwrap_or_default() {
+            if !defaults.iter().any(|d| d.0 == method.0 && d.1 == method.1) {
+                defaults.push(method);
+            }
+        }
+    }
+    visiting.pop();
+    closed.insert(name.to_owned(), defaults);
 }
 
 /// The key of a function's declaration: the address of its declaration in the module's syntax.

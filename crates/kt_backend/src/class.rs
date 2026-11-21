@@ -581,6 +581,7 @@ pub fn class<'a>(
         facades,
         &class_scope,
     )?;
+    let mut bridged: Vec<(String, String)> = Vec::new();
     for interface in &interfaces {
         for (method, descriptor, parameters) in facades.interface_defaults(interface) {
             let own = checked.functions.iter().any(|function| {
@@ -588,7 +589,12 @@ pub fn class<'a>(
                     && code::function_descriptor(&function.symbol).ok().as_deref()
                         == Some(descriptor.as_str())
             });
-            if !own {
+            if !own
+                && !bridged
+                    .iter()
+                    .any(|(m, d)| *m == method && *d == descriptor)
+            {
+                bridged.push((method.clone(), descriptor.clone()));
                 methods.push(inherited_default_bridge(
                     &name,
                     interface,
@@ -1478,6 +1484,17 @@ fn interface_class<'a>(
             checked.line,
         ));
     }
+    // The defaults an interface inherits from its superinterfaces are bridged in it too, on the line
+    // of its last own default (kotlinc's line for them).
+    for (method, descriptor, parameters) in inherited_defaults(checked, facades) {
+        methods.push(default_access_bridge(
+            &name,
+            &method,
+            &descriptor,
+            &parameters,
+            inherited_line(checked),
+        ));
+    }
     if let (Some(companion), Some(field)) = (&symbol.companion, companion_simple_name(symbol)) {
         methods.push(interface_companion_initializer(
             &name,
@@ -1529,7 +1546,7 @@ fn interface_class<'a>(
     }
     let has_defaults = getters.iter().chain(&checked.functions).any(|f| {
         f.symbol.modality != Modality::Abstract || f.body.defaults.iter().any(Option::is_some)
-    });
+    }) || !inherited_defaults(checked, facades).is_empty();
     let modality = if symbol.modality == kt_front::symbols::Modality::Sealed {
         SEALED_MODALITY
     } else {
@@ -2896,6 +2913,7 @@ fn default_impls_id(interface: &kt_front::names::ClassId) -> kt_front::names::Cl
 pub fn default_impls(
     checked: &CheckedClass<'_>,
     source_file: &str,
+    facades: &Module<'_>,
 ) -> Result<Option<ClassNode>, String> {
     let symbol = &checked.symbol;
     if symbol.kind != ClassKind::Interface {
@@ -2910,7 +2928,8 @@ pub fn default_impls(
     let with_defaults = functions
         .iter()
         .any(|f| f.body.defaults.iter().any(Option::is_some));
-    if defaults.is_empty() && !with_defaults {
+    let inherited = inherited_defaults(checked, facades);
+    if defaults.is_empty() && !with_defaults && inherited.is_empty() {
         return Ok(None);
     }
     let interface = symbol.id.internal_name();
@@ -2942,11 +2961,17 @@ pub fn default_impls(
             &function.symbol.name,
             &descriptor,
             &parameters,
-            line,
+            Some(line),
         ));
         if let Some(method) = crate::facade::default_impls_forwarder(&interface, function)? {
             methods.push(method);
         }
+    }
+    // The inherited defaults have no line numbers in `$DefaultImpls`.
+    for (method, descriptor, parameters) in &inherited {
+        methods.push(default_impls_method(
+            &interface, method, descriptor, parameters, None,
+        ));
     }
     let impls = default_impls_id(&symbol.id);
     Ok(Some(ClassNode {
@@ -2965,6 +2990,31 @@ pub fn default_impls(
         fields: Vec::new(),
         methods,
     }))
+}
+
+/// The default methods that an interface inherits from its module superinterfaces and does not
+/// override, in kotlinc's order.
+fn inherited_defaults(
+    checked: &CheckedClass<'_>,
+    facades: &Module<'_>,
+) -> Vec<crate::module::DefaultMethod> {
+    let interface = checked.symbol.id.internal_name();
+    let mut own: Vec<(String, String)> = Vec::new();
+    for function in interface_getters(checked).iter().chain(&checked.functions) {
+        if let Ok(descriptor) = code::function_descriptor(&function.symbol) {
+            own.push((function.symbol.name.clone(), descriptor));
+        }
+    }
+    facades
+        .interface_defaults(&interface)
+        .into_iter()
+        .filter(|(method, descriptor, _)| !own.iter().any(|(m, d)| m == method && d == descriptor))
+        .collect()
+}
+
+/// The line of an interface's inherited default bridges: the line of the interface's declaration.
+fn inherited_line(checked: &CheckedClass<'_>) -> u32 {
+    checked.line
 }
 
 /// The return descriptor of a method descriptor.
@@ -3034,7 +3084,7 @@ fn default_impls_method(
     name: &str,
     descriptor: &str,
     parameters: &[(String, String, bool)],
-    line: u32,
+    line: Option<u32>,
 ) -> MethodNode {
     let result = result_of(descriptor);
     let receiver = format!("L{interface};");
@@ -3064,7 +3114,9 @@ fn default_impls_method(
             ));
         }
     }
-    code.line(line);
+    if let Some(line) = line {
+        code.line(line);
+    }
     code.insn(Insn::Var(op::ALOAD, i32::from(this)));
     for (slot, (_, parameter, _)) in slots.iter().zip(parameters) {
         code.load(parameter, *slot);
@@ -3516,6 +3568,7 @@ fn anonymous_class<'a>(
     }
     methods.extend(lambdas);
     override_bridges(checked, &name, &mut methods)?;
+    let mut bridged: Vec<(String, String)> = Vec::new();
     for interface in &interfaces {
         for (method, descriptor, parameters) in facades.interface_defaults(interface) {
             let own = checked.functions.iter().any(|function| {
@@ -3523,7 +3576,12 @@ fn anonymous_class<'a>(
                     && code::function_descriptor(&function.symbol).ok().as_deref()
                         == Some(descriptor.as_str())
             });
-            if !own {
+            if !own
+                && !bridged
+                    .iter()
+                    .any(|(m, d)| *m == method && *d == descriptor)
+            {
+                bridged.push((method.clone(), descriptor.clone()));
                 methods.push(inherited_default_bridge(
                     &name,
                     interface,
