@@ -132,7 +132,7 @@ pub fn compile<'a>(
         push_synthetic(&shared, &mut outputs, &source_file, &nested);
         let functions = &check.functions[index];
         let properties = &check.properties[index];
-        if functions.is_empty() && properties.is_empty() {
+        if functions.is_empty() && properties.is_empty() && check.type_aliases[index].is_empty() {
             continue;
         }
         let facade = shared[index].clone();
@@ -189,7 +189,10 @@ pub fn compile<'a>(
     }
     let mut parts: Vec<(String, Vec<String>)> = Vec::new();
     for (index, file) in files.iter().enumerate() {
-        if check.functions[index].is_empty() {
+        if check.functions[index].is_empty()
+            && check.properties[index].is_empty()
+            && check.type_aliases[index].is_empty()
+        {
             continue;
         }
         let package = file.package();
