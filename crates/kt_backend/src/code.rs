@@ -820,6 +820,8 @@ pub fn descriptor(ty: &Type) -> Result<String, String> {
             "kotlin/BooleanArray" => "[Z".to_owned(),
             "kotlin/FloatArray" => "[F".to_owned(),
             "kotlin/DoubleArray" => "[D".to_owned(),
+            // The companion of `String` is the `StringCompanionObject` of the runtime, as kotlinc writes it.
+            "kotlin/String$Companion" => "Lkotlin/jvm/internal/StringCompanionObject;".to_owned(),
             "kotlin/Int" if *nullable => "Ljava/lang/Integer;".to_owned(),
             "kotlin/Boolean" if *nullable => "Ljava/lang/Boolean;".to_owned(),
             "kotlin/Char" if *nullable => "Ljava/lang/Character;".to_owned(),
@@ -1731,8 +1733,16 @@ fn expression_inner<'a>(
             {
                 return load_this(code, class);
             }
-            let descriptor = format!("L{};", class.internal_name());
+            let descriptor = if class.internal_name() == "kotlin/String$Companion" {
+                "Lkotlin/jvm/internal/StringCompanionObject;".to_owned()
+            } else {
+                format!("L{};", class.internal_name())
+            };
             let (owner, field) = match companion_of {
+                _ if class.internal_name() == "kotlin/String$Companion" => (
+                    "kotlin/jvm/internal/StringCompanionObject".to_owned(),
+                    "INSTANCE".to_owned(),
+                ),
                 Some(outer) => (
                     outer.internal_name(),
                     class

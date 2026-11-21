@@ -176,6 +176,8 @@ pub struct InlinedClass<'a> {
     /// The library class that is copied.
     pub library: String,
     pub lambda: Rc<Lambda<'a>>,
+    /// The index of the lambda among the constructor's parameters.
+    pub lambda_index: usize,
     /// The class and method of the caller that the copy is enclosed by, with the method's descriptor.
     pub owner: String,
     pub method: String,
@@ -209,49 +211,67 @@ fn copy_captured_lambdas<'a>(
     let mut out = Vec::with_capacity(insns.len());
     let mut index = 0;
     while index < insns.len() {
-        if let (
-            Insn::Type(op::NEW, class),
-            Some(Insn::Op(op::DUP)),
-            Some(Insn::Var(op::ALOAD, slot)),
-            Some(Insn::Method(op::INVOKESPECIAL, owner, name, _, _)),
-        ) = (
-            &insns[index],
-            insns.get(index + 1),
-            insns.get(index + 2),
-            insns.get(index + 3),
-        ) && owner == class
-            && name == "<init>"
+        if let (Insn::Type(op::NEW, class), Some(Insn::Op(op::DUP))) =
+            (&insns[index], insns.get(index + 1))
             && is_anonymous(class)
-            && let Some(lambda) = lambda_slots.get(&(*slot as u32))
         {
-            // The lambda takes the next marker of its base, as the expansion would.
-            let marker = code.marker_base();
-            code.lambda_count += 1;
-            let (_, number) = code.next_marker();
-            let copy = facades.add_inlined(InlinedClass {
-                name: String::new(),
-                library: class.clone(),
-                lambda: Rc::clone(lambda),
-                owner: code.owner.clone(),
-                method: code.function_name.clone(),
-                descriptor: code.function_descriptor.clone(),
-                callee: function.name.clone(),
-                file: code.file,
-                names: code.names.clone(),
-                marker,
-                number,
-            });
-            out.push(Insn::Type(op::NEW, copy.clone()));
-            out.push(Insn::Op(op::DUP));
-            out.push(Insn::Method(
-                op::INVOKESPECIAL,
-                copy,
-                "<init>".to_owned(),
-                "()V".to_owned(),
-                false,
-            ));
-            index += 4;
-            continue;
+            // The arguments of the constructor: plain loads, one of them the lambda.
+            let mut end = index + 2;
+            let mut args: Vec<u32> = Vec::new();
+            while let Some(Insn::Var(op::ALOAD, slot)) = insns.get(end) {
+                args.push(*slot as u32);
+                end += 1;
+            }
+            if let Some(Insn::Method(op::INVOKESPECIAL, owner, name, descriptor, _)) =
+                insns.get(end)
+                && owner == class
+                && name == "<init>"
+                && let Some(lambda_index) =
+                    args.iter().position(|slot| lambda_slots.contains_key(slot))
+                && let Some(lambda) = lambda_slots.get(&args[lambda_index]).cloned()
+                && method_parameters(descriptor).len() == args.len()
+            {
+                let kept: String = method_parameters(descriptor)
+                    .iter()
+                    .enumerate()
+                    .filter(|(position, _)| *position != lambda_index)
+                    .map(|(_, parameter)| parameter.as_str())
+                    .collect();
+                // The lambda takes the next marker of its base, as the expansion would.
+                let marker = code.marker_base();
+                code.lambda_count += 1;
+                let (_, number) = code.next_marker();
+                let copy = facades.add_inlined(InlinedClass {
+                    name: String::new(),
+                    library: class.clone(),
+                    lambda,
+                    lambda_index,
+                    owner: code.owner.clone(),
+                    method: code.function_name.clone(),
+                    descriptor: code.function_descriptor.clone(),
+                    callee: function.name.clone(),
+                    file: code.file,
+                    names: code.names.clone(),
+                    marker,
+                    number,
+                });
+                out.push(Insn::Type(op::NEW, copy.clone()));
+                out.push(Insn::Op(op::DUP));
+                for (position, slot) in args.iter().enumerate() {
+                    if position != lambda_index {
+                        out.push(Insn::Var(op::ALOAD, *slot as i32));
+                    }
+                }
+                out.push(Insn::Method(
+                    op::INVOKESPECIAL,
+                    copy,
+                    "<init>".to_owned(),
+                    format!("({kept})V"),
+                    false,
+                ));
+                index = end + 1;
+                continue;
+            }
         }
         out.push(insns[index].clone());
         index += 1;
@@ -293,11 +313,113 @@ pub fn inlined_class<'a>(
         .and_then(|count| count.parse::<u32>().ok())
         .ok_or_else(|| format!("{} has no range of its file", class.library))?;
     let caller = facades.file_name(class.file);
-    let caller_facade = facades[class.file].clone();
+    let caller_facade = class.owner.clone();
     let debug = format!(
         "{head}+ 2 {caller}\n{caller_facade}\n*L\n1#1,{range}:1\n{}#2:{}\n*E\n",
         class.lambda.line,
         range + 1
+    );
+
+    let constructor_library = library_class
+        .methods
+        .iter()
+        .find(|method| method.name == "<init>")
+        .ok_or_else(|| format!("{} has no constructor", class.library))?;
+    let parameters = method_parameters(&constructor_library.descriptor);
+    let lambda_descriptor = parameters
+        .get(class.lambda_index)
+        .ok_or_else(|| format!("{}: the lambda is not a parameter", class.library))?
+        .clone();
+    let lambda_field = library_class
+        .fields
+        .iter()
+        .find(|field| field.descriptor == lambda_descriptor)
+        .ok_or_else(|| format!("{}: the lambda has no field", class.library))?
+        .name
+        .clone();
+    // The copy's fields have the descriptors of the captured values, without the library's generic
+    // signatures.
+    let fields: Vec<kt_asm::tree::FieldNode> = library_class
+        .fields
+        .iter()
+        .filter(|field| field.name != lambda_field)
+        .map(|field| kt_asm::tree::FieldNode {
+            signature: None,
+            ..field.clone()
+        })
+        .collect();
+    let kept: Vec<(usize, String)> = parameters
+        .iter()
+        .enumerate()
+        .filter(|(position, _)| *position != class.lambda_index)
+        .map(|(position, descriptor)| (position, descriptor.clone()))
+        .collect();
+    if kept.len() != fields.len() {
+        return Err(format!(
+            "{}: the captured values have no fields",
+            class.library
+        ));
+    }
+    // The copy's constructor stores the values it keeps, as kotlinc writes them, without lines.
+    let mut init = Code::default();
+    let start = init.new_label();
+    init.mark(start);
+    init.this_local(&class.name, start);
+    let mut kept_slots = Vec::new();
+    let mut slot_of = 1u32;
+    let mut slots_of_parameters = Vec::new();
+    for descriptor in &parameters {
+        slots_of_parameters.push(slot_of);
+        slot_of += Kind::width(descriptor);
+    }
+    for (position, descriptor) in &kept {
+        let name = constructor_library
+            .code
+            .as_ref()
+            .and_then(|code| {
+                code.locals
+                    .iter()
+                    .find(|local| {
+                        local.index as u32 == slots_of_parameters[*position] && local.start == 0
+                    })
+                    .map(|local| local.name.clone())
+            })
+            .unwrap_or_else(|| format!("p{position}"));
+        kept_slots.push(init.anonymous_parameter(&name, descriptor, start));
+    }
+    for (k, (_, descriptor)) in kept.iter().enumerate() {
+        init.insn(Insn::Var(op::ALOAD, 0));
+        init.insn(Insn::Var(op::ALOAD, i32::from(kept_slots[k])));
+        init.insn(Insn::Field(
+            op::PUTFIELD,
+            class.name.clone(),
+            fields[k].name.clone(),
+            descriptor.clone(),
+        ));
+    }
+    init.insn(Insn::Var(op::ALOAD, 0));
+    init.insn(Insn::Method(
+        op::INVOKESPECIAL,
+        "java/lang/Object".to_owned(),
+        "<init>".to_owned(),
+        "()V".to_owned(),
+        false,
+    ));
+    init.op(op::RETURN);
+    let end = init.new_label();
+    init.mark(end);
+    let kept_descriptor: String = kept
+        .iter()
+        .map(|(_, descriptor)| descriptor.as_str())
+        .collect();
+    let constructor = crate::data::method(
+        constructor_library.access,
+        "<init>",
+        format!("({kept_descriptor})V"),
+        init,
+        end,
+        Vec::new(),
+        Vec::new(),
     );
 
     let mut code = Code::default();
@@ -322,59 +444,81 @@ pub fn inlined_class<'a>(
     }
     raw_line(&mut code, first_line);
     let insns = &library_code.insns;
-    let mut lambda_calls = 0;
+    // The values that the walk keeps on the stack under a call: the kept fields, then the results.
+    let mut below_count = 0usize;
+    // The locals that hold a kept field's value (the store is left out, the value stays on the stack), and
+    // the locals that hold the lambda.
+    let mut stacked: HashSet<u32> = HashSet::new();
+    let mut lambda_locals: HashSet<u32> = HashSet::new();
     let mut index = 0;
     while index < insns.len() {
         match (&insns[index], insns.get(index + 1), insns.get(index + 2)) {
             (Insn::Label(_), _, _) => index += 1,
-            // The lambda is a field of the copy's class, which the copy does not have: its load and
-            // its store to a local are left out.
-            (Insn::Var(op::ALOAD, 0), Some(Insn::Field(op::GETFIELD, ..)), _) => {
-                index += 2;
-                if matches!(insns.get(index), Some(Insn::Var(op::ASTORE, _))) {
-                    index += 1;
+            (
+                Insn::Var(op::ALOAD, 0),
+                Some(Insn::Field(op::GETFIELD, _, field, descriptor)),
+                Some(Insn::Var(op::ASTORE, slot)),
+            ) => {
+                if *field == lambda_field {
+                    lambda_locals.insert(*slot as u32);
+                } else {
+                    code.insn(Insn::Var(op::ALOAD, 0));
+                    code.insn(Insn::Field(
+                        op::GETFIELD,
+                        class.name.clone(),
+                        field.clone(),
+                        descriptor.clone(),
+                    ));
+                    stacked.insert(*slot as u32);
+                    below_count += 1;
+                }
+                index += 3;
+            }
+            (Insn::Var(op::ALOAD, slot), _, _) if stacked.contains(&(*slot as u32)) => index += 1,
+            (Insn::Var(op::ALOAD, slot), _, _) if lambda_locals.contains(&(*slot as u32)) => {
+                match (insns.get(index + 1), insns.get(index + 2)) {
+                    (
+                        Some(Insn::Var(op::ALOAD, argument)),
+                        Some(Insn::Method(op::INVOKEINTERFACE, owner, name, _, _)),
+                    ) if name == "invoke" && owner.starts_with("kotlin/jvm/functions/Function") => {
+                        code.insn(Insn::Var(op::ALOAD, *argument));
+                        let below = vec![Kind::A; below_count];
+                        // Every call invokes the one lambda, which has one number in its markers.
+                        code.marker_counts
+                            .insert(class.marker.clone(), class.number - 1);
+                        inline_lambda(
+                            &mut code,
+                            facades,
+                            &class.lambda,
+                            &class.callee,
+                            &below,
+                            &[],
+                            LambdaHints {
+                                source: None,
+                                expected: None,
+                                alias: None,
+                                box_in_scope: true,
+                                call_line: None,
+                            },
+                        )?;
+                        below_count += 1;
+                        raw_line(&mut code, first_line);
+                        index += 3;
+                    }
+                    _ => index += 1,
                 }
             }
-            (
-                Insn::Var(op::ALOAD, _),
-                Some(Insn::Var(op::ALOAD, argument)),
-                Some(Insn::Method(op::INVOKEINTERFACE, owner, name, _, _)),
-            ) if name == "invoke" && owner.starts_with("kotlin/jvm/functions/Function") => {
-                code.insn(Insn::Var(op::ALOAD, *argument));
-                let below = if lambda_calls == 0 {
-                    Vec::new()
-                } else {
-                    vec![Kind::A]
-                };
-                // Both calls invoke one lambda, which has one number in its markers.
-                code.marker_counts
-                    .insert(class.marker.clone(), class.number - 1);
-                inline_lambda(
-                    &mut code,
-                    facades,
-                    &class.lambda,
-                    &class.callee,
-                    &below,
-                    &[],
-                    LambdaHints {
-                        source: None,
-                        expected: None,
-                        alias: None,
-                        box_in_scope: true,
-                        call_line: None,
-                    },
-                )?;
-                lambda_calls += 1;
-                raw_line(&mut code, first_line);
-                index += 3;
+            (Insn::Var(op::ALOAD, slot), _, _) => {
+                code.insn(Insn::Var(op::ALOAD, *slot));
+                index += 1;
             }
             (Insn::Type(op::CHECKCAST, owner), _, _) => {
                 code.insn(Insn::Type(op::CHECKCAST, owner.clone()));
                 index += 1;
             }
-            (Insn::Method(op::INVOKESTATIC, owner, name, descriptor, interface), _, _) => {
+            (Insn::Method(opcode, owner, name, descriptor, interface), _, _) => {
                 code.insn(Insn::Method(
-                    op::INVOKESTATIC,
+                    *opcode,
                     owner.clone(),
                     name.clone(),
                     descriptor.clone(),
@@ -408,31 +552,6 @@ pub fn inlined_class<'a>(
     );
     compare.signature = method.signature.clone();
 
-    let mut init = Code::default();
-    let start = init.new_label();
-    init.mark(start);
-    init.this_local(&class.name, start);
-    init.insn(Insn::Var(op::ALOAD, 0));
-    init.insn(Insn::Method(
-        op::INVOKESPECIAL,
-        "java/lang/Object".to_owned(),
-        "<init>".to_owned(),
-        "()V".to_owned(),
-        false,
-    ));
-    init.op(op::RETURN);
-    let end = init.new_label();
-    init.mark(end);
-    let constructor = crate::data::method(
-        op::ACC_PUBLIC,
-        "<init>",
-        "()V".to_owned(),
-        init,
-        end,
-        Vec::new(),
-        Vec::new(),
-    );
-
     Ok(kt_asm::tree::ClassNode {
         version: library_class.version,
         access: library_class.access,
@@ -463,7 +582,7 @@ pub fn inlined_class<'a>(
                 ]),
             )],
         }],
-        fields: Vec::new(),
+        fields,
         methods: vec![constructor, compare],
     })
 }
@@ -2044,22 +2163,18 @@ fn inline_lambda<'a>(
     // The values under the lambda are spilled while its body runs, the top first. A top-level lambda's
     // spill slots are set when the method ends, after all its markers (`Code::finish`).
     let top_level = code.marker_scope.is_empty();
-    let spills: Vec<(u16, Kind)> = if top_level {
-        let mut offset = 0u16;
-        below
-            .iter()
-            .map(|kind| {
-                let spilled = (offset, *kind);
-                offset += if kind.wide() { 2 } else { 1 };
-                spilled
-            })
-            .collect()
-    } else {
-        below
-            .iter()
-            .map(|kind| (code.temporary(kind.descriptor()), *kind))
-            .collect()
-    };
+    // The slots are numbered from the bottom of the stack up, so the top value takes the highest.
+    let mut slots: Vec<u16> = vec![0; below.len()];
+    let mut offset = 0u16;
+    for (index, kind) in below.iter().enumerate().rev() {
+        slots[index] = if top_level {
+            offset
+        } else {
+            code.temporary(kind.descriptor())
+        };
+        offset += if kind.wide() { 2 } else { 1 };
+    }
+    let spills: Vec<(u16, Kind)> = slots.into_iter().zip(below.iter().copied()).collect();
     if alias.is_none() {
         // The values are on the stack in order, so the last parameter is the top of the stack.
         for (index, descriptor) in descriptors.iter().enumerate().rev() {
@@ -2128,6 +2243,7 @@ fn inline_lambda<'a>(
     code.in_reference = outer_reference;
     code.receiver = outer_receiver;
     let pushed = pushed?;
+    let mut result_temp: Option<(u16, String)> = None;
     let consumed = if unit {
         // A `Unit` lambda's value is dropped. The library pops the `Unit` that its call returns,
         // and otherwise the `Unit` object is pushed.
@@ -2175,9 +2291,37 @@ fn inline_lambda<'a>(
         if boxes && !box_in_scope {
             lambda::box_value(code, &result);
         }
+        // With more than one spilled value, the result is kept above them while they are reloaded.
+        if spills.len() >= 2 {
+            let descriptor = if boxes {
+                crate::lambda::boxed(&result)
+            } else {
+                result.clone()
+            };
+            let slot = if top_level {
+                let width: u16 = spills
+                    .iter()
+                    .map(|(_, kind)| if kind.wide() { 2 } else { 1 })
+                    .sum();
+                let index = code.insn_count();
+                code.store(&descriptor, 0);
+                code.spill_sites.push((index, width));
+                width
+            } else {
+                let end = spills
+                    .iter()
+                    .map(|(slot, kind)| slot + if kind.wide() { 2 } else { 1 })
+                    .max()
+                    .unwrap_or(0);
+                code.store(&descriptor, end);
+                end
+            };
+            result_temp = Some((slot, descriptor));
+        }
         consumed
     };
-    // The result is on top; each spilled value, from the bottom, goes back under it.
+    // With one spilled value the result is on top, and the value goes back under it with a `swap`. With
+    // more, the result is kept in a temporary while the values are reloaded, as kotlinc does.
     for (slot, kind) in spills.iter().rev() {
         if top_level {
             let index = code.insn_count();
@@ -2186,7 +2330,22 @@ fn inline_lambda<'a>(
         } else {
             code.load(kind.descriptor(), *slot);
         }
-        code.op(op::SWAP);
+        if result_temp.is_none() {
+            code.op(op::SWAP);
+        }
+    }
+    if let Some((slot, descriptor)) = result_temp {
+        if top_level {
+            let index = code.insn_count();
+            code.load(&descriptor, 0);
+            let width: u16 = spills
+                .iter()
+                .map(|(_, kind)| if kind.wide() { 2 } else { 1 })
+                .sum();
+            code.spill_sites.push((index, width));
+        } else {
+            code.load(&descriptor, slot);
+        }
     }
     Ok(consumed)
 }
