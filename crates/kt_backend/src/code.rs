@@ -122,6 +122,9 @@ pub struct Code<'a> {
     /// The loads and stores of the values under a top-level inline lambda, by their place in the code and
     /// their offset from the first spill slot, which the method sets once all its markers are known.
     pub spill_sites: Vec<(usize, u16)>,
+    /// Whether the last library expansion was of an `@InlineOnly` function, whose value ends with a `nop`
+    /// that a `return` of the value drops.
+    pub expansion_inline_only: bool,
     /// Whether the code is the body of a lambda, whose lambdas are named after it (`main$lambda$0$0`).
     pub is_lambda: bool,
     /// The first slot that is free: locals and temporaries are allocated from it, and a scope frees
@@ -539,6 +542,23 @@ impl<'a> Code<'a> {
     /// The code, whose variables end at the label `end` (the end of the method) unless their scope
     /// closed before. The table lists the closed scopes first, then the open locals, then the
     /// parameters, as kotlinc writes it.
+    /// Removes the `nop` that ends the code so far, if there is one, and says whether it did.
+    pub fn drop_last_nop(&mut self) -> bool {
+        // The labels after the `nop` (the end of its expansion) stay where they are.
+        let Some(at) = self
+            .insns
+            .iter()
+            .rposition(|insn| !matches!(insn, Insn::Label(_)))
+        else {
+            return false;
+        };
+        if matches!(self.insns[at], Insn::Op(op::NOP)) {
+            self.insns.remove(at);
+            return true;
+        }
+        false
+    }
+
     /// The number of instructions so far, which names the place of the next one.
     pub fn insn_count(&self) -> usize {
         self.insns.len()
@@ -592,6 +612,10 @@ impl<'a> Code<'a> {
 
     /// The return of a value of this descriptor (`RETURN` for `V`).
     pub fn return_value(&mut self, descriptor: &str) {
+        // The value of an `@InlineOnly` call is returned without the `nop` that ends its expansion.
+        if std::mem::take(&mut self.expansion_inline_only) {
+            self.drop_last_nop();
+        }
         self.op(match descriptor {
             "V" => op::RETURN,
             "J" => op::LRETURN,
@@ -1925,6 +1949,10 @@ fn expression_inner<'a>(
             match value {
                 Some(value) => {
                     let mut descriptor = expression(code, facades, value)?;
+                    // The value of an `@InlineOnly` call is returned without the `nop` that ends its expansion.
+                    if code.expansion_inline_only && matches!(value.as_ref(), Expr::Call { .. }) {
+                        code.drop_last_nop();
+                    }
                     if is_control_flow(value) {
                         code.line(*line);
                     }

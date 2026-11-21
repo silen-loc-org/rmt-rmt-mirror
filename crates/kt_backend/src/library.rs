@@ -1566,6 +1566,7 @@ pub fn expand<'a>(
         .iter()
         .rposition(|insn| !matches!(insn, Insn::Label(_)))
         .unwrap_or(0);
+    let has_jumps = insns.iter().any(|insn| matches!(insn, Insn::Jump(..)));
     let calls_function = insns.iter().any(|insn| {
         matches!(
             insn,
@@ -1750,9 +1751,21 @@ pub fn expand<'a>(
                     {
                         code.op(op::NOP);
                     }
+                    // An `@InlineOnly` value ends with a `nop` on the call's line, which a `return` of it drops.
+                    // Only a body with a jump (`isEmpty`, which tests its length) ends with it.
+                    let inline_value = (*opcode == op::ARETURN || *opcode == op::IRETURN)
+                        && library.inline_only
+                        && has_jumps
+                        && !unit_expansion
+                        && !code.in_reference;
+                    if inline_value {
+                        raw_line(code, call_line);
+                        code.op(op::NOP);
+                    }
                     // The return of the expansion is on the call's line; a reference has no lines.
                     if !code.in_reference
                         && !defer_call_line
+                        && !inline_value
                         && !(*opcode == op::RETURN && unit_expansion)
                     {
                         code.line_again(call_line);
@@ -1813,6 +1826,7 @@ pub fn expand<'a>(
     }
     // The expansion's slots are free again once its value is on the stack, as kotlinc frees them.
     code.free_temporaries(saved_slots);
+    code.expansion_inline_only = library.inline_only;
     // The value of a generic result that is kept unboxed has the type the call is expected to have.
     match expected {
         Some(expected) if result == OBJECT && expected.len() == 1 => Ok(expected.to_owned()),
