@@ -48,6 +48,9 @@ pub fn reference_instance<'a>(
 /// as a synthetic class: a top-level function, an extension, a static member, or a member with a
 /// primitive (or value class) parameter or result, which the class does not take.
 pub fn needs_lambda(function: &FunctionSymbol<'_>) -> bool {
+    if is_static_reference(function) {
+        return false;
+    }
     if matches!(function.owner, Owner::Package { .. })
         || function.receiver.is_some()
         || function.flags.is_static
@@ -66,6 +69,25 @@ pub fn needs_lambda(function: &FunctionSymbol<'_>) -> bool {
             && code::parameter_descriptor(parameter).is_ok_and(|d| !is_reference(&d))
     });
     primitive_parameter || !is_reference(&descriptor[close + 1..])
+}
+
+/// Whether a reference to the function is a class of its own, which calls a top-level function of the
+/// module: no receiver, no inline body, no default or `vararg` parameter, and reference types only.
+pub fn is_static_reference(function: &FunctionSymbol<'_>) -> bool {
+    if !matches!(function.owner, Owner::Package { .. })
+        || !matches!(function.origin, kt_front::symbols::Origin::Source { .. })
+        || function.receiver.is_some()
+        || function.flags.inline
+        || function.flags.is_static
+        || function.flags.jvm_static
+    {
+        return false;
+    }
+    function.params.iter().all(|parameter| {
+        !parameter.has_default
+            && parameter.vararg_element.is_none()
+            && code::parameter_descriptor(parameter).is_ok_and(|d| is_reference(&d))
+    })
 }
 
 /// The value of a reference to a member function bound to a receiver (`companion::f`, `Tag::of` with
@@ -115,11 +137,26 @@ fn reference_value_of<'a>(
     bound: Option<&kt_front::fir::Expr<'a>>,
     constructor: bool,
 ) -> Result<String, String> {
-    let Owner::Class(declaring) = &function.owner else {
-        return Err(format!(
-            "{}: a reference to a function that is not a member of a class is not lowered yet",
-            function.name
-        ));
+    // A top-level function of the module is called as a static method of its facade.
+    let is_static = is_static_reference(function) && bound.is_none() && !constructor;
+    let facade = match (&function.origin, is_static) {
+        (kt_front::symbols::Origin::Source { file }, true) => Some(
+            facades
+                .get(*file)
+                .ok_or_else(|| format!("{}: the file of the function is unknown", function.name))?
+                .clone(),
+        ),
+        _ => None,
+    };
+    let declaring = match &function.owner {
+        Owner::Class(declaring) => Some(declaring),
+        _ if is_static => None,
+        _ => {
+            return Err(format!(
+                "{}: a reference to a function that is not a member of a class is not lowered yet",
+                function.name
+            ));
+        }
     };
     // A `@JvmStatic` member of a companion is called on the companion, as a bound reference does.
     if function.receiver.is_some() || (function.flags.jvm_static && bound.is_none()) {
@@ -150,7 +187,7 @@ fn reference_value_of<'a>(
     };
     // The function type takes the receiver, then the first parameters, unless the reference is bound
     // to its receiver; the rest must have defaults.
-    let provided = if bound.is_some() || constructor {
+    let provided = if bound.is_some() || constructor || is_static {
         params.len()
     } else {
         params.len().saturating_sub(1)
@@ -167,8 +204,14 @@ fn reference_value_of<'a>(
             function.name
         ));
     }
-    let owner = code::jvm_name(&declaring.internal_name());
-    let owner_interface = code::owner_is_interface(facades, declaring);
+    let (owner, owner_interface) = match (&facade, declaring) {
+        (Some(facade), _) => (facade.clone(), false),
+        (None, Some(declaring)) => (
+            code::jvm_name(&declaring.internal_name()),
+            code::owner_is_interface(facades, declaring),
+        ),
+        (None, None) => unreachable!("a reference has a declaring class or a facade"),
+    };
     let member_descriptor = code::function_descriptor(function)?;
     // A constructor's JVM descriptor returns `void`, whatever the type of the object it makes.
     let member_descriptor = if constructor {
@@ -213,6 +256,7 @@ fn reference_value_of<'a>(
         outer: &outer,
         method: &method_name,
         enclosing: &code.function_descriptor,
+        is_static,
     })?;
     facades.add_synthetic(class);
     match bound {
@@ -268,6 +312,10 @@ fn reference_value_of<'a>(
         ));
         return Ok("Lkotlin/reflect/KFunction;".to_owned());
     }
+    // The singleton of an unbound reference is its own class, which implements the function type.
+    if bound.is_none() && !constructor {
+        return Ok(format!("L{name};"));
+    }
     code.insn(Insn::Type(op::CHECKCAST, interface.clone()));
     Ok(format!("L{interface};"))
 }
@@ -301,6 +349,8 @@ struct ReferenceClass<'r, 'a> {
     function: &'r FunctionSymbol<'a>,
     /// The number of the member's parameters that the function type passes; the others are defaults.
     provided: usize,
+    /// Whether the function is a top-level function, called as a static method of its facade.
+    is_static: bool,
     /// The parameter types of the function type: the receiver, then the parameters.
     params: &'r [Type],
     member_descriptor: &'r str,
@@ -330,12 +380,12 @@ fn reference_class<'a>(class: &ReferenceClass<'_, 'a>) -> Result<ClassNode, Stri
     };
 
     // The parameters of `invoke`: the receiver, then the parameters that the function type passes.
-    let mut parameters = if class.bound || class.constructor {
+    let mut parameters = if class.bound || class.constructor || class.is_static {
         Vec::new()
     } else {
         vec![(format!("L{};", class.owner), true)]
     };
-    let skipped = usize::from(!class.bound && !class.constructor);
+    let skipped = usize::from(!class.bound && !class.constructor && !class.is_static);
     for (value, ty) in function
         .params
         .iter()
@@ -395,7 +445,8 @@ fn reference_class<'a>(class: &ReferenceClass<'_, 'a>) -> Result<ClassNode, Stri
     init.insn(Insn::Ldc(Constant::String(format!(
         "{jvm_name}{descriptor}"
     ))));
-    init.push_int(0);
+    // The last argument is the flags: `1` for a top-level function, which has no owner class.
+    init.push_int(i32::from(class.is_static));
     init.insn(Insn::Method(
         op::INVOKESPECIAL,
         class.superclass.to_owned(),
@@ -476,7 +527,15 @@ fn reference_class<'a>(class: &ReferenceClass<'_, 'a>) -> Result<ClassNode, Stri
         code::placeholder(&mut invoke, &code::descriptor(&parameter.ty)?)?;
         mask |= 1 << index;
     }
-    if mask == 0 && class.constructor {
+    if class.is_static {
+        invoke.insn(Insn::Method(
+            op::INVOKESTATIC,
+            class.owner.to_owned(),
+            jvm_name.clone(),
+            descriptor.to_owned(),
+            false,
+        ));
+    } else if mask == 0 && class.constructor {
         invoke.insn(Insn::Method(
             op::INVOKESPECIAL,
             class.owner.to_owned(),
