@@ -285,7 +285,10 @@ fn source_map(
     let mut text = format!(
         "SMAP\n{source_file}\nKotlin\n*S Kotlin\n*F\n+ 1 {source_file}\n{simple}\n{files}*L\n1#1,{lines}:1\n"
     );
-    for range in &ranges {
+    // The mappings of each source file come together, in the order of their output lines.
+    let mut mapped = ranges.clone();
+    mapped.sort_by_key(|range| (range.file, range.virt));
+    for range in &mapped {
         text.push_str(&format!(
             "{}#{}{}:{}\n",
             range.first,
@@ -297,7 +300,7 @@ fn source_map(
     text.push_str(&format!(
         "*S KotlinDebug\n*F\n+ 1 {source_file}\n{simple}\n*L\n"
     ));
-    for range in &ranges {
+    for range in &mapped {
         text.push_str(&format!(
             "{}#1:{}{}\n",
             range.call_line,

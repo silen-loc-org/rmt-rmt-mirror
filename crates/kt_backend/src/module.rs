@@ -218,13 +218,16 @@ impl<'a> Module<'a> {
             .collect();
         let interface_defaults = close_interface_defaults(check, interface_defaults);
         let mut inline = HashMap::new();
-        for functions in &check.functions {
-            for function in functions {
-                if let Some(body) = inline_body(function)
-                    && let Some(key) = key(&function.symbol)
-                {
-                    inline.insert(key, body);
-                }
+        let members = check
+            .classes
+            .iter()
+            .flatten()
+            .flat_map(|class| class.functions.iter());
+        for function in check.functions.iter().flatten().chain(members) {
+            if let Some(body) = inline_body(function)
+                && let Some(key) = key(&function.symbol)
+            {
+                inline.insert(key, body);
             }
         }
         let function_arities = check
@@ -575,14 +578,14 @@ impl<'a> Module<'a> {
     }
 
     /// Records an expansion of `body` at `call_line` in `file`, and returns its first virtual line.
-    pub fn expand(&self, file: usize, body: &InlineBody<'a>, call_line: u32) -> u32 {
+    pub fn expand(&self, file: usize, body: &InlineBody<'a>, call_line: u32, source: u32) -> u32 {
         let count = body.end_line - body.first_line + 1;
         let mut files = self.files.borrow_mut();
         let lines = &mut files[file];
         let virt = lines.next;
         lines.next += count;
         lines.ranges.push(InlineRange {
-            file: 1,
+            file: source,
             first: body.first_line,
             count,
             virt,
@@ -598,6 +601,11 @@ impl<'a> Module<'a> {
 
     /// The source map id of a library source file that the file's inlined code comes from, which is
     /// registered on first use.
+    /// The facade of a source file, which its class file's own lines are mapped to.
+    pub fn facade_of(&self, file: usize) -> &str {
+        &self.facades[file]
+    }
+
     pub fn source_id(&self, file: usize, name: &str, facade: &str) -> u32 {
         let mut files = self.files.borrow_mut();
         let sources = &mut files[file].sources;

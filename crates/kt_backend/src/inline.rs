@@ -22,6 +22,7 @@ pub fn expand<'a>(
     code: &mut Code<'a>,
     facades: &Module<'a>,
     callee: &FunctionSymbol<'a>,
+    receiver: Option<&Expr<'a>>,
     type_args: &[Type],
     args: &[Argument<'a>],
     call_line: u32,
@@ -29,6 +30,19 @@ pub fn expand<'a>(
     let body = facades
         .inline(callee)
         .ok_or_else(|| format!("{}: not an inline function", callee.name))?;
+    // A member's receiver is evaluated first, into a temporary that its `this` reads, as kotlinc has it.
+    let receiver_slot = match receiver {
+        Some(receiver) => {
+            let descriptor = expression(code, facades, receiver)?;
+            let slot = code.temporary(&descriptor);
+            code.store(&descriptor, slot);
+            Some((slot, descriptor, code.here()))
+        }
+        None => None,
+    };
+    // The locals of an expansion inside another one are renamed once more, as kotlinc renames the
+    // locals of the inlined bytecode: `this_$iv`, then `this_$iv$iv`.
+    let iv = "$iv".repeat(code.frames.len() + 1);
     let mut params = HashMap::new();
     let mut values = Vec::new();
     for (index, (argument, id)) in args.iter().zip(&body.parameters).enumerate() {
@@ -53,7 +67,7 @@ pub fn expand<'a>(
                     *id,
                     slot,
                     descriptor.clone(),
-                    format!("{}$iv", parameter.name),
+                    format!("{}{iv}", parameter.name),
                 ));
             }
             _ => {
@@ -64,15 +78,30 @@ pub fn expand<'a>(
             }
         }
     }
-    let virt = facades.expand(code.file, body, call_line);
+    // A member of a class other than the file's facade is a source of its own in the source map.
+    let source = match &callee.owner {
+        kt_front::symbols::Owner::Class(declaring)
+            if declaring.internal_name() != facades.facade_of(code.file) =>
+        {
+            let name = facades.file_name(code.file);
+            facades.source_id(code.file, &name, &declaring.internal_name())
+        }
+        _ => 1,
+    };
+    // The source map records the call that the outermost expansion is made at.
+    let range_call_line = code
+        .frames
+        .first()
+        .map_or(call_line, |frame| frame.call_line);
+    let virt = facades.expand(code.file, body, range_call_line, source);
+    // A type argument that is a type parameter of the caller's expansion is the call's own argument.
+    let resolved: Vec<Type> = type_args
+        .iter()
+        .map(|ty| code::substitute_reified(ty, &code.reified))
+        .collect();
     let outer_reified = std::mem::replace(
         &mut code.reified,
-        callee
-            .type_params
-            .iter()
-            .copied()
-            .zip(type_args.iter().cloned())
-            .collect(),
+        callee.type_params.iter().copied().zip(resolved).collect(),
     );
     let scope = code.open_scope();
     let slot = code.temporary("I");
@@ -81,17 +110,31 @@ pub fn expand<'a>(
     code.store("I", slot);
     let start = code.here();
     code.name_local(&format!("$i$f${}", body.name), "I", slot, start);
+    if let Some((slot, descriptor, receiver_start)) = &receiver_slot {
+        code.name_local(&format!("this_{iv}"), descriptor, *slot, *receiver_start);
+    }
     // A value argument's local is named after its parameter, `x$iv`, from the marker to the end.
     for (_, slot, descriptor, name) in &values {
         code.name_local(name, descriptor, *slot, marker_start);
     }
     let callee_descriptor = code::function_descriptor(callee)?;
+    let callee_owner = match &callee.owner {
+        kt_front::symbols::Owner::Class(declaring) => declaring.internal_name(),
+        _ => code.owner.clone(),
+    };
+    code.expansions += 1;
     code.frames.push(crate::code::Frame {
         slots: std::mem::take(&mut code.slots),
         names: std::mem::take(&mut code.names),
         types: std::mem::take(&mut code.types),
         callee: std::mem::replace(&mut code.callee, body.name.clone()),
         callee_descriptor: std::mem::replace(&mut code.callee_descriptor, callee_descriptor),
+        callee_owner: std::mem::replace(&mut code.callee_owner, callee_owner),
+        call_line,
+        inline_this: std::mem::replace(
+            &mut code.inline_this,
+            receiver_slot.map(|(slot, descriptor, _)| (slot, descriptor)),
+        ),
         line_map: code.line_map.replace((body.first_line, virt)),
         params: std::mem::replace(&mut code.params, params),
     });
@@ -99,16 +142,21 @@ pub fn expand<'a>(
     for (id, slot, descriptor, _) in values {
         code.slots.insert(id, (slot, descriptor));
     }
+    let expansions = code.expansions;
     let value = inline_body(code, facades, body)?;
-    // The end of an expansion with a lambda parameter is a `nop` on the body's last line; one without a
-    // lambda has none, and the value is read again on the line of the call.
+    // The end of an expansion with a lambda parameter is a `nop` on the body's last line; one with a nested
+    // expansion has the `nop` too. One without either has none, and the value is read again on the line of
+    // the call.
     let with_lambda = callee
         .params
         .iter()
         .any(|parameter| crate::lambda::is_function_type(&parameter.ty));
+    let nested = code.expansions != expansions;
     if with_lambda {
         let end_line = code.map_line(body.end_line);
         code.line_forced(end_line);
+        code.op(op::NOP);
+    } else if nested {
         code.op(op::NOP);
     }
     let frame = code
@@ -120,6 +168,8 @@ pub fn expand<'a>(
     code.types = frame.types;
     code.callee = frame.callee;
     code.callee_descriptor = frame.callee_descriptor;
+    code.callee_owner = frame.callee_owner;
+    code.inline_this = frame.inline_this;
     code.line_map = frame.line_map;
     code.params = frame.params;
     code.reified = outer_reified;

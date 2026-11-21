@@ -5,7 +5,6 @@
 //! trailing parameters have defaults that the function type leaves out is called through its
 //! `$default` method, and the class extends `AdaptedFunctionReference`.
 
-use std::collections::HashMap;
 use std::rc::Rc;
 
 use kt_asm::annotation::AnnotationValue;
@@ -13,7 +12,7 @@ use kt_asm::opcodes as op;
 use kt_asm::symbols::Constant;
 use kt_asm::tree::{AnnotationNode, ClassNode, FieldNode, InnerClassNode, Insn};
 use kt_front::symbols::{FunctionSymbol, Owner, PropertySymbol};
-use kt_front::types::{Type, TypeArg, TypeParamId, Variance};
+use kt_front::types::{Type, TypeArg};
 use kt_metadata::METADATA_VERSION;
 
 use crate::class::function_bridge;
@@ -429,7 +428,7 @@ fn reference_value_of<'a>(
     // An `enumValueOf` reference in an inlined body is a copy of its class, typed with the reified
     // type arguments of the call, and named after the caller (`MainKt$main$$inlined$pick$1`).
     let copy = is_enum_value_of(function) && !code.frames.is_empty();
-    let reified_ty = copy.then(|| substitute_reified(ty_in, &code.reified));
+    let reified_ty = copy.then(|| code::substitute_reified(ty_in, &code.reified));
     let ty = reified_ty.as_ref().unwrap_or(ty_in);
     // A top-level function of the module is called as a static method of its facade, and so is a
     // function of a library: its class's `invoke` is the lambda's call.
@@ -544,18 +543,20 @@ fn reference_value_of<'a>(
     // `enumValueOf` is a reified built-in: its class needs the reification check, and its signatures
     // write the function type's result as the type parameter. A copy has the call's type instead.
     let enum_value = is_enum_value_of(function);
-    let result_signature = if enum_value && !copy {
+    let result_signature = if enum_value {
         Some(code::generic_type_signature(
             &result_type,
             &code.type_names,
         )?)
-    } else if copy {
-        Some(code::generic_type_signature(&result_type, &[])?)
     } else {
         None
     };
     let source = enum_value.then(|| (facades.file_name(code.file), facades.line_count(code.file)));
-    if enum_value && !copy {
+    // A reference whose type is still a type parameter of the function (a copy in an inline body that
+    // has no call type) is reified by the function, as the reference class is.
+    let reifies = enum_value && (!copy || matches!(result_type, Type::Param { .. }));
+    let class_reifies = enum_value && !copy;
+    if reifies {
         code.insn(Insn::Method(
             op::INVOKESTATIC,
             INTRINSICS.to_owned(),
@@ -564,8 +565,9 @@ fn reference_value_of<'a>(
             false,
         ));
     }
+    let (root, root_owner, root_descriptor) = code.outermost_callee();
     let (name, method) = if copy {
-        let name = facades.inlined_name(&code.owner, &code.function_name, &code.callee);
+        let name = facades.inlined_name(&code.owner, &code.function_name, &root);
         (name, Some(code.function_name.clone()))
     } else {
         let naming = naming(code);
@@ -575,12 +577,9 @@ fn reference_value_of<'a>(
     };
     // A copy is named for the class of the inlined function's reference (`MainKt$pick$1`).
     let copy_of = copy.then(|| CopyOf {
-        source: format!("{}${}$1", code.owner, code.callee),
-        header: (
-            code.owner.clone(),
-            code.callee.clone(),
-            code.callee_descriptor.clone(),
-        ),
+        source: format!("{}${}$1", code.callee_owner, code.callee),
+        header: (root_owner, root, root_descriptor),
+        generic: matches!(result_type, Type::Param { .. }),
     });
     let class = reference_class(
         &ReferenceClass {
@@ -603,6 +602,7 @@ fn reference_value_of<'a>(
             outer: &code.owner,
             method: method.as_deref(),
             copy_of,
+            reifies: class_reifies,
             enclosing: &code.function_descriptor,
             is_static,
             body: body_lambda.as_ref(),
@@ -701,6 +701,9 @@ struct CopyOf {
     /// The inline function that the copy is made from, whose outer class and method the class file
     /// writes first, as kotlinc does before the caller's `EnclosingMethod`.
     header: (String, String, String),
+    /// Whether the copy's type is still a type parameter of its function (`xi` 944, as the reference
+    /// class of that function has it).
+    generic: bool,
 }
 
 /// What a reference class is made of.
@@ -730,6 +733,8 @@ struct ReferenceClass<'r, 'a> {
     source: Option<(String, u32)>,
     /// The copy of an inlined body's class, when the reference is in an inlined body.
     copy_of: Option<CopyOf>,
+    /// Whether the class is reified by its function: its static initializer checks it.
+    reifies: bool,
     /// The parameter types of the function type: the receiver, then the parameters.
     params: &'r [Type],
     member_descriptor: &'r str,
@@ -1056,7 +1061,7 @@ fn reference_class<'a>(
     let mut clinit = Code::default();
     let start = clinit.new_label();
     clinit.mark(start);
-    if class.result_signature.is_some() && class.copy_of.is_none() {
+    if class.reifies {
         clinit.insn(Insn::Method(
             op::INVOKESTATIC,
             INTRINSICS.to_owned(),
@@ -1149,13 +1154,17 @@ fn reference_class<'a>(
             }
             entries
         },
-        visible_annotations: vec![synthetic_metadata(if class.copy_of.is_some() {
-            INLINED_COPY_EXTRA_FLAGS
-        } else if class.source.is_some() {
-            ENUM_VALUE_OF_EXTRA_FLAGS
-        } else {
-            SYNTHETIC_EXTRA_FLAGS
-        })],
+        visible_annotations: vec![synthetic_metadata(
+            if class.copy_of.as_ref().is_some_and(|copy| copy.generic) {
+                ENUM_VALUE_OF_EXTRA_FLAGS
+            } else if class.copy_of.is_some() {
+                INLINED_COPY_EXTRA_FLAGS
+            } else if class.source.is_some() {
+                ENUM_VALUE_OF_EXTRA_FLAGS
+            } else {
+                SYNTHETIC_EXTRA_FLAGS
+            },
+        )],
         invisible_annotations: source_text
             .map(|text| {
                 vec![AnnotationNode {
@@ -1218,13 +1227,4 @@ fn synthetic_metadata(extra_flags: i32) -> AnnotationNode {
             ("xi".to_owned(), AnnotationValue::Int(extra_flags)),
         ],
     }
-}
-
-/// The type with its reified type parameters replaced by the types of the call that inlines them.
-fn substitute_reified(ty: &Type, reified: &[(TypeParamId, Type)]) -> Type {
-    let map: HashMap<TypeParamId, TypeArg> = reified
-        .iter()
-        .map(|(id, argument)| (*id, TypeArg::Type(Variance::Invariant, argument.clone())))
-        .collect();
-    kt_front::session::substitute(ty, &map)
 }

@@ -23,6 +23,9 @@ pub struct Frame<'a> {
     pub(crate) types: HashMap<LocalId, Type>,
     pub(crate) callee: String,
     pub(crate) callee_descriptor: String,
+    pub(crate) callee_owner: String,
+    pub(crate) call_line: u32,
+    pub(crate) inline_this: Option<(u16, String)>,
     pub(crate) line_map: Option<(u32, u32)>,
     pub(crate) params: HashMap<LocalId, (String, Rc<Lambda<'a>>)>,
 }
@@ -81,6 +84,14 @@ pub struct Code<'a> {
     pub callee: String,
     /// The JVM descriptor of the inline function being expanded.
     pub callee_descriptor: String,
+    /// The class that declares the inline function being expanded, or the caller's class for a top-level
+    /// function.
+    pub callee_owner: String,
+    /// How many expansions the code has made, which tells whether an expansion has a nested one.
+    pub expansions: usize,
+    /// The slot and descriptor of the receiver that the inline function's `this` reads, when it is a
+    /// member expanded on a receiver (`$this$enum`).
+    pub inline_this: Option<(u16, String)>,
     pub line_map: Option<(u32, u32)>,
     /// The lambdas that the parameters of the inline function being expanded stand for.
     pub params: HashMap<LocalId, (String, Rc<Lambda<'a>>)>,
@@ -176,6 +187,25 @@ pub struct Code<'a> {
 
 /// The local that stands for a receiver already on the stack, in a safe call.
 pub(crate) const STACKED: LocalId = LocalId::MAX;
+
+impl<'a> Code<'a> {
+    /// The inline function whose expansion the code is in first, with its class and descriptor: kotlinc
+    /// inlines the bytecode of that function, so a class that its body refers to is copied under its name.
+    pub fn outermost_callee(&self) -> (String, String, String) {
+        match self.frames.get(1) {
+            Some(frame) => (
+                frame.callee.clone(),
+                frame.callee_owner.clone(),
+                frame.callee_descriptor.clone(),
+            ),
+            None => (
+                self.callee.clone(),
+                self.callee_owner.clone(),
+                self.callee_descriptor.clone(),
+            ),
+        }
+    }
+}
 
 impl<'a> Code<'a> {
     pub fn new_label(&mut self) -> usize {
@@ -1120,8 +1150,25 @@ fn expression_inner<'a>(
             {
                 return crate::lambda::invoke(code, facades, receiver, function, args, &expr.ty());
             }
-            if dispatch.is_none() && function.flags.inline && facades.inline(function).is_some() {
-                return crate::inline::expand(code, facades, function, type_args, args, *line);
+            // A member is expanded on an object (its receiver is stored, as kotlinc does), and a companion's
+            // or a class's member is still called; a `noinline` lambda used as a value is not lowered yet.
+            let object_receiver = match dispatch.as_deref() {
+                None => true,
+                Some(Expr::Object {
+                    companion_of: None, ..
+                }) => true,
+                Some(_) => false,
+            };
+            if object_receiver && function.flags.inline && facades.inline(function).is_some() {
+                return crate::inline::expand(
+                    code,
+                    facades,
+                    function,
+                    dispatch.as_deref(),
+                    type_args,
+                    args,
+                    *line,
+                );
             }
             // A conversion of a primitive (`n.toByte()`) is its conversion instruction, as kotlinc has it.
             if let (Some(receiver), Origin::Builtin | Origin::Kotlin, Owner::Class(_)) =
@@ -6526,6 +6573,12 @@ pub fn load_current_this<'a>(code: &mut Code<'a>) -> Result<String, String> {
 pub fn load_this<'a>(code: &mut Code<'a>, class: &ClassId) -> Result<String, String> {
     let name = class.internal_name();
     let descriptor = format!("L{name};");
+    if let Some((slot, receiver)) = code.inline_this.clone()
+        && receiver == descriptor
+    {
+        code.load(&descriptor, slot);
+        return Ok(descriptor);
+    }
     let slot = code.this_slot;
     if code.this_class.as_deref() == Some(name.as_str())
         && let Some(slot) = slot
@@ -6790,4 +6843,13 @@ fn primitive_array_type(constructor: &FunctionSymbol<'_>) -> Option<(&'static st
         "kotlin/DoubleArray" => Some(("D", op::T_DOUBLE)),
         _ => None,
     }
+}
+
+/// The type with its reified type parameters replaced by the types of the call that inlines them.
+pub fn substitute_reified(ty: &Type, reified: &[(TypeParamId, Type)]) -> Type {
+    let map: HashMap<TypeParamId, TypeArg> = reified
+        .iter()
+        .map(|(id, argument)| (*id, TypeArg::Type(Variance::Invariant, argument.clone())))
+        .collect();
+    kt_front::session::substitute(ty, &map)
 }
