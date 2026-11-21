@@ -107,16 +107,30 @@ pub fn compile<'a>(
                     *entry = full.clone();
                 }
             }
-            // The nested classes that the class declares are listed too.
-            for simple in &checked.symbol.nested {
-                let name = format!("{}${simple}", class.name);
-                if let Some(entry) = nested.iter().find(|entry| entry.name == name)
-                    && !class.inner_classes.iter().any(|known| known.name == name)
-                {
-                    class.inner_classes.push(entry.clone());
-                }
-            }
-            referenced_nested(&mut class, &nested, &shared.synthetic_entries());
+            // The nested classes that the class declares are listed after the classes its static
+            // initializer refers to, and before those its other methods refer to, as kotlinc lists them.
+            let declared: Vec<_> = checked
+                .symbol
+                .nested
+                .iter()
+                .filter_map(|simple| {
+                    let name = format!("{}${simple}", class.name);
+                    nested.iter().find(|entry| entry.name == name).cloned()
+                })
+                .collect();
+            let mut declared = declared;
+            declared.sort_by_key(|entry| entry.inner.as_deref() != Some("Companion"));
+            class
+                .inner_classes
+                .retain(|known| !declared.iter().any(|entry| entry.name == known.name));
+            referenced_nested(
+                &mut class,
+                &nested,
+                &shared.synthetic_entries(),
+                Scan::Initializer,
+            );
+            class.inner_classes.extend(declared);
+            referenced_nested(&mut class, &nested, &shared.synthetic_entries(), Scan::Rest);
             outer_classes_first(&mut class, &nested);
             outputs.push(Output {
                 path: format!("{}.class", class.name),
@@ -169,7 +183,13 @@ pub fn compile<'a>(
             &alias_deprecations,
         )?;
         shared.add_enum_mappings(&facade);
-        referenced_nested(&mut class, &nested, &shared.synthetic_entries());
+        referenced_nested(
+            &mut class,
+            &nested,
+            &shared.synthetic_entries(),
+            Scan::Initializer,
+        );
+        referenced_nested(&mut class, &nested, &shared.synthetic_entries(), Scan::Rest);
         if let Some(text) = source_map(&shared, index, &facade, &source_file, file.lines) {
             class.source_debug = Some(text.clone());
             class
@@ -286,16 +306,32 @@ fn count_suffix(count: u32) -> String {
     }
 }
 
-/// Adds the `InnerClasses` entry of each nested class that the class refers to, in the order of
-/// the first reference, as kotlinc does.
+/// Which part of a class's methods a pass of `referenced_nested` scans, and which classes it lists.
+#[derive(Clone, Copy, PartialEq)]
+enum Scan {
+    /// The static initializer, for the synthetic classes it makes.
+    Initializer,
+    /// Every method, for the nested and the synthetic classes they refer to, listed by name.
+    Rest,
+    /// Every method, for the nested and the synthetic classes at once, in the order of the references.
+    All,
+}
+
+/// Adds the `InnerClasses` entry of each nested class that the class refers to. kotlinc lists the
+/// synthetic classes of the static initializer first, in the order they are made; the declared nested
+/// classes come next, and the rest (the classes that the methods refer to) are listed by name.
 fn referenced_nested(
     class: &mut kt_asm::tree::ClassNode,
     nested: &[kt_asm::tree::InnerClassNode],
     synthetic: &[kt_asm::tree::InnerClassNode],
+    scan: Scan,
 ) {
     use kt_asm::tree::Insn;
     let mut owners = Vec::new();
-    for method in &class.methods {
+    for method in class.methods.iter().filter(|method| match scan {
+        Scan::Initializer => method.name == "<clinit>",
+        _ => true,
+    }) {
         let Some(code) = &method.code else {
             continue;
         };
@@ -317,42 +353,50 @@ fn referenced_nested(
     // A library's companion that the class reads is a public static final nested class, which the
     // class lists (`Duration.Companion`).
     let mut nested = nested.to_vec();
-    for owner in &owners {
-        if owner.ends_with("$Companion") && !nested.iter().any(|entry| &entry.name == owner) {
-            let outer = owner.rsplit_once('$').map(|(outer, _)| outer.to_owned());
-            nested.push(kt_asm::tree::InnerClassNode {
-                name: owner.clone(),
-                outer,
-                inner: Some("Companion".to_owned()),
-                access: kt_asm::opcodes::ACC_PUBLIC
-                    | kt_asm::opcodes::ACC_STATIC
-                    | kt_asm::opcodes::ACC_FINAL,
-            });
+    if scan != Scan::Initializer {
+        for owner in &owners {
+            if owner.ends_with("$Companion") && !nested.iter().any(|entry| &entry.name == owner) {
+                let outer = owner.rsplit_once('$').map(|(outer, _)| outer.to_owned());
+                nested.push(kt_asm::tree::InnerClassNode {
+                    name: owner.clone(),
+                    outer,
+                    inner: Some("Companion".to_owned()),
+                    access: kt_asm::opcodes::ACC_PUBLIC
+                        | kt_asm::opcodes::ACC_STATIC
+                        | kt_asm::opcodes::ACC_FINAL,
+                });
+            }
         }
     }
     // A nested class brings its outer classes, which the class file lists too, outermost first.
+    let known: Vec<&kt_asm::tree::InnerClassNode> = match scan {
+        Scan::Initializer => synthetic.iter().collect(),
+        Scan::Rest | Scan::All => nested.iter().chain(synthetic).collect(),
+    };
+    let mut found: Vec<&kt_asm::tree::InnerClassNode> = Vec::new();
     for owner in owners {
         let mut chain = Vec::new();
         let mut name = owner.as_str();
-        while let Some(entry) = nested
-            .iter()
-            .chain(synthetic)
-            .find(|entry| entry.name == name)
-        {
-            chain.push(entry);
+        while let Some(entry) = known.iter().find(|entry| entry.name == name) {
+            chain.push(*entry);
             match name.rfind('$') {
                 Some(index) => name = &name[..index],
                 None => break,
             }
         }
-        for entry in chain.into_iter().rev() {
-            if !class
-                .inner_classes
-                .iter()
-                .any(|known| known.name == entry.name)
-            {
-                class.inner_classes.push(entry.clone());
-            }
+        found.extend(chain.into_iter().rev());
+    }
+    // The synthetic classes of the methods are listed by name, as kotlinc lists them.
+    if scan == Scan::Rest {
+        found.sort_by(|a, b| a.name.cmp(&b.name));
+    }
+    for entry in found {
+        if !class
+            .inner_classes
+            .iter()
+            .any(|known| known.name == entry.name)
+        {
+            class.inner_classes.push(entry.clone());
         }
     }
 }
@@ -428,7 +472,7 @@ fn push_synthetic(
 ) {
     for mut class in shared.take_synthetic() {
         class.source_file = Some(source_file.to_owned());
-        referenced_nested(&mut class, nested, &shared.synthetic_entries());
+        referenced_nested(&mut class, nested, &shared.synthetic_entries(), Scan::All);
         outputs.push(Output {
             path: format!("{}.class", class.name),
             bytes: class.to_bytes(),

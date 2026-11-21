@@ -93,6 +93,10 @@ pub struct Code<'a> {
     pub reference_local: Option<String>,
     /// Whether that local has no declared type, so that the reference is typed `KFunction`.
     pub reference_reflect: bool,
+    /// The class that a reference is named after when it is in a companion's property initializer,
+    /// which runs in the outer class's static initializer (`Outer$Companion$x$1`); the reference is
+    /// enclosed by the outer class without a method.
+    pub reference_scope: Option<String>,
     /// Whether the code is the body of a lambda, whose lambdas are named after it (`main$lambda$0$0`).
     pub is_lambda: bool,
     /// The first slot that is free: locals and temporaries are allocated from it, and a scope frees
@@ -1356,6 +1360,15 @@ fn expression_inner<'a>(
             line,
         } => {
             crate::reference::constructor_reference_instance(code, facades, constructor, ty, *line)
+        }
+        // A reference to a member property, as a function value, is the lambda that reads it.
+        Expr::CallableReference {
+            target: kt_front::fir::CallableTarget::Property(property),
+            bound: None,
+            line,
+            ..
+        } if crate::reference::is_member_property(property) && !code.reference_reflect => {
+            crate::reference::property_instance(code, facades, property, *line)
         }
         // A reference to a member property, as a function value, is the lambda that reads it.
         Expr::CallableReference {

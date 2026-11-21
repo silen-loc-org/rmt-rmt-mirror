@@ -2472,7 +2472,12 @@ fn companion_statics<'a>(
             Vec::new(),
         ));
         code.line(initialized.line);
-        let pushed = code::expression(&mut code, facades, initializer)?;
+        code.reference_scope = Some(companion_name.clone());
+        let function = std::mem::replace(&mut code.function_name, property.name.clone());
+        let pushed = code::expression(&mut code, facades, initializer);
+        code.function_name = function;
+        code.reference_scope = None;
+        let pushed = pushed?;
         code::checkcast_parameter(&mut code, initializer, &pushed, &property.ty)?;
         code.insn(Insn::Field(
             op::PUTSTATIC,

@@ -11,7 +11,7 @@ use kt_asm::annotation::AnnotationValue;
 use kt_asm::opcodes as op;
 use kt_asm::symbols::Constant;
 use kt_asm::tree::{AnnotationNode, ClassNode, FieldNode, InnerClassNode, Insn};
-use kt_front::symbols::{FunctionSymbol, Owner};
+use kt_front::symbols::{FunctionSymbol, Owner, PropertySymbol};
 use kt_front::types::{Type, TypeArg};
 use kt_metadata::METADATA_VERSION;
 
@@ -24,6 +24,7 @@ use crate::module::Module;
 
 const SUPER: &str = "kotlin/jvm/internal/FunctionReferenceImpl";
 const ADAPTED_SUPER: &str = "kotlin/jvm/internal/AdaptedFunctionReference";
+const PROPERTY_SUPER: &str = "kotlin/jvm/internal/PropertyReference1Impl";
 const OBJECT: &str = "Ljava/lang/Object;";
 const INTRINSICS: &str = "kotlin/jvm/internal/Intrinsics";
 /// The class flags of a reference class: `final`, `super` and `synthetic`.
@@ -132,6 +133,190 @@ pub fn is_library_reference(function: &FunctionSymbol<'_>) -> bool {
                 && parameter.vararg_element.is_none()
                 && code::parameter_descriptor(parameter).is_ok_and(|d| is_reference(&d))
         })
+}
+
+/// Whether an unbound reference to the property is a class of its own: a read-only member property of
+/// a source class, which the class reads through its getter. Other properties are lambdas.
+pub fn is_member_property(property: &PropertySymbol<'_>) -> bool {
+    matches!(property.owner, Owner::Class(_))
+        && matches!(property.origin, kt_front::symbols::Origin::Source { .. })
+        && !property.is_var
+        && !property.is_const
+        && !property.is_static
+        && !property.java_field
+        && property.receiver.is_none()
+        && property.getter_jvm.is_none()
+        && property.type_params.is_empty()
+        && code::descriptor(&property.ty).is_ok()
+}
+
+/// The value of an unbound reference to a member property (`TraceId::value`): an instance of a
+/// synthetic class that extends `PropertyReference1Impl`. Its constructor gives the owner, the name and
+/// the getter, and its `get` calls the getter; it is named and enclosed as a function reference is.
+pub fn property_instance<'a>(
+    code: &mut Code<'a>,
+    facades: &Module<'a>,
+    property: &Rc<kt_front::symbols::PropertySymbol<'a>>,
+    line: u32,
+) -> Result<String, String> {
+    let Owner::Class(owner) = &property.owner else {
+        return Err(format!(
+            "{}: a reference to a property of a file is not lowered yet",
+            property.name
+        ));
+    };
+    let owner = owner.internal_name();
+    let descriptor = code::descriptor(&property.ty)?;
+    let getter = code::getter_name(&property.name);
+    let getter_descriptor = format!("(){descriptor}");
+    let outer = code
+        .reference_scope
+        .clone()
+        .unwrap_or_else(|| code.owner.clone());
+    let scoped = code.reference_scope.is_some();
+    let method_name = code.function_name.clone();
+    let name_part = match code.reference_local.take() {
+        Some(local) => format!("{method_name}${local}"),
+        None => method_name.clone(),
+    };
+    let number = facades.next_reference(&outer, &name_part);
+    let name = format!("{outer}${name_part}${number}");
+
+    let mut init = Code::default();
+    let start = init.new_label();
+    init.mark(start);
+    init.this_local(&name, start);
+    init.insn(Insn::Var(op::ALOAD, 0));
+    init.insn(Insn::Ldc(Constant::Class(owner.clone())));
+    init.insn(Insn::Ldc(Constant::String(property.name.clone())));
+    init.insn(Insn::Ldc(Constant::String(format!(
+        "{getter}{getter_descriptor}"
+    ))));
+    init.push_int(0);
+    init.insn(Insn::Method(
+        op::INVOKESPECIAL,
+        PROPERTY_SUPER.to_owned(),
+        "<init>".to_owned(),
+        "(Ljava/lang/Class;Ljava/lang/String;Ljava/lang/String;I)V".to_owned(),
+        false,
+    ));
+    init.op(op::RETURN);
+    let end = init.new_label();
+    init.mark(end);
+    let constructor = method(
+        0,
+        "<init>",
+        "()V".to_owned(),
+        init,
+        end,
+        Vec::new(),
+        Vec::new(),
+    );
+
+    let mut get = Code::default();
+    let start = get.new_label();
+    get.mark(start);
+    get.this_local(&name, start);
+    let receiver = get.anonymous_parameter("receiver0", OBJECT, start);
+    get.line(line);
+    get.insn(Insn::Var(op::ALOAD, i32::from(receiver)));
+    get.insn(Insn::Type(op::CHECKCAST, owner.clone()));
+    get.insn(Insn::Method(
+        op::INVOKEVIRTUAL,
+        owner.clone(),
+        getter.clone(),
+        getter_descriptor.clone(),
+        false,
+    ));
+    let returned = if is_reference(&descriptor) {
+        OBJECT.to_owned()
+    } else {
+        crate::lambda::box_value(&mut get, &descriptor)
+    };
+    get.return_value(&returned);
+    let end = get.new_label();
+    get.mark(end);
+    let get_method = method(
+        op::ACC_PUBLIC,
+        "get",
+        format!("({OBJECT}){OBJECT}"),
+        get,
+        end,
+        Vec::new(),
+        Vec::new(),
+    );
+
+    let mut clinit = Code::default();
+    let start = clinit.new_label();
+    clinit.mark(start);
+    clinit.insn(Insn::Type(op::NEW, name.clone()));
+    clinit.op(op::DUP);
+    clinit.insn(Insn::Method(
+        op::INVOKESPECIAL,
+        name.clone(),
+        "<init>".to_owned(),
+        "()V".to_owned(),
+        false,
+    ));
+    clinit.insn(Insn::Field(
+        op::PUTSTATIC,
+        name.clone(),
+        "INSTANCE".to_owned(),
+        format!("L{name};"),
+    ));
+    clinit.op(op::RETURN);
+    let end = clinit.new_label();
+    clinit.mark(end);
+    let initializer = method(
+        op::ACC_STATIC,
+        "<clinit>",
+        "()V".to_owned(),
+        clinit,
+        end,
+        Vec::new(),
+        Vec::new(),
+    );
+
+    let class = ClassNode {
+        version: JAVA_8_MAJOR_VERSION,
+        access: CLASS_ACCESS,
+        name: name.clone(),
+        signature: None,
+        super_name: Some(PROPERTY_SUPER.to_owned()),
+        interfaces: Vec::new(),
+        source_file: None,
+        source_debug: None,
+        outer: Some((
+            code.owner.clone(),
+            (!scoped).then(|| (method_name, code.function_descriptor.clone())),
+        )),
+        inner_classes: vec![InnerClassNode {
+            name: name.clone(),
+            outer: None,
+            inner: None,
+            access: INNER_ACCESS,
+        }],
+        visible_annotations: vec![synthetic_metadata()],
+        invisible_annotations: Vec::new(),
+        fields: vec![FieldNode {
+            access: op::ACC_PUBLIC | op::ACC_STATIC | op::ACC_FINAL,
+            name: "INSTANCE".to_owned(),
+            descriptor: format!("L{name};"),
+            signature: None,
+            constant: None,
+            visible_annotations: Vec::new(),
+            invisible_annotations: Vec::new(),
+        }],
+        methods: vec![constructor, get_method, initializer],
+    };
+    facades.add_synthetic(class);
+    code.insn(Insn::Field(
+        op::GETSTATIC,
+        name.clone(),
+        "INSTANCE".to_owned(),
+        format!("L{name};"),
+    ));
+    Ok(format!("L{name};"))
 }
 
 /// The value of a reference to a member function bound to a receiver (`companion::f`, `Tag::of` with
@@ -287,7 +472,11 @@ fn reference_value_of<'a>(
         member_descriptor
     };
     let interface = format!("kotlin/jvm/functions/Function{}", params.len());
-    let outer = code.owner.clone();
+    let outer = code
+        .reference_scope
+        .clone()
+        .unwrap_or_else(|| code.owner.clone());
+    let scoped = code.reference_scope.is_some();
     // A reference that initializes a local is typed `kotlin/reflect/KFunction` there, as kotlinc
     // types it, and is not cast to its function interface.
     let reflect = std::mem::take(&mut code.reference_reflect);
@@ -318,8 +507,8 @@ fn reference_value_of<'a>(
             params: &params,
             member_descriptor: &member_descriptor,
             line,
-            outer: &outer,
-            method: &method_name,
+            outer: &code.owner,
+            method: (!scoped).then_some(method_name.as_str()),
             enclosing: &code.function_descriptor,
             is_static,
             body: body_lambda.as_ref(),
@@ -382,7 +571,7 @@ fn reference_value_of<'a>(
         return Ok("Lkotlin/reflect/KFunction;".to_owned());
     }
     // The singleton of an unbound reference is its own class, which implements the function type.
-    if bound.is_none() && !constructor {
+    if bound.is_none() {
         return Ok(format!("L{name};"));
     }
     code.insn(Insn::Type(op::CHECKCAST, interface.clone()));
@@ -429,7 +618,7 @@ struct ReferenceClass<'r, 'a> {
     member_descriptor: &'r str,
     line: u32,
     outer: &'r str,
-    method: &'r str,
+    method: Option<&'r str>,
     enclosing: &'r str,
 }
 
@@ -608,12 +797,12 @@ fn reference_class<'a>(
                 ));
             }
         }
+        if !class.bound {
+            invoke.line(class.line);
+        }
         if class.constructor {
             invoke.insn(Insn::Type(op::NEW, class.owner.to_owned()));
             invoke.op(op::DUP);
-        }
-        if !class.bound {
-            invoke.line(class.line);
         }
         if class.bound {
             // The bound receiver is read from the `receiver` field, which `FunctionReferenceImpl` has, on
@@ -773,7 +962,9 @@ fn reference_class<'a>(
         source_debug: None,
         outer: Some((
             class.outer.to_owned(),
-            Some((class.method.to_owned(), class.enclosing.to_owned())),
+            class
+                .method
+                .map(|method| (method.to_owned(), class.enclosing.to_owned())),
         )),
         inner_classes: vec![InnerClassNode {
             name: name.to_owned(),
