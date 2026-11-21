@@ -545,6 +545,17 @@ pub fn default_method<'a>(
         }
         None => None,
     };
+    // An extension's receiver is the first parameter after the instance, and is what `this` reads in the
+    // defaults.
+    let extension = match &symbol.receiver {
+        Some(ty) => {
+            let descriptor = code::descriptor(ty)?;
+            let slot = code.temporary(&descriptor);
+            code.receiver = Some(slot);
+            Some((slot, descriptor))
+        }
+        None => None,
+    };
     let mut slots = Vec::new();
     for (value, id) in symbol.params.iter().zip(&function.body.parameters) {
         let parameter_descriptor = code::parameter_descriptor(value)?;
@@ -583,6 +594,9 @@ pub fn default_method<'a>(
     }
     if let Some(receiver) = receiver {
         code.load(&format!("L{owner};"), receiver);
+    }
+    if let Some((slot, descriptor)) = &extension {
+        code.load(descriptor, *slot);
     }
     for (slot, parameter_descriptor) in &slots {
         code.load(parameter_descriptor, *slot);
@@ -1320,7 +1334,7 @@ pub fn lower_function<'a>(
                 code::statement(&mut code, facades, statement)?;
             }
             if return_descriptor == "V" {
-                code.line(*end_line);
+                code.line_again(*end_line);
                 code.op(op::RETURN);
             }
         }

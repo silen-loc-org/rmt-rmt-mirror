@@ -838,7 +838,8 @@ pub fn expression<'a>(
         pushed = unbox_wrapper(code, &wanted);
     }
     if let Expr::Call { function, .. } = expr
-        && matches!(function.return_type, Type::Param { .. })
+        && (matches!(function.return_type, Type::Param { .. })
+            || descriptor(&function.return_type).is_ok_and(|erased| erased == OBJECT_DESCRIPTOR))
         && pushed == OBJECT_DESCRIPTOR
     {
         let wanted = descriptor(&expr.ty())?;
@@ -847,7 +848,7 @@ pub fn expression<'a>(
         }
         // An inlined library call with a lambda leaves the value of the lambda, which has the call's
         // type. Otherwise the library's own erased value is cast to the call's type.
-        if function.flags.inline && function.flags.body_class.is_some() && wanted.starts_with('L') {
+        if function.flags.inline && function.flags.body_class.is_some() && is_reference(&wanted) {
             let Expr::Call { args, .. } = expr else {
                 unreachable!("matched as a call above");
             };
@@ -860,10 +861,13 @@ pub fn expression<'a>(
             if has_lambda {
                 return Ok(wanted);
             }
-            code.insn(Insn::Type(
-                op::CHECKCAST,
-                wanted[1..wanted.len() - 1].to_owned(),
-            ));
+            // An array is cast by its descriptor, a class by its name.
+            let internal = if wanted.starts_with('[') {
+                wanted.clone()
+            } else {
+                wanted[1..wanted.len() - 1].to_owned()
+            };
+            code.insn(Insn::Type(op::CHECKCAST, internal));
             return Ok(wanted);
         }
     }
@@ -920,6 +924,12 @@ fn expression_value<'a>(
                 return crate::library::expand(
                     code, facades, function, type_args, None, args, *line,
                 );
+            }
+            if let (Some(receiver), Owner::Class(class)) = (dispatch, &function.owner)
+                && class.internal_name() == "kotlin/Long"
+                && let Some(opcode) = long_operator(&function.name)
+            {
+                return long_operation(code, facades, receiver, args, opcode);
             }
             if let (Some(receiver), Owner::Class(class)) = (dispatch, &function.owner)
                 && class.internal_name() == "kotlin/Int"
@@ -1104,6 +1114,21 @@ fn expression_value<'a>(
             ty,
             ..
         } => load_receiver(code, *key, ty),
+        // A primitive array's constructor makes the array of its size (`ByteArray(3)`: `newarray`).
+        Expr::New {
+            constructor, args, ..
+        } if primitive_array_type(constructor).is_some() => {
+            let (element, type_code) =
+                primitive_array_type(constructor).expect("the guard matches a primitive array");
+            let [Argument::Value(size)] = args.as_slice() else {
+                return Err(format!("{element}: an array constructor takes its size"));
+            };
+            if expression(code, facades, size)? != "I" {
+                return Err("an array size that is not an Int is not lowered yet".to_owned());
+            }
+            code.insn(Insn::IntOp(op::NEWARRAY, type_code));
+            Ok(format!("[{element}"))
+        }
         Expr::New {
             constructor,
             args,
@@ -1977,6 +2002,44 @@ fn constant_int(expr: &Expr<'_>) -> Option<i32> {
     }
 }
 
+fn long_operator(name: &str) -> Option<i32> {
+    Some(match name {
+        "plus" => op::LADD,
+        "minus" => op::LSUB,
+        "times" => op::LMUL,
+        "div" => op::LDIV,
+        "rem" => op::LREM,
+        _ => return None,
+    })
+}
+
+/// A `Long` operator on primitive longs: the right side is a `Long`, or an `Int` that is widened.
+fn long_operation<'a>(
+    code: &mut Code<'a>,
+    facades: &Module<'a>,
+    receiver: &Expr<'a>,
+    args: &[Argument<'a>],
+    opcode: i32,
+) -> Result<String, String> {
+    let [Argument::Value(argument)] = args else {
+        return Err("a Long operator takes one argument".to_owned());
+    };
+    if expression(code, facades, receiver)? != "J" {
+        return Err("a Long operator over a boxed Long is not lowered yet".to_owned());
+    }
+    match expression(code, facades, argument)?.as_str() {
+        "J" => {}
+        "I" => code.op(op::I2L),
+        _ => {
+            return Err(
+                "a Long operator with a argument of another type is not lowered yet".to_owned(),
+            );
+        }
+    }
+    code.op(opcode);
+    Ok("J".to_owned())
+}
+
 fn int_operator(name: &str) -> Option<i32> {
     Some(match name {
         "plus" => op::IADD,
@@ -2737,6 +2800,15 @@ pub fn push_argument<'a>(
         other => other,
     };
     let mut pushed = expression(code, facades, value)?;
+    // A wrapper passed for a primitive parameter (a smart cast of `Long?` to `Long`) is unboxed.
+    if let Some(parameter) = function.params.get(index)
+        && let Ok(wanted) = descriptor(&parameter.ty)
+        && !wanted.starts_with('L')
+        && pushed.starts_with('L')
+        && !matches!(&parameter.ty, Type::Class { id, .. } if value_class_underlying(id).is_some())
+    {
+        pushed = crate::lambda::unbox_result(code, &wanted)?;
+    }
     // A value class passed as its underlying value (a boxed one is unboxed first).
     if let Some(parameter) = function.params.get(index)
         && let Type::Class {
@@ -4149,7 +4221,7 @@ fn is_unit(ty: &Type) -> bool {
 }
 
 pub(crate) fn is_nothing(ty: &Type) -> bool {
-    matches!(ty, Type::Class { id, .. } if id.internal_name() == "kotlin/Nothing")
+    matches!(ty, Type::Class { id, nullable: false, .. } if id.internal_name() == "kotlin/Nothing")
 }
 
 impl Code<'_> {
@@ -6373,4 +6445,27 @@ fn push_safe_operand<'a>(
         }
     }
     Ok(())
+}
+
+/// Whether a descriptor is a reference: a class or an array.
+fn is_reference(descriptor: &str) -> bool {
+    descriptor.starts_with('L') || descriptor.starts_with('[')
+}
+
+/// The element descriptor and the `newarray` type code of a primitive array's class (`kotlin/ByteArray`).
+fn primitive_array_type(constructor: &FunctionSymbol<'_>) -> Option<(&'static str, i32)> {
+    let Owner::Class(class) = &constructor.owner else {
+        return None;
+    };
+    match class.internal_name().as_str() {
+        "kotlin/ByteArray" => Some(("B", op::T_BYTE)),
+        "kotlin/ShortArray" => Some(("S", op::T_SHORT)),
+        "kotlin/IntArray" => Some(("I", op::T_INT)),
+        "kotlin/LongArray" => Some(("J", op::T_LONG)),
+        "kotlin/CharArray" => Some(("C", op::T_CHAR)),
+        "kotlin/BooleanArray" => Some(("Z", op::T_BOOLEAN)),
+        "kotlin/FloatArray" => Some(("F", op::T_FLOAT)),
+        "kotlin/DoubleArray" => Some(("D", op::T_DOUBLE)),
+        _ => None,
+    }
 }

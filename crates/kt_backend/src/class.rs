@@ -1386,15 +1386,11 @@ fn interface_class<'a>(
         &class_scope,
     )?;
     if symbol.visibility != Visibility::Public
-        || symbol
-            .nested
-            .iter()
-            .any(|nested| Some(nested) != companion_simple_name(symbol).as_ref())
         || !symbol.constructors.is_empty()
         || !only_interfaces
     {
         return Err(format!(
-            "interface {name}: only public interfaces without constructors, and at most a companion, are lowered yet"
+            "interface {name}: only public interfaces without constructors are lowered yet"
         ));
     }
     let mut fields = Vec::new();
@@ -1530,6 +1526,19 @@ fn interface_class<'a>(
     if let Some(companion) = &symbol.companion {
         inner_classes.push(inner_class_entry(companion));
     }
+    let companion_name = companion_simple_name(symbol);
+    inner_classes.extend(
+        symbol
+            .nested
+            .iter()
+            .filter(|nested| Some(*nested) != companion_name.as_ref())
+            .map(|nested| {
+                inner_class_entry(&kt_front::names::ClassId::new(
+                    symbol.id.package.clone(),
+                    format!("{}.{nested}", symbol.id.relative),
+                ))
+            }),
+    );
     if has_defaults {
         inner_classes.push(inner_class_entry(&impls));
     }
@@ -1638,8 +1647,7 @@ fn enum_class<'a>(
     let companion_info = match (&symbol.companion, companion) {
         (None, _) => None,
         (Some(_), Some(companion))
-            if companion.functions.is_empty()
-                && companion.property_initializers.is_empty()
+            if companion.property_initializers.is_empty()
                 && companion.symbol.properties.is_empty() =>
         {
             Some((

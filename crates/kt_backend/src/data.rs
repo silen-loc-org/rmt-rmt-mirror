@@ -375,7 +375,8 @@ fn to_string<'a>(
     let start = code.new_label();
     code.mark(start);
     code.this_local(class, start);
-    let simple = class.rsplit('/').next().unwrap_or(class);
+    // The simple name of a nested class follows its `$`.
+    let simple = class.rsplit(['/', '$']).next().unwrap_or(class);
     code.insn(Insn::Type(op::NEW, STRING_BUILDER.to_owned()));
     code.op(op::DUP);
     code.insn(Insn::Method(
@@ -454,10 +455,14 @@ fn hash_code<'a>(
     let start = code.new_label();
     code.mark(start);
     code.this_local(class, start);
-    let result = code.temporary("I");
+    // The hash of the properties is kept in a local only when there are several, as kotlinc returns the
+    // hash of one property directly.
+    let result = (properties.len() > 1).then(|| code.temporary("I"));
     for (index, (property, descriptor)) in properties.iter().zip(descriptors).enumerate() {
         if index > 0 {
-            code.load("I", result);
+            if let Some(result) = result {
+                code.load("I", result);
+            }
             code.push_int(31);
             code.op(op::IMUL);
         }
@@ -499,13 +504,18 @@ fn hash_code<'a>(
         if index > 0 {
             code.op(op::IADD);
         }
+        let Some(result) = result else {
+            continue;
+        };
         code.store("I", result);
         if index == 0 {
             let after_first = code.here();
             code.name_local("result", "I", result, after_first);
         }
     }
-    code.load("I", result);
+    if let Some(result) = result {
+        code.load("I", result);
+    }
     code.return_value("I");
     let end = code.new_label();
     code.mark(end);

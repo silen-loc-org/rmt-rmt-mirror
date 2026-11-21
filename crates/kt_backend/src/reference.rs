@@ -167,7 +167,7 @@ fn reference_value_of<'a>(
             function.name
         ));
     }
-    let owner = declaring.internal_name();
+    let owner = code::jvm_name(&declaring.internal_name());
     let owner_interface = code::owner_is_interface(facades, declaring);
     let member_descriptor = code::function_descriptor(function)?;
     // A constructor's JVM descriptor returns `void`, whatever the type of the object it makes.
@@ -179,21 +179,6 @@ fn reference_value_of<'a>(
     } else {
         member_descriptor
     };
-    let member_return = if constructor {
-        format!("L{owner};")
-    } else {
-        member_descriptor[member_descriptor
-            .rfind(')')
-            .expect("a descriptor has a closing parenthesis")
-            + 1..]
-            .to_owned()
-    };
-    if !is_reference(&member_return) {
-        return Err(format!(
-            "{}: a reference to a member with a primitive or unit result is not lowered yet",
-            function.name
-        ));
-    }
     let interface = format!("kotlin/jvm/functions/Function{}", params.len());
     let outer = code.owner.clone();
     let method_name = code.function_name.clone();
@@ -272,6 +257,16 @@ fn reference_value_of<'a>(
 }
 
 /// Whether a descriptor is an object or an array, which is what a reference class can pass.
+/// The result of the function type's `invoke` for a member's result: `Unit` for a unit, the wrapper of a
+/// primitive, and the member's own type for a reference.
+fn invoked_result(member_return: &str) -> String {
+    match member_return {
+        "V" => "Lkotlin/Unit;".to_owned(),
+        primitive if !is_reference(primitive) => crate::lambda::boxed(primitive),
+        reference => reference.to_owned(),
+    }
+}
+
 fn is_reference(descriptor: &str) -> bool {
     descriptor.starts_with('L') || descriptor.starts_with('[')
 }
@@ -347,7 +342,10 @@ fn reference_class<'a>(class: &ReferenceClass<'_, 'a>) -> Result<ClassNode, Stri
         );
         parameters.push((value_descriptor, non_null));
     }
-    let invoke_descriptor = invoke_descriptor_of(&parameters, &member_return);
+    // The function type's result is an object: a unit member's result is `Unit`, and a primitive's is
+    // its wrapper.
+    let invoked_return = invoked_result(&member_return);
+    let invoke_descriptor = invoke_descriptor_of(&parameters, &invoked_return);
     let erased = format!("({}){OBJECT}", OBJECT.repeat(parameters.len()));
 
     let mut arguments = Vec::new();
@@ -358,7 +356,7 @@ fn reference_class<'a>(class: &ReferenceClass<'_, 'a>) -> Result<ClassNode, Stri
             _ => boxed(&code::descriptor(ty)?),
         });
     }
-    arguments.push(boxed(&member_return));
+    arguments.push(invoked_return.clone());
     let signature = format!(
         "L{};L{}<{}>;",
         class.superclass,
@@ -500,7 +498,21 @@ fn reference_class<'a>(class: &ReferenceClass<'_, 'a>) -> Result<ClassNode, Stri
             class.owner_interface,
         ));
     }
-    invoke.return_value(&member_return);
+    // The member's result is made the function type's: `Unit.INSTANCE` for a unit, a box for a primitive.
+    let returned = match member_return.as_str() {
+        "V" => {
+            invoke.insn(Insn::Field(
+                op::GETSTATIC,
+                "kotlin/Unit".to_owned(),
+                "INSTANCE".to_owned(),
+                "Lkotlin/Unit;".to_owned(),
+            ));
+            invoked_return.clone()
+        }
+        primitive if !is_reference(primitive) => crate::lambda::box_value(&mut invoke, primitive),
+        _ => member_return.clone(),
+    };
+    invoke.return_value(&returned);
     let end = invoke.new_label();
     invoke.mark(end);
     let invoke_method = method(
