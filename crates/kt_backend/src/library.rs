@@ -1871,10 +1871,14 @@ fn line_runs(
             .ok_or_else(|| format!("line {output} of a library method is not mapped"))?;
         let (name, facade) = library.smap.file(file_id)?;
         let source = facades.source_id(file, name, facade);
-        // A line that an earlier expansion of the file mapped keeps its virtual line, as kotlinc's source
-        // map does not map a library line twice.
+        // A line that an earlier expansion of the same call line mapped keeps its virtual line: kotlinc maps
+        // each call on its own line once (`1745#2:9` for a chain on one line, `1745#2:12` and `1745#2:16`
+        // for calls on two lines).
         if let Some(range) = facades.ranges(file).into_iter().find(|range| {
-            range.file == source && input >= range.first && input < range.first + range.count
+            range.file == source
+                && range.call_line == call_line
+                && input >= range.first
+                && input < range.first + range.count
         }) {
             virt_of_line.insert(*output, range.virt + (input - range.first));
             continue;
@@ -2022,11 +2026,26 @@ fn inline_lambda<'a>(
             .collect(),
     };
     let marker_slot = code.temporary("I");
-    // The values under the lambda are spilled to temporaries while its body runs, the top first.
-    let spills: Vec<(u16, Kind)> = below
-        .iter()
-        .map(|kind| (code.temporary(kind.descriptor()), *kind))
-        .collect();
+    code.note_marker(marker_slot);
+    // The values under the lambda are spilled while its body runs, the top first. A top-level lambda's
+    // spill slots are set when the method ends, after all its markers (`Code::finish`).
+    let top_level = code.marker_scope.is_empty();
+    let spills: Vec<(u16, Kind)> = if top_level {
+        let mut offset = 0u16;
+        below
+            .iter()
+            .map(|kind| {
+                let spilled = (offset, *kind);
+                offset += if kind.wide() { 2 } else { 1 };
+                spilled
+            })
+            .collect()
+    } else {
+        below
+            .iter()
+            .map(|kind| (code.temporary(kind.descriptor()), *kind))
+            .collect()
+    };
     if alias.is_none() {
         // The values are on the stack in order, so the last parameter is the top of the stack.
         for (index, descriptor) in descriptors.iter().enumerate().rev() {
@@ -2047,7 +2066,13 @@ fn inline_lambda<'a>(
         }
     }
     for (slot, kind) in &spills {
-        code.store(kind.descriptor(), *slot);
+        if top_level {
+            let index = code.insn_count();
+            code.store(kind.descriptor(), 0);
+            code.spill_sites.push((index, *slot));
+        } else {
+            code.store(kind.descriptor(), *slot);
+        }
     }
     let parameter_start = code.here();
     code.push_int(0);
@@ -2140,7 +2165,13 @@ fn inline_lambda<'a>(
     };
     // The result is on top; each spilled value, from the bottom, goes back under it.
     for (slot, kind) in spills.iter().rev() {
-        code.load(kind.descriptor(), *slot);
+        if top_level {
+            let index = code.insn_count();
+            code.load(kind.descriptor(), 0);
+            code.spill_sites.push((index, *slot));
+        } else {
+            code.load(kind.descriptor(), *slot);
+        }
         code.op(op::SWAP);
     }
     Ok(consumed)

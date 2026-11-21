@@ -117,6 +117,11 @@ pub struct Code<'a> {
     /// Whether an inline lambda of a `Unit` body ended with its `nop` on the call's line, whose own end
     /// `nop` the expansion writes on the next library line.
     pub unit_nop_pending: bool,
+    /// The highest slot of an inline lambda's marker in the method, so far.
+    pub marker_max: u16,
+    /// The loads and stores of the values under a top-level inline lambda, by their place in the code and
+    /// their offset from the first spill slot, which the method sets once all its markers are known.
+    pub spill_sites: Vec<(usize, u16)>,
     /// Whether the code is the body of a lambda, whose lambdas are named after it (`main$lambda$0$0`).
     pub is_lambda: bool,
     /// The first slot that is free: locals and temporaries are allocated from it, and a scope frees
@@ -534,15 +539,34 @@ impl<'a> Code<'a> {
     /// The code, whose variables end at the label `end` (the end of the method) unless their scope
     /// closed before. The table lists the closed scopes first, then the open locals, then the
     /// parameters, as kotlinc writes it.
+    /// The number of instructions so far, which names the place of the next one.
+    pub fn insn_count(&self) -> usize {
+        self.insns.len()
+    }
+
+    /// Records that an inline lambda's marker is at a slot.
+    pub fn note_marker(&mut self, slot: u16) {
+        self.marker_max = self.marker_max.max(slot);
+    }
+
     pub fn finish(self, end: usize) -> CodeNode {
         let mut locals = self.closed;
         for mut node in self.open.into_iter().chain(self.parameters) {
             node.end = end;
             locals.push(node);
         }
+        // The spilled values of the top-level inline lambdas take the slots after the highest marker of
+        // the method, as kotlinc numbers them.
+        let mut insns = self.insns;
+        let spill_base = self.marker_max + 1;
+        for (index, offset) in &self.spill_sites {
+            if let Insn::Var(_, slot) = &mut insns[*index] {
+                *slot = i32::from(spill_base + offset);
+            }
+        }
         CodeNode {
             label_count: self.label_count,
-            insns: self.insns,
+            insns,
             handlers: self.handlers,
             lines: self.lines,
             locals,
