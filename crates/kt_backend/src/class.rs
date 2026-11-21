@@ -398,11 +398,8 @@ pub fn class<'a>(
         )?);
     }
     for (property, getter, descriptor) in &getters {
-        // A getter is on the line of its property, or of the class for a constructor property.
-        let line = property
-            .declaration
-            .filter(|_| property.constructor_parameter.is_none())
-            .map_or(checked.line, |declaration| declaration.line);
+        // A getter is on the line of its property, or of its constructor parameter.
+        let line = property_line(property, checked);
         let body = checked
             .property_initializers
             .iter()
@@ -423,10 +420,7 @@ pub fn class<'a>(
         .filter(|p| p.is_var && p.visibility != Visibility::Private)
     {
         let descriptor = code::descriptor(&property.ty)?;
-        let line = property
-            .declaration
-            .filter(|_| property.constructor_parameter.is_none())
-            .map_or(checked.line, |declaration| declaration.line);
+        let line = property_line(property, checked);
         let mut method = setter_method(&name, line, property, &descriptor);
         method.signature = generic_property_signature(&property.ty, &class_scope)?
             .map(|signature| format!("({signature})V"));
@@ -973,6 +967,10 @@ fn constructor_method<'a>(
             .map(|index| slots[index])
             .ok_or_else(|| format!("property {} has no constructor parameter", property.name))?;
         let descriptor = code::descriptor(&property.ty)?;
+        // The store is on the line of the property's parameter, as kotlinc numbers it.
+        if let Some(parameter) = property.constructor_parameter {
+            code.line(parameter.line);
+        }
         code.insn(Insn::Var(op::ALOAD, 0));
         code.insn(Insn::Var(code_load_opcode(&descriptor), i32::from(slot)));
         code.insn(Insn::Field(
@@ -1280,6 +1278,19 @@ fn getter_access(property: &kt_front::symbols::PropertySymbol<'_>) -> i32 {
 }
 
 /// The delegate of a property written as `by expr`, from the checked initializers.
+/// The line of a property's accessors: its declaration, or its constructor parameter, or else the
+/// line of the class.
+fn property_line(
+    property: &kt_front::symbols::PropertySymbol<'_>,
+    checked: &CheckedClass<'_>,
+) -> u32 {
+    property
+        .constructor_parameter
+        .map(|parameter| parameter.line)
+        .or_else(|| property.declaration.map(|declaration| declaration.line))
+        .unwrap_or(checked.line)
+}
+
 fn delegate_of<'c, 'a>(checked: &'c CheckedClass<'a>, name: &str) -> Option<&'c Expr<'a>> {
     checked
         .property_initializers
