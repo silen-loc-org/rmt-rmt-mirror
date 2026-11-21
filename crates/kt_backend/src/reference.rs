@@ -34,6 +34,9 @@ const INNER_ACCESS: i32 = op::ACC_STATIC | op::ACC_FINAL | op::ACC_SYNTHETIC;
 /// The `kotlin.Metadata` kind of a synthetic class, and its extra flags.
 const SYNTHETIC_KIND: i32 = 3;
 const SYNTHETIC_EXTRA_FLAGS: i32 = 1328;
+/// The extra flags of the class of `enumValueOf`, whose body is inlined: the flags of an inlined copy
+/// and the reified one, as kotlinc writes them.
+const ENUM_VALUE_OF_EXTRA_FLAGS: i32 = 944;
 
 /// The value of an unbound reference to a member function, which is the `INSTANCE` of its synthetic
 /// class, checked to the function type. Returns the descriptor of the function type's interface.
@@ -45,6 +48,16 @@ pub fn reference_instance<'a>(
     line: u32,
 ) -> Result<String, String> {
     reference_value(code, facades, function, ty, line, None)
+}
+
+/// The owner of a reference to a function of the `kotlin` package that has no facade, which kotlinc
+/// names by the `Kotlin` object of `Intrinsics`.
+const ENUM_VALUE_OF_OWNER: &str = "kotlin/jvm/internal/Intrinsics$Kotlin";
+
+/// Whether the function is `kotlin.enumValueOf`, the reified built-in whose reference is a class.
+fn is_enum_value_of(function: &FunctionSymbol<'_>) -> bool {
+    function.name == "enumValueOf"
+        && matches!(&function.owner, Owner::Package { package, facade: None } if package == "kotlin")
 }
 
 /// Whether an unbound reference to the function is lowered as the lambda that calls it, rather than
@@ -117,9 +130,12 @@ pub fn is_library_reference(function: &FunctionSymbol<'_>) -> bool {
         && matches!(function.origin, kt_front::symbols::Origin::Source { .. })
         && function.receiver.is_some()
         && !function.flags.inline;
-    if !(java_static || library_top_level || source_extension)
+    // `enumValueOf` is reified: its type parameter is the class of the reference's type, which the
+    // call takes from the reference's own type arguments.
+    let enum_value_of = is_enum_value_of(function);
+    if !(java_static || library_top_level || source_extension || enum_value_of)
         || function.flags.jvm_static
-        || !function.type_params.is_empty()
+        || (!enum_value_of && !function.type_params.is_empty())
     {
         return false;
     }
@@ -336,7 +352,7 @@ pub fn property_instance<'a>(
             inner: None,
             access: INNER_ACCESS,
         }],
-        visible_annotations: vec![synthetic_metadata()],
+        visible_annotations: vec![synthetic_metadata(SYNTHETIC_EXTRA_FLAGS)],
         invisible_annotations: Vec::new(),
         fields: vec![FieldNode {
             access: op::ACC_PUBLIC | op::ACC_STATIC | op::ACC_FINAL,
@@ -453,7 +469,7 @@ fn reference_value_of<'a>(
             function.name
         ));
     }
-    let (params, _) = match ty {
+    let (params, result_type) = match ty {
         Type::Class { id, args, .. }
             if id.package == "kotlin.reflect" && id.relative.starts_with("KFunction") =>
         {
@@ -494,6 +510,7 @@ fn reference_value_of<'a>(
         ));
     }
     let (owner, owner_interface) = match (&facade, declaring) {
+        _ if is_enum_value_of(function) => (ENUM_VALUE_OF_OWNER.to_owned(), false),
         (Some(facade), _) => (facade.clone(), false),
         (None, Some(declaring)) => (
             code::jvm_name(&declaring.internal_name()),
@@ -515,6 +532,27 @@ fn reference_value_of<'a>(
     // A reference that initializes a local is typed `kotlin/reflect/KFunction` there, as kotlinc
     // types it, and is not cast to its function interface.
     let reflect = std::mem::take(&mut code.reference_reflect);
+    // `enumValueOf` is a reified built-in: its class needs the reification check, and its signatures
+    // write the function type's result as the type parameter.
+    let enum_value = is_enum_value_of(function);
+    let result_signature = if enum_value {
+        Some(code::generic_type_signature(
+            &result_type,
+            &code.type_names,
+        )?)
+    } else {
+        None
+    };
+    let source = enum_value.then(|| (facades.file_name(code.file), facades.line_count(code.file)));
+    if enum_value {
+        code.insn(Insn::Method(
+            op::INVOKESTATIC,
+            INTRINSICS.to_owned(),
+            "needClassReification".to_owned(),
+            "()V".to_owned(),
+            false,
+        ));
+    }
     let naming = naming(code);
     let outer = naming.outer.clone();
     let number = facades.next_reference(&outer, &naming.name_part);
@@ -542,7 +580,9 @@ fn reference_value_of<'a>(
             enclosing: &code.function_descriptor,
             is_static,
             body: body_lambda.as_ref(),
-            facade_owner: matches!(function.owner, Owner::Package { .. }),
+            facade_owner: matches!(function.owner, Owner::Package { .. }) && !enum_value,
+            result_signature,
+            source,
         },
         facades,
     )?;
@@ -643,6 +683,11 @@ struct ReferenceClass<'r, 'a> {
     body: Option<&'r kt_front::fir::Lambda<'a>>,
     /// Whether the function is a top-level function, whose class has the flag `1`.
     facade_owner: bool,
+    /// The generic signature of the function type's result, for a reference whose result is a type
+    /// parameter (`TT;`); the class is public and reifies its class.
+    result_signature: Option<String>,
+    /// The source file of the class and its number of lines, for a class whose body is inlined.
+    source: Option<(String, u32)>,
     /// The parameter types of the function type: the receiver, then the parameters.
     params: &'r [Type],
     member_descriptor: &'r str,
@@ -745,7 +790,12 @@ fn reference_class<'a>(
             _ => boxed(&code::descriptor(ty)?),
         });
     }
-    arguments.push(invoked_return.clone());
+    arguments.push(
+        class
+            .result_signature
+            .clone()
+            .unwrap_or_else(|| invoked_return.clone()),
+    );
     let signature = format!(
         "L{};L{}<{}>;",
         class.superclass,
@@ -753,6 +803,11 @@ fn reference_class<'a>(
         arguments.concat()
     );
 
+    let public = if class.result_signature.is_some() {
+        op::ACC_PUBLIC
+    } else {
+        0
+    };
     let mut init = Code::default();
     let start = init.new_label();
     init.mark(start);
@@ -786,7 +841,7 @@ fn reference_class<'a>(
     let end = init.new_label();
     init.mark(end);
     let constructor = method(
-        0,
+        public,
         "<init>",
         if class.bound {
             format!("({OBJECT})V")
@@ -923,7 +978,7 @@ fn reference_class<'a>(
     }
     let end = invoke.new_label();
     invoke.mark(end);
-    let invoke_method = method(
+    let mut invoke_method = method(
         op::ACC_PUBLIC | op::ACC_FINAL,
         "invoke",
         invoke_descriptor.clone(),
@@ -932,6 +987,12 @@ fn reference_class<'a>(
         Vec::new(),
         Vec::new(),
     );
+    if let Some(result) = &class.result_signature {
+        let close = invoke_descriptor
+            .rfind(')')
+            .expect("a descriptor has a closing parenthesis");
+        invoke_method.signature = Some(format!("{}{result}", &invoke_descriptor[..=close]));
+    }
 
     // The bridge of the function type's `invoke` is left out when the member already has its erasure.
     let bridge = if erased == invoke_descriptor {
@@ -953,6 +1014,15 @@ fn reference_class<'a>(
     let mut clinit = Code::default();
     let start = clinit.new_label();
     clinit.mark(start);
+    if class.result_signature.is_some() {
+        clinit.insn(Insn::Method(
+            op::INVOKESTATIC,
+            INTRINSICS.to_owned(),
+            "needClassReification".to_owned(),
+            "()V".to_owned(),
+            false,
+        ));
+    }
     clinit.insn(Insn::Type(op::NEW, name.to_owned()));
     clinit.op(op::DUP);
     clinit.insn(Insn::Method(
@@ -981,15 +1051,22 @@ fn reference_class<'a>(
         Vec::new(),
     );
 
+    let source_text = class.source.as_ref().map(|(file, lines)| {
+        format!("SMAP\n{file}\nKotlin\n*S Kotlin\n*F\n+ 1 {file}\n{name}\n*L\n1#1,{lines}:1\n*E\n")
+    });
     Ok(ClassNode {
         version: JAVA_8_MAJOR_VERSION,
-        access: CLASS_ACCESS,
+        access: if class.result_signature.is_some() {
+            CLASS_ACCESS | op::ACC_PUBLIC
+        } else {
+            CLASS_ACCESS
+        },
         name: name.to_owned(),
         signature: Some(signature),
         super_name: Some(class.superclass.to_owned()),
         interfaces: vec![class.interface.to_owned()],
-        source_file: None,
-        source_debug: None,
+        source_file: class.source.as_ref().map(|(file, _)| file.clone()),
+        source_debug: source_text.clone(),
         outer: Some((
             class.outer.to_owned(),
             class
@@ -997,14 +1074,43 @@ fn reference_class<'a>(
                 .map(|method| (method.to_owned(), class.enclosing.to_owned())),
         )),
         header_outer: None,
-        inner_classes: vec![InnerClassNode {
-            name: name.to_owned(),
-            outer: None,
-            inner: None,
-            access: INNER_ACCESS,
-        }],
-        visible_annotations: vec![synthetic_metadata()],
-        invisible_annotations: Vec::new(),
+        inner_classes: {
+            let mut entries = vec![InnerClassNode {
+                name: name.to_owned(),
+                outer: None,
+                inner: None,
+                access: if class.result_signature.is_some() {
+                    op::ACC_PUBLIC | INNER_ACCESS
+                } else {
+                    INNER_ACCESS
+                },
+            }];
+            if class.result_signature.is_some() {
+                entries.push(InnerClassNode {
+                    name: ENUM_VALUE_OF_OWNER.to_owned(),
+                    outer: Some(INTRINSICS.to_owned()),
+                    inner: Some("Kotlin".to_owned()),
+                    access: op::ACC_PUBLIC | op::ACC_STATIC | op::ACC_FINAL,
+                });
+            }
+            entries
+        },
+        visible_annotations: vec![synthetic_metadata(if class.source.is_some() {
+            ENUM_VALUE_OF_EXTRA_FLAGS
+        } else {
+            SYNTHETIC_EXTRA_FLAGS
+        })],
+        invisible_annotations: source_text
+            .map(|text| {
+                vec![AnnotationNode {
+                    descriptor: "Lkotlin/jvm/internal/SourceDebugExtension;".to_owned(),
+                    values: vec![(
+                        "value".to_owned(),
+                        AnnotationValue::Array(vec![AnnotationValue::String(text)]),
+                    )],
+                }]
+            })
+            .unwrap_or_default(),
         fields: if class.bound {
             Vec::new()
         } else {
@@ -1039,7 +1145,7 @@ fn invoke_descriptor_of(parameters: &[(String, bool)], returned: &str) -> String
 }
 
 /// The `kotlin.Metadata` of a synthetic class: its kind and version, and no data.
-fn synthetic_metadata() -> AnnotationNode {
+fn synthetic_metadata(extra_flags: i32) -> AnnotationNode {
     AnnotationNode {
         descriptor: "Lkotlin/Metadata;".to_owned(),
         values: vec![
@@ -1053,7 +1159,7 @@ fn synthetic_metadata() -> AnnotationNode {
                 ),
             ),
             ("k".to_owned(), AnnotationValue::Int(SYNTHETIC_KIND)),
-            ("xi".to_owned(), AnnotationValue::Int(SYNTHETIC_EXTRA_FLAGS)),
+            ("xi".to_owned(), AnnotationValue::Int(extra_flags)),
         ],
     }
 }

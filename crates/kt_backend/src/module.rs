@@ -60,6 +60,7 @@ pub struct LineRun {
 /// source files its inlined code comes from, with their source map ids (from 2).
 struct FileLines {
     name: String,
+    lines: u32,
     next: u32,
     ranges: Vec<InlineRange>,
     sources: Vec<(String, String)>,
@@ -275,6 +276,7 @@ impl<'a> Module<'a> {
                     .zip(names)
                     .map(|(count, name)| FileLines {
                         name: name.clone(),
+                        lines: *count,
                         next: count + 1,
                         ranges: Vec::new(),
                         sources: Vec::new(),
@@ -425,9 +427,16 @@ impl<'a> Module<'a> {
                     name: class.name.clone(),
                     outer: None,
                     inner: None,
-                    access: kt_asm::opcodes::ACC_STATIC
-                        | kt_asm::opcodes::ACC_FINAL
-                        | kt_asm::opcodes::ACC_SYNTHETIC,
+                    access: class
+                        .inner_classes
+                        .iter()
+                        .find(|entry| entry.name == class.name)
+                        .map_or(
+                            kt_asm::opcodes::ACC_STATIC
+                                | kt_asm::opcodes::ACC_FINAL
+                                | kt_asm::opcodes::ACC_SYNTHETIC,
+                            |entry| entry.access,
+                        ),
                 },
             })
             .collect()
@@ -619,6 +628,11 @@ impl<'a> Module<'a> {
     /// The name of a source file, as its source map names it.
     pub fn file_name(&self, file: usize) -> String {
         self.files.borrow()[file].name.clone()
+    }
+
+    /// The number of lines of a source file, which its source map records.
+    pub fn line_count(&self, file: usize) -> u32 {
+        self.files.borrow()[file].lines
     }
 
     /// The source files that a file's inlined code comes from besides itself, with their facades.

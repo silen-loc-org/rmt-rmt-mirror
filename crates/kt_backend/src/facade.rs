@@ -1436,6 +1436,7 @@ pub fn lower_function<'a>(
 
     let mut code = Code::default();
     code.set_names(&function.body.locals);
+    code.type_names = scope.clone();
     code.owner = match (instance, &symbol.origin) {
         (Some(class), _) => class.to_owned(),
         (None, _) if fields.local_owner.is_some() => fields.local_owner.clone().unwrap_or_default(),

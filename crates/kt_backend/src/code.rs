@@ -83,6 +83,8 @@ pub struct Code<'a> {
     /// The type arguments of the inline function being expanded, by its type parameter, which a
     /// reified `T::class` takes.
     pub reified: Vec<(TypeParamId, Type)>,
+    /// The type parameters of the method's function, with their names, as a `Signature` writes them.
+    pub type_names: TypeScope,
     /// The caller's state while an inline function is expanded, innermost last.
     pub frames: Vec<Frame<'a>>,
     /// The lambda methods of the body, in the order they were made, and how many lambdas so far.
@@ -2262,6 +2264,15 @@ fn enum_value_of<'a>(
             code.insn(Insn::Ldc(Constant::Class(name)));
         }
         None => {
+            // A local name is copied to a temporary first, as kotlinc's inlined call stores its arguments.
+            let copied = if let Expr::GetLocal { .. } = name {
+                expression(code, facades, name)?;
+                let slot = code.temporary("Ljava/lang/String;");
+                code.store("Ljava/lang/String;", slot);
+                Some(slot)
+            } else {
+                None
+            };
             code.push_int(5);
             code.insn(Insn::Ldc(Constant::String("T".to_owned())));
             code.insn(Insn::Method(
@@ -2272,9 +2283,17 @@ fn enum_value_of<'a>(
                 false,
             ));
             code.op(op::ACONST_NULL);
+            match copied {
+                Some(slot) => code.load("Ljava/lang/String;", slot),
+                None => {
+                    expression(code, facades, name)?;
+                }
+            }
         }
     }
-    expression(code, facades, name)?;
+    if class.is_some() {
+        expression(code, facades, name)?;
+    }
     code.insn(Insn::Method(
         op::INVOKESTATIC,
         "java/lang/Enum".to_owned(),
@@ -6289,6 +6308,14 @@ fn generic_argument(
             Ok(crate::lambda::boxed(&descriptor))
         }
     }
+}
+
+/// A type in a `Signature` attribute, where a type parameter in the scope is its `T<name>;` reference.
+pub fn generic_type_signature(
+    ty: &Type,
+    scope: &[(TypeParamId, String)],
+) -> Result<String, String> {
+    generic_text(ty, None, scope)
 }
 
 /// A supertype in a `Signature` attribute: its generic form with invariant type arguments, which
