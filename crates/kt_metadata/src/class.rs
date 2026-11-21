@@ -1,9 +1,10 @@
 use crate::bit_encoding::encode_bytes;
 use crate::package::{
-    DECLARES_DEFAULT_VALUE, DEFAULT_FLAGS, FIELD_TYPE_ARGUMENT, FIELD_TYPE_PARAMETER_ID,
-    FIELD_TYPE_PARAMETER_NAME, FIELD_TYPE_PARAMETER_UPPER_BOUND, FunctionSignature, TypeArgRef,
-    TypeSignature, ValueParameter, bound_message, return_type_message, type_argument_message,
-    type_parameter_message, value_type_message,
+    DECLARES_DEFAULT_VALUE, DEFAULT_FLAGS, FIELD_FUNCTION_TYPE_PARAMETER, FIELD_TYPE_ARGUMENT,
+    FIELD_TYPE_PARAMETER_ID, FIELD_TYPE_PARAMETER_NAME, FIELD_TYPE_PARAMETER_REIFIED,
+    FIELD_TYPE_PARAMETER_UPPER_BOUND, FunctionSignature, TypeArgRef, TypeSignature, ValueParameter,
+    bound_message, return_type_message, type_argument_message, type_parameter_message,
+    value_type_message,
 };
 use crate::proto::Message;
 use crate::string_table::StringTable;
@@ -234,6 +235,24 @@ fn function_message(strings: &mut StringTable, function: &FunctionSignature) -> 
         FIELD_FUNCTION_RETURN_TYPE,
         return_type_message(strings, function),
     );
+    // The type parameters follow the return type, each with its name and its bounds, as the file's
+    // functions write them.
+    for (id, parameter) in function.type_parameters.iter().enumerate() {
+        let mut type_parameter = Message::new();
+        type_parameter.int32(FIELD_TYPE_PARAMETER_ID, id as i32);
+        type_parameter.int32(
+            FIELD_TYPE_PARAMETER_NAME,
+            strings.string_index(&parameter.name),
+        );
+        if parameter.reified {
+            type_parameter.int32(FIELD_TYPE_PARAMETER_REIFIED, 1);
+        }
+        for bound in &parameter.upper_bounds {
+            let ty = bound_message(strings, bound);
+            type_parameter.message(FIELD_TYPE_PARAMETER_UPPER_BOUND, ty);
+        }
+        message.message(FIELD_FUNCTION_TYPE_PARAMETER, type_parameter);
+    }
     for parameter in &function.parameters {
         let value = value_parameter(strings, parameter);
         message.message(FIELD_FUNCTION_VALUE_PARAMETER, value);
