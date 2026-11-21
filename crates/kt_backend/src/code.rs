@@ -114,6 +114,9 @@ pub struct Code<'a> {
     /// Whether the inline call being lowered is the receiver of another inline call, whose line is
     /// written after the boundary `nop` of that call instead of at its own end.
     pub defer_call_line: bool,
+    /// Whether an inline lambda of a `Unit` body ended with its `nop` on the call's line, whose own end
+    /// `nop` the expansion writes on the next library line.
+    pub unit_nop_pending: bool,
     /// Whether the code is the body of a lambda, whose lambdas are named after it (`main$lambda$0$0`).
     pub is_lambda: bool,
     /// The first slot that is free: locals and temporaries are allocated from it, and a scope frees

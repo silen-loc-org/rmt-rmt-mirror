@@ -361,6 +361,7 @@ pub fn inlined_class<'a>(
                         expected: None,
                         alias: None,
                         box_in_scope: true,
+                        call_line: None,
                     },
                 )?;
                 lambda_calls += 1;
@@ -1576,10 +1577,32 @@ pub fn expand<'a>(
     let mut current: Option<u32> = None;
     let mut last_virt: Option<u32> = None;
     let mut pending: Option<Rc<Lambda<'a>>> = None;
+    let mut pending_nop = false;
     let mut index = 0;
     while index < insns.len() {
         let insn = &insns[index];
         if let Insn::Label(label) = insn {
+            // The lambda's own end `nop` is written before the library's label that follows it, so the
+            // locals of the library end after it.
+            if std::mem::take(&mut pending_nop) && !code.in_reference {
+                // The line of the next instruction: the last line that a label before it starts.
+                let mut next_line = current;
+                for insn in &insns[index..] {
+                    match insn {
+                        Insn::Label(next) => {
+                            if let Some(line) = lines.get(next) {
+                                next_line = Some(*line);
+                            }
+                        }
+                        _ => break,
+                    }
+                }
+                if let Some(virt) = next_line.and_then(|line| virt_of_line.get(&line)) {
+                    code.raw_line(*virt);
+                    last_virt = Some(*virt);
+                }
+                code.op(op::NOP);
+            }
             if let Some(line) = lines.get(label) {
                 current = Some(*line);
                 // Each line entry of the library is kept, as kotlinc keeps them, even when its line
@@ -1694,10 +1717,14 @@ pub fn expand<'a>(
                     expected: expected.as_deref(),
                     alias,
                     box_in_scope: false,
+                    call_line: Some(call_line),
                 },
             )?;
             last_virt = None;
             index += 1 + consumed;
+            if std::mem::take(&mut code.unit_nop_pending) {
+                pending_nop = true;
+            }
             continue;
         }
         if let Some(line) = current
@@ -1708,13 +1735,15 @@ pub fn expand<'a>(
             code.line(*virt);
             last_virt = Some(*virt);
         }
+        if std::mem::take(&mut pending_nop) {
+            code.op(op::NOP);
+        }
         match insn {
             Insn::Op(opcode) if (op::IRETURN..=op::RETURN).contains(opcode) => {
                 if index == last_real {
                     // A value returned after a call that yields a value ends with a `nop`; a `Unit`
                     // lambda's expansion does not.
-                    if *opcode == op::ARETURN
-                        && !unit_expansion
+                    if ((*opcode == op::ARETURN && !unit_expansion) || *opcode == op::RETURN)
                         && calls_function
                         && !code.in_reference
                         && !library.inline_only
@@ -1722,7 +1751,10 @@ pub fn expand<'a>(
                         code.op(op::NOP);
                     }
                     // The return of the expansion is on the call's line; a reference has no lines.
-                    if !code.in_reference && !defer_call_line {
+                    if !code.in_reference
+                        && !defer_call_line
+                        && !(*opcode == op::RETURN && unit_expansion)
+                    {
                         code.line_again(call_line);
                     }
                 } else {
@@ -1776,7 +1808,7 @@ pub fn expand<'a>(
         }
     }
     code.mark(end);
-    if !defer_call_line {
+    if !defer_call_line && !unit_expansion {
         code.line(call_line);
     }
     // The expansion's slots are free again once its value is on the stack, as kotlinc frees them.
@@ -1932,6 +1964,8 @@ struct LambdaHints<'h> {
     expected: Option<&'h str>,
     alias: Option<u16>,
     box_in_scope: bool,
+    /// The line of the call, which a `Unit` body's `nop` is on.
+    call_line: Option<u32>,
 }
 
 /// Inlines a lambda literal whose parameter is on the stack: its parameter is stored in a slot, and
@@ -1952,6 +1986,7 @@ fn inline_lambda<'a>(
         expected,
         alias,
         box_in_scope,
+        call_line,
     } = hints;
     let (parameters, return_type) = lambda::function_types(&lambda.ty)?;
     // The one value of a lambda with a receiver is its receiver, which the body reads as `this`;
@@ -2059,7 +2094,15 @@ fn inline_lambda<'a>(
         // and otherwise the `Unit` object is pushed.
         match pushed.as_str() {
             // A `Unit` body that ends with a call leaves a `nop` before the expansion's value.
-            "V" => code.op(op::NOP),
+            "V" => {
+                // The `nop` of the body's end is on the call's line, and the lambda's own end `nop` follows
+                // on the next line of the library.
+                if let Some(line) = call_line {
+                    raw_line(code, line);
+                }
+                code.op(op::NOP);
+                code.unit_nop_pending = true;
+            }
             "J" | "D" => code.op(op::POP2),
             _ => code.op(op::POP),
         }
