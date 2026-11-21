@@ -5,6 +5,8 @@
 //! trailing parameters have defaults that the function type leaves out is called through its
 //! `$default` method, and the class extends `AdaptedFunctionReference`.
 
+use std::rc::Rc;
+
 use kt_asm::annotation::AnnotationValue;
 use kt_asm::opcodes as op;
 use kt_asm::symbols::Constant;
@@ -37,7 +39,7 @@ const SYNTHETIC_EXTRA_FLAGS: i32 = 1328;
 pub fn reference_instance<'a>(
     code: &mut Code<'a>,
     facades: &Module<'a>,
-    function: &FunctionSymbol<'a>,
+    function: &Rc<FunctionSymbol<'a>>,
     ty: &Type,
     line: u32,
 ) -> Result<String, String> {
@@ -48,7 +50,7 @@ pub fn reference_instance<'a>(
 /// as a synthetic class: a top-level function, an extension, a static member, or a member with a
 /// primitive (or value class) parameter or result, which the class does not take.
 pub fn needs_lambda(function: &FunctionSymbol<'_>) -> bool {
-    if is_static_reference(function) {
+    if is_static_reference(function) || is_library_reference(function) {
         return false;
     }
     if matches!(function.owner, Owner::Package { .. })
@@ -90,13 +92,44 @@ pub fn is_static_reference(function: &FunctionSymbol<'_>) -> bool {
     })
 }
 
+/// Whether a reference to a function of a library (or built-in) top-level function is a class whose
+/// `invoke` is the call its lambda makes: a function of the reference types, with no defaults or type
+/// parameters.
+pub fn is_library_reference(function: &FunctionSymbol<'_>) -> bool {
+    if !matches!(
+        function.owner,
+        Owner::Package {
+            facade: Some(_),
+            ..
+        }
+    ) || !matches!(
+        function.origin,
+        kt_front::symbols::Origin::Kotlin | kt_front::symbols::Origin::Builtin
+    ) || function.flags.is_static
+        || function.flags.jvm_static
+        || !function.type_params.is_empty()
+    {
+        return false;
+    }
+    let receiver_ok = function
+        .receiver
+        .as_ref()
+        .is_none_or(|receiver| code::descriptor(receiver).is_ok_and(|d| is_reference(&d)));
+    receiver_ok
+        && function.params.iter().all(|parameter| {
+            !parameter.has_default
+                && parameter.vararg_element.is_none()
+                && code::parameter_descriptor(parameter).is_ok_and(|d| is_reference(&d))
+        })
+}
+
 /// The value of a reference to a member function bound to a receiver (`companion::f`, `Tag::of` with
 /// the companion object): an instance of the synthetic class, which takes the receiver in its
 /// constructor and keeps it in the `receiver` field of `FunctionReferenceImpl`.
 pub fn bound_reference_instance<'a>(
     code: &mut Code<'a>,
     facades: &Module<'a>,
-    function: &FunctionSymbol<'a>,
+    function: &Rc<FunctionSymbol<'a>>,
     ty: &Type,
     receiver: &kt_front::fir::Expr<'a>,
     line: u32,
@@ -109,7 +142,7 @@ pub fn bound_reference_instance<'a>(
 pub fn constructor_reference_instance<'a>(
     code: &mut Code<'a>,
     facades: &Module<'a>,
-    constructor: &FunctionSymbol<'a>,
+    constructor: &Rc<FunctionSymbol<'a>>,
     ty: &Type,
     line: u32,
 ) -> Result<String, String> {
@@ -119,7 +152,7 @@ pub fn constructor_reference_instance<'a>(
 fn reference_value<'a>(
     code: &mut Code<'a>,
     facades: &Module<'a>,
-    function: &FunctionSymbol<'a>,
+    function: &Rc<FunctionSymbol<'a>>,
     ty: &Type,
     line: u32,
     bound: Option<&kt_front::fir::Expr<'a>>,
@@ -131,16 +164,33 @@ fn reference_value<'a>(
 fn reference_value_of<'a>(
     code: &mut Code<'a>,
     facades: &Module<'a>,
-    function: &FunctionSymbol<'a>,
+    function: &Rc<FunctionSymbol<'a>>,
     ty: &Type,
     line: u32,
     bound: Option<&kt_front::fir::Expr<'a>>,
     constructor: bool,
 ) -> Result<String, String> {
-    // A top-level function of the module is called as a static method of its facade.
-    let is_static = is_static_reference(function) && bound.is_none() && !constructor;
-    let facade = match (&function.origin, is_static) {
-        (kt_front::symbols::Origin::Source { file }, true) => Some(
+    // A top-level function of the module is called as a static method of its facade, and so is a
+    // function of a library: its class's `invoke` is the lambda's call.
+    let library = is_library_reference(function) && bound.is_none() && !constructor;
+    let body_lambda = if library {
+        Some(crate::library::reference_lambda(
+            function, false, None, ty, line,
+        )?)
+    } else {
+        None
+    };
+    let is_static = (is_static_reference(function) || library) && bound.is_none() && !constructor;
+    let facade = match (&function.owner, &function.origin, is_static) {
+        (
+            Owner::Package {
+                facade: Some(facade),
+                ..
+            },
+            _,
+            true,
+        ) if library => Some(facade.clone()),
+        (_, kt_front::symbols::Origin::Source { file }, true) => Some(
             facades
                 .get(*file)
                 .ok_or_else(|| format!("{}: the file of the function is unknown", function.name))?
@@ -159,7 +209,9 @@ fn reference_value_of<'a>(
         }
     };
     // A `@JvmStatic` member of a companion is called on the companion, as a bound reference does.
-    if function.receiver.is_some() || (function.flags.jvm_static && bound.is_none()) {
+    if (function.receiver.is_some() && !is_library_reference(function))
+        || (function.flags.jvm_static && bound.is_none())
+    {
         return Err(format!(
             "{}: a reference to an extension or a static member is not lowered yet",
             function.name
@@ -193,11 +245,12 @@ fn reference_value_of<'a>(
         params.len().saturating_sub(1)
     };
     let omitted = function.params.get(provided..).unwrap_or_default();
-    if (params.is_empty() && bound.is_none())
-        || provided > function.params.len()
-        || omitted
-            .iter()
-            .any(|parameter| !parameter.has_default || parameter.vararg_element.is_some())
+    if body_lambda.is_none()
+        && ((params.is_empty() && bound.is_none())
+            || provided > function.params.len()
+            || omitted
+                .iter()
+                .any(|parameter| !parameter.has_default || parameter.vararg_element.is_some()))
     {
         return Err(format!(
             "{}: a reference with a different number of parameters is not lowered yet",
@@ -226,7 +279,7 @@ fn reference_value_of<'a>(
     let outer = code.owner.clone();
     // A reference that initializes a local is typed `kotlin/reflect/KFunction` there, as kotlinc
     // types it, and is not cast to its function interface.
-    let reflect = code.reference_local.is_some();
+    let reflect = std::mem::take(&mut code.reference_reflect);
     let method_name = code.function_name.clone();
     // A reference that initializes a local is named after the local, and numbered among the
     // references of that name.
@@ -236,28 +289,32 @@ fn reference_value_of<'a>(
     };
     let number = facades.next_reference(&outer, &name_part);
     let name = format!("{outer}${name_part}${number}");
-    let class = reference_class(&ReferenceClass {
-        constructor,
-        bound: bound.is_some(),
-        name: &name,
-        owner: &owner,
-        owner_interface,
-        interface: &interface,
-        superclass: if omitted.is_empty() {
-            SUPER
-        } else {
-            ADAPTED_SUPER
+    let class = reference_class(
+        &ReferenceClass {
+            constructor,
+            bound: bound.is_some(),
+            name: &name,
+            owner: &owner,
+            owner_interface,
+            interface: &interface,
+            superclass: if omitted.is_empty() {
+                SUPER
+            } else {
+                ADAPTED_SUPER
+            },
+            function,
+            provided,
+            params: &params,
+            member_descriptor: &member_descriptor,
+            line,
+            outer: &outer,
+            method: &method_name,
+            enclosing: &code.function_descriptor,
+            is_static,
+            body: body_lambda.as_ref(),
         },
-        function,
-        provided,
-        params: &params,
-        member_descriptor: &member_descriptor,
-        line,
-        outer: &outer,
-        method: &method_name,
-        enclosing: &code.function_descriptor,
-        is_static,
-    })?;
+        facades,
+    )?;
     facades.add_synthetic(class);
     match bound {
         None => code.insn(Insn::Field(
@@ -351,6 +408,8 @@ struct ReferenceClass<'r, 'a> {
     provided: usize,
     /// Whether the function is a top-level function, called as a static method of its facade.
     is_static: bool,
+    /// The lambda whose body is the `invoke` of the class, for a library function.
+    body: Option<&'r kt_front::fir::Lambda<'a>>,
     /// The parameter types of the function type: the receiver, then the parameters.
     params: &'r [Type],
     member_descriptor: &'r str,
@@ -360,7 +419,10 @@ struct ReferenceClass<'r, 'a> {
     enclosing: &'r str,
 }
 
-fn reference_class<'a>(class: &ReferenceClass<'_, 'a>) -> Result<ClassNode, String> {
+fn reference_class<'a>(
+    class: &ReferenceClass<'_, 'a>,
+    facades: &Module<'a>,
+) -> Result<ClassNode, String> {
     let name = class.name;
     let function = class.function;
     let jvm_name = if class.constructor {
@@ -386,11 +448,39 @@ fn reference_class<'a>(class: &ReferenceClass<'_, 'a>) -> Result<ClassNode, Stri
         vec![(format!("L{};", class.owner), true)]
     };
     let skipped = usize::from(!class.bound && !class.constructor && !class.is_static);
+    // A body's parameters are the function type's, the receiver among them.
+    if let Some(lambda) = class.body {
+        let (types, _) = function_types(&lambda.ty)?;
+        parameters.clear();
+        for ty in &types {
+            let descriptor = code::descriptor(ty)?;
+            if !is_reference(&descriptor) {
+                return Err(format!(
+                    "{}: a reference with a primitive parameter is not lowered yet",
+                    function.name
+                ));
+            }
+            parameters.push((
+                descriptor,
+                matches!(
+                    ty,
+                    Type::Class {
+                        nullable: false,
+                        ..
+                    }
+                ),
+            ));
+        }
+    }
     for (value, ty) in function
         .params
         .iter()
         .zip(class.params.iter().skip(skipped))
-        .take(class.provided)
+        .take(if class.body.is_some() {
+            0
+        } else {
+            class.provided
+        })
     {
         let value_descriptor = code::parameter_descriptor(value)?;
         if !is_reference(&value_descriptor) {
@@ -480,114 +570,122 @@ fn reference_class<'a>(class: &ReferenceClass<'_, 'a>) -> Result<ClassNode, Stri
     let start = invoke.new_label();
     invoke.mark(start);
     invoke.this_local(name, start);
-    let mut slots = Vec::new();
-    for (index, (parameter, _)) in parameters.iter().enumerate() {
-        slots.push(invoke.anonymous_parameter(&format!("p{index}"), parameter, start));
+    let body_slots = class.body.is_none();
+    if let Some(lambda) = class.body {
+        crate::lambda::lower_reference_invoke(&mut invoke, facades, lambda)?;
     }
-    for (index, (slot, (_, non_null))) in slots.iter().zip(&parameters).enumerate() {
-        if *non_null {
+    if body_slots {
+        let mut slots = Vec::new();
+        for (index, (parameter, _)) in parameters.iter().enumerate() {
+            slots.push(invoke.anonymous_parameter(&format!("p{index}"), parameter, start));
+        }
+        for (index, (slot, (_, non_null))) in slots.iter().zip(&parameters).enumerate() {
+            if *non_null {
+                invoke.insn(Insn::Var(op::ALOAD, i32::from(*slot)));
+                invoke.insn(Insn::Ldc(Constant::String(format!("p{index}"))));
+                invoke.insn(Insn::Method(
+                    op::INVOKESTATIC,
+                    INTRINSICS.to_owned(),
+                    "checkNotNullParameter".to_owned(),
+                    "(Ljava/lang/Object;Ljava/lang/String;)V".to_owned(),
+                    false,
+                ));
+            }
+        }
+        if class.constructor {
+            invoke.insn(Insn::Type(op::NEW, class.owner.to_owned()));
+            invoke.op(op::DUP);
+        }
+        if !class.bound {
+            invoke.line(class.line);
+        }
+        if class.bound {
+            // The bound receiver is read from the `receiver` field, which `FunctionReferenceImpl` has, on
+            // the line of the reference.
+            invoke.insn(Insn::Var(op::ALOAD, 0));
+            invoke.insn(Insn::Field(
+                op::GETFIELD,
+                name.to_owned(),
+                "receiver".to_owned(),
+                OBJECT.to_owned(),
+            ));
+            invoke.insn(Insn::Type(op::CHECKCAST, class.owner.to_owned()));
+            invoke.line(class.line);
+        }
+        for slot in &slots {
             invoke.insn(Insn::Var(op::ALOAD, i32::from(*slot)));
-            invoke.insn(Insn::Ldc(Constant::String(format!("p{index}"))));
+        }
+        // The omitted parameters are placeholders that the `$default` method ignores, under their bit of
+        // the mask.
+        let mut mask = 0;
+        for (index, parameter) in function.params.iter().enumerate().skip(class.provided) {
+            code::placeholder(&mut invoke, &code::descriptor(&parameter.ty)?)?;
+            mask |= 1 << index;
+        }
+        if class.is_static {
             invoke.insn(Insn::Method(
                 op::INVOKESTATIC,
-                INTRINSICS.to_owned(),
-                "checkNotNullParameter".to_owned(),
-                "(Ljava/lang/Object;Ljava/lang/String;)V".to_owned(),
+                class.owner.to_owned(),
+                jvm_name.clone(),
+                descriptor.to_owned(),
                 false,
             ));
-        }
-    }
-    if class.constructor {
-        invoke.insn(Insn::Type(op::NEW, class.owner.to_owned()));
-        invoke.op(op::DUP);
-    }
-    if !class.bound {
-        invoke.line(class.line);
-    }
-    if class.bound {
-        // The bound receiver is read from the `receiver` field, which `FunctionReferenceImpl` has, on
-        // the line of the reference.
-        invoke.insn(Insn::Var(op::ALOAD, 0));
-        invoke.insn(Insn::Field(
-            op::GETFIELD,
-            name.to_owned(),
-            "receiver".to_owned(),
-            OBJECT.to_owned(),
-        ));
-        invoke.insn(Insn::Type(op::CHECKCAST, class.owner.to_owned()));
-        invoke.line(class.line);
-    }
-    for slot in &slots {
-        invoke.insn(Insn::Var(op::ALOAD, i32::from(*slot)));
-    }
-    // The omitted parameters are placeholders that the `$default` method ignores, under their bit of
-    // the mask.
-    let mut mask = 0;
-    for (index, parameter) in function.params.iter().enumerate().skip(class.provided) {
-        code::placeholder(&mut invoke, &code::descriptor(&parameter.ty)?)?;
-        mask |= 1 << index;
-    }
-    if class.is_static {
-        invoke.insn(Insn::Method(
-            op::INVOKESTATIC,
-            class.owner.to_owned(),
-            jvm_name.clone(),
-            descriptor.to_owned(),
-            false,
-        ));
-    } else if mask == 0 && class.constructor {
-        invoke.insn(Insn::Method(
-            op::INVOKESPECIAL,
-            class.owner.to_owned(),
-            "<init>".to_owned(),
-            descriptor.to_owned(),
-            false,
-        ));
-    } else if mask == 0 {
-        let opcode = if class.owner_interface {
-            op::INVOKEINTERFACE
-        } else {
-            op::INVOKEVIRTUAL
-        };
-        invoke.insn(Insn::Method(
-            opcode,
-            class.owner.to_owned(),
-            jvm_name.clone(),
-            descriptor.to_owned(),
-            class.owner_interface,
-        ));
-    } else {
-        invoke.push_int(mask);
-        invoke.op(op::ACONST_NULL);
-        invoke.insn(Insn::Method(
-            op::INVOKESTATIC,
-            class.owner.to_owned(),
-            format!("{jvm_name}$default"),
-            format!(
-                "(L{};{}I{OBJECT}){member_return}",
-                class.owner,
-                &descriptor[1..descriptor
-                    .rfind(')')
-                    .expect("a descriptor has a closing parenthesis")]
-            ),
-            class.owner_interface,
-        ));
-    }
-    // The member's result is made the function type's: `Unit.INSTANCE` for a unit, a box for a primitive.
-    let returned = match member_return.as_str() {
-        "V" => {
-            invoke.insn(Insn::Field(
-                op::GETSTATIC,
-                "kotlin/Unit".to_owned(),
-                "INSTANCE".to_owned(),
-                "Lkotlin/Unit;".to_owned(),
+        } else if mask == 0 && class.constructor {
+            invoke.insn(Insn::Method(
+                op::INVOKESPECIAL,
+                class.owner.to_owned(),
+                "<init>".to_owned(),
+                descriptor.to_owned(),
+                false,
             ));
-            invoked_return.clone()
+        } else if mask == 0 {
+            let opcode = if class.owner_interface {
+                op::INVOKEINTERFACE
+            } else {
+                op::INVOKEVIRTUAL
+            };
+            invoke.insn(Insn::Method(
+                opcode,
+                class.owner.to_owned(),
+                jvm_name.clone(),
+                descriptor.to_owned(),
+                class.owner_interface,
+            ));
+        } else {
+            invoke.push_int(mask);
+            invoke.op(op::ACONST_NULL);
+            invoke.insn(Insn::Method(
+                op::INVOKESTATIC,
+                class.owner.to_owned(),
+                format!("{jvm_name}$default"),
+                format!(
+                    "(L{};{}I{OBJECT}){member_return}",
+                    class.owner,
+                    &descriptor[1..descriptor
+                        .rfind(')')
+                        .expect("a descriptor has a closing parenthesis")]
+                ),
+                class.owner_interface,
+            ));
         }
-        primitive if !is_reference(primitive) => crate::lambda::box_value(&mut invoke, primitive),
-        _ => member_return.clone(),
-    };
-    invoke.return_value(&returned);
+        // The member's result is made the function type's: `Unit.INSTANCE` for a unit, a box for a primitive.
+        let returned = match member_return.as_str() {
+            "V" => {
+                invoke.insn(Insn::Field(
+                    op::GETSTATIC,
+                    "kotlin/Unit".to_owned(),
+                    "INSTANCE".to_owned(),
+                    "Lkotlin/Unit;".to_owned(),
+                ));
+                invoked_return.clone()
+            }
+            primitive if !is_reference(primitive) => {
+                crate::lambda::box_value(&mut invoke, primitive)
+            }
+            _ => member_return.clone(),
+        };
+        invoke.return_value(&returned);
+    }
     let end = invoke.new_label();
     invoke.mark(end);
     let invoke_method = method(

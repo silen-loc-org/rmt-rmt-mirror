@@ -222,6 +222,64 @@ fn discard<'a>(code: &mut Code<'a>, descriptor: &str) {
 
 /// The body of a lambda method: its statements, or its expression, then the return. A `Unit`
 /// lambda returns the `Unit` object at the lambda's line.
+/// The `invoke` of a reference class whose body is the call its lambda makes: the parameters of the
+/// lambda in the slots after `this`, the non-null checks on entry, and the body. Lines are the
+/// lambda's, which the body of a reference does not have.
+pub(crate) fn lower_reference_invoke<'a>(
+    code: &mut Code<'a>,
+    facades: &Module<'a>,
+    lambda: &Lambda<'a>,
+) -> Result<String, String> {
+    let (params, ret) = function_types(&lambda.ty)?;
+    // A reference's body has no lines of its own, and no `nop` after the expansion of its call.
+    code.in_reference = true;
+    let start = code.new_label();
+    code.mark(start);
+    for (index, (id, ty)) in lambda.parameters.iter().zip(&params).enumerate() {
+        let descriptor = code::descriptor(ty)?;
+        code.names.insert(*id, format!("p{index}"));
+        code.parameter(*id, &descriptor, start);
+    }
+    for (id, ty) in lambda.parameters.iter().zip(&params) {
+        let Some((slot, descriptor)) = code.slots.get(id).cloned() else {
+            continue;
+        };
+        if descriptor.starts_with('L')
+            && matches!(
+                ty,
+                Type::Class {
+                    nullable: false,
+                    ..
+                }
+            )
+        {
+            let name = code.names.get(id).cloned().unwrap_or_default();
+            code.insn(Insn::Var(op::ALOAD, i32::from(slot)));
+            code.insn(Insn::Ldc(Constant::String(name)));
+            code.insn(Insn::Method(
+                op::INVOKESTATIC,
+                "kotlin/jvm/internal/Intrinsics".to_owned(),
+                "checkNotNullParameter".to_owned(),
+                "(Ljava/lang/Object;Ljava/lang/String;)V".to_owned(),
+                false,
+            ));
+        }
+    }
+    // The body of a reference is its call, whose value is boxed: the `invoke` of the function type
+    // returns an object.
+    let lambda_result = lambda_return(&ret)?;
+    code.line(lambda.line);
+    let pushed = expression(code, facades, &lambda.body)?;
+    let return_descriptor = if lambda_result.starts_with('L') || lambda_result == UNIT {
+        lambda_result
+    } else {
+        crate::lambda::box_value(code, &pushed);
+        boxed(&lambda_result)
+    };
+    code.return_value(&return_descriptor);
+    Ok(return_descriptor)
+}
+
 fn lower_body<'a>(
     code: &mut Code<'a>,
     facades: &Module<'a>,

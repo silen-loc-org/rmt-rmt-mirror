@@ -1092,6 +1092,9 @@ pub fn expand<'a>(
     let stored = stored_slots(&library.code);
     let loads = load_counts(&library.code);
     let mut aliases: HashMap<u32, u16> = HashMap::new();
+    // A local of a subtype of the parameter is read in place, and cast to the parameter's class at its
+    // first load, as kotlinc's inliner casts the argument where the body reads it.
+    let mut pending_casts: HashMap<u32, String> = HashMap::new();
     for (index, parameter) in passed.iter().enumerate() {
         if let Passed::Value(Expr::GetLocal { id, .. }) = parameter
             && !stored.contains(&slot_of[index])
@@ -1100,10 +1103,18 @@ pub fn expand<'a>(
             && let Some((local_slot, local_descriptor)) = code.slots.get(id).cloned()
             && (local_descriptor.starts_with('L')
                 || crate::code::is_value_class_type(&types[index]))
-            && local_descriptor == descriptors[index]
             && first_load(&library.code) == Some(slot_of[index])
         {
-            aliases.insert(slot_of[index], local_slot);
+            if local_descriptor == descriptors[index] {
+                aliases.insert(slot_of[index], local_slot);
+            } else if local_descriptor.starts_with('L')
+                && descriptors[index].starts_with('L')
+                && !descriptors[index].starts_with("[")
+            {
+                aliases.insert(slot_of[index], local_slot);
+                let class = descriptors[index][1..descriptors[index].len() - 1].to_owned();
+                pending_casts.insert(slot_of[index], class);
+            }
         }
     }
     let new_slot = |old: u32| -> u16 {
@@ -1352,6 +1363,11 @@ pub fn expand<'a>(
                     skip_load = None;
                 } else {
                     code.insn(Insn::Var(*opcode, i32::from(new_slot(*slot as u32))));
+                    if *opcode == op::ALOAD
+                        && let Some(class) = pending_casts.remove(&(*slot as u32))
+                    {
+                        code.insn(Insn::Type(op::CHECKCAST, class));
+                    }
                 }
             }
             Insn::Iinc(slot, increment) => {

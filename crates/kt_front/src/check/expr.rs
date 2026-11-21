@@ -3458,9 +3458,12 @@ impl<'s, 'a> Checker<'s, 'a> {
         let return_type = substitute(&self.function_return_type(&function)?, &substitution);
         let mut params: Vec<Type> = Vec::new();
         if takes_receiver {
-            match &function.receiver {
-                Some(receiver) => params.push(substitute(receiver, &substitution)),
-                None => params.push(receiver_type.clone().unwrap_or(Type::Error)),
+            // The receiver is the type the reference names (`String::isEmpty` takes a `String`, though
+            // the extension is declared on `CharSequence`), as kotlinc types it.
+            match (&receiver_type, &function.receiver) {
+                (Some(named), _) if !matches!(named, Type::Error) => params.push(named.clone()),
+                (_, Some(receiver)) => params.push(substitute(receiver, &substitution)),
+                _ => params.push(Type::Error),
             }
         }
         // A reference adapted to fewer arguments leaves the rest to their defaults.
