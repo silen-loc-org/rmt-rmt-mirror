@@ -1269,6 +1269,7 @@ pub fn expand<'a>(
     call_line: u32,
 ) -> Result<String, String> {
     let expected = code.call_result.take();
+    let defer_call_line = std::mem::take(&mut code.defer_call_line);
     let part = function
         .flags
         .body_class
@@ -1409,12 +1410,6 @@ pub fn expand<'a>(
             lambda_slots.insert(slot_of[index], Rc::clone(lambda));
         }
     }
-    let block = local_count(&library.code).max(next_parameter) - lambda_slots.len() as u32;
-    let base = code.reserve(block);
-    let new_slot_base = |old: u32| -> u16 {
-        let lambdas_below = lambda_slots.keys().filter(|slot| **slot < old).count() as u32;
-        (base + old - lambdas_below) as u16
-    };
     // A receiver that is a local of the caller is read from the local's own slot, with no copy, when
     // the body reads its parameter slot once and never stores into it (kotlinc does the same).
     let stored = stored_slots(&library.code);
@@ -1445,6 +1440,30 @@ pub fn expand<'a>(
             }
         }
     }
+    // A receiver is evaluated before the body's locals are reserved, as kotlinc does: a receiver that is
+    // itself an inline call takes the slots from the caller's first free one, and the body's locals come
+    // after its value is on the stack.
+    let saved_slots = code.save_slots();
+    let receiver_is_inline_call = matches!(
+        passed.first(),
+        Some(Passed::Value(Expr::Call { function, .. })) if function.flags.inline
+    );
+    let mut pushed_receiver: Option<String> = None;
+    if let (Some(Passed::Value(value)), true) = (passed.first(), receiver.is_some())
+        && !aliases.contains_key(&slot_of[0])
+        && !matches!(value, Expr::GetLocal { id, .. } if *id == code::STACKED)
+    {
+        code.defer_call_line = receiver_is_inline_call;
+        let pushed = expression(code, facades, value);
+        code.defer_call_line = false;
+        pushed_receiver = Some(pushed?);
+    }
+    let block = local_count(&library.code).max(next_parameter) - lambda_slots.len() as u32;
+    let base = code.reserve(block);
+    let new_slot_base = |old: u32| -> u16 {
+        let lambdas_below = lambda_slots.keys().filter(|slot| **slot < old).count() as u32;
+        (base + old - lambdas_below) as u16
+    };
     let new_slot = |old: u32| -> u16 {
         aliases
             .get(&old)
@@ -1477,7 +1496,10 @@ pub fn expand<'a>(
                 stacked_slots.push(slot_of[index]);
                 continue;
             }
-            let pushed = expression(code, facades, value)?;
+            let pushed = match pushed_receiver.take() {
+                Some(pushed) if index == 0 => pushed,
+                _ => expression(code, facades, value)?,
+            };
             let stored = if matches!(types[index], Type::Param { .. }) {
                 source_of.insert(slot_of[index], pushed.clone());
                 pushed
@@ -1486,6 +1508,12 @@ pub fn expand<'a>(
                 descriptors[index].clone()
             };
             code.store(&stored, new_slot(slot_of[index]));
+            // A receiver that is itself an inline call ends with a `nop`, and the expansion that it feeds
+            // starts with one too, as kotlinc marks the boundary.
+            if index == 0 && receiver_is_inline_call {
+                code.line(call_line);
+                code.op(op::NOP);
+            }
         }
         if let Passed::Vararg(elements) = parameter {
             code::vararg_array(code, facades, function, elements, None)?;
@@ -1694,7 +1722,7 @@ pub fn expand<'a>(
                         code.op(op::NOP);
                     }
                     // The return of the expansion is on the call's line; a reference has no lines.
-                    if !code.in_reference {
+                    if !code.in_reference && !defer_call_line {
                         code.line_again(call_line);
                     }
                 } else {
@@ -1748,7 +1776,11 @@ pub fn expand<'a>(
         }
     }
     code.mark(end);
-    code.line(call_line);
+    if !defer_call_line {
+        code.line(call_line);
+    }
+    // The expansion's slots are free again once its value is on the stack, as kotlinc frees them.
+    code.free_temporaries(saved_slots);
     // The value of a generic result that is kept unboxed has the type the call is expected to have.
     match expected {
         Some(expected) if result == OBJECT && expected.len() == 1 => Ok(expected.to_owned()),
@@ -1807,6 +1839,14 @@ fn line_runs(
             .ok_or_else(|| format!("line {output} of a library method is not mapped"))?;
         let (name, facade) = library.smap.file(file_id)?;
         let source = facades.source_id(file, name, facade);
+        // A line that an earlier expansion of the file mapped keeps its virtual line, as kotlinc's source
+        // map does not map a library line twice.
+        if let Some(range) = facades.ranges(file).into_iter().find(|range| {
+            range.file == source && input >= range.first && input < range.first + range.count
+        }) {
+            virt_of_line.insert(*output, range.virt + (input - range.first));
+            continue;
+        }
         let virt = match runs.iter().position(|run| {
             run.source == source && input >= run.first && input < run.first + run.count
         }) {

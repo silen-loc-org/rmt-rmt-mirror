@@ -111,6 +111,9 @@ pub struct Code<'a> {
     /// How many markers the method's own code has made without a local, and its lambdas that are not
     /// inline, which kotlinc numbers together.
     pub method_markers: u32,
+    /// Whether the inline call being lowered is the receiver of another inline call, whose line is
+    /// written after the boundary `nop` of that call instead of at its own end.
+    pub defer_call_line: bool,
     /// Whether the code is the body of a lambda, whose lambdas are named after it (`main$lambda$0$0`).
     pub is_lambda: bool,
     /// The first slot that is free: locals and temporaries are allocated from it, and a scope frees
