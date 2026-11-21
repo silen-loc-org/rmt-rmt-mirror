@@ -65,8 +65,14 @@ pub fn class<'a>(
 ) -> Result<ClassNode, String> {
     let mut fields = Vec::new();
     let mut methods = Vec::new();
+    // The getters and functions are emitted in the order of their declarations, as kotlinc emits them.
+    let mut members: Vec<(u32, Vec<MethodNode>)> = Vec::new();
     for property in properties {
         let descriptor = code::descriptor(&property.symbol.ty)?;
+        let line = property
+            .symbol
+            .declaration
+            .map_or(0, |declaration| declaration.line);
         if property.delegate.is_some() {
             // A delegated property keeps its delegate in a `Lazy` field, and reads it through `getValue`.
             fields.push(FieldNode {
@@ -79,12 +85,20 @@ pub fn class<'a>(
                 invisible_annotations: Vec::new(),
             });
             if property.symbol.visibility != Visibility::Private {
-                methods.push(delegated_property_getter(facade, property, &descriptor));
+                members.push((
+                    line,
+                    vec![delegated_property_getter(facade, property, &descriptor)],
+                ));
             }
             continue;
         }
         fields.push(FieldNode {
-            access: op::ACC_PRIVATE | op::ACC_STATIC | op::ACC_FINAL,
+            // A `var`'s field is not final.
+            access: if property.symbol.is_var {
+                op::ACC_PRIVATE | op::ACC_STATIC
+            } else {
+                op::ACC_PRIVATE | op::ACC_STATIC | op::ACC_FINAL
+            },
             name: property.symbol.name.clone(),
             descriptor: descriptor.clone(),
             signature: generic_property_signature(&property.symbol.ty, &[])?,
@@ -96,7 +110,11 @@ pub fn class<'a>(
                 .collect(),
         });
         if property.symbol.visibility != Visibility::Private {
-            methods.push(property_getter(facade, property, &descriptor));
+            let mut group = vec![property_getter(facade, property, &descriptor)];
+            if property.symbol.is_var {
+                group.push(property_setter(facade, property, &descriptor));
+            }
+            members.push((line, group));
         }
     }
     let mut lambdas = Vec::new();
@@ -105,11 +123,18 @@ pub fn class<'a>(
         let (method, produced, signature) =
             lower_function(function, facades, None, &Fields::default())
                 .map_err(|error| format!("{}: {error}", function.symbol.name))?;
-        methods.push(method);
+        let line = function
+            .symbol
+            .declaration
+            .map_or(0, |declaration| declaration.line);
+        let mut group = vec![method];
+        group.extend(default_method(function, facades, None)?);
+        members.push((line, group));
         lambdas.extend(produced);
-        methods.extend(default_method(function, facades, None)?);
         signatures.push(signature);
     }
+    members.sort_by_key(|(line, _)| *line);
+    methods.extend(members.into_iter().flat_map(|(_, group)| group));
     // A `main()` without parameters gets the entry point that takes the arguments; a `main(args)` is
     // the entry point itself.
     if functions
@@ -145,6 +170,18 @@ pub fn class<'a>(
                     vararg_element: None,
                 },
                 private,
+                declared: property
+                    .symbol
+                    .declaration
+                    .map_or(0, |declaration| declaration.line),
+                constant: !property.symbol.is_var && has_literal_initializer(property),
+                mutable: property.symbol.is_var,
+                setter: (property.symbol.is_var && !private).then(|| {
+                    (
+                        code::setter_name(&property.symbol.name),
+                        format!("({descriptor})V"),
+                    )
+                }),
                 getter: (!private).then(|| {
                     (
                         code::getter_name(&property.symbol.name),
@@ -225,6 +262,67 @@ fn delegated_property_getter<'a>(
             .collect(),
         visible_parameter_annotations: Vec::new(),
         invisible_parameter_annotations: Vec::new(),
+        code: Some(code.finish(end)),
+    }
+}
+
+/// Whether a property's initializer is a literal other than `null`, which kotlinc records as a
+/// constant (`hasConstant`).
+fn has_literal_initializer(property: &CheckedProperty<'_>) -> bool {
+    matches!(
+        property.initializer,
+        Some(Expr::Const { ref value, .. }) if !matches!(value, kt_front::fir::Constant::Null)
+    )
+}
+
+/// `public static final void setX(T value)`: a `value` that is not null is checked as `<set-?>`, then
+/// stored in the field.
+fn property_setter<'a>(
+    facade: &str,
+    property: &CheckedProperty<'a>,
+    descriptor: &str,
+) -> MethodNode {
+    let mut code = Code::default();
+    let start = code.new_label();
+    code.mark(start);
+    let slot = code.anonymous_parameter("<set-?>", descriptor, start);
+    let nullability = nullability(&property.symbol.ty);
+    let checked = nullability == Some(NOT_NULL) && descriptor.starts_with('L');
+    if checked {
+        code.insn(Insn::Var(op::ALOAD, i32::from(slot)));
+        code.insn(Insn::Ldc(Constant::String("<set-?>".to_owned())));
+        code.insn(Insn::Method(
+            op::INVOKESTATIC,
+            "kotlin/jvm/internal/Intrinsics".to_owned(),
+            "checkNotNullParameter".to_owned(),
+            "(Ljava/lang/Object;Ljava/lang/String;)V".to_owned(),
+            false,
+        ));
+    }
+    // The store's line follows the check, as kotlinc numbers it.
+    code.line(property.line);
+    code.load(descriptor, slot);
+    code.insn(Insn::Field(
+        op::PUTSTATIC,
+        facade.to_owned(),
+        property.symbol.name.clone(),
+        descriptor.to_owned(),
+    ));
+    code.op(op::RETURN);
+    let end = code.new_label();
+    code.mark(end);
+    MethodNode {
+        access: op::ACC_PUBLIC | op::ACC_STATIC | op::ACC_FINAL,
+        name: code::setter_name(&property.symbol.name),
+        descriptor: format!("({descriptor})V"),
+        signature: None,
+        exceptions: Vec::new(),
+        visible_annotations: Vec::new(),
+        invisible_annotations: Vec::new(),
+        visible_parameter_annotations: Vec::new(),
+        invisible_parameter_annotations: nullability
+            .map(|annotation_class| vec![vec![annotation(annotation_class)]])
+            .unwrap_or_default(),
         code: Some(code.finish(end)),
     }
 }

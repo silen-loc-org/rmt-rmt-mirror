@@ -138,10 +138,11 @@ pub fn compile<'a>(
         let facade = shared[index].clone();
         let type_aliases = check.type_aliases[index]
             .iter()
-            .map(|(name, ty)| {
+            .map(|(name, ty, line)| {
                 Ok(kt_metadata::TypeAliasSignature {
                     name: name.clone(),
                     class_name: code::metadata_class(ty)?,
+                    declared: *line,
                 })
             })
             .collect::<Result<Vec<_>, String>>()?;

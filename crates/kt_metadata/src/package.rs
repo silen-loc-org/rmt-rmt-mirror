@@ -17,8 +17,14 @@ const FIELD_PROPERTY_FLAGS: u32 = 11;
 const FIELD_PROPERTY_JVM_SIGNATURE: u32 = 100;
 const FIELD_PROPERTY_JVM_FIELD: u32 = 1;
 const FIELD_PROPERTY_JVM_GETTER: u32 = 3;
+const FIELD_PROPERTY_JVM_SETTER: u32 = 4;
 /// The flags of a public top-level `val` with a getter, which kotlinc leaves out.
 const PROPERTY_DEFAULT_FLAGS: i32 = 518;
+/// The `hasConstant` flag of a property with a literal initializer.
+const HAS_CONSTANT_BIT: i32 = 1 << 13;
+/// The `isVar` and `hasSetter` flags of a `var`.
+const IS_VAR_BIT: i32 = 1 << 8;
+const HAS_SETTER_BIT: i32 = 1 << 10;
 /// The flags of a private top-level `val`: private visibility, and a getter that is not written.
 const PRIVATE_PROPERTY_FLAGS: i32 = 514;
 const FIELD_FUNCTION_NAME: u32 = 2;
@@ -269,6 +275,8 @@ pub struct ValueParameter {
 pub struct TypeAliasSignature {
     pub name: String,
     pub class_name: String,
+    /// The source line of the alias's declaration, which orders its strings among the members'.
+    pub declared: u32,
 }
 
 /// The version requirement table that kotlinc writes for inline functions with a function-typed
@@ -360,7 +368,160 @@ pub struct PackagePropertySignature {
     pub name: String,
     pub ty: ValueParameter,
     pub private: bool,
+    /// Whether the property is a `val` with a literal initializer (`hasConstant`).
+    pub constant: bool,
+    /// Whether the property is a `var`, which has a setter (`IS_VAR` and `HAS_SETTER`).
+    pub mutable: bool,
+    /// The setter of a public `var`, its name and descriptor.
+    pub setter: Option<(String, String)>,
+    /// The source line of the property's declaration, which orders its strings among the members'.
+    pub declared: u32,
     pub getter: Option<(String, String)>,
+}
+
+/// The `TypeAlias` message of a file facade's alias, numbering its strings.
+fn facade_alias_message(strings: &mut StringTable, alias: &TypeAliasSignature) -> Message {
+    let mut message = Message::new();
+    message.int32(
+        FIELD_TYPE_ALIAS_NAME_FIELD,
+        strings.string_index(&alias.name),
+    );
+    message.message(
+        FIELD_TYPE_ALIAS_UNDERLYING_TYPE,
+        type_message(strings, false, &alias.class_name),
+    );
+    message.message(
+        FIELD_TYPE_ALIAS_EXPANDED_TYPE,
+        type_message(strings, false, &alias.class_name),
+    );
+    message
+}
+
+/// The `Property` message of a file facade's property, numbering its strings.
+fn facade_property_message(
+    strings: &mut StringTable,
+    property: &PackagePropertySignature,
+) -> Message {
+    let mut message = Message::new();
+    message.int32(FIELD_PROPERTY_NAME, strings.string_index(&property.name));
+    message.message(
+        FIELD_PROPERTY_RETURN_TYPE,
+        value_type_message(strings, &property.ty),
+    );
+    let flags = (if property.private {
+        PRIVATE_PROPERTY_FLAGS
+    } else {
+        PROPERTY_DEFAULT_FLAGS
+    }) | if property.constant {
+        HAS_CONSTANT_BIT
+    } else {
+        0
+    } | if property.mutable {
+        IS_VAR_BIT | HAS_SETTER_BIT
+    } else {
+        0
+    };
+    if flags != PROPERTY_DEFAULT_FLAGS {
+        message.int32(FIELD_PROPERTY_FLAGS, flags);
+    }
+    let mut jvm = Message::new();
+    jvm.message(FIELD_PROPERTY_JVM_FIELD, Message::new());
+    if let Some((name, descriptor)) = &property.getter {
+        jvm.message(
+            FIELD_PROPERTY_JVM_GETTER,
+            crate::class::method_signature(strings, name, descriptor),
+        );
+    }
+    if let Some((name, descriptor)) = &property.setter {
+        jvm.message(
+            FIELD_PROPERTY_JVM_SETTER,
+            crate::class::method_signature(strings, name, descriptor),
+        );
+    }
+    message.message(FIELD_PROPERTY_JVM_SIGNATURE, jvm);
+    message
+}
+
+/// The `Function` message of a file facade's function, numbering its strings.
+fn facade_function_message(strings: &mut StringTable, function: &FunctionSignature) -> Message {
+    // The strings are numbered in the order they are first used here; the fields are written in
+    // field-number order.
+    let name = strings.string_index(&function.name);
+    let mut type_parameters = Vec::with_capacity(function.type_parameters.len());
+    for (id, parameter) in function.type_parameters.iter().enumerate() {
+        let mut message = Message::new();
+        message.int32(FIELD_TYPE_PARAMETER_ID, id as i32);
+        message.int32(
+            FIELD_TYPE_PARAMETER_NAME,
+            strings.string_index(&parameter.name),
+        );
+        for bound in &parameter.upper_bounds {
+            let ty = bound_message(strings, bound);
+            message.message(FIELD_TYPE_PARAMETER_UPPER_BOUND, ty);
+        }
+        type_parameters.push(message);
+    }
+    let return_type = return_type_message(strings, function);
+    // The receiver's type is numbered before the value parameters, as kotlinc numbers it.
+    let receiver_type = function
+        .receiver
+        .as_ref()
+        .map(|receiver| value_type_message(strings, receiver));
+    let mut parameters = Vec::with_capacity(function.parameters.len());
+    for parameter in &function.parameters {
+        let mut value = Message::new();
+        if parameter.declares_default {
+            value.int32(FIELD_VALUE_PARAMETER_FLAGS, DECLARES_DEFAULT_VALUE);
+        }
+        value.int32(
+            FIELD_VALUE_PARAMETER_NAME,
+            strings.string_index(&parameter.name),
+        );
+        let parameter_type = value_type_message(strings, parameter);
+        value.message(FIELD_VALUE_PARAMETER_TYPE, parameter_type);
+        if let Some(element) = &parameter.vararg_element {
+            let mut element_type = Message::new();
+            element_type.int32(FIELD_TYPE_CLASS_NAME, strings.class_name_index(element));
+            value.message(FIELD_VALUE_PARAMETER_VARARG_ELEMENT_TYPE, element_type);
+        }
+        parameters.push(value);
+    }
+    let jvm_name = function
+        .jvm_name
+        .as_ref()
+        .map(|name| strings.string_index(name));
+    let jvm_signature = function
+        .jvm_descriptor
+        .as_ref()
+        .map(|descriptor| strings.string_index(descriptor));
+
+    let mut message = Message::new();
+    message.int32(FIELD_FUNCTION_NAME, name);
+    message.message(FIELD_FUNCTION_RETURN_TYPE, return_type);
+    for type_parameter in type_parameters {
+        message.message(FIELD_FUNCTION_TYPE_PARAMETER, type_parameter);
+    }
+    if let Some(receiver_type) = receiver_type {
+        message.message(FIELD_FUNCTION_RECEIVER_TYPE, receiver_type);
+    }
+    for value in parameters {
+        message.message(FIELD_FUNCTION_VALUE_PARAMETER, value);
+    }
+    if function.flags != DEFAULT_FLAGS {
+        message.int32(FIELD_FUNCTION_FLAGS, function.flags);
+    }
+    if function.version_requirement {
+        message.int32(FIELD_FUNCTION_VERSION_REQUIREMENT, 0);
+    }
+    if let Some(index) = jvm_signature {
+        let mut signature = Message::new();
+        if let Some(name) = jvm_name {
+            signature.int32(FIELD_JVM_METHOD_SIGNATURE_NAME, name);
+        }
+        signature.int32(FIELD_JVM_METHOD_SIGNATURE_DESC, index);
+        message.message(FIELD_FUNCTION_JVM_SIGNATURE, signature);
+    }
+    message
 }
 
 pub fn encode_file_facade(
@@ -371,127 +532,40 @@ pub fn encode_file_facade(
 ) -> (Vec<String>, Vec<String>) {
     let mut strings = StringTable::default();
     let mut package = Message::new();
-    for property in properties {
-        let mut message = Message::new();
-        message.int32(FIELD_PROPERTY_NAME, strings.string_index(&property.name));
-        message.message(
-            FIELD_PROPERTY_RETURN_TYPE,
-            value_type_message(&mut strings, &property.ty),
-        );
-        let flags = if property.private {
-            PRIVATE_PROPERTY_FLAGS
-        } else {
-            PROPERTY_DEFAULT_FLAGS
-        };
-        if flags != PROPERTY_DEFAULT_FLAGS {
-            message.int32(FIELD_PROPERTY_FLAGS, flags);
+    // The members and the aliases are numbered in the order of their declarations, as kotlinc
+    // numbers them; the messages are written field by field below.
+    let mut members: Vec<(u32, u8, usize)> = properties
+        .iter()
+        .enumerate()
+        .map(|(index, property)| (property.declared, 0, index))
+        .chain(
+            functions
+                .iter()
+                .enumerate()
+                .map(|(index, function)| (function.declared, 1, index)),
+        )
+        .chain(
+            type_aliases
+                .iter()
+                .enumerate()
+                .map(|(index, alias)| (alias.declared, 2, index)),
+        )
+        .collect();
+    members.sort_by_key(|(declared, kind, _)| (*declared, *kind));
+    let mut property_messages = Vec::with_capacity(properties.len());
+    let mut function_messages = Vec::with_capacity(functions.len());
+    let mut alias_messages = Vec::with_capacity(type_aliases.len());
+    for (_, kind, index) in members {
+        match kind {
+            0 => property_messages.push(facade_property_message(&mut strings, &properties[index])),
+            1 => function_messages.push(facade_function_message(&mut strings, &functions[index])),
+            _ => alias_messages.push(facade_alias_message(&mut strings, &type_aliases[index])),
         }
-        let mut jvm = Message::new();
-        jvm.message(FIELD_PROPERTY_JVM_FIELD, Message::new());
-        if let Some((name, descriptor)) = &property.getter {
-            jvm.message(
-                FIELD_PROPERTY_JVM_GETTER,
-                crate::class::method_signature(&mut strings, name, descriptor),
-            );
-        }
-        message.message(FIELD_PROPERTY_JVM_SIGNATURE, jvm);
+    }
+    for message in property_messages {
         package.message(FIELD_PACKAGE_PROPERTY, message);
     }
-    let mut alias_messages = Vec::with_capacity(type_aliases.len());
-    for alias in type_aliases {
-        let mut message = Message::new();
-        message.int32(
-            FIELD_TYPE_ALIAS_NAME_FIELD,
-            strings.string_index(&alias.name),
-        );
-        message.message(
-            FIELD_TYPE_ALIAS_UNDERLYING_TYPE,
-            type_message(&mut strings, false, &alias.class_name),
-        );
-        message.message(
-            FIELD_TYPE_ALIAS_EXPANDED_TYPE,
-            type_message(&mut strings, false, &alias.class_name),
-        );
-        alias_messages.push(message);
-    }
-    for function in functions {
-        // The strings are numbered in the order they are first used here; the fields are written in
-        // field-number order.
-        let name = strings.string_index(&function.name);
-        let mut type_parameters = Vec::with_capacity(function.type_parameters.len());
-        for (id, parameter) in function.type_parameters.iter().enumerate() {
-            let mut message = Message::new();
-            message.int32(FIELD_TYPE_PARAMETER_ID, id as i32);
-            message.int32(
-                FIELD_TYPE_PARAMETER_NAME,
-                strings.string_index(&parameter.name),
-            );
-            for bound in &parameter.upper_bounds {
-                let ty = bound_message(&mut strings, bound);
-                message.message(FIELD_TYPE_PARAMETER_UPPER_BOUND, ty);
-            }
-            type_parameters.push(message);
-        }
-        let return_type = return_type_message(&mut strings, function);
-        // The receiver's type is numbered before the value parameters, as kotlinc numbers it.
-        let receiver_type = function
-            .receiver
-            .as_ref()
-            .map(|receiver| value_type_message(&mut strings, receiver));
-        let mut parameters = Vec::with_capacity(function.parameters.len());
-        for parameter in &function.parameters {
-            let mut value = Message::new();
-            if parameter.declares_default {
-                value.int32(FIELD_VALUE_PARAMETER_FLAGS, DECLARES_DEFAULT_VALUE);
-            }
-            value.int32(
-                FIELD_VALUE_PARAMETER_NAME,
-                strings.string_index(&parameter.name),
-            );
-            let parameter_type = value_type_message(&mut strings, parameter);
-            value.message(FIELD_VALUE_PARAMETER_TYPE, parameter_type);
-            if let Some(element) = &parameter.vararg_element {
-                let mut element_type = Message::new();
-                element_type.int32(FIELD_TYPE_CLASS_NAME, strings.class_name_index(element));
-                value.message(FIELD_VALUE_PARAMETER_VARARG_ELEMENT_TYPE, element_type);
-            }
-            parameters.push(value);
-        }
-        let jvm_name = function
-            .jvm_name
-            .as_ref()
-            .map(|name| strings.string_index(name));
-        let jvm_signature = function
-            .jvm_descriptor
-            .as_ref()
-            .map(|descriptor| strings.string_index(descriptor));
-
-        let mut message = Message::new();
-        message.int32(FIELD_FUNCTION_NAME, name);
-        message.message(FIELD_FUNCTION_RETURN_TYPE, return_type);
-        for type_parameter in type_parameters {
-            message.message(FIELD_FUNCTION_TYPE_PARAMETER, type_parameter);
-        }
-        if let Some(receiver_type) = receiver_type {
-            message.message(FIELD_FUNCTION_RECEIVER_TYPE, receiver_type);
-        }
-        for value in parameters {
-            message.message(FIELD_FUNCTION_VALUE_PARAMETER, value);
-        }
-        if function.flags != DEFAULT_FLAGS {
-            message.int32(FIELD_FUNCTION_FLAGS, function.flags);
-        }
-        if function.version_requirement {
-            message.int32(FIELD_FUNCTION_VERSION_REQUIREMENT, 0);
-        }
-        if let Some(index) = jvm_signature {
-            let mut signature = Message::new();
-            if let Some(name) = jvm_name {
-                signature.int32(FIELD_JVM_METHOD_SIGNATURE_NAME, name);
-            }
-            signature.int32(FIELD_JVM_METHOD_SIGNATURE_DESC, index);
-            message.message(FIELD_FUNCTION_JVM_SIGNATURE, signature);
-        }
+    for message in function_messages {
         package.message(FIELD_PACKAGE_FUNCTION, message);
     }
     for message in alias_messages {

@@ -225,7 +225,7 @@ pub struct CheckedFunction<'a> {
 /// What checking the module found, per file.
 pub struct ModuleCheck<'a> {
     /// The typealiases of each file, by name, with the type they expand to.
-    pub type_aliases: Vec<Vec<(String, Type)>>,
+    pub type_aliases: Vec<Vec<(String, Type, u32)>>,
     /// The errors of each file.
     pub errors: Vec<Vec<CheckError>>,
     /// The classes of each file, with their checked member functions.
@@ -295,7 +295,7 @@ pub fn check_module<'a>(session: &Session<'a>) -> Result<ModuleCheck<'a>, String
             if let Declaration::TypeAlias(alias) = declaration
                 && let Some(expanded) = session.typealias_expansion(&package, &alias.name)?
             {
-                aliases.push((alias.name.clone(), expanded));
+                aliases.push((alias.name.clone(), expanded, alias.line));
             }
         }
         result.type_aliases.push(aliases);

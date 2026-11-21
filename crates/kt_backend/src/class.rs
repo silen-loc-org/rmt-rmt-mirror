@@ -299,7 +299,8 @@ pub fn class<'a>(
                         || nullable_primitive(&property.ty)))
                 .then(|| descriptor.clone())
             }),
-            // A `var` sets the `IS_VAR` flag.
+            // A `var` sets the `IS_VAR` flag. A `val` with a literal initializer sets `HAS_CONSTANT`,
+            // which the default flags (`518`) carry too.
             flags: (if delegate.is_some() {
                 DELEGATED_PROPERTY_FLAGS | if overriding { OPEN_BITS } else { 0 }
             } else if private {
@@ -312,6 +313,11 @@ pub fn class<'a>(
             .max(if property.is_var && !private { 518 } else { 0 })
                 | if property.is_var {
                     IS_VAR_BIT | HAS_SETTER_BIT
+                } else {
+                    0
+                }
+                | if has_constant_initializer(checked, &property.name) && !property.is_var {
+                    HAS_CONSTANT_BIT | if private { 514 } else { 518 }
                 } else {
                     0
                 },
@@ -1306,6 +1312,22 @@ const OPEN_BITS: i32 = 1 << 4;
 const ABSTRACT_BITS: i32 = 2 << 4;
 /// The flags of a public final property with a getter (`518`) that is delegated (`isDelegated`).
 const DELEGATED_PROPERTY_FLAGS: i32 = 518 | (1 << 15);
+/// The `hasConstant` flag: a property whose initializer is a literal.
+pub(crate) const HAS_CONSTANT_BIT: i32 = 1 << 13;
+
+fn has_constant_initializer(checked: &CheckedClass<'_>, name: &str) -> bool {
+    checked
+        .property_initializers
+        .iter()
+        .find(|initialized| initialized.symbol.name == name)
+        .is_some_and(|initialized| {
+            matches!(
+                initialized.initializer,
+                Some(Expr::Const { ref value, .. })
+                    if !matches!(value, kt_front::fir::Constant::Null)
+            )
+        })
+}
 
 /// The getters of an interface's properties, as functions of the interface: an abstract getter for a
 /// property without a getter expression, and a default one whose body is the getter expression. They
