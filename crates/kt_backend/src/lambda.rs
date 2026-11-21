@@ -393,6 +393,9 @@ pub fn lambda<'a>(
         format!("{}$lambda${}", code.function_name, code.lambda_count)
     };
     code.lambda_count += 1;
+    if code.marker_scope.is_empty() {
+        code.method_markers += 1;
+    }
     // A lambda takes a number of its method's class names too, as kotlinc numbers it before it is
     // known to be a class, so a reference after it is numbered after it.
     facades.next_reference(&code.owner, &code.function_name);

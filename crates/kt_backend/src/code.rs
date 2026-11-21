@@ -22,7 +22,7 @@ pub struct Frame<'a> {
     pub(crate) names: HashMap<LocalId, String>,
     pub(crate) callee: String,
     pub(crate) line_map: Option<(u32, u32)>,
-    pub(crate) params: HashMap<LocalId, (u32, Rc<Lambda<'a>>)>,
+    pub(crate) params: HashMap<LocalId, (String, Rc<Lambda<'a>>)>,
 }
 
 /// The fields of an anonymous object that its members read: the captured locals, by id, with the
@@ -79,7 +79,7 @@ pub struct Code<'a> {
     pub callee: String,
     pub line_map: Option<(u32, u32)>,
     /// The lambdas that the parameters of the inline function being expanded stand for.
-    pub params: HashMap<LocalId, (u32, Rc<Lambda<'a>>)>,
+    pub params: HashMap<LocalId, (String, Rc<Lambda<'a>>)>,
     /// The type arguments of the inline function being expanded, by its type parameter, which a
     /// reified `T::class` takes.
     pub reified: Vec<(TypeParamId, Type)>,
@@ -100,6 +100,17 @@ pub struct Code<'a> {
     /// Whether the code is the arguments of a superclass call, whose references are named after the
     /// class alone (`Outer$1`), while its lambdas are named after the constructor.
     pub reference_unnamed: bool,
+    /// The marker suffix of each inline lambda that encloses the code, innermost last: a lambda nested
+    /// in an inline lambda's body is named after it (`MainKt$f$a$1$1`), not counted in the method.
+    pub marker_scope: Vec<String>,
+    /// The local that the value being lowered initializes, which names the markers of the inline calls
+    /// in it (`MainKt$f$a$1`).
+    pub marker_local: Option<String>,
+    /// How many markers each marker base has been given.
+    pub marker_counts: HashMap<String, u32>,
+    /// How many markers the method's own code has made without a local, and its lambdas that are not
+    /// inline, which kotlinc numbers together.
+    pub method_markers: u32,
     /// Whether the code is the body of a lambda, whose lambdas are named after it (`main$lambda$0$0`).
     pub is_lambda: bool,
     /// The first slot that is free: locals and temporaries are allocated from it, and a scope frees
@@ -376,6 +387,39 @@ impl<'a> Code<'a> {
     /// The code of a lambda's method: the same owner and local names, and no slots or lambdas yet.
     /// The `this` of the enclosing class is read through `this_slot`, which the lambda sets when it
     /// captures `this`.
+    /// The base of the marker of the next inline lambda: the enclosing inline lambda's marker, or the
+    /// method (`MainKt$f`), followed by the local that the value initializes, if any.
+    pub fn marker_base(&self) -> String {
+        let outer = match self.marker_scope.last() {
+            Some(scope) => scope.clone(),
+            None => format!(
+                "{}${}",
+                self.owner.rsplit('/').next().unwrap_or_default(),
+                self.function_name
+            ),
+        };
+        match &self.marker_local {
+            Some(local) => format!("{outer}${local}"),
+            None => outer,
+        }
+    }
+
+    /// The suffix of the next marker of the base, and its number. The method's own markers without a
+    /// local are numbered together with its lambdas; the others are numbered within their base.
+    pub fn next_marker(&mut self) -> (String, u32) {
+        let base = self.marker_base();
+        if self.marker_scope.is_empty() && self.marker_local.is_none() {
+            self.method_markers += 1;
+            return (
+                format!("{base}${}", self.method_markers),
+                self.method_markers,
+            );
+        }
+        let count = self.marker_counts.entry(base.clone()).or_insert(0);
+        *count += 1;
+        (format!("{base}${count}"), *count)
+    }
+
     pub fn lambda_child(&self, name: &str) -> Code<'a> {
         Code {
             owner: self.owner.clone(),
@@ -992,9 +1036,9 @@ fn expression_inner<'a>(
             }
             if let (Some(Expr::GetLocal { id, .. }), "invoke") =
                 (dispatch.as_deref(), function.name.as_str())
-                && let Some((number, lambda)) = code.params.get(id).cloned()
+                && let Some((marker, lambda)) = code.params.get(id).cloned()
             {
-                return crate::inline::invoke_lambda(code, facades, number, &lambda, args, *line);
+                return crate::inline::invoke_lambda(code, facades, marker, &lambda, args, *line);
             }
             if let (Some(left), Owner::Class(class), "plus", [Argument::Value(right)]) = (
                 dispatch.as_deref(),
@@ -5619,6 +5663,7 @@ fn statement_after<'a>(
                 _ => None,
             };
             code.reference_local = reference_local;
+            code.marker_local = code.names.get(id).cloned();
             let reflect_value = inferred && matches!(value, Expr::CallableReference { .. });
             code.reference_reflect = reflect_value;
             // A `try` takes its temporary after the local's slot, as kotlinc allocates it. So does an
@@ -5652,6 +5697,7 @@ fn statement_after<'a>(
                 )?,
                 _ => expression(code, facades, value)?,
             };
+            code.marker_local = None;
             if is_control_flow(value) {
                 code.line(value.line());
             }

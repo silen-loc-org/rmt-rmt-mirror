@@ -35,7 +35,8 @@ pub fn expand<'a>(
         match argument {
             Argument::Value(Expr::Lambda(lambda)) => {
                 // The lambda counter of the function numbers the inlined lambdas too, from one.
-                params.insert(*id, (code.lambda_count + 1, Rc::clone(lambda)));
+                let (marker, _) = code.next_marker();
+                params.insert(*id, (marker, Rc::clone(lambda)));
                 code.lambda_count += 1;
             }
             Argument::Value(_) => {
@@ -135,7 +136,7 @@ fn inline_body<'a>(
 pub fn invoke_lambda<'a>(
     code: &mut Code<'a>,
     facades: &Module<'a>,
-    number: u32,
+    marker_suffix: String,
     lambda: &Lambda<'a>,
     args: &[Argument<'a>],
     invoke_line: u32,
@@ -145,13 +146,7 @@ pub fn invoke_lambda<'a>(
         return Err("a lambda that is not a function type is not lowered yet".to_owned());
     }
     let call_virtual = code.map_line(invoke_line);
-    let marker = format!(
-        "$i$a$-{}-{}${}${}",
-        code.callee,
-        code.owner.rsplit('/').next().unwrap_or_default(),
-        code.function_name,
-        number
-    );
+    let marker = format!("$i$a$-{}-{marker_suffix}", code.callee);
     code.swap_with_caller();
     let scope = code.open_scope();
     let slot = code.temporary("I");
@@ -185,7 +180,12 @@ pub fn invoke_lambda<'a>(
         let start = code.here();
         code.declare(*id, &descriptor, start, false);
     }
-    lower_discarded(code, facades, &lambda.body)?;
+    let outer_local = code.marker_local.take();
+    code.marker_scope.push(marker_suffix.clone());
+    let lowered = lower_discarded(code, facades, &lambda.body);
+    code.marker_scope.pop();
+    code.marker_local = outer_local;
+    lowered?;
     if receiver {
         code.inline_receivers.remove(&lambda.key);
     }

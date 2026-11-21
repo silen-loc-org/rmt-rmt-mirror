@@ -184,7 +184,8 @@ pub struct InlinedClass<'a> {
     pub callee: String,
     /// The caller's file, whose line is the source of the lambda's body.
     pub file: usize,
-    /// The number of the lambda among the lambdas of the caller's method, which its markers carry.
+    /// The base of the lambda's marker in the caller, and its number among the markers of the base.
+    pub marker: String,
     pub number: u32,
     pub names: HashMap<LocalId, String>,
 }
@@ -223,8 +224,10 @@ fn copy_captured_lambdas<'a>(
             && is_anonymous(class)
             && let Some(lambda) = lambda_slots.get(&(*slot as u32))
         {
-            // The lambda takes the next number of the method's lambdas, as the expansion would.
+            // The lambda takes the next marker of its base, as the expansion would.
+            let marker = code.marker_base();
             code.lambda_count += 1;
+            let (_, number) = code.next_marker();
             let copy = facades.add_inlined(InlinedClass {
                 name: String::new(),
                 library: class.clone(),
@@ -235,7 +238,8 @@ fn copy_captured_lambdas<'a>(
                 callee: function.name.clone(),
                 file: code.file,
                 names: code.names.clone(),
-                number: code.lambda_count,
+                marker,
+                number,
             });
             out.push(Insn::Type(op::NEW, copy.clone()));
             out.push(Insn::Op(op::DUP));
@@ -302,6 +306,7 @@ pub fn inlined_class<'a>(
     code.function_descriptor = class.descriptor.clone();
     code.file = class.file;
     code.names = class.names.clone();
+    code.marker_scope = vec![class.marker.clone()];
     code.line_map = Some((class.lambda.line, range + 1));
     let start = code.new_label();
     code.mark(start);
@@ -342,7 +347,8 @@ pub fn inlined_class<'a>(
                     vec![Kind::A]
                 };
                 // Both calls invoke one lambda, which has one number in its markers.
-                code.lambda_count = class.number - 1;
+                code.marker_counts
+                    .insert(class.marker.clone(), class.number - 1);
                 inline_lambda(
                     &mut code,
                     facades,
@@ -1190,10 +1196,6 @@ fn inlined_name(name: &str) -> String {
     }
 }
 
-fn simple_name(internal: &str) -> &str {
-    internal.rsplit('/').next().unwrap_or(internal)
-}
-
 /// The code that the `$default` method of a library inline function runs for a parameter that is left
 /// to its default: the instructions between the test of its mask bit and its store, without the store.
 /// kotlinc's inliner expands this code at the call.
@@ -1976,13 +1978,10 @@ fn inline_lambda<'a>(
     code.push_int(0);
     code.store("I", marker_slot);
     let marker_start = code.here();
-    let number = code.lambda_count + 1;
+    let lambda_index = code.lambda_count;
     code.lambda_count += 1;
-    let marker = format!(
-        "$i$a$-{callee}-{}${}${number}",
-        simple_name(&code.owner),
-        code.function_name
-    );
+    let (marker_suffix, _) = code.next_marker();
+    let marker = format!("$i$a$-{callee}-{marker_suffix}");
     // The marker's variable is declared first, so that it ends before the parameter, as kotlinc's
     // table lists them.
     code.name_local(&marker, "I", marker_slot, marker_start);
@@ -1990,7 +1989,7 @@ fn inline_lambda<'a>(
     if receiver {
         code.name_local(
             // kotlinc escapes the `$` of the name in the table.
-            &format!("$this${}_u24lambda_u24{}", code.function_name, number - 1),
+            &format!("$this${}_u24lambda_u24{lambda_index}", code.function_name),
             &descriptors[0],
             parameter_slots[0],
             parameter_start,
@@ -2007,7 +2006,11 @@ fn inline_lambda<'a>(
         }
     }
     let outer_reference = std::mem::replace(&mut code.in_reference, lambda.from_reference);
+    let outer_local = code.marker_local.take();
+    code.marker_scope.push(marker_suffix);
     let pushed = lambda_value(code, facades, lambda);
+    code.marker_scope.pop();
+    code.marker_local = outer_local;
     code.in_reference = outer_reference;
     code.receiver = outer_receiver;
     let pushed = pushed?;
