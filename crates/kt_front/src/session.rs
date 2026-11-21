@@ -301,6 +301,32 @@ impl<'a> Session<'a> {
             .map(|alias| alias.expanded.clone()))
     }
 
+    /// The type parameters of a typealias of the module, with their names, and its expansion.
+    pub fn typealias_params(
+        &self,
+        package: &str,
+        name: &str,
+    ) -> Result<Vec<(TypeParamId, String)>, String> {
+        let Some((_, declaration)) = self
+            .module
+            .typealias_declarations
+            .get(&(package.to_owned(), name.to_owned()))
+        else {
+            return Ok(Vec::new());
+        };
+        let alias = self.alias(package, name)?;
+        Ok(alias
+            .map(|alias| {
+                alias
+                    .params
+                    .iter()
+                    .cloned()
+                    .zip(declaration.type_parameters.iter().map(|p| p.name.clone()))
+                    .collect()
+            })
+            .unwrap_or_default())
+    }
+
     fn alias(&self, package: &str, name: &str) -> Result<Option<Rc<Alias>>, String> {
         let key = (package.to_owned(), name.to_owned());
         if let Some(found) = self.aliases.borrow().get(&key) {

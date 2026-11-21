@@ -138,8 +138,10 @@ pub fn compile<'a>(
         let facade = shared[index].clone();
         let mut type_aliases = Vec::new();
         let mut alias_deprecations = Vec::new();
-        for (name, ty, line, deprecated) in &check.type_aliases[index] {
-            let deprecation = deprecated.clone()?.map(facade::deprecation_of);
+        for entry in &check.type_aliases[index] {
+            let (name, ty, line) = (&entry.name, &entry.expanded, &entry.line);
+            let deprecation = entry.deprecated.clone()?.map(facade::deprecation_of);
+            let params: Vec<(kt_front::types::TypeParamId, String)> = entry.params.clone();
             type_aliases.push(kt_metadata::TypeAliasSignature {
                 name: name.clone(),
                 class_name: code::metadata_class(ty)?,
@@ -148,6 +150,8 @@ pub fn compile<'a>(
                     .iter()
                     .map(|deprecation| deprecation.meta.clone())
                     .collect(),
+                type_parameters: params.iter().map(|(_, name)| name.clone()).collect(),
+                arguments: code::type_argument_refs(&[], &params, ty)?,
             });
             if let Some(deprecation) = deprecation {
                 alias_deprecations.push((name.clone(), deprecation));

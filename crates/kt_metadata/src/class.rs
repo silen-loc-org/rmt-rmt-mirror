@@ -463,15 +463,6 @@ fn value_parameter(strings: &mut StringTable, parameter: &ValueParameter) -> Mes
     value
 }
 
-pub(crate) fn type_message(strings: &mut StringTable, nullable: bool, class_name: &str) -> Message {
-    let mut message = Message::new();
-    if nullable {
-        message.int32(FIELD_TYPE_NULLABLE, 1);
-    }
-    message.int32(FIELD_TYPE_CLASS_NAME, strings.class_name_index(class_name));
-    message
-}
-
 pub(crate) fn method_signature(strings: &mut StringTable, name: &str, descriptor: &str) -> Message {
     let mut signature = Message::new();
     signature.int32(FIELD_METHOD_SIGNATURE_NAME, strings.string_index(name));

@@ -1,5 +1,4 @@
 use crate::bit_encoding::encode_bytes;
-use crate::class::type_message;
 use crate::proto::Message;
 use crate::string_table::StringTable;
 
@@ -47,6 +46,7 @@ const FIELD_TYPE_ALIAS_NAME_FIELD: u32 = 2;
 const FIELD_TYPE_ALIAS_UNDERLYING_TYPE: u32 = 4;
 const FIELD_TYPE_ALIAS_EXPANDED_TYPE: u32 = 6;
 const FIELD_TYPE_ALIAS_FLAGS: u32 = 1;
+const FIELD_TYPE_ALIAS_TYPE_PARAMETER: u32 = 3;
 const FIELD_TYPE_ALIAS_ANNOTATION: u32 = 8;
 const FIELD_FUNCTION_FLAGS: u32 = 9;
 const FIELD_FUNCTION_ANNOTATION: u32 = 12;
@@ -244,7 +244,7 @@ pub struct FunctionSignature {
     /// The type parameter that the return type is, if it is one.
     pub return_type_parameter: Option<TypeParamRef>,
     /// The typealias that the return type is written as, if any.
-    pub return_alias: Option<String>,
+    pub return_alias: Option<AliasRef>,
     /// The JVM descriptor of a generic function, which the metadata states because it cannot be
     /// derived from the types.
     pub jvm_descriptor: Option<String>,
@@ -279,7 +279,7 @@ pub struct ValueParameter {
     /// Whether the parameter declares a default value.
     pub declares_default: bool,
     /// The typealias that the parameter's type is written as, if any.
-    pub alias: Option<String>,
+    pub alias: Option<AliasRef>,
     /// The JVM internal name of the element class of a `vararg` parameter, such as `kotlin/String`.
     pub vararg_element: Option<String>,
 }
@@ -294,6 +294,9 @@ pub struct TypeAliasSignature {
     pub declared: u32,
     /// The annotations on the alias, such as `kotlin/Deprecated`.
     pub annotations: Vec<MetaAnnotation>,
+    /// The type parameters of the alias, by name, and the type arguments of its expansion.
+    pub type_parameters: Vec<String>,
+    pub arguments: Vec<TypeArgRef>,
 }
 
 /// The version requirement table that kotlinc writes for inline functions with a function-typed
@@ -311,10 +314,34 @@ fn version_requirement_table() -> Message {
 /// Encodes the `Package` message of a file facade. Returns the `d1` and `d2` strings of
 /// `kotlin.Metadata`.
 /// The abbreviation of a type that a typealias names: the alias's name in the string table.
-pub(crate) fn abbreviated_type(strings: &mut StringTable, alias: &str) -> Message {
+pub(crate) fn abbreviated_type(strings: &mut StringTable, alias: &AliasRef) -> Message {
     let mut message = Message::new();
-    message.int32(FIELD_TYPE_ALIAS_NAME, strings.string_index(alias));
+    for argument in &alias.arguments {
+        message.message(
+            FIELD_TYPE_ARGUMENT,
+            type_argument_message(strings, argument),
+        );
+    }
+    // An alias of another file is named by its class id, as kotlinc names it.
+    let name = if alias.cross_file {
+        strings.class_name_index(&alias.class_name)
+    } else {
+        strings.string_index(&alias.name)
+    };
+    message.int32(FIELD_TYPE_ALIAS_NAME, name);
     message
+}
+
+/// A typealias that a type is written as: the alias, and the type arguments the use gives it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AliasRef {
+    /// The alias's simple name.
+    pub name: String,
+    /// The internal name of the alias, with its package, such as `pkg/Box`.
+    pub class_name: String,
+    /// Whether the alias is declared in another file than the use.
+    pub cross_file: bool,
+    pub arguments: Vec<TypeArgRef>,
 }
 
 /// The `Type` message of a function's return type: a type parameter, or a class with its type arguments.
@@ -396,6 +423,25 @@ pub struct PackagePropertySignature {
     pub getter: Option<(String, String)>,
 }
 
+/// The `Type` message of an alias's expansion: its class and type arguments.
+fn alias_type_message(
+    strings: &mut StringTable,
+    class_name: &str,
+    arguments: &[TypeArgRef],
+) -> Message {
+    let mut ty = Message::new();
+    // The class is numbered before its arguments, as kotlinc numbers them.
+    let class = strings.class_name_index(class_name);
+    for argument in arguments {
+        ty.message(
+            FIELD_TYPE_ARGUMENT,
+            type_argument_message(strings, argument),
+        );
+    }
+    ty.int32(FIELD_TYPE_CLASS_NAME, class);
+    ty
+}
+
 /// The `TypeAlias` message of a file facade's alias, numbering its strings.
 fn facade_alias_message(strings: &mut StringTable, alias: &TypeAliasSignature) -> Message {
     let mut message = Message::new();
@@ -403,13 +449,19 @@ fn facade_alias_message(strings: &mut StringTable, alias: &TypeAliasSignature) -
         FIELD_TYPE_ALIAS_NAME_FIELD,
         strings.string_index(&alias.name),
     );
+    for (id, name) in alias.type_parameters.iter().enumerate() {
+        let mut parameter = Message::new();
+        parameter.int32(FIELD_TYPE_PARAMETER_ID, id as i32);
+        parameter.int32(FIELD_TYPE_PARAMETER_NAME, strings.string_index(name));
+        message.message(FIELD_TYPE_ALIAS_TYPE_PARAMETER, parameter);
+    }
     message.message(
         FIELD_TYPE_ALIAS_UNDERLYING_TYPE,
-        type_message(strings, false, &alias.class_name),
+        alias_type_message(strings, &alias.class_name, &alias.arguments),
     );
     message.message(
         FIELD_TYPE_ALIAS_EXPANDED_TYPE,
-        type_message(strings, false, &alias.class_name),
+        alias_type_message(strings, &alias.class_name, &alias.arguments),
     );
     // An annotated alias has the flag `hasAnnotations` on the default flags (`6`, then `7`).
     if !alias.annotations.is_empty() {

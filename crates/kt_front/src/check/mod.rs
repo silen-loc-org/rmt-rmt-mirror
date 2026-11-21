@@ -20,7 +20,7 @@ use std::rc::Rc;
 
 use kt_parse::ast::{
     self, ClassDeclaration, ClassKind as AstClassKind, Declaration, FunctionBody,
-    FunctionDeclaration, Member, TypeRef,
+    FunctionDeclaration, Member, TypeArgument, TypeRef,
 };
 
 use crate::captures::Captures;
@@ -218,8 +218,8 @@ pub struct CheckedFunction<'a> {
     pub body: Body<'a>,
     /// The typealias that each declared parameter type names, if any, and the one of the return
     /// type. The metadata records them; the types themselves are the expanded ones.
-    pub parameter_aliases: Vec<Option<String>>,
-    pub return_alias: Option<String>,
+    pub parameter_aliases: Vec<Option<AliasUse>>,
+    pub return_alias: Option<AliasUse>,
 }
 
 /// What checking the module found, per file.
@@ -241,12 +241,38 @@ pub struct ModuleCheck<'a> {
 }
 
 /// A typealias of a file: its name, its expansion, its line and its `@Deprecated` annotation.
-pub type TypeAliasEntry = (
-    String,
-    Type,
-    u32,
-    Result<Option<crate::deprecation::Deprecated>, String>,
-);
+pub struct TypeAliasEntry {
+    pub name: String,
+    pub expanded: Type,
+    pub line: u32,
+    pub deprecated: Result<Option<crate::deprecation::Deprecated>, String>,
+    /// The type parameters of the alias, with their names.
+    pub params: Vec<(crate::types::TypeParamId, String)>,
+}
+
+/// Whether a type is or has an unresolved part.
+fn has_error(ty: &Type) -> bool {
+    match ty {
+        Type::Error => true,
+        Type::Class { args, .. } => args.iter().any(|argument| match argument {
+            TypeArg::Star => false,
+            TypeArg::Type(_, argument) => has_error(argument),
+        }),
+        Type::Flexible(lower, upper) => has_error(lower) || has_error(upper),
+        Type::Param { .. } => false,
+    }
+}
+
+/// A typealias that a written type names, with the type arguments the written type gives it.
+#[derive(Debug, Clone)]
+pub struct AliasUse {
+    pub name: String,
+    /// The internal name of the alias with its package, such as `pkg/Box`.
+    pub class_name: String,
+    /// Whether the alias is declared in another file of the module than the use.
+    pub cross_file: bool,
+    pub args: Vec<TypeArg>,
+}
 
 /// A top-level property after checking: its symbol, its line and its initializer, which the file
 /// facade runs in its static initializer.
@@ -305,7 +331,14 @@ pub fn check_module<'a>(session: &Session<'a>) -> Result<ModuleCheck<'a>, String
             {
                 // A problem with the annotation is reported when the back end needs it.
                 let deprecated = crate::deprecation::deprecated(&alias.modifiers);
-                aliases.push((alias.name.clone(), expanded, alias.line, deprecated));
+                let params = session.typealias_params(&package, &alias.name)?;
+                aliases.push(TypeAliasEntry {
+                    name: alias.name.clone(),
+                    expanded,
+                    line: alias.line,
+                    deprecated,
+                    params,
+                });
             }
         }
         result.type_aliases.push(aliases);
@@ -410,9 +443,20 @@ impl<'s, 'a> Checker<'s, 'a> {
     fn declared_aliases(
         &self,
         function: &FunctionDeclaration,
-    ) -> (Vec<Option<String>>, Option<String>) {
+        symbol: &FunctionSymbol<'a>,
+    ) -> (Vec<Option<AliasUse>>, Option<AliasUse>) {
         let package = self.session.module.files[self.file].package();
-        let alias_of = |ty: Option<&TypeRef>| -> Option<String> {
+        let context = TypeContext {
+            file: self.file,
+            params: function
+                .type_parameters
+                .iter()
+                .zip(&symbol.type_params)
+                .map(|(parameter, id)| (parameter.name.clone(), *id))
+                .collect(),
+            ..TypeContext::default()
+        };
+        let alias_of = |ty: Option<&TypeRef>| -> Option<AliasUse> {
             let TypeRef::Named {
                 parts,
                 nullable: false,
@@ -424,12 +468,42 @@ impl<'s, 'a> Checker<'s, 'a> {
             let [part] = parts.as_slice() else {
                 return None;
             };
-            let known = self
+            let (file, _) = self
                 .session
                 .module
                 .typealias_declarations
-                .contains_key(&(package.clone(), part.name.clone()));
-            (known && part.arguments.is_empty()).then(|| part.name.clone())
+                .get(&(package.clone(), part.name.clone()))?;
+            let args = part
+                .arguments
+                .iter()
+                .map(|argument| match argument {
+                    TypeArgument::Star => Some(TypeArg::Star),
+                    TypeArgument::Type { variance, ty } => {
+                        let variance = match variance.as_deref() {
+                            None => Variance::Invariant,
+                            Some("out") => Variance::Out,
+                            Some("in") => Variance::In,
+                            Some(_) => return None,
+                        };
+                        self.session
+                            .type_of(ty, &context)
+                            .ok()
+                            .filter(|ty| !has_error(ty))
+                            .map(|ty| TypeArg::Type(variance, ty))
+                    }
+                })
+                .collect::<Option<Vec<_>>>()?;
+            let class_name = if package.is_empty() {
+                part.name.clone()
+            } else {
+                format!("{}/{}", package.replace('.', "/"), part.name)
+            };
+            Some(AliasUse {
+                name: part.name.clone(),
+                class_name,
+                cross_file: *file != self.file,
+                args,
+            })
         };
         (
             function
@@ -462,7 +536,8 @@ impl<'s, 'a> Checker<'s, 'a> {
                     if let Some(symbol) = symbol {
                         bodies += 1;
                         let (body, _) = self.check_function(&symbol)?;
-                        let (parameter_aliases, return_alias) = self.declared_aliases(function);
+                        let (parameter_aliases, return_alias) =
+                            self.declared_aliases(function, &symbol);
                         functions.push(CheckedFunction {
                             symbol,
                             body,
@@ -666,7 +741,8 @@ impl<'s, 'a> Checker<'s, 'a> {
                         {
                             bodies += 1;
                             let (body, _) = self.check_function(&symbol)?;
-                            let (parameter_aliases, return_alias) = self.declared_aliases(function);
+                            let (parameter_aliases, return_alias) =
+                                self.declared_aliases(function, &symbol);
                             checked_functions.push(CheckedFunction {
                                 symbol,
                                 body,

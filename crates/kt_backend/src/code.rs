@@ -799,6 +799,27 @@ pub fn expression<'a>(
     facades: &Module<'a>,
     expr: &Expr<'a>,
 ) -> Result<String, String> {
+    // The array of a `vararg` is a temporary that is dead once the call has it, so kotlinc's next
+    // local reuses its slot (`println(f(setOf(1, 2)))` stores the result in the array's slot).
+    if let Expr::Call { function, args, .. } = expr
+        && !function.flags.inline
+        && args
+            .iter()
+            .any(|argument| matches!(argument, Argument::Vararg(..)))
+    {
+        let saved = code.save_slots();
+        let pushed = expression_value(code, facades, expr)?;
+        code.free_temporaries(saved);
+        return Ok(pushed);
+    }
+    expression_value(code, facades, expr)
+}
+
+fn expression_value<'a>(
+    code: &mut Code<'a>,
+    facades: &Module<'a>,
+    expr: &Expr<'a>,
+) -> Result<String, String> {
     if let Expr::Call {
         dispatch: Some(receiver),
         function,
@@ -831,7 +852,7 @@ pub fn expression<'a>(
         Expr::Call { .. } => descriptor(&expr.ty()).ok(),
         _ => None,
     };
-    let mut pushed = expression_value(code, facades, expr).map_err(|error| {
+    let mut pushed = expression_inner(code, facades, expr).map_err(|error| {
         if error.contains("(line ") {
             error
         } else {
@@ -884,7 +905,7 @@ pub fn expression<'a>(
     Ok(pushed)
 }
 
-fn expression_value<'a>(
+fn expression_inner<'a>(
     code: &mut Code<'a>,
     facades: &Module<'a>,
     expr: &Expr<'a>,
@@ -6127,6 +6148,15 @@ pub fn type_argument_refs(
     let Type::Class { args, .. } = ty else {
         return Ok(Vec::new());
     };
+    type_args_refs(class_scope, scope, args)
+}
+
+/// The metadata references of a list of type arguments, such as those a typealias use gives.
+pub fn type_args_refs(
+    class_scope: &[(TypeParamId, String)],
+    scope: &[(TypeParamId, String)],
+    args: &[TypeArg],
+) -> Result<Vec<kt_metadata::TypeArgRef>, String> {
     args.iter()
         .map(|argument| match argument {
             TypeArg::Type(use_site, argument) => {

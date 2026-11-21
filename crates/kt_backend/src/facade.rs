@@ -149,6 +149,20 @@ fn alias_annotations_method(alias: &str, deprecation: &Deprecation) -> MethodNod
     }
 }
 
+/// The metadata reference of a typealias use, with the type arguments it gives.
+fn alias_ref(
+    alias: &kt_front::check::AliasUse,
+    class_scope: &[(kt_front::types::TypeParamId, String)],
+    scope: &[(kt_front::types::TypeParamId, String)],
+) -> Result<kt_metadata::AliasRef, String> {
+    Ok(kt_metadata::AliasRef {
+        name: alias.name.clone(),
+        class_name: alias.class_name.clone(),
+        cross_file: alias.cross_file,
+        arguments: code::type_args_refs(class_scope, scope, &alias.args)?,
+    })
+}
+
 /// The class of one file facade. `facades` holds the facade of every source file of the module,
 /// for the calls between files.
 #[allow(clippy::too_many_arguments)]
@@ -1724,7 +1738,13 @@ pub fn lower_function<'a>(
                         None => code::type_argument_refs(&fields.type_params, &scope, &value.ty)?,
                     },
                     declares_default: value.has_default,
-                    alias: function.parameter_aliases.get(index).cloned().flatten(),
+                    alias: function
+                        .parameter_aliases
+                        .get(index)
+                        .cloned()
+                        .flatten()
+                        .map(|alias| alias_ref(&alias, &fields.type_params, &scope))
+                        .transpose()?,
                     vararg_element: match &value.vararg_element {
                         Some(element) => Some(code::metadata_class(element)?),
                         None => None,
@@ -1744,7 +1764,11 @@ pub fn lower_function<'a>(
             &scope,
             &symbol.return_type,
         ),
-        return_alias: function.return_alias.clone(),
+        return_alias: function
+            .return_alias
+            .as_ref()
+            .map(|alias| alias_ref(alias, &fields.type_params, &scope))
+            .transpose()?,
         jvm_descriptor: (has_vararg
             || erases_type_parameter(symbol, &scope)
             || mangled.is_some()
