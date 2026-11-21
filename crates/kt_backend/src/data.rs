@@ -7,11 +7,12 @@ use std::rc::Rc;
 use kt_asm::opcodes as op;
 use kt_asm::symbols::Constant;
 use kt_asm::tree::{AnnotationNode, Insn, MethodNode};
-use kt_front::symbols::PropertySymbol;
+use kt_front::symbols::{PropertySymbol, Visibility};
 use kt_front::types::Type;
 use kt_metadata::{
     DATA_CLASS, DEFAULT_FLAGS, FunctionSignature, OPEN_MODALITY, OPERATOR_FUNCTION,
-    RETURN_VALUE_STATUS, SYNTHESIZED_MEMBER, TypeArgRef, TypeParamRef, ValueParameter,
+    PRIVATE_VISIBILITY, RETURN_VALUE_STATUS, SYNTHESIZED_MEMBER, TypeArgRef, TypeParamRef,
+    ValueParameter,
 };
 
 use crate::code::{self, Code, TypeScope};
@@ -144,14 +145,19 @@ pub fn members<'a>(
     let mut methods = Vec::new();
     for (index, (property, descriptor)) in properties.iter().zip(&descriptors).enumerate() {
         let signature = generic_member_signature(&property.ty, scope)?;
-        methods.push(component(
+        let mut method = component(
             class,
             index,
             &property.name,
             &property.ty,
             descriptor,
             signature,
-        ));
+        );
+        // A `componentN` of a private property is private, as kotlinc gives it.
+        if property.visibility == Visibility::Private {
+            method.access = op::ACC_PRIVATE | op::ACC_FINAL;
+        }
+        methods.push(method);
     }
     methods.push(copy(class, properties, &descriptors, scope, module)?);
     methods.push(copy_default(class, properties, &descriptors));
@@ -668,11 +674,17 @@ pub fn metadata<'a>(
     let overriding = member + OPEN_MODALITY + RETURN_VALUE_STATUS;
     let mut functions = Vec::new();
     for (index, property) in properties.iter().enumerate() {
+        // A private property's `componentN` is private: its visibility replaces the public one.
+        let flags = if property.visibility == Visibility::Private {
+            member - DEFAULT_FLAGS + PRIVATE_VISIBILITY + OPERATOR_FUNCTION
+        } else {
+            member + OPERATOR_FUNCTION
+        };
         let mut component = function(
             &format!("component{}", index + 1),
             Vec::new(),
             &property.ty,
-            member + OPERATOR_FUNCTION,
+            flags,
         )?;
         component.return_arguments = code::type_argument_refs(scope, scope, &property.ty)?;
         component.return_type_parameter =

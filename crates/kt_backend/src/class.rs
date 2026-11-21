@@ -513,11 +513,12 @@ pub fn class<'a>(
             .next()
             .unwrap_or_default()
             .to_owned();
-        let dotted = format!(
-            "{}{}",
-            symbol.id.package.replace('/', "."),
-            symbol.id.relative
-        );
+        let package = symbol.id.package.replace('/', ".");
+        let dotted = if package.is_empty() {
+            symbol.id.relative.clone()
+        } else {
+            format!("{package}.{}", symbol.id.relative)
+        };
         methods.extend(data::object_members(&name, &simple, &dotted));
         signatures.extend(data::object_metadata());
     } else if symbol.is_data {
