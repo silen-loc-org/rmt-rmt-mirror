@@ -1597,10 +1597,13 @@ pub fn lower_function<'a>(
         parameter_annotations.clear();
     }
     // A boxed result of an override of a generic member is never null.
+    // A function with a reified type parameter is synthetic, and kotlinc does not annotate it.
+    let reified = symbol.type_params.iter().any(|id| facades.is_reified(*id));
     let return_annotations: Vec<AnnotationNode> = nullability(&symbol.return_type)
         .or(fields.boxed_return.then_some(NOT_NULL))
         .filter(|_| annotated)
         .filter(|_| !private)
+        .filter(|_| !reified)
         .map(annotation)
         .into_iter()
         .collect();
@@ -1631,6 +1634,7 @@ pub fn lower_function<'a>(
             } else {
                 0
             }
+            | if reified { op::ACC_SYNTHETIC } else { 0 }
             | if abstract_member {
                 op::ACC_PUBLIC | op::ACC_ABSTRACT
             } else if is_static {
@@ -1713,6 +1717,7 @@ pub fn lower_function<'a>(
             .map(|(name, id)| {
                 Ok(kt_metadata::TypeParameterSignature {
                     name: name.clone(),
+                    reified: facades.is_reified(*id),
                     upper_bounds: metadata_bounds(&facades.type_param_bounds(*id), &scope)?,
                 })
             })

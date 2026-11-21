@@ -320,6 +320,13 @@ impl<'a> Module<'a> {
         }
     }
 
+    /// Whether a type parameter is `reified`, which makes its function synthetic in the class.
+    pub fn is_reified(&self, id: TypeParamId) -> bool {
+        self.type_params
+            .get(id.0 as usize)
+            .is_some_and(|param| param.reified)
+    }
+
     /// The upper bounds of a type parameter, as the declaration and its `where` clauses give them
     /// (an absent bound is `Any?`).
     pub fn type_param_bounds(&self, id: TypeParamId) -> Vec<Type> {

@@ -74,6 +74,7 @@ const FIELD_FUNCTION_TYPE_PARAMETER: u32 = 4;
 const FIELD_FUNCTION_JVM_SIGNATURE: u32 = 100;
 pub(crate) const FIELD_TYPE_PARAMETER_ID: u32 = 1;
 pub(crate) const FIELD_TYPE_PARAMETER_NAME: u32 = 2;
+pub(crate) const FIELD_TYPE_PARAMETER_REIFIED: u32 = 3;
 pub(crate) const FIELD_TYPE_PARAMETER_UPPER_BOUND: u32 = 5;
 /// The name of the type parameter a `Type` refers to.
 pub(crate) const FIELD_TYPE_PARAMETER_NAME_REFERENCE: u32 = 9;
@@ -204,6 +205,7 @@ pub struct TypeSignature {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TypeParameterSignature {
     pub name: String,
+    pub reified: bool,
     pub upper_bounds: Vec<TypeSignature>,
 }
 
@@ -595,6 +597,9 @@ fn facade_function_message(strings: &mut StringTable, function: &FunctionSignatu
     // The strings are numbered in the order they are first used here; the fields are written in
     // field-number order.
     let name = strings.string_index(&function.name);
+    // The return type is numbered before the type parameters, as kotlinc numbers it: a predefined
+    // class name (`kotlin/Int`, the bound `kotlin/Enum`) takes its empty string where it is written.
+    let return_type = return_type_message(strings, function);
     let mut type_parameters = Vec::with_capacity(function.type_parameters.len());
     for (id, parameter) in function.type_parameters.iter().enumerate() {
         let mut message = Message::new();
@@ -603,13 +608,15 @@ fn facade_function_message(strings: &mut StringTable, function: &FunctionSignatu
             FIELD_TYPE_PARAMETER_NAME,
             strings.string_index(&parameter.name),
         );
+        if parameter.reified {
+            message.int32(FIELD_TYPE_PARAMETER_REIFIED, 1);
+        }
         for bound in &parameter.upper_bounds {
             let ty = bound_message(strings, bound);
             message.message(FIELD_TYPE_PARAMETER_UPPER_BOUND, ty);
         }
         type_parameters.push(message);
     }
-    let return_type = return_type_message(strings, function);
     // The receiver's type is numbered before the value parameters, as kotlinc numbers it.
     let receiver_type = function
         .receiver
