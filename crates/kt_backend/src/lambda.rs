@@ -229,6 +229,7 @@ pub(crate) fn lower_reference_invoke<'a>(
     code: &mut Code<'a>,
     facades: &Module<'a>,
     lambda: &Lambda<'a>,
+    checked: bool,
 ) -> Result<String, String> {
     let (params, ret) = function_types(&lambda.ty)?;
     // A reference's body has no lines of its own, and no `nop` after the expansion of its call.
@@ -244,7 +245,8 @@ pub(crate) fn lower_reference_invoke<'a>(
         let Some((slot, descriptor)) = code.slots.get(id).cloned() else {
             continue;
         };
-        if descriptor.starts_with('L')
+        if checked
+            && descriptor.starts_with('L')
             && matches!(
                 ty,
                 Type::Class {

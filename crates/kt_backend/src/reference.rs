@@ -96,16 +96,22 @@ pub fn is_static_reference(function: &FunctionSymbol<'_>) -> bool {
 /// `invoke` is the call its lambda makes: a function of the reference types, with no defaults or type
 /// parameters.
 pub fn is_library_reference(function: &FunctionSymbol<'_>) -> bool {
-    if !matches!(
+    // A static method of a Java class (`UUID::fromString`) is one too, with its platform parameters.
+    let java_static = matches!(function.owner, Owner::Class(_))
+        && matches!(function.origin, kt_front::symbols::Origin::Java)
+        && function.flags.is_static
+        && function.receiver.is_none();
+    let library_top_level = matches!(
         function.owner,
         Owner::Package {
             facade: Some(_),
             ..
         }
-    ) || !matches!(
+    ) && matches!(
         function.origin,
         kt_front::symbols::Origin::Kotlin | kt_front::symbols::Origin::Builtin
-    ) || function.flags.is_static
+    ) && !function.flags.is_static;
+    if !(java_static || library_top_level)
         || function.flags.jvm_static
         || !function.type_params.is_empty()
     {
@@ -312,6 +318,7 @@ fn reference_value_of<'a>(
             enclosing: &code.function_descriptor,
             is_static,
             body: body_lambda.as_ref(),
+            facade_owner: matches!(function.owner, Owner::Package { .. }),
         },
         facades,
     )?;
@@ -410,6 +417,8 @@ struct ReferenceClass<'r, 'a> {
     is_static: bool,
     /// The lambda whose body is the `invoke` of the class, for a library function.
     body: Option<&'r kt_front::fir::Lambda<'a>>,
+    /// Whether the function is a top-level function, whose class has the flag `1`.
+    facade_owner: bool,
     /// The parameter types of the function type: the receiver, then the parameters.
     params: &'r [Type],
     member_descriptor: &'r str,
@@ -536,7 +545,7 @@ fn reference_class<'a>(
         "{jvm_name}{descriptor}"
     ))));
     // The last argument is the flags: `1` for a top-level function, which has no owner class.
-    init.push_int(i32::from(class.is_static));
+    init.push_int(i32::from(class.facade_owner));
     init.insn(Insn::Method(
         op::INVOKESPECIAL,
         class.superclass.to_owned(),
@@ -572,7 +581,9 @@ fn reference_class<'a>(
     invoke.this_local(name, start);
     let body_slots = class.body.is_none();
     if let Some(lambda) = class.body {
-        crate::lambda::lower_reference_invoke(&mut invoke, facades, lambda)?;
+        // A Java method's platform parameters are not checked for null.
+        let checked = !matches!(class.function.origin, kt_front::symbols::Origin::Java);
+        crate::lambda::lower_reference_invoke(&mut invoke, facades, lambda, checked)?;
     }
     if body_slots {
         let mut slots = Vec::new();
