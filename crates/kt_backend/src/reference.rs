@@ -111,7 +111,12 @@ pub fn is_library_reference(function: &FunctionSymbol<'_>) -> bool {
         function.origin,
         kt_front::symbols::Origin::Kotlin | kt_front::symbols::Origin::Builtin
     ) && !function.flags.is_static;
-    if !(java_static || library_top_level)
+    // An extension of the module (`String::urlDecoded`) is a top-level function with its receiver first.
+    let source_extension = matches!(function.owner, Owner::Package { .. })
+        && matches!(function.origin, kt_front::symbols::Origin::Source { .. })
+        && function.receiver.is_some()
+        && !function.flags.inline;
+    if !(java_static || library_top_level || source_extension)
         || function.flags.jvm_static
         || !function.type_params.is_empty()
     {
