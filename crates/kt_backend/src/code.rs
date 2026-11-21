@@ -20,7 +20,9 @@ use crate::module::Module;
 pub struct Frame<'a> {
     pub(crate) slots: HashMap<LocalId, (u16, String)>,
     pub(crate) names: HashMap<LocalId, String>,
+    pub(crate) types: HashMap<LocalId, Type>,
     pub(crate) callee: String,
+    pub(crate) callee_descriptor: String,
     pub(crate) line_map: Option<(u32, u32)>,
     pub(crate) params: HashMap<LocalId, (String, Rc<Lambda<'a>>)>,
 }
@@ -77,6 +79,8 @@ pub struct Code<'a> {
     /// with the first line of its body and the first virtual line that the body's lines map to.
     pub file: usize,
     pub callee: String,
+    /// The JVM descriptor of the inline function being expanded.
+    pub callee_descriptor: String,
     pub line_map: Option<(u32, u32)>,
     /// The lambdas that the parameters of the inline function being expanded stand for.
     pub params: HashMap<LocalId, (String, Rc<Lambda<'a>>)>,
@@ -2258,41 +2262,49 @@ fn enum_value_of<'a>(
             .map(|(_, argument)| argument.clone()),
         other => Some(other.clone()),
     };
-    match &class {
-        Some(class) => {
-            let name = class_constant_name(&descriptor(class)?);
-            code.insn(Insn::Ldc(Constant::Class(name)));
-        }
-        None => {
-            // A local name is copied to a temporary first, as kotlinc's inlined call stores its arguments.
-            let copied = if let Expr::GetLocal { .. } = name {
+    if let Some(class) = &class {
+        // A known enum class is read with its own `valueOf`, as kotlinc does for a reified `T` too.
+        let owner = class_constant_name(&descriptor(class)?);
+        expression(code, facades, name)?;
+        code.insn(Insn::Method(
+            op::INVOKESTATIC,
+            owner.clone(),
+            "valueOf".to_owned(),
+            format!("(Ljava/lang/String;)L{owner};"),
+            false,
+        ));
+        return if matches!(ty, Type::Param { .. }) {
+            descriptor(class)
+        } else {
+            descriptor(ty)
+        };
+    }
+    if class.is_none() {
+        // A local name is copied to a temporary first, as kotlinc's inlined call stores its arguments.
+        let copied = if let Expr::GetLocal { .. } = name {
+            expression(code, facades, name)?;
+            let slot = code.temporary("Ljava/lang/String;");
+            code.store("Ljava/lang/String;", slot);
+            Some(slot)
+        } else {
+            None
+        };
+        code.push_int(5);
+        code.insn(Insn::Ldc(Constant::String("T".to_owned())));
+        code.insn(Insn::Method(
+            op::INVOKESTATIC,
+            "kotlin/jvm/internal/Intrinsics".to_owned(),
+            "reifiedOperationMarker".to_owned(),
+            "(ILjava/lang/String;)V".to_owned(),
+            false,
+        ));
+        code.op(op::ACONST_NULL);
+        match copied {
+            Some(slot) => code.load("Ljava/lang/String;", slot),
+            None => {
                 expression(code, facades, name)?;
-                let slot = code.temporary("Ljava/lang/String;");
-                code.store("Ljava/lang/String;", slot);
-                Some(slot)
-            } else {
-                None
-            };
-            code.push_int(5);
-            code.insn(Insn::Ldc(Constant::String("T".to_owned())));
-            code.insn(Insn::Method(
-                op::INVOKESTATIC,
-                "kotlin/jvm/internal/Intrinsics".to_owned(),
-                "reifiedOperationMarker".to_owned(),
-                "(ILjava/lang/String;)V".to_owned(),
-                false,
-            ));
-            code.op(op::ACONST_NULL);
-            match copied {
-                Some(slot) => code.load("Ljava/lang/String;", slot),
-                None => {
-                    expression(code, facades, name)?;
-                }
             }
         }
-    }
-    if class.is_some() {
-        expression(code, facades, name)?;
     }
     code.insn(Insn::Method(
         op::INVOKESTATIC,
@@ -2301,19 +2313,6 @@ fn enum_value_of<'a>(
         "(Ljava/lang/Class;Ljava/lang/String;)Ljava/lang/Enum;".to_owned(),
         false,
     ));
-    // A class of a known type is cast to the result's class, as kotlinc does.
-    if class.is_some() && !matches!(ty, Type::Param { .. }) {
-        let wanted = descriptor(ty)?;
-        if wanted != "Ljava/lang/Enum;" {
-            code.insn(Insn::Type(
-                op::CHECKCAST,
-                wanted
-                    .trim_start_matches('L')
-                    .trim_end_matches(';')
-                    .to_owned(),
-            ));
-        }
-    }
     Ok(if matches!(ty, Type::Param { .. }) {
         "Ljava/lang/Enum;".to_owned()
     } else {

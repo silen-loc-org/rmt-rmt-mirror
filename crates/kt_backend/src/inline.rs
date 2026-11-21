@@ -49,7 +49,12 @@ pub fn expand<'a>(
                 code::push_argument(code, facades, callee, index, argument)?;
                 let slot = code.temporary(&descriptor);
                 code.store(&descriptor, slot);
-                values.push((*id, slot, descriptor));
+                values.push((
+                    *id,
+                    slot,
+                    descriptor.clone(),
+                    format!("{}$iv", parameter.name),
+                ));
             }
             _ => {
                 return Err(format!(
@@ -71,35 +76,56 @@ pub fn expand<'a>(
     );
     let scope = code.open_scope();
     let slot = code.temporary("I");
+    let marker_start = code.here();
     code.push_int(0);
     code.store("I", slot);
     let start = code.here();
     code.name_local(&format!("$i$f${}", body.name), "I", slot, start);
+    // A value argument's local is named after its parameter, `x$iv`, from the marker to the end.
+    for (_, slot, descriptor, name) in &values {
+        code.name_local(name, descriptor, *slot, marker_start);
+    }
+    let callee_descriptor = code::function_descriptor(callee)?;
     code.frames.push(crate::code::Frame {
         slots: std::mem::take(&mut code.slots),
         names: std::mem::take(&mut code.names),
+        types: std::mem::take(&mut code.types),
         callee: std::mem::replace(&mut code.callee, body.name.clone()),
+        callee_descriptor: std::mem::replace(&mut code.callee_descriptor, callee_descriptor),
         line_map: code.line_map.replace((body.first_line, virt)),
         params: std::mem::replace(&mut code.params, params),
     });
     code.set_names(&body.locals);
-    for (id, slot, descriptor) in values {
+    for (id, slot, descriptor, _) in values {
         code.slots.insert(id, (slot, descriptor));
     }
     let value = inline_body(code, facades, body)?;
-    let end_line = code.map_line(body.end_line);
-    code.line_forced(end_line);
-    code.op(op::NOP);
+    // The end of an expansion with a lambda parameter is a `nop` on the body's last line; one without a
+    // lambda has none, and the value is read again on the line of the call.
+    let with_lambda = callee
+        .params
+        .iter()
+        .any(|parameter| crate::lambda::is_function_type(&parameter.ty));
+    if with_lambda {
+        let end_line = code.map_line(body.end_line);
+        code.line_forced(end_line);
+        code.op(op::NOP);
+    }
     let frame = code
         .frames
         .pop()
         .expect("the frame of the expansion is pushed");
     code.slots = frame.slots;
     code.names = frame.names;
+    code.types = frame.types;
     code.callee = frame.callee;
+    code.callee_descriptor = frame.callee_descriptor;
     code.line_map = frame.line_map;
     code.params = frame.params;
     code.reified = outer_reified;
+    if !with_lambda {
+        code.line_again(call_line);
+    }
     let end = code.here();
     code.close_scope(scope, end);
     Ok(value)
@@ -112,6 +138,7 @@ fn inline_body<'a>(
     body: &crate::module::InlineBody<'a>,
 ) -> Result<String, String> {
     let Expr::Block { statements, .. } = &body.body else {
+        code.line(body.body.line());
         return expression(code, facades, &body.body);
     };
     let unit = matches!(&body.return_type, kt_front::types::Type::Class { id, .. } if id.internal_name() == "kotlin/Unit");

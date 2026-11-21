@@ -421,6 +421,9 @@ impl<'a> Module<'a> {
         self.synthetic
             .borrow()
             .iter()
+            // A copy of an inlined body's class is not listed by the class that inlines it, as kotlinc
+            // leaves it out.
+            .filter(|class| !class.name.contains("$inlined$"))
             .map(|class| match class.name.strip_suffix("$WhenMappings") {
                 Some(owner) => crate::enum_when::mapping_entry(owner),
                 None => kt_asm::tree::InnerClassNode {
@@ -663,15 +666,21 @@ impl<'a> Module<'a> {
     /// Records a copy of a library's anonymous class for an inline body, named `Owner$f$$inlined$fn$N`
     /// as kotlinc names it, and returns the name.
     pub fn add_inlined(&self, class: crate::library::InlinedClass<'a>) -> String {
-        let base = format!("{}${}$$inlined${}", class.owner, class.method, class.callee);
-        let mut names = self.inlined_names.borrow_mut();
-        let count = names.entry(base.clone()).or_insert(0);
-        *count += 1;
-        let name = format!("{base}${count}");
+        let name = self.inlined_name(&class.owner, &class.method, &class.callee);
         let mut class = class;
         class.name = name.clone();
         self.inlined.borrow_mut().push(class);
         name
+    }
+
+    /// The name of the next copy of a function's code that a caller of `callee` inlines, numbered
+    /// among the copies of that name (`MainKt$main$$inlined$pick$1`).
+    pub fn inlined_name(&self, owner: &str, method: &str, callee: &str) -> String {
+        let base = format!("{owner}${method}$$inlined${callee}");
+        let mut names = self.inlined_names.borrow_mut();
+        let count = names.entry(base.clone()).or_insert(0);
+        *count += 1;
+        format!("{base}${count}")
     }
 
     /// The copies of library anonymous classes recorded so far, which are written after the facade.

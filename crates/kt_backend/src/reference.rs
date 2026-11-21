@@ -5,6 +5,7 @@
 //! trailing parameters have defaults that the function type leaves out is called through its
 //! `$default` method, and the class extends `AdaptedFunctionReference`.
 
+use std::collections::HashMap;
 use std::rc::Rc;
 
 use kt_asm::annotation::AnnotationValue;
@@ -12,7 +13,7 @@ use kt_asm::opcodes as op;
 use kt_asm::symbols::Constant;
 use kt_asm::tree::{AnnotationNode, ClassNode, FieldNode, InnerClassNode, Insn};
 use kt_front::symbols::{FunctionSymbol, Owner, PropertySymbol};
-use kt_front::types::{Type, TypeArg};
+use kt_front::types::{Type, TypeArg, TypeParamId, Variance};
 use kt_metadata::METADATA_VERSION;
 
 use crate::class::function_bridge;
@@ -34,6 +35,8 @@ const INNER_ACCESS: i32 = op::ACC_STATIC | op::ACC_FINAL | op::ACC_SYNTHETIC;
 /// The `kotlin.Metadata` kind of a synthetic class, and its extra flags.
 const SYNTHETIC_KIND: i32 = 3;
 const SYNTHETIC_EXTRA_FLAGS: i32 = 1328;
+/// The extra flags of a copy of an inlined body's class, which kotlinc writes for `$inlined$` copies.
+const INLINED_COPY_EXTRA_FLAGS: i32 = 816;
 /// The extra flags of the class of `enumValueOf`, whose body is inlined: the flags of an inlined copy
 /// and the reified one, as kotlinc writes them.
 const ENUM_VALUE_OF_EXTRA_FLAGS: i32 = 944;
@@ -345,6 +348,7 @@ pub fn property_instance<'a>(
                 .method
                 .map(|method| (method, code.function_descriptor.clone())),
         )),
+        copy_order: false,
         header_outer: None,
         inner_classes: vec![InnerClassNode {
             name: name.clone(),
@@ -417,11 +421,16 @@ fn reference_value_of<'a>(
     code: &mut Code<'a>,
     facades: &Module<'a>,
     function: &Rc<FunctionSymbol<'a>>,
-    ty: &Type,
+    ty_in: &Type,
     line: u32,
     bound: Option<&kt_front::fir::Expr<'a>>,
     constructor: bool,
 ) -> Result<String, String> {
+    // An `enumValueOf` reference in an inlined body is a copy of its class, typed with the reified
+    // type arguments of the call, and named after the caller (`MainKt$main$$inlined$pick$1`).
+    let copy = is_enum_value_of(function) && !code.frames.is_empty();
+    let reified_ty = copy.then(|| substitute_reified(ty_in, &code.reified));
+    let ty = reified_ty.as_ref().unwrap_or(ty_in);
     // A top-level function of the module is called as a static method of its facade, and so is a
     // function of a library: its class's `invoke` is the lambda's call.
     let library = is_library_reference(function) && bound.is_none() && !constructor;
@@ -533,18 +542,20 @@ fn reference_value_of<'a>(
     // types it, and is not cast to its function interface.
     let reflect = std::mem::take(&mut code.reference_reflect);
     // `enumValueOf` is a reified built-in: its class needs the reification check, and its signatures
-    // write the function type's result as the type parameter.
+    // write the function type's result as the type parameter. A copy has the call's type instead.
     let enum_value = is_enum_value_of(function);
-    let result_signature = if enum_value {
+    let result_signature = if enum_value && !copy {
         Some(code::generic_type_signature(
             &result_type,
             &code.type_names,
         )?)
+    } else if copy {
+        Some(code::generic_type_signature(&result_type, &[])?)
     } else {
         None
     };
     let source = enum_value.then(|| (facades.file_name(code.file), facades.line_count(code.file)));
-    if enum_value {
+    if enum_value && !copy {
         code.insn(Insn::Method(
             op::INVOKESTATIC,
             INTRINSICS.to_owned(),
@@ -553,10 +564,24 @@ fn reference_value_of<'a>(
             false,
         ));
     }
-    let naming = naming(code);
-    let outer = naming.outer.clone();
-    let number = facades.next_reference(&outer, &naming.name_part);
-    let name = class_name(&outer, &naming.name_part, number);
+    let (name, method) = if copy {
+        let name = facades.inlined_name(&code.owner, &code.function_name, &code.callee);
+        (name, Some(code.function_name.clone()))
+    } else {
+        let naming = naming(code);
+        let outer = naming.outer.clone();
+        let number = facades.next_reference(&outer, &naming.name_part);
+        (class_name(&outer, &naming.name_part, number), naming.method)
+    };
+    // A copy is named for the class of the inlined function's reference (`MainKt$pick$1`).
+    let copy_of = copy.then(|| CopyOf {
+        source: format!("{}${}$1", code.owner, code.callee),
+        header: (
+            code.owner.clone(),
+            code.callee.clone(),
+            code.callee_descriptor.clone(),
+        ),
+    });
     let class = reference_class(
         &ReferenceClass {
             constructor,
@@ -576,7 +601,8 @@ fn reference_value_of<'a>(
             member_descriptor: &member_descriptor,
             line,
             outer: &code.owner,
-            method: naming.method.as_deref(),
+            method: method.as_deref(),
+            copy_of,
             enclosing: &code.function_descriptor,
             is_static,
             body: body_lambda.as_ref(),
@@ -640,7 +666,12 @@ fn reference_value_of<'a>(
         ));
         return Ok("Lkotlin/reflect/KFunction;".to_owned());
     }
-    // The singleton of an unbound reference is its own class, which implements the function type.
+    // The singleton of an unbound reference is its own class, which implements the function type. A
+    // reified `enumValueOf` reference is read as that type, as kotlinc casts it; a library reference is not.
+    if enum_value {
+        code.insn(Insn::Type(op::CHECKCAST, interface.clone()));
+        return Ok(format!("L{interface};"));
+    }
     if bound.is_none() {
         return Ok(format!("L{name};"));
     }
@@ -661,6 +692,15 @@ fn invoked_result(member_return: &str) -> String {
 
 fn is_reference(descriptor: &str) -> bool {
     descriptor.starts_with('L') || descriptor.starts_with('[')
+}
+
+/// A copy of a reference class in an inlined body: the class it is a copy of, which the source map
+/// names.
+struct CopyOf {
+    source: String,
+    /// The inline function that the copy is made from, whose outer class and method the class file
+    /// writes first, as kotlinc does before the caller's `EnclosingMethod`.
+    header: (String, String, String),
 }
 
 /// What a reference class is made of.
@@ -688,6 +728,8 @@ struct ReferenceClass<'r, 'a> {
     result_signature: Option<String>,
     /// The source file of the class and its number of lines, for a class whose body is inlined.
     source: Option<(String, u32)>,
+    /// The copy of an inlined body's class, when the reference is in an inlined body.
+    copy_of: Option<CopyOf>,
     /// The parameter types of the function type: the receiver, then the parameters.
     params: &'r [Type],
     member_descriptor: &'r str,
@@ -1014,7 +1056,7 @@ fn reference_class<'a>(
     let mut clinit = Code::default();
     let start = clinit.new_label();
     clinit.mark(start);
-    if class.result_signature.is_some() {
+    if class.result_signature.is_some() && class.copy_of.is_none() {
         clinit.insn(Insn::Method(
             op::INVOKESTATIC,
             INTRINSICS.to_owned(),
@@ -1052,7 +1094,13 @@ fn reference_class<'a>(
     );
 
     let source_text = class.source.as_ref().map(|(file, lines)| {
-        format!("SMAP\n{file}\nKotlin\n*S Kotlin\n*F\n+ 1 {file}\n{name}\n*L\n1#1,{lines}:1\n*E\n")
+        let simple = class
+            .copy_of
+            .as_ref()
+            .map_or(name, |copy| copy.source.as_str());
+        format!(
+            "SMAP\n{file}\nKotlin\n*S Kotlin\n*F\n+ 1 {file}\n{simple}\n*L\n1#1,{lines}:1\n*E\n"
+        )
     });
     Ok(ClassNode {
         version: JAVA_8_MAJOR_VERSION,
@@ -1073,7 +1121,13 @@ fn reference_class<'a>(
                 .method
                 .map(|method| (method.to_owned(), class.enclosing.to_owned())),
         )),
-        header_outer: None,
+        copy_order: class.copy_of.is_some(),
+        header_outer: class.copy_of.as_ref().map(|copy| {
+            (
+                copy.header.0.clone(),
+                Some((copy.header.1.clone(), copy.header.2.clone())),
+            )
+        }),
         inner_classes: {
             let mut entries = vec![InnerClassNode {
                 name: name.to_owned(),
@@ -1095,7 +1149,9 @@ fn reference_class<'a>(
             }
             entries
         },
-        visible_annotations: vec![synthetic_metadata(if class.source.is_some() {
+        visible_annotations: vec![synthetic_metadata(if class.copy_of.is_some() {
+            INLINED_COPY_EXTRA_FLAGS
+        } else if class.source.is_some() {
             ENUM_VALUE_OF_EXTRA_FLAGS
         } else {
             SYNTHETIC_EXTRA_FLAGS
@@ -1162,4 +1218,13 @@ fn synthetic_metadata(extra_flags: i32) -> AnnotationNode {
             ("xi".to_owned(), AnnotationValue::Int(extra_flags)),
         ],
     }
+}
+
+/// The type with its reified type parameters replaced by the types of the call that inlines them.
+fn substitute_reified(ty: &Type, reified: &[(TypeParamId, Type)]) -> Type {
+    let map: HashMap<TypeParamId, TypeArg> = reified
+        .iter()
+        .map(|(id, argument)| (*id, TypeArg::Type(Variance::Invariant, argument.clone())))
+        .collect();
+    kt_front::session::substitute(ty, &map)
 }

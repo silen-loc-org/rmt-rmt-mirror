@@ -135,6 +135,10 @@ pub struct ClassNode {
     /// An enclosing class that the class file names before its methods, and then replaces with `outer`.
     /// A copy of a library class keeps the entries of the library's enclosing class in its constant pool.
     pub header_outer: Option<(String, Option<(String, String)>)>,
+    /// Whether the class is a copy of a reference class in an inlined body, whose members and enclosing
+    /// class the class file writes in another order: fields, methods, inner classes, annotations, the
+    /// enclosing method, then the source.
+    pub copy_order: bool,
     pub inner_classes: Vec<InnerClassNode>,
     pub visible_annotations: Vec<AnnotationNode>,
     pub invisible_annotations: Vec<AnnotationNode>,
@@ -162,15 +166,44 @@ impl ClassNode {
             self.super_name.as_deref(),
             &interfaces,
         );
+        if self.copy_order {
+            self.visit_header(&mut writer);
+            self.visit_fields(&mut writer);
+            self.visit_methods(&mut writer);
+            self.visit_inner(&mut writer);
+            self.visit_annotations(&mut writer);
+            self.visit_outer(&mut writer);
+            self.visit_source(&mut writer);
+        } else {
+            self.visit_header(&mut writer);
+            self.visit_methods(&mut writer);
+            self.visit_fields(&mut writer);
+            self.visit_annotations(&mut writer);
+            self.visit_outer(&mut writer);
+            self.visit_inner(&mut writer);
+            self.visit_source(&mut writer);
+        }
+        writer.to_bytes()
+    }
+}
+
+impl ClassNode {
+    fn visit_header(&self, writer: &mut ClassWriter) {
         if let Some((owner, method)) = &self.header_outer {
             let method = method
                 .as_ref()
                 .map(|(name, descriptor)| (name.as_str(), descriptor.as_str()));
             writer.visit_outer_class(owner, method);
         }
+    }
+
+    fn visit_methods(&self, writer: &mut ClassWriter) {
         for method in &self.methods {
-            method.accept(&mut writer);
+            method.accept(writer);
         }
+    }
+
+    fn visit_fields(&self, writer: &mut ClassWriter) {
         for field in &self.fields {
             let index = writer.add_field(
                 field.access,
@@ -196,6 +229,9 @@ impl ClassNode {
                 );
             }
         }
+    }
+
+    fn visit_annotations(&self, writer: &mut ClassWriter) {
         let is_other = |annotation: &&AnnotationNode| {
             annotation.descriptor != METADATA && annotation.descriptor != SMAP
         };
@@ -212,12 +248,18 @@ impl ClassNode {
         {
             writer.add_annotation(&annotation.descriptor, true, &borrow(&annotation.values));
         }
+    }
+
+    fn visit_outer(&self, writer: &mut ClassWriter) {
         if let Some((owner, method)) = &self.outer {
             let method = method
                 .as_ref()
                 .map(|(name, descriptor)| (name.as_str(), descriptor.as_str()));
             writer.visit_outer_class(owner, method);
         }
+    }
+
+    fn visit_inner(&self, writer: &mut ClassWriter) {
         for inner in &self.inner_classes {
             writer.visit_inner_class(
                 &inner.name,
@@ -226,6 +268,9 @@ impl ClassNode {
                 inner.access,
             );
         }
+    }
+
+    fn visit_source(&self, writer: &mut ClassWriter) {
         if let Some(file) = &self.source_file {
             writer.visit_source(file);
         }
@@ -239,7 +284,6 @@ impl ClassNode {
         if let Some(debug) = &self.source_debug {
             writer.visit_source_debug(debug);
         }
-        writer.to_bytes()
     }
 }
 

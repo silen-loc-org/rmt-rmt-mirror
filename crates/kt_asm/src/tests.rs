@@ -83,6 +83,7 @@ fn a_built_tree_writes_a_class_that_reads_back_as_the_same_tree() {
         source_file: None,
         source_debug: None,
         outer: None,
+        copy_order: false,
         header_outer: None,
         inner_classes: Vec::new(),
         visible_annotations: Vec::new(),

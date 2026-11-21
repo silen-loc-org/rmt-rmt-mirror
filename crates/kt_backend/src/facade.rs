@@ -320,6 +320,7 @@ pub fn class<'a>(
         source_file: Some(source_file.to_owned()),
         source_debug: None,
         outer: None,
+        copy_order: false,
         header_outer: None,
         inner_classes: Vec::new(),
         visible_annotations: vec![metadata],
@@ -1594,12 +1595,12 @@ pub fn lower_function<'a>(
 
     // kotlinc writes no nullability annotations on the members of an anonymous object.
     let annotated = !instance.is_some_and(|class| facades.is_anonymous(class));
-    if !annotated {
+    // A function with a reified type parameter is synthetic, and kotlinc does not annotate it.
+    let reified = symbol.type_params.iter().any(|id| facades.is_reified(*id));
+    if !annotated || reified {
         parameter_annotations.clear();
     }
     // A boxed result of an override of a generic member is never null.
-    // A function with a reified type parameter is synthetic, and kotlinc does not annotate it.
-    let reified = symbol.type_params.iter().any(|id| facades.is_reified(*id));
     let return_annotations: Vec<AnnotationNode> = nullability(&symbol.return_type)
         .or(fields.boxed_return.then_some(NOT_NULL))
         .filter(|_| annotated)

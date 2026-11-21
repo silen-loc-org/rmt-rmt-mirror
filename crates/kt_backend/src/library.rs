@@ -560,6 +560,7 @@ pub fn inlined_class<'a>(
         super_name: library_class.super_name.clone(),
         interfaces: library_class.interfaces.clone(),
         source_file: library_class.source_file.clone(),
+        copy_order: false,
         header_outer: library_class.outer.clone(),
         source_debug: Some(debug.clone()),
         outer: Some((

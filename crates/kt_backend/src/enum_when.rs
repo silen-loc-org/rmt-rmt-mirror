@@ -166,6 +166,7 @@ pub fn mapping_class(owner: &OwnerMappings) -> ClassNode {
         source_file: None,
         source_debug: None,
         outer: None,
+        copy_order: false,
         header_outer: None,
         inner_classes: vec![mapping_entry(&owner.owner)],
         visible_annotations: vec![mapping_metadata()],
