@@ -965,6 +965,7 @@ fn constructor_method<'a>(
         }
     }
     code.line(line);
+    code.function_descriptor = descriptor.to_owned();
     super_constructor_call(&mut code, super_call, super_locals, facades)?;
     for property in properties {
         let slot = parameters
@@ -3816,7 +3817,9 @@ fn super_constructor_call<'a>(
             // A lambda among the arguments of the superclass call is named after the constructor.
             code.set_names(super_locals);
             let function = std::mem::replace(&mut code.function_name, "_init_".to_owned());
+            code.reference_unnamed = true;
             let mask = code::arguments(code, facades, constructor, args);
+            code.reference_unnamed = false;
             code.function_name = function;
             let mask = mask?;
             let owner = match &constructor.owner {

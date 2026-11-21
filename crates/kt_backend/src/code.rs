@@ -97,6 +97,9 @@ pub struct Code<'a> {
     /// which runs in the outer class's static initializer (`Outer$Companion$x$1`); the reference is
     /// enclosed by the outer class without a method.
     pub reference_scope: Option<String>,
+    /// Whether the code is the arguments of a superclass call, whose references are named after the
+    /// class alone (`Outer$1`), while its lambdas are named after the constructor.
+    pub reference_unnamed: bool,
     /// Whether the code is the body of a lambda, whose lambdas are named after it (`main$lambda$0$0`).
     pub is_lambda: bool,
     /// The first slot that is free: locals and temporaries are allocated from it, and a scope frees

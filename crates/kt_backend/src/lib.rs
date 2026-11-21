@@ -338,6 +338,7 @@ fn referenced_nested(
         for insn in &code.insns {
             match insn {
                 Insn::Type(_, name) => owners.push(name.clone()),
+                Insn::Ldc(kt_asm::symbols::Constant::Class(name)) => owners.push(name.clone()),
                 Insn::Field(_, owner, _, descriptor) => {
                     owners.push(owner.clone());
                     owners.extend(descriptor_classes(descriptor));

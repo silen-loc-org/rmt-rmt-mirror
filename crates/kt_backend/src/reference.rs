@@ -150,6 +150,51 @@ pub fn is_member_property(property: &PropertySymbol<'_>) -> bool {
         && code::descriptor(&property.ty).is_ok()
 }
 
+/// Where a reference class is named and enclosed: the class it is named after, the part of its name
+/// that the method gives (`pick` in `Outer$pick$1`, or `f$pick` for a local), and its enclosing method
+/// (none where kotlinc encloses it by the class: a companion's initializer). The arguments of a
+/// superclass call are named `Outer$1` and enclosed by `<init>`.
+struct Naming {
+    outer: String,
+    name_part: String,
+    method: Option<String>,
+}
+
+fn naming(code: &mut Code<'_>) -> Naming {
+    let method = code.function_name.clone();
+    // A reference that initializes a local is named after the local, and numbered among the
+    // references of that name.
+    let name_part = match code.reference_local.take() {
+        Some(local) => format!("{method}${local}"),
+        None => method.clone(),
+    };
+    match code.reference_scope.clone() {
+        Some(scope) => Naming {
+            outer: scope,
+            name_part,
+            method: None,
+        },
+        None if code.reference_unnamed => Naming {
+            outer: code.owner.clone(),
+            name_part: String::new(),
+            method: Some("<init>".to_owned()),
+        },
+        None => Naming {
+            outer: code.owner.clone(),
+            name_part,
+            method: Some(method),
+        },
+    }
+}
+
+fn class_name(outer: &str, name_part: &str, number: u32) -> String {
+    if name_part.is_empty() {
+        format!("{outer}${number}")
+    } else {
+        format!("{outer}${name_part}${number}")
+    }
+}
+
 /// The value of an unbound reference to a member property (`TraceId::value`): an instance of a
 /// synthetic class that extends `PropertyReference1Impl`. Its constructor gives the owner, the name and
 /// the getter, and its `get` calls the getter; it is named and enclosed as a function reference is.
@@ -169,18 +214,10 @@ pub fn property_instance<'a>(
     let descriptor = code::descriptor(&property.ty)?;
     let getter = code::getter_name(&property.name);
     let getter_descriptor = format!("(){descriptor}");
-    let outer = code
-        .reference_scope
-        .clone()
-        .unwrap_or_else(|| code.owner.clone());
-    let scoped = code.reference_scope.is_some();
-    let method_name = code.function_name.clone();
-    let name_part = match code.reference_local.take() {
-        Some(local) => format!("{method_name}${local}"),
-        None => method_name.clone(),
-    };
-    let number = facades.next_reference(&outer, &name_part);
-    let name = format!("{outer}${name_part}${number}");
+    let naming = naming(code);
+    let outer = naming.outer.clone();
+    let number = facades.next_reference(&outer, &naming.name_part);
+    let name = class_name(&outer, &naming.name_part, number);
 
     let mut init = Code::default();
     let start = init.new_label();
@@ -288,7 +325,9 @@ pub fn property_instance<'a>(
         source_debug: None,
         outer: Some((
             code.owner.clone(),
-            (!scoped).then(|| (method_name, code.function_descriptor.clone())),
+            naming
+                .method
+                .map(|method| (method, code.function_descriptor.clone())),
         )),
         inner_classes: vec![InnerClassNode {
             name: name.clone(),
@@ -472,23 +511,13 @@ fn reference_value_of<'a>(
         member_descriptor
     };
     let interface = format!("kotlin/jvm/functions/Function{}", params.len());
-    let outer = code
-        .reference_scope
-        .clone()
-        .unwrap_or_else(|| code.owner.clone());
-    let scoped = code.reference_scope.is_some();
     // A reference that initializes a local is typed `kotlin/reflect/KFunction` there, as kotlinc
     // types it, and is not cast to its function interface.
     let reflect = std::mem::take(&mut code.reference_reflect);
-    let method_name = code.function_name.clone();
-    // A reference that initializes a local is named after the local, and numbered among the
-    // references of that name.
-    let name_part = match code.reference_local.take() {
-        Some(local) => format!("{method_name}${local}"),
-        None => method_name.clone(),
-    };
-    let number = facades.next_reference(&outer, &name_part);
-    let name = format!("{outer}${name_part}${number}");
+    let naming = naming(code);
+    let outer = naming.outer.clone();
+    let number = facades.next_reference(&outer, &naming.name_part);
+    let name = class_name(&outer, &naming.name_part, number);
     let class = reference_class(
         &ReferenceClass {
             constructor,
@@ -508,7 +537,7 @@ fn reference_value_of<'a>(
             member_descriptor: &member_descriptor,
             line,
             outer: &code.owner,
-            method: (!scoped).then_some(method_name.as_str()),
+            method: naming.method.as_deref(),
             enclosing: &code.function_descriptor,
             is_static,
             body: body_lambda.as_ref(),
