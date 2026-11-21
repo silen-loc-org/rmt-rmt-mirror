@@ -263,8 +263,7 @@ fn function_message(strings: &mut StringTable, function: &FunctionSignature) -> 
         message.message(FIELD_FUNCTION_RECEIVER_TYPE, receiver_type);
     }
     for annotation in &function.annotations {
-        let mut value = Message::new();
-        value.int32(FIELD_ANNOTATION_ID, strings.class_name_index(annotation));
+        let value = crate::package::annotation_message(strings, annotation);
         message.message(FIELD_FUNCTION_ANNOTATION, value);
     }
     message

@@ -46,7 +46,21 @@ const FIELD_PACKAGE_TYPE_ALIAS: u32 = 5;
 const FIELD_TYPE_ALIAS_NAME_FIELD: u32 = 2;
 const FIELD_TYPE_ALIAS_UNDERLYING_TYPE: u32 = 4;
 const FIELD_TYPE_ALIAS_EXPANDED_TYPE: u32 = 6;
+const FIELD_TYPE_ALIAS_FLAGS: u32 = 1;
+const FIELD_TYPE_ALIAS_ANNOTATION: u32 = 8;
 const FIELD_FUNCTION_FLAGS: u32 = 9;
+const FIELD_FUNCTION_ANNOTATION: u32 = 12;
+const FIELD_ANNOTATION_ID: u32 = 1;
+const FIELD_ANNOTATION_ARGUMENT: u32 = 2;
+const FIELD_ARGUMENT_NAME: u32 = 1;
+const FIELD_ARGUMENT_VALUE: u32 = 2;
+const FIELD_VALUE_TYPE: u32 = 1;
+const FIELD_VALUE_STRING: u32 = 5;
+const FIELD_VALUE_ANNOTATION: u32 = 8;
+const FIELD_VALUE_ARRAY_ELEMENT: u32 = 9;
+const VALUE_TYPE_STRING: i32 = 8;
+const VALUE_TYPE_ANNOTATION: i32 = 11;
+const VALUE_TYPE_ARRAY: i32 = 12;
 const FIELD_FUNCTION_VERSION_REQUIREMENT: u32 = 31;
 const FIELD_PACKAGE_VERSION_TABLE: u32 = 32;
 /// The module name, written only when it is not the default `main`.
@@ -243,8 +257,9 @@ pub struct FunctionSignature {
     /// Whether the function records the version requirement that kotlinc gives an inline function
     /// with a function-typed parameter: entry 0 of the file's version requirement table.
     pub version_requirement: bool,
-    /// The class names of the annotations on the function (`kotlin/jvm/JvmStatic`).
-    pub annotations: Vec<String>,
+    /// The annotations on the function, with their arguments (`kotlin/jvm/JvmStatic`, or
+    /// `kotlin/Deprecated` with its message).
+    pub annotations: Vec<MetaAnnotation>,
     /// The flags of the function: its visibility, modality and kind, as the metadata encodes them.
     /// kotlinc leaves out the default, `DEFAULT_FLAGS`.
     pub flags: i32,
@@ -277,6 +292,8 @@ pub struct TypeAliasSignature {
     pub class_name: String,
     /// The source line of the alias's declaration, which orders its strings among the members'.
     pub declared: u32,
+    /// The annotations on the alias, such as `kotlin/Deprecated`.
+    pub annotations: Vec<MetaAnnotation>,
 }
 
 /// The version requirement table that kotlinc writes for inline functions with a function-typed
@@ -394,6 +411,16 @@ fn facade_alias_message(strings: &mut StringTable, alias: &TypeAliasSignature) -
         FIELD_TYPE_ALIAS_EXPANDED_TYPE,
         type_message(strings, false, &alias.class_name),
     );
+    // An annotated alias has the flag `hasAnnotations` on the default flags (`6`, then `7`).
+    if !alias.annotations.is_empty() {
+        message.int32(FIELD_TYPE_ALIAS_FLAGS, DEFAULT_FLAGS | 1);
+    }
+    for annotation in &alias.annotations {
+        message.message(
+            FIELD_TYPE_ALIAS_ANNOTATION,
+            annotation_message(strings, annotation),
+        );
+    }
     message
 }
 
@@ -439,6 +466,75 @@ fn facade_property_message(
         );
     }
     message.message(FIELD_PROPERTY_JVM_SIGNATURE, jvm);
+    message
+}
+
+/// An annotation of a declaration as the metadata writes it: its class and its arguments.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MetaAnnotation {
+    /// The annotation's class, such as `kotlin/Deprecated`.
+    pub class: String,
+    /// The arguments in the order they are written, by parameter name.
+    pub arguments: Vec<(String, MetaValue)>,
+}
+
+impl MetaAnnotation {
+    /// An annotation without arguments.
+    pub fn new(class: &str) -> Self {
+        Self {
+            class: class.to_owned(),
+            arguments: Vec::new(),
+        }
+    }
+}
+
+/// The value of an annotation argument: a string, a nested annotation, or an array of values.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MetaValue {
+    String(String),
+    Annotation(MetaAnnotation),
+    Array(Vec<MetaValue>),
+}
+
+/// The `Annotation` message of an annotation: its class, then each argument's name and value. Its
+/// strings are numbered in that order, as kotlinc numbers them.
+pub(crate) fn annotation_message(
+    strings: &mut StringTable,
+    annotation: &MetaAnnotation,
+) -> Message {
+    let mut message = Message::new();
+    message.int32(
+        FIELD_ANNOTATION_ID,
+        strings.class_name_index(&annotation.class),
+    );
+    for (name, value) in &annotation.arguments {
+        let mut argument = Message::new();
+        argument.int32(FIELD_ARGUMENT_NAME, strings.string_index(name));
+        argument.message(FIELD_ARGUMENT_VALUE, value_message(strings, value));
+        message.message(FIELD_ANNOTATION_ARGUMENT, argument);
+    }
+    message
+}
+
+/// The `Value` message of an annotation argument.
+fn value_message(strings: &mut StringTable, value: &MetaValue) -> Message {
+    let mut message = Message::new();
+    match value {
+        MetaValue::String(text) => {
+            message.int32(FIELD_VALUE_TYPE, VALUE_TYPE_STRING);
+            message.int32(FIELD_VALUE_STRING, strings.string_index(text));
+        }
+        MetaValue::Annotation(nested) => {
+            message.int32(FIELD_VALUE_TYPE, VALUE_TYPE_ANNOTATION);
+            message.message(FIELD_VALUE_ANNOTATION, annotation_message(strings, nested));
+        }
+        MetaValue::Array(elements) => {
+            message.int32(FIELD_VALUE_TYPE, VALUE_TYPE_ARRAY);
+            for element in elements {
+                message.message(FIELD_VALUE_ARRAY_ELEMENT, value_message(strings, element));
+            }
+        }
+    }
     message
 }
 
@@ -507,8 +603,14 @@ fn facade_function_message(strings: &mut StringTable, function: &FunctionSignatu
     for value in parameters {
         message.message(FIELD_FUNCTION_VALUE_PARAMETER, value);
     }
-    if function.flags != DEFAULT_FLAGS {
-        message.int32(FIELD_FUNCTION_FLAGS, function.flags);
+    // The flag `hasAnnotations` (bit 0) is set when the function has annotations.
+    let flags = if function.annotations.is_empty() {
+        function.flags
+    } else {
+        function.flags | 1
+    };
+    if flags != DEFAULT_FLAGS {
+        message.int32(FIELD_FUNCTION_FLAGS, flags);
     }
     if function.version_requirement {
         message.int32(FIELD_FUNCTION_VERSION_REQUIREMENT, 0);
@@ -520,6 +622,10 @@ fn facade_function_message(strings: &mut StringTable, function: &FunctionSignatu
         }
         signature.int32(FIELD_JVM_METHOD_SIGNATURE_DESC, index);
         message.message(FIELD_FUNCTION_JVM_SIGNATURE, signature);
+    }
+    for annotation in &function.annotations {
+        let value = annotation_message(strings, annotation);
+        message.message(FIELD_FUNCTION_ANNOTATION, value);
     }
     message
 }

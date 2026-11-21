@@ -14,8 +14,8 @@ use kt_front::fir::{Capture, Expr, Statement};
 use kt_front::symbols::{FunctionSymbol, Modality, Origin, Owner, Visibility};
 use kt_metadata::{
     ABSTRACT_MODALITY, DEFAULT_FLAGS, FUNCTION_FLAG_INLINE, FunctionSignature, METADATA_VERSION,
-    OPEN_MODALITY, OPERATOR_FUNCTION, RETURN_VALUE_STATUS, TypeAliasSignature, ValueParameter,
-    encode_file_facade,
+    MetaAnnotation, MetaValue, OPEN_MODALITY, OPERATOR_FUNCTION, RETURN_VALUE_STATUS,
+    TypeAliasSignature, ValueParameter, encode_file_facade,
 };
 use std::rc::Rc;
 
@@ -52,8 +52,106 @@ pub fn facade_name(package: &str, source_file: &str) -> String {
     }
 }
 
+/// A `@Deprecated` annotation of a function: the annotation in the class file and in the metadata.
+#[derive(Clone)]
+pub struct Deprecation {
+    class_file: AnnotationNode,
+    pub meta: MetaAnnotation,
+}
+
+/// The `@Deprecated` annotation of a declaration, as kotlinc writes it.
+pub fn deprecation(symbol: &FunctionSymbol<'_>) -> Result<Option<Deprecation>, String> {
+    let Some(declaration) = symbol.declaration else {
+        return Ok(None);
+    };
+    let Some(deprecated) = kt_front::deprecation::deprecated(&declaration.modifiers)? else {
+        return Ok(None);
+    };
+    Ok(Some(deprecation_of(deprecated)))
+}
+
+/// The annotation of a `@Deprecated` declaration in the class file and in the metadata.
+pub fn deprecation_of(deprecated: kt_front::deprecation::Deprecated) -> Deprecation {
+    let mut values = vec![(
+        "message".to_owned(),
+        AnnotationValue::String(deprecated.message.clone()),
+    )];
+    let mut arguments = vec![("message".to_owned(), MetaValue::String(deprecated.message))];
+    if let Some((expression, imports)) = deprecated.replace_with {
+        values.push((
+            "replaceWith".to_owned(),
+            AnnotationValue::Annotation(
+                "Lkotlin/ReplaceWith;".to_owned(),
+                vec![
+                    (
+                        "expression".to_owned(),
+                        AnnotationValue::String(expression.clone()),
+                    ),
+                    (
+                        "imports".to_owned(),
+                        AnnotationValue::Array(
+                            imports
+                                .iter()
+                                .cloned()
+                                .map(AnnotationValue::String)
+                                .collect(),
+                        ),
+                    ),
+                ],
+            ),
+        ));
+        arguments.push((
+            "replaceWith".to_owned(),
+            MetaValue::Annotation(MetaAnnotation {
+                class: "kotlin/ReplaceWith".to_owned(),
+                arguments: vec![
+                    ("expression".to_owned(), MetaValue::String(expression)),
+                    (
+                        "imports".to_owned(),
+                        MetaValue::Array(imports.into_iter().map(MetaValue::String).collect()),
+                    ),
+                ],
+            }),
+        ));
+    }
+    Deprecation {
+        class_file: AnnotationNode {
+            descriptor: "Lkotlin/Deprecated;".to_owned(),
+            values,
+        },
+        meta: MetaAnnotation {
+            class: "kotlin/Deprecated".to_owned(),
+            arguments,
+        },
+    }
+}
+
+/// `public static synthetic void Name$annotations()`: the method of an annotated typealias, with the
+/// `Deprecated` attribute and the annotation, and no code but its return.
+fn alias_annotations_method(alias: &str, deprecation: &Deprecation) -> MethodNode {
+    let mut code = Code::default();
+    let start = code.new_label();
+    code.mark(start);
+    code.op(op::RETURN);
+    let end = code.new_label();
+    code.mark(end);
+    MethodNode {
+        access: op::ACC_PUBLIC | op::ACC_STATIC | op::ACC_SYNTHETIC | op::ACC_DEPRECATED,
+        name: format!("{alias}$annotations"),
+        descriptor: "()V".to_owned(),
+        signature: None,
+        exceptions: Vec::new(),
+        visible_annotations: vec![deprecation.class_file.clone()],
+        invisible_annotations: Vec::new(),
+        visible_parameter_annotations: Vec::new(),
+        invisible_parameter_annotations: Vec::new(),
+        code: Some(code.finish(end)),
+    }
+}
+
 /// The class of one file facade. `facades` holds the facade of every source file of the module,
 /// for the calls between files.
+#[allow(clippy::too_many_arguments)]
 pub fn class<'a>(
     facade: &str,
     source_file: &str,
@@ -62,6 +160,7 @@ pub fn class<'a>(
     facades: &Module<'a>,
     module: Option<&str>,
     type_aliases: &[TypeAliasSignature],
+    alias_deprecations: &[(String, Deprecation)],
 ) -> Result<ClassNode, String> {
     let mut fields = Vec::new();
     let mut methods = Vec::new();
@@ -135,6 +234,10 @@ pub fn class<'a>(
     }
     members.sort_by_key(|(line, _)| *line);
     methods.extend(members.into_iter().flat_map(|(_, group)| group));
+    // An annotated typealias has a synthetic method that holds its annotation, as kotlinc writes it.
+    for (alias, deprecation) in alias_deprecations {
+        methods.push(alias_annotations_method(alias, deprecation));
+    }
     // A `main()` without parameters gets the entry point that takes the arguments; a `main(args)` is
     // the entry point itself.
     if functions
@@ -1217,6 +1320,7 @@ pub fn lower_function<'a>(
     fields: &Fields,
 ) -> Result<(MethodNode, Vec<MethodNode>, FunctionSignature), String> {
     let symbol = &function.symbol;
+    let deprecation = deprecation(symbol)?;
     let names = type_parameter_names(symbol)?;
     let mut scope = fields.type_params.clone();
     scope.extend(
@@ -1507,6 +1611,11 @@ pub fn lower_function<'a>(
     };
     let method = MethodNode {
         access: varargs
+            | if deprecation.is_some() {
+                op::ACC_DEPRECATED
+            } else {
+                0
+            }
             | if abstract_member {
                 op::ACC_PUBLIC | op::ACC_ABSTRACT
             } else if is_static {
@@ -1537,6 +1646,8 @@ pub fn lower_function<'a>(
         exceptions: Vec::new(),
         visible_annotations: if symbol.flags.jvm_static && instance.is_some() {
             vec![annotation("Lkotlin/jvm/JvmStatic;")]
+        } else if let Some(deprecation) = &deprecation {
+            vec![deprecation.class_file.clone()]
         } else {
             Vec::new()
         },
@@ -1557,7 +1668,9 @@ pub fn lower_function<'a>(
     };
     let signature = FunctionSignature {
         annotations: if symbol.flags.jvm_static && instance.is_some() {
-            vec!["kotlin/jvm/JvmStatic".to_owned()]
+            vec![MetaAnnotation::new("kotlin/jvm/JvmStatic")]
+        } else if let Some(deprecation) = &deprecation {
+            vec![deprecation.meta.clone()]
         } else {
             Vec::new()
         },

@@ -136,16 +136,23 @@ pub fn compile<'a>(
             continue;
         }
         let facade = shared[index].clone();
-        let type_aliases = check.type_aliases[index]
-            .iter()
-            .map(|(name, ty, line)| {
-                Ok(kt_metadata::TypeAliasSignature {
-                    name: name.clone(),
-                    class_name: code::metadata_class(ty)?,
-                    declared: *line,
-                })
-            })
-            .collect::<Result<Vec<_>, String>>()?;
+        let mut type_aliases = Vec::new();
+        let mut alias_deprecations = Vec::new();
+        for (name, ty, line, deprecated) in &check.type_aliases[index] {
+            let deprecation = deprecated.clone()?.map(facade::deprecation_of);
+            type_aliases.push(kt_metadata::TypeAliasSignature {
+                name: name.clone(),
+                class_name: code::metadata_class(ty)?,
+                declared: *line,
+                annotations: deprecation
+                    .iter()
+                    .map(|deprecation| deprecation.meta.clone())
+                    .collect(),
+            });
+            if let Some(deprecation) = deprecation {
+                alias_deprecations.push((name.clone(), deprecation));
+            }
+        }
         let mut class = facade::class(
             &facade,
             &source_file,
@@ -154,6 +161,7 @@ pub fn compile<'a>(
             &shared,
             module,
             &type_aliases,
+            &alias_deprecations,
         )?;
         referenced_nested(&mut class, &nested, &shared.synthetic_entries());
         if let Some(text) = source_map(&shared, index, &facade, &source_file, file.lines) {

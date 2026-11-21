@@ -4,6 +4,7 @@
 pub mod captures;
 pub mod check;
 pub mod classpath;
+pub mod deprecation;
 pub mod fir;
 pub mod java;
 pub mod module;

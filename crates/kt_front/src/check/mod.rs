@@ -225,7 +225,7 @@ pub struct CheckedFunction<'a> {
 /// What checking the module found, per file.
 pub struct ModuleCheck<'a> {
     /// The typealiases of each file, by name, with the type they expand to.
-    pub type_aliases: Vec<Vec<(String, Type, u32)>>,
+    pub type_aliases: Vec<Vec<TypeAliasEntry>>,
     /// The errors of each file.
     pub errors: Vec<Vec<CheckError>>,
     /// The classes of each file, with their checked member functions.
@@ -239,6 +239,14 @@ pub struct ModuleCheck<'a> {
     /// The type parameters of the module, by id: their names, variances and bounds.
     pub type_params: Vec<crate::symbols::TypeParamData>,
 }
+
+/// A typealias of a file: its name, its expansion, its line and its `@Deprecated` annotation.
+pub type TypeAliasEntry = (
+    String,
+    Type,
+    u32,
+    Result<Option<crate::deprecation::Deprecated>, String>,
+);
 
 /// A top-level property after checking: its symbol, its line and its initializer, which the file
 /// facade runs in its static initializer.
@@ -295,7 +303,9 @@ pub fn check_module<'a>(session: &Session<'a>) -> Result<ModuleCheck<'a>, String
             if let Declaration::TypeAlias(alias) = declaration
                 && let Some(expanded) = session.typealias_expansion(&package, &alias.name)?
             {
-                aliases.push((alias.name.clone(), expanded, alias.line));
+                // A problem with the annotation is reported when the back end needs it.
+                let deprecated = crate::deprecation::deprecated(&alias.modifiers);
+                aliases.push((alias.name.clone(), expanded, alias.line, deprecated));
             }
         }
         result.type_aliases.push(aliases);
