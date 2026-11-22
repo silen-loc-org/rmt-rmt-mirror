@@ -297,16 +297,20 @@ fn source_map(
             range.virt
         ));
     }
-    text.push_str(&format!(
-        "*S KotlinDebug\n*F\n+ 1 {source_file}\n{simple}\n*L\n"
-    ));
-    for range in &mapped {
+    // A marker's line of an `@InlineOnly` body has no call site, so it is in the `Kotlin` stratum only.
+    let calls: Vec<_> = mapped.iter().filter(|range| range.call_line != 0).collect();
+    if !calls.is_empty() {
         text.push_str(&format!(
-            "{}#1:{}{}\n",
-            range.call_line,
-            range.virt,
-            count_suffix(range.count)
+            "*S KotlinDebug\n*F\n+ 1 {source_file}\n{simple}\n*L\n"
         ));
+        for range in calls {
+            text.push_str(&format!(
+                "{}#1:{}{}\n",
+                range.call_line,
+                range.virt,
+                count_suffix(range.count)
+            ));
+        }
     }
     text.push_str("*E\n");
     Some(text)

@@ -499,6 +499,7 @@ pub fn inlined_class<'a>(
                                 alias: None,
                                 box_in_scope: true,
                                 call_line: None,
+                                fake_line: None,
                             },
                         )?;
                         below_count += 1;
@@ -1621,7 +1622,20 @@ pub fn expand<'a>(
                 Some(pushed) if index == 0 => pushed,
                 _ => expression(code, facades, value)?,
             };
-            let stored = if matches!(types[index], Type::Param { .. }) {
+            let erasure = &descriptors[index];
+            let stored = if matches!(types[index], Type::Param { .. })
+                && pushed.starts_with('L')
+                && erasure.starts_with('L')
+                && erasure != &pushed
+                && erasure != OBJECT
+            {
+                // A value of a bounded type parameter is cast to its erasure (the first bound), as kotlinc's
+                // inliner casts it where the body reads it.
+                let internal = erasure[1..erasure.len() - 1].to_owned();
+                code.insn(Insn::Type(op::CHECKCAST, internal));
+                source_of.insert(slot_of[index], erasure.clone());
+                erasure.clone()
+            } else if matches!(types[index], Type::Param { .. }) {
                 source_of.insert(slot_of[index], pushed.clone());
                 pushed
             } else {
@@ -1694,14 +1708,46 @@ pub fn expand<'a>(
                 if name == "invoke" && owner.starts_with("kotlin/jvm/functions/Function")
         )
     });
+    // A call of a function value that stays a call in the caller: not one of the lambdas the expansion
+    // inlines (the `invoke` of a lambda parameter is its body, which leaves no call).
+    let original = &library.code.insns;
+    let remaining_call = original.iter().enumerate().any(|(index, insn)| {
+        matches!(
+            insn,
+            Insn::Method(op::INVOKEINTERFACE, owner, name, _, _)
+                if name == "invoke" && owner.starts_with("kotlin/jvm/functions/Function")
+        ) && !matches!(
+            original[..index].iter().rev().find(|insn| !matches!(insn, Insn::Label(_))),
+            Some(Insn::Var(op::ALOAD, slot)) if lambda_slots.contains_key(&(*slot as u32))
+        )
+    });
     let mut aliased: HashSet<u32> = aliases.keys().copied().chain(stacked_slots).collect();
     let mut current: Option<u32> = None;
     let mut last_virt: Option<u32> = None;
+    let mut after_lambda = false;
     let mut pending: Option<Rc<Lambda<'a>>> = None;
+    // A body that returns its receiver (`else this` of `ifEmpty`) has the erasure of the receiver's type
+    // parameter as one of its values, which the call's own type replaces with a cast.
+    let receiver_cast: Option<String> = match expected.as_deref() {
+        Some(expected)
+            if result == OBJECT
+                && expected.starts_with('L')
+                && function
+                    .receiver
+                    .as_ref()
+                    .is_some_and(|ty| matches!(ty, Type::Param { .. }))
+                && !code.in_reference
+                && returns_receiver(&library.code, slot_of.first().copied()) =>
+        {
+            Some(expected.to_owned())
+        }
+        _ => None,
+    };
     let mut pending_nop = false;
     let mut index = 0;
     while index < insns.len() {
         let insn = &insns[index];
+        let after_inline = std::mem::take(&mut after_lambda);
         if let Insn::Label(label) = insn {
             // The lambda's own end `nop` is written before the library's label that follows it, so the
             // locals of the library end after it.
@@ -1839,10 +1885,14 @@ pub fn expand<'a>(
                     alias,
                     box_in_scope: false,
                     call_line: Some(call_line),
+                    fake_line: library
+                        .inline_only
+                        .then(|| fake_line(facades, code.file, call_line)),
                 },
             )?;
             last_virt = None;
             index += 1 + consumed;
+            after_lambda = true;
             if std::mem::take(&mut code.unit_nop_pending) {
                 pending_nop = true;
             }
@@ -1865,7 +1915,7 @@ pub fn expand<'a>(
                     // A value returned after a call that yields a value ends with a `nop`; a `Unit`
                     // lambda's expansion does not.
                     if ((*opcode == op::ARETURN && !unit_expansion) || *opcode == op::RETURN)
-                        && calls_function
+                        && remaining_call
                         && !code.in_reference
                         && !library.inline_only
                     {
@@ -1877,7 +1927,8 @@ pub fn expand<'a>(
                         && library.inline_only
                         && has_jumps
                         && !unit_expansion
-                        && !code.in_reference;
+                        && !code.in_reference
+                        && receiver_cast.is_none();
                     if inline_value {
                         raw_line(code, call_line);
                         code.op(op::NOP);
@@ -1886,6 +1937,7 @@ pub fn expand<'a>(
                     if !code.in_reference
                         && !defer_call_line
                         && !inline_value
+                        && receiver_cast.is_none()
                         && !(*opcode == op::RETURN && unit_expansion)
                     {
                         code.line_again(call_line);
@@ -1910,7 +1962,12 @@ pub fn expand<'a>(
             Insn::Iinc(slot, increment) => {
                 code.insn(Insn::Iinc(i32::from(new_slot(*slot as u32)), *increment))
             }
-            Insn::Jump(opcode, label) => code.insn(Insn::Jump(*opcode, labels[*label])),
+            Insn::Jump(opcode, label) => {
+                if *opcode == op::GOTO && after_inline && !code.in_reference {
+                    code.line_again(call_line);
+                }
+                code.insn(Insn::Jump(*opcode, labels[*label]))
+            }
             Insn::TableSwitch {
                 min,
                 max,
@@ -1941,17 +1998,46 @@ pub fn expand<'a>(
         }
     }
     code.mark(end);
+    if let Some(expected) = &receiver_cast {
+        code.insn(Insn::Type(
+            op::CHECKCAST,
+            expected[1..expected.len() - 1].to_owned(),
+        ));
+    }
     if !defer_call_line && !unit_expansion {
-        code.line(call_line);
+        if receiver_cast.is_some() {
+            code.line_again(call_line);
+        } else {
+            code.line(call_line);
+        }
     }
     // The expansion's slots are free again once its value is on the stack, as kotlinc frees them.
     code.free_temporaries(saved_slots);
     code.expansion_inline_only = library.inline_only;
     // The value of a generic result that is kept unboxed has the type the call is expected to have.
-    match expected {
-        Some(expected) if result == OBJECT && expected.len() == 1 => Ok(expected.to_owned()),
+    match (receiver_cast, expected) {
+        (Some(expected), _) => Ok(expected),
+        (None, Some(expected)) if result == OBJECT && expected.len() == 1 => {
+            Ok(expected.to_owned())
+        }
         _ => Ok(result),
     }
+}
+
+/// Whether a library body loads its receiver's slot and returns the value (the receiver is one of the
+/// values that the body returns).
+fn returns_receiver(code: &CodeNode, receiver_slot: Option<u32>) -> bool {
+    let Some(slot) = receiver_slot else {
+        return false;
+    };
+    code.insns.windows(2).any(|pair| {
+        matches!(pair[0], Insn::Var(op::ALOAD, loaded) if loaded as u32 == slot)
+            && matches!(pair[1], Insn::Op(op::ARETURN))
+    }) || code.insns.windows(3).any(|triple| {
+        matches!(triple[0], Insn::Var(op::ALOAD, loaded) if loaded as u32 == slot)
+            && matches!(triple[1], Insn::Label(_))
+            && matches!(triple[2], Insn::Op(op::ARETURN))
+    })
 }
 
 /// A local of the library method, in the caller: its name, its slot, and its range.
@@ -2051,6 +2137,34 @@ fn line_runs(
 /// The lines of a library method without a source map: kotlinc maps all of them to one line of its
 /// fake file, `kotlin/jvm/internal/FakeKt`, which comes after the file's lines and is the same line
 /// for every expansion of the file.
+/// The virtual line of the `fake.kt` line 1, which an inlined lambda's marker of an `@InlineOnly` body is on:
+/// it is registered in the source map on first use.
+fn fake_line(facades: &Module<'_>, file: usize, call_line: u32) -> u32 {
+    let source = facades.source_id(file, "fake.kt", "kotlin/jvm/internal/FakeKt");
+    if let Some(virt) = facades
+        .ranges(file)
+        .iter()
+        .find(|range| range.file == source)
+        .map(|range| range.virt)
+    {
+        return virt;
+    }
+    let virt = facades.next_line(file);
+    // A marker's line is in the source map's own section only: it has no call-site entry (`KotlinDebug`).
+    let _ = call_line;
+    facades.commit_runs(
+        file,
+        0,
+        &[LineRun {
+            source,
+            first: 1,
+            count: 1,
+            virt,
+        }],
+    );
+    virt
+}
+
 fn fake_lines(
     facades: &Module<'_>,
     file: usize,
@@ -2104,6 +2218,8 @@ struct LambdaHints<'h> {
     box_in_scope: bool,
     /// The line of the call, which a `Unit` body's `nop` is on.
     call_line: Option<u32>,
+    /// The virtual line of the `fake.kt` line that an inlined lambda's marker is on, in an `@InlineOnly` body.
+    fake_line: Option<u32>,
 }
 
 /// Inlines a lambda literal whose parameter is on the stack: its parameter is stored in a slot, and
@@ -2125,6 +2241,7 @@ fn inline_lambda<'a>(
         alias,
         box_in_scope,
         call_line,
+        fake_line,
     } = hints;
     let (parameters, return_type) = lambda::function_types(&lambda.ty)?;
     // The one value of a lambda with a receiver is its receiver, which the body reads as `this`;
@@ -2205,6 +2322,9 @@ fn inline_lambda<'a>(
         }
     }
     let parameter_start = code.here();
+    if let Some(virt) = fake_line {
+        code.line_forced(virt);
+    }
     code.push_int(0);
     code.store("I", marker_slot);
     let marker_start = code.here();

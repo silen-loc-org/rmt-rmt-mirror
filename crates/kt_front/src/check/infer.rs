@@ -141,6 +141,20 @@ impl<'s, 'a> Inference<'s, 'a> {
             } else {
                 sub.clone()
             };
+            // A value must fit the variable's declared bounds that name no other variable (`C : Array<*>` of
+            // `where C : Array<*>, C : R` rejects a `String`).
+            if matches!(bound, Type::Class { .. }) {
+                let declared = self.session.type_param(variable).bounds.clone();
+                for declared in declared {
+                    let declared = self.apply(&declared);
+                    if matches!(declared, Type::Class { .. })
+                        && !self.mentions_unfixed(&declared)
+                        && !self.session.is_subtype(&bound, &declared)?
+                    {
+                        return Ok(false);
+                    }
+                }
+            }
             if !(is_nothing(&bound) && !bound.is_marked_nullable()) {
                 let entry = self.variables.get_mut(&variable).expect("a variable");
                 if !entry.lower.contains(&bound) {
