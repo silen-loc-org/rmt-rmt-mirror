@@ -308,6 +308,14 @@ impl<'s, 'a> Inference<'s, 'a> {
         if let Some(entry) = self.variables.get_mut(&variable) {
             entry.fixed = Some(result.clone());
         }
+        // An upper bound that names another variable (`C : R` of `where C : CharSequence, C : R`) gives that
+        // variable the fixed type as a lower bound.
+        let bounds = self.session.type_param(variable).bounds.clone();
+        for bound in &bounds {
+            if self.mentions_unfixed(&self.apply(bound)) {
+                self.add_subtype(&result, bound)?;
+            }
+        }
         Ok(result)
     }
 
