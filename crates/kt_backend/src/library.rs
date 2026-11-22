@@ -1725,6 +1725,7 @@ pub fn expand<'a>(
     let mut current: Option<u32> = None;
     let mut last_virt: Option<u32> = None;
     let mut after_lambda = false;
+    let mut dead_after_lambda = false;
     let mut pending: Option<Rc<Lambda<'a>>> = None;
     // A body that returns its receiver (`else this` of `ifEmpty`) has the erasure of the receiver's type
     // parameter as one of its values, which the call's own type replaces with a cast.
@@ -1748,6 +1749,13 @@ pub fn expand<'a>(
     while index < insns.len() {
         let insn = &insns[index];
         let after_inline = std::mem::take(&mut after_lambda);
+        if dead_after_lambda {
+            if !matches!(insn, Insn::Label(_)) {
+                index += 1;
+                continue;
+            }
+            dead_after_lambda = false;
+        }
         if let Insn::Label(label) = insn {
             // The lambda's own end `nop` is written before the library's label that follows it, so the
             // locals of the library end after it.
@@ -1872,6 +1880,7 @@ pub fn expand<'a>(
                 }
                 _ => None,
             };
+            let diverges = code::is_nothing(&lambda.return_type);
             let consumed = inline_lambda(
                 code,
                 facades,
@@ -1890,6 +1899,8 @@ pub fn expand<'a>(
                         .then(|| fake_line(facades, code.file, call_line)),
                 },
             )?;
+            // A lambda that throws has no value, and the code after its `invoke` is dead, which kotlinc does not write.
+            dead_after_lambda = diverges && expected.is_some();
             last_virt = None;
             index += 1 + consumed;
             after_lambda = true;
@@ -2265,7 +2276,12 @@ fn inline_lambda<'a>(
     if descriptors.iter().any(|d| !d.starts_with('L')) && lambda.receiver.is_some() {
         return Err("a primitive receiver of an inlined lambda is not lowered yet".to_owned());
     }
-    let result = code::descriptor(&return_type)?;
+    // A lambda that throws (`Nothing`) yields the call's type: its value is never pushed.
+    let diverges = code::is_nothing(&return_type);
+    let result = match expected {
+        Some(expected) if diverges => expected.to_owned(),
+        _ => code::descriptor(&return_type)?,
+    };
     let unit = result == "V"
         || matches!(&return_type, Type::Class { id, .. } if id.internal_name() == "kotlin/Unit");
     let scope = code.open_scope();
@@ -2364,6 +2380,11 @@ fn inline_lambda<'a>(
     code.in_reference = outer_reference;
     code.receiver = outer_receiver;
     let pushed = pushed?;
+    let pushed = if diverges && pushed == "V" {
+        result.clone()
+    } else {
+        pushed
+    };
     let mut result_temp: Option<(u16, String)> = None;
     let consumed = if unit {
         // A `Unit` lambda's value is dropped. The library pops the `Unit` that its call returns,

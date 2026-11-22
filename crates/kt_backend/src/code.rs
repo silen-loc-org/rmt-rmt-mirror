@@ -448,7 +448,11 @@ impl<'a> Code<'a> {
             None => format!(
                 "{}${}",
                 self.owner.rsplit('/').next().unwrap_or_default(),
-                self.function_name
+                if self.is_lambda {
+                    lambda_class_name(&self.function_name)
+                } else {
+                    self.function_name.clone()
+                }
             ),
         };
         match &self.marker_local {
@@ -6876,4 +6880,19 @@ pub fn substitute_reified(ty: &Type, reified: &[(TypeParamId, Type)]) -> Type {
         .map(|(id, argument)| (*id, TypeArg::Type(Variance::Invariant, argument.clone())))
         .collect();
     kt_front::session::substitute(ty, &map)
+}
+
+/// The name kotlinc gives the class of a lambda, from the name of its method (`f$lambda$0` is `f$1`, and
+/// a lambda in it is `f$1$1`): the lambdas of a function are numbered from 1 in the order they occur.
+fn lambda_class_name(method: &str) -> String {
+    let mut parts = method.split('$');
+    let mut name = vec![parts.next().unwrap_or_default().to_owned()];
+    for part in parts {
+        match part.parse::<u32>() {
+            Ok(number) => name.push((number + 1).to_string()),
+            Err(_) if part == "lambda" => {}
+            Err(_) => name.push(part.to_owned()),
+        }
+    }
+    name.join("$")
 }
