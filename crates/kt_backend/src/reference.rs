@@ -159,7 +159,9 @@ pub fn is_member_property(property: &PropertySymbol<'_>) -> bool {
     matches!(property.owner, Owner::Class(_))
         && matches!(
             property.origin,
-            kt_front::symbols::Origin::Source { .. } | kt_front::symbols::Origin::Kotlin
+            kt_front::symbols::Origin::Source { .. }
+                | kt_front::symbols::Origin::Kotlin
+                | kt_front::symbols::Origin::Builtin
         )
         && !property.is_var
         && !property.is_const
@@ -234,9 +236,19 @@ pub fn property_instance<'a>(
             property.name
         ));
     };
-    let owner = owner.internal_name();
+    // A property of a built-in class is the member of its JVM class, named as the Java member (`name()`).
+    let builtin = matches!(property.origin, kt_front::symbols::Origin::Builtin);
+    let owner = if builtin {
+        code::jvm_name(&owner.internal_name())
+    } else {
+        owner.internal_name()
+    };
     let descriptor = code::descriptor(&property.ty)?;
-    let getter = code::getter_name(&property.name);
+    let getter = if builtin {
+        property.name.clone()
+    } else {
+        code::getter_name(&property.name)
+    };
     let getter_descriptor = format!("(){descriptor}");
     let naming = naming(code);
     let outer = naming.outer.clone();
@@ -264,8 +276,13 @@ pub fn property_instance<'a>(
     init.op(op::RETURN);
     let end = init.new_label();
     init.mark(end);
+    let public = if code.public_inline {
+        op::ACC_PUBLIC
+    } else {
+        0
+    };
     let constructor = method(
-        0,
+        public,
         "<init>",
         "()V".to_owned(),
         init,
@@ -338,15 +355,24 @@ pub fn property_instance<'a>(
         Vec::new(),
     );
 
+    // A reference in a public inline body has the source map of its file, as a copy does.
+    let source = code.public_inline.then(|| {
+        let file = facades.file_name(code.file);
+        let simple = name.rsplit('/').next().unwrap_or(&name).to_owned();
+        let lines = facades.line_count(code.file);
+        format!(
+            "SMAP\n{file}\nKotlin\n*S Kotlin\n*F\n+ 1 {file}\n{simple}\n*L\n1#1,{lines}:1\n*E\n"
+        )
+    });
     let class = ClassNode {
         version: JAVA_8_MAJOR_VERSION,
-        access: CLASS_ACCESS,
+        access: CLASS_ACCESS | public,
         name: name.clone(),
         signature: None,
         super_name: Some(PROPERTY_SUPER.to_owned()),
         interfaces: Vec::new(),
-        source_file: None,
-        source_debug: None,
+        source_file: source.as_ref().map(|_| facades.file_name(code.file)),
+        source_debug: source.clone(),
         outer: Some((
             code.owner.clone(),
             naming
@@ -359,10 +385,24 @@ pub fn property_instance<'a>(
             name: name.clone(),
             outer: None,
             inner: None,
-            access: INNER_ACCESS,
+            access: INNER_ACCESS | public,
         }],
-        visible_annotations: vec![synthetic_metadata(SYNTHETIC_EXTRA_FLAGS)],
-        invisible_annotations: Vec::new(),
+        visible_annotations: vec![synthetic_metadata(if source.is_some() {
+            ENUM_VALUE_OF_EXTRA_FLAGS
+        } else {
+            SYNTHETIC_EXTRA_FLAGS
+        })],
+        invisible_annotations: source
+            .map(|text| {
+                vec![AnnotationNode {
+                    descriptor: "Lkotlin/jvm/internal/SourceDebugExtension;".to_owned(),
+                    values: vec![(
+                        "value".to_owned(),
+                        AnnotationValue::Array(vec![AnnotationValue::String(text)]),
+                    )],
+                }]
+            })
+            .unwrap_or_default(),
         fields: vec![FieldNode {
             access: op::ACC_PUBLIC | op::ACC_STATIC | op::ACC_FINAL,
             name: "INSTANCE".to_owned(),
@@ -559,7 +599,7 @@ fn reference_value_of<'a>(
     };
     // A copy is in the source file of the inline function that holds the reference.
     let source_file = if copy { code.callee_file } else { code.file };
-    let source = enum_value.then(|| {
+    let source = (enum_value || code.public_inline).then(|| {
         (
             facades.file_name(source_file),
             facades.line_count(source_file),
@@ -621,6 +661,7 @@ fn reference_value_of<'a>(
             body: body_lambda.as_ref(),
             facade_owner: matches!(function.owner, Owner::Package { .. }) && !enum_value,
             result_signature,
+            public_body: code.public_inline,
             source,
         },
         facades,
@@ -742,6 +783,8 @@ struct ReferenceClass<'r, 'a> {
     /// The generic signature of the function type's result, for a reference whose result is a type
     /// parameter (`TT;`); the class is public and reifies its class.
     result_signature: Option<String>,
+    /// Whether the reference is in the body of a public inline function, whose class is public.
+    public_body: bool,
     /// The source file of the class and its number of lines, for a class whose body is inlined.
     source: Option<(String, u32)>,
     /// The copy of an inlined body's class, when the reference is in an inlined body.
@@ -863,7 +906,7 @@ fn reference_class<'a>(
         arguments.concat()
     );
 
-    let public = if class.result_signature.is_some() {
+    let public = if class.result_signature.is_some() || class.public_body {
         op::ACC_PUBLIC
     } else {
         0
@@ -1122,7 +1165,7 @@ fn reference_class<'a>(
     });
     Ok(ClassNode {
         version: JAVA_8_MAJOR_VERSION,
-        access: if class.result_signature.is_some() {
+        access: if class.result_signature.is_some() || class.public_body {
             CLASS_ACCESS | op::ACC_PUBLIC
         } else {
             CLASS_ACCESS
@@ -1151,7 +1194,7 @@ fn reference_class<'a>(
                 name: name.to_owned(),
                 outer: None,
                 inner: None,
-                access: if class.result_signature.is_some() {
+                access: if class.result_signature.is_some() || class.public_body {
                     op::ACC_PUBLIC | INNER_ACCESS
                 } else {
                     INNER_ACCESS

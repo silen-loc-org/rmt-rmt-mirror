@@ -190,6 +190,9 @@ pub struct Code<'a> {
     /// Whether the code being lowered is the body of a reference to a function, which an inline
     /// expansion inside it does not end with a `nop`.
     pub(crate) in_reference: bool,
+    /// Whether the code being lowered is the body of a public inline function, whose reference classes
+    /// are public, so that a call site in another class can use them.
+    pub(crate) public_inline: bool,
 }
 
 /// The local that stands for a receiver already on the stack, in a safe call.
