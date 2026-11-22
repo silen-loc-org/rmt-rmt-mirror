@@ -411,12 +411,11 @@ pub fn lambda<'a>(
     // known to be a class, so a reference after it is numbered after it.
     let number = facades.next_reference(&code.owner, &code.function_name);
     // A lambda of a public inline body is a class of its owner, as kotlinc makes it, when it captures
-    // locals only (a lambda without captures and a SAM conversion are not lowered as a class yet).
+    // locals only (a SAM conversion is not lowered as a class yet).
     if code.public_inline
         && code.frames.is_empty()
         && code.lambda_scope.is_empty()
         && lambda.sam.is_none()
-        && !lambda.captures.is_empty()
         && lambda
             .captures
             .iter()

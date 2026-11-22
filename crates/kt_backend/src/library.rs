@@ -1391,6 +1391,8 @@ pub fn expand<'a>(
     call_line: u32,
 ) -> Result<String, String> {
     let expected = code.call_result.take();
+    // An expansion of a library function is nested in the expansion of the caller's inline function too.
+    code.expansions += 1;
     let defer_call_line = std::mem::take(&mut code.defer_call_line);
     let part = function
         .flags
@@ -1566,9 +1568,11 @@ pub fn expand<'a>(
     // itself an inline call takes the slots from the caller's first free one, and the body's locals come
     // after its value is on the stack.
     let saved_slots = code.save_slots();
+    // `enumValues<T>()` is kotlinc's intrinsic (`Owner.values()`), which has no expansion boundary.
     let receiver_is_inline_call = matches!(
         passed.first(),
-        Some(Passed::Value(Expr::Call { function, .. })) if function.flags.inline
+        Some(Passed::Value(Expr::Call { function, .. }))
+            if function.flags.inline && function.name != "enumValues"
     );
     let mut pushed_receiver: Option<String> = None;
     if let (Some(Passed::Value(value)), true) = (passed.first(), receiver.is_some())
@@ -2038,9 +2042,31 @@ pub fn expand<'a>(
     code.free_temporaries(saved_slots);
     code.expansion_inline_only = library.inline_only && !value_nop;
     // The value of a generic result that is kept unboxed has the type the call is expected to have.
+    // A lambda that returns the function's result (`run`'s `block: T.() -> R`) gives the value, which has the
+    // call's type already.
+    let lambda_returns_result = function.params.iter().any(|param| {
+        crate::lambda::is_function_type(&param.ty)
+            && crate::lambda::function_types(&param.ty)
+                .is_ok_and(|(_, ret)| ret == function.return_type)
+    });
     match (receiver_cast, expected) {
         (Some(expected), _) => Ok(expected),
         (None, Some(expected)) if result == OBJECT && expected.len() == 1 => {
+            Ok(expected.to_owned())
+        }
+        // A generic result of the body (`first` returns `T`) is cast to the call's class, which is the erasure
+        // of the call's type, as kotlinc casts it.
+        (None, Some(expected))
+            if result == OBJECT
+                && expected.starts_with('L')
+                && expected != OBJECT
+                && !code.in_reference
+                && !lambda_returns_result =>
+        {
+            code.insn(Insn::Type(
+                op::CHECKCAST,
+                expected[1..expected.len() - 1].to_owned(),
+            ));
             Ok(expected.to_owned())
         }
         _ => Ok(result),

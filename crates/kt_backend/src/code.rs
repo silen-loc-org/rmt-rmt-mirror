@@ -193,6 +193,11 @@ pub struct Code<'a> {
     /// Whether the code being lowered is the body of a public inline function, whose reference classes
     /// are public, so that a call site in another class can use them.
     pub(crate) public_inline: bool,
+    /// Whether the code has a `reifiedOperationMarker` of a class literal or an operation of an inline
+    /// call, and whether it has one of the enum operation (5), which needs the class reified in a static
+    /// initializer.
+    pub(crate) reified_marker: bool,
+    pub(crate) reified_enum: bool,
     /// How many references with a class the body being lowered has made, in order: the ordinal of the
     /// next one, which names it in the body of a public inline function (`Module::inline_reference`).
     pub(crate) reference_ordinal: u32,
@@ -2375,6 +2380,8 @@ fn enum_value_of<'a>(
             None
         };
         code.push_int(5);
+        code.reified_marker = true;
+        code.reified_enum = true;
         code.insn(Insn::Ldc(Constant::String("T".to_owned())));
         code.insn(Insn::Method(
             op::INVOKESTATIC,
@@ -2437,6 +2444,8 @@ fn enum_values<'a>(
         }
         None => {
             code.push_int(5);
+            code.reified_marker = true;
+            code.reified_enum = true;
             code.insn(Insn::Ldc(Constant::String("T".to_owned())));
             code.insn(Insn::Method(
                 op::INVOKESTATIC,
@@ -2499,6 +2508,7 @@ fn class_literal<'a>(
         }
         let name = reified.unwrap_or("T");
         code.push_int(4);
+        code.reified_marker = true;
         code.insn(Insn::Ldc(Constant::String(name.to_owned())));
         code.insn(Insn::Method(
             op::INVOKESTATIC,

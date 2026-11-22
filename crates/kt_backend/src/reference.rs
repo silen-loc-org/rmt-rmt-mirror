@@ -1413,8 +1413,10 @@ pub fn lambda_class<'a>(
     )?;
     let end = body.new_label();
     body.mark(end);
+    let reified = body.reified_marker;
+    let reified_enum = body.reified_enum;
     let mut methods = std::mem::take(&mut body.lambdas);
-    methods.push(method(
+    let mut invoke = method(
         op::ACC_PUBLIC | op::ACC_FINAL,
         "invoke",
         method_descriptor.clone(),
@@ -1422,7 +1424,20 @@ pub fn lambda_class<'a>(
         end,
         Vec::new(),
         Vec::new(),
-    ));
+    );
+    // The result and the parameters keep the type parameters of the function, as kotlinc's `Signature`.
+    let mut generic_parameters = String::new();
+    for ty in &parameters {
+        generic_parameters.push_str(&code::generic_type_signature(ty, &code.type_names)?);
+    }
+    let generic_method = format!(
+        "({generic_parameters}){}",
+        code::generic_type_signature(&ret, &code.type_names)?
+    );
+    if generic_method != method_descriptor {
+        invoke.signature = Some(generic_method);
+    }
+    methods.push(invoke);
     if erased != method_descriptor {
         methods.push(crate::class::function_bridge(
             &name,
@@ -1473,6 +1488,49 @@ pub fn lambda_class<'a>(
     );
     let mut all_methods = vec![constructor];
     all_methods.extend(methods);
+    // A lambda without captures is one instance, which the class keeps in `INSTANCE`.
+    let singleton = captured.is_empty();
+    if singleton {
+        let mut clinit = Code::default();
+        let start = clinit.new_label();
+        clinit.mark(start);
+        if reified_enum {
+            clinit.insn(Insn::Method(
+                op::INVOKESTATIC,
+                INTRINSICS.to_owned(),
+                "needClassReification".to_owned(),
+                "()V".to_owned(),
+                false,
+            ));
+        }
+        clinit.insn(Insn::Type(op::NEW, name.clone()));
+        clinit.op(op::DUP);
+        clinit.insn(Insn::Method(
+            op::INVOKESPECIAL,
+            name.clone(),
+            "<init>".to_owned(),
+            "()V".to_owned(),
+            false,
+        ));
+        clinit.insn(Insn::Field(
+            op::PUTSTATIC,
+            name.clone(),
+            "INSTANCE".to_owned(),
+            format!("L{name};"),
+        ));
+        clinit.op(op::RETURN);
+        let clinit_end = clinit.new_label();
+        clinit.mark(clinit_end);
+        all_methods.push(method(
+            op::ACC_STATIC,
+            "<clinit>",
+            "()V".to_owned(),
+            clinit,
+            clinit_end,
+            Vec::new(),
+            Vec::new(),
+        ));
+    }
 
     let source_file = facades.file_name(code.file);
     let source = format!(
@@ -1485,7 +1543,7 @@ pub fn lambda_class<'a>(
         name: name.clone(),
         signature: Some(format!(
             "Ljava/lang/Object;{}",
-            code::generic_type_signature(&lambda.ty, &[])?
+            code::generic_type_signature(&lambda.ty, &code.type_names)?
         )),
         super_name: Some("java/lang/Object".to_owned()),
         interfaces: vec![interface_name],
@@ -1511,34 +1569,64 @@ pub fn lambda_class<'a>(
                 AnnotationValue::Array(vec![AnnotationValue::String(source)]),
             )],
         }],
-        fields: captured
-            .iter()
-            .map(|(_, field, descriptor)| FieldNode {
-                access: op::ACC_FINAL | op::ACC_SYNTHETIC,
-                name: field.clone(),
-                descriptor: descriptor.clone(),
+        fields: if singleton {
+            vec![FieldNode {
+                access: op::ACC_PUBLIC | op::ACC_STATIC | op::ACC_FINAL,
+                name: "INSTANCE".to_owned(),
+                descriptor: format!("L{name};"),
                 signature: None,
                 constant: None,
                 visible_annotations: Vec::new(),
                 invisible_annotations: Vec::new(),
-            })
-            .collect(),
+            }]
+        } else {
+            captured
+                .iter()
+                .map(|(_, field, descriptor)| FieldNode {
+                    access: op::ACC_FINAL | op::ACC_SYNTHETIC,
+                    name: field.clone(),
+                    descriptor: descriptor.clone(),
+                    signature: None,
+                    constant: None,
+                    visible_annotations: Vec::new(),
+                    invisible_annotations: Vec::new(),
+                })
+                .collect()
+        },
         methods: all_methods,
     };
     facades.add_synthetic(class);
 
-    code.insn(Insn::Type(op::NEW, name.clone()));
-    code.op(op::DUP);
-    for (id, _, _) in &captured {
-        crate::code::load_local(code, *id)?;
+    if reified {
+        code.insn(Insn::Method(
+            op::INVOKESTATIC,
+            INTRINSICS.to_owned(),
+            "needClassReification".to_owned(),
+            "()V".to_owned(),
+            false,
+        ));
     }
-    code.insn(Insn::Method(
-        op::INVOKESPECIAL,
-        name.clone(),
-        "<init>".to_owned(),
-        constructor_descriptor,
-        false,
-    ));
+    if singleton {
+        code.insn(Insn::Field(
+            op::GETSTATIC,
+            name.clone(),
+            "INSTANCE".to_owned(),
+            format!("L{name};"),
+        ));
+    } else {
+        code.insn(Insn::Type(op::NEW, name.clone()));
+        code.op(op::DUP);
+        for (id, _, _) in &captured {
+            crate::code::load_local(code, *id)?;
+        }
+        code.insn(Insn::Method(
+            op::INVOKESPECIAL,
+            name.clone(),
+            "<init>".to_owned(),
+            constructor_descriptor,
+            false,
+        ));
+    }
     code.insn(Insn::Type(
         op::CHECKCAST,
         interface[1..interface.len() - 1].to_owned(),
