@@ -34,6 +34,8 @@ pub struct InlineBody<'a> {
     /// The first line of the body (its first statement) and its closing line.
     pub first_line: u32,
     pub end_line: u32,
+    /// The key of the extension receiver of the function, which its body's `this` refers to.
+    pub receiver_key: Option<u32>,
 }
 
 /// One expansion of an inline function, for one line run of its code: the lines of the file
@@ -810,6 +812,7 @@ fn inline_body<'a>(function: &CheckedFunction<'a>) -> Option<InlineBody<'a>> {
         other => (other.line(), other.line()),
     };
     Some(InlineBody {
+        receiver_key: function.body.receiver_key,
         name: function.symbol.name.clone(),
         locals: function.body.locals.clone(),
         parameters: function.body.parameters.clone(),

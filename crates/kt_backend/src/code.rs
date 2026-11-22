@@ -1097,6 +1097,27 @@ fn expression_inner<'a>(
         }
         Expr::Call {
             function,
+            dispatch: None,
+            extension: Some(receiver),
+            type_args,
+            args,
+            line,
+            ..
+        // An extension with a function parameter (a lambda, with its own `return`) is still a call: its
+        // expansion does not lower the lambda's locals yet.
+        } if function.flags.inline
+            && facades.inline(function).is_some()
+            && !function
+                .params
+                .iter()
+                .any(|parameter| crate::lambda::is_function_type(&parameter.ty)) =>
+        {
+            crate::inline::expand_extension(
+                code, facades, function, receiver, type_args, args, *line,
+            )
+        }
+        Expr::Call {
+            function,
             dispatch,
             extension: None,
             type_args,

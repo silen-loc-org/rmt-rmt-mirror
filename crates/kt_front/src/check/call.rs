@@ -1234,6 +1234,10 @@ impl<'s, 'a> Checker<'s, 'a> {
                 {
                     return Ok(None);
                 }
+                // An explicit type argument is exact: its variable is fixed to it.
+                if let Some(TypeArg::Type(_, Type::Param { id, .. })) = fresh.get(param) {
+                    inference.fix_if_constrained(*id)?;
+                }
             }
         }
         map.extend(fresh.clone());

@@ -2591,6 +2591,7 @@ impl<'s, 'a> Checker<'s, 'a> {
                     parameters: Vec::new(),
                     defaults: Vec::new(),
                     body: None,
+                    receiver_key: None,
                 },
                 symbol.return_type.clone(),
             ));
@@ -2661,6 +2662,7 @@ impl<'s, 'a> Checker<'s, 'a> {
                 parameters,
                 defaults: Vec::new(),
                 body,
+                receiver_key: symbol.receiver.as_ref().map(|_| key),
             },
             ty,
         ))
@@ -3115,7 +3117,9 @@ impl<'s, 'a> Checker<'s, 'a> {
             let fits = match declared {
                 Type::Param { id, .. } => {
                     let mut fits = true;
-                    for bound in self.session.type_param(*id).bounds.clone() {
+                    // The bounds are copied out first: a class that the check loads may add type parameters.
+                    let bounds = self.session.type_param(*id).bounds.clone();
+                    for bound in bounds {
                         fits &= self.session.is_subtype(expected, &bound)?;
                     }
                     fits

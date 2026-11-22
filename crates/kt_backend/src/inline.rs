@@ -27,10 +27,49 @@ pub fn expand<'a>(
     args: &[Argument<'a>],
     call_line: u32,
 ) -> Result<String, String> {
+    expand_with(
+        code, facades, callee, receiver, false, type_args, args, call_line,
+    )
+}
+
+/// An expansion of an extension inline function on `receiver`, which its body reads as its receiver.
+pub fn expand_extension<'a>(
+    code: &mut Code<'a>,
+    facades: &Module<'a>,
+    callee: &FunctionSymbol<'a>,
+    receiver: &Expr<'a>,
+    type_args: &[Type],
+    args: &[Argument<'a>],
+    call_line: u32,
+) -> Result<String, String> {
+    expand_with(
+        code,
+        facades,
+        callee,
+        Some(receiver),
+        true,
+        type_args,
+        args,
+        call_line,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn expand_with<'a>(
+    code: &mut Code<'a>,
+    facades: &Module<'a>,
+    callee: &FunctionSymbol<'a>,
+    receiver: Option<&Expr<'a>>,
+    extension: bool,
+    type_args: &[Type],
+    args: &[Argument<'a>],
+    call_line: u32,
+) -> Result<String, String> {
     let body = facades
         .inline(callee)
         .ok_or_else(|| format!("{}: not an inline function", callee.name))?;
-    // A member's receiver is evaluated first, into a temporary that its `this` reads, as kotlinc has it.
+    // A receiver is evaluated first, into a temporary: a member's `this` reads it, and an extension's receiver
+    // is read through its key, as kotlinc has them.
     let receiver_slot = match receiver {
         Some(receiver) => {
             let descriptor = expression(code, facades, receiver)?;
@@ -120,7 +159,16 @@ pub fn expand<'a>(
     let start = code.here();
     code.name_local(&format!("$i$f${}", body.name), "I", slot, start);
     if let Some((slot, descriptor, receiver_start)) = &receiver_slot {
-        code.name_local(&format!("this_{iv}"), descriptor, *slot, *receiver_start);
+        if extension {
+            code.name_local(
+                &format!("$this${}{iv}", callee.name),
+                descriptor,
+                *slot,
+                marker_start,
+            );
+        } else {
+            code.name_local(&format!("this_{iv}"), descriptor, *slot, *receiver_start);
+        }
     }
     // A value argument's local is named after its parameter, `x$iv`, from the marker to the end.
     for (_, slot, descriptor, name) in &values {
@@ -139,7 +187,10 @@ pub fn expand<'a>(
         call_line,
         inline_this: std::mem::replace(
             &mut code.inline_this,
-            receiver_slot.map(|(slot, descriptor, _)| (slot, descriptor)),
+            receiver_slot
+                .as_ref()
+                .filter(|_| !extension)
+                .map(|(slot, descriptor, _)| (*slot, descriptor.clone())),
         ),
         line_map: code.line_map.replace((body.first_line, virt)),
         params: std::mem::replace(&mut code.params, params),
@@ -149,7 +200,16 @@ pub fn expand<'a>(
         code.slots.insert(id, (slot, descriptor));
     }
     let expansions = code.expansions;
+    if let (true, Some(key), Some((slot, descriptor, _))) =
+        (extension, body.receiver_key, &receiver_slot)
+    {
+        code.inline_receivers
+            .insert(key, (*slot, descriptor.clone()));
+    }
     let value = inline_body(code, facades, body)?;
+    if let (true, Some(key)) = (extension, body.receiver_key) {
+        code.inline_receivers.remove(&key);
+    }
     // The end of an expansion with a lambda parameter is a `nop` on the body's last line; one with a nested
     // expansion has the `nop` too. One without either has none, and the value is read again on the line of
     // the call.

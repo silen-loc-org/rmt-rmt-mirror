@@ -126,6 +126,8 @@ pub struct Body<'a> {
     /// The default value of each parameter, in order, for the parameters that have one.
     pub defaults: Vec<Option<Expr<'a>>>,
     pub body: Option<Expr<'a>>,
+    /// The key of the function's extension receiver, which its `this` refers to (`ThisTarget::Receiver`).
+    pub receiver_key: Option<u32>,
 }
 
 /// A value that a lambda or an anonymous object takes from the code around it: a local, by value,
