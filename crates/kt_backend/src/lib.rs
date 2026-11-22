@@ -277,13 +277,12 @@ fn source_map(
     if ranges.is_empty() {
         return None;
     }
-    let simple = facade.rsplit('/').next().unwrap_or(facade);
     let mut files = String::new();
     for (index, (name, library_facade)) in shared.sources(file).iter().enumerate() {
         files.push_str(&format!("+ {} {name}\n{library_facade}\n", index + 2));
     }
     let mut text = format!(
-        "SMAP\n{source_file}\nKotlin\n*S Kotlin\n*F\n+ 1 {source_file}\n{simple}\n{files}*L\n1#1,{lines}:1\n"
+        "SMAP\n{source_file}\nKotlin\n*S Kotlin\n*F\n+ 1 {source_file}\n{facade}\n{files}*L\n1#1,{lines}:1\n"
     );
     // The mappings of each source file come together, in the order of their output lines.
     let mut mapped = ranges.clone();
@@ -301,7 +300,7 @@ fn source_map(
     let calls: Vec<_> = mapped.iter().filter(|range| range.call_line != 0).collect();
     if !calls.is_empty() {
         text.push_str(&format!(
-            "*S KotlinDebug\n*F\n+ 1 {source_file}\n{simple}\n*L\n"
+            "*S KotlinDebug\n*F\n+ 1 {source_file}\n{facade}\n*L\n"
         ));
         for range in calls {
             text.push_str(&format!(

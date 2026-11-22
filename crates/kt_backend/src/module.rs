@@ -96,6 +96,9 @@ pub struct Module<'a> {
     enum_mappings: RefCell<Vec<crate::enum_when::OwnerMappings>>,
     /// How many references each enclosing method has, by its class and name.
     references: RefCell<HashMap<String, u32>>,
+    /// The reference classes of the public inline functions of the module, by their owner, function and
+    /// ordinal in the body: a call site of the function uses the owner's class (`SB$en$2`).
+    inline_references: RefCell<HashMap<(String, String, u32), String>>,
     /// The type parameters of the module, by id, with their final bounds.
     type_params: Vec<TypeParamData>,
     /// The declared variance of the type parameters of each class of the module.
@@ -299,6 +302,7 @@ impl<'a> Module<'a> {
             synthetic: RefCell::new(Vec::new()),
             enum_mappings: RefCell::new(Vec::new()),
             references: RefCell::new(anonymous_numbers(check)),
+            inline_references: RefCell::new(HashMap::new()),
             source_variance,
             function_arities,
             library_variance: RefCell::new(HashMap::new()),
@@ -410,6 +414,23 @@ impl<'a> Module<'a> {
             .get(internal)
             .cloned()
             .unwrap_or_default()
+    }
+
+    /// Records the class of the reference with this ordinal in the body of a public inline function.
+    pub fn record_inline_reference(&self, owner: &str, function: &str, ordinal: u32, name: &str) {
+        self.inline_references.borrow_mut().insert(
+            (owner.to_owned(), function.to_owned(), ordinal),
+            name.to_owned(),
+        );
+    }
+
+    /// The class of the reference with this ordinal in the body of a public inline function, if its
+    /// owner has been compiled.
+    pub fn inline_reference(&self, owner: &str, function: &str, ordinal: u32) -> Option<String> {
+        self.inline_references
+            .borrow()
+            .get(&(owner.to_owned(), function.to_owned(), ordinal))
+            .cloned()
     }
 
     /// The next number of a callable reference in a method (`Owner$method$1`, `Owner$method$2`).

@@ -221,6 +221,29 @@ fn class_name(outer: &str, name_part: &str, number: u32) -> String {
     }
 }
 
+/// The class of the reference with this ordinal in the body of the inline function that is being
+/// expanded, which the owner's compile named: the value is its `INSTANCE`, as the owner's class is.
+fn inline_instance(code: &mut Code<'_>, facades: &Module<'_>, ordinal: u32) -> Option<String> {
+    if code.frames.is_empty() {
+        return None;
+    }
+    let name = facades.inline_reference(&code.callee_owner, &code.callee, ordinal)?;
+    code.insn(Insn::Field(
+        op::GETSTATIC,
+        name.clone(),
+        "INSTANCE".to_owned(),
+        format!("L{name};"),
+    ));
+    Some(format!("L{name};"))
+}
+
+/// Records the class of a reference in the body of a public inline function, which its call sites use.
+fn record_inline_instance(code: &Code<'_>, facades: &Module<'_>, ordinal: u32, name: &str) {
+    if code.frames.is_empty() && code.public_inline {
+        facades.record_inline_reference(&code.owner, &code.function_name, ordinal, name);
+    }
+}
+
 /// The value of an unbound reference to a member property (`TraceId::value`): an instance of a
 /// synthetic class that extends `PropertyReference1Impl`. Its constructor gives the owner, the name and
 /// the getter, and its `get` calls the getter; it is named and enclosed as a function reference is.
@@ -236,6 +259,11 @@ pub fn property_instance<'a>(
             property.name
         ));
     };
+    let ordinal = std::mem::take(&mut code.reference_ordinal);
+    code.reference_ordinal = ordinal + 1;
+    if let Some(instance) = inline_instance(code, facades, ordinal) {
+        return Ok(instance);
+    }
     // A property of a built-in class is the member of its JVM class, named as the Java member (`name()`).
     let builtin = matches!(property.origin, kt_front::symbols::Origin::Builtin);
     let owner = if builtin {
@@ -254,6 +282,7 @@ pub fn property_instance<'a>(
     let outer = naming.outer.clone();
     let number = facades.next_reference(&outer, &naming.name_part);
     let name = class_name(&outer, &naming.name_part, number);
+    record_inline_instance(code, facades, ordinal, &name);
 
     let mut init = Code::default();
     let start = init.new_label();
@@ -358,11 +387,8 @@ pub fn property_instance<'a>(
     // A reference in a public inline body has the source map of its file, as a copy does.
     let source = code.public_inline.then(|| {
         let file = facades.file_name(code.file);
-        let simple = name.rsplit('/').next().unwrap_or(&name).to_owned();
         let lines = facades.line_count(code.file);
-        format!(
-            "SMAP\n{file}\nKotlin\n*S Kotlin\n*F\n+ 1 {file}\n{simple}\n*L\n1#1,{lines}:1\n*E\n"
-        )
+        format!("SMAP\n{file}\nKotlin\n*S Kotlin\n*F\n+ 1 {file}\n{name}\n*L\n1#1,{lines}:1\n*E\n")
     });
     let class = ClassNode {
         version: JAVA_8_MAJOR_VERSION,
@@ -474,6 +500,14 @@ fn reference_value_of<'a>(
     // An `enumValueOf` reference in an inlined body is a copy of its class, typed with the reified
     // type arguments of the call, and named after the caller (`MainKt$main$$inlined$pick$1`).
     let copy = is_enum_value_of(function) && !code.frames.is_empty();
+    let ordinal = std::mem::take(&mut code.reference_ordinal);
+    code.reference_ordinal = ordinal + 1;
+    if bound.is_none()
+        && !copy
+        && let Some(instance) = inline_instance(code, facades, ordinal)
+    {
+        return Ok(instance);
+    }
     let reified_ty = copy.then(|| code::substitute_reified(ty_in, &code.reified));
     let ty = reified_ty.as_ref().unwrap_or(ty_in);
     // A top-level function of the module is called as a static method of its facade, and so is a
@@ -626,7 +660,11 @@ fn reference_value_of<'a>(
         let naming = naming(code);
         let outer = naming.outer.clone();
         let number = facades.next_reference(&outer, &naming.name_part);
-        (class_name(&outer, &naming.name_part, number), naming.method)
+        let name = class_name(&outer, &naming.name_part, number);
+        if bound.is_none() {
+            record_inline_instance(code, facades, ordinal, &name);
+        }
+        (name, naming.method)
     };
     // A copy is named for the class of the inlined function's reference (`MainKt$pick$1`).
     let copy_of = copy.then(|| CopyOf {
@@ -1207,8 +1245,8 @@ fn reference_class<'a>(
                     inner: Some("Kotlin".to_owned()),
                     access: op::ACC_PUBLIC | op::ACC_STATIC | op::ACC_FINAL,
                 });
-                // A copy lists its classes by name, as kotlinc writes them.
-                if class.copy_of.is_some() {
+                // A copy, or a class of a public inline body, lists its classes by name, as kotlinc writes them.
+                if class.copy_of.is_some() || class.public_body {
                     entries.sort_by(|a, b| a.name.cmp(&b.name));
                 }
             }

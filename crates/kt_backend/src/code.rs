@@ -193,6 +193,9 @@ pub struct Code<'a> {
     /// Whether the code being lowered is the body of a public inline function, whose reference classes
     /// are public, so that a call site in another class can use them.
     pub(crate) public_inline: bool,
+    /// How many references with a class the body being lowered has made, in order: the ordinal of the
+    /// next one, which names it in the body of a public inline function (`Module::inline_reference`).
+    pub(crate) reference_ordinal: u32,
 }
 
 /// The local that stands for a receiver already on the stack, in a safe call.

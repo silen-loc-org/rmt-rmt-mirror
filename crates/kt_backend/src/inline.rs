@@ -176,6 +176,7 @@ fn expand_with<'a>(
     }
     let callee_descriptor = code::function_descriptor(callee)?;
     code.expansions += 1;
+    let outer_ordinal = std::mem::take(&mut code.reference_ordinal);
     code.frames.push(crate::code::Frame {
         slots: std::mem::take(&mut code.slots),
         names: std::mem::take(&mut code.names),
@@ -240,6 +241,7 @@ fn expand_with<'a>(
     code.line_map = frame.line_map;
     code.params = frame.params;
     code.reified = outer_reified;
+    code.reference_ordinal = outer_ordinal;
     if !with_lambda {
         code.line_again(call_line);
     }
