@@ -1695,6 +1695,9 @@ impl<'s, 'a> Checker<'s, 'a> {
                 inference.fix_if_constrained(variable)?;
             }
         }
+        // A lambda whose body throws has the type `Nothing`, but its result is the variable it was checked
+        // against: it gets the variable's solved type once the call is fixed.
+        let mut diverging: Vec<(usize, Type)> = Vec::new();
         // Lambdas whose input types are known go first; a lambda waits while its inputs depend on
         // another lambda's result (FIR postpones such arguments until their inputs are ready).
         while !pending.is_empty() {
@@ -1744,6 +1747,12 @@ impl<'s, 'a> Checker<'s, 'a> {
             {
                 self.lambda_mismatch = true;
             }
+            if let Some((_, _, result)) = function_type_parts(&target)
+                && inference.mentions_unfixed(&result)
+                && matches!(&lambda_expr, Expr::Lambda(value) if is_nothing(&value.return_type))
+            {
+                diverging.push((index, result));
+            }
             checked[index] = Some(lambda_expr);
         }
         let return_type = if candidate.constructor_class.is_none()
@@ -1774,6 +1783,18 @@ impl<'s, 'a> Checker<'s, 'a> {
             inference.add_subtype(&return_type, expected)?;
         }
         inference.fix_all()?;
+        for (index, result) in diverging {
+            let Some(Expr::Lambda(lambda)) = &checked[index] else {
+                continue;
+            };
+            let mut value = (**lambda).clone();
+            if let Some((receiver, inputs, _)) = function_type_parts(&value.ty) {
+                let result = inference.apply(&result);
+                value.ty = Type::function(receiver, inputs, result.clone());
+                value.return_type = result;
+                checked[index] = Some(Expr::Lambda(Rc::new(value)));
+            }
+        }
         let fell_back = inference.fell_back();
         let return_type = inference.apply(&return_type);
         let type_args: Vec<Type> = type_args.iter().map(|t| inference.apply(t)).collect();

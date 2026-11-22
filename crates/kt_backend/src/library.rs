@@ -1880,7 +1880,7 @@ pub fn expand<'a>(
                 }
                 _ => None,
             };
-            let diverges = code::is_nothing(&lambda.return_type);
+            let diverges = lambda_diverges(&lambda);
             let consumed = inline_lambda(
                 code,
                 facades,
@@ -1900,7 +1900,7 @@ pub fn expand<'a>(
                 },
             )?;
             // A lambda that throws has no value, and the code after its `invoke` is dead, which kotlinc does not write.
-            dead_after_lambda = diverges && expected.is_some();
+            dead_after_lambda = diverges;
             last_virt = None;
             index += 1 + consumed;
             after_lambda = true;
@@ -2073,6 +2073,11 @@ fn inlined_local(
 struct LineMap {
     lines_by_label: HashMap<usize, u32>,
     virt_of_line: HashMap<u32, u32>,
+}
+
+/// Whether a lambda's body throws, so that its value is never pushed.
+fn lambda_diverges(lambda: &Lambda<'_>) -> bool {
+    code::is_nothing(&lambda.body.ty())
 }
 
 /// The virtual lines of a library expansion: each run of consecutive source lines of the library's
@@ -2276,10 +2281,10 @@ fn inline_lambda<'a>(
     if descriptors.iter().any(|d| !d.starts_with('L')) && lambda.receiver.is_some() {
         return Err("a primitive receiver of an inlined lambda is not lowered yet".to_owned());
     }
-    // A lambda that throws (`Nothing`) yields the call's type: its value is never pushed.
-    let diverges = code::is_nothing(&return_type);
+    // A lambda that throws has no value: its result is the call's type when its own type is `Nothing`.
+    let diverges = lambda_diverges(lambda);
     let result = match expected {
-        Some(expected) if diverges => expected.to_owned(),
+        Some(expected) if diverges && code::is_nothing(&return_type) => expected.to_owned(),
         _ => code::descriptor(&return_type)?,
     };
     let unit = result == "V"

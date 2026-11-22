@@ -348,6 +348,9 @@ fn lower_body<'a>(
                     UNIT.to_owned(),
                 ));
                 code.return_value(UNIT);
+            } else if pushed == "V" {
+                // A body that throws ends the method with its `athrow`, and has no value to return.
+                return Ok(());
             } else {
                 checkcast_result(code, &pushed, return_descriptor)?;
                 code.return_value(return_descriptor);
