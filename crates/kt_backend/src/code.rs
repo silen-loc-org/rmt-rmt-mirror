@@ -3167,7 +3167,8 @@ pub fn push_argument<'a>(
             && (matches!(parameter.ty, Type::Param { .. })
                 || descriptor(&parameter.ty)?.starts_with('L'))
         {
-            box_for(code, &pushed, &parameter.ty);
+            // A value class is boxed by its own `box-impl`, as its type is the argument's.
+            box_for(code, &pushed, &value.ty());
             return Ok(false);
         }
         checkcast_parameter(code, value, &pushed, &parameter.ty)?;
@@ -6377,6 +6378,10 @@ fn generic_argument(
 ) -> Result<String, String> {
     match ty {
         Type::Class { id, .. } if id.internal_name() == "kotlin/Unit" => Ok(UNIT_OBJECT.to_owned()),
+        // A value class is a type argument as its class, which is boxed, not as its underlying type.
+        Type::Class { id, .. } if value_class_underlying(id).is_some() => {
+            Ok(format!("L{};", jvm_name(&id.internal_name())))
+        }
         other => {
             let descriptor = generic_text(other, module, scope)?;
             Ok(crate::lambda::boxed(&descriptor))
