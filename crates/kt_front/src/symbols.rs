@@ -49,6 +49,14 @@ pub enum Origin {
     Java,
 }
 
+impl FunctionSymbol<'_> {
+    /// Whether the function is `internal` to a library, which this module cannot call.
+    pub fn hidden_library_member(&self) -> bool {
+        self.visibility == Visibility::Internal
+            && matches!(self.origin, Origin::Kotlin | Origin::Builtin | Origin::Java)
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct TypeParamData {
     pub name: String,

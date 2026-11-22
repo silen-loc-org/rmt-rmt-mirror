@@ -157,13 +157,19 @@ pub fn is_library_reference(function: &FunctionSymbol<'_>) -> bool {
 /// a source class, which the class reads through its getter. Other properties are lambdas.
 pub fn is_member_property(property: &PropertySymbol<'_>) -> bool {
     matches!(property.owner, Owner::Class(_))
-        && matches!(property.origin, kt_front::symbols::Origin::Source { .. })
+        && matches!(
+            property.origin,
+            kt_front::symbols::Origin::Source { .. } | kt_front::symbols::Origin::Kotlin
+        )
         && !property.is_var
         && !property.is_const
         && !property.is_static
         && !property.java_field
         && property.receiver.is_none()
-        && property.getter_jvm.is_none()
+        && property.getter_jvm.as_ref().is_none_or(|(name, _)| {
+            name.as_deref()
+                .is_none_or(|name| name == code::getter_name(&property.name))
+        })
         && property.type_params.is_empty()
         && code::descriptor(&property.ty).is_ok()
 }

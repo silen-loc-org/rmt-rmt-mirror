@@ -3368,11 +3368,13 @@ impl<'s, 'a> Checker<'s, 'a> {
                 let constructor = class
                     .constructors
                     .iter()
+                    .filter(|c| !c.hidden_library_member())
                     .find(|c| wanted.is_none_or(|w| c.params.len() == w))
                     .or_else(|| {
                         class
                             .constructors
                             .iter()
+                            .filter(|c| !c.hidden_library_member())
                             .find(|c| wanted.is_some_and(|w| adapts_to(&c.params, w)))
                     })
                     .cloned();

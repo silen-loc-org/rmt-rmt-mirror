@@ -707,6 +707,7 @@ impl<'s, 'a> Checker<'s, 'a> {
         Ok(class
             .constructors
             .iter()
+            .filter(|constructor| !constructor.hidden_library_member())
             .map(|constructor| Candidate {
                 function: Rc::clone(constructor),
                 substitution: HashMap::new(),
