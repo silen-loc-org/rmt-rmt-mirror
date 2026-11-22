@@ -158,7 +158,7 @@ fn expand_with<'a>(
     code.store("I", slot);
     let start = code.here();
     code.name_local(&format!("$i$f${}", body.name), "I", slot, start);
-    if let Some((slot, descriptor, receiver_start)) = &receiver_slot {
+    if let Some((slot, descriptor, _)) = &receiver_slot {
         if extension {
             code.name_local(
                 &format!("$this${}{iv}", callee.name),
@@ -167,7 +167,7 @@ fn expand_with<'a>(
                 marker_start,
             );
         } else {
-            code.name_local(&format!("this_{iv}"), descriptor, *slot, *receiver_start);
+            code.name_local(&format!("this_{iv}"), descriptor, *slot, marker_start);
         }
     }
     // A value argument's local is named after its parameter, `x$iv`, from the marker to the end.

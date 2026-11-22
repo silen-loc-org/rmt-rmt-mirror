@@ -389,6 +389,24 @@ pub fn lambda<'a>(
     facades: &Module<'a>,
     lambda: &Lambda<'a>,
 ) -> Result<String, String> {
+    // Every lambda of a body takes the next ordinal of the body, as its class (if it is one) is named by it.
+    let ordinal = std::mem::take(&mut code.reference_ordinal);
+    code.reference_ordinal = ordinal + 1;
+    let class_form = code.lambda_scope.is_empty()
+        && lambda.sam.is_none()
+        && lambda
+            .captures
+            .iter()
+            .all(|capture| matches!(capture, Capture::Local { .. }));
+    // A lambda of a public inline function's body, lowered in a call of it, is the class the function's owner
+    // made (`SB$f$1`), which the call makes an instance of.
+    if class_form
+        && !code.frames.is_empty()
+        && let Some(interface) =
+            crate::reference::inline_lambda_instance(code, facades, lambda, ordinal)?
+    {
+        return Ok(interface);
+    }
     let (params, ret) = function_types(&lambda.ty)?;
     let name = match code.lambda_scope.last_mut() {
         Some((base, count)) => {
@@ -412,16 +430,8 @@ pub fn lambda<'a>(
     let number = facades.next_reference(&code.owner, &code.function_name);
     // A lambda of a public inline body is a class of its owner, as kotlinc makes it, when it captures
     // locals only (a SAM conversion is not lowered as a class yet).
-    if code.public_inline
-        && code.frames.is_empty()
-        && code.lambda_scope.is_empty()
-        && lambda.sam.is_none()
-        && lambda
-            .captures
-            .iter()
-            .all(|capture| matches!(capture, Capture::Local { .. }))
-    {
-        return crate::reference::lambda_class(code, facades, lambda, number);
+    if code.public_inline && code.frames.is_empty() && class_form {
+        return crate::reference::lambda_class(code, facades, lambda, number, ordinal);
     }
     let mut captured_descriptors = Vec::new();
     for capture in &lambda.captures {

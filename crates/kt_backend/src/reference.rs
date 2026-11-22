@@ -1337,6 +1337,7 @@ pub fn lambda_class<'a>(
     facades: &Module<'a>,
     lambda: &Lambda<'a>,
     number: u32,
+    ordinal: u32,
 ) -> Result<String, String> {
     let (parameters, ret) = function_types(&lambda.ty)?;
     let name = format!("{}${}${number}", code.owner, code.function_name);
@@ -1595,6 +1596,9 @@ pub fn lambda_class<'a>(
         },
         methods: all_methods,
     };
+    if !reified {
+        facades.record_inline_reference(&code.owner, &code.function_name, ordinal, &name);
+    }
     facades.add_synthetic(class);
 
     if reified {
@@ -1632,4 +1636,60 @@ pub fn lambda_class<'a>(
         interface[1..interface.len() - 1].to_owned(),
     ));
     Ok(interface)
+}
+
+/// The instance of a lambda class of a public inline function's owner, in a call of the function (an
+/// expansion of its body): the class the owner made for the lambda with this ordinal, when the lambda is not
+/// reified (kotlinc copies the class of a reified one into the caller, which is not made yet). None when the
+/// owner made no such class.
+pub fn inline_lambda_instance<'a>(
+    code: &mut Code<'a>,
+    facades: &Module<'a>,
+    lambda: &Lambda<'a>,
+    ordinal: u32,
+) -> Result<Option<String>, String> {
+    let Some(name) = facades.inline_reference(&code.callee_owner, &code.callee, ordinal) else {
+        return Ok(None);
+    };
+    let interface = function_interface(&lambda.ty)?;
+    let mut captured = Vec::new();
+    for capture in &lambda.captures {
+        let Capture::Local { id, .. } = capture else {
+            return Ok(None);
+        };
+        captured.push((*id, code::local_descriptor(code, *id)?));
+    }
+    if captured.is_empty() {
+        code.insn(Insn::Field(
+            op::GETSTATIC,
+            name.clone(),
+            "INSTANCE".to_owned(),
+            format!("L{name};"),
+        ));
+    } else {
+        code.insn(Insn::Type(op::NEW, name.clone()));
+        code.op(op::DUP);
+        for (id, _) in &captured {
+            code::load_local(code, *id)?;
+        }
+        let descriptor = format!(
+            "({})V",
+            captured
+                .iter()
+                .map(|(_, descriptor)| descriptor.as_str())
+                .collect::<String>()
+        );
+        code.insn(Insn::Method(
+            op::INVOKESPECIAL,
+            name.clone(),
+            "<init>".to_owned(),
+            descriptor,
+            false,
+        ));
+    }
+    code.insn(Insn::Type(
+        op::CHECKCAST,
+        interface[1..interface.len() - 1].to_owned(),
+    ));
+    Ok(Some(interface))
 }
