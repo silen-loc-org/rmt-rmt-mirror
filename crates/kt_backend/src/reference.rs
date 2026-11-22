@@ -1158,6 +1158,10 @@ fn reference_class<'a>(
                     inner: Some("Kotlin".to_owned()),
                     access: op::ACC_PUBLIC | op::ACC_STATIC | op::ACC_FINAL,
                 });
+                // A copy lists its classes by name, as kotlinc writes them.
+                if class.copy_of.is_some() {
+                    entries.sort_by(|a, b| a.name.cmp(&b.name));
+                }
             }
             entries
         },
