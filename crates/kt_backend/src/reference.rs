@@ -19,8 +19,9 @@ use crate::class::function_bridge;
 use crate::code::{self, Code};
 use crate::data::method;
 use crate::facade::JAVA_8_MAJOR_VERSION;
-use crate::lambda::{boxed, function_types};
+use crate::lambda::{boxed, function_interface, function_types, lambda_return};
 use crate::module::Module;
+use kt_front::fir::{Capture, Lambda};
 
 const SUPER: &str = "kotlin/jvm/internal/FunctionReferenceImpl";
 const ADAPTED_SUPER: &str = "kotlin/jvm/internal/AdaptedFunctionReference";
@@ -1325,4 +1326,222 @@ fn synthetic_metadata(extra_flags: i32) -> AnnotationNode {
             ("xi".to_owned(), AnnotationValue::Int(extra_flags)),
         ],
     }
+}
+
+/// A lambda of a public inline function's body, as kotlinc compiles it: a class of the owner (`SB$f$1`),
+/// with a final field for each captured local, a constructor that stores them, and an `invoke` with the
+/// body and its bridge to the erased `FunctionN.invoke`. The value is a new instance, checked to the
+/// function type's interface.
+pub fn lambda_class<'a>(
+    code: &mut Code<'a>,
+    facades: &Module<'a>,
+    lambda: &Lambda<'a>,
+    number: u32,
+) -> Result<String, String> {
+    let (parameters, ret) = function_types(&lambda.ty)?;
+    let name = format!("{}${}${number}", code.owner, code.function_name);
+    let interface = function_interface(&lambda.ty)?;
+    let interface_name = interface[1..interface.len() - 1].to_owned();
+    let descriptors = parameters
+        .iter()
+        .map(code::descriptor)
+        .collect::<Result<Vec<_>, _>>()?;
+    let return_descriptor = lambda_return(&ret)?;
+    let method_descriptor = format!("({}){return_descriptor}", descriptors.concat());
+    let erased = format!("({})Ljava/lang/Object;", OBJECT.repeat(parameters.len()));
+
+    let mut captured = Vec::new();
+    for capture in &lambda.captures {
+        let Capture::Local {
+            id, name: local, ..
+        } = capture
+        else {
+            return Err("a lambda of a public inline body captures other than locals".to_owned());
+        };
+        let descriptor = code::local_descriptor(code, *id)?;
+        captured.push((*id, format!("${local}"), descriptor));
+    }
+    let captured_descriptors = captured
+        .iter()
+        .map(|(_, _, descriptor)| descriptor.as_str())
+        .collect::<String>();
+    let constructor_descriptor = format!("({captured_descriptors})V");
+
+    let mut body = code.lambda_child(&name);
+    let start = body.new_label();
+    body.mark(start);
+    body.this_local(&name, start);
+    body.captured_fields = captured
+        .iter()
+        .map(|(id, field, descriptor)| (*id, (field.clone(), descriptor.clone())))
+        .collect();
+    for (id, descriptor) in lambda.parameters.iter().zip(&descriptors) {
+        body.parameter(*id, descriptor, start);
+    }
+    // A non-null reference parameter is checked on entry, as a parameter of a function is.
+    for (id, ty) in lambda.parameters.iter().zip(&parameters) {
+        let Some((slot, descriptor)) = body.slots.get(id).cloned() else {
+            continue;
+        };
+        if descriptor.starts_with('L')
+            && matches!(
+                ty,
+                Type::Class {
+                    nullable: false,
+                    ..
+                }
+            )
+        {
+            let name = body.names.get(id).cloned().unwrap_or_default();
+            body.insn(Insn::Var(op::ALOAD, i32::from(slot)));
+            body.insn(Insn::Ldc(Constant::String(name)));
+            body.insn(Insn::Method(
+                op::INVOKESTATIC,
+                INTRINSICS.to_owned(),
+                "checkNotNullParameter".to_owned(),
+                "(Ljava/lang/Object;Ljava/lang/String;)V".to_owned(),
+                false,
+            ));
+        }
+    }
+    crate::lambda::lower_body(
+        &mut body,
+        facades,
+        &lambda.body,
+        &return_descriptor,
+        lambda.line,
+    )?;
+    let end = body.new_label();
+    body.mark(end);
+    let mut methods = std::mem::take(&mut body.lambdas);
+    methods.push(method(
+        op::ACC_PUBLIC | op::ACC_FINAL,
+        "invoke",
+        method_descriptor.clone(),
+        body,
+        end,
+        Vec::new(),
+        Vec::new(),
+    ));
+    if erased != method_descriptor {
+        methods.push(crate::class::function_bridge(
+            &name,
+            lambda.line,
+            &erased,
+            &method_descriptor,
+            &descriptors,
+        )?);
+    }
+
+    let mut init = Code::default();
+    let start = init.new_label();
+    init.mark(start);
+    init.this_local(&name, start);
+    let mut slots = Vec::new();
+    for (_, field, descriptor) in &captured {
+        slots.push(init.anonymous_parameter(field, descriptor, start));
+    }
+    for ((_, field, descriptor), slot) in captured.iter().zip(&slots) {
+        init.insn(Insn::Var(op::ALOAD, 0));
+        init.load(descriptor, *slot);
+        init.insn(Insn::Field(
+            op::PUTFIELD,
+            name.clone(),
+            field.clone(),
+            descriptor.clone(),
+        ));
+    }
+    init.insn(Insn::Var(op::ALOAD, 0));
+    init.insn(Insn::Method(
+        op::INVOKESPECIAL,
+        "java/lang/Object".to_owned(),
+        "<init>".to_owned(),
+        "()V".to_owned(),
+        false,
+    ));
+    init.op(op::RETURN);
+    let init_end = init.new_label();
+    init.mark(init_end);
+    let constructor = method(
+        op::ACC_PUBLIC,
+        "<init>",
+        constructor_descriptor.clone(),
+        init,
+        init_end,
+        Vec::new(),
+        Vec::new(),
+    );
+    let mut all_methods = vec![constructor];
+    all_methods.extend(methods);
+
+    let source_file = facades.file_name(code.file);
+    let source = format!(
+        "SMAP\n{source_file}\nKotlin\n*S Kotlin\n*F\n+ 1 {source_file}\n{name}\n*L\n1#1,{}:1\n*E\n",
+        facades.line_count(code.file)
+    );
+    let class = ClassNode {
+        version: JAVA_8_MAJOR_VERSION,
+        access: op::ACC_PUBLIC | op::ACC_FINAL | op::ACC_SUPER,
+        name: name.clone(),
+        signature: Some(format!(
+            "Ljava/lang/Object;{}",
+            code::generic_type_signature(&lambda.ty, &[])?
+        )),
+        super_name: Some("java/lang/Object".to_owned()),
+        interfaces: vec![interface_name],
+        source_file: Some(source_file.clone()),
+        source_debug: Some(source.clone()),
+        outer: Some((
+            code.owner.clone(),
+            Some((code.function_name.clone(), code.function_descriptor.clone())),
+        )),
+        copy_order: false,
+        header_outer: None,
+        inner_classes: vec![InnerClassNode {
+            name: name.clone(),
+            outer: None,
+            inner: None,
+            access: op::ACC_PUBLIC | op::ACC_STATIC | op::ACC_FINAL,
+        }],
+        visible_annotations: vec![synthetic_metadata(ENUM_VALUE_OF_EXTRA_FLAGS)],
+        invisible_annotations: vec![AnnotationNode {
+            descriptor: "Lkotlin/jvm/internal/SourceDebugExtension;".to_owned(),
+            values: vec![(
+                "value".to_owned(),
+                AnnotationValue::Array(vec![AnnotationValue::String(source)]),
+            )],
+        }],
+        fields: captured
+            .iter()
+            .map(|(_, field, descriptor)| FieldNode {
+                access: op::ACC_FINAL | op::ACC_SYNTHETIC,
+                name: field.clone(),
+                descriptor: descriptor.clone(),
+                signature: None,
+                constant: None,
+                visible_annotations: Vec::new(),
+                invisible_annotations: Vec::new(),
+            })
+            .collect(),
+        methods: all_methods,
+    };
+    facades.add_synthetic(class);
+
+    code.insn(Insn::Type(op::NEW, name.clone()));
+    code.op(op::DUP);
+    for (id, _, _) in &captured {
+        crate::code::load_local(code, *id)?;
+    }
+    code.insn(Insn::Method(
+        op::INVOKESPECIAL,
+        name.clone(),
+        "<init>".to_owned(),
+        constructor_descriptor,
+        false,
+    ));
+    code.insn(Insn::Type(
+        op::CHECKCAST,
+        interface[1..interface.len() - 1].to_owned(),
+    ));
+    Ok(interface)
 }

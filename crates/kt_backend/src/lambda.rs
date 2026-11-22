@@ -106,12 +106,12 @@ pub fn function_types(ty: &Type) -> Result<(Vec<Type>, Type), String> {
 }
 
 /// The JVM interface of a function type, as its descriptor: `Lkotlin/jvm/functions/Function1;`.
-fn function_interface(ty: &Type) -> Result<String, String> {
+pub(crate) fn function_interface(ty: &Type) -> Result<String, String> {
     code::descriptor(ty)
 }
 
 /// The return descriptor of a lambda: a `Unit` result is the `Unit` object, not `void`.
-fn lambda_return(ty: &Type) -> Result<String, String> {
+pub(crate) fn lambda_return(ty: &Type) -> Result<String, String> {
     match ty {
         Type::Class { id, .. } if id.internal_name() == "kotlin/Unit" => Ok(UNIT.to_owned()),
         other => code::descriptor(other),
@@ -282,7 +282,7 @@ pub(crate) fn lower_reference_invoke<'a>(
     Ok(return_descriptor)
 }
 
-fn lower_body<'a>(
+pub(crate) fn lower_body<'a>(
     code: &mut Code<'a>,
     facades: &Module<'a>,
     body: &Expr<'a>,
@@ -409,7 +409,21 @@ pub fn lambda<'a>(
     }
     // A lambda takes a number of its method's class names too, as kotlinc numbers it before it is
     // known to be a class, so a reference after it is numbered after it.
-    facades.next_reference(&code.owner, &code.function_name);
+    let number = facades.next_reference(&code.owner, &code.function_name);
+    // A lambda of a public inline body is a class of its owner, as kotlinc makes it, when it captures
+    // locals only (a lambda without captures and a SAM conversion are not lowered as a class yet).
+    if code.public_inline
+        && code.frames.is_empty()
+        && code.lambda_scope.is_empty()
+        && lambda.sam.is_none()
+        && !lambda.captures.is_empty()
+        && lambda
+            .captures
+            .iter()
+            .all(|capture| matches!(capture, Capture::Local { .. }))
+    {
+        return crate::reference::lambda_class(code, facades, lambda, number);
+    }
     let mut captured_descriptors = Vec::new();
     for capture in &lambda.captures {
         captured_descriptors.push(match capture {
