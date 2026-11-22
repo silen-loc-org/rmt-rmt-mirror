@@ -1711,6 +1711,11 @@ pub fn expand<'a>(
     // A call of a function value that stays a call in the caller: not one of the lambdas the expansion
     // inlines (the `invoke` of a lambda parameter is its body, which leaves no call).
     let original = &library.code.insns;
+    // A lambda whose value is the result of a call (or a constructor) ends the expansion with a `nop`, as
+    // the call's value is returned, as kotlinc writes it.
+    let value_call = passed.iter().any(
+        |parameter| matches!(parameter, Passed::Lambda(lambda) if lambda_ends_with_call(lambda)),
+    );
     let remaining_call = original.iter().enumerate().any(|(index, insn)| {
         matches!(
             insn,
@@ -1745,6 +1750,9 @@ pub fn expand<'a>(
         _ => None,
     };
     let mut pending_nop = false;
+    // Whether the `nop` that a lambda's call value ends the expansion with was written, which an
+    // `@InlineOnly` expansion's return does not drop.
+    let mut value_nop = false;
     let mut index = 0;
     while index < insns.len() {
         let insn = &insns[index];
@@ -1925,12 +1933,16 @@ pub fn expand<'a>(
                 if index == last_real {
                     // A value returned after a call that yields a value ends with a `nop`; a `Unit`
                     // lambda's expansion does not.
-                    if ((*opcode == op::ARETURN && !unit_expansion) || *opcode == op::RETURN)
-                        && remaining_call
-                        && !code.in_reference
-                        && !library.inline_only
-                    {
-                        code.op(op::NOP);
+                    // An `@InlineOnly` body with a jump ends with the `nop` of `inline_value` instead.
+                    if (*opcode == op::ARETURN && !unit_expansion) || *opcode == op::RETURN {
+                        if code.in_reference {
+                        } else if remaining_call && !library.inline_only {
+                            code.op(op::NOP);
+                        } else if value_call && !(library.inline_only && has_jumps) {
+                            raw_line(code, call_line);
+                            code.op(op::NOP);
+                            value_nop = true;
+                        }
                     }
                     // An `@InlineOnly` value ends with a `nop` on the call's line, which a `return` of it drops.
                     // Only a body with a jump (`isEmpty`, which tests its length) ends with it.
@@ -2024,7 +2036,7 @@ pub fn expand<'a>(
     }
     // The expansion's slots are free again once its value is on the stack, as kotlinc frees them.
     code.free_temporaries(saved_slots);
-    code.expansion_inline_only = library.inline_only;
+    code.expansion_inline_only = library.inline_only && !value_nop;
     // The value of a generic result that is kept unboxed has the type the call is expected to have.
     match (receiver_cast, expected) {
         (Some(expected), _) => Ok(expected),
@@ -2073,6 +2085,18 @@ fn inlined_local(
 struct LineMap {
     lines_by_label: HashMap<usize, u32>,
     virt_of_line: HashMap<u32, u32>,
+}
+
+/// Whether a lambda's value is the result of a call or a constructor call.
+fn lambda_ends_with_call(lambda: &Lambda<'_>) -> bool {
+    let value = match lambda.body.as_ref() {
+        Expr::Block { statements, .. } => match statements.last() {
+            Some(Statement::Expr(value)) => value,
+            _ => return false,
+        },
+        other => other,
+    };
+    matches!(value, Expr::Call { .. } | Expr::New { .. })
 }
 
 /// Whether a lambda's body throws, so that its value is never pushed.
@@ -2379,7 +2403,19 @@ fn inline_lambda<'a>(
     let outer_reference = std::mem::replace(&mut code.in_reference, lambda.from_reference);
     let outer_local = code.marker_local.take();
     code.marker_scope.push(marker_suffix);
+    let base = if code.is_lambda {
+        format!("{}${lambda_index}", code.function_name)
+    } else {
+        format!("{}$lambda${lambda_index}", code.function_name)
+    };
+    code.lambda_scope.push((base, 0));
+    // The receiver of a lambda is named after the inline function that takes it (`$this_run`).
+    let outer_callee = receiver.then(|| std::mem::replace(&mut code.callee, callee.to_owned()));
     let pushed = lambda_value(code, facades, lambda);
+    if let Some(outer) = outer_callee {
+        code.callee = outer;
+    }
+    code.lambda_scope.pop();
     code.marker_scope.pop();
     code.marker_local = outer_local;
     code.in_reference = outer_reference;

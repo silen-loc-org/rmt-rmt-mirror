@@ -108,6 +108,10 @@ pub struct Code<'a> {
     /// The lambda methods of the body, in the order they were made, and how many lambdas so far.
     pub lambdas: Vec<kt_asm::tree::MethodNode>,
     pub lambda_count: u32,
+    /// The name and the count of the lambdas of each inline lambda that encloses the code, innermost last:
+    /// a lambda in an inline lambda's body is named after the inline lambda (`f$lambda$0$0`), not counted
+    /// in the method (kotlinc numbers the inline lambda's own lambdas inside its context).
+    pub lambda_scope: Vec<(String, u32)>,
     /// The source name of the local that the callable reference being lowered initializes, which
     /// names the reference's class (`Owner$f$b$1` for `val b = f::bar` in `f`).
     pub reference_local: Option<String>,

@@ -390,12 +390,20 @@ pub fn lambda<'a>(
     lambda: &Lambda<'a>,
 ) -> Result<String, String> {
     let (params, ret) = function_types(&lambda.ty)?;
-    let name = if code.is_lambda {
-        format!("{}${}", code.function_name, code.lambda_count)
-    } else {
-        format!("{}$lambda${}", code.function_name, code.lambda_count)
+    let name = match code.lambda_scope.last_mut() {
+        Some((base, count)) => {
+            *count += 1;
+            format!("{base}${}", *count - 1)
+        }
+        None => {
+            code.lambda_count += 1;
+            if code.is_lambda {
+                format!("{}${}", code.function_name, code.lambda_count - 1)
+            } else {
+                format!("{}$lambda${}", code.function_name, code.lambda_count - 1)
+            }
+        }
     };
-    code.lambda_count += 1;
     if code.marker_scope.is_empty() {
         code.method_markers += 1;
     }
