@@ -76,10 +76,7 @@ fn invoke_implementor<'a>(
         other => code::descriptor(other)?,
     };
     if wanted != OBJECT && wanted.starts_with('L') {
-        code.insn(Insn::Type(
-            op::CHECKCAST,
-            wanted[1..wanted.len() - 1].to_owned(),
-        ));
+        // The call's own result cast is made by the call's use of the value (see `expression`).
     } else if wanted.starts_with('[') {
         code.insn(Insn::Type(op::CHECKCAST, wanted.clone()));
     }

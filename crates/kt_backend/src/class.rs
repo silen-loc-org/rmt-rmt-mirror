@@ -2888,7 +2888,7 @@ fn companion_class<'a>(
             has_field: true,
             field_name: None,
             getter_flags: 0,
-            arguments: Vec::new(),
+            arguments: code::type_argument_refs(&[], &[], &property.ty)?,
             type_parameter: None,
             // The field's descriptor is written when the value class erases to another type.
             field_descriptor: crate::mangle::is_value(&property.ty).then(|| descriptor.clone()),

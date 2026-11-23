@@ -430,8 +430,16 @@ impl<'a> Code<'a> {
 
     /// Removes the cast that ends the code so far, if there is one, and says whether it did.
     pub fn drop_checkcast(&mut self) -> bool {
-        if matches!(self.insns.last(), Some(Insn::Type(op::CHECKCAST, _))) {
-            self.insns.pop();
+        // The cast is the last instruction, with only labels after it.
+        let Some(at) = self
+            .insns
+            .iter()
+            .rposition(|insn| !matches!(insn, Insn::Label(_)))
+        else {
+            return false;
+        };
+        if matches!(self.insns[at], Insn::Type(op::CHECKCAST, _)) {
+            self.insns.remove(at);
             return true;
         }
         false
@@ -4507,7 +4515,10 @@ fn println<'a>(
     let saved = code.save_slots();
     let pushed = expression(code, facades, value)?;
     // A call's result is cast to its type for the use of a value, and `println` takes an `Object`.
-    let pushed = if matches!(value, Expr::Call { .. }) && code.drop_checkcast() {
+    // An inline call's value is not cast by its call, so the cast before it is not the call's own.
+    let pushed = if matches!(value, Expr::Call { function, .. } if !function.flags.inline)
+        && code.drop_checkcast()
+    {
         OBJECT_DESCRIPTOR.to_owned()
     } else {
         pushed
