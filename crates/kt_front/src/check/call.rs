@@ -1730,9 +1730,20 @@ impl<'s, 'a> Checker<'s, 'a> {
                         inference.add_subtype(input, &written)?;
                     }
                 }
+                // A parameter with a written type leaves its variable free: the written type bounds it, and
+                // kotlinc does not fix it before the other arguments add their constraints.
                 let mut variables = Vec::new();
-                for input in receiver.iter().chain(inputs.iter()) {
-                    inference.variables_in(input, &mut variables);
+                if let Some(receiver) = &receiver {
+                    inference.variables_in(receiver, &mut variables);
+                }
+                for (index, input) in inputs.iter().enumerate() {
+                    let written = matches!(
+                        lambda.parameters.get(index),
+                        Some(ast::LambdaParameter::Name { ty: Some(_), .. })
+                    );
+                    if !written {
+                        inference.variables_in(input, &mut variables);
+                    }
                 }
                 for variable in variables {
                     inference.fix(variable)?;
@@ -1741,10 +1752,21 @@ impl<'s, 'a> Checker<'s, 'a> {
             let target = inference.apply(&function_type.unwrap_or(target));
             let label = label.clone().or_else(|| Some(name.to_owned()));
             let lambda_expr = self.lambda(lambda, Some(&target), label)?;
+            // A lambda whose body is `Nothing` returns `Nothing`, which its type does not say until the result
+            // is fixed: the result variable gets `Nothing` as a lower bound, as kotlinc has it.
+            let nothing_result =
+                matches!(&lambda_expr, Expr::Lambda(value) if is_nothing(&value.return_type));
             if let Some((_, _, result)) = function_type_parts(&target)
                 && let Some((_, _, lambda_result)) = function_type_parts(&lambda_expr.ty())
                 && !result.is_class(&kotlin("Unit"))
-                && !inference.add_subtype(&lambda_result, &result)?
+                && !inference.add_subtype(
+                    &if nothing_result {
+                        Type::nothing()
+                    } else {
+                        lambda_result
+                    },
+                    &result,
+                )?
             {
                 self.lambda_mismatch = true;
             }
