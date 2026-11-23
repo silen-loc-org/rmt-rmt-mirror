@@ -1393,6 +1393,7 @@ fn interface_getters<'a>(checked: &CheckedClass<'a>) -> Vec<CheckedFunction<'a>>
                     defaults: Vec::new(),
                     body,
                     receiver_key: None,
+                    return_key: None,
                 },
                 parameter_aliases: Vec::new(),
                 return_alias: None,

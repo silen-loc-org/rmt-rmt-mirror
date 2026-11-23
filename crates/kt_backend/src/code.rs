@@ -18,6 +18,11 @@ use crate::module::Module;
 /// The state of the code that an inline function's expansion stands in front of: the caller's
 /// locals and mapping, which come back when the expansion is done.
 pub struct Frame<'a> {
+    /// The key of the expansion's function, which a `return` of it (or of a lambda inside it) names, the
+    /// label its value goes to, and its descriptor.
+    pub(crate) return_key: Option<u32>,
+    pub(crate) return_label: usize,
+    pub(crate) return_descriptor: String,
     pub(crate) slots: HashMap<LocalId, (u16, String)>,
     pub(crate) names: HashMap<LocalId, String>,
     pub(crate) types: HashMap<LocalId, Type>,
@@ -151,6 +156,8 @@ pub struct Code<'a> {
     pub(crate) operands: Vec<String>,
     /// Whether the next lambda call is the last expression of an inline body, which its value ends with.
     pub(crate) lambda_tail: bool,
+    /// The number of `return`s lowered so far, which tells whether a lambda body returns.
+    pub(crate) returns: usize,
     /// Whether the last library expansion was of an `@InlineOnly` function, whose value ends with a `nop`
     /// that a `return` of the value drops.
     pub expansion_inline_only: bool,
@@ -1190,11 +1197,7 @@ fn expression_inner<'a>(
         // An extension with a function parameter (a lambda, with its own `return`) is still a call: its
         // expansion does not lower the lambda's locals yet.
         } if function.flags.inline
-            && facades.inline(function).is_some()
-            && !function
-                .params
-                .iter()
-                .any(|parameter| crate::lambda::is_function_type(&parameter.ty)) =>
+            && facades.inline(function).is_some() =>
         {
             crate::inline::expand_extension(
                 code, facades, function, receiver, type_args, args, *line,
@@ -2131,7 +2134,42 @@ fn expression_inner<'a>(
             code.op(op::ATHROW);
             Ok("V".to_owned())
         }
+        // A `return` of an inline function being expanded (or of a lambda inside it) leaves the expansion with
+        // its value, which goes to the expansion's end, as kotlinc has it.
+        Expr::Return { target, value, line }
+            if code
+                .frames
+                .iter()
+                .any(|frame| frame.return_key == Some(*target)) =>
+        {
+            code.returns += 1;
+            let frame = code
+                .frames
+                .iter()
+                .rev()
+                .find(|frame| frame.return_key == Some(*target))
+                .expect("a frame with the target is found");
+            let (label, wanted) = (frame.return_label, frame.return_descriptor.clone());
+            if let Some(value) = value {
+                let descriptor = expression(code, facades, value)?;
+                if descriptor != wanted {
+                    if !descriptor.starts_with('L')
+                        && wanted.starts_with('L')
+                        && crate::lambda::boxed(&descriptor) == wanted
+                    {
+                        crate::lambda::box_value(code, &descriptor);
+                    } else {
+                        return Err(format!(
+                            "a return of {descriptor} from an inline function of {wanted} is not lowered yet (line {line})"
+                        ));
+                    }
+                }
+            }
+            code.insn(Insn::Jump(op::GOTO, label));
+            Ok("V".to_owned())
+        }
         Expr::Return { value, line, .. } => {
+            code.returns += 1;
             match value {
                 Some(value) => {
                     let mut descriptor = expression(code, facades, value)?;
@@ -5971,7 +6009,18 @@ fn statement_after<'a>(
                 Expr::Call { function, ty, .. } if function.flags.inline => {
                     Some(code.temporary(&descriptor(ty)?))
                 }
-                _ => None,
+                // Any other value's temporaries come after the local's slot, as kotlinc allocates it first.
+                _ => match code.types.get(id).cloned() {
+                    // A call of a lambda is expanded in place, and its body's locals come first.
+                    Some(local_ty)
+                        if !matches!(value, Expr::Const { .. })
+                            && !matches!(value, Expr::Call { dispatch: Some(dispatch), function, .. }
+                                if function.name == "invoke" && matches!(dispatch.as_ref(), Expr::GetLocal { .. })) =>
+                    {
+                        Some(code.temporary(&descriptor(&local_ty)?))
+                    }
+                    _ => None,
+                },
             };
             let pushed = match value {
                 Expr::Try {

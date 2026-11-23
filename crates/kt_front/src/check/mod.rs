@@ -1168,6 +1168,7 @@ impl<'s, 'a> Checker<'s, 'a> {
                 defaults: Vec::new(),
                 body: Some(initializer.clone()),
                 receiver_key: None,
+                return_key: None,
             })
             .collect();
         let bodies_of: Vec<&Body<'a>> = checked_functions
@@ -1190,6 +1191,7 @@ impl<'s, 'a> Checker<'s, 'a> {
             defaults: Vec::new(),
             body: Some(call.clone()),
             receiver_key: None,
+            return_key: None,
         });
         let super_captures = match &super_body {
             Some(body) => {
@@ -1303,6 +1305,7 @@ impl<'s, 'a> Checker<'s, 'a> {
                     defaults: Vec::new(),
                     body: None,
                     receiver_key: None,
+                    return_key: None,
                 },
                 symbol.return_type.clone(),
             ));
@@ -1394,6 +1397,7 @@ impl<'s, 'a> Checker<'s, 'a> {
             defaults,
             body,
             receiver_key: symbol.receiver.as_ref().map(|_| key),
+            return_key: Some(key),
         };
         self.locals = saved_locals;
         self.scopes = saved_scopes;

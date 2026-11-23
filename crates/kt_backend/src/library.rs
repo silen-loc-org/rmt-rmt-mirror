@@ -494,6 +494,7 @@ pub fn inlined_class<'a>(
                             &below,
                             &[],
                             LambdaHints {
+                                invoke_line: None,
                                 source: None,
                                 expected: None,
                                 alias: None,
@@ -1954,6 +1955,7 @@ pub fn expand<'a>(
                     alias,
                     box_in_scope: false,
                     call_line: Some(call_line),
+                    invoke_line: last_virt,
                     fake_line: library
                         .inline_only
                         .then(|| fake_line(facades, code.file, call_line)),
@@ -2342,6 +2344,8 @@ fn fake_lines(
 /// What the expansion knows about the value a lambda takes: its static type in the caller, the type
 /// the call is expected to have, and the library's own slot that holds it, when it is a receiver.
 struct LambdaHints<'h> {
+    /// The virtual line of the library's `invoke`, which a returning body's `nop` is on.
+    invoke_line: Option<u32>,
     source: Option<&'h str>,
     expected: Option<&'h str>,
     alias: Option<u16>,
@@ -2366,6 +2370,7 @@ fn inline_lambda<'a>(
     hints: LambdaHints<'_>,
 ) -> Result<usize, String> {
     let LambdaHints {
+        invoke_line,
         source,
         expected,
         alias,
@@ -2508,7 +2513,10 @@ fn inline_lambda<'a>(
     code.lambda_scope.push((base, 0));
     // The receiver of a lambda is named after the inline function that takes it (`$this_run`).
     let outer_callee = receiver.then(|| std::mem::replace(&mut code.callee, callee.to_owned()));
+    let returns_before = code.returns;
     let pushed = lambda_value(code, facades, lambda);
+    // A lambda body that returns from the function does not add the lambda's own end `nop`, as kotlinc has it.
+    let returns = code.returns != returns_before;
     if let Some(outer) = outer_callee {
         code.callee = outer;
     }
@@ -2532,11 +2540,14 @@ fn inline_lambda<'a>(
             "V" => {
                 // The `nop` of the body's end is on the call's line, and the lambda's own end `nop` follows
                 // on the next line of the library.
-                if let Some(line) = call_line {
-                    raw_line(code, line);
+                // A body that returns ends its scope before the `nop`, which follows the scope's end.
+                if !returns {
+                    if let Some(line) = call_line {
+                        raw_line(code, line);
+                    }
+                    code.op(op::NOP);
                 }
-                code.op(op::NOP);
-                code.unit_nop_pending = true;
+                code.unit_nop_pending = !returns;
             }
             "J" | "D" => code.op(op::POP2),
             _ => code.op(op::POP),
@@ -2552,6 +2563,12 @@ fn inline_lambda<'a>(
         }
         let body_end = code.here();
         code.close_scope(scope, body_end);
+        if returns {
+            if let Some(line) = invoke_line {
+                raw_line(code, line);
+            }
+            code.op(op::NOP);
+        }
         usize::from(popped)
     } else {
         // A reference of another type (a generic getter's `Object`) is cast to the result.

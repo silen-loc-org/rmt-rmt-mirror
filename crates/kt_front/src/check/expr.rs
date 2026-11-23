@@ -2592,6 +2592,7 @@ impl<'s, 'a> Checker<'s, 'a> {
                     defaults: Vec::new(),
                     body: None,
                     receiver_key: None,
+                    return_key: None,
                 },
                 symbol.return_type.clone(),
             ));
@@ -2663,6 +2664,7 @@ impl<'s, 'a> Checker<'s, 'a> {
                 defaults: Vec::new(),
                 body,
                 receiver_key: symbol.receiver.as_ref().map(|_| key),
+                return_key: Some(key),
             },
             ty,
         ))

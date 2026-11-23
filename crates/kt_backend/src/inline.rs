@@ -199,7 +199,16 @@ fn expand_with<'a>(
     let callee_descriptor = code::function_descriptor(callee)?;
     code.expansions += 1;
     let outer_ordinal = std::mem::take(&mut code.reference_ordinal);
+    let return_label = code.new_label();
+    let return_descriptor = callee_descriptor
+        .rfind(')')
+        .map_or_else(String::new, |close| {
+            callee_descriptor[close + 1..].to_owned()
+        });
     code.frames.push(crate::code::Frame {
+        return_key: body.return_key,
+        return_label,
+        return_descriptor,
         slots: std::mem::take(&mut code.slots),
         names: std::mem::take(&mut code.names),
         types: std::mem::take(&mut code.types),
@@ -231,6 +240,7 @@ fn expand_with<'a>(
             .insert(key, (*slot, descriptor.clone()));
     }
     let value = inline_body(code, facades, body)?;
+    code.mark(return_label);
     // The receiver's and the values' locals are listed after the body's locals, as kotlinc lists them.
     let mut moved: Vec<String> = value_names;
     if let (false, Some(_)) = (extension, &receiver_slot) {
@@ -255,12 +265,15 @@ fn expand_with<'a>(
     // A value body ends with its `nop` only when its last expression is a lambda's call: a body that ends with
     // another operation does not, as kotlinc has it.
     let unit = matches!(&body.return_type, kt_front::types::Type::Class { id, .. } if id.internal_name() == "kotlin/Unit");
+    let tail = inline_tail(&body.body);
     let ends_with_lambda = unit || tail_is_lambda_call(&body.body);
+    let ends_with_inline = tail
+        .is_some_and(|tail| matches!(tail, Expr::Call { function, .. } if function.flags.inline));
     if with_lambda && ends_with_lambda {
         let end_line = code.map_line(body.end_line);
         code.line_forced(end_line);
         code.op(op::NOP);
-    } else if nested {
+    } else if nested && (ends_with_lambda || ends_with_inline) {
         code.op(op::NOP);
     }
     let frame = code
@@ -499,19 +512,23 @@ pub fn invoke_lambda<'a>(
     Ok(value)
 }
 
-/// Whether the last expression of an inline body is a call of a lambda parameter.
-fn tail_is_lambda_call(body: &Expr<'_>) -> bool {
-    let tail = match body {
+/// The last expression of an inline body: the value that it returns.
+fn inline_tail<'b, 'a>(body: &'b Expr<'a>) -> Option<&'b Expr<'a>> {
+    match body {
         Expr::Block { statements, .. } => match statements.last() {
             Some(Statement::Expr(Expr::Return {
                 value: Some(value), ..
-            })) => value.as_ref(),
-            Some(Statement::Expr(value)) => value,
-            _ => return false,
+            })) => Some(value.as_ref()),
+            Some(Statement::Expr(value)) => Some(value),
+            _ => None,
         },
-        other => other,
-    };
-    matches!(tail, Expr::Call { function, dispatch: Some(dispatch), .. }
+        other => Some(other),
+    }
+}
+
+/// Whether the last expression of an inline body is a call of a lambda parameter.
+fn tail_is_lambda_call(body: &Expr<'_>) -> bool {
+    matches!(inline_tail(body), Some(Expr::Call { function, dispatch: Some(dispatch), .. })
         if function.name == "invoke" && matches!(dispatch.as_ref(), Expr::GetLocal { .. }))
 }
 

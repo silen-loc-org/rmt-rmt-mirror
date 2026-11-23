@@ -128,6 +128,9 @@ pub struct Body<'a> {
     pub body: Option<Expr<'a>>,
     /// The key of the function's extension receiver, which its `this` refers to (`ThisTarget::Receiver`).
     pub receiver_key: Option<u32>,
+    /// The key of the function's return target: a `return` of the function, or of a lambda inside it that
+    /// returns from it, names it.
+    pub return_key: Option<u32>,
 }
 
 /// A value that a lambda or an anonymous object takes from the code around it: a local, by value,
