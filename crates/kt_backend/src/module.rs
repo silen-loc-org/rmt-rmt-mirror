@@ -60,6 +60,16 @@ pub struct LineRun {
 
 /// The virtual lines of one file: its next free line, its expansions in order, and the other
 /// source files its inlined code comes from, with their source map ids (from 2).
+/// The inlined lines of a file that are set aside while a class body is lowered (`Module::begin_body`).
+pub(crate) struct FileState {
+    ranges: Vec<InlineRange>,
+    next: u32,
+    sources: Vec<(String, String)>,
+}
+
+/// The class of a lambda of a public inline function, and whether the lambda is reified.
+pub type InlineLambda = (String, bool);
+
 struct FileLines {
     name: String,
     lines: u32,
@@ -99,6 +109,9 @@ pub struct Module<'a> {
     /// The reference classes of the public inline functions of the module, by their owner, function and
     /// ordinal in the body: a call site of the function uses the owner's class (`SB$en$2`).
     inline_references: RefCell<HashMap<(String, String, u32), String>>,
+    /// The lambda classes of the public inline functions of the module, by owner, function and ordinal: the
+    /// class, and whether the lambda is reified (its copies are made in the calls).
+    inline_lambdas: RefCell<HashMap<(String, String, u32), InlineLambda>>,
     /// The type parameters of the module, by id, with their final bounds.
     type_params: Vec<TypeParamData>,
     /// The declared variance of the type parameters of each class of the module.
@@ -303,6 +316,7 @@ impl<'a> Module<'a> {
             enum_mappings: RefCell::new(Vec::new()),
             references: RefCell::new(anonymous_numbers(check)),
             inline_references: RefCell::new(HashMap::new()),
+            inline_lambdas: RefCell::new(HashMap::new()),
             source_variance,
             function_arities,
             library_variance: RefCell::new(HashMap::new()),
@@ -416,12 +430,63 @@ impl<'a> Module<'a> {
             .unwrap_or_default()
     }
 
+    /// Starts the inlined lines of a lambda class's body, which has its own source map: the file's lines are
+    /// set aside (with its next virtual line and its library sources) until `end_body`.
+    pub(crate) fn begin_body(&self, file: usize) -> FileState {
+        let mut files = self.files.borrow_mut();
+        let lines = &mut files[file];
+        let next = std::mem::replace(&mut lines.next, lines.lines + 1);
+        FileState {
+            ranges: std::mem::take(&mut lines.ranges),
+            next,
+            sources: std::mem::take(&mut lines.sources),
+        }
+    }
+
+    /// Ends the inlined lines of a class body, restoring the file's lines set aside by `begin_body`.
+    pub(crate) fn end_body(&self, file: usize, state: FileState) {
+        let mut files = self.files.borrow_mut();
+        let lines = &mut files[file];
+        lines.ranges = state.ranges;
+        lines.next = state.next;
+        lines.sources = state.sources;
+    }
+
     /// Records the class of the reference with this ordinal in the body of a public inline function.
     pub fn record_inline_reference(&self, owner: &str, function: &str, ordinal: u32, name: &str) {
         self.inline_references.borrow_mut().insert(
             (owner.to_owned(), function.to_owned(), ordinal),
             name.to_owned(),
         );
+    }
+
+    /// Records the class of the lambda with this ordinal in the body of a public inline function.
+    pub fn record_inline_lambda(
+        &self,
+        owner: &str,
+        function: &str,
+        ordinal: u32,
+        name: &str,
+        reified: bool,
+    ) {
+        self.inline_lambdas.borrow_mut().insert(
+            (owner.to_owned(), function.to_owned(), ordinal),
+            (name.to_owned(), reified),
+        );
+    }
+
+    /// The class of the lambda with this ordinal in the body of a public inline function, and whether it is
+    /// reified, if its owner has been compiled.
+    pub fn inline_lambda(
+        &self,
+        owner: &str,
+        function: &str,
+        ordinal: u32,
+    ) -> Option<(String, bool)> {
+        self.inline_lambdas
+            .borrow()
+            .get(&(owner.to_owned(), function.to_owned(), ordinal))
+            .cloned()
     }
 
     /// The class of the reference with this ordinal in the body of a public inline function, if its

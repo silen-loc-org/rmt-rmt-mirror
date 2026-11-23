@@ -1339,9 +1339,50 @@ pub fn lambda_class<'a>(
     number: u32,
     ordinal: u32,
 ) -> Result<String, String> {
-    let (parameters, ret) = function_types(&lambda.ty)?;
     let name = format!("{}${}${number}", code.owner, code.function_name);
-    let interface = function_interface(&lambda.ty)?;
+    build_lambda_class(code, facades, lambda, name, None, ordinal)
+}
+
+/// The copy, in a call of a public inline function, of the class of a reified lambda of its owner (`Main$main$$inlined$ci$1`):
+/// the class of the owner's lambda with the caller's type arguments, enclosed by the caller's method.
+fn lambda_copy<'a>(
+    code: &mut Code<'a>,
+    facades: &Module<'a>,
+    lambda: &Lambda<'a>,
+    owner_class: &str,
+    ordinal: u32,
+) -> Result<String, String> {
+    let (root, root_owner, root_descriptor) = code.outermost_callee();
+    let name = facades.inlined_name(&code.owner, &code.function_name, &root);
+    build_lambda_class(
+        code,
+        facades,
+        lambda,
+        name,
+        Some((owner_class.to_owned(), (root_owner, root, root_descriptor))),
+        ordinal,
+    )
+}
+
+fn build_lambda_class<'a>(
+    code: &mut Code<'a>,
+    facades: &Module<'a>,
+    lambda: &Lambda<'a>,
+    name: String,
+    copy_of: Option<(String, (String, String, String))>,
+    ordinal: u32,
+) -> Result<String, String> {
+    // A copy has the caller's types for the reified type parameters of the function in its signatures; its
+    // descriptors keep the erasure of the owner's types, as kotlinc's copy does.
+    let lambda_ty = match &copy_of {
+        Some(_) => code::substitute_reified(&lambda.ty, &code.reified),
+        None => lambda.ty.clone(),
+    };
+    let source_class = copy_of.as_ref().map(|(source, _)| source.clone());
+    let header = copy_of.as_ref().map(|(_, header)| header.clone());
+    let (parameters, ret) = function_types(&lambda.ty)?;
+    let (generic_parameters_ty, generic_ret) = function_types(&lambda_ty)?;
+    let interface = function_interface(&lambda_ty)?;
     let interface_name = interface[1..interface.len() - 1].to_owned();
     let descriptors = parameters
         .iter()
@@ -1368,76 +1409,31 @@ pub fn lambda_class<'a>(
         .collect::<String>();
     let constructor_descriptor = format!("({captured_descriptors})V");
 
-    let mut body = code.lambda_child(&name);
-    let start = body.new_label();
-    body.mark(start);
-    body.this_local(&name, start);
-    body.captured_fields = captured
-        .iter()
-        .map(|(id, field, descriptor)| (*id, (field.clone(), descriptor.clone())))
-        .collect();
-    for (id, descriptor) in lambda.parameters.iter().zip(&descriptors) {
-        body.parameter(*id, descriptor, start);
-    }
-    // A non-null reference parameter is checked on entry, as a parameter of a function is.
-    for (id, ty) in lambda.parameters.iter().zip(&parameters) {
-        let Some((slot, descriptor)) = body.slots.get(id).cloned() else {
-            continue;
-        };
-        if descriptor.starts_with('L')
-            && matches!(
-                ty,
-                Type::Class {
-                    nullable: false,
-                    ..
-                }
-            )
-        {
-            let name = body.names.get(id).cloned().unwrap_or_default();
-            body.insn(Insn::Var(op::ALOAD, i32::from(slot)));
-            body.insn(Insn::Ldc(Constant::String(name)));
-            body.insn(Insn::Method(
-                op::INVOKESTATIC,
-                INTRINSICS.to_owned(),
-                "checkNotNullParameter".to_owned(),
-                "(Ljava/lang/Object;Ljava/lang/String;)V".to_owned(),
-                false,
-            ));
-        }
-    }
-    crate::lambda::lower_body(
-        &mut body,
+    let stash = facades.begin_body(code.file);
+    let lowered = lower_lambda_invoke(
+        code,
         facades,
-        &lambda.body,
+        lambda,
+        &name,
+        copy_of.as_ref().map(|(source, _)| source.as_str()),
+        &captured,
+        &descriptors,
+        &parameters,
         &return_descriptor,
-        lambda.line,
-    )?;
-    let end = body.new_label();
-    body.mark(end);
-    let reified = body.reified_marker;
-    let reified_enum = body.reified_enum;
-    let mut methods = std::mem::take(&mut body.lambdas);
-    let mut invoke = method(
-        op::ACC_PUBLIC | op::ACC_FINAL,
-        "invoke",
-        method_descriptor.clone(),
-        body,
-        end,
-        Vec::new(),
-        Vec::new(),
+        &method_descriptor,
+        &generic_parameters_ty,
+        &generic_ret,
     );
-    // The result and the parameters keep the type parameters of the function, as kotlinc's `Signature`.
-    let mut generic_parameters = String::new();
-    for ty in &parameters {
-        generic_parameters.push_str(&code::generic_type_signature(ty, &code.type_names)?);
-    }
-    let generic_method = format!(
-        "({generic_parameters}){}",
-        code::generic_type_signature(&ret, &code.type_names)?
+    let source_name = source_class.clone().unwrap_or_else(|| name.clone());
+    let smap = crate::source_map(
+        facades,
+        code.file,
+        &source_name,
+        &facades.file_name(code.file),
+        facades.line_count(code.file),
     );
-    if generic_method != method_descriptor {
-        invoke.signature = Some(generic_method);
-    }
+    facades.end_body(code.file, stash);
+    let (invoke, mut methods, reified, reified_enum) = lowered?;
     methods.push(invoke);
     if erased != method_descriptor {
         methods.push(crate::class::function_bridge(
@@ -1534,17 +1530,20 @@ pub fn lambda_class<'a>(
     }
 
     let source_file = facades.file_name(code.file);
-    let source = format!(
-        "SMAP\n{source_file}\nKotlin\n*S Kotlin\n*F\n+ 1 {source_file}\n{name}\n*L\n1#1,{}:1\n*E\n",
-        facades.line_count(code.file)
-    );
+    let source_name = source_class.clone().unwrap_or_else(|| name.clone());
+    let source = smap.unwrap_or_else(|| {
+        format!(
+            "SMAP\n{source_file}\nKotlin\n*S Kotlin\n*F\n+ 1 {source_file}\n{source_name}\n*L\n1#1,{}:1\n*E\n",
+            facades.line_count(code.file)
+        )
+    });
     let class = ClassNode {
         version: JAVA_8_MAJOR_VERSION,
         access: op::ACC_PUBLIC | op::ACC_FINAL | op::ACC_SUPER,
         name: name.clone(),
         signature: Some(format!(
             "Ljava/lang/Object;{}",
-            code::generic_type_signature(&lambda.ty, &code.type_names)?
+            code::generic_type_signature(&lambda_ty, &code.type_names)?
         )),
         super_name: Some("java/lang/Object".to_owned()),
         interfaces: vec![interface_name],
@@ -1554,15 +1553,19 @@ pub fn lambda_class<'a>(
             code.owner.clone(),
             Some((code.function_name.clone(), code.function_descriptor.clone())),
         )),
-        copy_order: false,
-        header_outer: None,
+        copy_order: header.is_some(),
+        header_outer: header.map(|(owner, method, descriptor)| (owner, Some((method, descriptor)))),
         inner_classes: vec![InnerClassNode {
             name: name.clone(),
             outer: None,
             inner: None,
             access: op::ACC_PUBLIC | op::ACC_STATIC | op::ACC_FINAL,
         }],
-        visible_annotations: vec![synthetic_metadata(ENUM_VALUE_OF_EXTRA_FLAGS)],
+        visible_annotations: vec![synthetic_metadata(if source_class.is_some() {
+            INLINED_COPY_EXTRA_FLAGS
+        } else {
+            ENUM_VALUE_OF_EXTRA_FLAGS
+        })],
         invisible_annotations: vec![AnnotationNode {
             descriptor: "Lkotlin/jvm/internal/SourceDebugExtension;".to_owned(),
             values: vec![(
@@ -1596,12 +1599,12 @@ pub fn lambda_class<'a>(
         },
         methods: all_methods,
     };
-    if !reified {
-        facades.record_inline_reference(&code.owner, &code.function_name, ordinal, &name);
+    if source_class.is_none() {
+        facades.record_inline_lambda(&code.owner, &code.function_name, ordinal, &name, reified);
     }
     facades.add_synthetic(class);
 
-    if reified {
+    if reified && source_class.is_none() {
         code.insn(Insn::Method(
             op::INVOKESTATIC,
             INTRINSICS.to_owned(),
@@ -1638,19 +1641,134 @@ pub fn lambda_class<'a>(
     Ok(interface)
 }
 
-/// The instance of a lambda class of a public inline function's owner, in a call of the function (an
-/// expansion of its body): the class the owner made for the lambda with this ordinal, when the lambda is not
-/// reified (kotlinc copies the class of a reified one into the caller, which is not made yet). None when the
-/// owner made no such class.
+/// The `invoke` of a lambda class: its body, lowered in the class (with the captured fields of its own
+/// class), and the methods of the nested lambdas. Returns the flags of the body's reified operations too.
+#[allow(clippy::too_many_arguments)]
+fn lower_lambda_invoke<'a>(
+    code: &mut Code<'a>,
+    facades: &Module<'a>,
+    lambda: &Lambda<'a>,
+    name: &str,
+    copy_source: Option<&str>,
+    captured: &[(kt_front::fir::LocalId, String, String)],
+    descriptors: &[String],
+    parameters: &[Type],
+    return_descriptor: &str,
+    method_descriptor: &str,
+    generic_parameters: &[Type],
+    generic_ret: &Type,
+) -> Result<
+    (
+        kt_asm::tree::MethodNode,
+        Vec<kt_asm::tree::MethodNode>,
+        bool,
+        bool,
+    ),
+    String,
+> {
+    let mut body = code.lambda_child(name);
+    // A body names its markers after the method of its class (`ci$lambda$0` for `SB$ci$1`): a copy after the
+    // owner's class and method, as the owner's body does.
+    let number = name
+        .rsplit('$')
+        .next()
+        .and_then(|number| number.parse::<u32>().ok())
+        .unwrap_or(1);
+    let (owner, function) = match copy_source {
+        Some(_) => (code.callee_owner.clone(), code.callee.clone()),
+        None => (code.owner.clone(), code.function_name.clone()),
+    };
+    body.owner = owner;
+    body.function_name = format!("{function}$lambda${}", number.saturating_sub(1));
+    let start = body.new_label();
+    body.mark(start);
+    body.this_local(name, start);
+    body.captured_fields = captured
+        .iter()
+        .map(|(id, field, descriptor)| (*id, (field.clone(), descriptor.clone())))
+        .collect();
+    for (id, descriptor) in lambda.parameters.iter().zip(descriptors) {
+        body.parameter(*id, descriptor, start);
+    }
+    // A non-null reference parameter is checked on entry, as a parameter of a function is.
+    for (id, ty) in lambda.parameters.iter().zip(parameters) {
+        let Some((slot, descriptor)) = body.slots.get(id).cloned() else {
+            continue;
+        };
+        if descriptor.starts_with('L')
+            && matches!(
+                ty,
+                Type::Class {
+                    nullable: false,
+                    ..
+                }
+            )
+        {
+            let name = body.names.get(id).cloned().unwrap_or_default();
+            body.insn(Insn::Var(op::ALOAD, i32::from(slot)));
+            body.insn(Insn::Ldc(Constant::String(name)));
+            body.insn(Insn::Method(
+                op::INVOKESTATIC,
+                INTRINSICS.to_owned(),
+                "checkNotNullParameter".to_owned(),
+                "(Ljava/lang/Object;Ljava/lang/String;)V".to_owned(),
+                false,
+            ));
+        }
+    }
+    crate::lambda::lower_body(
+        &mut body,
+        facades,
+        &lambda.body,
+        return_descriptor,
+        lambda.line,
+    )?;
+    let end = body.new_label();
+    body.mark(end);
+    let reified = body.reified_marker;
+    let reified_enum = body.reified_enum;
+    let methods = std::mem::take(&mut body.lambdas);
+    let mut invoke = method(
+        op::ACC_PUBLIC | op::ACC_FINAL,
+        "invoke",
+        method_descriptor.to_owned(),
+        body,
+        end,
+        Vec::new(),
+        Vec::new(),
+    );
+    let mut generic = String::new();
+    for ty in generic_parameters {
+        generic.push_str(&code::generic_type_signature(ty, &code.type_names)?);
+    }
+    let generic_method = format!(
+        "({generic}){}",
+        code::generic_type_signature(generic_ret, &code.type_names)?
+    );
+    if generic_method != method_descriptor {
+        invoke.signature = Some(generic_method);
+    }
+    Ok((invoke, methods, reified, reified_enum))
+}
+
+/// The instance of a lambda of a public inline function, in a call of it (an expansion of its body): the
+/// class the owner made for the lambda with this ordinal, which the call uses (a non-reified one), or of
+/// which it makes a copy (a reified one, with the caller's type arguments). None when the owner made no class.
 pub fn inline_lambda_instance<'a>(
     code: &mut Code<'a>,
     facades: &Module<'a>,
     lambda: &Lambda<'a>,
     ordinal: u32,
 ) -> Result<Option<String>, String> {
-    let Some(name) = facades.inline_reference(&code.callee_owner, &code.callee, ordinal) else {
+    let Some((owner_class, reified)) =
+        facades.inline_lambda(&code.callee_owner, &code.callee, ordinal)
+    else {
         return Ok(None);
     };
+    if reified {
+        return lambda_copy(code, facades, lambda, &owner_class, ordinal).map(Some);
+    }
+    let name = owner_class;
     let interface = function_interface(&lambda.ty)?;
     let mut captured = Vec::new();
     for capture in &lambda.captures {

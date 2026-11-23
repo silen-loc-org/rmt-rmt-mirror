@@ -2025,14 +2025,35 @@ pub fn expand<'a>(
         }
     }
     code.mark(end);
-    if let Some(expected) = &receiver_cast {
+    // A lambda that returns the function's result (`run`'s `block: T.() -> R`) gives the value, which has the
+    // call's type already.
+    let lambda_returns_result = function.params.iter().any(|param| {
+        crate::lambda::is_function_type(&param.ty)
+            && crate::lambda::function_types(&param.ty)
+                .is_ok_and(|(_, ret)| ret == function.return_type)
+    });
+    // A generic result of the body (`first` returns `T`) is cast to the call's class, which is the erasure of the
+    // call's type, as kotlinc casts it.
+    let result_cast = match (&receiver_cast, expected.as_deref()) {
+        (None, Some(expected))
+            if result == OBJECT
+                && expected.starts_with('L')
+                && expected != OBJECT
+                && !code.in_reference
+                && !lambda_returns_result =>
+        {
+            Some(expected.to_owned())
+        }
+        _ => None,
+    };
+    if let Some(expected) = receiver_cast.as_deref().or(result_cast.as_deref()) {
         code.insn(Insn::Type(
             op::CHECKCAST,
             expected[1..expected.len() - 1].to_owned(),
         ));
     }
     if !defer_call_line && !unit_expansion {
-        if receiver_cast.is_some() {
+        if receiver_cast.is_some() || result_cast.is_some() {
             code.line_again(call_line);
         } else {
             code.line(call_line);
@@ -2042,31 +2063,10 @@ pub fn expand<'a>(
     code.free_temporaries(saved_slots);
     code.expansion_inline_only = library.inline_only && !value_nop;
     // The value of a generic result that is kept unboxed has the type the call is expected to have.
-    // A lambda that returns the function's result (`run`'s `block: T.() -> R`) gives the value, which has the
-    // call's type already.
-    let lambda_returns_result = function.params.iter().any(|param| {
-        crate::lambda::is_function_type(&param.ty)
-            && crate::lambda::function_types(&param.ty)
-                .is_ok_and(|(_, ret)| ret == function.return_type)
-    });
-    match (receiver_cast, expected) {
-        (Some(expected), _) => Ok(expected),
-        (None, Some(expected)) if result == OBJECT && expected.len() == 1 => {
-            Ok(expected.to_owned())
-        }
-        // A generic result of the body (`first` returns `T`) is cast to the call's class, which is the erasure
-        // of the call's type, as kotlinc casts it.
-        (None, Some(expected))
-            if result == OBJECT
-                && expected.starts_with('L')
-                && expected != OBJECT
-                && !code.in_reference
-                && !lambda_returns_result =>
-        {
-            code.insn(Insn::Type(
-                op::CHECKCAST,
-                expected[1..expected.len() - 1].to_owned(),
-            ));
+    match (receiver_cast, result_cast, expected) {
+        (Some(expected), _, _) => Ok(expected),
+        (None, Some(expected), _) => Ok(expected),
+        (None, None, Some(expected)) if result == OBJECT && expected.len() == 1 => {
             Ok(expected.to_owned())
         }
         _ => Ok(result),

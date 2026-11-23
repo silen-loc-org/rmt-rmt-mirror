@@ -266,7 +266,7 @@ pub fn compile<'a>(
 /// The source map of a file's inlined code, which `SourceDebugExtension` holds: the lines of each
 /// inline function body (`Kotlin` stratum) and the call lines that they are inlined at
 /// (`KotlinDebug`), with the virtual lines that they map to. None when nothing is inlined.
-fn source_map(
+pub(crate) fn source_map(
     shared: &module::Module<'_>,
     file: usize,
     facade: &str,
