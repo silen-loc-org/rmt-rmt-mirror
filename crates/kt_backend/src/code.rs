@@ -308,6 +308,13 @@ impl<'a> Code<'a> {
         }
     }
 
+    /// Removes the line entry of `line` that is at the end of the code, and reports whether it did.
+    pub fn take_line_at_end(&mut self, line: u32) -> bool {
+        let before = self.lines.len();
+        self.drop_line_at_end(self.map_line(line));
+        self.lines.len() < before
+    }
+
     pub fn line_at(&mut self, label: usize, line: u32) {
         if self.lines.last().is_none_or(|&(_, last)| last != line) {
             self.lines.push((label, line));

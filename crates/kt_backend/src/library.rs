@@ -993,6 +993,27 @@ fn is_parameter_check(insns: &[Insn], index: usize) -> bool {
     )
 }
 
+/// Whether a library inline function is `@InlineOnly`, which kotlinc expands without markers.
+fn is_inline_only(facades: &Module<'_>, function: &FunctionSymbol<'_>) -> bool {
+    let Some(part) = function.flags.body_class.as_deref() else {
+        return false;
+    };
+    let jvm_name = function
+        .jvm_name
+        .clone()
+        .unwrap_or_else(|| function.name.clone());
+    let descriptor = match &function.jvm_descriptor {
+        Some(stated) => stated.clone(),
+        None => match code::function_descriptor(function) {
+            Ok(descriptor) => descriptor,
+            Err(_) => return false,
+        },
+    };
+    facades
+        .library_method(part, &jvm_name, &descriptor)
+        .is_ok_and(|method| method.inline_only)
+}
+
 /// The first slot that the body of a method loads, after its parameter checks.
 fn first_load(code: &CodeNode) -> Option<u32> {
     let insns = &code.insns;
@@ -1007,7 +1028,11 @@ fn first_load(code: &CodeNode) -> Option<u32> {
         {
             return Some(*slot as u32);
         }
-        if matches!(insns[index], Insn::Label(_)) {
+        // An allocation and its `dup` do not touch a local, so a parameter after them is still the first load.
+        if matches!(
+            insns[index],
+            Insn::Label(_) | Insn::Type(op::NEW, _) | Insn::Op(op::DUP)
+        ) {
             index += 1;
             continue;
         }
@@ -1542,8 +1567,14 @@ pub fn expand<'a>(
     // A local of a subtype of the parameter is read in place, and cast to the parameter's class at its
     // first load, as kotlinc's inliner casts the argument where the body reads it.
     let mut pending_casts: HashMap<u32, String> = HashMap::new();
+    // A call with a default argument stores its receiver first, as kotlinc does, since the default's code runs
+    // before the body.
+    let has_defaults = passed
+        .iter()
+        .any(|parameter| matches!(parameter, Passed::Default(_)));
     for (index, parameter) in passed.iter().enumerate() {
         if let Passed::Value(Expr::GetLocal { id, .. }) = parameter
+            && !has_defaults
             && !stored.contains(&slot_of[index])
             && loads.contains_key(&slot_of[index])
             && matches!(types[index], Type::Class { .. })
@@ -1569,11 +1600,14 @@ pub fn expand<'a>(
     // after its value is on the stack.
     let saved_slots = code.save_slots();
     // `enumValues<T>()` is kotlinc's intrinsic (`Owner.values()`), which has no expansion boundary.
-    let receiver_is_inline_call = matches!(
-        passed.first(),
-        Some(Passed::Value(Expr::Call { function, .. }))
-            if function.flags.inline && function.name != "enumValues"
-    );
+    let receiver_is_inline_call = match passed.first() {
+        Some(Passed::Value(Expr::Call { function, .. })) => {
+            function.flags.inline
+                && function.name != "enumValues"
+                && !is_inline_only(facades, function)
+        }
+        _ => false,
+    };
     let mut pushed_receiver: Option<String> = None;
     if let (Some(Passed::Value(value)), true) = (passed.first(), receiver.is_some())
         && !aliases.contains_key(&slot_of[0])
@@ -1584,6 +1618,13 @@ pub fn expand<'a>(
         code.defer_call_line = false;
         pushed_receiver = Some(pushed?);
     }
+    // The statement's line is at the start of the expansion; an aliased receiver takes it at its first load,
+    // as kotlinc puts the line on the argument's load, not on the allocation before it.
+    let mut alias_line = (slot_of
+        .first()
+        .is_some_and(|slot| aliases.contains_key(slot))
+        && code.take_line_at_end(call_line))
+    .then_some(call_line);
     let block = local_count(&library.code).max(next_parameter) - lambda_slots.len() as u32;
     let base = code.reserve(block);
     let new_slot_base = |old: u32| -> u16 {
@@ -1987,6 +2028,13 @@ pub fn expand<'a>(
                 if *opcode == op::ALOAD && skip_load == Some(*slot as u32) {
                     skip_load = None;
                 } else {
+                    if let Some(line) = alias_line
+                        && *opcode == op::ALOAD
+                        && *slot as u32 == slot_of[0]
+                    {
+                        code.line(line);
+                        alias_line = None;
+                    }
                     code.insn(Insn::Var(*opcode, i32::from(new_slot(*slot as u32))));
                     if *opcode == op::ALOAD
                         && let Some(class) = pending_casts.remove(&(*slot as u32))
