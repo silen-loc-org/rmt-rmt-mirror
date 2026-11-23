@@ -65,20 +65,27 @@ impl BodyLines {
             return virt;
         }
         let next = self.counter.get();
-        match self.runs.last_mut() {
-            Some(run) if run.first + run.count == line && run.virt + run.count == next => {
-                run.count += 1;
+        // A later line of the body extends the run that is the last one allocated, over the lines in between
+        // (which have no code), as kotlinc's ranges do.
+        let virt = match self.runs.last_mut() {
+            Some(run) if run.virt + run.count == next && line >= run.first + run.count => {
+                run.count = line - run.first + 1;
+                run.virt + (line - run.first)
             }
-            _ => self.runs.push(LineRun {
-                source: self.source,
-                first: line,
-                count: 1,
-                virt: next,
-            }),
-        }
-        self.counter.set(next + 1);
-        self.map.insert(line, next);
-        next
+            _ => {
+                self.runs.push(LineRun {
+                    source: self.source,
+                    first: line,
+                    count: 1,
+                    virt: next,
+                });
+                next
+            }
+        };
+        let end = self.runs.last().map_or(next, |run| run.virt + run.count);
+        self.counter.set(end.max(next + 1));
+        self.map.insert(line, virt);
+        virt
     }
 
     pub(crate) fn into_runs(self) -> Vec<LineRun> {
@@ -6116,16 +6123,7 @@ fn statement_after<'a>(
                 }
                 _ => pushed,
             };
-            // A local of an inline function's body is named with its `$iv` per depth, as kotlinc names it.
-            if !code.frames.is_empty() && code.marker_scope.is_empty() {
-                let ivs = "$iv".repeat(code.frames.len());
-                if let Some(name) = code.names.get_mut(id)
-                    && name != "_"
-                    && !name.starts_with('<')
-                {
-                    name.push_str(&ivs);
-                }
-            }
+            name_inline_local(code, *id);
             match reserved {
                 Some(slot) => {
                     code.store(&descriptor, slot);
@@ -6151,8 +6149,14 @@ fn statement_after<'a>(
             let end = code.new_label();
             code.set_loop(*loop_key, head, end);
             jump(code, facades, condition, end, false)?;
-            branch(code, facades, body)?;
-            code.insn(Insn::Jump(op::GOTO, head));
+            if let Some(tail) = tail_if(body) {
+                if loop_tail_if(code, facades, tail, head)? {
+                    code.insn(Insn::Jump(op::GOTO, head));
+                }
+            } else {
+                branch(code, facades, body)?;
+                code.insn(Insn::Jump(op::GOTO, head));
+            }
             code.mark(end);
             Ok(())
         }
@@ -6305,6 +6309,7 @@ fn counted_loop<'a>(
     let counter = code.next_slot();
     code.store("I", counter);
     let after_init = code.here();
+    name_inline_local(code, variable);
     code.declare(variable, "I", after_init, false);
     let finish = code.new_label();
     let increment = code.new_label();
@@ -6421,6 +6426,7 @@ fn element_loop<'a>(
         let slot = code.next_slot();
         code.store(&element_descriptor, slot);
         let start = code.here();
+        name_inline_local(code, variable);
         code.declare(variable, &element_descriptor, start, false);
         branch(code, facades, body)?;
         let end = code.new_label();
@@ -6482,16 +6488,81 @@ fn element_loop<'a>(
         let slot = code.next_slot();
         code.store(&element_descriptor, slot);
         let start = code.here();
+        name_inline_local(code, variable);
         code.declare(variable, &element_descriptor, start, false);
-        branch(code, facades, body)?;
+        let back = match tail_if(body) {
+            Some(tail) => loop_tail_if(code, facades, tail, head)?,
+            None => {
+                branch(code, facades, body)?;
+                true
+            }
+        };
         let end = code.new_label();
         code.mark(end);
         code.close_scope(inner, end);
-        code.insn(Insn::Jump(op::GOTO, head));
+        if back {
+            code.insn(Insn::Jump(op::GOTO, head));
+        }
     }
     code.mark(finish);
     code.close_scope(scope, finish);
     Ok(())
+}
+
+/// A local of an inline function's body is named with its `$iv` per depth, as kotlinc names it.
+fn name_inline_local(code: &mut Code<'_>, id: LocalId) {
+    if !code.frames.is_empty() && code.marker_scope.is_empty() {
+        let ivs = "$iv".repeat(code.frames.len());
+        if let Some(name) = code.names.get_mut(&id)
+            && name != "_"
+            && !name.starts_with('<')
+        {
+            name.push_str(&ivs);
+        }
+    }
+}
+
+/// The parts of a loop body that ends with an `if` without `else`: the statements before it, and the
+/// `if`'s condition, its then-branch and its line.
+type TailIf<'r, 'a> = (&'r [Statement<'a>], &'r Expr<'a>, &'r Expr<'a>, u32);
+
+fn tail_if<'r, 'a>(body: &'r Expr<'a>) -> Option<TailIf<'r, 'a>> {
+    let Expr::Block { statements, .. } = body else {
+        return None;
+    };
+    let (
+        Statement::Expr(Expr::If {
+            condition,
+            then,
+            otherwise: None,
+            line,
+            ..
+        }),
+        rest,
+    ) = statements.split_last()?
+    else {
+        return None;
+    };
+    Some((rest, condition, then, *line))
+}
+
+/// A loop body that ends with an `if` without `else`, as kotlinc lowers it: the `if`'s false branch jumps to
+/// the loop's `head` itself. Returns whether the then-branch falls through, so that the loop goes back to
+/// `head` after it (the caller writes that `goto`, after the loop's variables end).
+fn loop_tail_if<'a>(
+    code: &mut Code<'a>,
+    facades: &Module<'a>,
+    (rest, condition, then, line): TailIf<'_, 'a>,
+    head: usize,
+) -> Result<bool, String> {
+    let scope = code.open_scope();
+    block_statements(code, facades, rest)?;
+    code.line(line);
+    jump(code, facades, condition, head, false)?;
+    branch(code, facades, then)?;
+    let end = code.here();
+    code.close_scope(scope, end);
+    Ok(!ends_with_return(then))
 }
 
 /// Whether a type has type arguments that a `Signature` writes: a class with type arguments, or an
