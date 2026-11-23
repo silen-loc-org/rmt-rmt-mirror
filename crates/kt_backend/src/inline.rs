@@ -70,6 +70,8 @@ fn expand_with<'a>(
         .ok_or_else(|| format!("{}: not an inline function", callee.name))?;
     // A receiver is evaluated first, into a temporary: a member's `this` reads it, and an extension's receiver
     // is read through its key, as kotlinc has them.
+    // The expansion's slots, the receiver's and the arguments' included, are free again once it ends.
+    let scope = code.open_scope();
     let receiver_slot = match receiver {
         Some(receiver) => {
             let descriptor = expression(code, facades, receiver)?;
@@ -151,7 +153,6 @@ fn expand_with<'a>(
         &mut code.reified,
         callee.type_params.iter().copied().zip(resolved).collect(),
     );
-    let scope = code.open_scope();
     let slot = code.temporary("I");
     let marker_start = code.here();
     code.push_int(0);

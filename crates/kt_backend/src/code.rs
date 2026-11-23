@@ -287,6 +287,27 @@ impl<'a> Code<'a> {
         self.lines.push((label, mapped));
     }
 
+    /// Drops the line entry of `line` that is at the end of the code, so the next instruction gets the line
+    /// instead (a value that is stored first, as kotlinc does).
+    pub fn drop_line_at_end(&mut self, line: u32) {
+        let Some(&(label, entry)) = self.lines.last() else {
+            return;
+        };
+        if entry != line {
+            return;
+        }
+        // The label of the entry is followed by labels only: no instruction is after it.
+        let at_end = self
+            .insns
+            .iter()
+            .rev()
+            .take_while(|insn| matches!(insn, Insn::Label(_)))
+            .any(|insn| matches!(insn, Insn::Label(found) if *found == label));
+        if at_end {
+            self.lines.pop();
+        }
+    }
+
     pub fn line_at(&mut self, label: usize, line: u32) {
         if self.lines.last().is_none_or(|&(_, last)| last != line) {
             self.lines.push((label, line));
@@ -460,6 +481,11 @@ impl<'a> Code<'a> {
     pub fn marker_base(&self) -> String {
         let outer = match self.marker_scope.last() {
             Some(scope) => scope.clone(),
+            None if !self.frames.is_empty() => format!(
+                "{}${}",
+                self.callee_owner.rsplit('/').next().unwrap_or_default(),
+                self.callee
+            ),
             None => format!(
                 "{}${}",
                 self.owner.rsplit('/').next().unwrap_or_default(),
@@ -480,7 +506,9 @@ impl<'a> Code<'a> {
     /// local are numbered together with its lambdas; the others are numbered within their base.
     pub fn next_marker(&mut self) -> (String, u32) {
         let base = self.marker_base();
-        if self.marker_scope.is_empty() && self.marker_local.is_none() {
+        // In an expansion of an inline function, the markers are numbered within its base, with a `$iv` per depth.
+        let ivs = "$iv".repeat(self.frames.len());
+        if self.marker_scope.is_empty() && self.marker_local.is_none() && self.frames.is_empty() {
             self.method_markers += 1;
             return (
                 format!("{base}${}", self.method_markers),
@@ -489,7 +517,7 @@ impl<'a> Code<'a> {
         }
         let count = self.marker_counts.entry(base.clone()).or_insert(0);
         *count += 1;
-        (format!("{base}${count}"), *count)
+        (format!("{base}${count}{ivs}"), *count)
     }
 
     pub fn lambda_child(&self, name: &str) -> Code<'a> {
@@ -4292,13 +4320,23 @@ fn println<'a>(
     } else {
         pushed
     };
+    // A value of a function of the module that is inlined ends with a `nop` (its expansion has a nested one or a
+    // lambda), and kotlinc keeps such a value in a temporary too.
+    let inlined_value = matches!(
+        value,
+        Expr::Call { function, .. }
+            if function.flags.inline && matches!(function.origin, kt_front::symbols::Origin::Source { .. })
+    );
     if is_primitive_int(&pushed)
         || matches!(pushed.as_str(), "J" | "D")
-        || (is_control_flow(value) && width_one(&pushed))
+        || ((is_control_flow(value) || inlined_value) && width_one(&pushed))
     {
         let temporary = code.temporary(&pushed);
+        if inlined_value {
+            code.drop_line_at_end(line);
+        }
         code.store(&pushed, temporary);
-        if is_control_flow(value) {
+        if is_control_flow(value) || inlined_value {
             code.line(line);
         }
         out(code);

@@ -1310,11 +1310,11 @@ fn local_count(code: &CodeNode) -> u32 {
 
 /// The name of a local of an inlined library method in the caller: a name of the method gets `$iv`,
 /// as kotlinc renames the locals it inlines; the markers `$i$...` keep their names.
-fn inlined_name(name: &str) -> String {
+fn inlined_name(name: &str, depth: usize) -> String {
     if name.starts_with("$i$") {
         name.to_owned()
     } else {
-        format!("{name}$iv")
+        format!("{name}{}", "$iv".repeat(depth))
     }
 }
 
@@ -1677,7 +1677,13 @@ pub fn expand<'a>(
             virt_of_line: HashMap::new(),
         }
     } else {
-        line_runs(facades, code.file, call_line, &library)?
+        // The lines of an expansion inside an inline function's expansion are mapped at the outermost call, as the
+        // source map of kotlinc has them (`6#1:12,2`).
+        let source_call = code
+            .frames
+            .first()
+            .map_or(call_line, |frame| frame.call_line);
+        line_runs(facades, code.file, source_call, &library)?
     };
     let labels: Vec<usize> = (0..library.code.label_count)
         .map(|_| code.new_label())
@@ -1811,6 +1817,7 @@ pub fn expand<'a>(
                             labels[local.start],
                             labels[*label],
                             &new_slot,
+                            code.frames.len() + 1,
                         ));
                     }
                 } else {
@@ -1926,7 +1933,9 @@ pub fn expand<'a>(
             && let Some(virt) = virt_of_line.get(&line)
             && last_virt != Some(*virt)
         {
-            code.line(*virt);
+            // A virtual line of the library is not mapped again by an enclosing expansion's line map.
+            let label = code.here();
+            code.line_at(label, *virt);
             last_virt = Some(*virt);
         }
         if std::mem::take(&mut pending_nop) {
@@ -2021,7 +2030,13 @@ pub fn expand<'a>(
     }
     for local in locals {
         if !aliased.contains(&(local.index as u32)) {
-            code.push_closed(inlined_local(local, labels[local.start], end, &new_slot));
+            code.push_closed(inlined_local(
+                local,
+                labels[local.start],
+                end,
+                &new_slot,
+                code.frames.len() + 1,
+            ));
         }
     }
     code.mark(end);
@@ -2095,9 +2110,10 @@ fn inlined_local(
     start: usize,
     end: usize,
     new_slot: &impl Fn(u32) -> u16,
+    depth: usize,
 ) -> LocalVariableNode {
     LocalVariableNode {
-        name: inlined_name(&local.name),
+        name: inlined_name(&local.name, depth),
         descriptor: local.descriptor.clone(),
         signature: local.signature.clone(),
         start,
@@ -2417,6 +2433,13 @@ fn inline_lambda<'a>(
         );
         code.receiver = Some(parameter_slots[0]);
     } else {
+        // A parameter of a lambda inlined in an expansion of an inline function is named with its `$iv`s.
+        for id in &lambda_parameters {
+            if let Some(name) = code.names.get(id).cloned() {
+                code.names
+                    .insert(*id, format!("{name}{}", "$iv".repeat(code.frames.len())));
+            }
+        }
         for (index, id) in lambda_parameters.iter().enumerate() {
             code.declare_at(
                 *id,
