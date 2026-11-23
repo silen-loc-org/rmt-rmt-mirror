@@ -333,6 +333,13 @@ impl<'s, 'a> Inference<'s, 'a> {
 
     /// Whether a variable was fixed without any constraint (to its declared bound): the call's type
     /// then depends on a context the call was checked without.
+    /// Whether a variable has an equality bound (from the expected type of the call), which fixes it.
+    pub fn has_equal_bound(&self, variable: TypeParamId) -> bool {
+        self.variables
+            .get(&variable)
+            .is_some_and(|v| v.fixed.is_none() && !v.equal.is_empty())
+    }
+
     pub fn fell_back(&self) -> bool {
         self.fell_back
     }

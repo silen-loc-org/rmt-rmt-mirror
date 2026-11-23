@@ -2977,7 +2977,17 @@ impl<'s, 'a> Checker<'s, 'a> {
             } else {
                 types.push(Type::unit());
             }
-            self.session.common_supertype(&types)?
+            let inferred = self.session.common_supertype(&types)?;
+            // A lambda whose result is a subtype of its expected result has that result, as kotlinc types it.
+            match &expected_result {
+                Some(expected)
+                    if !matches!(expected, Type::Param { .. } | Type::Error)
+                        && self.session.is_subtype(&inferred, expected)? =>
+                {
+                    expected.clone()
+                }
+                _ => inferred,
+            }
         };
         // A lambda for a functional interface keeps the function type; the call converts it.
         let ty = Type::function(receiver.clone(), parameter_types.clone(), result.clone());

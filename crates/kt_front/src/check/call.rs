@@ -1749,6 +1749,17 @@ impl<'s, 'a> Checker<'s, 'a> {
                     inference.fix(variable)?;
                 }
             }
+            // The result variables with an equality bound from the expected type are fixed before the lambda is
+            // checked, so that its result is that type, as kotlinc has it.
+            if let Some((_, _, result)) = function_type_parts(&target) {
+                let mut variables = Vec::new();
+                inference.variables_in(&result, &mut variables);
+                for variable in variables {
+                    if inference.has_equal_bound(variable) {
+                        inference.fix(variable)?;
+                    }
+                }
+            }
             let target = inference.apply(&function_type.unwrap_or(target));
             let label = label.clone().or_else(|| Some(name.to_owned()));
             let lambda_expr = self.lambda(lambda, Some(&target), label)?;
