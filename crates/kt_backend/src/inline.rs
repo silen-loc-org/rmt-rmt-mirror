@@ -219,6 +219,7 @@ fn expand_with<'a>(
         params: std::mem::replace(&mut code.params, params),
     });
     code.set_names(&body.locals);
+    let value_names: Vec<String> = values.iter().map(|(_, _, _, name)| name.clone()).collect();
     for (id, slot, descriptor, _) in values {
         code.slots.insert(id, (slot, descriptor));
     }
@@ -230,6 +231,16 @@ fn expand_with<'a>(
             .insert(key, (*slot, descriptor.clone()));
     }
     let value = inline_body(code, facades, body)?;
+    // The receiver's and the values' locals are listed after the body's locals, as kotlinc lists them.
+    let mut moved: Vec<String> = value_names;
+    if let (false, Some(_)) = (extension, &receiver_slot) {
+        moved.insert(0, format!("this_{iv}"));
+    }
+    let (after, before): (Vec<_>, Vec<_>) = std::mem::take(&mut code.open)
+        .into_iter()
+        .partition(|local| moved.contains(&local.name));
+    code.open = before;
+    code.open.extend(after);
     if let (true, Some(key)) = (extension, body.receiver_key) {
         code.inline_receivers.remove(&key);
     }
@@ -241,7 +252,11 @@ fn expand_with<'a>(
         .iter()
         .any(|parameter| crate::lambda::is_function_type(&parameter.ty) && !parameter.noinline);
     let nested = code.expansions != expansions;
-    if with_lambda {
+    // A value body ends with its `nop` only when its last expression is a lambda's call: a body that ends with
+    // another operation does not, as kotlinc has it.
+    let unit = matches!(&body.return_type, kt_front::types::Type::Class { id, .. } if id.internal_name() == "kotlin/Unit");
+    let ends_with_lambda = unit || tail_is_lambda_call(&body.body);
+    if with_lambda && ends_with_lambda {
         let end_line = code.map_line(body.end_line);
         code.line_forced(end_line);
         code.op(op::NOP);
@@ -280,7 +295,10 @@ fn inline_body<'a>(
 ) -> Result<String, String> {
     let Expr::Block { statements, .. } = &body.body else {
         code.line(body.body.line());
-        return expression(code, facades, &body.body);
+        code.lambda_tail = tail_is_lambda_call(&body.body);
+        let descriptor = expression(code, facades, &body.body);
+        code.lambda_tail = false;
+        return descriptor;
     };
     let unit = matches!(&body.return_type, kt_front::types::Type::Class { id, .. } if id.internal_name() == "kotlin/Unit");
     if unit {
@@ -306,8 +324,10 @@ fn inline_body<'a>(
     let (value, rest) = value;
     block_statements(code, facades, rest)?;
     code.line(value.line());
-    let descriptor = expression(code, facades, value)?;
-    Ok(descriptor)
+    code.lambda_tail = tail_is_lambda_call(&body.body);
+    let descriptor = expression(code, facades, value);
+    code.lambda_tail = false;
+    descriptor
 }
 
 /// A call of a lambda parameter of the inline function being expanded: the lambda's body in the
@@ -325,10 +345,12 @@ pub fn invoke_lambda<'a>(
         return Err("a lambda that is not a function type is not lowered yet".to_owned());
     }
     let call_virtual = code.map_line(invoke_line);
+    let tail = std::mem::take(&mut code.lambda_tail);
     let marker = format!("$i$a$-{}-{marker_suffix}", code.callee);
     // The arguments are read in the inline function's frame, and stored in the lambda's parameters' slots
     // before the lambda's marker, as kotlinc stores them.
     let mut stored_arguments: Vec<(LocalId, String, u16, usize)> = Vec::new();
+    let scope = code.open_scope();
     if lambda.receiver.is_none() {
         for (argument, id) in args.iter().zip(&lambda.parameters) {
             let Argument::Value(value) = argument else {
@@ -344,8 +366,37 @@ pub fn invoke_lambda<'a>(
         }
     }
     code.swap_with_caller();
-    let scope = code.open_scope();
+    // The values under the lambda's call are spilled, the top first, while its body runs. A top-level lambda's
+    // spill slots are numbered after the method's markers (`Code::finish`).
+    let top_level = code.marker_scope.is_empty();
+    let below = code.operands.clone();
+    let mut spills: Vec<(u16, String)> = Vec::new();
+    let mut offset = 0u16;
+    for descriptor in below.iter().rev() {
+        let slot = if top_level {
+            offset
+        } else {
+            code.temporary(descriptor)
+        };
+        offset += if matches!(descriptor.as_str(), "J" | "D") {
+            2
+        } else {
+            1
+        };
+        spills.push((slot, descriptor.clone()));
+    }
+    for (slot, descriptor) in &spills {
+        if top_level {
+            let index = code.insn_count();
+            code.store(descriptor, 0);
+            code.spill_sites.push((index, *slot));
+        } else {
+            code.store(descriptor, *slot);
+        }
+    }
+    let parameter_start = code.here();
     let slot = code.temporary("I");
+    code.note_marker(slot);
     code.push_int(0);
     code.store("I", slot);
     let start = code.here();
@@ -364,8 +415,8 @@ pub fn invoke_lambda<'a>(
         code.store(&descriptor, slot);
         code.inline_receivers.insert(lambda.key, (slot, descriptor));
     }
-    for (id, descriptor, slot, start) in &stored_arguments {
-        code.declare_at(*id, descriptor, *slot, *start);
+    for (id, descriptor, slot, _) in &stored_arguments {
+        code.declare_at(*id, descriptor, *slot, parameter_start);
     }
     let outer_local = code.marker_local.take();
     code.marker_scope.push(marker_suffix.clone());
@@ -389,6 +440,52 @@ pub fn invoke_lambda<'a>(
     if value != "V" {
         let middle = code.here();
         code.close_scope(scope, middle);
+        // The call's line is written after the spilled values are reloaded, as kotlinc has it.
+        if spills.is_empty() && !tail {
+            code.line_forced(call_virtual);
+        }
+        if !spills.is_empty() {
+            let width = offset;
+            let result_slot = if top_level {
+                let index = code.insn_count();
+                code.store(&value, 0);
+                code.spill_sites.push((index, width));
+                width
+            } else {
+                let end = spills
+                    .iter()
+                    .map(|(slot, descriptor)| {
+                        slot + if matches!(descriptor.as_str(), "J" | "D") {
+                            2
+                        } else {
+                            1
+                        }
+                    })
+                    .max()
+                    .unwrap_or(0);
+                code.store(&value, end);
+                end
+            };
+            for (slot, descriptor) in spills.iter().rev() {
+                if top_level {
+                    let index = code.insn_count();
+                    code.load(descriptor, 0);
+                    code.spill_sites.push((index, *slot));
+                } else {
+                    code.load(descriptor, *slot);
+                }
+            }
+            if top_level {
+                let index = code.insn_count();
+                code.load(&value, 0);
+                code.spill_sites.push((index, result_slot));
+            } else {
+                code.load(&value, result_slot);
+            }
+            if !tail {
+                code.line_forced(call_virtual);
+            }
+        }
         code.swap_with_caller();
         return Ok(value);
     }
@@ -400,6 +497,22 @@ pub fn invoke_lambda<'a>(
     code.op(op::NOP);
     code.swap_with_caller();
     Ok(value)
+}
+
+/// Whether the last expression of an inline body is a call of a lambda parameter.
+fn tail_is_lambda_call(body: &Expr<'_>) -> bool {
+    let tail = match body {
+        Expr::Block { statements, .. } => match statements.last() {
+            Some(Statement::Expr(Expr::Return {
+                value: Some(value), ..
+            })) => value.as_ref(),
+            Some(Statement::Expr(value)) => value,
+            _ => return false,
+        },
+        other => other,
+    };
+    matches!(tail, Expr::Call { function, dispatch: Some(dispatch), .. }
+        if function.name == "invoke" && matches!(dispatch.as_ref(), Expr::GetLocal { .. }))
 }
 
 /// The value of a lambda's body, which stays on the stack: its last expression, after its statements.

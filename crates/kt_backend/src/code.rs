@@ -146,6 +146,11 @@ pub struct Code<'a> {
     /// The loads and stores of the values under a top-level inline lambda, by their place in the code and
     /// their offset from the first spill slot, which the method sets once all its markers are known.
     pub spill_sites: Vec<(usize, u16)>,
+    /// The descriptors of the values that an enclosing operation has pushed and not yet consumed, bottom
+    /// first: an inline lambda call under them spills them while its body runs, as kotlinc does.
+    pub(crate) operands: Vec<String>,
+    /// Whether the next lambda call is the last expression of an inline body, which its value ends with.
+    pub(crate) lambda_tail: bool,
     /// Whether the last library expansion was of an `@InlineOnly` function, whose value ends with a `nop`
     /// that a `return` of the value drops.
     pub expansion_inline_only: bool,
@@ -157,7 +162,7 @@ pub struct Code<'a> {
     /// Variables whose scope has ended, in the order their scopes ended (the table's order).
     closed: Vec<LocalVariableNode>,
     /// Variables whose scope is open, in declaration order.
-    open: Vec<LocalVariableNode>,
+    pub(crate) open: Vec<LocalVariableNode>,
     /// The parameters, which the table lists last.
     parameters: Vec<LocalVariableNode>,
     /// The continue and break labels of each loop, by its key.
@@ -2400,7 +2405,13 @@ fn int_operation<'a>(
     let [Argument::Value(argument)] = args else {
         return Err("an Int operator takes one argument".to_owned());
     };
-    if expression(code, facades, receiver)? != "I" || expression(code, facades, argument)? != "I" {
+    if expression(code, facades, receiver)? != "I" {
+        return Err("an Int operator over other types is not lowered yet".to_owned());
+    }
+    code.operands.push("I".to_owned());
+    let right = expression(code, facades, argument);
+    code.operands.pop();
+    if right? != "I" {
         return Err("an Int operator over other types is not lowered yet".to_owned());
     }
     code.op(opcode);
@@ -5999,6 +6010,16 @@ fn statement_after<'a>(
                 }
                 _ => pushed,
             };
+            // A local of an inline function's body is named with its `$iv` per depth, as kotlinc names it.
+            if !code.frames.is_empty() && code.marker_scope.is_empty() {
+                let ivs = "$iv".repeat(code.frames.len());
+                if let Some(name) = code.names.get_mut(id)
+                    && name != "_"
+                    && !name.starts_with('<')
+                {
+                    name.push_str(&ivs);
+                }
+            }
             match reserved {
                 Some(slot) => {
                     code.store(&descriptor, slot);

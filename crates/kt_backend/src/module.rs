@@ -34,6 +34,9 @@ pub struct InlineBody<'a> {
     /// The first line of the body (its first statement) and its closing line.
     pub first_line: u32,
     pub end_line: u32,
+    /// The last line of the body that the source map counts: a value's body ends with its last statement, a
+    /// `Unit` body with its closing line.
+    pub count_end: u32,
     /// The key of the extension receiver of the function, which its body's `this` refers to.
     pub receiver_key: Option<u32>,
 }
@@ -680,7 +683,7 @@ impl<'a> Module<'a> {
 
     /// Records an expansion of `body` at `call_line` in `file`, and returns its first virtual line.
     pub fn expand(&self, file: usize, body: &InlineBody<'a>, call_line: u32, source: u32) -> u32 {
-        let count = body.end_line - body.first_line + 1;
+        let count = body.count_end - body.first_line + 1;
         let mut files = self.files.borrow_mut();
         let lines = &mut files[file];
         let virt = lines.next;
@@ -889,7 +892,7 @@ fn inline_body<'a>(function: &CheckedFunction<'a>) -> Option<InlineBody<'a>> {
         return None;
     }
     let body = function.body.body.as_ref()?;
-    let (first_line, end_line) = match body {
+    let (first_line, end_line, count_end) = match body {
         Expr::Block {
             statements,
             end_line,
@@ -905,10 +908,15 @@ fn inline_body<'a>(function: &CheckedFunction<'a>) -> Option<InlineBody<'a>> {
                     _ => None,
                 })
                 .unwrap_or(*end_line);
-            (first_line, *end_line)
+            let value = !matches!(&function.symbol.return_type, Type::Class { id, .. } if id.internal_name() == "kotlin/Unit");
+            let count_end = match statements.last() {
+                Some(Statement::Expr(expr)) if value => expr.line(),
+                _ => *end_line,
+            };
+            (first_line, *end_line, count_end)
         }
         // An expression body (`fun f() = ...`) is its one line.
-        other => (other.line(), other.line()),
+        other => (other.line(), other.line(), other.line()),
     };
     Some(InlineBody {
         receiver_key: function.body.receiver_key,
@@ -919,6 +927,7 @@ fn inline_body<'a>(function: &CheckedFunction<'a>) -> Option<InlineBody<'a>> {
         return_type: function.symbol.return_type.clone(),
         first_line,
         end_line,
+        count_end,
     })
 }
 
