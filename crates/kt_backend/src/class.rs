@@ -1625,6 +1625,9 @@ fn interface_class<'a>(
         &[],
     );
     let mut inner_classes = Vec::new();
+    if symbol.id.relative.contains('.') {
+        inner_classes.push(inner_class_entry(&symbol.id));
+    }
     if let Some(companion) = &symbol.companion {
         inner_classes.push(inner_class_entry(companion));
     }

@@ -147,7 +147,8 @@ pub fn compile<'a>(
                 bytes: Vec::new(),
             });
             pending.push((outputs.len() - 1, class));
-            if let Some(impls) = class::default_impls(checked, &source_file, &shared)? {
+            if let Some(mut impls) = class::default_impls(checked, &source_file, &shared)? {
+                referenced_nested(&mut impls, &nested, &shared.synthetic_entries(), Scan::Rest);
                 outputs.push(Output {
                     path: format!("{}.class", impls.name),
                     bytes: impls.to_bytes(),
@@ -350,6 +351,8 @@ fn referenced_nested(
         Scan::Initializer => method.name == "<clinit>",
         _ => true,
     }) {
+        // A nested class in a method's descriptor is listed too (`DefaultImpls.getStopMode` returns `StopMode`).
+        owners.extend(descriptor_classes(&method.descriptor));
         let Some(code) = &method.code else {
             continue;
         };
@@ -417,6 +420,42 @@ fn referenced_nested(
         {
             class.inner_classes.push(entry.clone());
         }
+    }
+}
+
+/// A synthetic class lists the nested class that encloses it (its `EnclosingMethod` class) before itself,
+/// with that class's own outer classes, as kotlinc does (`ClientFilters$Cookies$invoke$1` lists `Cookies`).
+fn enclosing_classes_first(
+    class: &mut kt_asm::tree::ClassNode,
+    nested: &[kt_asm::tree::InnerClassNode],
+) {
+    let Some((owner, _)) = class.outer.clone() else {
+        return;
+    };
+    let mut chain = Vec::new();
+    let mut name = owner.as_str();
+    loop {
+        if let Some(entry) = nested.iter().find(|entry| entry.name == name) {
+            chain.push(entry.clone());
+        }
+        match name.rfind('$') {
+            Some(index) => name = &name[..index],
+            None => break,
+        }
+    }
+    if chain.is_empty() {
+        return;
+    }
+    class
+        .inner_classes
+        .retain(|entry| !chain.iter().any(|outer| outer.name == entry.name));
+    let at = class
+        .inner_classes
+        .iter()
+        .position(|entry| entry.name == class.name)
+        .unwrap_or(0);
+    for (offset, entry) in chain.into_iter().rev().enumerate() {
+        class.inner_classes.insert(at + offset, entry);
     }
 }
 
@@ -518,6 +557,7 @@ fn push_synthetic(
             .source_file
             .get_or_insert_with(|| source_file.to_owned());
         referenced_nested(&mut class, nested, &shared.synthetic_entries(), Scan::All);
+        enclosing_classes_first(&mut class, nested);
         outputs.push(Output {
             path: format!("{}.class", class.name),
             bytes: class.to_bytes(),
