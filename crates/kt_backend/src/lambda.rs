@@ -45,6 +45,12 @@ fn invoke_implementor<'a>(
         ));
     }
     let interface = format!("kotlin/jvm/functions/Function{}", args.len());
+    // A property read is cast to the interface it is called through, as kotlinc casts it.
+    if matches!(receiver, Expr::GetProperty { .. })
+        && receiver_descriptor != format!("L{interface};")
+    {
+        code.insn(Insn::Type(op::CHECKCAST, interface.clone()));
+    }
     for argument in args {
         let Argument::Value(value) = argument else {
             return Err(format!(
@@ -648,7 +654,18 @@ pub fn invoke<'a>(
         ));
     }
     let interface = function_interface(&receiver_type)?;
-    let receiver_descriptor = expression(code, facades, receiver)?;
+    let mut receiver_descriptor = expression(code, facades, receiver)?;
+    // A property of a function type is cast to its interface before it is invoked, as kotlinc casts it.
+    if matches!(receiver, Expr::GetProperty { .. })
+        && receiver_descriptor.starts_with('L')
+        && receiver_descriptor != interface
+    {
+        code.insn(Insn::Type(
+            op::CHECKCAST,
+            interface[1..interface.len() - 1].to_owned(),
+        ));
+        receiver_descriptor = interface.clone();
+    }
     if receiver_descriptor != interface {
         return Err("a function value of another representation is not lowered yet".to_owned());
     }

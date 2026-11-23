@@ -899,6 +899,12 @@ pub fn object_singleton(internal: &str) -> Option<(String, String)> {
     OBJECT_CLASSES.with(|table| table.borrow().get(internal).cloned())
 }
 
+/// Whether a class is an `object` (its own singleton), as opposed to a companion (a field of its outer class).
+pub fn is_object_class(internal: &str) -> bool {
+    object_singleton(internal)
+        .is_some_and(|(owner, field)| owner == internal && field == "INSTANCE")
+}
+
 /// Sets the value classes of the module: each with the descriptor of its underlying value.
 pub fn set_value_classes(classes: HashMap<String, String>) {
     VALUE_CLASSES.with(|table| *table.borrow_mut() = classes);
@@ -1004,6 +1010,10 @@ pub fn descriptor(ty: &Type) -> Result<String, String> {
             ..
         } if value_class_underlying(id).is_some() => {
             Ok(value_class_underlying(id).unwrap_or_default())
+        }
+        // A function type of reflection (`KFunction1<CT, String>`) is `KFunction` in the class file, as kotlinc writes it.
+        Type::Class { id, .. } if is_reflect_function(id) => {
+            Ok("Lkotlin/reflect/KFunction;".to_owned())
         }
         Type::Class { id, nullable, .. } => Ok(match id.internal_name().as_str() {
             "kotlin/ByteArray" => "[B".to_owned(),
@@ -3188,10 +3198,24 @@ fn get_property<'a>(
         && !through_value
         && symbol.visibility == kt_front::symbols::Visibility::Private
         && code.this_class.as_deref() != Some(owner.as_str());
-    if inside {
+    if inside && is_object_class(&owner) {
+        code.insn(Insn::Field(
+            op::GETSTATIC,
+            owner,
+            symbol.name.clone(),
+            descriptor.clone(),
+        ));
+    } else if inside {
         load_this(code, class)?;
         code.insn(Insn::Field(
             op::GETFIELD,
+            owner,
+            symbol.name.clone(),
+            descriptor.clone(),
+        ));
+    } else if through_value && is_object_class(&owner) {
+        code.insn(Insn::Field(
+            op::GETSTATIC,
             owner,
             symbol.name.clone(),
             descriptor.clone(),
@@ -6585,6 +6609,15 @@ fn loop_tail_if<'a>(
     Ok(!ends_with_return(then))
 }
 
+/// Whether a class is a function type of reflection, `KFunction` with its arity (`KFunction1`).
+pub fn is_reflect_function(id: &kt_front::names::ClassId) -> bool {
+    id.package == "kotlin.reflect"
+        && id
+            .relative
+            .strip_prefix("KFunction")
+            .is_some_and(|arity| !arity.is_empty() && arity.bytes().all(|b| b.is_ascii_digit()))
+}
+
 /// Whether a type has type arguments that a `Signature` writes: a class with type arguments, or an
 /// array whose element does (an array of a plain class has none).
 pub fn has_type_arguments(ty: &Type) -> bool {
@@ -6681,6 +6714,14 @@ fn generic_text(
         return Ok(format!("T{name};"));
     }
     match ty {
+        // A function type of reflection is `KFunction` of its result, as kotlinc writes it.
+        Type::Class { id, args, .. } if is_reflect_function(id) && !args.is_empty() => {
+            let result = match args.last() {
+                Some(TypeArg::Type(_, result)) => generic_argument(result, module, scope)?,
+                _ => "*".to_owned(),
+            };
+            Ok(format!("Lkotlin/reflect/KFunction<{result}>;"))
+        }
         Type::Class { id, args, .. } if id.internal_name() == "kotlin/Array" => {
             match args.first() {
                 Some(TypeArg::Type(Variance::In, _)) => Ok(format!("[{OBJECT_DESCRIPTOR}")),

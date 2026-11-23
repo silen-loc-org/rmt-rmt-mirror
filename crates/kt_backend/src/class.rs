@@ -253,12 +253,14 @@ pub fn class<'a>(
                     invisible,
                 ),
             };
+            // An object's backing fields are static, set by its `<clinit>`, as kotlinc has them.
+            let statics = if object { op::ACC_STATIC } else { 0 };
             fields.push(FieldNode {
                 // A `var`'s field is not final.
                 access: if property.is_var {
-                    op::ACC_PRIVATE
+                    op::ACC_PRIVATE | statics
                 } else {
-                    op::ACC_PRIVATE | op::ACC_FINAL
+                    op::ACC_PRIVATE | op::ACC_FINAL | statics
                 },
                 name: field_name,
                 descriptor: field_descriptor,
@@ -360,6 +362,11 @@ pub fn class<'a>(
         .filter(|property| property.constructor_parameter.is_some())
         .cloned()
         .collect();
+    let constructor_initializers: &[kt_front::check::CheckedProperty<'_>] = if object {
+        &[]
+    } else {
+        &checked.property_initializers
+    };
     let (mut constructor, constructor_lambdas) = constructor_method(
         &name,
         checked.line,
@@ -368,7 +375,7 @@ pub fn class<'a>(
         constructor_properties.as_slice(),
         checked.super_call.as_ref(),
         &checked.super_locals,
-        &checked.property_initializers,
+        constructor_initializers,
         facades,
         private_constructor,
     )?;
@@ -535,7 +542,10 @@ pub fn class<'a>(
     methods.extend(invoke_bridge);
     override_bridges(checked, &name, &mut methods)?;
     if object {
-        methods.push(object_initializer(&name));
+        let (initializer, lambdas) =
+            object_initializer(&name, facades, &checked.property_initializers)?;
+        methods.extend(lambdas);
+        methods.push(initializer);
     }
     if let Some(companion_checked) = companion {
         methods.extend(jvm_static_bridges(checked, companion_checked)?);
@@ -685,8 +695,13 @@ pub fn class<'a>(
 }
 
 /// `static { INSTANCE = new C(); }`: the static initializer of an `object`, with no line numbers.
-fn object_initializer(class: &str) -> MethodNode {
+fn object_initializer<'a>(
+    class: &str,
+    facades: &Module<'a>,
+    initializers: &[kt_front::check::CheckedProperty<'a>],
+) -> Result<(MethodNode, Vec<MethodNode>), String> {
     let mut code = Code::default();
+    code.owner = class.to_owned();
     let start = code.new_label();
     code.mark(start);
     code.insn(Insn::Type(op::NEW, class.to_owned()));
@@ -704,21 +719,28 @@ fn object_initializer(class: &str) -> MethodNode {
         "INSTANCE".to_owned(),
         format!("L{class};"),
     ));
+    // The properties are initialized after the instance is set, and their references are enclosed by the object.
+    code.reference_scope = Some(class.to_owned());
+    initialize_properties(&mut code, class, facades, initializers, true)?;
     code.op(op::RETURN);
     let end = code.new_label();
     code.mark(end);
-    MethodNode {
-        access: op::ACC_STATIC,
-        name: "<clinit>".to_owned(),
-        descriptor: "()V".to_owned(),
-        signature: None,
-        exceptions: Vec::new(),
-        visible_annotations: Vec::new(),
-        invisible_annotations: Vec::new(),
-        visible_parameter_annotations: Vec::new(),
-        invisible_parameter_annotations: Vec::new(),
-        code: Some(code.finish(end)),
-    }
+    let lambdas = std::mem::take(&mut code.lambdas);
+    Ok((
+        MethodNode {
+            access: op::ACC_STATIC,
+            name: "<clinit>".to_owned(),
+            descriptor: "()V".to_owned(),
+            signature: None,
+            exceptions: Vec::new(),
+            visible_annotations: Vec::new(),
+            invisible_annotations: Vec::new(),
+            visible_parameter_annotations: Vec::new(),
+            invisible_parameter_annotations: Vec::new(),
+            code: Some(code.finish(end)),
+        },
+        lambdas,
+    ))
 }
 
 /// `public Foo(String name) { checkNotNullParameter; super(); this.name = name; }`: the parameters
@@ -851,6 +873,7 @@ fn initialize_properties<'a>(
     class: &str,
     facades: &Module<'a>,
     initializers: &[kt_front::check::CheckedProperty<'a>],
+    statics: bool,
 ) -> Result<(), String> {
     for initialized in initializers {
         code.set_names(&initialized.locals);
@@ -873,7 +896,12 @@ fn initialize_properties<'a>(
                     initialized.symbol.name
                 ));
             }
-            code.insn(Insn::Field(op::PUTFIELD, class.to_owned(), field, lazy));
+            code.insn(Insn::Field(
+                if statics { op::PUTSTATIC } else { op::PUTFIELD },
+                class.to_owned(),
+                field,
+                lazy,
+            ));
             code.free_temporaries(saved);
             continue;
         }
@@ -896,12 +924,20 @@ fn initialize_properties<'a>(
         }
         let descriptor = code::descriptor(&initialized.symbol.ty)?;
         code.line(initialized.line);
-        code.insn(Insn::Var(op::ALOAD, 0));
+        if !statics {
+            code.insn(Insn::Var(op::ALOAD, 0));
+        }
         let saved = code.save_slots();
         let function = std::mem::replace(&mut code.function_name, initialized.symbol.name.clone());
         let pushed = code::expression(code, facades, initializer);
         code.function_name = function;
-        let pushed = pushed?;
+        let mut pushed = pushed?;
+        // A static field takes a value of its declared class (a reference of another type is cast to it).
+        if statics && pushed.starts_with('L') && descriptor.starts_with('L') && pushed != descriptor
+        {
+            code::checkcast_parameter(code, initializer, &pushed, &initialized.symbol.ty)?;
+            pushed = descriptor.clone();
+        }
         if pushed != descriptor && !(pushed.starts_with('L') && descriptor.starts_with('L')) {
             return Err(format!(
                 "{}: the initializer does not have the type of the property",
@@ -909,7 +945,7 @@ fn initialize_properties<'a>(
             ));
         }
         code.insn(Insn::Field(
-            op::PUTFIELD,
+            if statics { op::PUTSTATIC } else { op::PUTFIELD },
             class.to_owned(),
             initialized.symbol.name.clone(),
             descriptor,
@@ -998,7 +1034,7 @@ fn constructor_method<'a>(
             (property.name.clone(), code::descriptor(&property.ty)?),
         );
     }
-    initialize_properties(&mut code, class, facades, initializers)?;
+    initialize_properties(&mut code, class, facades, initializers, false)?;
     code.line(line);
     code.op(op::RETURN);
     let end = code.new_label();
@@ -1114,13 +1150,22 @@ fn getter_method<'a>(
         }
         None => {
             code.line(line);
-            code.insn(Insn::Var(op::ALOAD, 0));
-            code.insn(Insn::Field(
-                op::GETFIELD,
-                class.to_owned(),
-                property.name.clone(),
-                descriptor.to_owned(),
-            ));
+            if code::is_object_class(class) {
+                code.insn(Insn::Field(
+                    op::GETSTATIC,
+                    class.to_owned(),
+                    property.name.clone(),
+                    descriptor.to_owned(),
+                ));
+            } else {
+                code.insn(Insn::Var(op::ALOAD, 0));
+                code.insn(Insn::Field(
+                    op::GETFIELD,
+                    class.to_owned(),
+                    property.name.clone(),
+                    descriptor.to_owned(),
+                ));
+            }
             code.return_value(descriptor);
         }
     }
@@ -2454,7 +2499,7 @@ fn companion_statics<'a>(
             access: op::ACC_PRIVATE | op::ACC_STATIC | op::ACC_FINAL,
             name: property.name.clone(),
             descriptor: descriptor.clone(),
-            signature: None,
+            signature: generic_property_signature(&property.ty, &[])?,
             constant: None::<Constant>,
             visible_annotations: Vec::new(),
             invisible_annotations: invisible.clone(),
@@ -2821,7 +2866,7 @@ fn companion_class<'a>(
         let mut code = value_getter_code(&name, &outer, &property.name, &descriptor, line);
         let end = code.new_label();
         code.mark(end);
-        methods.push(data::method(
+        let mut getter_method = data::method(
             op::ACC_PUBLIC | op::ACC_FINAL,
             &getter,
             format!("(){descriptor}"),
@@ -2832,7 +2877,10 @@ fn companion_class<'a>(
                 .into_iter()
                 .collect(),
             Vec::new(),
-        ));
+        );
+        getter_method.signature = generic_property_signature(&property.ty, &[])?
+            .map(|signature| format!("(){signature}"));
+        methods.push(getter_method);
         property_signatures.push(PropertySignature {
             declared: property
                 .declaration
@@ -3952,7 +4000,7 @@ fn anonymous_constructor<'a>(
             .map(|p| p.descriptor.as_str())
             .collect::<String>()
     );
-    initialize_properties(&mut code, class, facades, initializers)?;
+    initialize_properties(&mut code, class, facades, initializers, false)?;
     code.op(op::RETURN);
     let end = code.new_label();
     code.mark(end);
