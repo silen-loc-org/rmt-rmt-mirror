@@ -1166,6 +1166,19 @@ pub fn default_impls_forwarder<'a>(
 
 /// The `Signature` attribute of a function whose parameters or return type have type arguments,
 /// such as `(Ljava/util/List<Ljava/lang/String;>;)Ljava/util/List<Ljava/lang/String;>;`.
+/// Whether a type has `Nothing` as one of its type arguments, at any depth.
+fn mentions_nothing_argument(ty: &kt_front::types::Type) -> bool {
+    match ty {
+        kt_front::types::Type::Class { args, .. } => args.iter().any(|argument| match argument {
+            kt_front::types::TypeArg::Type(_, argument) => {
+                code::is_nothing(argument) || mentions_nothing_argument(argument)
+            }
+            kt_front::types::TypeArg::Star => false,
+        }),
+        _ => false,
+    }
+}
+
 fn generic_signature<'a>(
     symbol: &FunctionSymbol<'a>,
     names: &[String],
@@ -1184,6 +1197,10 @@ fn generic_signature<'a>(
         && !symbol.receiver.as_ref().is_some_and(generic)
         && !generic(&symbol.return_type)
     {
+        return Ok(None);
+    }
+    // A result with `Nothing` as a type argument (`BD<String, Nothing>`) has no `Signature`, as kotlinc writes it.
+    if names.is_empty() && mentions_nothing_argument(&symbol.return_type) {
         return Ok(None);
     }
     let mut text = String::new();

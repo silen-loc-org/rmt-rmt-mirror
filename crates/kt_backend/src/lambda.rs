@@ -114,7 +114,7 @@ pub(crate) fn function_interface(ty: &Type) -> Result<String, String> {
 pub(crate) fn lambda_return(ty: &Type) -> Result<String, String> {
     match ty {
         Type::Class { id, .. } if id.internal_name() == "kotlin/Unit" => Ok(UNIT.to_owned()),
-        other => code::descriptor(other),
+        other => code::return_descriptor(other),
     }
 }
 
@@ -432,6 +432,10 @@ pub fn lambda<'a>(
     // locals only (a SAM conversion is not lowered as a class yet).
     if code.public_inline && code.frames.is_empty() && class_form {
         return crate::reference::lambda_class(code, facades, lambda, number, ordinal);
+    }
+    // A lambda whose result is `Nothing` is a class too, as kotlinc makes it (its `invoke` returns `Void`).
+    if class_form && code::is_nothing(&ret) {
+        return crate::reference::nothing_lambda_class(code, facades, lambda, number, ordinal);
     }
     let mut captured_descriptors = Vec::new();
     for capture in &lambda.captures {

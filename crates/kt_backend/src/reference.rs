@@ -1385,7 +1385,20 @@ pub fn lambda_class<'a>(
     ordinal: u32,
 ) -> Result<String, String> {
     let name = format!("{}${}${number}", code.owner, code.function_name);
-    build_lambda_class(code, facades, lambda, name, None, ordinal)
+    build_lambda_class(code, facades, lambda, name, None, ordinal, true)
+}
+
+/// The class of a lambda whose result is `Nothing`, which kotlinc makes a class rather than an `invokedynamic`
+/// method: it is not public, and its interface is raw (no generic signature).
+pub fn nothing_lambda_class<'a>(
+    code: &mut Code<'a>,
+    facades: &Module<'a>,
+    lambda: &Lambda<'a>,
+    number: u32,
+    ordinal: u32,
+) -> Result<String, String> {
+    let name = format!("{}${}${number}", code.owner, code.function_name);
+    build_lambda_class(code, facades, lambda, name, None, ordinal, false)
 }
 
 /// The copy, in a call of a public inline function, of the class of a reified lambda of its owner (`Main$main$$inlined$ci$1`):
@@ -1406,6 +1419,7 @@ fn lambda_copy<'a>(
         name,
         Some((owner_class.to_owned(), (root_owner, root, root_descriptor))),
         ordinal,
+        true,
     )
 }
 
@@ -1416,6 +1430,7 @@ fn build_lambda_class<'a>(
     name: String,
     copy_of: Option<(String, (String, String, String))>,
     ordinal: u32,
+    public: bool,
 ) -> Result<String, String> {
     // A copy has the caller's types for the reified type parameters of the function in its signatures; its
     // descriptors keep the erasure of the owner's types, as kotlinc's copy does.
@@ -1520,7 +1535,7 @@ fn build_lambda_class<'a>(
     let init_end = init.new_label();
     init.mark(init_end);
     let constructor = method(
-        op::ACC_PUBLIC,
+        if public { op::ACC_PUBLIC } else { 0 },
         "<init>",
         constructor_descriptor.clone(),
         init,
@@ -1584,16 +1599,24 @@ fn build_lambda_class<'a>(
     });
     let class = ClassNode {
         version: JAVA_8_MAJOR_VERSION,
-        access: op::ACC_PUBLIC | op::ACC_FINAL | op::ACC_SUPER,
+        access: if public {
+            op::ACC_PUBLIC | op::ACC_FINAL | op::ACC_SUPER
+        } else {
+            op::ACC_FINAL | op::ACC_SUPER
+        },
         name: name.clone(),
-        signature: Some(format!(
-            "Ljava/lang/Object;{}",
-            code::generic_type_signature(&lambda_ty, &code.type_names)?
-        )),
+        signature: public
+            .then(|| {
+                Ok::<_, String>(format!(
+                    "Ljava/lang/Object;{}",
+                    code::generic_type_signature(&lambda_ty, &code.type_names)?
+                ))
+            })
+            .transpose()?,
         super_name: Some("java/lang/Object".to_owned()),
         interfaces: vec![interface_name],
         source_file: Some(source_file.clone()),
-        source_debug: Some(source.clone()),
+        source_debug: public.then(|| source.clone()),
         outer: Some((
             code.owner.clone(),
             Some((code.function_name.clone(), code.function_descriptor.clone())),
@@ -1604,20 +1627,30 @@ fn build_lambda_class<'a>(
             name: name.clone(),
             outer: None,
             inner: None,
-            access: op::ACC_PUBLIC | op::ACC_STATIC | op::ACC_FINAL,
+            access: if public {
+                op::ACC_PUBLIC | op::ACC_STATIC | op::ACC_FINAL
+            } else {
+                op::ACC_STATIC | op::ACC_FINAL
+            },
         }],
-        visible_annotations: vec![synthetic_metadata(if source_class.is_some() {
+        visible_annotations: vec![synthetic_metadata(if !public {
+            SYNTHETIC_EXTRA_FLAGS
+        } else if source_class.is_some() {
             INLINED_COPY_EXTRA_FLAGS
         } else {
             ENUM_VALUE_OF_EXTRA_FLAGS
         })],
-        invisible_annotations: vec![AnnotationNode {
-            descriptor: "Lkotlin/jvm/internal/SourceDebugExtension;".to_owned(),
-            values: vec![(
-                "value".to_owned(),
-                AnnotationValue::Array(vec![AnnotationValue::String(source)]),
-            )],
-        }],
+        invisible_annotations: if public {
+            vec![AnnotationNode {
+                descriptor: "Lkotlin/jvm/internal/SourceDebugExtension;".to_owned(),
+                values: vec![(
+                    "value".to_owned(),
+                    AnnotationValue::Array(vec![AnnotationValue::String(source)]),
+                )],
+            }]
+        } else {
+            Vec::new()
+        },
         fields: if singleton {
             vec![FieldNode {
                 access: op::ACC_PUBLIC | op::ACC_STATIC | op::ACC_FINAL,

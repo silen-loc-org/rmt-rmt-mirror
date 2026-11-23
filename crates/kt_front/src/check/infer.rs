@@ -155,11 +155,9 @@ impl<'s, 'a> Inference<'s, 'a> {
                     }
                 }
             }
-            if !(is_nothing(&bound) && !bound.is_marked_nullable()) {
-                let entry = self.variables.get_mut(&variable).expect("a variable");
-                if !entry.lower.contains(&bound) {
-                    entry.lower.push(bound);
-                }
+            let entry = self.variables.get_mut(&variable).expect("a variable");
+            if !entry.lower.contains(&bound) {
+                entry.lower.push(bound);
             }
             return Ok(true);
         }

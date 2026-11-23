@@ -6710,6 +6710,8 @@ fn generic_text(
             text.push_str(">;");
             Ok(text)
         }
+        // `Nothing` in a generic position is `Void`, as kotlinc writes it.
+        other if is_nothing(other) => Ok("Ljava/lang/Void;".to_owned()),
         other => descriptor(other),
     }
 }
@@ -6757,6 +6759,8 @@ pub fn supertype_generic(ty: &Type, scope: &[(TypeParamId, String)]) -> Result<S
             text.push_str(">;");
             Ok(text)
         }
+        // `Nothing` in a generic position is `Void`, as kotlinc writes it.
+        other if is_nothing(other) => Ok("Ljava/lang/Void;".to_owned()),
         other => descriptor(other),
     }
 }
