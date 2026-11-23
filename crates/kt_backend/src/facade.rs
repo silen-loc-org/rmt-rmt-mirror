@@ -277,6 +277,7 @@ pub fn class<'a>(
             Ok(kt_metadata::PackagePropertySignature {
                 name: property.symbol.name.clone(),
                 ty: kt_metadata::ValueParameter {
+                    noinline: false,
                     name: String::new(),
                     class_name: code::metadata_class(&property.symbol.ty)?,
                     nullable: code::is_marked_nullable(&property.symbol.ty),
@@ -1689,6 +1690,8 @@ pub fn lower_function<'a>(
         },
     };
     let signature = FunctionSignature {
+        type_parameter_offset: fields.type_params.len() as u32
+            + instance.map_or(0, code::enclosing_type_parameter_count),
         annotations: if symbol.flags.jvm_static && instance.is_some() {
             vec![MetaAnnotation::new("kotlin/jvm/JvmStatic")]
         } else if let Some(deprecation) = &deprecation {
@@ -1702,6 +1705,7 @@ pub fn lower_function<'a>(
             .as_ref()
             .map(|receiver| -> Result<ValueParameter, String> {
                 Ok(ValueParameter {
+                    noinline: false,
                     name: "<this>".to_owned(),
                     class_name: code::metadata_class(receiver)?,
                     nullable: code::is_marked_nullable(receiver),
@@ -1731,6 +1735,7 @@ pub fn lower_function<'a>(
             .enumerate()
             .map(|(index, value)| {
                 Ok(ValueParameter {
+                    noinline: value.noinline,
                     name: value.name.clone(),
                     class_name: match &value.vararg_element {
                         Some(_) => "kotlin/Array".to_owned(),

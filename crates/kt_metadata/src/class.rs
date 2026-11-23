@@ -1,10 +1,9 @@
 use crate::bit_encoding::encode_bytes;
 use crate::package::{
-    DECLARES_DEFAULT_VALUE, DEFAULT_FLAGS, FIELD_FUNCTION_TYPE_PARAMETER, FIELD_TYPE_ARGUMENT,
-    FIELD_TYPE_PARAMETER_ID, FIELD_TYPE_PARAMETER_NAME, FIELD_TYPE_PARAMETER_REIFIED,
-    FIELD_TYPE_PARAMETER_UPPER_BOUND, FunctionSignature, TypeArgRef, TypeSignature, ValueParameter,
-    bound_message, return_type_message, type_argument_message, type_parameter_message,
-    value_type_message,
+    DEFAULT_FLAGS, FIELD_FUNCTION_TYPE_PARAMETER, FIELD_TYPE_ARGUMENT, FIELD_TYPE_PARAMETER_ID,
+    FIELD_TYPE_PARAMETER_NAME, FIELD_TYPE_PARAMETER_REIFIED, FIELD_TYPE_PARAMETER_UPPER_BOUND,
+    FunctionSignature, TypeArgRef, TypeSignature, ValueParameter, bound_message, parameter_flags,
+    return_type_message, type_argument_message, type_parameter_message, value_type_message,
 };
 use crate::proto::Message;
 use crate::string_table::StringTable;
@@ -44,6 +43,8 @@ const FIELD_FUNCTION_RECEIVER_TYPE: u32 = 5;
 const FIELD_FUNCTION_ANNOTATION: u32 = 12;
 const FIELD_FUNCTION_VALUE_PARAMETER: u32 = 6;
 const FIELD_FUNCTION_FLAGS: u32 = 9;
+const FIELD_FUNCTION_VERSION_REQUIREMENT: u32 = 31;
+const FIELD_CLASS_VERSION_TABLE: u32 = 32;
 const FIELD_VALUE_PARAMETER_VARARG_ELEMENT_TYPE: u32 = 4;
 const FIELD_VALUE_PARAMETER_FLAGS: u32 = 1;
 const FIELD_PROPERTY_NAME: u32 = 2;
@@ -237,8 +238,9 @@ fn function_message(strings: &mut StringTable, function: &FunctionSignature) -> 
     );
     // The type parameters follow the return type, each with its name and its bounds, as the file's
     // functions write them.
-    for (id, parameter) in function.type_parameters.iter().enumerate() {
+    for (index, parameter) in function.type_parameters.iter().enumerate() {
         let mut type_parameter = Message::new();
+        let id = function.type_parameter_offset as usize + index;
         type_parameter.int32(FIELD_TYPE_PARAMETER_ID, id as i32);
         type_parameter.int32(
             FIELD_TYPE_PARAMETER_NAME,
@@ -284,6 +286,10 @@ fn function_message(strings: &mut StringTable, function: &FunctionSignature) -> 
     for annotation in &function.annotations {
         let value = crate::package::annotation_message(strings, annotation);
         message.message(FIELD_FUNCTION_ANNOTATION, value);
+    }
+    // An inline function with a function type parameter requires the version 1.1 of the compiler, as kotlinc marks it.
+    if function.version_requirement {
+        message.int32(FIELD_FUNCTION_VERSION_REQUIREMENT, 0);
     }
     message
 }
@@ -409,6 +415,16 @@ pub fn encode_class(
     for message in function_messages {
         class.message(FIELD_CLASS_FUNCTION, message);
     }
+    // The version requirement of an inline function with a function type parameter is in the class's table.
+    if functions
+        .iter()
+        .any(|function| function.version_requirement)
+    {
+        class.message(
+            FIELD_CLASS_VERSION_TABLE,
+            crate::package::version_requirement_table(),
+        );
+    }
     for message in property_messages {
         class.message(FIELD_CLASS_PROPERTY, message);
     }
@@ -463,8 +479,9 @@ pub fn encode_class(
 
 fn value_parameter(strings: &mut StringTable, parameter: &ValueParameter) -> Message {
     let mut value = Message::new();
-    if parameter.declares_default {
-        value.int32(FIELD_VALUE_PARAMETER_FLAGS, DECLARES_DEFAULT_VALUE);
+    let flags = parameter_flags(parameter);
+    if flags != 0 {
+        value.int32(FIELD_VALUE_PARAMETER_FLAGS, flags);
     }
     value.int32(
         FIELD_VALUE_PARAMETER_NAME,

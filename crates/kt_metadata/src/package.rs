@@ -189,6 +189,19 @@ pub const SYNTHESIZED_MEMBER: i32 = 3 << 6;
 pub const RETURN_VALUE_STATUS: i32 = 1 << 16;
 /// The flag of a value parameter that declares a default value.
 pub const DECLARES_DEFAULT_VALUE: i32 = 2;
+/// The `IS_NOINLINE` flag of a value parameter.
+pub const IS_NOINLINE: i32 = 8;
+
+/// The flags of a value parameter: whether it declares a default value, and whether it is `noinline`.
+pub fn parameter_flags(parameter: &ValueParameter) -> i32 {
+    let default = if parameter.declares_default {
+        DECLARES_DEFAULT_VALUE
+    } else {
+        0
+    };
+    let noinline = if parameter.noinline { IS_NOINLINE } else { 0 };
+    default | noinline
+}
 
 /// A type written in the metadata as a bound: a class with its type arguments and nullability, or a
 /// type parameter (then the class is not written).
@@ -232,6 +245,8 @@ pub(crate) fn bound_message(strings: &mut StringTable, bound: &TypeSignature) ->
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FunctionSignature {
     pub name: String,
+    /// The id of the first type parameter: the type parameters of the enclosing class come first.
+    pub type_parameter_offset: u32,
     /// The type parameters, in declaration order, with their upper bounds.
     pub type_parameters: Vec<TypeParameterSignature>,
     pub parameters: Vec<ValueParameter>,
@@ -280,6 +295,8 @@ pub struct ValueParameter {
     pub arguments: Vec<TypeArgRef>,
     /// Whether the parameter declares a default value.
     pub declares_default: bool,
+    /// Whether the parameter is a `noinline` function type (kotlinc's `IS_NOINLINE` flag).
+    pub noinline: bool,
     /// The typealias that the parameter's type is written as, if any.
     pub alias: Option<AliasRef>,
     /// The JVM internal name of the element class of a `vararg` parameter, such as `kotlin/String`.
@@ -304,7 +321,7 @@ pub struct TypeAliasSignature {
 /// The version requirement table that kotlinc writes for inline functions with a function-typed
 /// parameter. Its one entry, version 6425 of kind 1, is what kotlinc 2.4.21 writes; the metadata
 /// does not derive it from the types.
-fn version_requirement_table() -> Message {
+pub(crate) fn version_requirement_table() -> Message {
     let mut requirement = Message::new();
     requirement.int32(FIELD_REQUIREMENT_VERSION, INLINE_VERSION_REQUIREMENT);
     requirement.int32(FIELD_REQUIREMENT_KIND, INLINE_VERSION_KIND);
@@ -625,8 +642,9 @@ fn facade_function_message(strings: &mut StringTable, function: &FunctionSignatu
     let mut parameters = Vec::with_capacity(function.parameters.len());
     for parameter in &function.parameters {
         let mut value = Message::new();
-        if parameter.declares_default {
-            value.int32(FIELD_VALUE_PARAMETER_FLAGS, DECLARES_DEFAULT_VALUE);
+        let flags = parameter_flags(parameter);
+        if flags != 0 {
+            value.int32(FIELD_VALUE_PARAMETER_FLAGS, flags);
         }
         value.int32(
             FIELD_VALUE_PARAMETER_NAME,
@@ -756,6 +774,7 @@ mod tests {
 
     fn unit_function(name: &str) -> FunctionSignature {
         FunctionSignature {
+            type_parameter_offset: 0,
             annotations: Vec::new(),
             declared: 0,
             jvm_name: None,

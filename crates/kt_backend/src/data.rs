@@ -724,6 +724,7 @@ pub fn metadata<'a>(
     functions.push(function_named(
         "equals",
         vec![ValueParameter {
+            noinline: false,
             alias: None,
             vararg_element: None,
             name: "other".to_owned(),
@@ -753,6 +754,7 @@ pub fn metadata<'a>(
 
 fn value_parameter(name: &str, ty: &Type, scope: &TypeScope) -> Result<ValueParameter, String> {
     Ok(ValueParameter {
+        noinline: false,
         alias: None,
         vararg_element: None,
         name: name.to_owned(),
@@ -771,6 +773,7 @@ fn function(
     flags: i32,
 ) -> Result<FunctionSignature, String> {
     Ok(FunctionSignature {
+        type_parameter_offset: 0,
         annotations: Vec::new(),
         declared: u32::MAX,
         jvm_name: None,
@@ -788,6 +791,7 @@ pub(crate) fn function_named(
     flags: i32,
 ) -> FunctionSignature {
     FunctionSignature {
+        type_parameter_offset: 0,
         annotations: Vec::new(),
         declared: u32::MAX,
         jvm_name: None,
@@ -814,6 +818,7 @@ pub fn object_metadata() -> Vec<FunctionSignature> {
         function_named(
             "equals",
             vec![ValueParameter {
+                noinline: false,
                 alias: None,
                 vararg_element: None,
                 name: "other".to_owned(),

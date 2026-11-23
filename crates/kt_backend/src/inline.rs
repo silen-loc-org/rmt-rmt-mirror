@@ -87,7 +87,28 @@ fn expand_with<'a>(
     let mut params = HashMap::new();
     let mut values = Vec::new();
     for (index, (argument, id)) in args.iter().zip(&body.parameters).enumerate() {
+        // A `noinline` lambda is a value of the call, not an inlined body (kotlinc stores its object in a local).
+        let noinline = callee
+            .params
+            .get(index)
+            .is_some_and(|parameter| parameter.noinline);
         match argument {
+            Argument::Value(Expr::Lambda(_)) if noinline => {
+                let parameter = callee
+                    .params
+                    .get(index)
+                    .ok_or_else(|| format!("{}: an argument has no parameter", callee.name))?;
+                let descriptor = code::parameter_descriptor(parameter)?;
+                code::push_argument(code, facades, callee, index, argument)?;
+                let slot = code.temporary(&descriptor);
+                code.store(&descriptor, slot);
+                values.push((
+                    *id,
+                    slot,
+                    descriptor.clone(),
+                    format!("{}{iv}", parameter.name),
+                ));
+            }
             Argument::Value(Expr::Lambda(lambda)) => {
                 // The lambda counter of the function numbers the inlined lambdas too, from one.
                 let (marker, _) = code.next_marker();
@@ -218,7 +239,7 @@ fn expand_with<'a>(
     let with_lambda = callee
         .params
         .iter()
-        .any(|parameter| crate::lambda::is_function_type(&parameter.ty));
+        .any(|parameter| crate::lambda::is_function_type(&parameter.ty) && !parameter.noinline);
     let nested = code.expansions != expansions;
     if with_lambda {
         let end_line = code.map_line(body.end_line);

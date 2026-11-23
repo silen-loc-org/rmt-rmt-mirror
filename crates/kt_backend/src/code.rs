@@ -794,6 +794,11 @@ thread_local! {
 }
 
 thread_local! {
+    /// The number of type parameters of each class of the module, by internal name.
+    static CLASS_TYPE_PARAMS: RefCell<HashMap<String, u32>> = RefCell::new(HashMap::new());
+}
+
+thread_local! {
     /// The module's value classes, by internal name, with the descriptor of their underlying value.
     /// Set by `set_value_classes`; a non-null value of such a class is that descriptor.
     static VALUE_CLASSES: RefCell<HashMap<String, String>> = RefCell::new(HashMap::new());
@@ -814,6 +819,26 @@ pub fn object_singleton(internal: &str) -> Option<(String, String)> {
 /// Sets the value classes of the module: each with the descriptor of its underlying value.
 pub fn set_value_classes(classes: HashMap<String, String>) {
     VALUE_CLASSES.with(|table| *table.borrow_mut() = classes);
+}
+
+/// Sets the number of type parameters of each class of the module.
+pub fn set_class_type_params(counts: HashMap<String, u32>) {
+    CLASS_TYPE_PARAMS.with(|table| *table.borrow_mut() = counts);
+}
+
+/// The type parameters of the classes that enclose a class (`BiDiMapping` for `BiDiMapping$Companion`): they
+/// come before a member's own type parameters in the metadata's numbering.
+pub fn enclosing_type_parameter_count(internal: &str) -> u32 {
+    CLASS_TYPE_PARAMS.with(|table| {
+        let table = table.borrow();
+        let mut count = 0;
+        let mut name = internal;
+        while let Some((outer, _)) = name.rsplit_once('$') {
+            count += table.get(outer).copied().unwrap_or(0);
+            name = outer;
+        }
+        count
+    })
 }
 
 /// The JVM name of a function: its name, with the mangling suffix when a parameter is a value class
@@ -1187,6 +1212,26 @@ fn expression_inner<'a>(
             {
                 return long_operation(code, facades, receiver, args, opcode);
             }
+            // A `toString` of a primitive is `String.valueOf` of it, as kotlinc has it (`n.toString()` of an `Int`).
+            if let (Some(receiver), Owner::Class(class), "toString", []) =
+                (dispatch, &function.owner, function.name.as_str(), args.as_slice())
+                && matches!(
+                    class.internal_name().as_str(),
+                    "kotlin/Int" | "kotlin/Long" | "kotlin/Double" | "kotlin/Float" | "kotlin/Char" | "kotlin/Boolean"
+                )
+                && let Ok(primitive) = descriptor(&receiver.ty())
+                && matches!(primitive.as_str(), "I" | "J" | "D" | "F" | "C" | "Z")
+            {
+                expression(code, facades, receiver)?;
+                code.insn(Insn::Method(
+                    op::INVOKESTATIC,
+                    "java/lang/String".to_owned(),
+                    "valueOf".to_owned(),
+                    format!("({primitive})Ljava/lang/String;"),
+                    false,
+                ));
+                return Ok("Ljava/lang/String;".to_owned());
+            }
             if let (Some(receiver), Owner::Class(class)) = (dispatch, &function.owner)
                 && class.internal_name() == "kotlin/Int"
                 && let Some(opcode) = int_operator(&function.name)
@@ -1225,9 +1270,7 @@ fn expression_inner<'a>(
             // or a class's member is still called; a `noinline` lambda used as a value is not lowered yet.
             let object_receiver = match dispatch.as_deref() {
                 None => true,
-                Some(Expr::Object {
-                    companion_of: None, ..
-                }) => true,
+                Some(Expr::Object { .. }) => true,
                 Some(_) => false,
             };
             if object_receiver && function.flags.inline && facades.inline(function).is_some() {

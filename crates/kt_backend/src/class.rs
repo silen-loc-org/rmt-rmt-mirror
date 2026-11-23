@@ -557,6 +557,7 @@ pub fn class<'a>(
         .iter()
         .map(|parameter| {
             Ok(ValueParameter {
+                noinline: parameter.noinline,
                 name: parameter.name.clone(),
                 class_name: code::metadata_class(&parameter.ty)?,
                 nullable: code::is_marked_nullable(&parameter.ty),
@@ -4001,6 +4002,7 @@ fn secondary_signature<'a>(
                 ),
             };
             Ok(ValueParameter {
+                noinline: parameter.noinline,
                 name: parameter.name.clone(),
                 class_name,
                 nullable: code::is_marked_nullable(&parameter.ty),

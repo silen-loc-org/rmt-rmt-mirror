@@ -179,6 +179,19 @@ impl<'a> Module<'a> {
             })
             .collect();
         crate::code::set_value_classes(value_classes);
+        crate::code::set_class_type_params(
+            check
+                .classes
+                .iter()
+                .flatten()
+                .map(|class| {
+                    (
+                        class.symbol.id.internal_name(),
+                        class.symbol.type_params.len() as u32,
+                    )
+                })
+                .collect(),
+        );
         let singletons = check
             .classes
             .iter()

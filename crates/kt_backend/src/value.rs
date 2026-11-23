@@ -581,6 +581,7 @@ pub fn value_class<'a>(
     }
 
     let parameter = ValueParameter {
+        noinline: false,
         alias: None,
         vararg_element: None,
         name: property.clone(),
@@ -617,6 +618,7 @@ pub fn value_class<'a>(
         mangled_function(
             "equals",
             vec![ValueParameter {
+                noinline: false,
                 alias: None,
                 vararg_element: None,
                 name: "other".to_owned(),
@@ -707,6 +709,7 @@ fn mangled_function(
     jvm_descriptor: String,
 ) -> FunctionSignature {
     FunctionSignature {
+        type_parameter_offset: 0,
         annotations: Vec::new(),
         declared: u32::MAX,
         jvm_descriptor: Some(jvm_descriptor),
