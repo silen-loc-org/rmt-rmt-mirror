@@ -13,7 +13,7 @@ use kt_front::names::ClassId;
 use kt_front::symbols::{FunctionSymbol, Origin, Owner, ValueParam};
 use kt_front::types::{Type, TypeArg, TypeParamId, Variance};
 
-use crate::module::Module;
+use crate::module::{LineRun, Module};
 
 /// The state of the code that an inline function's expansion stands in front of: the caller's
 /// locals and mapping, which come back when the expansion is done.
@@ -33,7 +33,57 @@ pub struct Frame<'a> {
     pub(crate) call_line: u32,
     pub(crate) inline_this: Option<(u16, String)>,
     pub(crate) line_map: Option<(u32, u32)>,
+    pub(crate) body_lines: Option<BodyLines>,
     pub(crate) params: HashMap<LocalId, (String, Rc<Lambda<'a>>)>,
+}
+
+/// The virtual lines of an expansion of a user inline function. Its source lines take virtual lines as
+/// they are lowered, from the file's counter, so that the lines of a nested expansion come between them as
+/// kotlinc numbers them; each run of consecutive lines is one range of the source map.
+pub struct BodyLines {
+    counter: Rc<std::cell::Cell<u32>>,
+    source: u32,
+    pub(crate) call_line: u32,
+    map: HashMap<u32, u32>,
+    runs: Vec<LineRun>,
+}
+
+impl BodyLines {
+    pub fn new(counter: Rc<std::cell::Cell<u32>>, source: u32, call_line: u32) -> Self {
+        BodyLines {
+            counter,
+            source,
+            call_line,
+            map: HashMap::new(),
+            runs: Vec::new(),
+        }
+    }
+
+    /// The virtual line of a source line of the body: the line's own, or the next free one.
+    fn map_line(&mut self, line: u32) -> u32 {
+        if let Some(&virt) = self.map.get(&line) {
+            return virt;
+        }
+        let next = self.counter.get();
+        match self.runs.last_mut() {
+            Some(run) if run.first + run.count == line && run.virt + run.count == next => {
+                run.count += 1;
+            }
+            _ => self.runs.push(LineRun {
+                source: self.source,
+                first: line,
+                count: 1,
+                virt: next,
+            }),
+        }
+        self.counter.set(next + 1);
+        self.map.insert(line, next);
+        next
+    }
+
+    pub(crate) fn into_runs(self) -> Vec<LineRun> {
+        self.runs
+    }
 }
 
 /// The fields of an anonymous object that its members read: the captured locals, by id, with the
@@ -101,6 +151,8 @@ pub struct Code<'a> {
     /// member expanded on a receiver (`$this$enum`).
     pub inline_this: Option<(u16, String)>,
     pub line_map: Option<(u32, u32)>,
+    /// The virtual lines of the user inline function being expanded, when its body is lowered.
+    pub body_lines: Option<BodyLines>,
     /// The lambdas that the parameters of the inline function being expanded stand for.
     pub params: HashMap<LocalId, (String, Rc<Lambda<'a>>)>,
     /// The type arguments of the inline function being expanded, by its type parameter, which a
@@ -263,9 +315,12 @@ impl<'a> Code<'a> {
     }
 
     /// The virtual line of a line of the inline function being expanded; other lines are unchanged.
-    pub fn map_line(&self, line: u32) -> u32 {
-        match self.line_map {
-            Some((first, virt)) => virt + line.saturating_sub(first),
+    pub fn map_line(&mut self, line: u32) -> u32 {
+        if let Some((first, virt)) = self.line_map {
+            return virt + line.saturating_sub(first);
+        }
+        match self.body_lines.as_mut() {
+            Some(body) => body.map_line(line),
             None => line,
         }
     }
@@ -279,6 +334,7 @@ impl<'a> Code<'a> {
         std::mem::swap(&mut self.slots, &mut frame.slots);
         std::mem::swap(&mut self.names, &mut frame.names);
         std::mem::swap(&mut self.line_map, &mut frame.line_map);
+        std::mem::swap(&mut self.body_lines, &mut frame.body_lines);
         std::mem::swap(&mut self.params, &mut frame.params);
     }
 
@@ -323,7 +379,8 @@ impl<'a> Code<'a> {
     /// Removes the line entry of `line` that is at the end of the code, and reports whether it did.
     pub fn take_line_at_end(&mut self, line: u32) -> bool {
         let before = self.lines.len();
-        self.drop_line_at_end(self.map_line(line));
+        let mapped = self.map_line(line);
+        self.drop_line_at_end(mapped);
         self.lines.len() < before
     }
 

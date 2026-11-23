@@ -164,7 +164,7 @@ fn expand_with<'a>(
         .frames
         .first()
         .map_or(call_line, |frame| frame.call_line);
-    let virt = facades.expand(code.file, body, range_call_line, source);
+    let counter = facades.line_counter(code.file);
     // A type argument that is a type parameter of the caller's expansion is the call's own argument.
     let resolved: Vec<Type> = type_args
         .iter()
@@ -224,7 +224,12 @@ fn expand_with<'a>(
                 .filter(|_| !extension)
                 .map(|(slot, descriptor, _)| (*slot, descriptor.clone())),
         ),
-        line_map: code.line_map.replace((body.first_line, virt)),
+        line_map: code.line_map.take(),
+        body_lines: code.body_lines.replace(crate::code::BodyLines::new(
+            counter,
+            source,
+            range_call_line,
+        )),
         params: std::mem::replace(&mut code.params, params),
     });
     code.set_names(&body.locals);
@@ -289,6 +294,9 @@ fn expand_with<'a>(
     code.callee_file = frame.callee_file;
     code.inline_this = frame.inline_this;
     code.line_map = frame.line_map;
+    if let Some(body) = std::mem::replace(&mut code.body_lines, frame.body_lines) {
+        facades.commit_runs(code.file, body.call_line, &body.into_runs());
+    }
     code.params = frame.params;
     code.reified = outer_reified;
     code.reference_ordinal = outer_ordinal;

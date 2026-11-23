@@ -3,14 +3,14 @@
 //! functions (read from their class files), and the virtual lines of the inlined code, which the
 //! source map of a file records.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::ops::Deref;
 use std::rc::Rc;
 
 use kt_front::Classpath;
 use kt_front::check::{CheckedFunction, ModuleCheck};
-use kt_front::fir::{Capture, Expr, Local, LocalId, Statement};
+use kt_front::fir::{Capture, Expr, Local, LocalId};
 use kt_front::names::ClassId;
 use kt_front::symbols::TypeParamData;
 use kt_front::symbols::{ClassKind, FunctionSymbol, Modality};
@@ -31,12 +31,8 @@ pub struct InlineBody<'a> {
     pub parameters: Vec<LocalId>,
     pub body: Expr<'a>,
     pub return_type: Type,
-    /// The first line of the body (its first statement) and its closing line.
-    pub first_line: u32,
+    /// The closing line of the body (of an expression body, its line).
     pub end_line: u32,
-    /// The last line of the body that the source map counts: a value's body ends with its last statement, a
-    /// `Unit` body with its closing line.
-    pub count_end: u32,
     /// The key of the extension receiver of the function, which its body's `this` refers to.
     pub receiver_key: Option<u32>,
     /// The key of the function's return target, which a `return` of the body names.
@@ -68,7 +64,7 @@ pub struct LineRun {
 /// The inlined lines of a file that are set aside while a class body is lowered (`Module::begin_body`).
 pub(crate) struct FileState {
     ranges: Vec<InlineRange>,
-    next: u32,
+    next: Rc<Cell<u32>>,
     sources: Vec<(String, String)>,
 }
 
@@ -78,7 +74,8 @@ pub type InlineLambda = (String, bool);
 struct FileLines {
     name: String,
     lines: u32,
-    next: u32,
+    /// The first virtual line that is free: a user expansion takes its lines as its code is lowered.
+    next: Rc<Cell<u32>>,
     ranges: Vec<InlineRange>,
     sources: Vec<(String, String)>,
 }
@@ -316,7 +313,7 @@ impl<'a> Module<'a> {
                     .map(|(count, name)| FileLines {
                         name: name.clone(),
                         lines: *count,
-                        next: count + 1,
+                        next: Rc::new(Cell::new(count + 1)),
                         ranges: Vec::new(),
                         sources: Vec::new(),
                     })
@@ -453,7 +450,7 @@ impl<'a> Module<'a> {
     pub(crate) fn begin_body(&self, file: usize) -> FileState {
         let mut files = self.files.borrow_mut();
         let lines = &mut files[file];
-        let next = std::mem::replace(&mut lines.next, lines.lines + 1);
+        let next = std::mem::replace(&mut lines.next, Rc::new(Cell::new(lines.lines + 1)));
         FileState {
             ranges: std::mem::take(&mut lines.ranges),
             next,
@@ -683,26 +680,14 @@ impl<'a> Module<'a> {
         self.inline.get(&key(symbol)?)
     }
 
-    /// Records an expansion of `body` at `call_line` in `file`, and returns its first virtual line.
-    pub fn expand(&self, file: usize, body: &InlineBody<'a>, call_line: u32, source: u32) -> u32 {
-        let count = body.count_end - body.first_line + 1;
-        let mut files = self.files.borrow_mut();
-        let lines = &mut files[file];
-        let virt = lines.next;
-        lines.next += count;
-        lines.ranges.push(InlineRange {
-            file: source,
-            first: body.first_line,
-            count,
-            virt,
-            call_line,
-        });
-        virt
+    /// The counter of the virtual lines of a file, which an expansion takes its lines from as its code is lowered.
+    pub fn line_counter(&self, file: usize) -> Rc<Cell<u32>> {
+        Rc::clone(&self.files.borrow()[file].next)
     }
 
     /// The first virtual line that a file's next expansion can use.
     pub fn next_line(&self, file: usize) -> u32 {
-        self.files.borrow()[file].next
+        self.files.borrow()[file].next.get()
     }
 
     /// The source map id of a library source file that the file's inlined code comes from, which is
@@ -738,7 +723,7 @@ impl<'a> Module<'a> {
                 virt: run.virt,
                 call_line,
             });
-            lines.next = lines.next.max(run.virt + run.count);
+            lines.next.set(lines.next.get().max(run.virt + run.count));
         }
     }
 
@@ -894,32 +879,6 @@ fn inline_body<'a>(function: &CheckedFunction<'a>) -> Option<InlineBody<'a>> {
         return None;
     }
     let body = function.body.body.as_ref()?;
-    let (first_line, end_line, count_end) = match body {
-        Expr::Block {
-            statements,
-            end_line,
-            ..
-        } => {
-            let first_line = statements
-                .iter()
-                .find_map(|statement| match statement {
-                    Statement::Expr(expr) => Some(expr.line()),
-                    Statement::Local {
-                        value: Some(value), ..
-                    } => Some(value.line()),
-                    _ => None,
-                })
-                .unwrap_or(*end_line);
-            let value = !matches!(&function.symbol.return_type, Type::Class { id, .. } if id.internal_name() == "kotlin/Unit");
-            let count_end = match statements.last() {
-                Some(Statement::Expr(expr)) if value => expr.line(),
-                _ => *end_line,
-            };
-            (first_line, *end_line, count_end)
-        }
-        // An expression body (`fun f() = ...`) is its one line.
-        other => (other.line(), other.line(), other.line()),
-    };
     Some(InlineBody {
         receiver_key: function.body.receiver_key,
         return_key: function.body.return_key,
@@ -928,9 +887,10 @@ fn inline_body<'a>(function: &CheckedFunction<'a>) -> Option<InlineBody<'a>> {
         parameters: function.body.parameters.clone(),
         body: body.clone(),
         return_type: function.symbol.return_type.clone(),
-        first_line,
-        end_line,
-        count_end,
+        end_line: match body {
+            Expr::Block { end_line, .. } => *end_line,
+            other => other.line(),
+        },
     })
 }
 
