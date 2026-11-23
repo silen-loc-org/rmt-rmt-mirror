@@ -373,13 +373,27 @@ pub fn invoke_lambda<'a>(
     let mut stored_arguments: Vec<(LocalId, String, u16, usize)> = Vec::new();
     let scope = code.open_scope();
     if lambda.receiver.is_none() {
-        for (argument, id) in args.iter().zip(&lambda.parameters) {
+        let (parameter_types, _) = crate::lambda::function_types(&lambda.ty)?;
+        for (index, (argument, id)) in args.iter().zip(&lambda.parameters).enumerate() {
             let Argument::Value(value) = argument else {
                 return Err(
                     "a default or vararg argument of a lambda is not lowered yet".to_owned(),
                 );
             };
-            let descriptor = expression(code, facades, value)?;
+            let mut descriptor = expression(code, facades, value)?;
+            // A generic argument is cast to the lambda's parameter type when it is stored, as kotlinc casts it.
+            if descriptor == "Ljava/lang/Object;"
+                && let Some(wanted) = parameter_types.get(index)
+                && let Ok(wanted) = code::descriptor(wanted)
+                && wanted.starts_with('L')
+                && wanted != "Ljava/lang/Object;"
+            {
+                code.insn(Insn::Type(
+                    op::CHECKCAST,
+                    wanted[1..wanted.len() - 1].to_owned(),
+                ));
+                descriptor = wanted;
+            }
             let slot = code.temporary(&descriptor);
             code.store(&descriptor, slot);
             let start = code.here();

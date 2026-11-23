@@ -4497,7 +4497,10 @@ fn println<'a>(
     );
     if is_primitive_int(&pushed)
         || matches!(pushed.as_str(), "J" | "D")
-        || ((is_control_flow(value) || inlined_value) && width_one(&pushed))
+        || (is_control_flow(value)
+            && width_one(&pushed)
+            && (matches!(value, Expr::When { .. }) || !pushed.starts_with('L')))
+        || (inlined_value && width_one(&pushed))
     {
         let temporary = code.temporary(&pushed);
         if inlined_value {
@@ -5314,6 +5317,7 @@ fn if_value<'a>(
     code.line(then.line());
     let pushed = expression(code, facades, then)?;
     check_branch(&pushed, result)?;
+    cast_generic_branch(code, then, &pushed, result);
     let end = code.new_label();
     if !is_nothing(&then.ty()) {
         code.insn(Insn::Jump(op::GOTO, end));
@@ -5322,8 +5326,24 @@ fn if_value<'a>(
     code.line(otherwise.line());
     let pushed = expression(code, facades, otherwise)?;
     check_branch(&pushed, result)?;
+    cast_generic_branch(code, otherwise, &pushed, result);
     code.mark(end);
     Ok(result.to_owned())
+}
+
+/// A branch of an `if` value that is a call with an erased `Object` result (a generic one, such as `List.get`) is
+/// cast to the `if`'s class at the end of the branch, as kotlinc casts it.
+fn cast_generic_branch(code: &mut Code<'_>, branch: &Expr<'_>, pushed: &str, result: &str) {
+    if matches!(branch, Expr::Call { .. })
+        && pushed == OBJECT_DESCRIPTOR
+        && result.starts_with('L')
+        && result != OBJECT_DESCRIPTOR
+    {
+        code.insn(Insn::Type(
+            op::CHECKCAST,
+            result[1..result.len() - 1].to_owned(),
+        ));
+    }
 }
 
 /// The branches of an `if` or a `when` value have the same type, or both are references.
