@@ -1275,11 +1275,7 @@ fn expression_inner<'a>(
             }
             // A member is expanded on an object (its receiver is stored, as kotlinc does), and a companion's
             // or a class's member is still called; a `noinline` lambda used as a value is not lowered yet.
-            let object_receiver = match dispatch.as_deref() {
-                None => true,
-                Some(Expr::Object { .. }) => true,
-                Some(_) => false,
-            };
+            let object_receiver = true;
             if object_receiver && function.flags.inline && facades.inline(function).is_some() {
                 return crate::inline::expand(
                     code,
@@ -3056,13 +3052,21 @@ fn get_property<'a>(
             || !symbol.declaration.is_some_and(|declaration| {
                 declaration.getter.is_some() && declaration.initializer.is_none()
             }));
+    // A public inline function's body reads its class's properties through their getters, as kotlinc does,
+    // since its code is copied into other classes.
+    let through_getter = code.public_inline
+        && symbol.visibility != kt_front::symbols::Visibility::Private
+        && matches!(receiver, Expr::This { .. })
+        && code.this_class.as_deref() == Some(owner.as_str());
     let inside = has_field
+        && !through_getter
         && matches!(receiver, Expr::This { .. })
         && code.this_class.as_deref() == Some(owner.as_str());
     // A final property of the class read through any other value of the class is read from its field
     // too, as kotlinc does inside the class.
     let through_value = has_field
         && !inside
+        && !through_getter
         && symbol.modality == kt_front::symbols::Modality::Final
         && code.this_class.as_deref() == Some(owner.as_str())
         && matches!(&receiver.ty(), Type::Class { id, .. } if id.internal_name() == owner);
@@ -4418,6 +4422,18 @@ pub fn closing_line_of<'a>(code: &mut Code<'a>, value: &Expr<'a>) {
     | Expr::Try { end_line, .. } = value
     {
         code.line(*end_line);
+    }
+    // A return of an inline call with a lambda's value is on the call's line again, as kotlinc writes it
+    // (an expansion without such a lambda writes it already).
+    if let Expr::Call { function, line, .. } = value
+        && function.flags.inline
+        && function.flags.body_class.is_none()
+        && function
+            .params
+            .iter()
+            .any(|parameter| crate::lambda::is_function_type(&parameter.ty) && !parameter.noinline)
+    {
+        code.line_again(*line);
     }
 }
 

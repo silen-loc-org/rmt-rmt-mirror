@@ -9,7 +9,7 @@ use std::rc::Rc;
 
 use kt_asm::opcodes as op;
 use kt_asm::tree::Insn;
-use kt_front::fir::{Argument, Expr, Lambda, Statement};
+use kt_front::fir::{Argument, Expr, Lambda, LocalId, Statement};
 use kt_front::symbols::FunctionSymbol;
 use kt_front::types::Type;
 
@@ -287,12 +287,23 @@ fn inline_body<'a>(
         block_statements(code, facades, statements)?;
         return Ok("V".to_owned());
     }
-    let Some((Statement::Expr(value), rest)) = statements.split_last() else {
-        return Err(
-            "an inline function that returns a value needs a value as its last statement"
-                .to_owned(),
-        );
+    // A last `return` of the body is its value, as the expansion's value is left on the stack.
+    let value = match statements.split_last() {
+        Some((
+            Statement::Expr(Expr::Return {
+                value: Some(value), ..
+            }),
+            rest,
+        )) => (value.as_ref(), rest),
+        Some((Statement::Expr(value), rest)) => (value, rest),
+        _ => {
+            return Err(
+                "an inline function that returns a value needs a value as its last statement"
+                    .to_owned(),
+            );
+        }
     };
+    let (value, rest) = value;
     block_statements(code, facades, rest)?;
     code.line(value.line());
     let descriptor = expression(code, facades, value)?;
@@ -315,6 +326,23 @@ pub fn invoke_lambda<'a>(
     }
     let call_virtual = code.map_line(invoke_line);
     let marker = format!("$i$a$-{}-{marker_suffix}", code.callee);
+    // The arguments are read in the inline function's frame, and stored in the lambda's parameters' slots
+    // before the lambda's marker, as kotlinc stores them.
+    let mut stored_arguments: Vec<(LocalId, String, u16, usize)> = Vec::new();
+    if lambda.receiver.is_none() {
+        for (argument, id) in args.iter().zip(&lambda.parameters) {
+            let Argument::Value(value) = argument else {
+                return Err(
+                    "a default or vararg argument of a lambda is not lowered yet".to_owned(),
+                );
+            };
+            let descriptor = expression(code, facades, value)?;
+            let slot = code.temporary(&descriptor);
+            code.store(&descriptor, slot);
+            let start = code.here();
+            stored_arguments.push((*id, descriptor, slot, start));
+        }
+    }
     code.swap_with_caller();
     let scope = code.open_scope();
     let slot = code.temporary("I");
@@ -323,8 +351,9 @@ pub fn invoke_lambda<'a>(
     let start = code.here();
     code.name_local(&marker, "I", slot, start);
     // The receiver of a lambda with a receiver is its first argument, bound for the lambda's `this`.
-    let (receiver, args) = if lambda.receiver.is_some() {
-        let (first, rest) = args
+    let receiver = lambda.receiver.is_some();
+    if receiver {
+        let (first, _) = args
             .split_first()
             .ok_or_else(|| "a lambda with a receiver takes its receiver first".to_owned())?;
         let Argument::Value(value) = first else {
@@ -334,26 +363,22 @@ pub fn invoke_lambda<'a>(
         let slot = code.temporary(&descriptor);
         code.store(&descriptor, slot);
         code.inline_receivers.insert(lambda.key, (slot, descriptor));
-        (true, rest)
-    } else {
-        (false, args)
-    };
-    for (argument, id) in args.iter().zip(&lambda.parameters) {
-        let Argument::Value(value) = argument else {
-            return Err("a default or vararg argument of a lambda is not lowered yet".to_owned());
-        };
-        let descriptor = expression(code, facades, value)?;
-        let slot = code.next_slot();
-        code.store(&descriptor, slot);
-        let start = code.here();
-        code.declare(*id, &descriptor, start, false);
+    }
+    for (id, descriptor, slot, start) in &stored_arguments {
+        code.declare_at(*id, descriptor, *slot, *start);
     }
     let outer_local = code.marker_local.take();
     code.marker_scope.push(marker_suffix.clone());
-    let lowered = lower_discarded(code, facades, &lambda.body);
+    let (_, lambda_return) = crate::lambda::function_types(&lambda.ty)?;
+    let unit = matches!(&lambda_return, kt_front::types::Type::Class { id, .. } if id.internal_name() == "kotlin/Unit");
+    let value = if unit {
+        lower_discarded(code, facades, &lambda.body).map(|()| "V".to_owned())
+    } else {
+        lower_value(code, facades, &lambda.body)
+    };
     code.marker_scope.pop();
     code.marker_local = outer_local;
-    lowered?;
+    let value = value?;
     if receiver {
         code.inline_receivers.remove(&lambda.key);
     }
@@ -361,6 +386,12 @@ pub fn invoke_lambda<'a>(
         Expr::Block { end_line, .. } => *end_line,
         _ => lambda.line,
     };
+    if value != "V" {
+        let middle = code.here();
+        code.close_scope(scope, middle);
+        code.swap_with_caller();
+        return Ok(value);
+    }
     code.line_forced(lambda_end);
     code.op(op::NOP);
     let middle = code.here();
@@ -368,7 +399,31 @@ pub fn invoke_lambda<'a>(
     code.line_forced(call_virtual);
     code.op(op::NOP);
     code.swap_with_caller();
-    Ok("V".to_owned())
+    Ok(value)
+}
+
+/// The value of a lambda's body, which stays on the stack: its last expression, after its statements.
+fn lower_value<'a>(
+    code: &mut Code<'a>,
+    facades: &Module<'a>,
+    body: &Expr<'a>,
+) -> Result<String, String> {
+    match body {
+        Expr::Block { statements, .. } => {
+            let Some((Statement::Expr(value), rest)) = statements.split_last() else {
+                return Err(
+                    "a lambda that returns a value needs a value as its last statement".to_owned(),
+                );
+            };
+            block_statements(code, facades, rest)?;
+            code.line(value.line());
+            expression(code, facades, value)
+        }
+        other => {
+            code.line(other.line());
+            expression(code, facades, other)
+        }
+    }
 }
 
 /// The body of a lambda whose value is discarded: its statements, or its expression and its value.
