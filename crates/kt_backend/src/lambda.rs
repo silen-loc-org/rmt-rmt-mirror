@@ -656,9 +656,9 @@ pub fn invoke<'a>(
             ));
         };
         let pushed = expression(code, facades, value)?;
+        // A reference is passed as it is: the function type's invoke takes an `Object`, so a generic result is not
+        // cast to the parameter's type, as kotlinc does not.
         if pushed.starts_with('L') && code::descriptor(parameter)?.starts_with('L') {
-            // A reference is cast to the parameter's type, as a generic result is (`first()`).
-            code::checkcast_parameter(code, value, &pushed, parameter)?;
         } else if pushed != code::descriptor(parameter)? {
             return Err(format!(
                 "{}: an argument of a function value has another type",
