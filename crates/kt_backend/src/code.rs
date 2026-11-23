@@ -732,7 +732,7 @@ fn is_primitive_int(descriptor: &str) -> bool {
     matches!(descriptor, "I" | "Z" | "C" | "B" | "S")
 }
 
-fn load_opcode(descriptor: &str) -> i32 {
+pub fn load_opcode(descriptor: &str) -> i32 {
     match descriptor {
         "J" => op::LLOAD,
         "F" => op::FLOAD,
@@ -1617,7 +1617,8 @@ fn expression_inner<'a>(
             ty,
             line,
         } if matches!(receiver.as_ref(), Expr::Object { .. })
-            && crate::reference::needs_lambda(function) =>
+            && crate::reference::needs_lambda(function)
+            && !is_value_class_type(&function.return_type) =>
         {
             let lambda =
                 crate::library::reference_lambda(function, false, Some(receiver), ty, *line)?;

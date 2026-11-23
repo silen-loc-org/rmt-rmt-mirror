@@ -15,7 +15,6 @@ use kt_front::symbols::{FunctionSymbol, Owner, PropertySymbol};
 use kt_front::types::{Type, TypeArg};
 use kt_metadata::METADATA_VERSION;
 
-use crate::class::function_bridge;
 use crate::code::{self, Code};
 use crate::data::method;
 use crate::facade::JAVA_8_MAJOR_VERSION;
@@ -775,6 +774,15 @@ fn reference_value_of<'a>(
 /// Whether a descriptor is an object or an array, which is what a reference class can pass.
 /// The result of the function type's `invoke` for a member's result: `Unit` for a unit, the wrapper of a
 /// primitive, and the member's own type for a reference.
+/// The type of a function type's parameter or result in its generic signature: a value class is its
+/// class, any other type is its wrapper.
+fn reference_type(ty: &Type) -> Result<String, String> {
+    if let (true, Type::Class { id, .. }) = (code::is_value_class_type(ty), ty) {
+        return Ok(format!("L{};", id.internal_name()));
+    }
+    Ok(boxed(&code::descriptor(ty)?))
+}
+
 fn invoked_result(member_return: &str) -> String {
     match member_return {
         "V" => "Lkotlin/Unit;".to_owned(),
@@ -850,7 +858,24 @@ fn reference_class<'a>(
     } else {
         code::method_name(function)
     };
-    let descriptor = class.member_descriptor;
+    // A member of a value class takes its receiver as the underlying value, in a static `-impl` method.
+    let value_receiver = match &function.owner {
+        Owner::Class(id)
+            if !class.bound
+                && !class.constructor
+                && !class.is_static
+                && class.body.is_none()
+                && function.receiver.is_none() =>
+        {
+            code::value_class_underlying(id)
+        }
+        _ => None,
+    };
+    let descriptor = match &value_receiver {
+        Some(underlying) => format!("({underlying}{}", &class.member_descriptor[1..]),
+        None => class.member_descriptor.to_owned(),
+    };
+    let descriptor = descriptor.as_str();
     let member_return = if class.constructor {
         format!("L{};", class.owner)
     } else {
@@ -864,9 +889,16 @@ fn reference_class<'a>(
     // The parameters of `invoke`: the receiver, then the parameters that the function type passes.
     let mut parameters = if class.bound || class.constructor || class.is_static {
         Vec::new()
+    } else if let Some(underlying) = &value_receiver {
+        vec![(underlying.clone(), false)]
     } else {
         vec![(format!("L{};", class.owner), true)]
     };
+    let unboxed: Vec<Option<String>> = parameters
+        .iter()
+        .enumerate()
+        .map(|(index, _)| (index == 0 && value_receiver.is_some()).then(|| class.owner.to_owned()))
+        .collect();
     let skipped = usize::from(!class.bound && !class.constructor && !class.is_static);
     // A body's parameters are the function type's, the receiver among them.
     if let Some(lambda) = class.body {
@@ -920,7 +952,13 @@ fn reference_class<'a>(
     }
     // The function type's result is an object: a unit member's result is `Unit`, and a primitive's is
     // its wrapper.
-    let invoked_return = invoked_result(&member_return);
+    // A value class result is the underlying value in the mangled `invoke`, and the bridge boxes it.
+    let raw_result = member_return != "V" && code::is_value_class_type(&class.function.return_type);
+    let invoked_return = if raw_result {
+        member_return.clone()
+    } else {
+        invoked_result(&member_return)
+    };
     let invoke_descriptor = invoke_descriptor_of(&parameters, &invoked_return);
     let erased = format!("({}){OBJECT}", OBJECT.repeat(parameters.len()));
 
@@ -929,15 +967,14 @@ fn reference_class<'a>(
         // A generic parameter is written in its generic form (`Ljava/util/List<...>;`), as a supertype.
         arguments.push(match ty {
             Type::Class { args, .. } if !args.is_empty() => code::supertype_generic(ty, &[])?,
-            _ => boxed(&code::descriptor(ty)?),
+            _ => reference_type(ty)?,
         });
     }
-    arguments.push(
-        class
-            .result_signature
-            .clone()
-            .unwrap_or_else(|| invoked_return.clone()),
-    );
+    arguments.push(match &class.result_signature {
+        Some(signature) => signature.clone(),
+        None if raw_result => reference_type(&class.function.return_type)?,
+        None => invoked_return.clone(),
+    });
     let signature = format!(
         "L{};L{}<{}>;",
         class.superclass,
@@ -961,7 +998,7 @@ fn reference_class<'a>(
         init.insn(Insn::Var(op::ALOAD, i32::from(receiver)));
     }
     init.insn(Insn::Ldc(Constant::Class(class.owner.to_owned())));
-    init.insn(Insn::Ldc(Constant::String(jvm_name.clone())));
+    init.insn(Insn::Ldc(Constant::String(function.name.clone())));
     init.insn(Insn::Ldc(Constant::String(format!(
         "{jvm_name}{descriptor}"
     ))));
@@ -1044,8 +1081,8 @@ fn reference_class<'a>(
             invoke.insn(Insn::Type(op::CHECKCAST, class.owner.to_owned()));
             invoke.line(class.line);
         }
-        for slot in &slots {
-            invoke.insn(Insn::Var(op::ALOAD, i32::from(*slot)));
+        for (slot, (parameter, _)) in slots.iter().zip(&parameters) {
+            invoke.insn(Insn::Var(code::load_opcode(parameter), i32::from(*slot)));
         }
         // The omitted parameters are placeholders that the `$default` method ignores, under their bit of
         // the mask.
@@ -1054,7 +1091,7 @@ fn reference_class<'a>(
             code::placeholder(&mut invoke, &code::descriptor(&parameter.ty)?)?;
             mask |= 1 << index;
         }
-        if class.is_static {
+        if class.is_static || value_receiver.is_some() {
             invoke.insn(Insn::Method(
                 op::INVOKESTATIC,
                 class.owner.to_owned(),
@@ -1111,8 +1148,8 @@ fn reference_class<'a>(
                 ));
                 invoked_return.clone()
             }
-            primitive if !is_reference(primitive) => {
-                crate::lambda::box_value(&mut invoke, primitive)
+            primitive if !is_reference(primitive) && !raw_result => {
+                crate::code::box_for(&mut invoke, primitive, &class.function.return_type)
             }
             _ => member_return.clone(),
         };
@@ -1120,9 +1157,15 @@ fn reference_class<'a>(
     }
     let end = invoke.new_label();
     invoke.mark(end);
+    // A function type's `invoke` of a value class result is mangled with its signature, as kotlinc names it.
+    let invoke_name = match crate::mangle::suffix(class.params.iter(), &class.function.return_type)
+    {
+        Some(suffix) => format!("invoke-{suffix}"),
+        None => "invoke".to_owned(),
+    };
     let mut invoke_method = method(
         op::ACC_PUBLIC | op::ACC_FINAL,
-        "invoke",
+        &invoke_name,
         invoke_descriptor.clone(),
         invoke,
         end,
@@ -1140,15 +1183,17 @@ fn reference_class<'a>(
     let bridge = if erased == invoke_descriptor {
         None
     } else {
-        Some(function_bridge(
+        Some(crate::class::function_bridge_named(
             name,
             class.line,
             &erased,
-            &invoke_descriptor,
+            (&invoke_name, &invoke_descriptor),
             &parameters
                 .iter()
                 .map(|(parameter, _)| parameter.clone())
                 .collect::<Vec<_>>(),
+            &unboxed,
+            raw_result.then_some(&class.function.return_type),
         )?)
     };
 

@@ -4188,6 +4188,28 @@ pub(crate) fn function_bridge(
     target: &str,
     parameters: &[String],
 ) -> Result<MethodNode, String> {
+    function_bridge_named(
+        class,
+        line,
+        erased,
+        ("invoke", target),
+        parameters,
+        &[],
+        None,
+    )
+}
+
+/// A bridge of a function type's `invoke` to the `target` method of that name. A primitive result of
+/// the target is boxed as the value class `result` (by its `box-impl`), or as its wrapper.
+pub(crate) fn function_bridge_named(
+    class: &str,
+    line: u32,
+    erased: &str,
+    (target_name, target): (&str, &str),
+    parameters: &[String],
+    unboxed: &[Option<String>],
+    result: Option<&Type>,
+) -> Result<MethodNode, String> {
     let mut code = Code::default();
     let start = code.new_label();
     code.mark(start);
@@ -4198,8 +4220,19 @@ pub(crate) fn function_bridge(
         slots.push(code.anonymous_parameter(&format!("p{}", index + 1), OBJECT_DESCRIPTOR, start));
     }
     code.insn(Insn::Var(op::ALOAD, 0));
-    for (slot, parameter) in slots.iter().zip(parameters) {
+    for (index, (slot, parameter)) in slots.iter().zip(parameters).enumerate() {
         code.insn(Insn::Var(op::ALOAD, i32::from(*slot)));
+        if let Some(Some(value)) = unboxed.get(index) {
+            code.insn(Insn::Type(op::CHECKCAST, value.clone()));
+            code.insn(Insn::Method(
+                op::INVOKEVIRTUAL,
+                value.clone(),
+                "unbox-impl".to_owned(),
+                format!("(){parameter}"),
+                false,
+            ));
+            continue;
+        }
         match parameter
             .strip_prefix('L')
             .and_then(|rest| rest.strip_suffix(';'))
@@ -4220,10 +4253,20 @@ pub(crate) fn function_bridge(
     code.insn(Insn::Method(
         op::INVOKEVIRTUAL,
         class.to_owned(),
-        "invoke".to_owned(),
+        target_name.to_owned(),
         format!("{target_parameters}{return_descriptor}"),
         false,
     ));
+    if !return_descriptor.starts_with('L') && !return_descriptor.starts_with('[') {
+        match result {
+            Some(ty) => {
+                crate::code::box_for(&mut code, return_descriptor, ty);
+            }
+            None => {
+                crate::lambda::box_value(&mut code, return_descriptor);
+            }
+        }
+    }
     code.return_value(OBJECT_DESCRIPTOR);
     let end = code.new_label();
     code.mark(end);
