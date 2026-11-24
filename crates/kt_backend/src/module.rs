@@ -37,6 +37,8 @@ pub struct InlineBody<'a> {
     pub receiver_key: Option<u32>,
     /// The key of the function's return target, which a `return` of the body names.
     pub return_key: Option<u32>,
+    /// The default value of each parameter that has one, which an expansion evaluates for a defaulted argument.
+    pub defaults: Vec<Option<Expr<'a>>>,
 }
 
 /// One expansion of an inline function, for one line run of its code: the lines of the file
@@ -887,6 +889,7 @@ fn inline_body<'a>(function: &CheckedFunction<'a>) -> Option<InlineBody<'a>> {
         parameters: function.body.parameters.clone(),
         body: body.clone(),
         return_type: function.symbol.return_type.clone(),
+        defaults: function.body.defaults.clone(),
         end_line: match body {
             Expr::Block { end_line, .. } => *end_line,
             other => other.line(),

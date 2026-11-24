@@ -205,25 +205,29 @@ pub fn class<'a>(
             }
             continue;
         }
-        fields.push(FieldNode {
-            // A `var`'s field is not final.
-            access: if property.symbol.is_var {
-                op::ACC_PRIVATE | op::ACC_STATIC
-            } else {
-                op::ACC_PRIVATE | op::ACC_STATIC | op::ACC_FINAL
-            },
-            name: property.symbol.name.clone(),
-            descriptor: descriptor.clone(),
-            signature: generic_property_signature(&property.symbol.ty, &[])?,
-            constant: None,
-            visible_annotations: Vec::new(),
-            invisible_annotations: nullability(&property.symbol.ty)
-                .map(annotation)
-                .into_iter()
-                .collect(),
-        });
-        if property.symbol.visibility != Visibility::Private {
-            let mut group = vec![property_getter(facade, property, &descriptor)];
+        // A property written with `get() = expr` and no initializer has no field: its getter computes the value.
+        let computed = property.getter.is_some() && property.initializer.is_none();
+        if !computed {
+            fields.push(FieldNode {
+                // A `var`'s field is not final.
+                access: if property.symbol.is_var {
+                    op::ACC_PRIVATE | op::ACC_STATIC
+                } else {
+                    op::ACC_PRIVATE | op::ACC_STATIC | op::ACC_FINAL
+                },
+                name: property.symbol.name.clone(),
+                descriptor: descriptor.clone(),
+                signature: generic_property_signature(&property.symbol.ty, &[])?,
+                constant: None,
+                visible_annotations: Vec::new(),
+                invisible_annotations: nullability(&property.symbol.ty)
+                    .map(annotation)
+                    .into_iter()
+                    .collect(),
+            });
+        }
+        if property.symbol.visibility != Visibility::Private || computed {
+            let mut group = vec![property_getter(facade, property, &descriptor, facades)?];
             if property.symbol.is_var {
                 group.push(property_setter(facade, property, &descriptor));
             }
@@ -300,6 +304,12 @@ pub fn class<'a>(
                         format!("({descriptor})V"),
                     )
                 }),
+                has_field: !(property.getter.is_some() && property.initializer.is_none()),
+                getter_flags: if property.getter.is_some() && property.initializer.is_none() {
+                    0x40 | (crate::class::visibility_bits(property.symbol.visibility) << 1)
+                } else {
+                    0
+                },
                 getter: (!private).then(|| {
                     (
                         code::getter_name(&property.symbol.name),
@@ -451,23 +461,51 @@ fn property_getter<'a>(
     facade: &str,
     property: &CheckedProperty<'a>,
     descriptor: &str,
-) -> MethodNode {
+    facades: &Module<'a>,
+) -> Result<MethodNode, String> {
     let mut code = Code::default();
+    let name = code::getter_name(&property.symbol.name);
     let start = code.new_label();
     code.mark(start);
-    code.line(property.line);
-    code.insn(Insn::Field(
-        op::GETSTATIC,
-        facade.to_owned(),
-        property.symbol.name.clone(),
-        descriptor.to_owned(),
-    ));
+    match &property.getter {
+        Some(getter) if property.initializer.is_none() => {
+            code.owner = facade.to_owned();
+            code.function_name = name.clone();
+            code.function_descriptor = format!("(){descriptor}");
+            if let Origin::Source { file } = &property.symbol.origin {
+                code.file = *file;
+            }
+            code.set_names(&property.locals);
+            code.initializer_copy = Some(("special".to_owned(), name.clone()));
+            code.line(getter.line());
+            let pushed = code::expression(&mut code, facades, getter)?;
+            if pushed != descriptor && !(pushed.starts_with('L') && descriptor.starts_with('L')) {
+                return Err(format!(
+                    "{}: the getter does not have the type of the property",
+                    property.symbol.name
+                ));
+            }
+        }
+        _ => {
+            code.line(property.line);
+            code.insn(Insn::Field(
+                op::GETSTATIC,
+                facade.to_owned(),
+                property.symbol.name.clone(),
+                descriptor.to_owned(),
+            ));
+        }
+    }
     code.return_value(descriptor);
     let end = code.new_label();
     code.mark(end);
-    MethodNode {
-        access: op::ACC_PUBLIC | op::ACC_STATIC | op::ACC_FINAL,
-        name: code::getter_name(&property.symbol.name),
+    Ok(MethodNode {
+        access: if property.symbol.visibility == Visibility::Private {
+            op::ACC_PRIVATE | op::ACC_STATIC | op::ACC_FINAL
+        } else {
+            op::ACC_PUBLIC | op::ACC_STATIC | op::ACC_FINAL
+        },
+        name,
         descriptor: format!("(){descriptor}"),
         signature: generic_property_signature(&property.symbol.ty, &[])
             .ok()
@@ -482,7 +520,7 @@ fn property_getter<'a>(
         visible_parameter_annotations: Vec::new(),
         invisible_parameter_annotations: Vec::new(),
         code: Some(code.finish(end)),
-    }
+    })
 }
 
 /// The `Signature` of a property's type when the type has type arguments, such as
@@ -570,7 +608,11 @@ fn property_initializer<'a>(
         code.set_names(&property.locals);
         code.lambda_count = 0;
         let function = std::mem::replace(&mut code.function_name, property.symbol.name.clone());
+        let copy = code
+            .initializer_copy
+            .replace(("special".to_owned(), "<clinit>".to_owned()));
         let pushed = code::expression(&mut code, facades, initializer);
+        code.initializer_copy = copy;
         code.function_name = function;
         let pushed = pushed?;
         if pushed != descriptor && !(pushed.starts_with('L') && descriptor.starts_with('L')) {

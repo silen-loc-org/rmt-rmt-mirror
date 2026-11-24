@@ -132,6 +132,35 @@ fn expand_with<'a>(
                     format!("{}{iv}", parameter.name),
                 ));
             }
+            Argument::Default => {
+                // A defaulted parameter's value is evaluated into a temporary of the call, as a value argument is.
+                let default = body
+                    .defaults
+                    .get(index)
+                    .and_then(Option::as_ref)
+                    .ok_or_else(|| format!("{}: a default argument has no value", callee.name))?;
+                let parameter = callee
+                    .params
+                    .get(index)
+                    .ok_or_else(|| format!("{}: an argument has no parameter", callee.name))?;
+                let descriptor = code::parameter_descriptor(parameter)?;
+                let pushed = expression(code, facades, default)?;
+                if pushed != descriptor && !(pushed.starts_with('L') && descriptor.starts_with('L'))
+                {
+                    return Err(format!(
+                        "{}: a default value does not have the type of its parameter",
+                        callee.name
+                    ));
+                }
+                let slot = code.temporary(&descriptor);
+                code.store(&descriptor, slot);
+                values.push((
+                    *id,
+                    slot,
+                    descriptor.clone(),
+                    format!("{}{iv}", parameter.name),
+                ));
+            }
             _ => {
                 return Err(format!(
                     "{}: arguments of an inline function other than lambdas are not lowered yet",
@@ -212,7 +241,13 @@ fn expand_with<'a>(
         slots: std::mem::take(&mut code.slots),
         names: std::mem::take(&mut code.names),
         types: std::mem::take(&mut code.types),
+        // A call with a defaulted argument expands the function's `$default` method, whose copies are named so.
         callee: std::mem::replace(&mut code.callee, body.name.clone()),
+        callee_defaulted: std::mem::replace(
+            &mut code.callee_defaulted,
+            args.iter()
+                .any(|argument| matches!(argument, Argument::Default)),
+        ),
         callee_descriptor: std::mem::replace(&mut code.callee_descriptor, callee_descriptor),
         callee_owner: std::mem::replace(&mut code.callee_owner, callee_owner),
         callee_file: std::mem::replace(&mut code.callee_file, callee_file),
@@ -289,6 +324,7 @@ fn expand_with<'a>(
     code.names = frame.names;
     code.types = frame.types;
     code.callee = frame.callee;
+    code.callee_defaulted = frame.callee_defaulted;
     code.callee_descriptor = frame.callee_descriptor;
     code.callee_owner = frame.callee_owner;
     code.callee_file = frame.callee_file;

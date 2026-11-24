@@ -13,6 +13,7 @@ const FIELD_PACKAGE_PROPERTY: u32 = 4;
 const FIELD_PROPERTY_NAME: u32 = 2;
 const FIELD_PROPERTY_RETURN_TYPE: u32 = 3;
 const FIELD_PROPERTY_FLAGS: u32 = 11;
+const FIELD_PROPERTY_GETTER_FLAGS: u32 = 7;
 const FIELD_PROPERTY_JVM_SIGNATURE: u32 = 100;
 const FIELD_PROPERTY_JVM_FIELD: u32 = 1;
 const FIELD_PROPERTY_JVM_GETTER: u32 = 3;
@@ -440,6 +441,11 @@ pub struct PackagePropertySignature {
     /// The source line of the property's declaration, which orders its strings among the members'.
     pub declared: u32,
     pub getter: Option<(String, String)>,
+    /// Whether the property has a backing field; a property computed by its getter has none, and its JVM
+    /// signature has no field.
+    pub has_field: bool,
+    /// The getter's flags when the getter is written (`get() = ...`), else 0.
+    pub getter_flags: i32,
 }
 
 /// The `Type` message of an alias's expansion: its class and type arguments.
@@ -522,8 +528,14 @@ fn facade_property_message(
     if flags != PROPERTY_DEFAULT_FLAGS {
         message.int32(FIELD_PROPERTY_FLAGS, flags);
     }
+    // A written getter is not the default: its flags are `0x40` and its visibility (`70` for a public one).
+    if property.getter_flags != 0 {
+        message.int32(FIELD_PROPERTY_GETTER_FLAGS, property.getter_flags);
+    }
     let mut jvm = Message::new();
-    jvm.message(FIELD_PROPERTY_JVM_FIELD, Message::new());
+    if property.has_field {
+        jvm.message(FIELD_PROPERTY_JVM_FIELD, Message::new());
+    }
     if let Some((name, descriptor)) = &property.getter {
         jvm.message(
             FIELD_PROPERTY_JVM_GETTER,

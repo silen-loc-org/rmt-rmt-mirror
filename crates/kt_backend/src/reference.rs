@@ -654,8 +654,12 @@ fn reference_value_of<'a>(
     }
     let (root, root_owner, root_descriptor) = code.outermost_callee();
     let (name, method) = if copy {
-        let name = facades.inlined_name(&code.owner, &code.function_name, &root);
-        (name, Some(code.function_name.clone()))
+        let (prefix, enclosing) = code
+            .initializer_copy
+            .clone()
+            .unwrap_or_else(|| (code.function_name.clone(), code.function_name.clone()));
+        let name = facades.inlined_name(&code.owner, &prefix, &copy_root(code, &root));
+        (name, Some(enclosing))
     } else {
         let naming = naming(code);
         let outer = naming.outer.clone();
@@ -1401,6 +1405,16 @@ pub fn nothing_lambda_class<'a>(
     build_lambda_class(code, facades, lambda, name, None, ordinal, false)
 }
 
+/// The name of an inline function in the names of its copies: a call that passes a defaulted argument is
+/// named with `$default` (`special$$inlined$enum$default$1`), as kotlinc names it.
+fn copy_root(code: &Code<'_>, root: &str) -> String {
+    if code.outermost_defaulted() {
+        format!("{root}$default")
+    } else {
+        root.to_owned()
+    }
+}
+
 /// The copy, in a call of a public inline function, of the class of a reified lambda of its owner (`Main$main$$inlined$ci$1`):
 /// the class of the owner's lambda with the caller's type arguments, enclosed by the caller's method.
 fn lambda_copy<'a>(
@@ -1411,7 +1425,11 @@ fn lambda_copy<'a>(
     ordinal: u32,
 ) -> Result<String, String> {
     let (root, root_owner, root_descriptor) = code.outermost_callee();
-    let name = facades.inlined_name(&code.owner, &code.function_name, &root);
+    let prefix = code
+        .initializer_copy
+        .as_ref()
+        .map_or(code.function_name.clone(), |(prefix, _)| prefix.clone());
+    let name = facades.inlined_name(&code.owner, &prefix, &copy_root(code, &root));
     build_lambda_class(
         code,
         facades,

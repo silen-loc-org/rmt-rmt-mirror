@@ -3337,7 +3337,7 @@ fn interface_supertypes(
 /// The `Signature` of a class whose interface supertypes have type arguments: the superclass, then
 /// each interface in its generic form. None when no supertype is generic.
 /// The bits of a visibility in a metadata flag field: internal 0, private 1, protected 2, public 3.
-fn visibility_bits(visibility: Visibility) -> i32 {
+pub fn visibility_bits(visibility: Visibility) -> i32 {
     match visibility {
         Visibility::Internal => 0,
         Visibility::Private => 1,

@@ -27,6 +27,7 @@ pub struct Frame<'a> {
     pub(crate) names: HashMap<LocalId, String>,
     pub(crate) types: HashMap<LocalId, Type>,
     pub(crate) callee: String,
+    pub(crate) callee_defaulted: bool,
     pub(crate) callee_descriptor: String,
     pub(crate) callee_owner: String,
     pub(crate) callee_file: usize,
@@ -138,6 +139,9 @@ pub struct Code<'a> {
     /// its lambdas), which the lambdas of the method are numbered within.
     pub owner: String,
     pub function_name: String,
+    /// The name and the enclosing method of an inlined copy made in a property initializer, which has no
+    /// function name: kotlinc names the copy `special` and encloses it in `<clinit>` or `<init>`.
+    pub initializer_copy: Option<(String, String)>,
     /// The descriptor of the method being lowered, which a callable reference names as its
     /// enclosing method.
     pub function_descriptor: String,
@@ -145,6 +149,8 @@ pub struct Code<'a> {
     /// with the first line of its body and the first virtual line that the body's lines map to.
     pub file: usize,
     pub callee: String,
+    /// Whether the call being expanded passes a defaulted argument (kotlinc names its copies with `$default`).
+    pub callee_defaulted: bool,
     /// The JVM descriptor of the inline function being expanded.
     pub callee_descriptor: String,
     /// The class that declares the inline function being expanded, or the caller's class for a top-level
@@ -280,6 +286,14 @@ pub(crate) const STACKED: LocalId = LocalId::MAX;
 impl<'a> Code<'a> {
     /// The inline function whose expansion the code is in first, with its class and descriptor: kotlinc
     /// inlines the bytecode of that function, so a class that its body refers to is copied under its name.
+    /// Whether the outermost expansion passes a defaulted argument.
+    pub fn outermost_defaulted(&self) -> bool {
+        match self.frames.get(1) {
+            Some(frame) => frame.callee_defaulted,
+            None => self.callee_defaulted,
+        }
+    }
+
     pub fn outermost_callee(&self) -> (String, String, String) {
         match self.frames.get(1) {
             Some(frame) => (
@@ -2797,6 +2811,10 @@ fn package_property<'a>(
     let delegated = symbol
         .declaration
         .is_some_and(|declaration| declaration.delegate.is_some());
+    // A property written with `get() = expr` and no initializer has no field: it is read through its getter.
+    let computed = symbol.declaration.is_some_and(|declaration| {
+        declaration.getter.is_some() && declaration.initializer.is_none()
+    });
     if delegated && symbol.visibility == kt_front::symbols::Visibility::Private {
         // A private delegated property has no getter: its `Lazy` field is read, and its value unwrapped.
         code.insn(Insn::Field(
@@ -2807,7 +2825,7 @@ fn package_property<'a>(
         ));
         let line = symbol.declaration.map_or(0, |declaration| declaration.line);
         crate::class::delegate_value(code, line, &descriptor);
-    } else if file == code.file && !delegated {
+    } else if file == code.file && !delegated && !computed {
         code.insn(Insn::Field(
             op::GETSTATIC,
             facade,
