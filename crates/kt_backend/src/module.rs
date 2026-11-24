@@ -82,9 +82,15 @@ struct FileLines {
     sources: Vec<(String, String)>,
 }
 
-/// A default method of an interface: its name, its descriptor, and its parameters with their
-/// descriptors and whether each is checked for `null` on entry.
-pub type DefaultMethod = (String, String, Vec<(String, String, bool)>);
+/// A default method of an interface: its name, its descriptor, its parameters with their
+/// descriptors and whether each is checked for `null` on entry, and its symbol (for nullability,
+/// generic signatures and `@Throws` in `$DefaultImpls`).
+pub type DefaultMethod<'a> = (
+    String,
+    String,
+    Vec<(String, String, bool)>,
+    Rc<FunctionSymbol<'a>>,
+);
 
 pub struct Module<'a> {
     facades: Vec<String>,
@@ -101,7 +107,7 @@ pub struct Module<'a> {
     /// Whether each library class named as a supertype is an interface, from its class file.
     library_interfaces: RefCell<HashMap<String, bool>>,
     /// The default methods (with a body) of each interface of the module: name and descriptor.
-    interface_defaults: HashMap<String, Vec<DefaultMethod>>,
+    interface_defaults: HashMap<String, Vec<DefaultMethod<'a>>>,
     /// The internal names of the anonymous objects of the module.
     anonymous: std::collections::HashSet<String>,
     /// The synthetic classes of the callable references lowered so far, written with their file.
@@ -248,7 +254,12 @@ impl<'a> Module<'a> {
                     .filter_map(|function| {
                         let descriptor = crate::code::function_descriptor(&function.symbol).ok()?;
                         let parameters = crate::code::parameter_list(&function.symbol).ok()?;
-                        Some((function.symbol.name.clone(), descriptor, parameters))
+                        Some((
+                            crate::code::method_name(&function.symbol),
+                            descriptor,
+                            parameters,
+                            Rc::clone(&function.symbol),
+                        ))
                     })
                     .collect();
                 (class.symbol.id.internal_name(), defaults)
@@ -268,7 +279,7 @@ impl<'a> Module<'a> {
                 inline.insert(key, body);
             }
         }
-        let function_arities = check
+        let mut function_arities: HashMap<String, usize> = check
             .classes
             .iter()
             .flatten()
@@ -286,6 +297,26 @@ impl<'a> Module<'a> {
                     .map(|arity| (class.symbol.id.internal_name(), arity))
             })
             .collect();
+        // Propagate function-type arities transitively through supertypes (e.g. `C : I : Function1`).
+        loop {
+            let mut changed = false;
+            for class in check.classes.iter().flatten() {
+                let name = class.symbol.id.internal_name();
+                if function_arities.contains_key(&name) {
+                    continue;
+                }
+                if let Some(arity) = class.symbol.supertypes.iter().find_map(|ty| match ty {
+                    Type::Class { id, .. } => function_arities.get(&id.internal_name()).copied(),
+                    _ => None,
+                }) {
+                    function_arities.insert(name, arity);
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
         let source_variance = check
             .classes
             .iter()
@@ -444,7 +475,7 @@ impl<'a> Module<'a> {
     }
 
     /// The default methods of an interface of the module: name and descriptor.
-    pub fn interface_defaults(&self, internal: &str) -> Vec<DefaultMethod> {
+    pub fn interface_defaults(&self, internal: &str) -> Vec<DefaultMethod<'a>> {
         self.interface_defaults
             .get(internal)
             .cloned()
@@ -835,10 +866,10 @@ impl Deref for Module<'_> {
 
 /// The default methods of each interface of the module, with those it inherits from its module
 /// superinterfaces (not overridden), in kotlinc's order: its own first, then each superinterface's.
-fn close_interface_defaults(
-    check: &ModuleCheck<'_>,
-    own: HashMap<String, Vec<DefaultMethod>>,
-) -> HashMap<String, Vec<DefaultMethod>> {
+fn close_interface_defaults<'a>(
+    check: &ModuleCheck<'a>,
+    own: HashMap<String, Vec<DefaultMethod<'a>>>,
+) -> HashMap<String, Vec<DefaultMethod<'a>>> {
     let mut supers: HashMap<String, Vec<String>> = HashMap::new();
     for class in check.classes.iter().flatten() {
         if class.symbol.kind != ClassKind::Interface {
@@ -857,7 +888,7 @@ fn close_interface_defaults(
             .collect();
         supers.insert(class.symbol.id.internal_name(), names);
     }
-    let mut closed: HashMap<String, Vec<DefaultMethod>> = HashMap::new();
+    let mut closed: HashMap<String, Vec<DefaultMethod<'a>>> = HashMap::new();
     let mut names: Vec<String> = own.keys().cloned().collect();
     names.sort();
     for name in names {
@@ -866,11 +897,11 @@ fn close_interface_defaults(
     closed
 }
 
-fn close_one(
+fn close_one<'a>(
     name: &str,
-    own: &HashMap<String, Vec<DefaultMethod>>,
+    own: &HashMap<String, Vec<DefaultMethod<'a>>>,
     supers: &HashMap<String, Vec<String>>,
-    closed: &mut HashMap<String, Vec<DefaultMethod>>,
+    closed: &mut HashMap<String, Vec<DefaultMethod<'a>>>,
     visiting: &mut Vec<String>,
 ) {
     if closed.contains_key(name) || visiting.iter().any(|v| v == name) {

@@ -569,6 +569,7 @@ impl<'a> Session<'a> {
                 jvm_overloads: false,
                 is_override: m::function_flags::member_kind(flags) == 1,
                 body_class: None,
+                throws: Vec::new(),
             },
             jvm_name: function.jvm.as_ref().and_then(|s| s.name.clone()),
             jvm_descriptor: function.jvm.as_ref().and_then(|s| s.descriptor.clone()),
@@ -1842,12 +1843,56 @@ impl<'a> Session<'a> {
                 jvm_overloads: has_annotation(modifiers, "JvmOverloads"),
                 is_override: modifiers.has("override"),
                 body_class: None,
+                throws: self.throws_classes(modifiers, &context)?,
             },
             jvm_name: annotation_string_arg(modifiers, "JvmName"),
             jvm_descriptor: None,
             origin,
             declaration: Some(function),
         })
+    }
+
+    /// The exception classes listed in `@Throws(E1::class, ...)` on a function declaration.
+    fn throws_classes(
+        &self,
+        modifiers: &Modifiers,
+        context: &TypeContext,
+    ) -> Result<Vec<ClassId>, String> {
+        let mut classes = Vec::new();
+        for annotation in &modifiers.annotations {
+            if annotation.target.is_some() {
+                continue;
+            }
+            let is_throws = matches!(
+                &annotation.ty,
+                kt_parse::ast::TypeRef::Named { parts, .. }
+                    if parts.last().is_some_and(|part| part.name == "Throws")
+            );
+            if !is_throws {
+                continue;
+            }
+            for argument in &annotation.arguments {
+                if let kt_parse::ast::Expr::ClassLiteral { receiver, .. } = &argument.value
+                    && let Some(parts) = qualified_name_parts(receiver)
+                {
+                    let ty_ref = kt_parse::ast::TypeRef::Named {
+                        parts: parts
+                            .into_iter()
+                            .map(|name| kt_parse::ast::TypePart {
+                                name,
+                                arguments: Vec::new(),
+                            })
+                            .collect(),
+                        nullable: false,
+                        line: annotation.line,
+                    };
+                    if let Type::Class { id, .. } = self.type_of(&ty_ref, context)? {
+                        classes.push(id);
+                    }
+                }
+            }
+        }
+        Ok(classes)
     }
 
     pub fn source_property(
@@ -2113,6 +2158,18 @@ fn modality_of(modality: MModality) -> Modality {
         MModality::Open => Modality::Open,
         MModality::Abstract => Modality::Abstract,
         MModality::Sealed => Modality::Sealed,
+    }
+}
+
+fn qualified_name_parts(expr: &kt_parse::ast::Expr) -> Option<Vec<String>> {
+    match expr {
+        kt_parse::ast::Expr::Name { name, .. } => Some(vec![name.clone()]),
+        kt_parse::ast::Expr::Member { receiver, name, .. } => {
+            let mut parts = qualified_name_parts(receiver)?;
+            parts.push(name.clone());
+            Some(parts)
+        }
+        _ => None,
     }
 }
 

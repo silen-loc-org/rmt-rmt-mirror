@@ -445,18 +445,11 @@ pub fn class<'a>(
     let mut lambdas = constructor_lambdas;
     // A class that implements a function type: its `invoke` overrides the generic `invoke`, so it
     // returns the boxed result, and the generic `invoke` is a bridge to it.
-    let function_arity = symbol
-        .supertypes
-        .iter()
-        .find_map(|ty| match ty {
-            Type::Class { args, .. } if crate::lambda::is_function_type(ty) => Some(args.len() - 1),
-            _ => None,
-        })
-        .or_else(|| {
-            superclass
-                .as_deref()
-                .and_then(|superclass| facades.function_arity(superclass))
-        });
+    let function_arity = symbol.supertypes.iter().find_map(|ty| match ty {
+        Type::Class { args, .. } if crate::lambda::is_function_type(ty) => Some(args.len() - 1),
+        Type::Class { id, .. } => facades.function_arity(&id.internal_name()),
+        _ => None,
+    });
     let mut invoke_descriptor = None;
     let mut invoke_bridge = None;
     for function in &checked.functions {
@@ -465,6 +458,7 @@ pub fn class<'a>(
         });
         let fields = Fields {
             boxed_return: overrides_invoke,
+            protected_override: inherits_protected_visibility(checked, function),
             ..class_fields.clone()
         };
         let (method, produced, signature) =
@@ -597,7 +591,7 @@ pub fn class<'a>(
     let signature = class_signature(&super_name, &symbol.supertypes, facades, &class_scope)?;
     let mut bridged: Vec<(String, String)> = Vec::new();
     for interface in &interfaces {
-        for (method, descriptor, parameters) in facades.interface_defaults(interface) {
+        for (method, descriptor, parameters, _) in facades.interface_defaults(interface) {
             let own = checked.functions.iter().any(|function| {
                 function.symbol.name == method
                     && code::function_descriptor(&function.symbol).ok().as_deref()
@@ -1511,9 +1505,21 @@ fn interface_class<'a>(
             &name, function, facades,
         )?);
     }
+    let function_arity = symbol.supertypes.iter().find_map(|ty| match ty {
+        Type::Class { args, .. } if crate::lambda::is_function_type(ty) => Some(args.len() - 1),
+        Type::Class { id, .. } => facades.function_arity(&id.internal_name()),
+        _ => None,
+    });
     for function in &checked.functions {
+        let overrides_invoke = function_arity.is_some_and(|arity| {
+            function.symbol.name == "invoke" && function.symbol.params.len() == arity
+        });
+        let function_fields = Fields {
+            boxed_return: overrides_invoke,
+            ..class_fields.clone()
+        };
         let (method, produced, signature) =
-            lower_function(function, facades, Some(&name), &class_fields)?;
+            lower_function(function, facades, Some(&name), &function_fields)?;
         methods.push(method);
         lambdas.extend(produced);
         methods.extend(crate::facade::interface_default_method(
@@ -1540,7 +1546,7 @@ fn interface_class<'a>(
     }
     // The defaults an interface inherits from its superinterfaces are bridged in it too, on the line
     // of its last own default (kotlinc's line for them).
-    for (method, descriptor, parameters) in inherited_defaults(checked, facades) {
+    for (method, descriptor, parameters, _) in inherited_defaults(checked, facades) {
         methods.push(default_access_bridge(
             &name,
             &method,
@@ -3000,7 +3006,21 @@ pub fn default_impls<'a>(
         return Ok(None);
     }
     let getters = interface_getters(checked);
-    let functions: Vec<&CheckedFunction<'_>> = getters.iter().chain(&checked.functions).collect();
+    let mut functions: Vec<&CheckedFunction<'_>> =
+        getters.iter().chain(&checked.functions).collect();
+    functions.sort_by_key(|f| {
+        f.symbol
+            .declaration
+            .map(|d| d.line)
+            .or_else(|| {
+                symbol
+                    .properties
+                    .iter()
+                    .find(|p| code::getter_name(&p.name) == f.symbol.name)
+                    .and_then(|p| p.declaration.map(|d| d.line))
+            })
+            .unwrap_or(0)
+    });
     let defaults: Vec<_> = functions
         .iter()
         .filter(|f| f.symbol.modality != Modality::Abstract)
@@ -3065,6 +3085,13 @@ pub fn default_impls<'a>(
             Some(line),
         );
         method.signature = signature;
+        method.exceptions = function
+            .symbol
+            .flags
+            .throws
+            .iter()
+            .map(|id| code::jvm_name(&id.internal_name()))
+            .collect();
         method.invisible_annotations = return_nullability
             .map(crate::facade::annotation)
             .into_iter()
@@ -3074,11 +3101,24 @@ pub fn default_impls<'a>(
             methods.push(method);
         }
     }
-    // The inherited defaults have no line numbers in `$DefaultImpls`.
-    for (method, descriptor, parameters) in &inherited {
-        methods.push(default_impls_method(
-            &interface, method, descriptor, parameters, None,
-        ));
+    // The inherited defaults have no line numbers in `$DefaultImpls`, and carry their own
+    // nullability, generic signature and `@Throws` exceptions.
+    for (method_name, descriptor, parameters, default_symbol) in &inherited {
+        let mut method =
+            default_impls_method(&interface, method_name, descriptor, parameters, None);
+        method.signature =
+            default_impls_signature(default_symbol, &receiver_type, &class_scope, facades)?;
+        method.exceptions = default_symbol
+            .flags
+            .throws
+            .iter()
+            .map(|id| code::jvm_name(&id.internal_name()))
+            .collect();
+        method.invisible_annotations = crate::facade::nullability(&default_symbol.return_type)
+            .map(crate::facade::annotation)
+            .into_iter()
+            .collect();
+        methods.push(method);
     }
     let impls = default_impls_id(&symbol.id);
     Ok(Some(ClassNode {
@@ -3169,21 +3209,23 @@ fn default_impls_signature<'a>(
 
 /// The default methods that an interface inherits from its module superinterfaces and does not
 /// override, in kotlinc's order.
-fn inherited_defaults(
-    checked: &CheckedClass<'_>,
-    facades: &Module<'_>,
-) -> Vec<crate::module::DefaultMethod> {
+fn inherited_defaults<'a>(
+    checked: &CheckedClass<'a>,
+    facades: &Module<'a>,
+) -> Vec<crate::module::DefaultMethod<'a>> {
     let interface = checked.symbol.id.internal_name();
     let mut own: Vec<(String, String)> = Vec::new();
     for function in interface_getters(checked).iter().chain(&checked.functions) {
         if let Ok(descriptor) = code::function_descriptor(&function.symbol) {
-            own.push((function.symbol.name.clone(), descriptor));
+            own.push((code::method_name(&function.symbol), descriptor));
         }
     }
     facades
         .interface_defaults(&interface)
         .into_iter()
-        .filter(|(method, descriptor, _)| !own.iter().any(|(m, d)| m == method && d == descriptor))
+        .filter(|(method, descriptor, _, _)| {
+            !own.iter().any(|(m, d)| m == method && d == descriptor)
+        })
         .collect()
 }
 
@@ -3671,11 +3713,15 @@ fn anonymous_class<'a>(
                 ("this$0".to_owned(), "$receiver".to_owned(), descriptor)
             }
         };
+        let field_signature = match capture {
+            Capture::Local { ty, .. } => generic_property_signature(ty, &[])?,
+            _ => None,
+        };
         field_nodes.push(FieldNode {
             access: op::ACC_FINAL | op::ACC_SYNTHETIC,
             name: field.clone(),
             descriptor: descriptor.clone(),
-            signature: None,
+            signature: field_signature,
             constant: None::<Constant>,
             visible_annotations: Vec::new(),
             invisible_annotations: Vec::new(),
@@ -3748,18 +3794,66 @@ fn anonymous_class<'a>(
     let mut methods = vec![constructor];
     let mut signatures = Vec::new();
     let mut lambdas = constructor_lambdas;
+    // An anonymous object that implements a function type (directly or through a superinterface):
+    // its `invoke` overrides the generic `invoke`, so it returns the boxed result and gets a bridge.
+    let function_arity = symbol.supertypes.iter().find_map(|ty| match ty {
+        Type::Class { args, .. } if crate::lambda::is_function_type(ty) => Some(args.len() - 1),
+        Type::Class { id, .. } => facades.function_arity(&id.internal_name()),
+        _ => None,
+    });
+    let mut invoke_descriptor = None;
+    let mut invoke_bridge = None;
     for function in &checked.functions {
+        let overrides_invoke = function_arity.is_some_and(|arity| {
+            function.symbol.name == "invoke" && function.symbol.params.len() == arity
+        });
+        let function_fields = Fields {
+            boxed_return: overrides_invoke,
+            protected_override: inherits_protected_visibility(checked, function),
+            ..fields.clone()
+        };
         let (method, produced, signature) =
-            lower_function(function, facades, Some(&name), &fields)?;
+            lower_function(function, facades, Some(&name), &function_fields)?;
+        if overrides_invoke {
+            invoke_descriptor = Some(method.descriptor.clone());
+        }
         methods.push(method);
         lambdas.extend(produced);
         signatures.push(signature);
     }
+    if let (Some(descriptor), Some(function)) = (
+        invoke_descriptor,
+        checked
+            .functions
+            .iter()
+            .find(|function| function.symbol.name == "invoke"),
+    ) {
+        let parameters = function
+            .symbol
+            .params
+            .iter()
+            .map(code::parameter_descriptor)
+            .collect::<Result<Vec<_>, _>>()?;
+        let erased = format!(
+            "({}){OBJECT_DESCRIPTOR}",
+            OBJECT_DESCRIPTOR.repeat(parameters.len())
+        );
+        if erased != descriptor {
+            invoke_bridge = Some(function_bridge(
+                &name,
+                checked.line,
+                &erased,
+                &descriptor,
+                &parameters,
+            )?);
+        }
+    }
     methods.extend(lambdas);
+    methods.extend(invoke_bridge);
     override_bridges(checked, &name, &mut methods)?;
     let mut bridged: Vec<(String, String)> = Vec::new();
     for interface in &interfaces {
-        for (method, descriptor, parameters) in facades.interface_defaults(interface) {
+        for (method, descriptor, parameters, _) in facades.interface_defaults(interface) {
             let own = checked.functions.iter().any(|function| {
                 function.symbol.name == method
                     && code::function_descriptor(&function.symbol).ok().as_deref()
@@ -3831,7 +3925,16 @@ fn anonymous_class<'a>(
                 )),
             ))
         }
-        None => None,
+        None => checked.property_owner.as_ref().map(|owner| {
+            let owner_name = owner.internal_name();
+            // A companion property of a non-interface class is initialized in the outer class's
+            // `<clinit>`; a companion property of an interface stays in the companion's `<clinit>`.
+            let enclosing = match facades.companion_of(&owner_name) {
+                Some((outer, _)) if !facades.is_interface(&outer) => outer,
+                _ => owner_name,
+            };
+            (enclosing, None)
+        }),
     };
     Ok(ClassNode {
         version: JAVA_8_MAJOR_VERSION,
@@ -4242,6 +4345,27 @@ fn capitalize_name(name: &str) -> String {
 
 /// The bridges of the members that override a generic supertype member and erase differently: each
 /// answers to the supertype's erasure, as kotlinc writes it.
+/// Whether an `override` member with no explicit `public` modifier inherits `protected` visibility
+/// from its overridden superclass member (e.g. `ThreadLocal.initialValue()`).
+fn inherits_protected_visibility(
+    checked: &CheckedClass<'_>,
+    function: &CheckedFunction<'_>,
+) -> bool {
+    if !function.symbol.flags.is_override {
+        return false;
+    }
+    if function
+        .symbol
+        .declaration
+        .is_some_and(|decl| decl.modifiers.has("public"))
+    {
+        return false;
+    }
+    checked.overrides.iter().any(|(own, overridden)| {
+        std::rc::Rc::ptr_eq(own, &function.symbol) && overridden.visibility == Visibility::Protected
+    })
+}
+
 fn override_bridges(
     checked: &CheckedClass<'_>,
     name: &str,

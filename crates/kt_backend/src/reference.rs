@@ -600,10 +600,24 @@ fn reference_value_of<'a>(
     let (owner, owner_interface) = match (&facade, declaring) {
         _ if is_enum_value_of(function) => (ENUM_VALUE_OF_OWNER.to_owned(), false),
         (Some(facade), _) => (facade.clone(), false),
-        (None, Some(declaring)) => (
-            code::jvm_name(&declaring.internal_name()),
-            code::owner_is_interface(facades, declaring),
-        ),
+        (None, Some(declaring)) => {
+            // A bound reference to an inherited member (e.g. `provider::invoke` on
+            // `CredentialsProvider : () -> T?`) targets the receiver's class, unless the member
+            // is private to its declaring class.
+            let target = match bound {
+                Some(receiver) if function.visibility != kt_front::symbols::Visibility::Private => {
+                    match receiver.ty() {
+                        Type::Class { id, .. } => id,
+                        _ => declaring.clone(),
+                    }
+                }
+                _ => declaring.clone(),
+            };
+            (
+                code::jvm_name(&target.internal_name()),
+                code::owner_is_interface(facades, &target),
+            )
+        }
         (None, None) => unreachable!("a reference has a declaring class or a facade"),
     };
     let member_descriptor = code::function_descriptor(function)?;
@@ -951,21 +965,31 @@ fn reference_class<'a>(
                 function.name
             ));
         }
-        let non_null = matches!(
-            ty,
-            Type::Class {
-                nullable: false,
-                ..
-            }
-        );
+        let non_null = !code::is_nullable(ty);
         parameters.push((value_descriptor, non_null));
     }
     // The function type's result is an object: a unit member's result is `Unit`, and a primitive's is
     // its wrapper.
     // A value class result is the underlying value in the mangled `invoke`, and the bridge boxes it.
     let raw_result = member_return != "V" && code::is_value_class_type(&class.function.return_type);
+    // When the member's erased return is `Object` (e.g. `CredentialsProvider<Credentials>::invoke`),
+    // and the function type expects a concrete reference class (`Credentials`), `invoke` returns
+    // that class with a `checkcast`, and the generic `Object invoke(...)` is a bridge to it.
+    let specialized_return = if !raw_result
+        && member_return == OBJECT
+        && class.result_signature.is_none()
+        && code::scoped_type_parameter(class.result_type, class.type_names).is_none()
+    {
+        code::descriptor(class.result_type)
+            .ok()
+            .filter(|desc| desc.starts_with('L') && desc.ends_with(';') && desc != OBJECT)
+    } else {
+        None
+    };
     let invoked_return = if raw_result {
         member_return.clone()
+    } else if let Some(specialized) = &specialized_return {
+        specialized.clone()
     } else {
         invoked_result(&member_return)
     };
@@ -1153,6 +1177,25 @@ fn reference_class<'a>(
                 descriptor.to_owned(),
                 false,
             ));
+        } else if mask == 0
+            && function.visibility == kt_front::symbols::Visibility::Private
+            && !class.owner_interface
+        {
+            facades.request_member(
+                class.owner,
+                crate::access::Synthetic::Call {
+                    name: jvm_name.clone(),
+                    descriptor: descriptor.to_owned(),
+                },
+            );
+            let accessor_descriptor = format!("(L{};{}", class.owner, &descriptor[1..]);
+            invoke.insn(Insn::Method(
+                op::INVOKESTATIC,
+                class.owner.to_owned(),
+                crate::access::call_accessor(&jvm_name),
+                accessor_descriptor,
+                false,
+            ));
         } else if mask == 0 {
             let opcode = if class.owner_interface {
                 op::INVOKEINTERFACE
@@ -1197,7 +1240,15 @@ fn reference_class<'a>(
             primitive if !is_reference(primitive) && !raw_result => {
                 crate::code::box_for(&mut invoke, primitive, &class.function.return_type)
             }
-            _ => member_return.clone(),
+            _ => {
+                if let Some(specialized) = &specialized_return {
+                    let target = &specialized[1..specialized.len() - 1];
+                    invoke.insn(Insn::Type(op::CHECKCAST, target.to_owned()));
+                    specialized.clone()
+                } else {
+                    member_return.clone()
+                }
+            }
         };
         invoke.return_value(&returned);
     }

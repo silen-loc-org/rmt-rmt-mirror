@@ -1305,6 +1305,9 @@ fn erases_type_parameter(
     let array = |ty: &kt_front::types::Type| matches!(ty, kt_front::types::Type::Class { id, .. } if id.internal_name() == "kotlin/Array");
     code::scoped_type_parameter(&symbol.return_type, scope).is_some()
         || array(&symbol.return_type)
+        || symbol.receiver.as_ref().is_some_and(|receiver| {
+            code::scoped_type_parameter(receiver, scope).is_some() || array(receiver)
+        })
         || symbol.params.iter().any(|value| {
             code::scoped_type_parameter(&value.ty, scope).is_some() || array(&value.ty)
         })
@@ -1457,7 +1460,12 @@ pub fn lower_function<'a>(
     let is_static = instance.is_some_and(|class| facades.companion_of(class).is_none())
         && symbol.flags.jvm_static;
     let open = instance.is_some() && !is_static && symbol.modality == Modality::Open;
-    let private = symbol.visibility == Visibility::Private || fields.local_name.is_some();
+    let effective_visibility = if fields.protected_override {
+        Visibility::Protected
+    } else {
+        symbol.visibility
+    };
+    let private = effective_visibility == Visibility::Private || fields.local_name.is_some();
     let abstract_member = instance.is_some() && !is_static && symbol.modality == Modality::Abstract;
     let return_descriptor = &descriptor[descriptor
         .rfind(')')
@@ -1686,7 +1694,7 @@ pub fn lower_function<'a>(
     }
     // A boxed result of an override of a generic member is never null.
     let return_annotations: Vec<AnnotationNode> = nullability(&symbol.return_type)
-        .or(fields.boxed_return.then_some(NOT_NULL))
+        .or(boxed_result.then_some(NOT_NULL))
         .filter(|_| annotated)
         .filter(|_| !private)
         .filter(|_| !reified)
@@ -1757,12 +1765,17 @@ pub fn lower_function<'a>(
                     op::ACC_PUBLIC | op::ACC_STATIC | op::ACC_FINAL
                 }
             } else if instance.is_some() {
-                if private {
-                    op::ACC_PRIVATE | op::ACC_FINAL
-                } else if open {
-                    op::ACC_PUBLIC
+                let vis = if private {
+                    op::ACC_PRIVATE
+                } else if effective_visibility == Visibility::Protected {
+                    op::ACC_PROTECTED
                 } else {
-                    op::ACC_PUBLIC | op::ACC_FINAL
+                    op::ACC_PUBLIC
+                };
+                if private || !open {
+                    vis | op::ACC_FINAL
+                } else {
+                    vis
                 }
             } else if private {
                 op::ACC_PRIVATE | op::ACC_STATIC | op::ACC_FINAL
@@ -1772,7 +1785,12 @@ pub fn lower_function<'a>(
         name: fields.local_name.clone().unwrap_or(jvm_method_name),
         descriptor,
         signature: generic_signature(symbol, &names, &scope, facades)?,
-        exceptions: Vec::new(),
+        exceptions: symbol
+            .flags
+            .throws
+            .iter()
+            .map(|id| code::jvm_name(&id.internal_name()))
+            .collect(),
         visible_annotations: if symbol.flags.jvm_static && instance.is_some() {
             vec![annotation("Lkotlin/jvm/JvmStatic;")]
         } else if let Some(deprecation) = &deprecation {
@@ -1809,7 +1827,7 @@ pub fn lower_function<'a>(
                     name: "<this>".to_owned(),
                     class_name: code::metadata_class(receiver)?,
                     nullable: code::is_marked_nullable(receiver),
-                    type_parameter: None,
+                    type_parameter: type_parameter_name(&fields.type_params, &scope, receiver),
                     arguments: code::type_argument_refs(&fields.type_params, &scope, receiver)?,
                     declares_default: false,
                     alias: None,
@@ -1904,7 +1922,7 @@ pub fn lower_function<'a>(
             && symbol.params.iter().any(|value| {
                 value.vararg_element.is_none() && crate::lambda::is_function_type(&value.ty)
             }),
-        flags: visibility_flags(symbol.visibility)
+        flags: visibility_flags(effective_visibility)
             + if abstract_member {
                 ABSTRACT_MODALITY
             } else if open {
@@ -1996,6 +2014,7 @@ fn entry_point(facade: &str) -> MethodNode {
 fn visibility_flags(visibility: Visibility) -> i32 {
     match visibility {
         Visibility::Private => 2,
+        Visibility::Protected => 4,
         Visibility::Internal => 0,
         _ => DEFAULT_FLAGS,
     }

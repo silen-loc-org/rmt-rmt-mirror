@@ -106,6 +106,8 @@ pub struct Fields {
     /// Whether the member overrides a generic member of a function type, so that its result is
     /// boxed (`invoke(String)Integer` for `(String) -> Int`).
     pub boxed_return: bool,
+    /// Whether the member inherits `protected` visibility from an overridden superclass member.
+    pub protected_override: bool,
     /// The JVM name of a local function lowered as a private static method of its file's facade.
     pub local_name: Option<String>,
     /// The class of a local function lowered as a method of a member's class, else its facade.

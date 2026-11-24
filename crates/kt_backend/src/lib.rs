@@ -153,6 +153,7 @@ pub fn compile<'a>(
             );
             class.inner_classes.extend(declared);
             referenced_nested(&mut class, &nested, &shared.synthetic_entries(), Scan::Rest);
+            enclosing_classes_first(&mut class, &nested);
             outer_classes_first(&mut class, &nested);
             outputs.push(Output {
                 path: format!("{}.class", class.name),

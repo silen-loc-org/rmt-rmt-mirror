@@ -109,6 +109,8 @@ pub struct FunctionFlags {
     /// `@JvmOverloads`: the JVM overloads that leave out the trailing defaulted parameters.
     pub jvm_overloads: bool,
     pub is_override: bool,
+    /// `@Throws(...)`: exception classes declared on the JVM method's `Exceptions` attribute.
+    pub throws: Vec<ClassId>,
 }
 
 /// What a function's call tells about its arguments when it returns (a Kotlin contract).
