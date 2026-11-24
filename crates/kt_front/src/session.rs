@@ -216,7 +216,11 @@ impl<'a> Session<'a> {
                 };
                 let mut converted = Vec::with_capacity(parameters.len());
                 for parameter in parameters {
-                    converted.push(self.type_of(&parameter.ty, context)?);
+                    let mut ty = self.type_of(&parameter.ty, context)?;
+                    if let Some(name) = &parameter.name {
+                        ty = ty.with_parameter_name(name.clone());
+                    }
+                    converted.push(ty);
                 }
                 let result = self.type_of(result, context)?;
                 Ok(Type::function(receiver, converted, result).with_nullable(*nullable))
@@ -255,19 +259,24 @@ impl<'a> Session<'a> {
                 }
                 let ty = match classifier {
                     Some(Classifier::TypeParameter(name)) => match context.param(&name) {
-                        Some(id) => Type::Param {
-                            id,
-                            nullable: false,
-                        },
+                        Some(id) => Type::param(id),
                         None => Type::Error,
                     },
                     Some(Classifier::Class(id)) => Type::class(id, args),
                     Some(Classifier::TypeAlias(package, name)) => {
                         match self.alias(&package, &name)? {
                             Some(alias) => {
-                                let map: HashMap<TypeParamId, TypeArg> =
-                                    alias.params.iter().copied().zip(args).collect();
-                                substitute(&alias.expanded, &map)
+                                let map: HashMap<TypeParamId, TypeArg> = alias
+                                    .params
+                                    .iter()
+                                    .copied()
+                                    .zip(args.iter().cloned())
+                                    .collect();
+                                substitute(&alias.expanded, &map).with_abbreviated(
+                                    ClassId::new(&package, &name),
+                                    args,
+                                    false,
+                                )
                             }
                             None => {
                                 self.report(Some(context.file), *line, format!("typealias {name}"));
@@ -464,6 +473,34 @@ impl<'a> Session<'a> {
     }
 
     fn meta_type(&self, ty: &MType, scope: &MetaScope) -> Type {
+        let mut meta = crate::types::TypeMeta::default();
+        if let Some(name) = &ty.parameter_name {
+            meta.set_parameter_name(Some(name.clone()));
+        }
+        if let Some(abbrev) = &ty.abbreviation
+            && let MClassifier::TypeAlias(name) = &abbrev.classifier
+        {
+            let args = abbrev
+                .arguments
+                .iter()
+                .map(|argument| match argument {
+                    MTypeArgument::Star => TypeArg::Star,
+                    MTypeArgument::Type { variance, ty } => TypeArg::Type(
+                        match variance {
+                            MVariance::In => Variance::In,
+                            MVariance::Out => Variance::Out,
+                            MVariance::Invariant => Variance::Invariant,
+                        },
+                        self.meta_type(ty, scope),
+                    ),
+                })
+                .collect();
+            meta.set_abbreviated(Some(crate::types::TypeAbbrev {
+                id: class_id_of_metadata_name(name),
+                args,
+                nullable: abbrev.nullable,
+            }));
+        }
         let lower = match &ty.classifier {
             MClassifier::Class(name) => {
                 let mut args: Vec<TypeArg> = ty
@@ -489,6 +526,7 @@ impl<'a> Session<'a> {
                     args,
                     nullable: ty.nullable,
                     extension: ty.is_extension_function_type(),
+                    meta,
                 }
             }
             MClassifier::TypeParameter(id) => {
@@ -496,6 +534,7 @@ impl<'a> Session<'a> {
                     Some((_, id)) => Type::Param {
                         id: *id,
                         nullable: ty.nullable,
+                        meta,
                     },
                     None => Type::Error,
                 }
@@ -505,6 +544,7 @@ impl<'a> Session<'a> {
                     Some((_, id)) => Type::Param {
                         id: *id,
                         nullable: ty.nullable,
+                        meta,
                     },
                     None => Type::Error,
                 }
@@ -753,21 +793,10 @@ impl<'a> Session<'a> {
         let as_args = |params: &[TypeParamId]| -> Vec<TypeArg> {
             params
                 .iter()
-                .map(|p| {
-                    TypeArg::Type(
-                        Variance::Invariant,
-                        Type::Param {
-                            id: *p,
-                            nullable: false,
-                        },
-                    )
-                })
+                .map(|p| TypeArg::Type(Variance::Invariant, Type::param(*p)))
                 .collect()
         };
-        let result_type = Type::Param {
-            id: result,
-            nullable: false,
-        };
+        let result_type = Type::param(result);
         let supertypes = if reflect {
             vec![
                 Type::class(
@@ -797,10 +826,7 @@ impl<'a> Session<'a> {
                     .enumerate()
                     .map(|(index, param)| ValueParam {
                         name: format!("p{}", index + 1),
-                        ty: Type::Param {
-                            id: *param,
-                            nullable: false,
-                        },
+                        ty: Type::param(*param),
                         vararg_element: None,
                         has_default: false,
                         crossinline: false,
@@ -880,15 +906,7 @@ impl<'a> Session<'a> {
                         id.clone(),
                         type_params
                             .iter()
-                            .map(|p| {
-                                TypeArg::Type(
-                                    Variance::Invariant,
-                                    Type::Param {
-                                        id: *p,
-                                        nullable: false,
-                                    },
-                                )
-                            })
+                            .map(|p| TypeArg::Type(Variance::Invariant, Type::param(*p)))
                             .collect(),
                     ),
                     visibility: visibility_of(m::visibility(constructor.flags)),
@@ -1111,10 +1129,7 @@ impl<'a> Session<'a> {
             })),
             JType::Var(name) => match params.iter().rev().find(|(param, _)| param == name) {
                 Some((_, id)) => {
-                    let param = Type::Param {
-                        id: *id,
-                        nullable: false,
-                    };
+                    let param = Type::param(*id);
                     flexible(param.clone(), param)
                 }
                 None => Type::Error,
@@ -1523,15 +1538,7 @@ impl<'a> Session<'a> {
             id.clone(),
             type_params
                 .iter()
-                .map(|p| {
-                    TypeArg::Type(
-                        Variance::Invariant,
-                        Type::Param {
-                            id: *p,
-                            nullable: false,
-                        },
-                    )
-                })
+                .map(|p| TypeArg::Type(Variance::Invariant, Type::param(*p)))
                 .collect(),
         );
         let skeleton = ClassSymbol {
@@ -2103,13 +2110,19 @@ pub fn class_id_of_internal_name(name: &str) -> ClassId {
 /// Replaces type parameters with the arguments they stand for.
 pub fn substitute(ty: &Type, map: &HashMap<TypeParamId, TypeArg>) -> Type {
     match ty {
-        Type::Param { id, nullable } => match map.get(id) {
+        Type::Param { id, nullable, meta } => match map.get(id) {
             Some(TypeArg::Type(_, arg)) => {
-                if *nullable {
+                let mut replaced = if *nullable {
                     arg.clone().with_nullable(true)
                 } else {
                     arg.clone()
+                };
+                if let Some(name) = meta.parameter_name()
+                    && replaced.parameter_name().is_none()
+                {
+                    replaced = replaced.with_parameter_name(name.to_owned());
                 }
+                replaced
             }
             Some(TypeArg::Star) => Type::nullable_any(),
             None => ty.clone(),
@@ -2119,20 +2132,42 @@ pub fn substitute(ty: &Type, map: &HashMap<TypeParamId, TypeArg>) -> Type {
             args,
             nullable,
             extension,
-        } => Type::Class {
-            id: id.clone(),
-            args: args
-                .iter()
-                .map(|arg| match arg {
-                    TypeArg::Star => TypeArg::Star,
-                    TypeArg::Type(variance, inner) => {
-                        TypeArg::Type(*variance, substitute(inner, map))
-                    }
-                })
-                .collect(),
-            nullable: *nullable,
-            extension: *extension,
-        },
+            meta,
+        } => {
+            let mut new_meta = meta.clone();
+            if let Some(abbrev) = meta.abbreviated() {
+                let new_args = abbrev
+                    .args
+                    .iter()
+                    .map(|arg| match arg {
+                        TypeArg::Star => TypeArg::Star,
+                        TypeArg::Type(variance, inner) => {
+                            TypeArg::Type(*variance, substitute(inner, map))
+                        }
+                    })
+                    .collect();
+                new_meta.set_abbreviated(Some(crate::types::TypeAbbrev {
+                    id: abbrev.id.clone(),
+                    args: new_args,
+                    nullable: abbrev.nullable,
+                }));
+            }
+            Type::Class {
+                id: id.clone(),
+                args: args
+                    .iter()
+                    .map(|arg| match arg {
+                        TypeArg::Star => TypeArg::Star,
+                        TypeArg::Type(variance, inner) => {
+                            TypeArg::Type(*variance, substitute(inner, map))
+                        }
+                    })
+                    .collect(),
+                nullable: *nullable,
+                extension: *extension,
+                meta: new_meta,
+            }
+        }
         Type::Flexible(lower, upper) => Type::Flexible(
             Box::new(substitute(lower, map)),
             Box::new(substitute(upper, map)),

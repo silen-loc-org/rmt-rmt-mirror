@@ -196,6 +196,9 @@ pub struct Code<'a> {
     /// Whether the code is the arguments of a superclass call, whose references are named after the
     /// class alone (`Outer$1`), while its lambdas are named after the constructor.
     pub reference_unnamed: bool,
+    /// When lowering an instance property initializer inside `<init>`, the JVM enclosing method
+    /// (`<init>`) differs from `function_name` (the property name used for synthetic class naming).
+    pub enclosing_method: Option<String>,
     /// The marker suffix of each inline lambda that encloses the code, innermost last: a lambda nested
     /// in an inline lambda's body is named after it (`MainKt$f$a$1$1`), not counted in the method.
     pub marker_scope: Vec<String>,
@@ -873,7 +876,7 @@ pub fn is_nullable(ty: &Type) -> bool {
     match ty {
         Type::Class { nullable, .. } => *nullable,
         // A type parameter is nullable unless its first bound is not (an absent bound is `Any?`).
-        Type::Param { id, nullable } => *nullable || type_parameter_nullable(*id),
+        Type::Param { id, nullable, .. } => *nullable || type_parameter_nullable(*id),
         _ => true,
     }
 }
@@ -888,7 +891,7 @@ fn type_parameter_nullable(id: TypeParamId) -> bool {
     });
     match bound {
         Some(Type::Class { nullable, .. }) => nullable,
-        Some(Type::Param { id, nullable }) => nullable || type_parameter_nullable(id),
+        Some(Type::Param { id, nullable, .. }) => nullable || type_parameter_nullable(id),
         Some(_) => true,
         None => true,
     }
@@ -2381,20 +2384,32 @@ fn template<'a>(
         "()V".to_owned(),
         false,
     ));
-    for part in parts {
-        let parameter = match *part {
+    let mut index = 0;
+    while index < parts.len() {
+        let parameter = match parts[index] {
             Expr::Const {
-                value: kt_front::fir::Constant::String(text),
+                value: kt_front::fir::Constant::String(first),
                 ..
             } => {
-                let mut chars = text.encode_utf16();
+                // Consecutive string literals from flattened templates (`"...xx" + ".${code}"`)
+                // fold into one `append`, as kotlinc's `StringConcatenationLowering` folds them.
+                let mut merged = first.clone();
+                while let Some(Expr::Const {
+                    value: kt_front::fir::Constant::String(next),
+                    ..
+                }) = parts.get(index + 1)
+                {
+                    merged.push_str(next);
+                    index += 1;
+                }
+                let mut chars = merged.encode_utf16();
                 match (chars.next(), chars.next()) {
                     (Some(unit), None) => {
                         code.push_int(i32::from(unit));
                         "C".to_owned()
                     }
                     _ => {
-                        code.insn(Insn::Ldc(Constant::String(text.clone())));
+                        code.insn(Insn::Ldc(Constant::String(merged)));
                         "Ljava/lang/String;".to_owned()
                     }
                 }
@@ -2407,6 +2422,7 @@ fn template<'a>(
                 }
             }
         };
+        index += 1;
         code.insn(Insn::Method(
             op::INVOKEVIRTUAL,
             builder.to_owned(),
@@ -3649,11 +3665,18 @@ pub fn arguments_with_lines<'a>(
     facades: &Module<'a>,
     function: &FunctionSymbol<'a>,
     args: &[Argument<'a>],
+    call_line: u32,
 ) -> Result<u32, String> {
     let mut mask = 0;
     for (index, argument) in args.iter().enumerate() {
-        if let Argument::Value(value) = argument {
-            code.line(value.line());
+        match argument {
+            Argument::Value(value) => {
+                code.line(value.line());
+            }
+            Argument::Default => {
+                code.line(call_line);
+            }
+            _ => {}
         }
         if push_argument(code, facades, function, index, argument)? {
             mask |= 1 << index;
@@ -6935,7 +6958,7 @@ pub fn scoped_type_parameter(ty: &Type, scope: &[(TypeParamId, String)]) -> Opti
 /// type arguments in angle brackets, such as `Ljava/util/List<Ljava/lang/String;>;`. Only invariant
 /// type arguments are lowered yet. A return type or a supertype has no wildcards.
 pub fn generic_descriptor(ty: &Type, scope: &[(TypeParamId, String)]) -> Result<String, String> {
-    generic_text(ty, None, scope)
+    generic_text(ty, None, scope, true)
 }
 
 /// The generic form of a parameter's type: as `generic_descriptor`, with a wildcard for each type
@@ -6945,23 +6968,26 @@ pub fn parameter_generic_descriptor(
     scope: &[(TypeParamId, String)],
     module: &Module<'_>,
 ) -> Result<String, String> {
-    generic_text(ty, Some(module), scope)
+    generic_text(ty, Some(module), scope, true)
 }
 
 /// The wildcard of a type argument of a parameter's type: its use-site variance, or else the
 /// declared variance of its class. `-` for an `in` argument (not `Any`), and `+` for an `out` one
-/// (not a final class), as kotlinc writes them.
+/// (skipping final classes when `skip_final_out` is set, as `TypeMappingMode.DEFAULT` does, and
+/// keeping them in `TypeMappingMode.GENERIC_ARGUMENT` inside supertypes).
 fn argument_wildcard(
     use_site: Variance,
     declared: Variance,
     argument: &Type,
     module: &Module<'_>,
+    skip_final_out: bool,
 ) -> &'static str {
     let is_any = matches!(argument, Type::Class { id, .. } if id.internal_name() == "kotlin/Any");
-    let is_final = match argument {
-        Type::Class { id, .. } => module.class_variance(id).final_class,
-        _ => false,
-    };
+    let is_final = skip_final_out
+        && match argument {
+            Type::Class { id, .. } => module.class_variance(id).final_class,
+            _ => false,
+        };
     let effective = if use_site == Variance::Invariant {
         declared
     } else {
@@ -6978,6 +7004,7 @@ fn generic_text(
     ty: &Type,
     module: Option<&Module<'_>>,
     scope: &[(TypeParamId, String)],
+    skip_final_out: bool,
 ) -> Result<String, String> {
     if let Some(name) = scoped_type_parameter(ty, scope) {
         return Ok(format!("T{name};"));
@@ -6986,7 +7013,9 @@ fn generic_text(
         // A function type of reflection is `KFunction` of its result, as kotlinc writes it.
         Type::Class { id, args, .. } if is_reflect_function(id) && !args.is_empty() => {
             let result = match args.last() {
-                Some(TypeArg::Type(_, result)) => generic_argument(result, module, scope)?,
+                Some(TypeArg::Type(_, result)) => {
+                    generic_argument(result, module, scope, skip_final_out)?
+                }
                 _ => "*".to_owned(),
             };
             Ok(format!("Lkotlin/reflect/KFunction<{result}>;"))
@@ -6994,9 +7023,10 @@ fn generic_text(
         Type::Class { id, args, .. } if id.internal_name() == "kotlin/Array" => {
             match args.first() {
                 Some(TypeArg::Type(Variance::In, _)) => Ok(format!("[{OBJECT_DESCRIPTOR}")),
-                Some(TypeArg::Type(_, element)) => {
-                    Ok(format!("[{}", generic_argument(element, module, scope)?))
-                }
+                Some(TypeArg::Type(_, element)) => Ok(format!(
+                    "[{}",
+                    generic_argument(element, module, scope, skip_final_out)?
+                )),
                 _ => Ok(format!("[{OBJECT_DESCRIPTOR}")),
             }
         }
@@ -7010,9 +7040,15 @@ fn generic_text(
                         if let (Some(module), Some(declared)) = (module, &declared) {
                             let variance =
                                 declared.get(index).copied().unwrap_or(Variance::Invariant);
-                            text.push_str(argument_wildcard(*use_site, variance, argument, module));
+                            text.push_str(argument_wildcard(
+                                *use_site,
+                                variance,
+                                argument,
+                                module,
+                                skip_final_out,
+                            ));
                         }
-                        text.push_str(&generic_argument(argument, module, scope)?)
+                        text.push_str(&generic_argument(argument, module, scope, skip_final_out)?)
                     }
                     TypeArg::Star => text.push('*'),
                 }
@@ -7030,6 +7066,7 @@ fn generic_argument(
     ty: &Type,
     module: Option<&Module<'_>>,
     scope: &[(TypeParamId, String)],
+    skip_final_out: bool,
 ) -> Result<String, String> {
     match ty {
         Type::Class { id, .. } if id.internal_name() == "kotlin/Unit" => Ok(UNIT_OBJECT.to_owned()),
@@ -7038,7 +7075,7 @@ fn generic_argument(
             Ok(format!("L{};", jvm_name(&id.internal_name())))
         }
         other => {
-            let descriptor = generic_text(other, module, scope)?;
+            let descriptor = generic_text(other, module, scope, skip_final_out)?;
             Ok(crate::lambda::boxed(&descriptor))
         }
     }
@@ -7049,7 +7086,7 @@ pub fn generic_type_signature(
     ty: &Type,
     scope: &[(TypeParamId, String)],
 ) -> Result<String, String> {
-    generic_text(ty, None, scope)
+    generic_text(ty, None, scope, true)
 }
 
 /// A supertype in a `Signature` attribute: its generic form with invariant type arguments at top
@@ -7066,7 +7103,7 @@ pub fn supertype_generic(
             for argument in args {
                 match argument {
                     TypeArg::Type(Variance::Invariant, argument) => {
-                        text.push_str(&generic_argument(argument, module, scope)?)
+                        text.push_str(&generic_argument(argument, module, scope, false)?)
                     }
                     other => return Err(format!("type argument {other:?} is not lowered yet")),
                 }
@@ -7077,6 +7114,48 @@ pub fn supertype_generic(
         // `Nothing` in a generic position is `Void`, as kotlinc writes it.
         other if is_nothing(other) => Ok("Ljava/lang/Void;".to_owned()),
         other => descriptor(other),
+    }
+}
+
+/// The `abbreviated_type` metadata reference of a type expanded from a typealias, when it has one.
+pub fn type_alias_ref(
+    class_scope: &[(TypeParamId, String)],
+    scope: &[(TypeParamId, String)],
+    ty: &Type,
+) -> Result<Option<kt_metadata::AliasRef>, String> {
+    let Some(abbrev) = ty.abbreviated() else {
+        return Ok(None);
+    };
+    Ok(Some(kt_metadata::AliasRef {
+        class_name: abbrev.id.internal_name(),
+        nullable: abbrev.nullable,
+        arguments: type_args_refs(class_scope, scope, &abbrev.args)?,
+    }))
+}
+
+/// A full `TypeSignature` metadata reference (used for upper bounds and `vararg` elements).
+pub fn type_signature_ref(
+    class_scope: &[(TypeParamId, String)],
+    scope: &[(TypeParamId, String)],
+    ty: &Type,
+) -> Result<kt_metadata::TypeSignature, String> {
+    match type_parameter_reference(class_scope, scope, ty) {
+        Some(reference) => Ok(kt_metadata::TypeSignature {
+            class_name: String::new(),
+            nullable: is_marked_nullable(ty),
+            arguments: Vec::new(),
+            type_parameter: Some(reference),
+            alias: None,
+            extension: false,
+        }),
+        None => Ok(kt_metadata::TypeSignature {
+            class_name: metadata_class(ty)?,
+            nullable: is_marked_nullable(ty),
+            arguments: type_argument_refs(class_scope, scope, ty)?,
+            type_parameter: None,
+            alias: type_alias_ref(class_scope, scope, ty)?,
+            extension: ty.is_extension_function(),
+        }),
     }
 }
 
@@ -7103,24 +7182,34 @@ pub fn type_args_refs(
         .map(|argument| match argument {
             TypeArg::Type(use_site, argument) => {
                 let nullable = is_marked_nullable(argument);
+                let parameter_name = argument.parameter_name().map(str::to_owned);
                 let plain = match type_parameter_reference(class_scope, scope, argument) {
                     Some(reference) => kt_metadata::TypeArgRef::Param {
                         reference,
                         nullable,
+                        parameter_name,
                     },
-                    None => match argument {
-                        Type::Class { args, .. } if !args.is_empty() => {
-                            kt_metadata::TypeArgRef::Generic {
-                                class: metadata_class(argument)?,
-                                nullable,
-                                arguments: type_argument_refs(class_scope, scope, argument)?,
+                    None => {
+                        let alias = type_alias_ref(class_scope, scope, argument)?.map(Box::new);
+                        match argument {
+                            Type::Class { args, .. } if !args.is_empty() => {
+                                kt_metadata::TypeArgRef::Generic {
+                                    class: metadata_class(argument)?,
+                                    nullable,
+                                    arguments: type_argument_refs(class_scope, scope, argument)?,
+                                    alias,
+                                    parameter_name,
+                                    extension: argument.is_extension_function(),
+                                }
                             }
+                            _ => kt_metadata::TypeArgRef::Class {
+                                name: metadata_class(argument)?,
+                                nullable,
+                                alias,
+                                parameter_name,
+                            },
                         }
-                        _ => kt_metadata::TypeArgRef::Class {
-                            name: metadata_class(argument)?,
-                            nullable,
-                        },
-                    },
+                    }
                 };
                 Ok(match use_site {
                     Variance::Invariant => plain,

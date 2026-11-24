@@ -20,6 +20,87 @@ pub enum TypeArg {
     Type(Variance, Type),
 }
 
+#[derive(Debug, Clone)]
+pub struct TypeAbbrev {
+    pub id: ClassId,
+    pub args: Vec<TypeArg>,
+    pub nullable: bool,
+}
+
+#[derive(Debug, Clone, Default)]
+struct TypeMetaInner {
+    abbreviated: Option<TypeAbbrev>,
+    parameter_name: Option<String>,
+}
+
+/// Non-semantic metadata carried by a `Type` for Kotlin metadata emission (`abbreviated_type`
+/// from a typealias expansion, and `@ParameterName` from a named function-type parameter).
+/// Excluded from `PartialEq`/`Eq`/`Hash` so two identical expanded types remain equal.
+#[derive(Debug, Clone, Default)]
+pub struct TypeMeta(Option<Box<TypeMetaInner>>);
+
+impl PartialEq for TypeMeta {
+    fn eq(&self, _other: &Self) -> bool {
+        true
+    }
+}
+
+impl Eq for TypeMeta {}
+
+impl std::hash::Hash for TypeMeta {
+    fn hash<H: std::hash::Hasher>(&self, _state: &mut H) {}
+}
+
+impl TypeMeta {
+    pub fn is_empty(&self) -> bool {
+        self.0.is_none()
+    }
+
+    pub fn abbreviated(&self) -> Option<&TypeAbbrev> {
+        self.0.as_ref().and_then(|inner| inner.abbreviated.as_ref())
+    }
+
+    pub fn parameter_name(&self) -> Option<&str> {
+        self.0
+            .as_ref()
+            .and_then(|inner| inner.parameter_name.as_deref())
+    }
+
+    pub fn set_abbreviated(&mut self, abbrev: Option<TypeAbbrev>) {
+        if let Some(abbrev) = abbrev {
+            self.0
+                .get_or_insert_with(|| Box::new(TypeMetaInner::default()))
+                .abbreviated = Some(abbrev);
+        } else if let Some(inner) = self.0.as_mut() {
+            inner.abbreviated = None;
+            if inner.parameter_name.is_none() {
+                self.0 = None;
+            }
+        }
+    }
+
+    pub fn set_parameter_name(&mut self, name: Option<String>) {
+        if let Some(name) = name {
+            self.0
+                .get_or_insert_with(|| Box::new(TypeMetaInner::default()))
+                .parameter_name = Some(name);
+        } else if let Some(inner) = self.0.as_mut() {
+            inner.parameter_name = None;
+            if inner.abbreviated.is_none() {
+                self.0 = None;
+            }
+        }
+    }
+
+    pub fn set_abbreviated_nullable(&mut self, nullable: bool) {
+        if let Some(inner) = self.0.as_mut()
+            && let Some(abbrev) = inner.abbreviated.as_mut()
+        {
+            abbrev.nullable = nullable;
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum Type {
     Class {
@@ -28,10 +109,12 @@ pub enum Type {
         nullable: bool,
         /// A function type with a receiver (`A.(B) -> C`, `@ExtensionFunctionType`).
         extension: bool,
+        meta: TypeMeta,
     },
     Param {
         id: TypeParamId,
         nullable: bool,
+        meta: TypeMeta,
     },
     /// A Java platform type: anything between the lower and the upper bound (`T!`).
     Flexible(Box<Type>, Box<Type>),
@@ -54,6 +137,15 @@ impl Type {
             args,
             nullable: false,
             extension: false,
+            meta: TypeMeta::default(),
+        }
+    }
+
+    pub fn param(id: TypeParamId) -> Type {
+        Type::Param {
+            id,
+            nullable: false,
+            meta: TypeMeta::default(),
         }
     }
 
@@ -104,6 +196,7 @@ impl Type {
             args,
             nullable: false,
             extension,
+            meta: TypeMeta::default(),
         }
     }
 
@@ -113,17 +206,63 @@ impl Type {
                 id,
                 args,
                 extension,
+                mut meta,
                 ..
-            } => Type::Class {
-                id,
-                args,
-                nullable,
-                extension,
-            },
-            Type::Param { id, .. } => Type::Param { id, nullable },
+            } => {
+                meta.set_abbreviated_nullable(nullable);
+                Type::Class {
+                    id,
+                    args,
+                    nullable,
+                    extension,
+                    meta,
+                }
+            }
+            Type::Param { id, meta, .. } => Type::Param { id, nullable, meta },
             Type::Flexible(_, upper) if nullable => upper.with_nullable(true),
             Type::Flexible(lower, _) => lower.with_nullable(false),
             Type::Error => Type::Error,
+        }
+    }
+
+    pub fn with_abbreviated(mut self, id: ClassId, args: Vec<TypeArg>, nullable: bool) -> Type {
+        if let Type::Class { meta, .. } = &mut self {
+            meta.set_abbreviated(Some(TypeAbbrev { id, args, nullable }));
+        }
+        self
+    }
+
+    pub fn with_parameter_name(mut self, name: String) -> Type {
+        match &mut self {
+            Type::Class { meta, .. } | Type::Param { meta, .. } => {
+                meta.set_parameter_name(Some(name));
+            }
+            _ => {}
+        }
+        self
+    }
+
+    pub fn abbreviated(&self) -> Option<&TypeAbbrev> {
+        match self {
+            Type::Class { meta, .. } => meta.abbreviated(),
+            Type::Flexible(lower, _) => lower.abbreviated(),
+            _ => None,
+        }
+    }
+
+    pub fn parameter_name(&self) -> Option<&str> {
+        match self {
+            Type::Class { meta, .. } | Type::Param { meta, .. } => meta.parameter_name(),
+            Type::Flexible(lower, _) => lower.parameter_name(),
+            _ => None,
+        }
+    }
+
+    pub fn is_extension_function(&self) -> bool {
+        match self {
+            Type::Class { extension, .. } => *extension,
+            Type::Flexible(lower, _) => lower.is_extension_function(),
+            _ => false,
         }
     }
 

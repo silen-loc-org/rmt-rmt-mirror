@@ -78,6 +78,8 @@ pub struct MType {
     /// The classes of the annotations on the type, such as `kotlin/ExtensionFunctionType`
     /// (`Type.annotation`, field 100; field 150 in builtins).
     pub annotations: Vec<String>,
+    /// The `name` argument of `@kotlin/ParameterName` on a function-type parameter, when present.
+    pub parameter_name: Option<String>,
 }
 
 impl MType {
@@ -483,14 +485,46 @@ impl Reader<'_> {
             outer: None,
             abbreviation: None,
             annotations: Vec::new(),
+            parameter_name: None,
         };
         for (field, value) in fields(bytes)? {
             match field {
                 100 | 150 => {
+                    let mut class_name = None;
+                    let mut param_name = None;
                     for (field, value) in fields(message(value)?)? {
-                        if field == 1 {
-                            ty.annotations.push(self.names.class_name(int(value)?)?);
+                        match field {
+                            1 => class_name = Some(self.names.class_name(int(value)?)?),
+                            2 => {
+                                let mut arg_name = None;
+                                let mut arg_val = None;
+                                for (af, av) in fields(message(value)?)? {
+                                    match af {
+                                        1 => arg_name = Some(self.names.string(int(av)?)?),
+                                        2 => {
+                                            for (vf, vv) in fields(message(av)?)? {
+                                                if vf == 5 {
+                                                    arg_val = Some(self.names.string(int(vv)?)?);
+                                                }
+                                            }
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                                if arg_name.as_deref() == Some("name") {
+                                    param_name = arg_val;
+                                }
+                            }
+                            _ => {}
                         }
+                    }
+                    if let Some(name) = class_name {
+                        if name == "kotlin/ParameterName"
+                            && let Some(param) = param_name
+                        {
+                            ty.parameter_name = Some(param);
+                        }
+                        ty.annotations.push(name);
                     }
                 }
                 1 => ty.flags = int(value)? as i32,

@@ -279,6 +279,7 @@ impl Session<'_> {
                         args: merged,
                         nullable,
                         extension,
+                        meta: crate::types::TypeMeta::default(),
                     });
                 }
             }

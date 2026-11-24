@@ -208,7 +208,7 @@ fn naming(code: &mut Code<'_>) -> Naming {
         None => Naming {
             outer: code.owner.clone(),
             name_part,
-            method: Some(method),
+            method: Some(code.enclosing_method.clone().unwrap_or(method)),
         },
     }
 }

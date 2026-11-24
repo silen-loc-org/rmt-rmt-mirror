@@ -480,13 +480,7 @@ impl<'s, 'a> Checker<'s, 'a> {
                             .rev()
                             .find(|(_, param)| *param == id)
                             .map(|(name, _)| name.clone());
-                        (
-                            Type::Param {
-                                id,
-                                nullable: false,
-                            },
-                            None,
-                        )
+                        (Type::param(id), None)
                     }
                     Qualifier::Value(value) => {
                         (value.ty().with_nullable(false), Some(Box::new(value)))
@@ -1016,10 +1010,7 @@ impl<'s, 'a> Checker<'s, 'a> {
                 if let Some((_, id)) = self.context.params.iter().rev().find(|(n, _)| n == name) {
                     return Ok(Some(Qualifier::Value(Expr::Const {
                         value: Constant::Null,
-                        ty: Type::Param {
-                            id: *id,
-                            nullable: false,
-                        },
+                        ty: Type::param(*id),
                         line: 0,
                     })));
                 }
@@ -1236,15 +1227,7 @@ impl<'s, 'a> Checker<'s, 'a> {
                                 class
                                     .type_params
                                     .iter()
-                                    .map(|p| {
-                                        TypeArg::Type(
-                                            Variance::Invariant,
-                                            Type::Param {
-                                                id: *p,
-                                                nullable: false,
-                                            },
-                                        )
-                                    })
+                                    .map(|p| TypeArg::Type(Variance::Invariant, Type::param(*p)))
                                     .collect(),
                             );
                             let constructors = class.constructors.clone();
@@ -1317,15 +1300,7 @@ impl<'s, 'a> Checker<'s, 'a> {
                 symbol
                     .type_params
                     .iter()
-                    .map(|p| {
-                        TypeArg::Type(
-                            Variance::Invariant,
-                            Type::Param {
-                                id: *p,
-                                nullable: false,
-                            },
-                        )
-                    })
+                    .map(|p| TypeArg::Type(Variance::Invariant, Type::param(*p)))
                     .collect(),
             );
             if symbol.kind == ClassKind::Interface {
@@ -3383,15 +3358,7 @@ impl<'s, 'a> Checker<'s, 'a> {
                     class
                         .type_params
                         .iter()
-                        .map(|p| {
-                            TypeArg::Type(
-                                Variance::Invariant,
-                                Type::Param {
-                                    id: *p,
-                                    nullable: false,
-                                },
-                            )
-                        })
+                        .map(|p| TypeArg::Type(Variance::Invariant, Type::param(*p)))
                         .collect(),
                 );
                 let constructor = class

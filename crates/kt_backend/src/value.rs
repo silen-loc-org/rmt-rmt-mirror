@@ -584,6 +584,7 @@ pub fn value_class<'a>(
     let parameter = ValueParameter {
         noinline: false,
         alias: None,
+        extension: false,
         vararg_element: None,
         name: property.clone(),
         class_name: "kotlin/String".to_owned(),
@@ -610,6 +611,8 @@ pub fn value_class<'a>(
         name: property.clone(),
         class_name: "kotlin/String".to_owned(),
         nullable: false,
+        alias: None,
+        extension: false,
         getter_name: getter.clone(),
         getter_descriptor: format!("(){STRING}"),
         setter_name: String::new(),
@@ -621,6 +624,7 @@ pub fn value_class<'a>(
             vec![ValueParameter {
                 noinline: false,
                 alias: None,
+                extension: false,
                 vararg_element: None,
                 name: "other".to_owned(),
                 class_name: "kotlin/Any".to_owned(),
@@ -656,6 +660,7 @@ pub fn value_class<'a>(
         DEFAULT_FLAGS + HAS_ANNOTATIONS + VALUE_CLASS,
         "kotlin/Any",
         &[],
+        None,
         &[],
         Some(&constructor),
         &[],
@@ -673,7 +678,10 @@ pub fn value_class<'a>(
         false,
         &[],
         Some(property),
-        &["kotlin/jvm/JvmInline".to_owned()],
+        &[kt_metadata::MetaAnnotation {
+            class: "kotlin/jvm/JvmInline".to_owned(),
+            arguments: Vec::new(),
+        }],
     );
     Ok(ClassNode {
         version: JAVA_8_MAJOR_VERSION,

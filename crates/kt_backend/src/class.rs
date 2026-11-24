@@ -358,6 +358,8 @@ pub fn class<'a>(
             name: property.name.clone(),
             class_name: code::metadata_class(&property.ty)?,
             nullable: code::is_marked_nullable(&property.ty),
+            alias: code::type_alias_ref(&class_scope, &class_scope, &property.ty)?,
+            extension: property.ty.is_extension_function(),
             getter_name: if private || is_const {
                 String::new()
             } else {
@@ -401,6 +403,7 @@ pub fn class<'a>(
     };
     let (mut constructor, constructor_lambdas) = constructor_method(
         &name,
+        checked.start_line,
         checked.line,
         &parameters,
         &constructor_descriptor,
@@ -431,7 +434,8 @@ pub fn class<'a>(
     if checked.constructor_defaults.iter().any(Option::is_some) {
         methods.push(constructor_default_method(
             &name,
-            checked.line,
+            checked.start_line,
+            checked.constructor_end_line,
             &parameters,
             &checked.constructor_defaults,
             facades,
@@ -595,20 +599,44 @@ pub fn class<'a>(
     let value_parameters = parameters
         .iter()
         .map(|parameter| {
+            let (class_name, arguments, vararg_element) = match &parameter.vararg_element {
+                Some(element) => (
+                    "kotlin/Array".to_owned(),
+                    code::type_args_refs(
+                        &class_scope,
+                        &class_scope,
+                        &[kt_front::types::TypeArg::Type(
+                            kt_front::types::Variance::Invariant,
+                            element.clone(),
+                        )],
+                    )?,
+                    Some(Box::new(code::type_signature_ref(
+                        &class_scope,
+                        &class_scope,
+                        element,
+                    )?)),
+                ),
+                None => (
+                    code::metadata_class(&parameter.ty)?,
+                    code::type_argument_refs(&class_scope, &class_scope, &parameter.ty)?,
+                    None,
+                ),
+            };
             Ok(ValueParameter {
                 noinline: parameter.noinline,
                 name: parameter.name.clone(),
-                class_name: code::metadata_class(&parameter.ty)?,
+                class_name,
                 nullable: code::is_marked_nullable(&parameter.ty),
                 type_parameter: code::type_parameter_reference(
                     &class_scope,
                     &class_scope,
                     &parameter.ty,
                 ),
-                arguments: code::type_argument_refs(&class_scope, &class_scope, &parameter.ty)?,
+                arguments,
                 declares_default: parameter.has_default,
-                alias: None,
-                vararg_element: None,
+                alias: code::type_alias_ref(&class_scope, &class_scope, &parameter.ty)?,
+                extension: parameter.ty.is_extension_function(),
+                vararg_element,
             })
         })
         .collect::<Result<Vec<_>, String>>()?;
@@ -616,6 +644,10 @@ pub fn class<'a>(
     let superclass_arguments = match superclass_type {
         Some(ty) => code::type_argument_refs(&[], &class_scope, ty)?,
         None => Vec::new(),
+    };
+    let superclass_alias = match superclass_type {
+        Some(ty) => code::type_alias_ref(&[], &class_scope, ty)?,
+        None => None,
     };
     let (interfaces, interface_metadata) =
         interface_supertypes(&symbol.supertypes, facades, &class_scope)?;
@@ -650,11 +682,18 @@ pub fn class<'a>(
         .iter()
         .map(|secondary| secondary_signature(secondary, &class_scope))
         .collect::<Result<Vec<_>, String>>()?;
+    let class_deprecation = checked
+        .deprecated
+        .clone()?
+        .map(crate::facade::deprecation_of);
+    let class_meta_annotations: Vec<kt_metadata::MetaAnnotation> =
+        class_deprecation.iter().map(|d| d.meta.clone()).collect();
     let (d1, d2) = encode_class(
         &name,
         class_flags,
         &super_name_metadata,
         &superclass_arguments,
+        superclass_alias.as_ref(),
         &interface_metadata,
         Some(&ConstructorSignature {
             jvm_name: None,
@@ -680,7 +719,7 @@ pub fn class<'a>(
         false,
         &class_names,
         None,
-        &[],
+        &class_meta_annotations,
     );
     // The class itself when it is nested, then the nested classes of the class in declaration order.
     let mut inner_classes: Vec<InnerClassNode> = Vec::new();
@@ -693,17 +732,28 @@ pub fn class<'a>(
             format!("{}.{nested}", symbol.id.relative),
         ))
     }));
+    let mut visible_annotations = Vec::new();
+    if let Some(deprecation) = &class_deprecation {
+        visible_annotations.push(deprecation.class_file.clone());
+    }
+    visible_annotations.push(metadata_annotation(CLASS_KIND, d1, d2));
     Ok(ClassNode {
         version: JAVA_8_MAJOR_VERSION,
         access: {
             let public = if private { 0 } else { op::ACC_PUBLIC };
-            if abstract_class {
+            let deprecated = if class_deprecation.is_some() {
+                op::ACC_DEPRECATED
+            } else {
+                0
+            };
+            let base = if abstract_class {
                 public | op::ACC_SUPER | op::ACC_ABSTRACT
             } else if open {
                 public | op::ACC_SUPER
             } else {
                 public | op::ACC_FINAL | op::ACC_SUPER
-            }
+            };
+            base | deprecated
         },
         name,
         signature,
@@ -715,7 +765,7 @@ pub fn class<'a>(
         copy_order: false,
         header_outer: None,
         inner_classes,
-        visible_annotations: vec![metadata_annotation(CLASS_KIND, d1, d2)],
+        visible_annotations,
         invisible_annotations: Vec::new(),
         fields,
         methods,
@@ -1020,18 +1070,23 @@ fn initialize_properties<'a>(
             continue;
         }
         let descriptor = code::descriptor(&initialized.symbol.ty)?;
-        code.line(initialized.line);
+        code.line(initializer.line());
         if !statics {
             code.insn(Insn::Var(op::ALOAD, 0));
         }
         let saved = code.save_slots();
         let function = std::mem::replace(&mut code.function_name, initialized.symbol.name.clone());
+        let saved_enclosing = if !statics {
+            code.enclosing_method.replace("<init>".to_owned())
+        } else {
+            code.enclosing_method.clone()
+        };
         let pushed = code::expression(code, facades, initializer);
         code.function_name = function;
+        code.enclosing_method = saved_enclosing;
         let mut pushed = pushed?;
-        // A static field takes a value of its declared class (a reference of another type is cast to it).
-        if statics && pushed.starts_with('L') && descriptor.starts_with('L') && pushed != descriptor
-        {
+        // A field takes a value of its declared class (a reference of another type is cast to it).
+        if pushed.starts_with('L') && descriptor.starts_with('L') && pushed != descriptor {
             code::checkcast_parameter(code, initializer, &pushed, &initialized.symbol.ty)?;
             pushed = descriptor.clone();
         }
@@ -1055,6 +1110,7 @@ fn initialize_properties<'a>(
 #[allow(clippy::too_many_arguments)]
 fn constructor_method<'a>(
     class: &str,
+    start_line: u32,
     line: u32,
     parameters: &[&kt_front::symbols::ValueParam],
     descriptor: &str,
@@ -1101,9 +1157,9 @@ fn constructor_method<'a>(
             ));
         }
     }
-    code.line(line);
+    code.line(start_line);
     code.function_descriptor = descriptor.to_owned();
-    super_constructor_call(&mut code, line, super_call, super_locals, facades)?;
+    super_constructor_call(&mut code, start_line, super_call, super_locals, facades)?;
     for property in properties {
         let slot = parameters
             .iter()
@@ -1133,7 +1189,13 @@ fn constructor_method<'a>(
         );
     }
     initialize_properties_and_inits(&mut code, class, facades, initializers, init_blocks, false)?;
-    code.line(line);
+    if !properties.is_empty()
+        || !initializers.is_empty()
+        || !init_blocks.is_empty()
+        || super_call.is_some()
+    {
+        code.line(line);
+    }
     code.op(op::RETURN);
     let end = code.new_label();
     code.mark(end);
@@ -1725,6 +1787,8 @@ fn interface_class<'a>(
             name: property.name.clone(),
             class_name: code::metadata_class(&property.ty)?,
             nullable: code::is_marked_nullable(&property.ty),
+            alias: code::type_alias_ref(&class_scope, &class_scope, &property.ty)?,
+            extension: property.ty.is_extension_function(),
             getter_name: code::getter_name(&property.name),
             getter_descriptor: format!("(){descriptor}"),
             setter_name: String::new(),
@@ -1744,11 +1808,18 @@ fn interface_class<'a>(
     } else {
         0
     };
+    let iface_deprecation = checked
+        .deprecated
+        .clone()?
+        .map(crate::facade::deprecation_of);
+    let iface_meta_annotations: Vec<kt_metadata::MetaAnnotation> =
+        iface_deprecation.iter().map(|d| d.meta.clone()).collect();
     let (d1, d2) = encode_class(
         &name,
         DEFAULT_FLAGS + INTERFACE_KIND + modality + fun_interface,
         "kotlin/Any",
         &[],
+        None,
         &interface_metadata,
         None,
         &[],
@@ -1763,7 +1834,7 @@ fn interface_class<'a>(
         false,
         &metadata_type_parameters(symbol, facades, &class_scope)?,
         None,
-        &[],
+        &iface_meta_annotations,
     );
     let mut inner_classes = Vec::new();
     if symbol.id.relative.contains('.') {
@@ -1788,9 +1859,21 @@ fn interface_class<'a>(
     if has_defaults {
         inner_classes.push(inner_class_entry(&impls));
     }
+    let mut visible_annotations = Vec::new();
+    if let Some(deprecation) = &iface_deprecation {
+        visible_annotations.push(deprecation.class_file.clone());
+    }
+    visible_annotations.push(metadata_annotation(CLASS_KIND, d1, d2));
     Ok(ClassNode {
         version: JAVA_8_MAJOR_VERSION,
-        access: op::ACC_PUBLIC | op::ACC_INTERFACE | op::ACC_ABSTRACT,
+        access: op::ACC_PUBLIC
+            | op::ACC_INTERFACE
+            | op::ACC_ABSTRACT
+            | if iface_deprecation.is_some() {
+                op::ACC_DEPRECATED
+            } else {
+                0
+            },
         name,
         signature,
         super_name: Some("java/lang/Object".to_owned()),
@@ -1801,7 +1884,7 @@ fn interface_class<'a>(
         copy_order: false,
         header_outer: None,
         inner_classes,
-        visible_annotations: vec![metadata_annotation(CLASS_KIND, d1, d2)],
+        visible_annotations,
         invisible_annotations: Vec::new(),
         fields,
         methods,
@@ -2055,12 +2138,15 @@ fn enum_class<'a>(
     let enum_super_arg = TypeArgRef::Class {
         name: name.clone(),
         nullable: false,
+        alias: None,
+        parameter_name: None,
     };
     let (d1, d2) = encode_class(
         &name,
         visibility + ENUM_KIND + ENUM_HAS_ENTRIES,
         "kotlin/Enum",
         std::slice::from_ref(&enum_super_arg),
+        None,
         &[],
         Some(&ConstructorSignature {
             jvm_name: None,
@@ -2703,7 +2789,7 @@ fn companion_statics<'a>(
                 Vec::new(),
             ));
         }
-        code.line(initialized.line);
+        code.line(initializer.line());
         code.reference_scope = Some(companion_name.clone());
         let function = std::mem::replace(&mut code.function_name, property.name.clone());
         let pushed = code::expression(&mut code, facades, initializer);
@@ -2984,7 +3070,8 @@ fn companion_class<'a>(
     let mut methods = vec![
         constructor_method(
             &name,
-            checked.line,
+            checked.start_line,
+            checked.start_line,
             &[],
             "()V",
             &[],
@@ -3052,6 +3139,8 @@ fn companion_class<'a>(
                 name: property.name.clone(),
                 class_name: code::metadata_class(&property.ty)?,
                 nullable: false,
+                alias: code::type_alias_ref(&[], &[], &property.ty)?,
+                extension: property.ty.is_extension_function(),
                 getter_name: String::new(),
                 getter_descriptor: String::new(),
                 setter_name: String::new(),
@@ -3093,6 +3182,8 @@ fn companion_class<'a>(
                 name: property.name.clone(),
                 class_name: code::metadata_class(&property.ty)?,
                 nullable: false,
+                alias: code::type_alias_ref(&[], &[], &property.ty)?,
+                extension: property.ty.is_extension_function(),
                 getter_name: getter,
                 getter_descriptor: format!("(){descriptor}"),
                 setter_name: String::new(),
@@ -3186,6 +3277,8 @@ fn companion_class<'a>(
             name: property.name.clone(),
             class_name: code::metadata_class(&property.ty)?,
             nullable: code::is_marked_nullable(&property.ty),
+            alias: code::type_alias_ref(&[], &[], &property.ty)?,
+            extension: property.ty.is_extension_function(),
             getter_name: if private { String::new() } else { getter },
             getter_descriptor: if private {
                 String::new()
@@ -3221,6 +3314,7 @@ fn companion_class<'a>(
         DEFAULT_FLAGS + COMPANION_KIND,
         "kotlin/Any",
         &[],
+        None,
         &[],
         Some(&ConstructorSignature {
             jvm_name: None,
@@ -3309,23 +3403,13 @@ pub fn default_impls<'a>(
         return Ok(None);
     }
     let class_scope = class_type_scope(symbol)?;
-    let receiver_type = Type::Class {
-        id: symbol.id.clone(),
-        args: class_scope
+    let receiver_type = Type::class(
+        symbol.id.clone(),
+        class_scope
             .iter()
-            .map(|(id, _)| {
-                kt_front::types::TypeArg::Type(
-                    Variance::Invariant,
-                    Type::Param {
-                        id: *id,
-                        nullable: false,
-                    },
-                )
-            })
+            .map(|(id, _)| kt_front::types::TypeArg::Type(Variance::Invariant, Type::param(*id)))
             .collect(),
-        nullable: false,
-        extension: false,
-    };
+    );
     let interface = symbol.id.internal_name();
     let mut methods = Vec::new();
     for function in functions {
@@ -3767,7 +3851,11 @@ fn inherited_default_bridge(
 /// The JVM interface names of the interface supertypes of a class (a function type is its JVM
 /// interface), and their Kotlin names with their type arguments, which the metadata records.
 /// The metadata of the interfaces of a class: each interface's class name and its type arguments.
-type SupertypeMetadata = Vec<(String, Vec<kt_metadata::TypeArgRef>)>;
+type SupertypeMetadata = Vec<(
+    String,
+    Vec<kt_metadata::TypeArgRef>,
+    Option<kt_metadata::AliasRef>,
+)>;
 
 fn interface_supertypes(
     supertypes: &[Type],
@@ -3791,10 +3879,12 @@ fn interface_supertypes(
         .iter()
         .filter_map(|ty| match ty {
             // A supertype names a type parameter of the class by its name, not its index.
-            Type::Class { id, .. } => Some(
-                code::type_argument_refs(&[], scope, ty)
-                    .map(|arguments| (id.internal_name(), arguments)),
-            ),
+            Type::Class { id, .. } => Some(code::type_argument_refs(&[], scope, ty).and_then(
+                |arguments| {
+                    let alias = code::type_alias_ref(&[], scope, ty)?;
+                    Ok((id.internal_name(), arguments, alias))
+                },
+            )),
             _ => None,
         })
         .collect::<Result<_, String>>()?;
@@ -3982,6 +4072,10 @@ fn anonymous_class<'a>(
         Some(ty) => code::type_argument_refs(&[], &[], ty)?,
         None => Vec::new(),
     };
+    let superclass_alias = match superclass_type {
+        Some(ty) => code::type_alias_ref(&[], &[], ty)?,
+        None => None,
+    };
     let signature = supertype_signature(&superclass, &symbol.supertypes, facades, &[])?;
     let mut fields = Fields::default();
     let mut captured_values = Vec::new();
@@ -4074,7 +4168,9 @@ fn anonymous_class<'a>(
         });
     }
     // The body properties with an initializer are fields, set by the constructor after the superclass
-    // call, as a named class's are.
+    // call, as a named class's are. kotlinc lists declared property fields before synthetic captures.
+    let mut property_fields = Vec::new();
+    let mut property_signatures = Vec::new();
     for initialized in &checked.property_initializers {
         if initialized.delegate.is_some() {
             return Err(format!(
@@ -4085,20 +4181,60 @@ fn anonymous_class<'a>(
         if initialized.initializer.is_none() {
             continue;
         }
-        field_nodes.push(FieldNode {
-            access: if initialized.symbol.is_var {
+        let property = &initialized.symbol;
+        let descriptor = code::descriptor(&property.ty)?;
+        property_fields.push(FieldNode {
+            access: if property.is_var {
                 op::ACC_PRIVATE
             } else {
                 op::ACC_PRIVATE | op::ACC_FINAL
             },
-            name: initialized.symbol.name.clone(),
-            descriptor: code::descriptor(&initialized.symbol.ty)?,
-            signature: None,
+            name: property.name.clone(),
+            descriptor: descriptor.clone(),
+            signature: generic_property_signature(&property.ty, &[])?,
             constant: None::<Constant>,
             visible_annotations: Vec::new(),
             invisible_annotations: Vec::new(),
         });
+        let private = property.visibility == Visibility::Private;
+        property_signatures.push(PropertySignature {
+            declared: property
+                .declaration
+                .map_or(initialized.line, |declaration| declaration.line),
+            has_field: true,
+            field_name: None,
+            getter_flags: 0,
+            arguments: code::type_argument_refs(&[], &[], &property.ty)?,
+            type_parameter: None,
+            field_descriptor: None,
+            flags: if private {
+                514
+            } else if property.is_var {
+                518 | (1 << 9) | (1 << 10)
+            } else {
+                0
+            },
+            name: property.name.clone(),
+            class_name: code::metadata_class(&property.ty)?,
+            nullable: code::is_marked_nullable(&property.ty),
+            alias: code::type_alias_ref(&[], &[], &property.ty)?,
+            extension: property.ty.is_extension_function(),
+            getter_name: if private {
+                String::new()
+            } else {
+                code::getter_name(&property.name)
+            },
+            getter_descriptor: if private {
+                String::new()
+            } else {
+                format!("(){descriptor}")
+            },
+            setter_name: String::new(),
+            setter_descriptor: String::new(),
+        });
     }
+    property_fields.extend(field_nodes);
+    let field_nodes = property_fields;
     let (constructor, constructor_lambdas) = anonymous_constructor(
         &name,
         checked.line,
@@ -4207,10 +4343,11 @@ fn anonymous_class<'a>(
         LOCAL_CLASS_FLAGS,
         &super_name_metadata,
         &superclass_arguments,
+        superclass_alias.as_ref(),
         &interface_metadata,
         None,
         &[],
-        &[],
+        &property_signatures,
         &signatures,
         &[],
         &[],
@@ -4291,6 +4428,7 @@ const LOCAL_CLASS_FLAGS: i32 = 10;
 fn constructor_default_method<'a>(
     class: &str,
     line: u32,
+    end_line: u32,
     parameters: &[&kt_front::symbols::ValueParam],
     defaults: &[Option<kt_front::fir::Expr<'a>>],
     facades: &Module<'a>,
@@ -4316,10 +4454,12 @@ fn constructor_default_method<'a>(
         };
         let (slot, parameter_descriptor) = &slots[index];
         let unchanged = code.new_label();
+        code.line(line);
         code.load("I", mask);
         code.push_int(1 << index);
         code.op(op::IAND);
         code.insn(Insn::Jump(op::IFEQ, unchanged));
+        code.line(default.line());
         let non_null = parameters
             .get(index)
             .is_some_and(|parameter| !code::is_nullable(&parameter.ty));
@@ -4335,6 +4475,7 @@ fn constructor_default_method<'a>(
         code.store(parameter_descriptor, *slot);
         code.mark(unchanged);
     }
+    code.line(line);
     code.insn(Insn::Var(op::ALOAD, 0));
     for (slot, parameter_descriptor) in &slots {
         code.load(parameter_descriptor, *slot);
@@ -4349,6 +4490,7 @@ fn constructor_default_method<'a>(
         ),
         false,
     ));
+    code.line(end_line);
     code.op(op::RETURN);
     let end = code.new_label();
     code.mark(end);
@@ -4428,7 +4570,7 @@ fn super_constructor_call<'a>(
             code.set_names(super_locals);
             let function = std::mem::replace(&mut code.function_name, "_init_".to_owned());
             code.reference_unnamed = true;
-            let mask = code::arguments_with_lines(code, facades, constructor, args);
+            let mask = code::arguments_with_lines(code, facades, constructor, args, line);
             code.reference_unnamed = false;
             code.function_name = function;
             let mask = mask?;
@@ -4589,11 +4731,19 @@ fn secondary_signature<'a>(
             let (class_name, arguments, vararg_element) = match &parameter.vararg_element {
                 Some(element) => (
                     "kotlin/Array".to_owned(),
-                    vec![kt_metadata::TypeArgRef::Class {
-                        name: code::metadata_class(element)?,
-                        nullable: code::is_marked_nullable(element),
-                    }],
-                    Some(code::metadata_class(element)?),
+                    code::type_args_refs(
+                        class_scope,
+                        class_scope,
+                        &[kt_front::types::TypeArg::Type(
+                            kt_front::types::Variance::Invariant,
+                            element.clone(),
+                        )],
+                    )?,
+                    Some(Box::new(code::type_signature_ref(
+                        class_scope,
+                        class_scope,
+                        element,
+                    )?)),
                 ),
                 None => (
                     code::metadata_class(&parameter.ty)?,
@@ -4613,7 +4763,8 @@ fn secondary_signature<'a>(
                 ),
                 arguments,
                 declares_default: parameter.has_default,
-                alias: None,
+                alias: code::type_alias_ref(class_scope, class_scope, &parameter.ty)?,
+                extension: parameter.ty.is_extension_function(),
                 vararg_element,
             })
         })

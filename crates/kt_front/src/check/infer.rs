@@ -57,13 +57,7 @@ impl<'s, 'a> Inference<'s, 'a> {
             self.order.push(fresh);
             map.insert(
                 *param,
-                TypeArg::Type(
-                    Variance::Invariant,
-                    Type::Param {
-                        id: fresh,
-                        nullable: false,
-                    },
-                ),
+                TypeArg::Type(Variance::Invariant, Type::param(fresh)),
             );
         }
         // The bounds of the variables refer to the variables.

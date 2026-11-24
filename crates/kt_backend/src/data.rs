@@ -715,6 +715,8 @@ pub fn metadata<'a>(
             flags,
         )?;
         component.return_arguments = code::type_argument_refs(scope, scope, &property.ty)?;
+        component.return_alias = code::type_alias_ref(scope, scope, &property.ty)?;
+        component.return_extension = property.ty.is_extension_function();
         component.return_type_parameter =
             code::type_parameter_reference(scope, scope, &property.ty);
         if component.return_type_parameter.is_some()
@@ -737,6 +739,7 @@ pub fn metadata<'a>(
         .map(|index| TypeArgRef::Param {
             reference: TypeParamRef::Class(index as i32),
             nullable: false,
+            parameter_name: None,
         })
         .collect();
     // A type parameter's erasure, and a nullable primitive's box, are written as the JVM descriptor of `copy`.
@@ -758,6 +761,7 @@ pub fn metadata<'a>(
             vec![ValueParameter {
                 noinline: false,
                 alias: None,
+                extension: false,
                 vararg_element: None,
                 name: "other".to_owned(),
                 class_name: "kotlin/Any".to_owned(),
@@ -792,7 +796,8 @@ pub fn metadata<'a>(
 fn value_parameter(name: &str, ty: &Type, scope: &TypeScope) -> Result<ValueParameter, String> {
     Ok(ValueParameter {
         noinline: false,
-        alias: None,
+        alias: code::type_alias_ref(scope, scope, ty)?,
+        extension: ty.is_extension_function(),
         vararg_element: None,
         name: name.to_owned(),
         class_name: code::metadata_class(ty)?,
@@ -834,6 +839,7 @@ pub(crate) fn function_named(
         jvm_name: None,
         receiver: None,
         return_alias: None,
+        return_extension: false,
         type_parameters: Vec::new(),
         name: name.to_owned(),
         parameters,
@@ -857,6 +863,7 @@ pub fn object_metadata() -> Vec<FunctionSignature> {
             vec![ValueParameter {
                 noinline: false,
                 alias: None,
+                extension: false,
                 vararg_element: None,
                 name: "other".to_owned(),
                 class_name: "kotlin/Any".to_owned(),

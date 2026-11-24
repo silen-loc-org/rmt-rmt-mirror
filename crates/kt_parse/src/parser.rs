@@ -465,6 +465,7 @@ impl Parser {
                 modifiers: Modifiers::default(),
                 parameters,
                 line,
+                end_line: self.last_line(),
             }));
         }
         let found = self.attempt(|p| {
@@ -478,6 +479,7 @@ impl Parser {
                 modifiers,
                 parameters,
                 line,
+                end_line: p.last_line(),
             })
         });
         Ok(found)

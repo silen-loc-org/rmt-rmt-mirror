@@ -55,7 +55,7 @@ pub fn facade_name(package: &str, source_file: &str) -> String {
 /// A `@Deprecated` annotation of a function: the annotation in the class file and in the metadata.
 #[derive(Clone)]
 pub struct Deprecation {
-    class_file: AnnotationNode,
+    pub(crate) class_file: AnnotationNode,
     pub meta: MetaAnnotation,
 }
 
@@ -156,9 +156,8 @@ fn alias_ref(
     scope: &[(kt_front::types::TypeParamId, String)],
 ) -> Result<kt_metadata::AliasRef, String> {
     Ok(kt_metadata::AliasRef {
-        name: alias.name.clone(),
         class_name: alias.class_name.clone(),
-        cross_file: alias.cross_file,
+        nullable: false,
         arguments: code::type_args_refs(class_scope, scope, &alias.args)?,
     })
 }
@@ -317,7 +316,8 @@ pub fn class<'a>(
                     type_parameter: None,
                     arguments: code::type_argument_refs(&[], &[], &property.symbol.ty)?,
                     declares_default: false,
-                    alias: None,
+                    alias: code::type_alias_ref(&[], &[], &property.symbol.ty)?,
+                    extension: property.symbol.ty.is_extension_function(),
                     vararg_element: None,
                 },
                 private,
@@ -495,13 +495,48 @@ fn property_getter<'a>(
 ) -> Result<MethodNode, String> {
     let mut code = Code::default();
     let name = code::getter_name(&property.symbol.name);
+    let receiver_desc = property
+        .symbol
+        .receiver
+        .as_ref()
+        .map(code::descriptor)
+        .transpose()?;
+    let method_descriptor = match &receiver_desc {
+        Some(receiver) => format!("({receiver}){descriptor}"),
+        None => format!("(){descriptor}"),
+    };
     let start = code.new_label();
     code.mark(start);
+    let mut parameter_annotations = Vec::new();
+    if let (Some(receiver_ty), Some(receiver_desc)) = (&property.symbol.receiver, &receiver_desc) {
+        let local_name = format!("$this${}", property.symbol.name);
+        let slot = code.anonymous_parameter(&local_name, receiver_desc, start);
+        code.receiver = Some(slot);
+        parameter_annotations.push(
+            nullability(receiver_ty)
+                .map(annotation)
+                .into_iter()
+                .collect::<Vec<_>>(),
+        );
+        if property.symbol.visibility != Visibility::Private
+            && nullability(receiver_ty) == Some(NOT_NULL)
+        {
+            code.insn(Insn::Var(op::ALOAD, i32::from(slot)));
+            code.insn(Insn::Ldc(Constant::String("<this>".to_owned())));
+            code.insn(Insn::Method(
+                op::INVOKESTATIC,
+                "kotlin/jvm/internal/Intrinsics".to_owned(),
+                "checkNotNullParameter".to_owned(),
+                "(Ljava/lang/Object;Ljava/lang/String;)V".to_owned(),
+                false,
+            ));
+        }
+    }
     match &property.getter {
         Some(getter) if property.initializer.is_none() => {
             code.owner = facade.to_owned();
             code.function_name = name.clone();
-            code.function_descriptor = format!("(){descriptor}");
+            code.function_descriptor = method_descriptor.clone();
             if let Origin::Source { file } = &property.symbol.origin {
                 code.file = *file;
             }
@@ -529,18 +564,30 @@ fn property_getter<'a>(
     code.return_value(descriptor);
     let end = code.new_label();
     code.mark(end);
+    let signature = if let Some(ret_sig) = generic_property_signature(&property.symbol.ty, &[])? {
+        let recv_sig = match &property.symbol.receiver {
+            Some(recv) => code::parameter_generic_descriptor(recv, &[], facades)?,
+            None => String::new(),
+        };
+        Some(format!("({recv_sig}){ret_sig}"))
+    } else if let Some(recv) = &property.symbol.receiver
+        && code::has_type_arguments(recv)
+    {
+        let recv_sig = code::parameter_generic_descriptor(recv, &[], facades)?;
+        Some(format!("({recv_sig}){descriptor}"))
+    } else {
+        None
+    };
+    let private = property.symbol.visibility == Visibility::Private;
     Ok(MethodNode {
-        access: if property.symbol.visibility == Visibility::Private {
+        access: if private {
             op::ACC_PRIVATE | op::ACC_STATIC | op::ACC_FINAL
         } else {
             op::ACC_PUBLIC | op::ACC_STATIC | op::ACC_FINAL
         },
         name,
-        descriptor: format!("(){descriptor}"),
-        signature: generic_property_signature(&property.symbol.ty, &[])
-            .ok()
-            .flatten()
-            .map(|s| format!("(){s}")),
+        descriptor: method_descriptor,
+        signature,
         exceptions: Vec::new(),
         visible_annotations: Vec::new(),
         invisible_annotations: nullability(&property.symbol.ty)
@@ -548,7 +595,13 @@ fn property_getter<'a>(
             .into_iter()
             .collect(),
         visible_parameter_annotations: Vec::new(),
-        invisible_parameter_annotations: Vec::new(),
+        invisible_parameter_annotations: if !private
+            && parameter_annotations.iter().any(|a| !a.is_empty())
+        {
+            parameter_annotations
+        } else {
+            Vec::new()
+        },
         code: Some(code.finish(end)),
     })
 }
@@ -1320,9 +1373,10 @@ fn generic_signature<'a>(
     let generic = |ty: &kt_front::types::Type| {
         code::has_type_arguments(ty) || code::scoped_type_parameter(ty, scope).is_some()
     };
-    // A `vararg` is written as its plain array descriptor, without type arguments.
-    let generic_parameter = |value: &kt_front::symbols::ValueParam| {
-        value.vararg_element.is_none() && generic(&value.ty)
+    // A `vararg` is generic when its element type is generic (`vararg formData: Pair<String, String?>`).
+    let generic_parameter = |value: &kt_front::symbols::ValueParam| match &value.vararg_element {
+        Some(element) => generic(element),
+        None => generic(&value.ty),
     };
     if names.is_empty()
         && !symbol.params.iter().any(generic_parameter)
@@ -1353,10 +1407,12 @@ fn generic_signature<'a>(
         text.push_str(&generic_type(scope, receiver, true, module)?);
     }
     for value in &symbol.params {
-        text.push_str(&if value.vararg_element.is_some() {
-            code::parameter_descriptor(value)?
-        } else {
-            generic_type(scope, &value.ty, true, module)?
+        text.push_str(&match &value.vararg_element {
+            Some(element) if generic(element) => {
+                format!("[{}", generic_type(scope, element, true, module)?)
+            }
+            Some(_) => code::parameter_descriptor(value)?,
+            None => generic_type(scope, &value.ty, true, module)?,
         });
     }
     text.push(')');
@@ -1479,19 +1535,7 @@ pub(crate) fn metadata_bounds(
     bounds
         .iter()
         .filter(|bound| !is_default_any_bound(bound))
-        .map(|bound| {
-            let type_parameter = code::type_parameter_reference(class_scope, scope, bound);
-            let class_name = match type_parameter {
-                Some(_) => String::new(),
-                None => code::metadata_class(bound)?,
-            };
-            Ok(kt_metadata::TypeSignature {
-                class_name,
-                nullable: code::is_marked_nullable(bound),
-                arguments: code::type_argument_refs(class_scope, scope, bound)?,
-                type_parameter,
-            })
-        })
+        .map(|bound| code::type_signature_ref(class_scope, scope, bound))
         .collect()
 }
 
@@ -1928,7 +1972,8 @@ pub fn lower_function<'a>(
                     type_parameter: type_parameter_name(&fields.type_params, &scope, receiver),
                     arguments: code::type_argument_refs(&fields.type_params, &scope, receiver)?,
                     declares_default: false,
-                    alias: None,
+                    alias: code::type_alias_ref(&fields.type_params, &scope, receiver)?,
+                    extension: receiver.is_extension_function(),
                     vararg_element: None,
                 })
             })
@@ -1954,6 +1999,16 @@ pub fn lower_function<'a>(
             .iter()
             .enumerate()
             .map(|(index, value)| {
+                let alias = match code::type_alias_ref(&fields.type_params, &scope, &value.ty)? {
+                    Some(alias) => Some(alias),
+                    None => function
+                        .parameter_aliases
+                        .get(index)
+                        .cloned()
+                        .flatten()
+                        .map(|alias| alias_ref(&alias, &fields.type_params, &scope))
+                        .transpose()?,
+                };
                 Ok(ValueParameter {
                     noinline: value.noinline,
                     name: value.name.clone(),
@@ -1964,24 +2019,25 @@ pub fn lower_function<'a>(
                     nullable: code::is_marked_nullable(&value.ty),
                     type_parameter: type_parameter_name(&fields.type_params, &scope, &value.ty),
                     arguments: match &value.vararg_element {
-                        Some(element) => {
-                            vec![kt_metadata::TypeArgRef::Class {
-                                name: code::metadata_class(element)?,
-                                nullable: code::is_marked_nullable(element),
-                            }]
-                        }
+                        Some(element) => code::type_args_refs(
+                            &fields.type_params,
+                            &scope,
+                            &[kt_front::types::TypeArg::Type(
+                                kt_front::types::Variance::Invariant,
+                                element.clone(),
+                            )],
+                        )?,
                         None => code::type_argument_refs(&fields.type_params, &scope, &value.ty)?,
                     },
                     declares_default: value.has_default,
-                    alias: function
-                        .parameter_aliases
-                        .get(index)
-                        .cloned()
-                        .flatten()
-                        .map(|alias| alias_ref(&alias, &fields.type_params, &scope))
-                        .transpose()?,
+                    alias,
+                    extension: value.ty.is_extension_function(),
                     vararg_element: match &value.vararg_element {
-                        Some(element) => Some(code::metadata_class(element)?),
+                        Some(element) => Some(Box::new(code::type_signature_ref(
+                            &fields.type_params,
+                            &scope,
+                            element,
+                        )?)),
                         None => None,
                     },
                 })
@@ -1999,11 +2055,16 @@ pub fn lower_function<'a>(
             &scope,
             &symbol.return_type,
         ),
-        return_alias: function
-            .return_alias
-            .as_ref()
-            .map(|alias| alias_ref(alias, &fields.type_params, &scope))
-            .transpose()?,
+        return_alias: match code::type_alias_ref(&fields.type_params, &scope, &symbol.return_type)?
+        {
+            Some(alias) => Some(alias),
+            None => function
+                .return_alias
+                .as_ref()
+                .map(|alias| alias_ref(alias, &fields.type_params, &scope))
+                .transpose()?,
+        },
+        return_extension: symbol.return_type.is_extension_function(),
         jvm_descriptor: (has_vararg
             || erases_type_parameter(symbol, &scope)
             || value_mangled

@@ -121,6 +121,10 @@ pub struct CheckedClass<'a> {
     pub line: u32,
     /// The line where the class declaration starts: its first annotation's, else `line`.
     pub start_line: u32,
+    /// The closing line of the primary constructor's parameter list (`)`), or `line` if none.
+    pub constructor_end_line: u32,
+    /// The `@Deprecated` annotation on the class, if any.
+    pub deprecated: Result<Option<crate::deprecation::Deprecated>, String>,
     /// The line of the first enum entry (the class's line for a class without entries), which an
     /// enum's static initializer is at.
     pub entry_line: u32,
@@ -642,15 +646,7 @@ impl<'s, 'a> Checker<'s, 'a> {
                 class
                     .type_params
                     .iter()
-                    .map(|p| {
-                        TypeArg::Type(
-                            Variance::Invariant,
-                            Type::Param {
-                                id: *p,
-                                nullable: false,
-                            },
-                        )
-                    })
+                    .map(|p| TypeArg::Type(Variance::Invariant, Type::param(*p)))
                     .collect(),
             );
             let value = if matches!(class.kind, ClassKind::Object | ClassKind::Companion) {
@@ -869,6 +865,11 @@ impl<'s, 'a> Checker<'s, 'a> {
                 .annotations
                 .first()
                 .map_or(declaration.line, |annotation| annotation.line),
+            constructor_end_line: declaration
+                .primary_constructor
+                .as_ref()
+                .map_or(declaration.line, |primary| primary.end_line),
+            deprecated: crate::deprecation::deprecated(&declaration.modifiers),
             enclosing: None,
             super_call,
             super_locals,
@@ -1245,6 +1246,8 @@ impl<'s, 'a> Checker<'s, 'a> {
             entry_line: line,
             entry_lines: Vec::new(),
             start_line: line,
+            constructor_end_line: line,
+            deprecated: Ok(None),
             enclosing: self.enclosing.clone(),
             super_call,
             super_locals: Vec::new(),

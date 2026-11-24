@@ -146,15 +146,7 @@ pub fn overridden_functions<'a>(
         class
             .type_params
             .iter()
-            .map(|id| {
-                TypeArg::Type(
-                    Variance::Invariant,
-                    Type::Param {
-                        id: *id,
-                        nullable: false,
-                    },
-                )
-            })
+            .map(|id| TypeArg::Type(Variance::Invariant, Type::param(*id)))
             .collect(),
     );
     let key = signature_key(session, function, &HashMap::new());

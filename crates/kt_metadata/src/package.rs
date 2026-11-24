@@ -43,6 +43,7 @@ pub(crate) const FIELD_TYPE_ARGUMENT: u32 = 2;
 pub(crate) const FIELD_ARGUMENT_TYPE: u32 = 2;
 const FIELD_TYPE_NULLABLE: u32 = 3;
 pub(crate) const FIELD_TYPE_ABBREVIATED_TYPE: u32 = 13;
+pub(crate) const FIELD_TYPE_ANNOTATION: u32 = 100;
 const FIELD_TYPE_ALIAS_NAME: u32 = 12;
 const FIELD_PACKAGE_TYPE_ALIAS: u32 = 5;
 const FIELD_TYPE_ALIAS_NAME_FIELD: u32 = 2;
@@ -92,16 +93,22 @@ pub enum TypeArgRef {
     Class {
         name: String,
         nullable: bool,
+        alias: Option<Box<AliasRef>>,
+        parameter_name: Option<String>,
     },
     /// A class with its own type arguments, such as `Pair<String, String>` in `List<Pair<...>>`.
     Generic {
         class: String,
         nullable: bool,
         arguments: Vec<TypeArgRef>,
+        alias: Option<Box<AliasRef>>,
+        parameter_name: Option<String>,
+        extension: bool,
     },
     Param {
         reference: TypeParamRef,
         nullable: bool,
+        parameter_name: Option<String>,
     },
     Projected {
         projection: i32,
@@ -116,8 +123,41 @@ pub const PROJECTION_IN: i32 = 0;
 pub const PROJECTION_OUT: i32 = 1;
 pub const PROJECTION_STAR: i32 = 3;
 
+pub(crate) fn parameter_name_annotation(strings: &mut StringTable, name: &str) -> Message {
+    let class_id = strings.class_name_index("kotlin/ParameterName");
+    let key = strings.string_index("name");
+    let val = strings.string_index(name);
+    let mut value = Message::new();
+    value.int32(FIELD_VALUE_TYPE, VALUE_TYPE_STRING);
+    value.int32(FIELD_VALUE_STRING, val);
+    let mut argument = Message::new();
+    argument.int32(FIELD_ARGUMENT_NAME, key);
+    argument.message(FIELD_ARGUMENT_VALUE, value);
+    let mut annotation = Message::new();
+    annotation.int32(FIELD_ANNOTATION_ID, class_id);
+    annotation.message(FIELD_ANNOTATION_ARGUMENT, argument);
+    annotation
+}
+
+pub(crate) fn extension_function_annotation(strings: &mut StringTable) -> Message {
+    let mut annotation = Message::new();
+    annotation.int32(
+        FIELD_ANNOTATION_ID,
+        strings.class_name_index("kotlin/ExtensionFunctionType"),
+    );
+    annotation
+}
+
 /// The `TypeArgument` message of a type argument: its projection, when it has one, and its type.
 pub(crate) fn type_argument_message(strings: &mut StringTable, argument: &TypeArgRef) -> Message {
+    type_argument_message_in(strings, argument, false)
+}
+
+fn type_argument_message_in(
+    strings: &mut StringTable,
+    argument: &TypeArgRef,
+    underlying: bool,
+) -> Message {
     let mut type_argument = Message::new();
     if *argument == TypeArgRef::Star {
         type_argument.int32(FIELD_ARGUMENT_PROJECTION, PROJECTION_STAR);
@@ -134,38 +174,103 @@ pub(crate) fn type_argument_message(strings: &mut StringTable, argument: &TypeAr
     }
     let mut argument_type = Message::new();
     match plain {
-        TypeArgRef::Class { name, nullable } => {
-            if *nullable {
-                argument_type.int32(FIELD_TYPE_NULLABLE, 1);
+        TypeArgRef::Class {
+            name,
+            nullable,
+            alias,
+            parameter_name,
+        } => {
+            if underlying && let Some(alias) = alias {
+                argument_type = abbreviated_type(strings, alias);
+                if let Some(pname) = parameter_name {
+                    argument_type.message(
+                        FIELD_TYPE_ANNOTATION,
+                        parameter_name_annotation(strings, pname),
+                    );
+                }
+            } else {
+                if *nullable {
+                    argument_type.int32(FIELD_TYPE_NULLABLE, 1);
+                }
+                argument_type.int32(FIELD_TYPE_CLASS_NAME, strings.class_name_index(name));
+                if let Some(pname) = parameter_name {
+                    argument_type.message(
+                        FIELD_TYPE_ANNOTATION,
+                        parameter_name_annotation(strings, pname),
+                    );
+                }
+                if let Some(alias) = alias {
+                    argument_type.message(
+                        FIELD_TYPE_ABBREVIATED_TYPE,
+                        abbreviated_type(strings, alias),
+                    );
+                }
             }
-            argument_type.int32(FIELD_TYPE_CLASS_NAME, strings.class_name_index(name));
         }
         TypeArgRef::Generic {
             class,
             nullable,
             arguments,
+            alias,
+            parameter_name,
+            extension,
         } => {
-            if *nullable {
-                argument_type.int32(FIELD_TYPE_NULLABLE, 1);
+            if underlying && let Some(alias) = alias {
+                argument_type = abbreviated_type(strings, alias);
+                if let Some(pname) = parameter_name {
+                    argument_type.message(
+                        FIELD_TYPE_ANNOTATION,
+                        parameter_name_annotation(strings, pname),
+                    );
+                }
+            } else {
+                if *nullable {
+                    argument_type.int32(FIELD_TYPE_NULLABLE, 1);
+                }
+                // The class is numbered before its arguments, as kotlinc numbers them.
+                let class_index = strings.class_name_index(class);
+                for argument in arguments {
+                    argument_type.message(
+                        FIELD_TYPE_ARGUMENT,
+                        type_argument_message_in(strings, argument, underlying),
+                    );
+                }
+                argument_type.int32(FIELD_TYPE_CLASS_NAME, class_index);
+                if *extension {
+                    argument_type.message(
+                        FIELD_TYPE_ANNOTATION,
+                        extension_function_annotation(strings),
+                    );
+                }
+                if let Some(pname) = parameter_name {
+                    argument_type.message(
+                        FIELD_TYPE_ANNOTATION,
+                        parameter_name_annotation(strings, pname),
+                    );
+                }
+                if let Some(alias) = alias {
+                    argument_type.message(
+                        FIELD_TYPE_ABBREVIATED_TYPE,
+                        abbreviated_type(strings, alias),
+                    );
+                }
             }
-            // The class is numbered before its arguments, as kotlinc numbers them.
-            let class_index = strings.class_name_index(class);
-            for argument in arguments {
-                argument_type.message(
-                    FIELD_TYPE_ARGUMENT,
-                    type_argument_message(strings, argument),
-                );
-            }
-            argument_type.int32(FIELD_TYPE_CLASS_NAME, class_index);
         }
         TypeArgRef::Param {
             reference,
             nullable,
+            parameter_name,
         } => {
             if *nullable {
                 argument_type.int32(FIELD_TYPE_NULLABLE, 1);
             }
             type_parameter_message(&mut argument_type, strings, reference);
+            if let Some(pname) = parameter_name {
+                argument_type.message(
+                    FIELD_TYPE_ANNOTATION,
+                    parameter_name_annotation(strings, pname),
+                );
+            }
         }
         TypeArgRef::Projected { .. } | TypeArgRef::Star => {}
     }
@@ -241,6 +346,8 @@ pub struct TypeSignature {
     pub nullable: bool,
     pub arguments: Vec<TypeArgRef>,
     pub type_parameter: Option<TypeParamRef>,
+    pub alias: Option<AliasRef>,
+    pub extension: bool,
 }
 
 /// A type parameter of a function, as the metadata describes it: its name and its upper bounds.
@@ -270,6 +377,18 @@ pub(crate) fn bound_message(strings: &mut StringTable, bound: &TypeSignature) ->
         ty.message(FIELD_TYPE_ARGUMENT, type_argument);
     }
     ty.int32(FIELD_TYPE_CLASS_NAME, class_index);
+    if bound.extension {
+        ty.message(
+            FIELD_TYPE_ANNOTATION,
+            extension_function_annotation(strings),
+        );
+    }
+    if let Some(alias) = &bound.alias {
+        ty.message(
+            FIELD_TYPE_ABBREVIATED_TYPE,
+            abbreviated_type(strings, alias),
+        );
+    }
     ty
 }
 
@@ -294,6 +413,8 @@ pub struct FunctionSignature {
     pub return_type_parameter: Option<TypeParamRef>,
     /// The typealias that the return type is written as, if any.
     pub return_alias: Option<AliasRef>,
+    /// Whether the return type is an extension function type (`@ExtensionFunctionType`).
+    pub return_extension: bool,
     /// The JVM descriptor of a generic function, which the metadata states because it cannot be
     /// derived from the types.
     pub jvm_descriptor: Option<String>,
@@ -331,8 +452,10 @@ pub struct ValueParameter {
     pub noinline: bool,
     /// The typealias that the parameter's type is written as, if any.
     pub alias: Option<AliasRef>,
-    /// The JVM internal name of the element class of a `vararg` parameter, such as `kotlin/String`.
-    pub vararg_element: Option<String>,
+    /// Whether the parameter's type is an extension function type (`@ExtensionFunctionType`).
+    pub extension: bool,
+    /// The element type of a `vararg` parameter, such as `kotlin/String` or `Pair<String, String?>`.
+    pub vararg_element: Option<Box<TypeSignature>>,
 }
 
 /// A top-level typealias of a file facade: its name and the JVM internal name of the class it stands
@@ -341,6 +464,13 @@ pub struct ValueParameter {
 pub struct TypeAliasSignature {
     pub name: String,
     pub class_name: String,
+    /// Whether the expanded type is nullable.
+    pub nullable: bool,
+    /// Whether the expanded type is an extension function type (`@ExtensionFunctionType`).
+    pub extension: bool,
+    /// When the RHS of the typealias is itself a typealias (`typealias Form = Parameters`), the
+    /// alias reference for `underlying_type` (and the `abbreviated_type` of `expanded_type`).
+    pub underlying_alias: Option<AliasRef>,
     /// The source line of the alias's declaration, which orders its strings among the members'.
     pub declared: u32,
     /// The annotations on the alias, such as `kotlin/Deprecated`.
@@ -367,18 +497,16 @@ pub(crate) fn version_requirement_table() -> Message {
 /// The abbreviation of a type that a typealias names: the alias's name in the string table.
 pub(crate) fn abbreviated_type(strings: &mut StringTable, alias: &AliasRef) -> Message {
     let mut message = Message::new();
+    let name = strings.class_name_index(&alias.class_name);
     for argument in &alias.arguments {
         message.message(
             FIELD_TYPE_ARGUMENT,
             type_argument_message(strings, argument),
         );
     }
-    // An alias of another file is named by its class id, as kotlinc names it.
-    let name = if alias.cross_file {
-        strings.class_name_index(&alias.class_name)
-    } else {
-        strings.string_index(&alias.name)
-    };
+    if alias.nullable {
+        message.int32(FIELD_TYPE_NULLABLE, 1);
+    }
     message.int32(FIELD_TYPE_ALIAS_NAME, name);
     message
 }
@@ -386,12 +514,9 @@ pub(crate) fn abbreviated_type(strings: &mut StringTable, alias: &AliasRef) -> M
 /// A typealias that a type is written as: the alias, and the type arguments the use gives it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AliasRef {
-    /// The alias's simple name.
-    pub name: String,
-    /// The internal name of the alias, with its package, such as `pkg/Box`.
+    /// The internal name of the alias, with its package, such as `pkg/Box` or `Name` in the root package.
     pub class_name: String,
-    /// Whether the alias is declared in another file than the use.
-    pub cross_file: bool,
+    pub nullable: bool,
     pub arguments: Vec<TypeArgRef>,
 }
 
@@ -418,6 +543,12 @@ pub(crate) fn return_type_message(
                 return_type.message(FIELD_TYPE_ARGUMENT, type_argument);
             }
             return_type.int32(FIELD_TYPE_CLASS_NAME, class_index);
+            if function.return_extension {
+                return_type.message(
+                    FIELD_TYPE_ANNOTATION,
+                    extension_function_annotation(strings),
+                );
+            }
             if let Some(alias) = &function.return_alias {
                 return_type.message(
                     FIELD_TYPE_ABBREVIATED_TYPE,
@@ -446,12 +577,20 @@ pub(crate) fn value_type_message(strings: &mut StringTable, parameter: &ValuePar
             let class_index = strings.class_name_index(&parameter.class_name);
             for argument in &parameter.arguments {
                 let mut type_argument = type_argument_message(strings, argument);
-                if parameter.vararg_element.is_some() {
+                if parameter.vararg_element.is_some()
+                    && !matches!(argument, TypeArgRef::Projected { .. })
+                {
                     type_argument.int32(FIELD_ARGUMENT_PROJECTION, PROJECTION_OUT);
                 }
                 parameter_type.message(FIELD_TYPE_ARGUMENT, type_argument);
             }
             parameter_type.int32(FIELD_TYPE_CLASS_NAME, class_index);
+            if parameter.extension {
+                parameter_type.message(
+                    FIELD_TYPE_ANNOTATION,
+                    extension_function_annotation(strings),
+                );
+            }
             if let Some(alias) = &parameter.alias {
                 parameter_type.message(
                     FIELD_TYPE_ABBREVIATED_TYPE,
@@ -491,18 +630,37 @@ pub struct PackagePropertySignature {
 fn alias_type_message(
     strings: &mut StringTable,
     class_name: &str,
+    nullable: bool,
+    extension: bool,
     arguments: &[TypeArgRef],
+    abbreviated: Option<&AliasRef>,
+    underlying: bool,
 ) -> Message {
     let mut ty = Message::new();
+    if nullable {
+        ty.int32(FIELD_TYPE_NULLABLE, 1);
+    }
     // The class is numbered before its arguments, as kotlinc numbers them.
     let class = strings.class_name_index(class_name);
     for argument in arguments {
         ty.message(
             FIELD_TYPE_ARGUMENT,
-            type_argument_message(strings, argument),
+            type_argument_message_in(strings, argument, underlying),
         );
     }
     ty.int32(FIELD_TYPE_CLASS_NAME, class);
+    if extension {
+        ty.message(
+            FIELD_TYPE_ANNOTATION,
+            extension_function_annotation(strings),
+        );
+    }
+    if let Some(alias) = abbreviated {
+        ty.message(
+            FIELD_TYPE_ABBREVIATED_TYPE,
+            abbreviated_type(strings, alias),
+        );
+    }
     ty
 }
 
@@ -519,13 +677,30 @@ fn facade_alias_message(strings: &mut StringTable, alias: &TypeAliasSignature) -
         parameter.int32(FIELD_TYPE_PARAMETER_NAME, strings.string_index(name));
         message.message(FIELD_TYPE_ALIAS_TYPE_PARAMETER, parameter);
     }
-    message.message(
-        FIELD_TYPE_ALIAS_UNDERLYING_TYPE,
-        alias_type_message(strings, &alias.class_name, &alias.arguments),
-    );
+    let underlying = match &alias.underlying_alias {
+        Some(underlying) => abbreviated_type(strings, underlying),
+        None => alias_type_message(
+            strings,
+            &alias.class_name,
+            alias.nullable,
+            alias.extension,
+            &alias.arguments,
+            None,
+            true,
+        ),
+    };
+    message.message(FIELD_TYPE_ALIAS_UNDERLYING_TYPE, underlying);
     message.message(
         FIELD_TYPE_ALIAS_EXPANDED_TYPE,
-        alias_type_message(strings, &alias.class_name, &alias.arguments),
+        alias_type_message(
+            strings,
+            &alias.class_name,
+            alias.nullable,
+            alias.extension,
+            &alias.arguments,
+            alias.underlying_alias.as_ref(),
+            false,
+        ),
     );
     // An annotated alias has the flag `hasAnnotations` on the default flags (`6`, then `7`).
     if !alias.annotations.is_empty() {
@@ -705,9 +880,10 @@ fn facade_function_message(strings: &mut StringTable, function: &FunctionSignatu
         let parameter_type = value_type_message(strings, parameter);
         value.message(FIELD_VALUE_PARAMETER_TYPE, parameter_type);
         if let Some(element) = &parameter.vararg_element {
-            let mut element_type = Message::new();
-            element_type.int32(FIELD_TYPE_CLASS_NAME, strings.class_name_index(element));
-            value.message(FIELD_VALUE_PARAMETER_VARARG_ELEMENT_TYPE, element_type);
+            value.message(
+                FIELD_VALUE_PARAMETER_VARARG_ELEMENT_TYPE,
+                bound_message(strings, element),
+            );
         }
         parameters.push(value);
     }
@@ -841,6 +1017,7 @@ mod tests {
             return_arguments: Vec::new(),
             return_type_parameter: None,
             return_alias: None,
+            return_extension: false,
             jvm_descriptor: None,
             version_requirement: false,
             flags: DEFAULT_FLAGS,

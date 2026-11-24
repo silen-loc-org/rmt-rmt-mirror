@@ -83,6 +83,7 @@ pub struct PrimaryConstructor {
     pub modifiers: Modifiers,
     pub parameters: Vec<Parameter>,
     pub line: u32,
+    pub end_line: u32,
 }
 
 /// An entry of a class's supertype list: a type, with constructor arguments for a superclass, or

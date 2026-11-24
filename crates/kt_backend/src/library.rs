@@ -1091,12 +1091,10 @@ pub(crate) fn reference_lambda<'a>(
     else {
         return Err(format!("a reference of type {ty:?} is not lowered yet"));
     };
-    let ty = &Type::Class {
-        id: kt_front::names::ClassId::new("kotlin", format!("Function{}", args.len() - 1)),
-        args: args.clone(),
-        nullable: false,
-        extension: false,
-    };
+    let ty = &Type::class(
+        kt_front::names::ClassId::new("kotlin", format!("Function{}", args.len() - 1)),
+        args.clone(),
+    );
     let (params, ret) = lambda::function_types(ty)?;
     let ids: Vec<LocalId> = params.iter().map(|_| reference_local_id()).collect();
     let values: Vec<Expr<'a>> = ids
@@ -1241,12 +1239,10 @@ pub(crate) fn property_lambda<'a>(
             property.name
         ));
     }
-    let ty = &Type::Class {
-        id: kt_front::names::ClassId::new("kotlin", "Function1".to_owned()),
-        args: args.clone(),
-        nullable: false,
-        extension: false,
-    };
+    let ty = &Type::class(
+        kt_front::names::ClassId::new("kotlin", "Function1".to_owned()),
+        args.clone(),
+    );
     let (params, ret) = lambda::function_types(ty)?;
     let id = reference_local_id();
     let receiver = Expr::GetLocal {

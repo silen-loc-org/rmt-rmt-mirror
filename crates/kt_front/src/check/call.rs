@@ -413,15 +413,7 @@ impl<'s, 'a> Checker<'s, 'a> {
                             symbol
                                 .type_params
                                 .iter()
-                                .map(|p| {
-                                    TypeArg::Type(
-                                        Variance::Invariant,
-                                        Type::Param {
-                                            id: *p,
-                                            nullable: false,
-                                        },
-                                    )
-                                })
+                                .map(|p| TypeArg::Type(Variance::Invariant, Type::param(*p)))
                                 .collect(),
                         );
                         level.extend(symbol.constructors.iter().map(|c| Candidate {
@@ -672,15 +664,7 @@ impl<'s, 'a> Checker<'s, 'a> {
             class
                 .type_params
                 .iter()
-                .map(|p| {
-                    TypeArg::Type(
-                        Variance::Invariant,
-                        Type::Param {
-                            id: *p,
-                            nullable: false,
-                        },
-                    )
-                })
+                .map(|p| TypeArg::Type(Variance::Invariant, Type::param(*p)))
                 .collect(),
         );
         if class.kind == ClassKind::Interface {
@@ -1107,15 +1091,7 @@ impl<'s, 'a> Checker<'s, 'a> {
                     .map(|c| {
                         c.type_params
                             .iter()
-                            .map(|p| {
-                                TypeArg::Type(
-                                    Variance::Invariant,
-                                    Type::Param {
-                                        id: *p,
-                                        nullable: false,
-                                    },
-                                )
-                            })
+                            .map(|p| TypeArg::Type(Variance::Invariant, Type::param(*p)))
                             .collect()
                     })
                     .unwrap_or_default(),
@@ -1987,7 +1963,7 @@ impl<'s, 'a> Checker<'s, 'a> {
                 }
                 text
             }
-            Type::Param { id, nullable } => {
+            Type::Param { id, nullable, .. } => {
                 format!(
                     "{}{}",
                     self.session.type_param(*id).name,

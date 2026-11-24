@@ -211,6 +211,9 @@ pub fn compile<'a>(
             type_aliases.push(kt_metadata::TypeAliasSignature {
                 name: name.clone(),
                 class_name: code::metadata_class(ty)?,
+                nullable: code::is_marked_nullable(ty),
+                extension: ty.is_extension_function(),
+                underlying_alias: code::type_alias_ref(&[], &params, ty)?,
                 declared: *line,
                 annotations: deprecation
                     .iter()
@@ -581,6 +584,16 @@ fn sort_inner_classes(class: &mut kt_asm::tree::ClassNode, shared: &module::Modu
         .sort_by_key(|entry| inner_class_sort_key(entry, &class.name, self_outer.as_ref(), shared));
 }
 
+fn owner_fq_sort_key(owner: &str, shared: &module::Module<'_>) -> String {
+    if let Some((parent, method)) = shared.outer_of(owner) {
+        let parent_fq = owner_fq_sort_key(&parent, shared);
+        let method_name = method.as_deref().unwrap_or("<clinit>");
+        format!("{parent_fq}.{method_name}.<no name provided>")
+    } else {
+        owner.replace(['/', '$'], ".")
+    }
+}
+
 /// The `fqNameWhenAvailable?.asString()` key used by `ClassCodegen.generateInnerAndOuterClasses`.
 fn inner_class_sort_key(
     entry: &kt_asm::tree::InnerClassNode,
@@ -601,7 +614,7 @@ fn inner_class_sort_key(
         shared.outer_of(&entry.name)
     };
     if let Some((owner, method)) = outer {
-        let owner_fq = owner.replace(['/', '$'], ".");
+        let owner_fq = owner_fq_sort_key(&owner, shared);
         let method_name = method.as_deref().unwrap_or("<clinit>");
         format!("{owner_fq}.{method_name}.<no name provided>")
     } else if let Some((prefix, _)) = entry.name.rsplit_once('$') {

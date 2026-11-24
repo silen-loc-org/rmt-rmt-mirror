@@ -44,7 +44,15 @@ fn invoke_implementor<'a>(
             function.name
         ));
     }
-    let interface = format!("kotlin/jvm/functions/Function{}", args.len());
+    let receiver_class = receiver_descriptor
+        .strip_prefix('L')
+        .and_then(|s| s.strip_suffix(';'));
+    let interface = match receiver_class {
+        Some(class) if facades.is_interface(class) && !class.starts_with("kotlin/reflect/") => {
+            class.to_owned()
+        }
+        _ => format!("kotlin/jvm/functions/Function{}", args.len()),
+    };
     // A property read is cast to the interface it is called through, as kotlinc casts it.
     if matches!(receiver, Expr::GetProperty { .. })
         && receiver_descriptor != format!("L{interface};")

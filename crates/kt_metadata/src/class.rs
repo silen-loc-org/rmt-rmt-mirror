@@ -1,8 +1,10 @@
 use crate::bit_encoding::encode_bytes;
 use crate::package::{
-    DEFAULT_FLAGS, FIELD_FUNCTION_TYPE_PARAMETER, FIELD_TYPE_ARGUMENT, FIELD_TYPE_PARAMETER_ID,
-    FIELD_TYPE_PARAMETER_NAME, FIELD_TYPE_PARAMETER_REIFIED, FIELD_TYPE_PARAMETER_UPPER_BOUND,
-    FunctionSignature, TypeArgRef, TypeSignature, ValueParameter, bound_message, parameter_flags,
+    AliasRef, DEFAULT_FLAGS, FIELD_FUNCTION_TYPE_PARAMETER, FIELD_TYPE_ABBREVIATED_TYPE,
+    FIELD_TYPE_ANNOTATION, FIELD_TYPE_ARGUMENT, FIELD_TYPE_PARAMETER_ID, FIELD_TYPE_PARAMETER_NAME,
+    FIELD_TYPE_PARAMETER_REIFIED, FIELD_TYPE_PARAMETER_UPPER_BOUND, FunctionSignature,
+    MetaAnnotation, TypeArgRef, TypeSignature, ValueParameter, abbreviated_type,
+    annotation_message, bound_message, extension_function_annotation, parameter_flags,
     return_type_message, type_argument_message, type_parameter_message, value_type_message,
 };
 use crate::proto::Message;
@@ -29,7 +31,6 @@ const FIELD_CLASS_ENUM_ENTRY: u32 = 13;
 const FIELD_CLASS_JVM_FLAGS: u32 = 104;
 const FIELD_CLASS_INLINE_UNDERLYING_PROPERTY: u32 = 17;
 const FIELD_CLASS_ANNOTATION: u32 = 25;
-const FIELD_ANNOTATION_ID: u32 = 1;
 const FIELD_ENUM_ENTRY_NAME: u32 = 1;
 const FIELD_CONSTRUCTOR_SIGNATURE: u32 = 100;
 /// The module name, written only when it is not the default `main`.
@@ -132,6 +133,8 @@ pub struct PropertySignature {
     /// JVM internal name of the property type, such as `kotlin/String`.
     pub class_name: String,
     pub nullable: bool,
+    pub alias: Option<AliasRef>,
+    pub extension: bool,
     pub getter_name: String,
     pub getter_descriptor: String,
     /// The setter of a `var` that has one (`setX`), and its descriptor; empty when there is none.
@@ -169,6 +172,18 @@ fn property_message(strings: &mut StringTable, property: &PropertySignature) -> 
                 ty.message(FIELD_TYPE_ARGUMENT, type_argument);
             }
             ty.int32(FIELD_TYPE_CLASS_NAME, class_name);
+            if property.extension {
+                ty.message(
+                    FIELD_TYPE_ANNOTATION,
+                    extension_function_annotation(strings),
+                );
+            }
+            if let Some(alias) = &property.alias {
+                ty.message(
+                    FIELD_TYPE_ABBREVIATED_TYPE,
+                    abbreviated_type(strings, alias),
+                );
+            }
             ty
         }
     };
@@ -305,7 +320,8 @@ pub fn encode_class(
     class_flags: i32,
     superclass: &str,
     superclass_arguments: &[TypeArgRef],
-    interfaces: &[(String, Vec<TypeArgRef>)],
+    superclass_alias: Option<&AliasRef>,
+    interfaces: &[(String, Vec<TypeArgRef>, Option<AliasRef>)],
     constructor: Option<&ConstructorSignature>,
     secondary_constructors: &[ConstructorSignature],
     properties: &[PropertySignature],
@@ -319,10 +335,15 @@ pub fn encode_class(
     local: bool,
     type_parameters: &[(String, i32, Vec<TypeSignature>)],
     value_property: Option<&str>,
-    annotations: &[String],
+    annotations: &[MetaAnnotation],
 ) -> (Vec<String>, Vec<String>) {
     let mut strings = StringTable::default();
     let mut class = Message::new();
+    let class_flags = if annotations.is_empty() {
+        class_flags
+    } else {
+        class_flags | 1
+    };
     if class_flags != DEFAULT_FLAGS {
         class.int32(FIELD_CLASS_FLAGS, class_flags);
     }
@@ -356,9 +377,15 @@ pub fn encode_class(
             supertype.message(FIELD_TYPE_ARGUMENT, type_argument);
         }
         supertype.int32(FIELD_TYPE_CLASS_NAME, superclass_index);
+        if let Some(alias) = superclass_alias {
+            supertype.message(
+                FIELD_TYPE_ABBREVIATED_TYPE,
+                abbreviated_type(&mut strings, alias),
+            );
+        }
         class.message(FIELD_CLASS_SUPERTYPE, supertype);
     }
-    for (interface, arguments) in interfaces {
+    for (interface, arguments, alias) in interfaces {
         let mut supertype = Message::new();
         let interface_index = strings.class_name_index(interface);
         for argument in arguments {
@@ -366,6 +393,12 @@ pub fn encode_class(
             supertype.message(FIELD_TYPE_ARGUMENT, type_argument);
         }
         supertype.int32(FIELD_TYPE_CLASS_NAME, interface_index);
+        if let Some(alias) = alias {
+            supertype.message(
+                FIELD_TYPE_ABBREVIATED_TYPE,
+                abbreviated_type(&mut strings, alias),
+            );
+        }
         class.message(FIELD_CLASS_SUPERTYPE, supertype);
     }
 
@@ -468,9 +501,10 @@ pub fn encode_class(
         );
     }
     for annotation in annotations {
-        let mut message = Message::new();
-        message.int32(FIELD_ANNOTATION_ID, strings.class_name_index(annotation));
-        class.message(FIELD_CLASS_ANNOTATION, message);
+        class.message(
+            FIELD_CLASS_ANNOTATION,
+            annotation_message(&mut strings, annotation),
+        );
     }
     if local {
         // A local class (an anonymous object) names itself in the string table's local names.
@@ -497,9 +531,10 @@ fn value_parameter(strings: &mut StringTable, parameter: &ValueParameter) -> Mes
         value_type_message(strings, parameter),
     );
     if let Some(element) = &parameter.vararg_element {
-        let mut element_type = Message::new();
-        element_type.int32(FIELD_TYPE_CLASS_NAME, strings.class_name_index(element));
-        value.message(FIELD_VALUE_PARAMETER_VARARG_ELEMENT_TYPE, element_type);
+        value.message(
+            FIELD_VALUE_PARAMETER_VARARG_ELEMENT_TYPE,
+            bound_message(strings, element),
+        );
     }
     value
 }
