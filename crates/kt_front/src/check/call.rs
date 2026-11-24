@@ -211,6 +211,7 @@ impl<'s, 'a> Checker<'s, 'a> {
             ReceiverValue::Object(id) => Expr::Object {
                 class: id.clone(),
                 companion_of: super::companion_of(self.session, id),
+                implicit: true,
                 ty: receiver.ty.clone(),
                 line,
             },
@@ -465,6 +466,7 @@ impl<'s, 'a> Checker<'s, 'a> {
                                     let receiver = Expr::Object {
                                         class: object.clone(),
                                         companion_of: super::companion_of(self.session, &object),
+                                        implicit: false,
                                         ty: Type::simple(object.clone()),
                                         line,
                                     };
@@ -734,6 +736,7 @@ impl<'s, 'a> Checker<'s, 'a> {
         let value = Expr::Object {
             class: object.clone(),
             companion_of: super::companion_of(self.session, &object),
+            implicit: false,
             ty: Type::simple(object),
             line,
         };

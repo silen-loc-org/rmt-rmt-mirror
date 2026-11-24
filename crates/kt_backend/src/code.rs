@@ -316,6 +316,18 @@ impl<'a> Code<'a> {
 }
 
 impl<'a> Code<'a> {
+    /// Next lambda ordinal for the current method (shared across overloads of the same name via
+    /// `Module::next_lambda`, or local to this lambda body when nested inside a lambda).
+    pub fn next_lambda_index(&mut self, facades: &Module<'_>) -> u32 {
+        if self.is_lambda {
+            let index = self.lambda_count;
+            self.lambda_count += 1;
+            index
+        } else {
+            facades.next_lambda(&self.owner, &self.function_name)
+        }
+    }
+
     pub fn new_label(&mut self) -> usize {
         self.label_count += 1;
         self.label_count - 1
@@ -957,25 +969,46 @@ pub fn enclosing_type_parameter_count(internal: &str) -> u32 {
     })
 }
 
+thread_local! {
+    /// Mangled module name suffix for `internal` class members (`http4k_core` or `main`).
+    static MODULE_SUFFIX: std::cell::RefCell<String> = std::cell::RefCell::new("main".to_owned());
+}
+
+/// Sets the mangled module suffix used for `internal` member function names.
+pub fn set_module_suffix(suffix: String) {
+    MODULE_SUFFIX.with(|cell| *cell.borrow_mut() = suffix);
+}
+
 /// The JVM name of a function: its name, with the mangling suffix when a parameter is a value class
-/// (`show-75PUH38`, see `mangle`).
+/// (`show-75PUH38`, see `mangle`) or when it is an `internal` member of a source class (`foo$mod`).
 pub fn method_name(function: &FunctionSymbol<'_>) -> String {
     // A function of a library may have its JVM name in its metadata, which is final (a mangled
     // name carries its suffix already).
     if let Some(name) = &function.jvm_name {
         return name.clone();
     }
-    let name = function.name.clone();
-    match crate::mangle::suffix(
+    let mut name = match crate::mangle::suffix(
         function
             .receiver
             .iter()
             .chain(function.params.iter().map(|parameter| &parameter.ty)),
         &Type::unit(),
     ) {
-        Some(suffix) => format!("{name}-{suffix}"),
-        None => name,
+        Some(suffix) => format!("{}-{suffix}", function.name),
+        None => function.name.clone(),
+    };
+    if matches!(function.origin, Origin::Source { .. })
+        && matches!(function.owner, Owner::Class(_))
+        && function.visibility == kt_front::symbols::Visibility::Internal
+        && !function
+            .declaration
+            .is_some_and(|d| d.modifiers.has("override"))
+    {
+        MODULE_SUFFIX.with(|suffix| {
+            name = format!("{name}${}", suffix.borrow());
+        });
     }
+    name
 }
 
 /// The underlying descriptor of a value class of the module, if the class is one.
@@ -1912,7 +1945,21 @@ fn expression_inner<'a>(
             Owner::Package {
                 facade: Some(facade),
                 ..
-            } => call_static_extension(code, facades, function, &facade.clone(), receiver, args),
+            } => {
+                // Compile-time constant folding of `String.trimMargin` and `String.trimIndent`
+                // on constant string literals (`ConstEvaluationLowering` in kotlinc).
+                if facade == "kotlin/text/StringsKt"
+                    && let Expr::Const {
+                        value: kt_front::fir::Constant::String(text),
+                        ..
+                    } = receiver.as_ref()
+                    && let Some(folded) = fold_string_trim(&function.name, text, args)
+                {
+                    code.insn(Insn::Ldc(Constant::String(folded)));
+                    return Ok("Ljava/lang/String;".to_owned());
+                }
+                call_static_extension(code, facades, function, &facade.clone(), receiver, args)
+            }
             Owner::Package { facade: None, .. } => match &function.origin {
                 Origin::Source { file } => {
                     let facade = facades[*file].clone();
@@ -2084,10 +2131,13 @@ fn expression_inner<'a>(
         Expr::Object {
             class,
             companion_of,
+            implicit,
             ..
         } => {
-            // Inside the object, its instance is the `this` of the member, as kotlinc reads it.
-            if companion_of.is_none()
+            // An implicit call on the enclosing object (`square(n)` inside `object Shapes`) uses `this`;
+            // an explicit object reference (`BasicAuth(...)`) loads `INSTANCE`.
+            if *implicit
+                && companion_of.is_none()
                 && code.this_class.as_deref() == Some(class.internal_name().as_str())
             {
                 return load_this(code, class);
@@ -2585,6 +2635,95 @@ pub fn is_const_property(property: &kt_front::symbols::PropertySymbol<'_>) -> bo
 /// Whether a property declaration or constructor parameter has the `@JvmField` annotation.
 pub fn is_jvm_field(property: &kt_front::symbols::PropertySymbol<'_>) -> bool {
     property.is_jvm_field
+}
+
+/// Compile-time folding of `String.trimMargin(prefix)` and `String.trimIndent()` on constant strings.
+/// Kotlin: libraries/stdlib/src/kotlin/text/Indent.kt
+fn fold_string_trim(name: &str, text: &str, args: &[Argument<'_>]) -> Option<String> {
+    fn split_lines(s: &str) -> Vec<&str> {
+        let mut out = Vec::new();
+        let bytes = s.as_bytes();
+        let mut start = 0;
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] == b'\r' {
+                out.push(&s[start..i]);
+                i += if bytes.get(i + 1) == Some(&b'\n') {
+                    2
+                } else {
+                    1
+                };
+                start = i;
+            } else if bytes[i] == b'\n' {
+                out.push(&s[start..i]);
+                i += 1;
+                start = i;
+            } else {
+                i += 1;
+            }
+        }
+        out.push(&s[start..]);
+        out
+    }
+    let is_blank = |line: &str| line.chars().all(char::is_whitespace);
+    match name {
+        "trimMargin" => {
+            let prefix = match args {
+                [] | [Argument::Default] => "|",
+                [
+                    Argument::Value(Expr::Const {
+                        value: kt_front::fir::Constant::String(p),
+                        ..
+                    }),
+                ] if !p.chars().all(char::is_whitespace) => p.as_str(),
+                _ => return None,
+            };
+            let lines = split_lines(text);
+            let last_index = lines.len().saturating_sub(1);
+            let mut result = Vec::new();
+            for (index, line) in lines.iter().enumerate() {
+                if (index == 0 || index == last_index) && is_blank(line) {
+                    continue;
+                }
+                if let Some((first_non_ws, _)) =
+                    line.char_indices().find(|(_, ch)| !ch.is_whitespace())
+                    && line[first_non_ws..].starts_with(prefix)
+                {
+                    result.push(&line[first_non_ws + prefix.len()..]);
+                } else {
+                    result.push(*line);
+                }
+            }
+            Some(result.join("\n"))
+        }
+        "trimIndent" if args.is_empty() => {
+            let lines = split_lines(text);
+            let min_indent = lines
+                .iter()
+                .filter(|line| !is_blank(line))
+                .map(|line| line.chars().take_while(|ch| ch.is_whitespace()).count())
+                .min()
+                .unwrap_or(0);
+            let last_index = lines.len().saturating_sub(1);
+            let mut result = Vec::new();
+            for (index, line) in lines.iter().enumerate() {
+                if (index == 0 || index == last_index) && is_blank(line) {
+                    continue;
+                }
+                if is_blank(line) {
+                    result.push("");
+                } else {
+                    let byte_offset = line
+                        .char_indices()
+                        .nth(min_indent)
+                        .map_or(line.len(), |(idx, _)| idx);
+                    result.push(&line[byte_offset..]);
+                }
+            }
+            Some(result.join("\n"))
+        }
+        _ => None,
+    }
 }
 
 /// The JVM `ConstantValue` of a `const val`'s initializer, if it can be folded at compile time.
@@ -3326,9 +3465,14 @@ fn get_property<'a>(
             ));
         };
         let descriptor = descriptor(&symbol.ty)?;
+        let owner = jvm_name(&class.internal_name());
+        if let Some(constant) = facades.java_const_value(&owner, &symbol.name) {
+            push_constant(code, &constant, &descriptor);
+            return Ok(descriptor);
+        }
         code.insn(Insn::Field(
             op::GETSTATIC,
-            jvm_name(&class.internal_name()),
+            owner,
             symbol.name.clone(),
             descriptor.clone(),
         ));
@@ -4621,8 +4765,18 @@ fn call_static_extension<'a>(
             function.name
         )
     })?;
-    let pushed = expression(code, facades, receiver)?;
     let wanted = descriptor(receiver_type)?;
+    // A smart-cast receiver (`body` smart-cast to `StreamBody`) passed to an extension taking its
+    // original supertype (`Body`) needs no cast, just like regular arguments in `push_argument`.
+    let receiver = match receiver {
+        Expr::TypeOp {
+            operator: kt_front::fir::TypeOperator::SmartCast,
+            operand,
+            ..
+        } if descriptor(&operand.ty()).ok().as_deref() == Some(wanted.as_str()) => operand.as_ref(),
+        other => other,
+    };
+    let pushed = expression(code, facades, receiver)?;
     if pushed != wanted {
         checkcast_parameter(code, receiver, &pushed, receiver_type)?;
     }
@@ -4994,6 +5148,13 @@ pub fn closing_line_of<'a>(code: &mut Code<'a>, value: &Expr<'a>) {
     if let Expr::When { end_line, .. }
     | Expr::AnonymousObject { end_line, .. }
     | Expr::Try { end_line, .. } = inner
+    {
+        code.line(*end_line);
+    } else if let Expr::If {
+        otherwise: Some(otherwise),
+        ..
+    } = inner
+        && let Expr::Block { end_line, .. } = otherwise.as_ref()
     {
         code.line(*end_line);
     } else if let Expr::Lambda(lambda) = inner
@@ -5793,7 +5954,9 @@ fn if_value<'a>(
 ) -> Result<String, String> {
     let else_label = code.new_label();
     jump(code, facades, condition, else_label, false)?;
-    code.line(then.line());
+    if !matches!(then, Expr::Block { .. }) {
+        code.line(then.line());
+    }
     let pushed = expression(code, facades, then)?;
     check_branch(&pushed, result)?;
     cast_generic_branch(code, then, &pushed, result);
@@ -5802,7 +5965,9 @@ fn if_value<'a>(
         code.insn(Insn::Jump(op::GOTO, end));
     }
     code.mark(else_label);
-    code.line(otherwise.line());
+    if !matches!(otherwise, Expr::Block { .. }) {
+        code.line(otherwise.line());
+    }
     let pushed = expression(code, facades, otherwise)?;
     check_branch(&pushed, result)?;
     cast_generic_branch(code, otherwise, &pushed, result);

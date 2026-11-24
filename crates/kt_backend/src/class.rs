@@ -301,8 +301,26 @@ pub fn class<'a>(
                 },
             });
         }
-        let getter = crate::code::getter_name(&property.name);
         let private = property.visibility == Visibility::Private;
+        let internal = property.visibility == Visibility::Internal;
+        let getter = if internal {
+            format!(
+                "{}${}",
+                crate::code::getter_name(&property.name),
+                facades.module_suffix()
+            )
+        } else {
+            crate::code::getter_name(&property.name)
+        };
+        let setter_mangled = if internal {
+            format!(
+                "{}${}",
+                crate::code::setter_name(&property.name),
+                facades.module_suffix()
+            )
+        } else {
+            crate::code::setter_name(&property.name)
+        };
         property_signatures.push(PropertySignature {
             declared: property
                 .declaration
@@ -343,22 +361,33 @@ pub fn class<'a>(
                     DELEGATED_PROPERTY_FLAGS | if overriding { OPEN_BITS } else { 0 }
                 } else if private {
                     514
+                } else if internal {
+                    512 | if overriding { OPEN_BITS } else { 0 }
                 } else if overriding {
                     518 | OPEN_BITS
                 } else {
                     0
                 })
-                .max(if property.is_var && !private { 518 } else { 0 })
-                    | if property.is_var {
-                        IS_VAR_BIT | HAS_SETTER_BIT
-                    } else {
-                        0
-                    }
-                    | if has_constant_initializer(checked, &property.name) && !property.is_var {
-                        HAS_CONSTANT_BIT | if private { 514 } else { 518 }
-                    } else {
-                        0
-                    }
+                .max(if property.is_var && !private {
+                    if internal { 512 } else { 518 }
+                } else {
+                    0
+                }) | if property.is_var {
+                    IS_VAR_BIT | HAS_SETTER_BIT
+                } else {
+                    0
+                } | if has_constant_initializer(checked, &property.name) && !property.is_var {
+                    HAS_CONSTANT_BIT
+                        | if private {
+                            514
+                        } else if internal {
+                            512
+                        } else {
+                            518
+                        }
+                } else {
+                    0
+                }
             },
             name: property.name.clone(),
             class_name: code::metadata_class(&property.ty)?,
@@ -375,7 +404,7 @@ pub fn class<'a>(
             getter_descriptor: format!("(){descriptor}"),
             // A `var` has a setter, unless it is private (then its field is written directly).
             setter_name: if property.is_var && !private {
-                crate::code::setter_name(&property.name)
+                setter_mangled
             } else {
                 String::new()
             },
@@ -488,13 +517,22 @@ pub fn class<'a>(
     {
         let descriptor = code::descriptor(&property.ty)?;
         let line = property_line(property, checked);
-        let mut method = setter_method(&name, line, property, &descriptor);
+        let mut method = setter_method(&name, line, property, &descriptor, facades);
         method.signature = generic_property_signature(&property.ty, &class_scope)?
             .map(|signature| format!("({signature})V"));
         methods.push(method);
     }
     for secondary in &checked.secondary {
         methods.push(secondary_constructor(&name, secondary, facades)?);
+    }
+    // When every primary constructor parameter has a default value, kotlinc emits a zero-arg
+    // constructor after the property accessors/secondary constructors.
+    if !private_constructor
+        && !parameters.is_empty()
+        && checked.constructor_defaults.len() == parameters.len()
+        && checked.constructor_defaults.iter().all(Option::is_some)
+    {
+        methods.push(zero_arg_default_constructor(&name, &parameters)?);
     }
 
     let mut signatures = Vec::new();
@@ -676,12 +714,39 @@ pub fn class<'a>(
         Some(ty) => code::type_alias_ref(&[], &class_scope, ty)?,
         None => None,
     };
-    let (interfaces, interface_metadata) =
+    let (mut interfaces, interface_metadata) =
         interface_supertypes(&symbol.supertypes, facades, &class_scope)?;
-    let signature = class_signature(&super_name, &symbol.supertypes, facades, &class_scope)?;
+    let mut signature = class_signature(&super_name, &symbol.supertypes, facades, &class_scope)?;
+    // A class implementing a read-only Kotlin collection interface carries `KMappedMarker` in its
+    // JVM interfaces list and generic `Signature` (not in `kotlin.Metadata`).
+    let has_readonly_collection = interfaces.iter().any(|i| {
+        matches!(
+            i.as_str(),
+            "java/lang/Iterable"
+                | "java/util/Collection"
+                | "java/util/List"
+                | "java/util/Set"
+                | "java/util/Map"
+                | "java/util/Iterator"
+                | "java/util/ListIterator"
+                | "java/util/Map$Entry"
+        )
+    });
+    if has_readonly_collection
+        && !interfaces
+            .iter()
+            .any(|i| i == "kotlin/jvm/internal/markers/KMappedMarker")
+    {
+        interfaces.push("kotlin/jvm/internal/markers/KMappedMarker".to_owned());
+        if let Some(sig) = signature.as_mut() {
+            sig.push_str("Lkotlin/jvm/internal/markers/KMappedMarker;");
+        }
+    }
     let mut bridged: Vec<(String, String)> = Vec::new();
     for interface in &interfaces {
-        for (method, descriptor, parameters, _) in facades.interface_defaults(interface) {
+        for (method, descriptor, parameters, default_symbol) in
+            facades.interface_defaults(interface)
+        {
             let own = checked.functions.iter().any(|function| {
                 function.symbol.name == method
                     && code::function_descriptor(&function.symbol).ok().as_deref()
@@ -700,17 +765,66 @@ pub fn class<'a>(
                     .any(|(m, d)| *m == method && *d == descriptor)
             {
                 bridged.push((method.clone(), descriptor.clone()));
-                methods.push(inherited_default_bridge(
+                let mut bridge = inherited_default_bridge(
                     &name,
                     interface,
                     &method,
                     &descriptor,
                     &parameters,
                     checked.line,
-                ));
+                );
+                bridge.exceptions = default_symbol
+                    .flags
+                    .throws
+                    .iter()
+                    .map(|id| code::jvm_name(&id.internal_name()))
+                    .collect();
+                let subst = match &default_symbol.owner {
+                    Owner::Class(declaring) => {
+                        facades.supertype_substitution(&name, &declaring.internal_name())
+                    }
+                    _ => std::collections::HashMap::new(),
+                };
+                bridge.signature =
+                    inherited_bridge_signature(&default_symbol, &class_scope, &subst, facades)?;
+                let ret_ty = kt_front::session::substitute(&default_symbol.return_type, &subst);
+                bridge.invisible_annotations =
+                    nullability(&ret_ty).map(annotation).into_iter().collect();
+                let param_anns: Vec<Vec<kt_asm::tree::AnnotationNode>> = default_symbol
+                    .params
+                    .iter()
+                    .map(|p| {
+                        let ty = kt_front::session::substitute(&p.ty, &subst);
+                        let ann = nullability(&ty).or_else(|| {
+                            if let Type::Param {
+                                id,
+                                nullable: false,
+                                ..
+                            } = &ty
+                                && facades.type_param_bounds(*id).first().is_some_and(|bound| {
+                                    let sub_bound = kt_front::session::substitute(bound, &subst);
+                                    !code::is_nullable(&sub_bound)
+                                })
+                            {
+                                Some(NOT_NULL)
+                            } else {
+                                None
+                            }
+                        });
+                        ann.map(annotation).into_iter().collect()
+                    })
+                    .collect();
+                bridge.invisible_parameter_annotations = if param_anns.iter().any(|a| !a.is_empty())
+                {
+                    param_anns
+                } else {
+                    Vec::new()
+                };
+                methods.push(bridge);
             }
         }
     }
+    property_override_bridges(checked, &name, &mut methods)?;
     let secondary_signatures = checked
         .secondary
         .iter()
@@ -1271,6 +1385,7 @@ fn setter_method(
     line: u32,
     property: &kt_front::symbols::PropertySymbol<'_>,
     descriptor: &str,
+    facades: &Module<'_>,
 ) -> MethodNode {
     let mut code = Code::default();
     let start = code.new_label();
@@ -1300,7 +1415,10 @@ fn setter_method(
     code.op(op::RETURN);
     let end = code.new_label();
     code.mark(end);
-    let setter = crate::code::setter_name(&property.name);
+    let mut setter = crate::code::setter_name(&property.name);
+    if property.visibility == Visibility::Internal {
+        setter = format!("{setter}${}", facades.module_suffix());
+    }
     MethodNode {
         access: op::ACC_PUBLIC | op::ACC_FINAL,
         name: setter,
@@ -1732,14 +1850,22 @@ fn interface_class<'a>(
     let mut methods = Vec::new();
     let mut signatures = Vec::new();
     let mut lambdas = Vec::new();
+    let mut member_methods: Vec<(u32, Vec<MethodNode>)> = Vec::new();
     let getters = interface_getters(checked);
     for function in &getters {
+        let line = symbol
+            .properties
+            .iter()
+            .find(|p| code::getter_name(&p.name) == function.symbol.name)
+            .and_then(|p| p.declaration.map(|d| d.line))
+            .unwrap_or(0);
         let (method, produced, _) = lower_function(function, facades, Some(&name), &class_fields)?;
-        methods.push(method);
+        let mut group = vec![method];
         lambdas.extend(produced);
-        methods.extend(crate::facade::interface_default_method(
+        group.extend(crate::facade::interface_default_method(
             &name, function, facades,
         )?);
+        member_methods.push((line, group));
     }
     let function_arity = symbol.supertypes.iter().find_map(|ty| match ty {
         Type::Class { args, .. } if crate::lambda::is_function_type(ty) => Some(args.len() - 1),
@@ -1747,6 +1873,10 @@ fn interface_class<'a>(
         _ => None,
     });
     for function in &checked.functions {
+        let line = function
+            .symbol
+            .declaration
+            .map_or(0, |declaration| declaration.line);
         let overrides_invoke = function_arity.is_some_and(|arity| {
             function.symbol.name == "invoke" && function.symbol.params.len() == arity
         });
@@ -1756,23 +1886,44 @@ fn interface_class<'a>(
         };
         let (method, produced, signature) =
             lower_function(function, facades, Some(&name), &function_fields)?;
-        methods.push(method);
+        let mut group = vec![method];
         lambdas.extend(produced);
-        methods.extend(crate::facade::interface_default_method(
+        group.extend(crate::facade::interface_default_method(
             &name, function, facades,
         )?);
+        member_methods.push((line, group));
         signatures.push(signature);
     }
+    member_methods.sort_by_key(|(line, _)| *line);
+    methods.extend(member_methods.into_iter().flat_map(|(_, group)| group));
     methods.extend(lambdas);
     if let Some(companion_checked) = companion {
         methods.extend(jvm_static_bridges(checked, companion_checked)?);
     }
-    // Each default method is called through the interface by a bridge, which `$DefaultImpls` calls.
-    for function in getters
+    // Each default method is called through the interface by a bridge, which `$DefaultImpls` calls,
+    // ordered by declaration line (matching the interface methods above).
+    let mut own_defaults: Vec<(u32, &CheckedFunction<'a>)> = getters
         .iter()
-        .chain(&checked.functions)
         .filter(|f| f.symbol.modality != Modality::Abstract)
-    {
+        .map(|f| {
+            let line = symbol
+                .properties
+                .iter()
+                .find(|p| code::getter_name(&p.name) == f.symbol.name)
+                .and_then(|p| p.declaration.map(|d| d.line))
+                .unwrap_or(0);
+            (line, f)
+        })
+        .chain(
+            checked
+                .functions
+                .iter()
+                .filter(|f| f.symbol.modality != Modality::Abstract)
+                .map(|f| (f.symbol.declaration.map_or(0, |d| d.line), f)),
+        )
+        .collect();
+    own_defaults.sort_by_key(|(line, _)| *line);
+    for (_, function) in own_defaults {
         let descriptor = code::function_descriptor(&function.symbol)?;
         let parameters = code::parameter_list(&function.symbol)?;
         methods.push(default_access_bridge(
@@ -4228,22 +4379,22 @@ fn anonymous_class<'a>(
     let mut fields = Fields::default();
     let mut captured_values = Vec::new();
     let mut field_nodes = Vec::new();
-    // kotlinc passes superclass constructor arguments before captured fields.
-    for capture in &checked.super_captures {
-        let Capture::Local { id, name, ty } = capture else {
-            return Err(format!(
-                "{name}: an anonymous object whose superclass call takes a receiver is not lowered yet"
-            ));
-        };
-        captured_values.push(AnonymousParameter {
-            field: None,
-            parameter: format!("${name}"),
-            descriptor: code::descriptor(ty)?,
-            local: Some(*id),
-            generic: parameter_generic_signature(ty, facades)?,
-        });
-    }
-    for capture in &checked.captures {
+    for (capture, needs_field) in &checked.captures {
+        if !needs_field {
+            let Capture::Local { id, name, ty } = capture else {
+                return Err(format!(
+                    "{name}: an anonymous object whose constructor takes a receiver is not lowered yet"
+                ));
+            };
+            captured_values.push(AnonymousParameter {
+                field: None,
+                parameter: format!("${name}"),
+                descriptor: code::descriptor(ty)?,
+                local: Some(*id),
+                generic: parameter_generic_signature(ty, facades)?,
+            });
+            continue;
+        }
         let local = match capture {
             Capture::Local { id, .. } => Some(*id),
             _ => None,
@@ -4345,6 +4496,7 @@ fn anonymous_class<'a>(
             invisible_annotations: Vec::new(),
         });
         let private = property.visibility == Visibility::Private;
+        let overriding = overrides(property);
         property_signatures.push(PropertySignature {
             declared: property
                 .declaration
@@ -4357,8 +4509,15 @@ fn anonymous_class<'a>(
             field_descriptor: None,
             flags: if private {
                 514
+            } else if overriding {
+                (518 | OPEN_BITS)
+                    | if property.is_var {
+                        IS_VAR_BIT | HAS_SETTER_BIT
+                    } else {
+                        0
+                    }
             } else if property.is_var {
-                518 | (1 << 9) | (1 << 10)
+                518 | IS_VAR_BIT | HAS_SETTER_BIT
             } else {
                 0
             },
@@ -4399,6 +4558,21 @@ fn anonymous_class<'a>(
         facades,
     )?;
     let mut methods = vec![constructor];
+    for initialized in &checked.property_initializers {
+        if initialized.initializer.is_none() || initialized.symbol.visibility == Visibility::Private
+        {
+            continue;
+        }
+        let property = &initialized.symbol;
+        let descriptor = code::descriptor(&property.ty)?;
+        let getter = code::getter_name(&property.name);
+        let line = property.declaration.map_or(initialized.line, |d| d.line);
+        let mut method = getter_method(&name, line, property, &getter, &descriptor, None, facades)?;
+        method.invisible_annotations.clear();
+        method.signature = generic_property_signature(&property.ty, &[])?
+            .map(|signature| format!("(){signature}"));
+        methods.push(method);
+    }
     let mut signatures = Vec::new();
     let mut lambdas = constructor_lambdas;
     // An anonymous object that implements a function type (directly or through a superinterface):
@@ -4582,6 +4756,104 @@ const LOCAL_CLASS_FLAGS: i32 = 10;
 /// The synthetic constructor that takes the parameters with a mask of the defaulted ones and a
 /// `DefaultConstructorMarker`: each defaulted parameter whose bit is set gets its default, then the
 /// constructor with all parameters is called.
+/// `public C() { this(0/null..., (1<<n)-1, null); }` when all primary constructor params have defaults.
+fn zero_arg_default_constructor(
+    class: &str,
+    parameters: &[&kt_front::symbols::ValueParam],
+) -> Result<MethodNode, String> {
+    let mut code = Code::default();
+    let start = code.new_label();
+    code.mark(start);
+    code.this_local(class, start);
+    code.insn(Insn::Var(op::ALOAD, 0));
+    let mut param_descs = String::new();
+    for parameter in parameters {
+        let desc = code::descriptor(&parameter.ty)?;
+        match desc.as_str() {
+            "I" | "Z" | "B" | "S" | "C" => code.op(op::ICONST_0),
+            "J" => code.op(op::LCONST_0),
+            "F" => code.op(op::FCONST_0),
+            "D" => code.op(op::DCONST_0),
+            _ => code.op(op::ACONST_NULL),
+        }
+        param_descs.push_str(&desc);
+    }
+    let mask = (1i32 << parameters.len()) - 1;
+    code.push_int(mask);
+    code.op(op::ACONST_NULL);
+    code.insn(Insn::Method(
+        op::INVOKESPECIAL,
+        class.to_owned(),
+        "<init>".to_owned(),
+        format!("({param_descs}ILkotlin/jvm/internal/DefaultConstructorMarker;)V"),
+        false,
+    ));
+    code.op(op::RETURN);
+    let end = code.new_label();
+    code.mark(end);
+    Ok(MethodNode {
+        access: op::ACC_PUBLIC,
+        name: "<init>".to_owned(),
+        descriptor: "()V".to_owned(),
+        signature: None,
+        exceptions: Vec::new(),
+        visible_annotations: Vec::new(),
+        invisible_annotations: Vec::new(),
+        visible_parameter_annotations: Vec::new(),
+        invisible_parameter_annotations: Vec::new(),
+        code: Some(code.finish(end)),
+    })
+}
+
+fn inherited_bridge_signature<'a>(
+    symbol: &FunctionSymbol<'a>,
+    class_scope: &[(kt_front::types::TypeParamId, String)],
+    subst: &std::collections::HashMap<kt_front::types::TypeParamId, kt_front::types::TypeArg>,
+    module: &Module<'a>,
+) -> Result<Option<String>, String> {
+    let mut scope = class_scope.to_vec();
+    let mut own_params = Vec::new();
+    if let Some(declaration) = symbol.declaration {
+        for (id, param) in symbol.type_params.iter().zip(&declaration.type_parameters) {
+            scope.push((*id, param.name.clone()));
+            own_params.push((*id, param.name.clone()));
+        }
+    }
+    let sub = |ty: &Type| {
+        if subst.is_empty() {
+            ty.clone()
+        } else {
+            kt_front::session::substitute(ty, subst)
+        }
+    };
+    let generic = |ty: &Type| {
+        code::has_type_arguments(ty) || code::scoped_type_parameter(ty, &scope).is_some()
+    };
+    let return_ty = sub(&symbol.return_type);
+    let param_tys: Vec<Type> = symbol.params.iter().map(|v| sub(&v.ty)).collect();
+    if own_params.is_empty() && !param_tys.iter().any(generic) && !generic(&return_ty) {
+        return Ok(None);
+    }
+    let mut text = String::new();
+    if !own_params.is_empty() {
+        text.push('<');
+        for (id, name) in &own_params {
+            let bounds: Vec<Type> = module.type_param_bounds(*id).iter().map(sub).collect();
+            text.push_str(&crate::facade::type_parameter_signature(
+                name, &bounds, &scope, module,
+            )?);
+        }
+        text.push('>');
+    }
+    text.push('(');
+    for ty in &param_tys {
+        text.push_str(&code::parameter_generic_descriptor(ty, &scope, module)?);
+    }
+    text.push(')');
+    text.push_str(&code::generic_descriptor(&return_ty, &scope)?);
+    Ok(Some(text))
+}
+
 fn constructor_default_method<'a>(
     class: &str,
     line: u32,
@@ -4628,6 +4900,9 @@ fn constructor_default_method<'a>(
             return Err(format!(
                 "{class}: the default of a parameter does not have its type"
             ));
+        }
+        if let Some(parameter) = parameters.get(index) {
+            code::checkcast_parameter(&mut code, default, &pushed, &parameter.ty)?;
         }
         code.store(parameter_descriptor, *slot);
         code.mark(unchanged);
@@ -5020,6 +5295,37 @@ fn override_bridges(
             &erased,
             &target,
             &param_names,
+        )?);
+    }
+    Ok(())
+}
+
+/// Bridges for `override val` property getters whose erased return type is narrower than the
+/// overridden property's erased return type (`HttpTransaction.getResponse(): Response` overriding
+/// `ProtocolTransaction<ProtocolResponse>.getResponse(): Object`).
+fn property_override_bridges(
+    checked: &CheckedClass<'_>,
+    name: &str,
+    methods: &mut Vec<MethodNode>,
+) -> Result<(), String> {
+    for (own, overridden) in &checked.property_overrides {
+        let target = format!("(){}", code::descriptor(&own.ty)?);
+        let erased = format!("(){}", code::descriptor(&overridden.ty)?);
+        let method = code::getter_name(&own.name);
+        if erased == target
+            || methods
+                .iter()
+                .any(|known| known.name == method && known.descriptor == erased)
+        {
+            continue;
+        }
+        methods.push(override_bridge(
+            name,
+            checked.line,
+            &method,
+            &erased,
+            &target,
+            &[],
         )?);
     }
     Ok(())

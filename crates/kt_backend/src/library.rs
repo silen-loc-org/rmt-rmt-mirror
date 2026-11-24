@@ -239,7 +239,7 @@ fn copy_captured_lambdas<'a>(
                     .collect();
                 // The lambda takes the next marker of its base, as the expansion would.
                 let marker = code.marker_base();
-                code.lambda_count += 1;
+                let _ = code.next_lambda_index(facades);
                 let (_, number) = code.next_marker();
                 let copy = facades.add_inlined(InlinedClass {
                     name: String::new(),
@@ -1797,6 +1797,27 @@ pub fn expand<'a>(
         }
         _ => None,
     };
+    // A lambda that returns the function's result (`run`'s `block: T.() -> R`) gives the value, which has the
+    // call's type already.
+    let lambda_returns_result = function.params.iter().any(|param| {
+        crate::lambda::is_function_type(&param.ty)
+            && crate::lambda::function_types(&param.ty)
+                .is_ok_and(|(_, ret)| ret == function.return_type)
+    });
+    // A generic result of the body (`first` returns `T`) is cast to the call's class, which is the erasure of the
+    // call's type, as kotlinc casts it.
+    let result_cast: Option<String> = match (&receiver_cast, expected.as_deref()) {
+        (None, Some(expected))
+            if result == OBJECT
+                && expected.starts_with('L')
+                && expected != OBJECT
+                && !code.in_reference
+                && !lambda_returns_result =>
+        {
+            Some(expected.to_owned())
+        }
+        _ => None,
+    };
     let mut pending_nop = false;
     // Whether the `nop` that a lambda's call value ends the expansion with was written, which an
     // `@InlineOnly` expansion's return does not drop.
@@ -1988,7 +2009,7 @@ pub fn expand<'a>(
                     // An `@InlineOnly` body with a jump ends with the `nop` of `inline_value` instead.
                     if (*opcode == op::ARETURN && !unit_expansion) || *opcode == op::RETURN {
                         if code.in_reference {
-                        } else if remaining_call && !library.inline_only {
+                        } else if remaining_call && !library.inline_only && result_cast.is_none() {
                             code.op(op::NOP);
                         } else if value_call && !(library.inline_only && has_jumps) {
                             raw_line(code, call_line);
@@ -2003,7 +2024,8 @@ pub fn expand<'a>(
                         && has_jumps
                         && !unit_expansion
                         && !code.in_reference
-                        && receiver_cast.is_none();
+                        && receiver_cast.is_none()
+                        && result_cast.is_none();
                     if inline_value {
                         raw_line(code, call_line);
                         code.op(op::NOP);
@@ -2013,6 +2035,7 @@ pub fn expand<'a>(
                         && !defer_call_line
                         && !inline_value
                         && receiver_cast.is_none()
+                        && result_cast.is_none()
                         && !(*opcode == op::RETURN && unit_expansion)
                     {
                         code.line_again(call_line);
@@ -2086,27 +2109,6 @@ pub fn expand<'a>(
         }
     }
     code.mark(end);
-    // A lambda that returns the function's result (`run`'s `block: T.() -> R`) gives the value, which has the
-    // call's type already.
-    let lambda_returns_result = function.params.iter().any(|param| {
-        crate::lambda::is_function_type(&param.ty)
-            && crate::lambda::function_types(&param.ty)
-                .is_ok_and(|(_, ret)| ret == function.return_type)
-    });
-    // A generic result of the body (`first` returns `T`) is cast to the call's class, which is the erasure of the
-    // call's type, as kotlinc casts it.
-    let result_cast = match (&receiver_cast, expected.as_deref()) {
-        (None, Some(expected))
-            if result == OBJECT
-                && expected.starts_with('L')
-                && expected != OBJECT
-                && !code.in_reference
-                && !lambda_returns_result =>
-        {
-            Some(expected.to_owned())
-        }
-        _ => None,
-    };
     if let Some(expected) = receiver_cast.as_deref().or(result_cast.as_deref()) {
         code.insn(Insn::Type(
             op::CHECKCAST,
@@ -2464,8 +2466,7 @@ fn inline_lambda<'a>(
     code.push_int(0);
     code.store("I", marker_slot);
     let marker_start = code.here();
-    let lambda_index = code.lambda_count;
-    code.lambda_count += 1;
+    let lambda_index = code.next_lambda_index(facades);
     let (marker_suffix, _) = code.next_marker();
     let marker = format!("$i$a$-{callee}-{marker_suffix}");
     // The marker's variable is declared first, so that it ends before the parameter, as kotlinc's

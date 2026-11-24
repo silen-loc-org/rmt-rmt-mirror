@@ -430,11 +430,11 @@ pub fn lambda<'a>(
             format!("{base}${}", *count - 1)
         }
         None => {
-            code.lambda_count += 1;
+            let ordinal = code.next_lambda_index(facades);
             if code.is_lambda {
-                format!("{}${}", code.function_name, code.lambda_count - 1)
+                format!("{}${ordinal}", code.function_name)
             } else {
-                format!("{}$lambda${}", code.function_name, code.lambda_count - 1)
+                format!("{}$lambda${ordinal}", code.function_name)
             }
         }
     };

@@ -113,7 +113,7 @@ fn expand_with<'a>(
                 // The lambda counter of the function numbers the inlined lambdas too, from one.
                 let (marker, _) = code.next_marker();
                 params.insert(*id, (marker, Rc::clone(lambda)));
-                code.lambda_count += 1;
+                let _ = code.next_lambda_index(facades);
             }
             Argument::Value(_) => {
                 // A value argument is evaluated once, into a temporary of the call, which the body reads.

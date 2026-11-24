@@ -144,6 +144,10 @@ pub struct Module<'a> {
     companions: HashMap<String, (String, String)>,
     /// Compile-time constant values of `const val` properties in the module, keyed by `(owner, name)`.
     const_values: HashMap<(String, String), kt_asm::symbols::Constant>,
+    /// Cached Java `static final` `ConstantValue` fields from classpath/JDK classes.
+    java_const_values: RefCell<HashMap<(String, String), Option<kt_asm::symbols::Constant>>>,
+    /// Per-`(owner, method_name)` lambda ordinal counter so overloaded methods share numbering.
+    lambda_counts: RefCell<HashMap<(String, String), u32>>,
     /// Internal names of `sealed class` declarations in the module (subclasses pass a
     /// `DefaultConstructorMarker` to the sealed superclass's synthetic constructor).
     sealed_classes: std::collections::HashSet<String>,
@@ -259,21 +263,37 @@ impl<'a> Module<'a> {
             .filter(|class| class.symbol.kind == ClassKind::Interface)
             .map(|class| {
                 let getters = crate::class::interface_getters(class);
-                let defaults = getters
+                let mut entries: Vec<(u32, DefaultMethod<'a>)> = getters
                     .iter()
                     .chain(&class.functions)
                     .filter(|function| function.symbol.modality != Modality::Abstract)
                     .filter_map(|function| {
                         let descriptor = crate::code::function_descriptor(&function.symbol).ok()?;
                         let parameters = crate::code::parameter_list(&function.symbol).ok()?;
+                        let line = function
+                            .symbol
+                            .declaration
+                            .map(|declaration| declaration.line)
+                            .or_else(|| {
+                                class.symbol.properties.iter().find_map(|p| {
+                                    (crate::code::getter_name(&p.name) == function.symbol.name)
+                                        .then(|| p.declaration.map_or(0, |d| d.line))
+                                })
+                            })
+                            .unwrap_or(0);
                         Some((
-                            crate::code::method_name(&function.symbol),
-                            descriptor,
-                            parameters,
-                            Rc::clone(&function.symbol),
+                            line,
+                            (
+                                crate::code::method_name(&function.symbol),
+                                descriptor,
+                                parameters,
+                                Rc::clone(&function.symbol),
+                            ),
                         ))
                     })
                     .collect();
+                entries.sort_by_key(|(line, _)| *line);
+                let defaults = entries.into_iter().map(|(_, entry)| entry).collect();
                 (class.symbol.id.internal_name(), defaults)
             })
             .collect();
@@ -444,6 +464,8 @@ impl<'a> Module<'a> {
                 .collect(),
             type_params: check.type_params.clone(),
             const_values,
+            java_const_values: RefCell::new(HashMap::new()),
+            lambda_counts: RefCell::new(HashMap::new()),
             sealed_classes: check
                 .classes
                 .iter()
@@ -457,6 +479,39 @@ impl<'a> Module<'a> {
             module_suffix: module.unwrap_or("main").replace('-', "_"),
             class_hierarchy,
         }
+    }
+
+    /// The compile-time `ConstantValue` of a Java `static final` field (`Deflater.DEFAULT_COMPRESSION`).
+    pub fn java_const_value(&self, owner: &str, name: &str) -> Option<kt_asm::symbols::Constant> {
+        let key = (owner.to_owned(), name.to_owned());
+        if let Some(cached) = self.java_const_values.borrow().get(&key) {
+            return cached.clone();
+        }
+        let value = match self.classpath.class_file(owner) {
+            Ok(Some(bytes)) => {
+                let node = kt_asm::reader::read_class(&bytes);
+                node.fields
+                    .into_iter()
+                    .find(|field| field.name == name)
+                    .and_then(|field| field.constant)
+            }
+            _ => None,
+        };
+        self.java_const_values
+            .borrow_mut()
+            .insert(key, value.clone());
+        value
+    }
+
+    /// Next lambda ordinal for `(owner, method_name)` (shared across overloaded methods of the same name).
+    pub fn next_lambda(&self, owner: &str, method: &str) -> u32 {
+        let mut counts = self.lambda_counts.borrow_mut();
+        let entry = counts
+            .entry((owner.to_owned(), method.to_owned()))
+            .or_insert(0);
+        let current = *entry;
+        *entry += 1;
+        current
     }
 
     /// Whether `internal` is a `sealed class` declared in this module.

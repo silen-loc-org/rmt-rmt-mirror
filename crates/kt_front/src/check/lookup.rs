@@ -170,6 +170,41 @@ pub fn overridden_functions<'a>(
     Ok(out)
 }
 
+/// The supertype properties overridden by `property` (same name, no extension receiver).
+pub fn overridden_properties<'a>(
+    session: &Session<'a>,
+    class: &ClassSymbol<'a>,
+    property: &PropertySymbol<'a>,
+) -> Result<Vec<Rc<PropertySymbol<'a>>>, String> {
+    if property.receiver.is_some() {
+        return Ok(Vec::new());
+    }
+    let ty = Type::class(
+        class.id.clone(),
+        class
+            .type_params
+            .iter()
+            .map(|id| TypeArg::Type(Variance::Invariant, Type::param(*id)))
+            .collect(),
+    );
+    let mut out: Vec<Rc<PropertySymbol<'a>>> = Vec::new();
+    for (id, _) in hierarchy(session, &ty)?.into_iter().skip(1) {
+        let Some(owner) = session.class(&id)? else {
+            continue;
+        };
+        for candidate in owner
+            .properties
+            .iter()
+            .filter(|p| p.name == property.name && !p.is_static && p.receiver.is_none())
+        {
+            if !out.iter().any(|known| Rc::ptr_eq(known, candidate)) {
+                out.push(Rc::clone(candidate));
+            }
+        }
+    }
+    Ok(out)
+}
+
 pub fn member_functions<'a>(
     session: &Session<'a>,
     ty: &Type,

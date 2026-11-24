@@ -215,6 +215,9 @@ pub enum Expr<'a> {
     Object {
         class: ClassId,
         companion_of: Option<ClassId>,
+        /// True when produced by an implicit enclosing object receiver (`square(n)` inside `object Shapes`),
+        /// false when named explicitly (`BasicAuth(...)`).
+        implicit: bool,
         ty: Type,
         line: u32,
     },

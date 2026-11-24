@@ -109,6 +109,7 @@ pub struct CheckedConstructor<'a> {
 /// A class with the bodies of its member functions, checked.
 /// A member function of a class and the supertype function that it overrides.
 pub type OverridePairs<'a> = Vec<(Rc<FunctionSymbol<'a>>, Rc<FunctionSymbol<'a>>)>;
+pub type PropertyOverridePairs<'a> = Vec<(Rc<PropertySymbol<'a>>, Rc<PropertySymbol<'a>>)>;
 
 pub struct CheckedClass<'a> {
     pub symbol: Rc<ClassSymbol<'a>>,
@@ -117,6 +118,8 @@ pub struct CheckedClass<'a> {
     /// Each member function of the class with the supertype function it overrides, when the two
     /// erase differently (a bridge answers to the overridden erasure).
     pub overrides: OverridePairs<'a>,
+    /// Each member property of the class with the supertype property it overrides (for getter bridges).
+    pub property_overrides: PropertyOverridePairs<'a>,
     /// The line of the class declaration.
     pub line: u32,
     /// The line where the class declaration starts: its first annotation's, else `line`.
@@ -149,8 +152,9 @@ pub struct CheckedClass<'a> {
     /// parameters are the ids `0..n`).
     pub constructor_defaults: Vec<Option<Expr<'a>>>,
     /// The values an anonymous object takes from its enclosing code: its constructor's parameters,
-    /// in order. Empty for other classes.
-    pub captures: Vec<Capture>,
+    /// in order, with whether each needs a synthetic backing field (used by member functions/getters).
+    /// Empty for other classes.
+    pub captures: Vec<(Capture, bool)>,
     /// The secondary constructors, in source order. Their symbols follow the primary constructor's
     /// (`symbol.constructors`).
     pub secondary: Vec<CheckedConstructor<'a>>,
@@ -847,9 +851,11 @@ impl<'s, 'a> Checker<'s, 'a> {
         self.tower = saved_tower;
         self.context = saved_context;
         let overrides = self.overrides(&class)?;
+        let property_overrides = self.property_overrides(&class)?;
         self.classes.push(CheckedClass {
             symbol: class,
             overrides,
+            property_overrides,
             property_owner: None,
             line: declaration.line,
             entry_line: declaration
@@ -1178,33 +1184,34 @@ impl<'s, 'a> Checker<'s, 'a> {
             }
         }
         self.tower = saved_tower;
-        // The initializers of the body properties are bodies too: what they take is captured.
-        let initializer_bodies: Vec<Body<'a>> = property_initializers
+        // Determine which captures need fields (used by member functions/getters, not just `<init>`)
+        // and order both field-captures and constructor-only captures in source declaration order.
+        let initializer_bodies: Vec<(u32, Body<'a>)> = property_initializers
             .iter()
-            .filter_map(|initialized: &CheckedProperty<'a>| initialized.initializer.as_ref())
-            .map(|initializer| Body {
-                locals: Vec::new(),
-                parameters: Vec::new(),
-                defaults: Vec::new(),
-                body: Some(initializer.clone()),
-                receiver_key: None,
-                return_key: None,
+            .filter_map(|initialized: &CheckedProperty<'a>| {
+                initialized.initializer.as_ref().map(|initializer| {
+                    (
+                        initialized.line,
+                        Body {
+                            locals: Vec::new(),
+                            parameters: Vec::new(),
+                            defaults: Vec::new(),
+                            body: Some(initializer.clone()),
+                            receiver_key: None,
+                            return_key: None,
+                        },
+                    )
+                })
             })
             .collect();
-        let bodies_of: Vec<&Body<'a>> = checked_functions
-            .iter()
-            .map(|f| &f.body)
-            .chain(initializer_bodies.iter())
-            .collect();
-        let captures = Captures::of_members(
+        let function_bodies: Vec<&Body<'a>> = checked_functions.iter().map(|f| &f.body).collect();
+        let method_captures = Captures::of_members(
             &self.locals,
             id.clone(),
-            &bodies_of,
+            &function_bodies,
             &member_receivers,
             &self.local_captures,
         );
-        // The values that the superclass call takes (a local of the code around the object) are
-        // constructor parameters; those that the members do not use are not fields.
         let super_body = super_call.as_ref().map(|call| Body {
             locals: Vec::new(),
             parameters: Vec::new(),
@@ -1213,34 +1220,46 @@ impl<'s, 'a> Checker<'s, 'a> {
             receiver_key: None,
             return_key: None,
         });
-        // The values that `init` blocks and the superclass call take (locals of the code around
-        // the object) are constructor parameters without fields; `init` captures come first.
-        let mut ctor_bodies: Vec<&Body<'a>> = init_blocks.iter().map(|(_, b)| b).collect();
-        if let Some(body) = &super_body {
-            ctor_bodies.push(body);
+        // Order captures by tier: (0) property initializers & init blocks in source line order,
+        // (1) superclass constructor call arguments, (2) member functions in source line order.
+        let mut ordered_bodies: Vec<(u8, u32, &Body<'a>)> = Vec::new();
+        for (line, body) in &initializer_bodies {
+            ordered_bodies.push((0, *line, body));
         }
-        let super_captures: Vec<Capture> = if ctor_bodies.is_empty() {
-            Vec::new()
-        } else {
-            Captures::of_members(
-                &self.locals,
-                id.clone(),
-                &ctor_bodies,
-                &[],
-                &self.local_captures,
-            )
+        for (line, body) in &init_blocks {
+            ordered_bodies.push((0, *line, body));
+        }
+        if let Some(body) = &super_body {
+            ordered_bodies.push((1, 0, body));
+        }
+        for func in &checked_functions {
+            let line = func.symbol.declaration.map_or(u32::MAX, |d| d.line);
+            ordered_bodies.push((2, line, &func.body));
+        }
+        ordered_bodies.sort_by_key(|(tier, line, _)| (*tier, *line));
+        let all_bodies: Vec<&Body<'a>> = ordered_bodies.into_iter().map(|(_, _, b)| b).collect();
+        let all_captures = Captures::of_members(
+            &self.locals,
+            id.clone(),
+            &all_bodies,
+            &member_receivers,
+            &self.local_captures,
+        );
+        let captures: Vec<(Capture, bool)> = all_captures
             .into_iter()
-            .filter(|capture| {
-                !captures
+            .map(|capture| {
+                let needs_field = method_captures
                     .iter()
-                    .any(|known| capture_key(known) == capture_key(capture))
+                    .any(|known| capture_key(known) == capture_key(&capture));
+                (capture, needs_field)
             })
-            .collect()
-        };
+            .collect();
         let overrides = self.overrides(&class)?;
+        let property_overrides = self.property_overrides(&class)?;
         self.classes.push(CheckedClass {
             symbol: Rc::clone(&class),
             overrides,
+            property_overrides,
             property_owner,
             line,
             entry_line: line,
@@ -1251,7 +1270,7 @@ impl<'s, 'a> Checker<'s, 'a> {
             enclosing: self.enclosing.clone(),
             super_call,
             super_locals: Vec::new(),
-            super_captures: super_captures.clone(),
+            super_captures: Vec::new(),
             functions: checked_functions,
             captures: captures.clone(),
             constructor_defaults: Vec::new(),
@@ -1261,9 +1280,7 @@ impl<'s, 'a> Checker<'s, 'a> {
             entry_calls: Vec::new(),
             entry_locals: Vec::new(),
         });
-        // The creation passes the captures, then the values of the superclass call, as the constructor takes them.
-        // kotlinc passes superclass constructor arguments before captured fields.
-        let passed = super_captures.into_iter().chain(captures).collect();
+        let passed = captures.into_iter().map(|(capture, _)| capture).collect();
         Ok((id, bodies, passed))
     }
 
@@ -1277,6 +1294,23 @@ impl<'s, 'a> Checker<'s, 'a> {
         {
             for overridden in lookup::overridden_functions(self.session, class, function)? {
                 pairs.push((Rc::clone(function), overridden));
+            }
+        }
+        Ok(pairs)
+    }
+
+    fn property_overrides(
+        &self,
+        class: &ClassSymbol<'a>,
+    ) -> Result<PropertyOverridePairs<'a>, String> {
+        let mut pairs = Vec::new();
+        for property in class
+            .properties
+            .iter()
+            .filter(|p| !p.is_static && p.visibility != crate::symbols::Visibility::Private)
+        {
+            for overridden in lookup::overridden_properties(self.session, class, property)? {
+                pairs.push((Rc::clone(property), overridden));
             }
         }
         Ok(pairs)

@@ -1892,7 +1892,15 @@ pub fn lower_function<'a>(
     let jvm_descriptor = descriptor.clone();
     let jvm_method_name = code::method_name(symbol);
     let explicit_jvm_name = symbol.jvm_name.clone();
-    let value_mangled = explicit_jvm_name.is_none() && jvm_method_name != symbol.name;
+    let value_mangled = explicit_jvm_name.is_none()
+        && crate::mangle::suffix(
+            symbol
+                .receiver
+                .iter()
+                .chain(symbol.params.iter().map(|p| &p.ty)),
+            &kt_front::types::Type::unit(),
+        )
+        .is_some();
     let mangled = (jvm_method_name != symbol.name).then_some(jvm_method_name.clone());
     let mut invisible_annotations = Vec::new();
     if let Some(ref jvm_name) = explicit_jvm_name {
@@ -2154,7 +2162,9 @@ fn any_member_flags(name: &str, descriptor: &str) -> i32 {
     const OPERATOR: i32 = 1 << 8;
     match (name, descriptor) {
         ("toString", "()Ljava/lang/String;") | ("hashCode", "()I") => MUST_USE_RETURN_VALUE,
-        ("equals", "(Ljava/lang/Object;)Z") => MUST_USE_RETURN_VALUE | OPERATOR,
+        ("equals", "(Ljava/lang/Object;)Z") | ("iterator", "()Ljava/util/Iterator;") => {
+            MUST_USE_RETURN_VALUE | OPERATOR
+        }
         _ => 0,
     }
 }

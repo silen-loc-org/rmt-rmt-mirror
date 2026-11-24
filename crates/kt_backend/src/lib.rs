@@ -52,6 +52,7 @@ pub fn compile<'a>(
                 .to_owned()
         })
         .collect();
+    code::set_module_suffix(module.unwrap_or("main").replace('-', "_"));
     let shared = module::Module::new(facades, &names, &lines, check, classpath, module);
     let nested: Vec<kt_asm::tree::InnerClassNode> = check
         .classes
