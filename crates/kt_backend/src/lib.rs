@@ -52,7 +52,7 @@ pub fn compile<'a>(
                 .to_owned()
         })
         .collect();
-    let shared = module::Module::new(facades, &names, &lines, check, classpath);
+    let shared = module::Module::new(facades, &names, &lines, check, classpath, module);
     let nested: Vec<kt_asm::tree::InnerClassNode> = check
         .classes
         .iter()
@@ -453,7 +453,10 @@ fn referenced_nested(
     }
     // A nested class brings its outer classes, which the class file lists too, outermost first.
     let known: Vec<&kt_asm::tree::InnerClassNode> = match scan {
-        Scan::Initializer => synthetic.iter().collect(),
+        Scan::Initializer => synthetic
+            .iter()
+            .chain(nested.iter().filter(|entry| entry.inner.is_none()))
+            .collect(),
         Scan::Rest | Scan::All => nested.iter().chain(synthetic).collect(),
     };
     let mut found: Vec<&kt_asm::tree::InnerClassNode> = Vec::new();

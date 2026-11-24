@@ -2842,7 +2842,9 @@ impl<'s, 'a> Checker<'s, 'a> {
         };
         // A lambda for a functional interface that is not a function type implements its method.
         let sam = match &expected {
-            Some(ty) if function_type_parts(ty).is_none() => self.sam_method(ty)?,
+            Some(ty) if function_type_parts(ty).is_none() => self
+                .sam_method(ty)?
+                .and_then(|method| ty.class_id().cloned().map(|id| (id, method))),
             _ => None,
         };
         let (receiver, expected_params, expected_result) = match parts {

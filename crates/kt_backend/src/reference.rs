@@ -1238,11 +1238,17 @@ fn reference_class<'a>(
             && function.visibility == kt_front::symbols::Visibility::Private
             && !class.owner_interface
         {
+            let mut names = Vec::new();
+            if function.receiver.is_some() {
+                names.push("$receiver".to_owned());
+            }
+            names.extend(function.params.iter().map(|p| p.name.clone()));
             facades.request_member(
                 class.owner,
                 crate::access::Synthetic::Call {
                     name: jvm_name.clone(),
                     descriptor: descriptor.to_owned(),
+                    names,
                 },
             );
             let accessor_descriptor = format!("(L{};{}", class.owner, &descriptor[1..]);

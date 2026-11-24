@@ -144,6 +144,11 @@ pub struct Module<'a> {
     companions: HashMap<String, (String, String)>,
     /// Compile-time constant values of `const val` properties in the module, keyed by `(owner, name)`.
     const_values: HashMap<(String, String), kt_asm::symbols::Constant>,
+    /// Mangled module name suffix for `internal` members (`http4k_core`, or `main` by default).
+    module_suffix: String,
+    /// Each source class's `(type_params, supertypes)`, for substituting inherited `$DefaultImpls`
+    /// generic signatures across superinterfaces.
+    class_hierarchy: HashMap<String, (Vec<TypeParamId>, Vec<Type>)>,
 }
 
 /// The declared variance of a class's type parameters (`in`, `out` or invariant), and whether the
@@ -180,6 +185,7 @@ impl<'a> Module<'a> {
         lines: &[u32],
         check: &ModuleCheck<'a>,
         classpath: &'a Classpath,
+        module: Option<&str>,
     ) -> Self {
         crate::code::set_type_param_bounds(&check.type_params);
         let value_classes = check
@@ -364,6 +370,20 @@ impl<'a> Module<'a> {
                 }
             }
         }
+        let class_hierarchy: HashMap<String, (Vec<TypeParamId>, Vec<Type>)> = check
+            .classes
+            .iter()
+            .flatten()
+            .map(|class| {
+                (
+                    class.symbol.id.internal_name(),
+                    (
+                        class.symbol.type_params.clone(),
+                        class.symbol.supertypes.clone(),
+                    ),
+                )
+            })
+            .collect();
         Module {
             facades,
             inline,
@@ -420,7 +440,62 @@ impl<'a> Module<'a> {
                 .collect(),
             type_params: check.type_params.clone(),
             const_values,
+            module_suffix: module.unwrap_or("main").replace('-', "_"),
+            class_hierarchy,
         }
+    }
+
+    /// Mangled module name suffix for `internal` JVM member names (e.g. `http4k_core`).
+    pub fn module_suffix(&self) -> &str {
+        &self.module_suffix
+    }
+
+    /// Type-parameter substitution map from `target` (a superinterface/superclass) into `sub`'s
+    /// type parameters, walking `class_hierarchy`.
+    pub fn supertype_substitution(
+        &self,
+        sub: &str,
+        target: &str,
+    ) -> HashMap<TypeParamId, kt_front::types::TypeArg> {
+        if sub == target {
+            return HashMap::new();
+        }
+        let mut queue: Vec<(String, HashMap<TypeParamId, kt_front::types::TypeArg>)> =
+            vec![(sub.to_owned(), HashMap::new())];
+        let mut visited = std::collections::HashSet::new();
+        while let Some((current, map)) = queue.pop() {
+            if !visited.insert(current.clone()) {
+                continue;
+            }
+            let Some((_, supertypes)) = self.class_hierarchy.get(&current) else {
+                continue;
+            };
+            for supertype in supertypes {
+                let Type::Class { id, args, .. } = supertype else {
+                    continue;
+                };
+                let sup_name = id.internal_name();
+                let Some((sup_params, _)) = self.class_hierarchy.get(&sup_name) else {
+                    continue;
+                };
+                let mut next_map = HashMap::new();
+                for (param, arg) in sup_params.iter().zip(args) {
+                    let substituted = match arg {
+                        kt_front::types::TypeArg::Star => kt_front::types::TypeArg::Star,
+                        kt_front::types::TypeArg::Type(v, ty) => kt_front::types::TypeArg::Type(
+                            *v,
+                            kt_front::session::substitute(ty, &map),
+                        ),
+                    };
+                    next_map.insert(*param, substituted);
+                }
+                if sup_name == target {
+                    return next_map;
+                }
+                queue.push((sup_name, next_map));
+            }
+        }
+        HashMap::new()
     }
 
     /// The compile-time constant value of a `const val` property of this module, if known.

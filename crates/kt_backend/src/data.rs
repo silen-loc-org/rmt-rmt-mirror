@@ -131,13 +131,24 @@ pub(crate) fn method(
 }
 
 /// The members of a data class, in kotlinc's order: `componentN` for each property, `copy`,
-/// `copy$default`, `toString`, `hashCode` and `equals`.
+/// `copy$default`, `toString`, `hashCode` and `equals` (skipping any of the last three already
+/// declared on the class).
 pub fn members<'a>(
     class: &str,
     properties: &[Rc<PropertySymbol<'a>>],
+    declared: &[kt_front::check::CheckedFunction<'a>],
     scope: &TypeScope,
     module: &Module<'a>,
 ) -> Result<Vec<MethodNode>, String> {
+    let has_to_string = declared
+        .iter()
+        .any(|f| f.symbol.name == "toString" && f.symbol.params.is_empty());
+    let has_hash_code = declared
+        .iter()
+        .any(|f| f.symbol.name == "hashCode" && f.symbol.params.is_empty());
+    let has_equals = declared
+        .iter()
+        .any(|f| f.symbol.name == "equals" && f.symbol.params.len() == 1);
     let descriptors = properties
         .iter()
         .map(|property| property_descriptor(property))
@@ -162,9 +173,15 @@ pub fn members<'a>(
     }
     methods.push(copy(class, properties, &descriptors, scope, module)?);
     methods.push(copy_default(class, properties, &descriptors));
-    methods.push(to_string(class, properties, &descriptors));
-    methods.push(hash_code(class, properties, &descriptors, module)?);
-    methods.push(equals(class, properties, &descriptors));
+    if !has_to_string {
+        methods.push(to_string(class, properties, &descriptors));
+    }
+    if !has_hash_code {
+        methods.push(hash_code(class, properties, &descriptors, module)?);
+    }
+    if !has_equals {
+        methods.push(equals(class, properties, &descriptors));
+    }
     Ok(methods)
 }
 
@@ -669,8 +686,18 @@ fn equals<'a>(
 pub fn metadata<'a>(
     class: &str,
     properties: &[Rc<PropertySymbol<'a>>],
+    declared: &[kt_front::check::CheckedFunction<'a>],
     scope: &TypeScope,
 ) -> Result<Vec<FunctionSignature>, String> {
+    let has_to_string = declared
+        .iter()
+        .any(|f| f.symbol.name == "toString" && f.symbol.params.is_empty());
+    let has_hash_code = declared
+        .iter()
+        .any(|f| f.symbol.name == "hashCode" && f.symbol.params.is_empty());
+    let has_equals = declared
+        .iter()
+        .any(|f| f.symbol.name == "equals" && f.symbol.params.len() == 1);
     let member = DEFAULT_FLAGS + SYNTHESIZED_MEMBER;
     let overriding = member + OPEN_MODALITY + RETURN_VALUE_STATUS;
     let mut functions = Vec::new();
@@ -725,34 +752,40 @@ pub fn metadata<'a>(
         copy.jvm_descriptor = Some(format!("({parameters})L{class};"));
     }
     functions.push(copy);
-    functions.push(function_named(
-        "equals",
-        vec![ValueParameter {
-            noinline: false,
-            alias: None,
-            vararg_element: None,
-            name: "other".to_owned(),
-            class_name: "kotlin/Any".to_owned(),
-            nullable: true,
-            type_parameter: None,
-            arguments: Vec::new(),
-            declares_default: false,
-        }],
-        "kotlin/Boolean",
-        overriding + OPERATOR_FUNCTION,
-    ));
-    functions.push(function_named(
-        "hashCode",
-        Vec::new(),
-        "kotlin/Int",
-        overriding,
-    ));
-    functions.push(function_named(
-        "toString",
-        Vec::new(),
-        "kotlin/String",
-        overriding,
-    ));
+    if !has_equals {
+        functions.push(function_named(
+            "equals",
+            vec![ValueParameter {
+                noinline: false,
+                alias: None,
+                vararg_element: None,
+                name: "other".to_owned(),
+                class_name: "kotlin/Any".to_owned(),
+                nullable: true,
+                type_parameter: None,
+                arguments: Vec::new(),
+                declares_default: false,
+            }],
+            "kotlin/Boolean",
+            overriding + OPERATOR_FUNCTION,
+        ));
+    }
+    if !has_hash_code {
+        functions.push(function_named(
+            "hashCode",
+            Vec::new(),
+            "kotlin/Int",
+            overriding,
+        ));
+    }
+    if !has_to_string {
+        functions.push(function_named(
+            "toString",
+            Vec::new(),
+            "kotlin/String",
+            overriding,
+        ));
+    }
     Ok(functions)
 }
 

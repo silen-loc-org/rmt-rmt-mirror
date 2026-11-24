@@ -1401,22 +1401,39 @@ fn expression_inner<'a>(
                 && let Ok(source) = descriptor(&receiver.ty())
                 && matches!(source.as_str(), "I" | "J" | "F" | "D" | "B" | "S" | "C")
             {
-                // A conversion of an `Int` literal is folded, as kotlinc folds it (`0x8b.toByte()`).
-                if let Expr::Const {
-                    value: kt_front::fir::Constant::Int(number),
-                    ..
-                } = &**receiver
-                {
-                    let folded = match target {
-                        "B" => Some(i32::from(*number as i8)),
-                        "S" => Some(i32::from(*number as i16)),
-                        "C" => Some(i32::from(*number as u16)),
-                        "I" => Some(*number),
-                        _ => None,
-                    };
-                    if let Some(folded) = folded {
-                        code.push_int(folded);
-                        return Ok(target.to_owned());
+                // A conversion of a constant `Int` expression (including a `const val`) is folded
+                // (`0x8b.toByte()`, `MAX_DECOMPRESSED_SIZE.toLong()`).
+                if let Some(number) = constant_int_in(receiver, Some(facades)) {
+                    match target {
+                        "B" => {
+                            code.push_int(i32::from(number as i8));
+                            return Ok(target.to_owned());
+                        }
+                        "S" => {
+                            code.push_int(i32::from(number as i16));
+                            return Ok(target.to_owned());
+                        }
+                        "C" => {
+                            code.push_int(i32::from(number as u16));
+                            return Ok(target.to_owned());
+                        }
+                        "I" => {
+                            code.push_int(number);
+                            return Ok(target.to_owned());
+                        }
+                        "J" => {
+                            push_constant(code, &Constant::Long(i64::from(number)), "J");
+                            return Ok(target.to_owned());
+                        }
+                        "F" => {
+                            push_constant(code, &Constant::Float(number as f32), "F");
+                            return Ok(target.to_owned());
+                        }
+                        "D" => {
+                            push_constant(code, &Constant::Double(f64::from(number)), "D");
+                            return Ok(target.to_owned());
+                        }
+                        _ => {}
                     }
                 }
                 let pushed = expression(code, facades, receiver)?;
@@ -2015,11 +2032,18 @@ fn expression_inner<'a>(
             } else {
                 format!("L{};", class.internal_name())
             };
+            let class_internal = class.internal_name();
             let (owner, field) = match companion_of {
-                _ if class.internal_name() == "kotlin/String$Companion" => (
+                _ if class_internal == "kotlin/String$Companion" => (
                     "kotlin/jvm/internal/StringCompanionObject".to_owned(),
                     "INSTANCE".to_owned(),
                 ),
+                Some(outer)
+                    if facades.is_interface(&outer.internal_name())
+                        && code.owner.starts_with(&format!("{class_internal}$")) =>
+                {
+                    (class_internal.clone(), "$$INSTANCE".to_owned())
+                }
                 Some(outer) => (
                     outer.internal_name(),
                     class
@@ -2029,7 +2053,7 @@ fn expression_inner<'a>(
                         .unwrap_or_default()
                         .to_owned(),
                 ),
-                None => (class.internal_name(), "INSTANCE".to_owned()),
+                None => (class_internal, "INSTANCE".to_owned()),
             };
             code.insn(Insn::Field(op::GETSTATIC, owner, field, descriptor.clone()));
             Ok(descriptor)
@@ -2535,6 +2559,29 @@ pub fn push_constant(code: &mut Code<'_>, constant: &Constant, descriptor: &str)
 }
 
 fn constant_int(expr: &Expr<'_>) -> Option<i32> {
+    constant_int_in(expr, None)
+}
+
+fn constant_int_in(expr: &Expr<'_>, facades: Option<&Module<'_>>) -> Option<i32> {
+    if let Some(facades) = facades
+        && let Expr::GetProperty {
+            property: kt_front::fir::PropertyTarget::Property(symbol),
+            extension: None,
+            ..
+        } = expr
+        && is_const_property(symbol)
+    {
+        let owner_key = match (&symbol.owner, &symbol.origin) {
+            (Owner::Class(class), _) => Some(class.internal_name()),
+            (Owner::Package { .. }, Origin::Source { file }) => Some(facades[*file].clone()),
+            _ => None,
+        };
+        if let Some(owner_key) = owner_key
+            && let Some(Constant::Int(n)) = facades.const_value(&owner_key, &symbol.name)
+        {
+            return Some(n);
+        }
+    }
     match expr {
         Expr::Const {
             value: kt_front::fir::Constant::Int(number),
@@ -3203,6 +3250,29 @@ fn get_property<'a>(
         ));
         return Ok(descriptor);
     }
+    if let kt_front::fir::PropertyTarget::Property(symbol) = property
+        && symbol.java_field
+        && !symbol.is_static
+        && let Some(receiver) = dispatch
+    {
+        // An instance field of a Java class (`this.def` on `GZIPOutputStream`) is read with `getfield`.
+        let Owner::Class(class) = &symbol.owner else {
+            return Err(format!(
+                "the Java field {} of a package is not lowered yet",
+                symbol.name
+            ));
+        };
+        expression(code, facades, receiver)?;
+        let owner = receiver_class(receiver).unwrap_or_else(|| class.clone());
+        let descriptor = descriptor(&symbol.ty)?;
+        code.insn(Insn::Field(
+            op::GETFIELD,
+            jvm_name(&owner.internal_name()),
+            symbol.name.clone(),
+            descriptor.clone(),
+        ));
+        return Ok(descriptor);
+    }
     let kt_front::fir::PropertyTarget::Property(symbol) = property else {
         // A Java getter seen as a property: `invokevirtual` of the getter on the receiver.
         let kt_front::fir::PropertyTarget::JavaAccessor { getter, .. } = property else {
@@ -3305,6 +3375,26 @@ fn get_property<'a>(
         && symbol.modality == kt_front::symbols::Modality::Final
         && code.this_class.as_deref() == Some(owner.as_str())
         && matches!(&receiver.ty(), Type::Class { id, .. } if id.internal_name() == owner);
+    let private_companion_outer = (has_field
+        && symbol.visibility == kt_front::symbols::Visibility::Private)
+        .then(|| {
+            facades
+                .companion_of(&owner)
+                .filter(|(outer, _)| !facades.is_interface(outer))
+                .map(|(outer, _)| outer)
+        })
+        .flatten();
+    if let Some(outer) = private_companion_outer
+        && code.owner == outer
+    {
+        code.insn(Insn::Field(
+            op::GETSTATIC,
+            outer,
+            symbol.name.clone(),
+            descriptor.clone(),
+        ));
+        return Ok(descriptor);
+    }
     let private_field = has_field
         && !inside
         && !through_value
@@ -3389,10 +3479,14 @@ fn get_property<'a>(
             // `size` is `size()` of the collections.
             (named.internal_name(), symbol.name.clone())
         } else {
-            (
-                java_name,
-                crate::mangle::getter_name(&symbol.name, &symbol.ty),
-            )
+            let mut getter = crate::mangle::getter_name(&symbol.name, &symbol.ty);
+            // An `internal` property of a source class/companion has its getter mangled with the module name.
+            if matches!(symbol.origin, Origin::Source { .. })
+                && symbol.visibility == kt_front::symbols::Visibility::Internal
+            {
+                getter = format!("{getter}${}", facades.module_suffix());
+            }
+            (java_name, getter)
         };
         let interface = owner_is_interface(facades, &named);
         // A private getter is called with `invokespecial`, as kotlinc calls private members.
@@ -3571,7 +3665,7 @@ pub fn arguments_with_lines<'a>(
 /// The name of a static Java field read as a platform value (`Instant.EPOCH`), if the expression is one.
 /// The text that kotlinc names a platform value by in its null check: the name of a Java field, or the
 /// name of a Java method with its arguments left out (`systemUTC(...)`).
-fn platform_text(value: &Expr<'_>) -> Option<String> {
+pub(crate) fn platform_text(value: &Expr<'_>) -> Option<String> {
     if !matches!(value.ty(), Type::Flexible(..)) {
         return None;
     }
@@ -4053,11 +4147,17 @@ fn call_member<'a>(
         && let Owner::Class(declaring) = &function.owner
     {
         if code.this_class.as_deref() != Some(declaring.internal_name().as_str()) {
+            let mut names = Vec::new();
+            if function.receiver.is_some() {
+                names.push("$receiver".to_owned());
+            }
+            names.extend(function.params.iter().map(|p| p.name.clone()));
             facades.request_member(
                 &declaring.internal_name(),
                 crate::access::Synthetic::Call {
                     name: name.clone(),
                     descriptor: descriptor.clone(),
+                    names,
                 },
             );
             name = crate::access::call_accessor(&name);
@@ -4189,25 +4289,47 @@ fn call_member_extension<'a>(
     }
     let mask = arguments(code, facades, function, args)?;
     no_defaults(mask, &function.name)?;
-    let descriptor = function_descriptor(function)?;
+    let mut descriptor = function_descriptor(function)?;
     let private = function.visibility == kt_front::symbols::Visibility::Private;
-    let owner = if private {
-        declaring.clone()
+    let mut name = method_name(function);
+    let (opcode, owner_name, interface) = if private && code.owner != declaring.internal_name() {
+        let declaring_name = declaring.internal_name();
+        let mut names = Vec::new();
+        if function.receiver.is_some() {
+            names.push("$receiver".to_owned());
+        }
+        names.extend(function.params.iter().map(|p| p.name.clone()));
+        facades.request_member(
+            &declaring_name,
+            crate::access::Synthetic::Call {
+                name: name.clone(),
+                descriptor: descriptor.clone(),
+                names,
+            },
+        );
+        name = crate::access::call_accessor(&name);
+        descriptor = format!("(L{declaring_name};{}", &descriptor[1..]);
+        (op::INVOKESTATIC, declaring_name, false)
     } else {
-        receiver_class(dispatch).unwrap_or_else(|| declaring.clone())
-    };
-    let interface = !private && owner_is_interface(facades, &owner);
-    let opcode = if private {
-        op::INVOKESPECIAL
-    } else if interface {
-        op::INVOKEINTERFACE
-    } else {
-        op::INVOKEVIRTUAL
+        let owner = if private {
+            declaring.clone()
+        } else {
+            receiver_class(dispatch).unwrap_or_else(|| declaring.clone())
+        };
+        let interface = !private && owner_is_interface(facades, &owner);
+        let opcode = if private {
+            op::INVOKESPECIAL
+        } else if interface {
+            op::INVOKEINTERFACE
+        } else {
+            op::INVOKEVIRTUAL
+        };
+        (opcode, jvm_name(&owner.internal_name()), interface)
     };
     code.insn(Insn::Method(
         opcode,
-        jvm_name(&owner.internal_name()),
-        method_name(function),
+        owner_name,
+        name,
         descriptor.clone(),
         interface,
     ));
@@ -4692,9 +4814,21 @@ fn is_control_flow<'a>(expr: &Expr<'a>) -> bool {
 /// The closing brace of a `when` that is the value of an expression body: kotlinc's line for the
 /// return that follows it.
 pub fn closing_line_of<'a>(code: &mut Code<'a>, value: &Expr<'a>) {
+    let inner = match value {
+        Expr::TypeOp {
+            operator: kt_front::fir::TypeOperator::SmartCast,
+            operand,
+            ..
+        } => operand.as_ref(),
+        other => other,
+    };
     if let Expr::When { end_line, .. }
     | Expr::AnonymousObject { end_line, .. }
-    | Expr::Try { end_line, .. } = value
+    | Expr::Try { end_line, .. } = inner
+    {
+        code.line(*end_line);
+    } else if let Expr::Lambda(lambda) = inner
+        && let Expr::Block { end_line, .. } = &*lambda.body
     {
         code.line(*end_line);
     }
@@ -7066,6 +7200,10 @@ fn string_operands<'b, 'a>(expr: &'b Expr<'a>, out: &mut Vec<&'b Expr<'a>>) {
     {
         string_operands(left, out);
         string_operands(right, out);
+    } else if let Expr::Template { parts, .. } = expr {
+        for part in parts {
+            string_operands(part, out);
+        }
     } else {
         out.push(expr);
     }

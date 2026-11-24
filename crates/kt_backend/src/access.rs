@@ -15,8 +15,13 @@ const STATIC_ACCESS: i32 = op::ACC_PUBLIC | op::ACC_STATIC | op::ACC_FINAL | op:
 /// A member that an owner class holds for another class: the private member it reaches.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Synthetic {
-    /// The private method `name` with `descriptor`, its parameters and result without the receiver.
-    Call { name: String, descriptor: String },
+    /// The private method `name` with `descriptor` and its parameter names (`$receiver` first for an
+    /// extension), without the dispatch receiver.
+    Call {
+        name: String,
+        descriptor: String,
+        names: Vec<String>,
+    },
     /// The private field `field` of type `descriptor`.
     Field { field: String, descriptor: String },
     /// The private constructor with `descriptor`, and the names of its parameters.
@@ -97,9 +102,17 @@ pub fn member(owner: &str, synthetic: &Synthetic, line: u32) -> MethodNode {
     let mut code = Code::default();
     let start = code.new_label();
     code.mark(start);
+    let mut call_param_locals: Vec<(String, String)> = Vec::new();
     let (name, access, descriptor, this_name) = match synthetic {
-        Synthetic::Call { name, descriptor } => {
+        Synthetic::Call {
+            name,
+            descriptor,
+            names,
+        } => {
             let (params, result) = split(descriptor);
+            for (param_name, param_desc) in names.iter().zip(&params) {
+                call_param_locals.push((param_name.clone(), param_desc.clone()));
+            }
             load_arguments(&mut code, &receiver, &params);
             code.line(line);
             code.insn(Insn::Method(
@@ -201,6 +214,18 @@ pub fn member(owner: &str, synthetic: &Synthetic, line: u32) -> MethodNode {
         end,
         index: 0,
     });
+    let mut slot = 1;
+    for (param_name, param_desc) in call_param_locals {
+        body.locals.push(LocalVariableNode {
+            name: param_name,
+            descriptor: param_desc.clone(),
+            signature: None,
+            start,
+            end,
+            index: slot,
+        });
+        slot += i32::from(width(&param_desc));
+    }
     MethodNode {
         access,
         name,

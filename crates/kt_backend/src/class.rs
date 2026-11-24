@@ -408,6 +408,7 @@ pub fn class<'a>(
         checked.super_call.as_ref(),
         &checked.super_locals,
         constructor_initializers,
+        &checked.init_blocks,
         facades,
         private_constructor,
     )?;
@@ -552,12 +553,14 @@ pub fn class<'a>(
         methods.extend(data::members(
             &name,
             &constructor_properties,
+            &checked.functions,
             &class_scope,
             facades,
         )?);
         signatures.extend(data::metadata(
             &name,
             &constructor_properties,
+            &checked.functions,
             &class_scope,
         )?);
     }
@@ -893,6 +896,72 @@ fn secondary_constructor<'a>(
 
 /// Runs the initializers of the body properties in the constructor, in declaration order: each
 /// delegate is created, and each initializer is stored in its field.
+/// Runs property initializers and `init { ... }` blocks in declaration (line) order.
+fn initialize_properties_and_inits<'a>(
+    code: &mut Code<'a>,
+    class: &str,
+    facades: &Module<'a>,
+    initializers: &[kt_front::check::CheckedProperty<'a>],
+    init_blocks: &[(u32, kt_front::fir::Body<'a>)],
+    statics: bool,
+) -> Result<(), String> {
+    if init_blocks.is_empty() {
+        return initialize_properties(code, class, facades, initializers, statics);
+    }
+    enum Step<'b, 'a> {
+        Prop(&'b kt_front::check::CheckedProperty<'a>),
+        Init(&'b kt_front::fir::Body<'a>),
+    }
+    let mut steps: Vec<(u32, u8, Step<'_, 'a>)> = initializers
+        .iter()
+        .map(|prop| (prop.line, 0, Step::Prop(prop)))
+        .chain(
+            init_blocks
+                .iter()
+                .map(|(line, body)| (*line, 1, Step::Init(body))),
+        )
+        .collect();
+    steps.sort_by_key(|(line, kind, _)| (*line, *kind));
+    for (_, _, step) in steps {
+        match step {
+            Step::Prop(prop) => {
+                initialize_properties(code, class, facades, std::slice::from_ref(prop), statics)?;
+            }
+            Step::Init(body) => {
+                let saved = code.save_slots();
+                code.set_names(&body.locals);
+                if let Some(expr) = &body.body {
+                    match expr {
+                        Expr::Block {
+                            statements,
+                            line,
+                            end_line,
+                            ..
+                        } => {
+                            code.line(*line);
+                            code.op(op::NOP);
+                            for statement in statements {
+                                code::statement(code, facades, statement)?;
+                            }
+                            code.line(*end_line);
+                            code.op(op::NOP);
+                        }
+                        other => {
+                            code::statement(
+                                code,
+                                facades,
+                                &kt_front::fir::Statement::Expr(other.clone()),
+                            )?;
+                        }
+                    }
+                }
+                code.free_temporaries(saved);
+            }
+        }
+    }
+    Ok(())
+}
+
 fn initialize_properties<'a>(
     code: &mut Code<'a>,
     class: &str,
@@ -993,6 +1062,7 @@ fn constructor_method<'a>(
     super_call: Option<&Expr<'a>>,
     super_locals: &[kt_front::fir::Local],
     initializers: &[kt_front::check::CheckedProperty<'a>],
+    init_blocks: &[(u32, kt_front::fir::Body<'a>)],
     facades: &Module<'a>,
     private: bool,
 ) -> Result<(MethodNode, Vec<MethodNode>), String> {
@@ -1062,7 +1132,7 @@ fn constructor_method<'a>(
             (property.name.clone(), code::descriptor(&property.ty)?),
         );
     }
-    initialize_properties(&mut code, class, facades, initializers, false)?;
+    initialize_properties_and_inits(&mut code, class, facades, initializers, init_blocks, false)?;
     code.line(line);
     code.op(op::RETURN);
     let end = code.new_label();
@@ -2609,28 +2679,30 @@ fn companion_statics<'a>(
             visible_annotations: Vec::new(),
             invisible_annotations: invisible.clone(),
         });
-        let mut accessor = Code::default();
-        let accessor_start = accessor.new_label();
-        accessor.mark(accessor_start);
-        accessor.line(outer.start_line);
-        accessor.insn(Insn::Field(
-            op::GETSTATIC,
-            name.clone(),
-            property.name.clone(),
-            descriptor.clone(),
-        ));
-        accessor.return_value(&descriptor);
-        let accessor_end = accessor.new_label();
-        accessor.mark(accessor_end);
-        accessors.push(method(
-            op::ACC_PUBLIC | op::ACC_FINAL | op::ACC_STATIC | op::ACC_SYNTHETIC,
-            &format!("access$get{}$cp", capitalize_name(&property.name)),
-            format!("(){descriptor}"),
-            accessor,
-            accessor_end,
-            Vec::new(),
-            Vec::new(),
-        ));
+        if property.visibility != Visibility::Private || !companion.functions.is_empty() {
+            let mut accessor = Code::default();
+            let accessor_start = accessor.new_label();
+            accessor.mark(accessor_start);
+            accessor.line(outer.start_line);
+            accessor.insn(Insn::Field(
+                op::GETSTATIC,
+                name.clone(),
+                property.name.clone(),
+                descriptor.clone(),
+            ));
+            accessor.return_value(&descriptor);
+            let accessor_end = accessor.new_label();
+            accessor.mark(accessor_end);
+            accessors.push(method(
+                op::ACC_PUBLIC | op::ACC_FINAL | op::ACC_STATIC | op::ACC_SYNTHETIC,
+                &format!("access$get{}$cp", capitalize_name(&property.name)),
+                format!("(){descriptor}"),
+                accessor,
+                accessor_end,
+                Vec::new(),
+                Vec::new(),
+            ));
+        }
         code.line(initialized.line);
         code.reference_scope = Some(companion_name.clone());
         let function = std::mem::replace(&mut code.function_name, property.name.clone());
@@ -2757,9 +2829,19 @@ fn interface_companion_initializer(outer: &str, companion: &str, field: &str) ->
     }
 }
 
-/// The `<clinit>` of the companion of an interface: it creates the singleton `$$INSTANCE`.
-fn companion_singleton_initializer(companion: &str) -> MethodNode {
+/// The `<clinit>` of the companion of an interface: it creates the singleton `$$INSTANCE`, and
+/// initializes any non-const backing fields owned by the companion.
+fn companion_singleton_initializer<'a>(
+    companion: &str,
+    checked: &CheckedClass<'a>,
+    facades: &Module<'a>,
+) -> Result<(MethodNode, Vec<MethodNode>), String> {
     let mut code = Code::default();
+    code.owner = companion.to_owned();
+    code.function_descriptor = "()V".to_owned();
+    if let Origin::Source { file } = checked.symbol.origin {
+        code.file = file;
+    }
     let start = code.new_label();
     code.mark(start);
     code.insn(Insn::Type(op::NEW, companion.to_owned()));
@@ -2777,21 +2859,32 @@ fn companion_singleton_initializer(companion: &str) -> MethodNode {
         "$$INSTANCE".to_owned(),
         format!("L{companion};"),
     ));
+    initialize_properties(
+        &mut code,
+        companion,
+        facades,
+        &checked.property_initializers,
+        true,
+    )?;
     code.op(op::RETURN);
     let end = code.new_label();
     code.mark(end);
-    MethodNode {
-        access: op::ACC_STATIC,
-        name: "<clinit>".to_owned(),
-        descriptor: "()V".to_owned(),
-        signature: None,
-        exceptions: Vec::new(),
-        visible_annotations: Vec::new(),
-        invisible_annotations: Vec::new(),
-        visible_parameter_annotations: Vec::new(),
-        invisible_parameter_annotations: Vec::new(),
-        code: Some(code.finish(end)),
-    }
+    let lambdas = std::mem::take(&mut code.lambdas);
+    Ok((
+        MethodNode {
+            access: op::ACC_STATIC,
+            name: "<clinit>".to_owned(),
+            descriptor: "()V".to_owned(),
+            signature: None,
+            exceptions: Vec::new(),
+            visible_annotations: Vec::new(),
+            invisible_annotations: Vec::new(),
+            visible_parameter_annotations: Vec::new(),
+            invisible_parameter_annotations: Vec::new(),
+            code: Some(code.finish(end)),
+        },
+        lambdas,
+    ))
 }
 
 fn companion_initializer(outer: &str, companion: &str, field: &str) -> MethodNode {
@@ -2896,6 +2989,7 @@ fn companion_class<'a>(
             "()V",
             &[],
             None,
+            &[],
             &[],
             &[],
             facades,
@@ -3006,31 +3100,69 @@ fn companion_class<'a>(
             });
             continue;
         }
-        let getter = crate::mangle::getter_name(&property.name, &property.ty);
         let descriptor = code::descriptor(&property.ty)?;
+        let private = property.visibility == Visibility::Private;
+        let internal = property.visibility == Visibility::Internal;
+        let mut getter = crate::mangle::getter_name(&property.name, &property.ty);
+        if internal {
+            getter = format!("{getter}${}", facades.module_suffix());
+        }
         let line = checked
             .property_initializers
             .iter()
             .find(|initialized| initialized.symbol.name == property.name)
             .map_or(checked.line, |initialized| initialized.line);
-        let mut code = value_getter_code(&name, &outer, &property.name, &descriptor, line);
-        let end = code.new_label();
-        code.mark(end);
-        let mut getter_method = data::method(
-            op::ACC_PUBLIC | op::ACC_FINAL,
-            &getter,
-            format!("(){descriptor}"),
-            code,
-            end,
-            nullability(&property.ty)
-                .map(annotation)
-                .into_iter()
-                .collect(),
-            Vec::new(),
-        );
-        getter_method.signature = generic_property_signature(&property.ty, &[])?
-            .map(|signature| format!("(){signature}"));
-        methods.push(getter_method);
+        if interface_outer {
+            const_fields.push(FieldNode {
+                access: op::ACC_PRIVATE | op::ACC_STATIC | op::ACC_FINAL,
+                name: property.name.clone(),
+                descriptor: descriptor.clone(),
+                signature: generic_property_signature(&property.ty, &[])?,
+                constant: None::<Constant>,
+                visible_annotations: Vec::new(),
+                invisible_annotations: nullability(&property.ty)
+                    .map(annotation)
+                    .into_iter()
+                    .collect(),
+            });
+        }
+        if !private {
+            let mut code = if interface_outer {
+                let mut code = Code::default();
+                let start = code.new_label();
+                code.mark(start);
+                code.this_local(&name, start);
+                code.line(line);
+                code.insn(Insn::Field(
+                    op::GETSTATIC,
+                    name.clone(),
+                    property.name.clone(),
+                    descriptor.clone(),
+                ));
+                code.return_value(&descriptor);
+                code
+            } else {
+                value_getter_code(&name, &outer, &property.name, &descriptor, line)
+            };
+            let end = code.new_label();
+            code.mark(end);
+            let mut getter_method = data::method(
+                op::ACC_PUBLIC | op::ACC_FINAL,
+                &getter,
+                format!("(){descriptor}"),
+                code,
+                end,
+                nullability(&property.ty)
+                    .map(annotation)
+                    .into_iter()
+                    .collect(),
+                Vec::new(),
+            );
+            getter_method.signature = generic_property_signature(&property.ty, &[])?
+                .map(|signature| format!("(){signature}"));
+            methods.push(getter_method);
+        }
+        let has_const_init = has_constant_initializer(checked, &property.name);
         property_signatures.push(PropertySignature {
             declared: property
                 .declaration
@@ -3042,12 +3174,24 @@ fn companion_class<'a>(
             type_parameter: None,
             // The field's descriptor is written when the value class erases to another type.
             field_descriptor: crate::mangle::is_value(&property.ty).then(|| descriptor.clone()),
-            flags: 0,
+            flags: if private {
+                514 | if has_const_init { HAS_CONSTANT_BIT } else { 0 }
+            } else if internal {
+                512 | if has_const_init { HAS_CONSTANT_BIT } else { 0 }
+            } else if has_const_init {
+                518 | HAS_CONSTANT_BIT
+            } else {
+                0
+            },
             name: property.name.clone(),
             class_name: code::metadata_class(&property.ty)?,
-            nullable: false,
-            getter_name: getter,
-            getter_descriptor: format!("(){descriptor}"),
+            nullable: code::is_marked_nullable(&property.ty),
+            getter_name: if private { String::new() } else { getter },
+            getter_descriptor: if private {
+                String::new()
+            } else {
+                format!("(){descriptor}")
+            },
             setter_name: String::new(),
             setter_descriptor: String::new(),
         });
@@ -3065,7 +3209,9 @@ fn companion_class<'a>(
             invisible_annotations: Vec::new(),
         });
         fields.extend(const_fields);
-        methods.push(companion_singleton_initializer(&name));
+        let (clinit, clinit_lambdas) = companion_singleton_initializer(&name, checked, facades)?;
+        methods.extend(clinit_lambdas);
+        methods.push(clinit);
     } else {
         methods.push(sealed_marker_constructor(&name));
     }
@@ -3238,19 +3384,31 @@ pub fn default_impls<'a>(
         }
     }
     // The inherited defaults have no line numbers in `$DefaultImpls`, and carry their own
-    // nullability, generic signature and `@Throws` exceptions.
+    // nullability, substituted generic signature and `@Throws` exceptions.
     for (method_name, descriptor, parameters, default_symbol) in &inherited {
         let mut method =
             default_impls_method(&interface, method_name, descriptor, parameters, None, None);
-        method.signature =
-            default_impls_signature(default_symbol, &receiver_type, &class_scope, facades)?;
+        let subst = match &default_symbol.owner {
+            Owner::Class(declaring) => {
+                facades.supertype_substitution(&interface, &declaring.internal_name())
+            }
+            _ => std::collections::HashMap::new(),
+        };
+        method.signature = default_impls_signature_substituted(
+            default_symbol,
+            &receiver_type,
+            &class_scope,
+            &subst,
+            facades,
+        )?;
         method.exceptions = default_symbol
             .flags
             .throws
             .iter()
             .map(|id| code::jvm_name(&id.internal_name()))
             .collect();
-        method.invisible_annotations = crate::facade::nullability(&default_symbol.return_type)
+        let ret_ty = kt_front::session::substitute(&default_symbol.return_type, &subst);
+        method.invisible_annotations = crate::facade::nullability(&ret_ty)
             .map(crate::facade::annotation)
             .into_iter()
             .collect();
@@ -3286,22 +3444,48 @@ fn default_impls_signature<'a>(
     class_scope: &[(kt_front::types::TypeParamId, String)],
     module: &Module<'a>,
 ) -> Result<Option<String>, String> {
+    default_impls_signature_substituted(
+        symbol,
+        receiver_type,
+        class_scope,
+        &std::collections::HashMap::new(),
+        module,
+    )
+}
+
+fn default_impls_signature_substituted<'a>(
+    symbol: &FunctionSymbol<'a>,
+    receiver_type: &Type,
+    class_scope: &[(kt_front::types::TypeParamId, String)],
+    subst: &std::collections::HashMap<kt_front::types::TypeParamId, kt_front::types::TypeArg>,
+    module: &Module<'a>,
+) -> Result<Option<String>, String> {
     let mut scope = class_scope.to_vec();
     if let Some(declaration) = symbol.declaration {
         for (id, param) in symbol.type_params.iter().zip(&declaration.type_parameters) {
             scope.push((*id, param.name.clone()));
         }
     }
+    let sub = |ty: &Type| {
+        if subst.is_empty() {
+            ty.clone()
+        } else {
+            kt_front::session::substitute(ty, subst)
+        }
+    };
     let generic = |ty: &Type| {
         code::has_type_arguments(ty) || code::scoped_type_parameter(ty, &scope).is_some()
     };
-    let generic_parameter = |value: &kt_front::symbols::ValueParam| {
-        value.vararg_element.is_none() && generic(&value.ty)
+    let return_ty = sub(&symbol.return_type);
+    let receiver_ext = symbol.receiver.as_ref().map(sub);
+    let param_tys: Vec<Type> = symbol.params.iter().map(|v| sub(&v.ty)).collect();
+    let generic_parameter = |(value, ty): (&kt_front::symbols::ValueParam, &Type)| {
+        value.vararg_element.is_none() && generic(ty)
     };
     if scope.is_empty()
-        && !symbol.params.iter().any(generic_parameter)
-        && !symbol.receiver.as_ref().is_some_and(generic)
-        && !generic(&symbol.return_type)
+        && !symbol.params.iter().zip(&param_tys).any(generic_parameter)
+        && !receiver_ext.as_ref().is_some_and(generic)
+        && !generic(&return_ty)
     {
         return Ok(None);
     }
@@ -3309,11 +3493,9 @@ fn default_impls_signature<'a>(
     if !scope.is_empty() {
         text.push('<');
         for (id, name) in &scope {
+            let bounds: Vec<Type> = module.type_param_bounds(*id).iter().map(sub).collect();
             text.push_str(&crate::facade::type_parameter_signature(
-                name,
-                &module.type_param_bounds(*id),
-                &scope,
-                module,
+                name, &bounds, &scope, module,
             )?);
         }
         text.push('>');
@@ -3324,22 +3506,20 @@ fn default_impls_signature<'a>(
         &scope,
         module,
     )?);
-    if let Some(receiver) = &symbol.receiver {
+    if let Some(receiver) = &receiver_ext {
         text.push_str(&code::parameter_generic_descriptor(
             receiver, &scope, module,
         )?);
     }
-    for value in &symbol.params {
+    for (value, ty) in symbol.params.iter().zip(&param_tys) {
         if value.vararg_element.is_some() {
             text.push_str(&code::parameter_descriptor(value)?);
         } else {
-            text.push_str(&code::parameter_generic_descriptor(
-                &value.ty, &scope, module,
-            )?);
+            text.push_str(&code::parameter_generic_descriptor(ty, &scope, module)?);
         }
     }
     text.push(')');
-    text.push_str(&code::generic_descriptor(&symbol.return_type, &scope)?);
+    text.push_str(&code::generic_descriptor(&return_ty, &scope)?);
     Ok(Some(text))
 }
 
@@ -3929,6 +4109,7 @@ fn anonymous_class<'a>(
                 if matches!(&constructor.owner, Owner::Class(class) if class.internal_name() == "kotlin/Any"))
         }),
         &checked.property_initializers,
+        &checked.init_blocks,
         facades,
     )?;
     let mut methods = vec![constructor];
@@ -4313,6 +4494,7 @@ fn anonymous_constructor<'a>(
     captured: &[AnonymousParameter],
     super_call: Option<&Expr<'a>>,
     initializers: &[kt_front::check::CheckedProperty<'a>],
+    init_blocks: &[(u32, kt_front::fir::Body<'a>)],
     facades: &Module<'a>,
 ) -> Result<(MethodNode, Vec<MethodNode>), String> {
     let mut code = Code::default();
@@ -4367,7 +4549,8 @@ fn anonymous_constructor<'a>(
             .map(|p| p.descriptor.as_str())
             .collect::<String>()
     );
-    initialize_properties(&mut code, class, facades, initializers, false)?;
+    initialize_properties_and_inits(&mut code, class, facades, initializers, init_blocks, false)?;
+    code.line(line);
     code.op(op::RETURN);
     let end = code.new_label();
     code.mark(end);

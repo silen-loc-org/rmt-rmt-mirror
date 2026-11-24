@@ -139,6 +139,8 @@ pub struct CheckedClass<'a> {
     pub functions: Vec<CheckedFunction<'a>>,
     /// The body properties of the class, in declaration order, with their initializers.
     pub property_initializers: Vec<CheckedProperty<'a>>,
+    /// The `init { ... }` blocks of the class, in source order, with their start line.
+    pub init_blocks: Vec<(u32, Body<'a>)>,
     /// The default value of each primary constructor parameter that has one, in order (the
     /// parameters are the ids `0..n`).
     pub constructor_defaults: Vec<Option<Expr<'a>>>,
@@ -678,6 +680,7 @@ impl<'s, 'a> Checker<'s, 'a> {
         let mut secondary = Vec::new();
         let mut checked_functions = Vec::new();
         let mut property_initializers = Vec::new();
+        let mut init_blocks = Vec::new();
         // The supertype list's constructor arguments and delegates see the class's header scope
         // with the primary constructor's parameters.
         let elements = self.class_elements(&class, false)?;
@@ -794,9 +797,13 @@ impl<'s, 'a> Checker<'s, 'a> {
                     }
                     Member::Initializer(block) => {
                         bodies += 1;
-                        self.with_constructor_parameters(&class, declaration, false, |checker| {
-                            checker.check_initializer(block)
-                        })?;
+                        let body = self.with_constructor_parameters(
+                            &class,
+                            declaration,
+                            false,
+                            |checker| checker.check_initializer(block),
+                        )?;
+                        init_blocks.push((block.line, body));
                     }
                     Member::SecondaryConstructor(constructor) => {
                         bodies += 1;
@@ -870,6 +877,7 @@ impl<'s, 'a> Checker<'s, 'a> {
             captures: Vec::new(),
             constructor_defaults,
             property_initializers,
+            init_blocks,
             secondary,
             entry_calls,
             entry_locals,
@@ -878,13 +886,13 @@ impl<'s, 'a> Checker<'s, 'a> {
     }
 
     /// Runs `f` with the primary constructor's parameters in a local scope.
-    fn with_constructor_parameters(
+    fn with_constructor_parameters<R>(
         &mut self,
         class: &ClassSymbol<'a>,
         declaration: &'a ClassDeclaration,
         hidden_in_lambdas: bool,
-        f: impl FnOnce(&mut Self) -> Result<(), String>,
-    ) -> Result<(), String> {
+        f: impl FnOnce(&mut Self) -> Result<R, String>,
+    ) -> Result<R, String> {
         let saved_locals = std::mem::take(&mut self.locals);
         let saved_scopes = std::mem::take(&mut self.scopes);
         self.scopes.push(LocalScope {
@@ -934,7 +942,8 @@ impl<'s, 'a> Checker<'s, 'a> {
         )?))
     }
 
-    fn check_initializer(&mut self, block: &'a ast::Block) -> Result<(), String> {
+    fn check_initializer(&mut self, block: &'a ast::Block) -> Result<Body<'a>, String> {
+        let saved_locals = self.locals.clone();
         let key = self.key();
         self.targets.push(ReturnTarget {
             key,
@@ -942,9 +951,17 @@ impl<'s, 'a> Checker<'s, 'a> {
             expected: Some(Type::unit()),
             returned: Vec::new(),
         });
-        self.block(block, None, true)?;
+        let expr = self.block(block, None, true)?;
         self.targets.pop();
-        Ok(())
+        let locals = std::mem::replace(&mut self.locals, saved_locals);
+        Ok(Body {
+            locals,
+            parameters: Vec::new(),
+            defaults: Vec::new(),
+            body: Some(expr),
+            receiver_key: None,
+            return_key: None,
+        })
     }
 
     fn check_secondary_constructor(
@@ -1102,6 +1119,7 @@ impl<'s, 'a> Checker<'s, 'a> {
         let mut checked_functions = Vec::new();
         let mut member_receivers: Vec<u32> = Vec::new();
         let mut property_initializers = Vec::new();
+        let mut init_blocks = Vec::new();
         for member in &body.members {
             match member {
                 Member::Declaration(Declaration::Function(function)) => {
@@ -1152,7 +1170,8 @@ impl<'s, 'a> Checker<'s, 'a> {
                 }
                 Member::Initializer(block) => {
                     bodies += 1;
-                    self.check_initializer(block)?;
+                    let body = self.check_initializer(block)?;
+                    init_blocks.push((block.line, body));
                 }
                 _ => {}
             }
@@ -1193,18 +1212,29 @@ impl<'s, 'a> Checker<'s, 'a> {
             receiver_key: None,
             return_key: None,
         });
-        let super_captures = match &super_body {
-            Some(body) => {
-                Captures::of_members(&self.locals, id.clone(), &[body], &[], &self.local_captures)
-                    .into_iter()
-                    .filter(|capture| {
-                        !captures
-                            .iter()
-                            .any(|known| capture_key(known) == capture_key(capture))
-                    })
-                    .collect()
-            }
-            None => Vec::new(),
+        // The values that `init` blocks and the superclass call take (locals of the code around
+        // the object) are constructor parameters without fields; `init` captures come first.
+        let mut ctor_bodies: Vec<&Body<'a>> = init_blocks.iter().map(|(_, b)| b).collect();
+        if let Some(body) = &super_body {
+            ctor_bodies.push(body);
+        }
+        let super_captures: Vec<Capture> = if ctor_bodies.is_empty() {
+            Vec::new()
+        } else {
+            Captures::of_members(
+                &self.locals,
+                id.clone(),
+                &ctor_bodies,
+                &[],
+                &self.local_captures,
+            )
+            .into_iter()
+            .filter(|capture| {
+                !captures
+                    .iter()
+                    .any(|known| capture_key(known) == capture_key(capture))
+            })
+            .collect()
         };
         let overrides = self.overrides(&class)?;
         self.classes.push(CheckedClass {
@@ -1223,6 +1253,7 @@ impl<'s, 'a> Checker<'s, 'a> {
             captures: captures.clone(),
             constructor_defaults: Vec::new(),
             property_initializers,
+            init_blocks,
             secondary: Vec::new(),
             entry_calls: Vec::new(),
             entry_locals: Vec::new(),

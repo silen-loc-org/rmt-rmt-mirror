@@ -1886,7 +1886,9 @@ impl<'s, 'a> Checker<'s, 'a> {
             };
             if let Expr::Lambda(lambda) = &value {
                 let mut converted = (**lambda).clone();
-                converted.sam = self.sam_method(&return_type)?;
+                converted.sam = self
+                    .sam_method(&return_type)?
+                    .and_then(|method| return_type.class_id().cloned().map(|id| (id, method)));
                 // The lambda is the interface's method, so its function type is the method's.
                 if let Some(function) = self.sam_function_type(&return_type)? {
                     converted.ty = function;

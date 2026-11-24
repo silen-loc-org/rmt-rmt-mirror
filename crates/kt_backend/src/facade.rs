@@ -1734,6 +1734,22 @@ pub fn lower_function<'a>(
         Some(expression) => {
             code.line(expression.line());
             let pushed = code::expression(&mut code, facades, expression)?;
+            if return_descriptor != "V"
+                && pushed.starts_with('L')
+                && return_descriptor.starts_with('L')
+                && !code::is_nullable(&symbol.return_type)
+                && let Some(text) = code::platform_text(expression)
+            {
+                code.op(op::DUP);
+                code.insn(Insn::Ldc(Constant::String(text)));
+                code.insn(Insn::Method(
+                    op::INVOKESTATIC,
+                    "kotlin/jvm/internal/Intrinsics".to_owned(),
+                    "checkNotNullExpressionValue".to_owned(),
+                    "(Ljava/lang/Object;Ljava/lang/String;)V".to_owned(),
+                    false,
+                ));
+            }
             if return_descriptor == "V" {
                 code::closing_line_of(&mut code, expression);
                 code.op(op::RETURN);

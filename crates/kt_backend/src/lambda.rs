@@ -8,7 +8,7 @@ use kt_asm::opcodes as op;
 use kt_asm::symbols::{Constant, Handle};
 use kt_asm::tree::{Insn, MethodNode};
 use kt_front::fir::{Argument, Capture, Expr, Lambda, Statement};
-use kt_front::symbols::{FunctionSymbol, Owner};
+use kt_front::symbols::FunctionSymbol;
 use kt_front::types::{Type, TypeArg};
 
 use crate::code::{
@@ -335,6 +335,7 @@ pub(crate) fn lower_body<'a>(
                 return Ok(());
             }
             checkcast_result(code, &pushed, return_descriptor)?;
+            code::closing_line_of(code, value);
             code.return_value(return_descriptor);
             Ok(())
         }
@@ -356,6 +357,7 @@ pub(crate) fn lower_body<'a>(
                 return Ok(());
             } else {
                 checkcast_result(code, &pushed, return_descriptor)?;
+                code::closing_line_of(code, expression_body);
                 code.return_value(return_descriptor);
             }
             Ok(())
@@ -581,16 +583,11 @@ pub fn lambda<'a>(
     // A lambda converted to a functional interface implements its abstract method, with its own
     // descriptor; a function type's lambda implements `invoke` of `FunctionN`, erased to `Object`.
     let (interface, method, erased) = match &lambda.sam {
-        Some(sam) => {
-            let Owner::Class(owner) = &sam.owner else {
-                return Err("a functional interface of a lambda is not a class".to_owned());
-            };
-            (
-                format!("L{};", owner.internal_name()),
-                code::method_name(sam),
-                code::function_descriptor(sam)?,
-            )
-        }
+        Some((owner, sam)) => (
+            format!("L{};", code::jvm_name(&owner.internal_name())),
+            code::method_name(sam),
+            code::function_descriptor(sam)?,
+        ),
         None => (
             function_interface(&lambda.ty)?,
             "invoke".to_owned(),

@@ -167,7 +167,7 @@ pub struct Lambda<'a> {
     pub from_reference: bool,
     /// The abstract method of the functional interface that the lambda is converted to, when it is
     /// not a function type (`Filter { ... }`).
-    pub sam: Option<Rc<FunctionSymbol<'a>>>,
+    pub sam: Option<(ClassId, Rc<FunctionSymbol<'a>>)>,
 }
 
 #[derive(Clone)]
