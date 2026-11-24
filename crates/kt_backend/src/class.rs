@@ -14,8 +14,9 @@ use kt_front::symbols::{ClassKind, Modality, Origin, Owner, Visibility};
 use kt_front::types::{Type, Variance};
 use kt_metadata::{
     ABSTRACT_MODALITY, COMPANION_KIND, ConstructorSignature, DEFAULT_FLAGS, ENUM_HAS_ENTRIES,
-    ENUM_KIND, INTERFACE_JVM_FLAGS, INTERFACE_KIND, OBJECT_KIND, OPEN_MODALITY, PRIVATE_VISIBILITY,
-    PROTECTED_VISIBILITY, PropertySignature, SEALED_MODALITY, ValueParameter, encode_class,
+    ENUM_KIND, FUN_INTERFACE, INTERFACE_JVM_FLAGS, INTERFACE_KIND, OBJECT_KIND, OPEN_MODALITY,
+    PRIVATE_VISIBILITY, PROTECTED_VISIBILITY, PropertySignature, SEALED_MODALITY, TypeArgRef,
+    ValueParameter, encode_class,
 };
 
 use crate::code::{self, Code, Fields, TypeScope};
@@ -72,7 +73,7 @@ pub fn class<'a>(
         ));
     }
     if symbol.is_value {
-        return crate::value::value_class(checked, companion, source_file, facades);
+        return crate::value::value_class(checked, companion, source_file, facades, module);
     }
     if symbol.kind == ClassKind::Interface {
         return interface_class(checked, source_file, facades, module, sealed_subclasses);
@@ -87,12 +88,15 @@ pub fn class<'a>(
         return companion_class(checked, source_file, facades, module);
     }
     // The superclass is the supertype other than `Any`; its constructor call is the checked one.
-    let superclass = symbol.supertypes.iter().find_map(|ty| match ty {
-        Type::Class { id, .. }
-            if id.internal_name() != "kotlin/Any" && !facades.is_interface(&id.internal_name()) =>
-        {
-            Some(id.internal_name())
-        }
+    let superclass_type = symbol.supertypes.iter().find(|ty| {
+        matches!(
+            ty,
+            Type::Class { id, .. }
+                if id.internal_name() != "kotlin/Any" && !facades.is_interface(&id.internal_name())
+        )
+    });
+    let superclass = superclass_type.and_then(|ty| match ty {
+        Type::Class { id, .. } => Some(id.internal_name()),
         _ => None,
     });
     let open = symbol.modality == Modality::Open;
@@ -584,14 +588,13 @@ pub fn class<'a>(
         })
         .collect::<Result<Vec<_>, String>>()?;
     let super_name_metadata = superclass.unwrap_or_else(|| "kotlin/Any".to_owned());
+    let superclass_arguments = match superclass_type {
+        Some(ty) => code::type_argument_refs(&[], &class_scope, ty)?,
+        None => Vec::new(),
+    };
     let (interfaces, interface_metadata) =
         interface_supertypes(&symbol.supertypes, facades, &class_scope)?;
-    let signature = class_signature(
-        "java/lang/Object",
-        &symbol.supertypes,
-        facades,
-        &class_scope,
-    )?;
+    let signature = class_signature(&super_name, &symbol.supertypes, facades, &class_scope)?;
     let mut bridged: Vec<(String, String)> = Vec::new();
     for interface in &interfaces {
         for (method, descriptor, parameters) in facades.interface_defaults(interface) {
@@ -626,7 +629,7 @@ pub fn class<'a>(
         &name,
         class_flags,
         &super_name_metadata,
-        &[],
+        &superclass_arguments,
         &interface_metadata,
         Some(&ConstructorSignature {
             jvm_name: None,
@@ -1603,9 +1606,14 @@ fn interface_class<'a>(
     } else {
         ABSTRACT_MODALITY
     };
+    let fun_interface = if symbol.is_fun_interface {
+        FUN_INTERFACE
+    } else {
+        0
+    };
     let (d1, d2) = encode_class(
         &name,
-        DEFAULT_FLAGS + INTERFACE_KIND + modality,
+        DEFAULT_FLAGS + INTERFACE_KIND + modality + fun_interface,
         "kotlin/Any",
         &[],
         &interface_metadata,
@@ -1911,11 +1919,15 @@ fn enum_class<'a>(
     } else {
         DEFAULT_FLAGS
     };
+    let enum_super_arg = TypeArgRef::Class {
+        name: name.clone(),
+        nullable: false,
+    };
     let (d1, d2) = encode_class(
         &name,
         visibility + ENUM_KIND + ENUM_HAS_ENTRIES,
         "kotlin/Enum",
-        std::slice::from_ref(&name),
+        std::slice::from_ref(&enum_super_arg),
         &[],
         Some(&ConstructorSignature {
             jvm_name: None,
@@ -3436,7 +3448,16 @@ fn class_signature(
     text.push('>');
     match base {
         Some(base) => text.push_str(&base),
-        None => text.push_str(&format!("L{superclass};")),
+        None => {
+            text.push_str(&format!("L{superclass};"));
+            for ty in supertypes {
+                if let Type::Class { id, .. } = ty
+                    && facades.is_interface(&id.internal_name())
+                {
+                    text.push_str(&format!("L{};", code::jvm_name(&id.internal_name())));
+                }
+            }
+        }
     }
     Ok(Some(text))
 }
@@ -3488,19 +3509,23 @@ fn anonymous_class<'a>(
     let symbol = &checked.symbol;
     let name = symbol.id.internal_name();
     let (interfaces, interface_metadata) = interface_supertypes(&symbol.supertypes, facades, &[])?;
-    let superclass = symbol
-        .supertypes
-        .iter()
-        .find_map(|ty| match ty {
+    let superclass_type = symbol.supertypes.iter().find(|ty| {
+        matches!(
+            ty,
             Type::Class { id, .. }
-                if id.internal_name() != "kotlin/Any"
-                    && !facades.is_interface(&id.internal_name()) =>
-            {
-                Some(id.internal_name())
-            }
+                if id.internal_name() != "kotlin/Any" && !facades.is_interface(&id.internal_name())
+        )
+    });
+    let superclass = superclass_type
+        .and_then(|ty| match ty {
+            Type::Class { id, .. } => Some(id.internal_name()),
             _ => None,
         })
         .unwrap_or_else(|| "java/lang/Object".to_owned());
+    let superclass_arguments = match superclass_type {
+        Some(ty) => code::type_argument_refs(&[], &[], ty)?,
+        None => Vec::new(),
+    };
     let signature = supertype_signature(&superclass, &symbol.supertypes, facades, &[])?;
     let mut fields = Fields::default();
     let mut captured_values = Vec::new();
@@ -3672,7 +3697,7 @@ fn anonymous_class<'a>(
         &name,
         LOCAL_CLASS_FLAGS,
         &super_name_metadata,
-        &[],
+        &superclass_arguments,
         &interface_metadata,
         None,
         &[],
@@ -4042,9 +4067,10 @@ fn secondary_signature<'a>(
             let (class_name, arguments, vararg_element) = match &parameter.vararg_element {
                 Some(element) => (
                     "kotlin/Array".to_owned(),
-                    vec![kt_metadata::TypeArgRef::Class(code::metadata_class(
-                        element,
-                    )?)],
+                    vec![kt_metadata::TypeArgRef::Class {
+                        name: code::metadata_class(element)?,
+                        nullable: code::is_marked_nullable(element),
+                    }],
                     Some(code::metadata_class(element)?),
                 ),
                 None => (

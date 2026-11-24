@@ -6857,16 +6857,24 @@ pub fn type_args_refs(
     args.iter()
         .map(|argument| match argument {
             TypeArg::Type(use_site, argument) => {
+                let nullable = is_marked_nullable(argument);
                 let plain = match type_parameter_reference(class_scope, scope, argument) {
-                    Some(reference) => kt_metadata::TypeArgRef::Param(reference),
+                    Some(reference) => kt_metadata::TypeArgRef::Param {
+                        reference,
+                        nullable,
+                    },
                     None => match argument {
                         Type::Class { args, .. } if !args.is_empty() => {
                             kt_metadata::TypeArgRef::Generic {
                                 class: metadata_class(argument)?,
+                                nullable,
                                 arguments: type_argument_refs(class_scope, scope, argument)?,
                             }
                         }
-                        _ => kt_metadata::TypeArgRef::Class(metadata_class(argument)?),
+                        _ => kt_metadata::TypeArgRef::Class {
+                            name: metadata_class(argument)?,
+                            nullable,
+                        },
                     },
                 };
                 Ok(match use_site {

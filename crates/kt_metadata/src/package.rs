@@ -87,13 +87,20 @@ const FIELD_TYPE_PARAMETER: u32 = 7;
 /// projection (`in` or `out`) that the use gives it, when it has one.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TypeArgRef {
-    Class(String),
+    Class {
+        name: String,
+        nullable: bool,
+    },
     /// A class with its own type arguments, such as `Pair<String, String>` in `List<Pair<...>>`.
     Generic {
         class: String,
+        nullable: bool,
         arguments: Vec<TypeArgRef>,
     },
-    Param(TypeParamRef),
+    Param {
+        reference: TypeParamRef,
+        nullable: bool,
+    },
     Projected {
         projection: i32,
         argument: Box<TypeArgRef>,
@@ -125,21 +132,38 @@ pub(crate) fn type_argument_message(strings: &mut StringTable, argument: &TypeAr
     }
     let mut argument_type = Message::new();
     match plain {
-        TypeArgRef::Class(name) => {
-            argument_type.int32(FIELD_TYPE_CLASS_NAME, strings.class_name_index(name))
+        TypeArgRef::Class { name, nullable } => {
+            if *nullable {
+                argument_type.int32(FIELD_TYPE_NULLABLE, 1);
+            }
+            argument_type.int32(FIELD_TYPE_CLASS_NAME, strings.class_name_index(name));
         }
-        TypeArgRef::Generic { class, arguments } => {
-            // The arguments are numbered before the class, as the other class types number them.
+        TypeArgRef::Generic {
+            class,
+            nullable,
+            arguments,
+        } => {
+            if *nullable {
+                argument_type.int32(FIELD_TYPE_NULLABLE, 1);
+            }
+            // The class is numbered before its arguments, as kotlinc numbers them.
+            let class_index = strings.class_name_index(class);
             for argument in arguments {
                 argument_type.message(
                     FIELD_TYPE_ARGUMENT,
                     type_argument_message(strings, argument),
                 );
             }
-            argument_type.int32(FIELD_TYPE_CLASS_NAME, strings.class_name_index(class));
+            argument_type.int32(FIELD_TYPE_CLASS_NAME, class_index);
         }
-        TypeArgRef::Param(reference) => {
-            type_parameter_message(&mut argument_type, strings, reference)
+        TypeArgRef::Param {
+            reference,
+            nullable,
+        } => {
+            if *nullable {
+                argument_type.int32(FIELD_TYPE_NULLABLE, 1);
+            }
+            type_parameter_message(&mut argument_type, strings, reference);
         }
         TypeArgRef::Projected { .. } | TypeArgRef::Star => {}
     }
@@ -227,6 +251,9 @@ pub struct TypeParameterSignature {
 pub(crate) fn bound_message(strings: &mut StringTable, bound: &TypeSignature) -> Message {
     let mut ty = Message::new();
     if let Some(reference) = &bound.type_parameter {
+        if bound.nullable {
+            ty.int32(FIELD_TYPE_NULLABLE, 1);
+        }
         type_parameter_message(&mut ty, strings, reference);
         return ty;
     }
@@ -372,6 +399,9 @@ pub(crate) fn return_type_message(
     let mut return_type = Message::new();
     match &function.return_type_parameter {
         Some(parameter) => {
+            if function.return_nullable {
+                return_type.int32(FIELD_TYPE_NULLABLE, 1);
+            }
             type_parameter_message(&mut return_type, strings, parameter);
         }
         None => {
@@ -400,6 +430,9 @@ pub(crate) fn value_type_message(strings: &mut StringTable, parameter: &ValuePar
     let mut parameter_type = Message::new();
     match &parameter.type_parameter {
         Some(type_parameter) => {
+            if parameter.nullable {
+                parameter_type.int32(FIELD_TYPE_NULLABLE, 1);
+            }
             type_parameter_message(&mut parameter_type, strings, type_parameter)
         }
         None => {

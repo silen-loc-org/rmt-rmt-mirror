@@ -153,9 +153,10 @@ pub fn members<'a>(
             descriptor,
             signature,
         );
-        // A `componentN` of a private property is private, as kotlinc gives it.
+        // A `componentN` of a private property is private and has no nullability annotation.
         if property.visibility == Visibility::Private {
             method.access = op::ACC_PRIVATE | op::ACC_FINAL;
+            method.invisible_annotations.clear();
         }
         methods.push(method);
     }
@@ -706,7 +707,10 @@ pub fn metadata<'a>(
         .collect::<Result<Vec<_>, String>>()?;
     let mut copy = function_named("copy", parameters, class, member);
     copy.return_arguments = (0..scope.len())
-        .map(|index| TypeArgRef::Param(TypeParamRef::Class(index as i32)))
+        .map(|index| TypeArgRef::Param {
+            reference: TypeParamRef::Class(index as i32),
+            nullable: false,
+        })
         .collect();
     // A type parameter's erasure, and a nullable primitive's box, are written as the JVM descriptor of `copy`.
     // A nullable primitive is boxed in `copy`, which the metadata's own types do not say.

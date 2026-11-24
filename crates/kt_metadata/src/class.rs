@@ -90,6 +90,9 @@ pub const ABSTRACT_MODALITY: i32 = 2 << 4;
 /// The flag of an enum class that lists its entries, which kotlinc sets with the enum kind.
 pub const ENUM_HAS_ENTRIES: i32 = 1 << 15;
 
+/// The `IS_FUN_INTERFACE` flag of a `fun interface` (`Flags.IS_FUN_INTERFACE`, bit 14).
+pub const FUN_INTERFACE: i32 = 1 << 14;
+
 /// The primary constructor of a class: its value parameters and its JVM descriptor.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConstructorSignature {
@@ -299,7 +302,7 @@ pub fn encode_class(
     internal_name: &str,
     class_flags: i32,
     superclass: &str,
-    superclass_arguments: &[String],
+    superclass_arguments: &[TypeArgRef],
     interfaces: &[(String, Vec<TypeArgRef>)],
     constructor: Option<&ConstructorSignature>,
     secondary_constructors: &[ConstructorSignature],
@@ -345,12 +348,12 @@ pub fn encode_class(
     // A class with interfaces and no superclass has no `Any` supertype: kotlinc lists the interfaces.
     if superclass != "kotlin/Any" || interfaces.is_empty() {
         let mut supertype = Message::new();
+        let superclass_index = strings.class_name_index(superclass);
         for argument in superclass_arguments {
-            let type_argument =
-                type_argument_message(&mut strings, &TypeArgRef::Class(argument.clone()));
+            let type_argument = type_argument_message(&mut strings, argument);
             supertype.message(FIELD_TYPE_ARGUMENT, type_argument);
         }
-        supertype.int32(FIELD_TYPE_CLASS_NAME, strings.class_name_index(superclass));
+        supertype.int32(FIELD_TYPE_CLASS_NAME, superclass_index);
         class.message(FIELD_CLASS_SUPERTYPE, supertype);
     }
     for (interface, arguments) in interfaces {

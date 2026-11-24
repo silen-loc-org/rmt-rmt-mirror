@@ -710,8 +710,12 @@ const NULLABLE: &str = "Lorg/jetbrains/annotations/Nullable;";
 
 /// The annotation that kotlinc puts on a reference: `NotNull`, or `Nullable` when it admits `null`.
 pub fn nullability(ty: &kt_front::types::Type) -> Option<&'static str> {
-    // A type parameter with a nullable bound has no annotation; one with a non-null bound is `NotNull`.
-    if matches!(ty, kt_front::types::Type::Param { .. }) {
+    // An explicitly nullable type parameter (`T?`) is `Nullable`; an unmarked one with a non-null
+    // bound is `NotNull`; an unmarked one with a nullable bound has no annotation.
+    if let kt_front::types::Type::Param { nullable, .. } = ty {
+        if *nullable {
+            return Some(NULLABLE);
+        }
         return (!code::is_nullable(ty)).then_some(NOT_NULL);
     }
     // A function that returns `Nothing` returns `java.lang.Void`, a non-null reference.
@@ -1363,14 +1367,27 @@ pub(crate) fn type_parameter_signature(
     }
 }
 
-/// The upper bounds of a type parameter as the metadata writes them, without `Any`.
+/// Whether a bound is the implicit default `Any?`, which kotlinc omits from metadata upper bounds.
+/// An explicit non-null `: Any` bound is written in metadata.
+fn is_default_any_bound(bound: &kt_front::types::Type) -> bool {
+    matches!(
+        bound,
+        kt_front::types::Type::Class {
+            id,
+            nullable: true,
+            ..
+        } if id.internal_name() == "kotlin/Any"
+    )
+}
+
+/// The upper bounds of a type parameter as the metadata writes them, without the default `Any?`.
 pub(crate) fn metadata_bounds(
     bounds: &[kt_front::types::Type],
     scope: &[(kt_front::types::TypeParamId, String)],
 ) -> Result<Vec<kt_metadata::TypeSignature>, String> {
     bounds
         .iter()
-        .filter(|bound| !is_any_bound(bound))
+        .filter(|bound| !is_default_any_bound(bound))
         .map(|bound| {
             let type_parameter = code::type_parameter_reference(&[], scope, bound);
             let class_name = match type_parameter {
@@ -1804,9 +1821,10 @@ pub fn lower_function<'a>(
                     type_parameter: type_parameter_name(&fields.type_params, &scope, &value.ty),
                     arguments: match &value.vararg_element {
                         Some(element) => {
-                            vec![kt_metadata::TypeArgRef::Class(code::metadata_class(
-                                element,
-                            )?)]
+                            vec![kt_metadata::TypeArgRef::Class {
+                                name: code::metadata_class(element)?,
+                                nullable: code::is_marked_nullable(element),
+                            }]
                         }
                         None => code::type_argument_refs(&fields.type_params, &scope, &value.ty)?,
                     },

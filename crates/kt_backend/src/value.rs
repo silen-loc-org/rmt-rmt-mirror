@@ -31,6 +31,7 @@ pub fn value_class<'a>(
     companion: Option<&CheckedClass<'a>>,
     source_file: &str,
     facades: &Module<'a>,
+    module: Option<&str>,
 ) -> Result<ClassNode, String> {
     let symbol = &checked.symbol;
     let name = symbol.id.internal_name();
@@ -667,7 +668,7 @@ pub fn value_class<'a>(
             .iter()
             .map(|_| "Companion".to_owned())
             .collect::<Vec<_>>(),
-        None,
+        module,
         0,
         false,
         &[],
