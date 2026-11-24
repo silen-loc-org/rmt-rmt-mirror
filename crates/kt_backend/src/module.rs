@@ -106,6 +106,9 @@ pub struct Module<'a> {
     anonymous: std::collections::HashSet<String>,
     /// The synthetic classes of the callable references lowered so far, written with their file.
     synthetic: RefCell<Vec<kt_asm::tree::ClassNode>>,
+    /// The enclosing `(owner, method)` of each anonymous or synthetic class, for `InnerClasses`
+    /// sorting (`ClassCodegen.kt:generateInnerAndOuterClasses`).
+    outers: RefCell<HashMap<String, (String, Option<String>)>>,
     /// The `when` mappings of each owner class, which become its `$WhenMappings` class.
     enum_mappings: RefCell<Vec<crate::enum_when::OwnerMappings>>,
     /// How many references each enclosing method has, by its class and name.
@@ -330,6 +333,7 @@ impl<'a> Module<'a> {
             interface_defaults,
             anonymous,
             synthetic: RefCell::new(Vec::new()),
+            outers: RefCell::new(HashMap::new()),
             enum_mappings: RefCell::new(Vec::new()),
             references: RefCell::new(anonymous_numbers(check)),
             inline_references: RefCell::new(HashMap::new()),
@@ -579,7 +583,24 @@ impl<'a> Module<'a> {
     }
 
     pub fn add_synthetic(&self, class: kt_asm::tree::ClassNode) {
+        if let Some((owner, method)) = &class.outer {
+            self.record_outer(
+                class.name.clone(),
+                owner.clone(),
+                method.as_ref().map(|(m, _)| m.clone()),
+            );
+        }
         self.synthetic.borrow_mut().push(class);
+    }
+
+    /// Records the enclosing class and optional method of an anonymous or synthetic class.
+    pub fn record_outer(&self, name: String, owner: String, method: Option<String>) {
+        self.outers.borrow_mut().insert(name, (owner, method));
+    }
+
+    /// The recorded enclosing class and optional method of an anonymous or synthetic class.
+    pub fn outer_of(&self, name: &str) -> Option<(String, Option<String>)> {
+        self.outers.borrow().get(name).cloned()
     }
 
     /// The synthetic classes recorded since the last call, in order.

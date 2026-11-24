@@ -112,13 +112,20 @@ pub fn compile<'a>(
                 &sealed_subclasses,
             )
             .map_err(|error| format!("{}: {error}", checked.symbol.id.internal_name()))?;
+            if let Some((owner, method)) = &class.outer {
+                shared.record_outer(
+                    class.name.clone(),
+                    owner.clone(),
+                    method.as_ref().map(|(m, _)| m.clone()),
+                );
+            }
             for entry in &mut class.inner_classes {
                 if let Some(full) = nested.iter().find(|full| full.name == entry.name) {
                     *entry = full.clone();
                 }
             }
-            // The nested classes that the class declares are listed after the classes its static
-            // initializer refers to, and before those its other methods refer to, as kotlinc lists them.
+            // Collect declared nested classes, referenced nested/synthetic classes, and outer
+            // chains; `sort_inner_classes` orders them in kotlinc's final order before serialization.
             let declared: Vec<_> = checked
                 .symbol
                 .nested
@@ -128,8 +135,6 @@ pub fn compile<'a>(
                     nested.iter().find(|entry| entry.name == name).cloned()
                 })
                 .collect();
-            let mut declared = declared;
-            declared.sort_by_key(|entry| entry.inner.as_deref() != Some("Companion"));
             class
                 .inner_classes
                 .retain(|known| !declared.iter().any(|entry| entry.name == known.name));
@@ -149,6 +154,8 @@ pub fn compile<'a>(
             pending.push((outputs.len() - 1, class));
             if let Some(mut impls) = class::default_impls(checked, &source_file, &shared)? {
                 referenced_nested(&mut impls, &nested, &shared.synthetic_entries(), Scan::Rest);
+                outer_classes_first(&mut impls, &nested);
+                sort_inner_classes(&mut impls, &shared);
                 outputs.push(Output {
                     path: format!("{}.class", impls.name),
                     bytes: impls.to_bytes(),
@@ -232,6 +239,7 @@ pub fn compile<'a>(
             let line = shared.class_line(&class.name);
             access::add_members(&mut class, &members, line);
         }
+        sort_inner_classes(&mut class, &shared);
         outputs[index].bytes = class.to_bytes();
     }
     let mut parts: Vec<(String, Vec<String>)> = Vec::new();
@@ -503,13 +511,57 @@ fn descriptor_classes(descriptor: &str) -> Vec<String> {
     names
 }
 
-/// The classes of the file that extend `checked`, in declaration order: a sealed class's subclasses.
+/// Sorts `InnerClasses` entries by Kotlin FQ name, stably preserving creation order for anonymous
+/// classes with the same enclosing declaration.
+///
+/// // Kotlin: compiler/ir/backend.jvm/codegen/src/org/jetbrains/kotlin/backend/jvm/codegen/ClassCodegen.kt:generateInnerAndOuterClasses
+fn sort_inner_classes(class: &mut kt_asm::tree::ClassNode, shared: &module::Module<'_>) {
+    let self_outer = class
+        .outer
+        .as_ref()
+        .map(|(owner, method)| (owner.clone(), method.as_ref().map(|(m, _)| m.clone())));
+    class
+        .inner_classes
+        .sort_by_key(|entry| inner_class_sort_key(entry, &class.name, self_outer.as_ref(), shared));
+}
+
+/// The `fqNameWhenAvailable?.asString()` key used by `ClassCodegen.generateInnerAndOuterClasses`.
+fn inner_class_sort_key(
+    entry: &kt_asm::tree::InnerClassNode,
+    self_name: &str,
+    self_outer: Option<&(String, Option<String>)>,
+    shared: &module::Module<'_>,
+) -> String {
+    if entry.inner.is_some() {
+        // Java-to-Kotlin mapped nested classes keep their Kotlin FQ name in IR (`Map.Entry`).
+        if entry.name == "java/util/Map$Entry" {
+            return "kotlin.collections.Map.Entry".to_owned();
+        }
+        return entry.name.replace(['/', '$'], ".");
+    }
+    let outer = if entry.name == self_name {
+        self_outer.cloned().or_else(|| shared.outer_of(&entry.name))
+    } else {
+        shared.outer_of(&entry.name)
+    };
+    if let Some((owner, method)) = outer {
+        let owner_fq = owner.replace(['/', '$'], ".");
+        let method_name = method.as_deref().unwrap_or("<clinit>");
+        format!("{owner_fq}.{method_name}.<no name provided>")
+    } else if let Some((prefix, _)) = entry.name.rsplit_once('$') {
+        format!("{}.<no name provided>", prefix.replace(['/', '$'], "."))
+    } else {
+        entry.name.replace(['/', '$'], ".")
+    }
+}
+
+/// The classes of the file that extend `checked`, sorted by FQ name: a sealed class's subclasses.
 fn subclasses_in_file(
     checked: &kt_front::check::CheckedClass<'_>,
     classes: &[kt_front::check::CheckedClass<'_>],
 ) -> Vec<String> {
     let name = checked.symbol.id.internal_name();
-    classes
+    let mut subclasses: Vec<String> = classes
         .iter()
         .filter(|class| {
             class.symbol.supertypes.iter().any(|ty| {
@@ -517,7 +569,9 @@ fn subclasses_in_file(
             })
         })
         .map(|class| class.symbol.id.internal_name())
-        .collect()
+        .collect();
+    subclasses.sort_by_key(|a| a.replace(['/', '$'], "."));
+    subclasses
 }
 
 /// Writes the synthetic classes that the lowering of a file recorded (its callable references),
@@ -537,6 +591,7 @@ fn push_inlined(
         for copy in &copies {
             let mut class = library::inlined_class(shared, copy)?;
             referenced_nested(&mut class, nested, &shared.synthetic_entries(), Scan::All);
+            sort_inner_classes(&mut class, shared);
             outputs.push(Output {
                 path: format!("{}.class", class.name),
                 bytes: class.to_bytes(),
@@ -558,6 +613,7 @@ fn push_synthetic(
             .get_or_insert_with(|| source_file.to_owned());
         referenced_nested(&mut class, nested, &shared.synthetic_entries(), Scan::All);
         enclosing_classes_first(&mut class, nested);
+        sort_inner_classes(&mut class, shared);
         outputs.push(Output {
             path: format!("{}.class", class.name),
             bytes: class.to_bytes(),
