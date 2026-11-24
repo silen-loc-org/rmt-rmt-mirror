@@ -22,6 +22,8 @@ const FIELD_PROPERTY_JVM_SETTER: u32 = 4;
 const PROPERTY_DEFAULT_FLAGS: i32 = 518;
 /// The `hasConstant` flag of a property with a literal initializer.
 const HAS_CONSTANT_BIT: i32 = 1 << 13;
+/// The `isConst` flag of a `const val` property (`Flags.IS_CONST`, bit 11).
+const IS_CONST_BIT: i32 = 1 << 11;
 /// The `isVar` and `hasSetter` flags of a `var`.
 const IS_VAR_BIT: i32 = 1 << 8;
 const HAS_SETTER_BIT: i32 = 1 << 10;
@@ -469,6 +471,8 @@ pub struct PackagePropertySignature {
     pub private: bool,
     /// Whether the property is a `val` with a literal initializer (`hasConstant`).
     pub constant: bool,
+    /// Whether the property is a `const val` (`IS_CONST` and `HAS_CONSTANT`, no getter).
+    pub is_const: bool,
     /// Whether the property is a `var`, which has a setter (`IS_VAR` and `HAS_SETTER`).
     pub mutable: bool,
     /// The setter of a public `var`, its name and descriptor.
@@ -551,15 +555,16 @@ fn facade_property_message(
         PRIVATE_PROPERTY_FLAGS
     } else {
         PROPERTY_DEFAULT_FLAGS
-    }) | if property.constant {
+    }) | if property.constant || property.is_const {
         HAS_CONSTANT_BIT
     } else {
         0
-    } | if property.mutable {
-        IS_VAR_BIT | HAS_SETTER_BIT
-    } else {
-        0
-    };
+    } | if property.is_const { IS_CONST_BIT } else { 0 }
+        | if property.mutable {
+            IS_VAR_BIT | HAS_SETTER_BIT
+        } else {
+            0
+        };
     if flags != PROPERTY_DEFAULT_FLAGS {
         message.int32(FIELD_PROPERTY_FLAGS, flags);
     }

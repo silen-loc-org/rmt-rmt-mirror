@@ -2035,6 +2035,29 @@ fn expression_inner<'a>(
             Ok(descriptor)
         }
         Expr::Super { class, .. } => load_this(code, class),
+        // A `const val` property read is inlined as its compile-time constant value.
+        Expr::GetProperty {
+            property: kt_front::fir::PropertyTarget::Property(symbol),
+            extension: None,
+            ..
+        } if is_const_property(symbol) => {
+            let owner_key = match (&symbol.owner, &symbol.origin) {
+                (Owner::Class(class), _) => Some(class.internal_name()),
+                (Owner::Package { .. }, Origin::Source { file }) => Some(facades[*file].clone()),
+                _ => None,
+            };
+            if let Some(owner_key) = owner_key
+                && let Some(constant) = facades.const_value(&owner_key, &symbol.name)
+            {
+                let desc = descriptor(&symbol.ty)?;
+                push_constant(code, &constant, &desc);
+                return Ok(desc);
+            }
+            Err(format!(
+                "{}: const val has no compile-time constant value",
+                symbol.name
+            ))
+        }
         // `Char.code` is an extension property: a `Char` is an `int` on the stack, so it is the value.
         Expr::GetProperty {
             property: kt_front::fir::PropertyTarget::Property(symbol),
@@ -2450,6 +2473,67 @@ fn is_println<'a>(function: &FunctionSymbol<'a>) -> bool {
 
 /// The value of an `Int` expression made of literals, which kotlinc folds at compile time. The
 /// arithmetic wraps as the JVM's does, and a division by zero is left to run.
+/// Whether a property declaration has the `const` modifier.
+pub fn is_const_property(property: &kt_front::symbols::PropertySymbol<'_>) -> bool {
+    property
+        .declaration
+        .is_some_and(|declaration| declaration.modifiers.has("const"))
+}
+
+/// The JVM `ConstantValue` of a `const val`'s initializer, if it can be folded at compile time.
+pub fn const_property_value(expr: &Expr<'_>) -> Option<Constant> {
+    match expr {
+        Expr::Const { value, .. } => match value {
+            kt_front::fir::Constant::Int(n) => Some(Constant::Int(*n)),
+            kt_front::fir::Constant::Long(n) => Some(Constant::Long(*n)),
+            kt_front::fir::Constant::Short(n) => Some(Constant::Int(i32::from(*n))),
+            kt_front::fir::Constant::Byte(n) => Some(Constant::Int(i32::from(*n))),
+            kt_front::fir::Constant::Float(f) => Some(Constant::Float(*f)),
+            kt_front::fir::Constant::Double(d) => Some(Constant::Double(*d)),
+            kt_front::fir::Constant::Char(c) => Some(Constant::Int(i32::from(*c))),
+            kt_front::fir::Constant::Boolean(b) => Some(Constant::Int(i32::from(*b))),
+            kt_front::fir::Constant::String(s) => Some(Constant::String(s.clone())),
+            kt_front::fir::Constant::Null => None,
+        },
+        Expr::Template { parts, .. } => {
+            let mut text = String::new();
+            for part in parts {
+                match part {
+                    Expr::Const {
+                        value: kt_front::fir::Constant::String(s),
+                        ..
+                    } => text.push_str(s),
+                    _ => return None,
+                }
+            }
+            Some(Constant::String(text))
+        }
+        _ => constant_int(expr).map(Constant::Int),
+    }
+}
+
+/// Emits the bytecode instruction that pushes a compile-time `Constant` onto the stack.
+pub fn push_constant(code: &mut Code<'_>, constant: &Constant, descriptor: &str) {
+    match constant {
+        Constant::Int(n) => code.push_int(*n),
+        Constant::Long(0) => code.op(op::LCONST_0),
+        Constant::Long(1) => code.op(op::LCONST_1),
+        Constant::Long(n) => code.insn(Insn::Ldc(Constant::Long(*n))),
+        Constant::Float(f) if *f == 0.0 && f.is_sign_positive() => code.op(op::FCONST_0),
+        Constant::Float(f) if *f == 1.0 => code.op(op::FCONST_1),
+        Constant::Float(f) if *f == 2.0 => code.op(op::FCONST_2),
+        Constant::Float(f) => code.insn(Insn::Ldc(Constant::Float(*f))),
+        Constant::Double(d) if *d == 0.0 && d.is_sign_positive() => code.op(op::DCONST_0),
+        Constant::Double(d) if *d == 1.0 => code.op(op::DCONST_1),
+        Constant::Double(d) => code.insn(Insn::Ldc(Constant::Double(*d))),
+        Constant::String(s) => {
+            let _ = descriptor;
+            code.insn(Insn::Ldc(Constant::String(s.clone())));
+        }
+        other => code.insn(Insn::Ldc(other.clone())),
+    }
+}
+
 fn constant_int(expr: &Expr<'_>) -> Option<i32> {
     match expr {
         Expr::Const {
@@ -3457,6 +3541,26 @@ pub fn arguments<'a>(
 ) -> Result<u32, String> {
     let mut mask = 0;
     for (index, argument) in args.iter().enumerate() {
+        if push_argument(code, facades, function, index, argument)? {
+            mask |= 1 << index;
+        }
+    }
+    Ok(mask)
+}
+
+/// Like `arguments`, but emits each value argument's source line before evaluating it (for
+/// multi-line superclass constructor calls).
+pub fn arguments_with_lines<'a>(
+    code: &mut Code<'a>,
+    facades: &Module<'a>,
+    function: &FunctionSymbol<'a>,
+    args: &[Argument<'a>],
+) -> Result<u32, String> {
+    let mut mask = 0;
+    for (index, argument) in args.iter().enumerate() {
+        if let Argument::Value(value) = argument {
+            code.line(value.line());
+        }
         if push_argument(code, facades, function, index, argument)? {
             mask |= 1 << index;
         }

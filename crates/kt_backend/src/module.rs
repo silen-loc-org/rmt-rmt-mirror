@@ -142,6 +142,8 @@ pub struct Module<'a> {
     local_functions: RefCell<HashMap<u32, LocalFunction>>,
     /// The outer class and the field that holds the instance, of each companion object of the module.
     companions: HashMap<String, (String, String)>,
+    /// Compile-time constant values of `const val` properties in the module, keyed by `(owner, name)`.
+    const_values: HashMap<(String, String), kt_asm::symbols::Constant>,
 }
 
 /// The declared variance of a class's type parameters (`in`, `out` or invariant), and whether the
@@ -339,6 +341,29 @@ impl<'a> Module<'a> {
                 )
             })
             .collect();
+        let mut const_values: HashMap<(String, String), kt_asm::symbols::Constant> = HashMap::new();
+        for (file_index, properties) in check.properties.iter().enumerate() {
+            let owner = facades[file_index].clone();
+            for property in properties {
+                if crate::code::is_const_property(&property.symbol)
+                    && let Some(initializer) = &property.initializer
+                    && let Some(value) = crate::code::const_property_value(initializer)
+                {
+                    const_values.insert((owner.clone(), property.symbol.name.clone()), value);
+                }
+            }
+        }
+        for class in check.classes.iter().flatten() {
+            let owner = class.symbol.id.internal_name();
+            for property in &class.property_initializers {
+                if crate::code::is_const_property(&property.symbol)
+                    && let Some(initializer) = &property.initializer
+                    && let Some(value) = crate::code::const_property_value(initializer)
+                {
+                    const_values.insert((owner.clone(), property.symbol.name.clone()), value);
+                }
+            }
+        }
         Module {
             facades,
             inline,
@@ -394,7 +419,15 @@ impl<'a> Module<'a> {
                 .map(|class| (class.symbol.id.internal_name(), class.start_line))
                 .collect(),
             type_params: check.type_params.clone(),
+            const_values,
         }
+    }
+
+    /// The compile-time constant value of a `const val` property of this module, if known.
+    pub fn const_value(&self, owner: &str, name: &str) -> Option<kt_asm::symbols::Constant> {
+        self.const_values
+            .get(&(owner.to_owned(), name.to_owned()))
+            .cloned()
     }
 
     /// Whether a type parameter is `reified`, which makes its function synthetic in the class.
@@ -708,6 +741,19 @@ impl<'a> Module<'a> {
             .into_iter()
             .find(|field| field.name == name && field.access & 0x0008 != 0)
             .map(|field| field.descriptor)
+    }
+
+    /// The `InnerClasses` entry for a library nested class (such as `kotlin/random/Random$Default`
+    /// or `java/util/Map$Entry`), read from its class file on the classpath.
+    pub fn library_inner_class(&self, internal: &str) -> Option<kt_asm::tree::InnerClassNode> {
+        let bytes = self
+            .classpath
+            .class_file(&crate::code::jvm_name(internal))
+            .ok()??;
+        kt_asm::reader::read_class(&bytes)
+            .inner_classes
+            .into_iter()
+            .find(|entry| entry.name == internal)
     }
 
     /// Whether a class is an interface: a class of the module, or a library class whose class file

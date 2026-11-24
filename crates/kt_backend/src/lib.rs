@@ -149,10 +149,17 @@ pub fn compile<'a>(
                 &mut class,
                 &nested,
                 &shared.synthetic_entries(),
+                &shared,
                 Scan::Initializer,
             );
             class.inner_classes.extend(declared);
-            referenced_nested(&mut class, &nested, &shared.synthetic_entries(), Scan::Rest);
+            referenced_nested(
+                &mut class,
+                &nested,
+                &shared.synthetic_entries(),
+                &shared,
+                Scan::Rest,
+            );
             enclosing_classes_first(&mut class, &nested);
             outer_classes_first(&mut class, &nested);
             outputs.push(Output {
@@ -172,7 +179,13 @@ pub fn compile<'a>(
             shared.end_body(index, impls_stash);
             if let Some(mut impls) = impls_result? {
                 attach_source_map(&mut impls, impls_smap);
-                referenced_nested(&mut impls, &nested, &shared.synthetic_entries(), Scan::Rest);
+                referenced_nested(
+                    &mut impls,
+                    &nested,
+                    &shared.synthetic_entries(),
+                    &shared,
+                    Scan::Rest,
+                );
                 outer_classes_first(&mut impls, &nested);
                 sort_inner_classes(&mut impls, &shared);
                 outputs.push(Output {
@@ -225,9 +238,16 @@ pub fn compile<'a>(
             &mut class,
             &nested,
             &shared.synthetic_entries(),
+            &shared,
             Scan::Initializer,
         );
-        referenced_nested(&mut class, &nested, &shared.synthetic_entries(), Scan::Rest);
+        referenced_nested(
+            &mut class,
+            &nested,
+            &shared.synthetic_entries(),
+            &shared,
+            Scan::Rest,
+        );
         let smap = source_map(&shared, index, &facade, &source_file, file.lines);
         attach_source_map(&mut class, smap);
         outputs.push(Output {
@@ -376,6 +396,7 @@ fn referenced_nested(
     class: &mut kt_asm::tree::ClassNode,
     nested: &[kt_asm::tree::InnerClassNode],
     synthetic: &[kt_asm::tree::InnerClassNode],
+    shared: &module::Module<'_>,
     scan: Scan,
 ) {
     use kt_asm::tree::Insn;
@@ -405,21 +426,28 @@ fn referenced_nested(
             }
         }
     }
-    // A library's companion that the class reads is a public static final nested class, which the
-    // class lists (`Duration.Companion`).
+    // A library nested class that the class refers to (`Duration$Companion`, `Random$Default`,
+    // `Map$Entry`, etc.) is listed with its `InnerClasses` entry from the library class file.
     let mut nested = nested.to_vec();
     if scan != Scan::Initializer {
         for owner in &owners {
-            if owner.ends_with("$Companion") && !nested.iter().any(|entry| &entry.name == owner) {
-                let outer = owner.rsplit_once('$').map(|(outer, _)| outer.to_owned());
-                nested.push(kt_asm::tree::InnerClassNode {
-                    name: owner.clone(),
-                    outer,
-                    inner: Some("Companion".to_owned()),
-                    access: kt_asm::opcodes::ACC_PUBLIC
-                        | kt_asm::opcodes::ACC_STATIC
-                        | kt_asm::opcodes::ACC_FINAL,
-                });
+            if owner.contains('$')
+                && !nested.iter().any(|entry| &entry.name == owner)
+                && !synthetic.iter().any(|entry| &entry.name == owner)
+            {
+                if let Some(entry) = shared.library_inner_class(owner) {
+                    nested.push(entry);
+                } else if owner.ends_with("$Companion") {
+                    let outer = owner.rsplit_once('$').map(|(outer, _)| outer.to_owned());
+                    nested.push(kt_asm::tree::InnerClassNode {
+                        name: owner.clone(),
+                        outer,
+                        inner: Some("Companion".to_owned()),
+                        access: kt_asm::opcodes::ACC_PUBLIC
+                            | kt_asm::opcodes::ACC_STATIC
+                            | kt_asm::opcodes::ACC_FINAL,
+                    });
+                }
             }
         }
     }
@@ -615,7 +643,13 @@ fn push_inlined(
         }
         for copy in &copies {
             let mut class = library::inlined_class(shared, copy)?;
-            referenced_nested(&mut class, nested, &shared.synthetic_entries(), Scan::All);
+            referenced_nested(
+                &mut class,
+                nested,
+                &shared.synthetic_entries(),
+                shared,
+                Scan::All,
+            );
             sort_inner_classes(&mut class, shared);
             outputs.push(Output {
                 path: format!("{}.class", class.name),
@@ -636,7 +670,13 @@ fn push_synthetic(
         class
             .source_file
             .get_or_insert_with(|| source_file.to_owned());
-        referenced_nested(&mut class, nested, &shared.synthetic_entries(), Scan::All);
+        referenced_nested(
+            &mut class,
+            nested,
+            &shared.synthetic_entries(),
+            shared,
+            Scan::All,
+        );
         enclosing_classes_first(&mut class, nested);
         sort_inner_classes(&mut class, shared);
         outputs.push(Output {

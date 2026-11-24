@@ -205,6 +205,34 @@ pub fn class<'a>(
             }
             continue;
         }
+        // A `const val` has a static final `ConstantValue` field, no getter and no `<clinit>` store.
+        if code::is_const_property(&property.symbol)
+            && let Some(initializer) = &property.initializer
+            && let Some(constant) = code::const_property_value(initializer)
+        {
+            let private = property.symbol.visibility == Visibility::Private;
+            fields.push(FieldNode {
+                access: if private {
+                    op::ACC_PRIVATE | op::ACC_STATIC | op::ACC_FINAL
+                } else {
+                    op::ACC_PUBLIC | op::ACC_STATIC | op::ACC_FINAL
+                },
+                name: property.symbol.name.clone(),
+                descriptor: descriptor.clone(),
+                signature: None,
+                constant: Some(constant),
+                visible_annotations: Vec::new(),
+                invisible_annotations: if private {
+                    Vec::new()
+                } else {
+                    nullability(&property.symbol.ty)
+                        .map(annotation)
+                        .into_iter()
+                        .collect()
+                },
+            });
+            continue;
+        }
         // A property written with `get() = expr` and no initializer has no field: its getter computes the value.
         let computed = property.getter.is_some() && property.initializer.is_none();
         if !computed {
@@ -265,10 +293,10 @@ pub fn class<'a>(
         methods.push(entry_point(facade));
     }
     methods.extend(lambdas);
-    if properties
-        .iter()
-        .any(|property| property.initializer.is_some() || property.delegate.is_some())
-    {
+    if properties.iter().any(|property| {
+        (!code::is_const_property(&property.symbol) && property.initializer.is_some())
+            || property.delegate.is_some()
+    }) {
         let (initializer, initializer_lambdas) = property_initializer(facade, properties, facades)?;
         methods.extend(initializer_lambdas);
         methods.push(initializer);
@@ -278,6 +306,7 @@ pub fn class<'a>(
         .map(|property| {
             let descriptor = code::descriptor(&property.symbol.ty)?;
             let private = property.symbol.visibility == Visibility::Private;
+            let is_const = code::is_const_property(&property.symbol);
             Ok(kt_metadata::PackagePropertySignature {
                 name: property.symbol.name.clone(),
                 ty: kt_metadata::ValueParameter {
@@ -297,6 +326,7 @@ pub fn class<'a>(
                     .declaration
                     .map_or(0, |declaration| declaration.line),
                 constant: !property.symbol.is_var && has_literal_initializer(property),
+                is_const,
                 mutable: property.symbol.is_var,
                 setter: (property.symbol.is_var && !private).then(|| {
                     (
@@ -310,7 +340,7 @@ pub fn class<'a>(
                 } else {
                     0
                 },
-                getter: (!private).then(|| {
+                getter: (!private && !is_const).then(|| {
                     (
                         code::getter_name(&property.symbol.name),
                         format!("(){descriptor}"),
@@ -562,6 +592,9 @@ fn property_initializer<'a>(
         code.file = file;
     }
     for property in properties {
+        if code::is_const_property(&property.symbol) {
+            continue;
+        }
         if let Some(delegate) = &property.delegate {
             code.line(delegate.line());
             let saved = code.save_slots();
@@ -829,6 +862,7 @@ pub fn default_method<'a>(
     }
     let mask = code.temporary("I");
     let _marker = code.temporary("Ljava/lang/Object;");
+    let decl_line = symbol.declaration.map(|d| d.line);
     for (index, default) in function.body.defaults.iter().enumerate() {
         let Some(default) = default else {
             continue;
@@ -839,6 +873,7 @@ pub fn default_method<'a>(
         code.push_int(1 << index);
         code.op(op::IAND);
         code.insn(Insn::Jump(op::IFEQ, unchanged));
+        code.line(default.line());
         let non_null = symbol
             .params
             .get(index)
@@ -853,8 +888,28 @@ pub fn default_method<'a>(
                 symbol.name
             ));
         }
+        if pushed != *parameter_descriptor
+            && pushed.starts_with('L')
+            && parameter_descriptor.starts_with('L')
+            && parameter_descriptor != OBJECT
+            && !matches!(
+                default,
+                Expr::Const {
+                    value: kt_front::fir::Constant::Null,
+                    ..
+                }
+            )
+            && let Some(target) = parameter_descriptor
+                .strip_prefix('L')
+                .and_then(|s| s.strip_suffix(';'))
+        {
+            code.insn(Insn::Type(op::CHECKCAST, target.to_owned()));
+        }
         code.store(parameter_descriptor, *slot);
         code.mark(unchanged);
+        if let Some(line) = decl_line {
+            code.line(line);
+        }
     }
     if let Some(receiver) = receiver {
         code.load(&format!("L{owner};"), receiver);
@@ -968,6 +1023,7 @@ pub fn interface_default_method<'a>(
     ));
     code.op(op::ATHROW);
     code.mark(super_call);
+    let decl_line = symbol.declaration.map(|d| d.line);
     for (index, default) in function.body.defaults.iter().enumerate() {
         let Some(default) = default else {
             continue;
@@ -978,6 +1034,7 @@ pub fn interface_default_method<'a>(
         code.push_int(1 << index);
         code.op(op::IAND);
         code.insn(Insn::Jump(op::IFEQ, unchanged));
+        code.line(default.line());
         let non_null = symbol
             .params
             .get(index)
@@ -992,8 +1049,28 @@ pub fn interface_default_method<'a>(
                 symbol.name
             ));
         }
+        if pushed != *parameter_descriptor
+            && pushed.starts_with('L')
+            && parameter_descriptor.starts_with('L')
+            && parameter_descriptor != OBJECT
+            && !matches!(
+                default,
+                Expr::Const {
+                    value: kt_front::fir::Constant::Null,
+                    ..
+                }
+            )
+            && let Some(target) = parameter_descriptor
+                .strip_prefix('L')
+                .and_then(|s| s.strip_suffix(';'))
+        {
+            code.insn(Insn::Type(op::CHECKCAST, target.to_owned()));
+        }
         code.store(parameter_descriptor, *slot);
         code.mark(unchanged);
+        if let Some(line) = decl_line {
+            code.line(line);
+        }
     }
     code.load(&format!("L{interface};"), receiver);
     for (slot, parameter_descriptor) in &slots {
@@ -1197,6 +1274,11 @@ pub fn default_impls_forwarder<'a>(
         forwarded.clone(),
         true,
     ));
+    if let Some(declaration) = symbol.declaration
+        && declaration.end_line > declaration.line
+    {
+        code.line(declaration.end_line);
+    }
     code.return_value(return_descriptor);
     let end = code.new_label();
     code.mark(end);

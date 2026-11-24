@@ -871,6 +871,22 @@ struct ReferenceClass<'r, 'a> {
     enclosing: &'r str,
 }
 
+/// The boxed Java wrapper class and JVM primitive descriptor for a Kotlin primitive receiver class
+/// (e.g. `kotlin/Int` -> `("java/lang/Integer", "I")`), for primitive callable references like `Int::toString`.
+fn primitive_owner(owner: &str) -> Option<(&'static str, &'static str)> {
+    match owner {
+        "kotlin/Int" => Some(("java/lang/Integer", "I")),
+        "kotlin/Long" => Some(("java/lang/Long", "J")),
+        "kotlin/Boolean" => Some(("java/lang/Boolean", "Z")),
+        "kotlin/Float" => Some(("java/lang/Float", "F")),
+        "kotlin/Double" => Some(("java/lang/Double", "D")),
+        "kotlin/Char" => Some(("java/lang/Character", "C")),
+        "kotlin/Short" => Some(("java/lang/Short", "S")),
+        "kotlin/Byte" => Some(("java/lang/Byte", "B")),
+        _ => None,
+    }
+}
+
 fn reference_class<'a>(
     class: &ReferenceClass<'_, 'a>,
     facades: &Module<'a>,
@@ -910,11 +926,23 @@ fn reference_class<'a>(
             .to_owned()
     };
 
+    let primitive_receiver = if !class.bound
+        && !class.constructor
+        && !class.is_static
+        && class.body.is_none()
+        && function.receiver.is_none()
+    {
+        primitive_owner(class.owner)
+    } else {
+        None
+    };
     // The parameters of `invoke`: the receiver, then the parameters that the function type passes.
     let mut parameters = if class.bound || class.constructor || class.is_static {
         Vec::new()
     } else if let Some(underlying) = &value_receiver {
         vec![(underlying.clone(), false)]
+    } else if let Some((_, prim_desc)) = primitive_receiver {
+        vec![(prim_desc.to_owned(), false)]
     } else {
         vec![(format!("L{};", class.owner), true)]
     };
@@ -998,22 +1026,22 @@ fn reference_class<'a>(
 
     let mut arguments = Vec::new();
     let mut invoke_param_sigs = Vec::new();
-    let mut invoke_uses_type_param = false;
+    let mut invoke_needs_signature = false;
     for (index, ty) in class.params.iter().enumerate() {
-        // A type parameter in scope is written as `T<name>;`, and a generic parameter in its generic form.
+        // A type parameter in scope is written as `T<name>;`, and a generic parameter in its generic form
+        // with declaration-site wildcards (`List<+RouteMatcher<...>>`).
+        let is_param_generic = matches!(ty, Type::Class { args, .. } if !args.is_empty());
         let arg = if let Some(param_name) = code::scoped_type_parameter(ty, class.type_names) {
-            invoke_uses_type_param = true;
+            invoke_needs_signature = true;
             format!("T{param_name};")
+        } else if is_param_generic {
+            invoke_needs_signature = true;
+            code::parameter_generic_descriptor(ty, class.type_names, facades)?
         } else {
-            match ty {
-                Type::Class { args, .. } if !args.is_empty() => {
-                    code::supertype_generic(ty, class.type_names, Some(facades))?
-                }
-                _ => reference_type(ty)?,
-            }
+            reference_type(ty)?
         };
         if let Some((param_desc, _)) = parameters.get(index) {
-            if code::scoped_type_parameter(ty, class.type_names).is_some() {
+            if code::scoped_type_parameter(ty, class.type_names).is_some() || is_param_generic {
                 invoke_param_sigs.push(arg.clone());
             } else {
                 invoke_param_sigs.push(param_desc.clone());
@@ -1021,17 +1049,20 @@ fn reference_class<'a>(
         }
         arguments.push(arg);
     }
+    let is_result_generic =
+        matches!(class.result_type, Type::Class { args, .. } if !args.is_empty());
     let result_arg = match &class.result_signature {
         Some(signature) => signature.clone(),
         None if code::scoped_type_parameter(class.result_type, class.type_names).is_some() => {
-            invoke_uses_type_param = true;
+            invoke_needs_signature = true;
             format!(
                 "T{};",
                 code::scoped_type_parameter(class.result_type, class.type_names)
                     .expect("checked above")
             )
         }
-        None if matches!(class.result_type, Type::Class { args, .. } if !args.is_empty()) => {
+        None if is_result_generic => {
+            invoke_needs_signature = true;
             code::supertype_generic(class.result_type, class.type_names, Some(facades))?
         }
         None if raw_result => reference_type(&class.function.return_type)?,
@@ -1041,6 +1072,8 @@ fn reference_class<'a>(
         code::scoped_type_parameter(class.result_type, class.type_names)
     {
         format!("T{param_name};")
+    } else if is_result_generic {
+        code::generic_descriptor(class.result_type, class.type_names)?
     } else {
         invoked_return.clone()
     };
@@ -1067,7 +1100,16 @@ fn reference_class<'a>(
         let receiver = init.anonymous_parameter("receiver0", OBJECT, start);
         init.insn(Insn::Var(op::ALOAD, i32::from(receiver)));
     }
-    init.insn(Insn::Ldc(Constant::Class(class.owner.to_owned())));
+    if let Some((wrapper, _)) = primitive_receiver {
+        init.insn(Insn::Field(
+            op::GETSTATIC,
+            wrapper.to_owned(),
+            "TYPE".to_owned(),
+            "Ljava/lang/Class;".to_owned(),
+        ));
+    } else {
+        init.insn(Insn::Ldc(Constant::Class(class.owner.to_owned())));
+    }
     init.insn(Insn::Ldc(Constant::String(function.name.clone())));
     init.insn(Insn::Ldc(Constant::String(format!(
         "{jvm_name}{descriptor}"
@@ -1161,7 +1203,22 @@ fn reference_class<'a>(
             code::placeholder(&mut invoke, &code::descriptor(&parameter.ty)?)?;
             mask |= 1 << index;
         }
-        if class.is_static || value_receiver.is_some() {
+        if let Some((_, prim_desc)) = primitive_receiver
+            && jvm_name == "toString"
+            && descriptor == "()Ljava/lang/String;"
+        {
+            let value_of_arg = match prim_desc {
+                "B" | "S" => "I",
+                other => other,
+            };
+            invoke.insn(Insn::Method(
+                op::INVOKESTATIC,
+                "java/lang/String".to_owned(),
+                "valueOf".to_owned(),
+                format!("({value_of_arg})Ljava/lang/String;"),
+                false,
+            ));
+        } else if class.is_static || value_receiver.is_some() {
             invoke.insn(Insn::Method(
                 op::INVOKESTATIC,
                 class.owner.to_owned(),
@@ -1274,7 +1331,7 @@ fn reference_class<'a>(
             .rfind(')')
             .expect("a descriptor has a closing parenthesis");
         invoke_method.signature = Some(format!("{}{result}", &invoke_descriptor[..=close]));
-    } else if invoke_uses_type_param {
+    } else if invoke_needs_signature {
         invoke_method.signature = Some(format!(
             "({}){invoke_result_sig}",
             invoke_param_sigs.concat()

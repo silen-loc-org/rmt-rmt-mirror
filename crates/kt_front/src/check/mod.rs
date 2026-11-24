@@ -1228,7 +1228,8 @@ impl<'s, 'a> Checker<'s, 'a> {
             entry_locals: Vec::new(),
         });
         // The creation passes the captures, then the values of the superclass call, as the constructor takes them.
-        let passed = captures.into_iter().chain(super_captures).collect();
+        // kotlinc passes superclass constructor arguments before captured fields.
+        let passed = super_captures.into_iter().chain(captures).collect();
         Ok((id, bodies, passed))
     }
 

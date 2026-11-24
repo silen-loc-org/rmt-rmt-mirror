@@ -76,7 +76,14 @@ pub fn class<'a>(
         return crate::value::value_class(checked, companion, source_file, facades, module);
     }
     if symbol.kind == ClassKind::Interface {
-        return interface_class(checked, source_file, facades, module, sealed_subclasses);
+        return interface_class(
+            checked,
+            companion,
+            source_file,
+            facades,
+            module,
+            sealed_subclasses,
+        );
     }
     if symbol.visibility == Visibility::Local {
         return anonymous_class(checked, source_file, facades, module);
@@ -242,6 +249,10 @@ pub fn class<'a>(
             || checked.property_initializers.iter().any(|initialized| {
                 initialized.symbol.name == property.name && initialized.initializer.is_some()
             });
+        let is_const = code::is_const_property(property);
+        let const_value = is_const
+            .then(|| facades.const_value(&name, &property.name))
+            .flatten();
         if has_field {
             let (field_name, field_descriptor, signature, annotations) = match &delegate_field {
                 Some(lazy) => (
@@ -258,20 +269,33 @@ pub fn class<'a>(
                 ),
             };
             // An object's backing fields are static, set by its `<clinit>`, as kotlinc has them.
-            let statics = if object { op::ACC_STATIC } else { 0 };
+            let statics = if object || is_const {
+                op::ACC_STATIC
+            } else {
+                0
+            };
+            let visibility_access = if is_const && property.visibility != Visibility::Private {
+                op::ACC_PUBLIC
+            } else {
+                op::ACC_PRIVATE
+            };
             fields.push(FieldNode {
                 // A `var`'s field is not final.
                 access: if property.is_var {
-                    op::ACC_PRIVATE | statics
+                    visibility_access | statics
                 } else {
-                    op::ACC_PRIVATE | op::ACC_FINAL | statics
+                    visibility_access | op::ACC_FINAL | statics
                 },
                 name: field_name,
                 descriptor: field_descriptor,
                 signature,
-                constant: None::<Constant>,
+                constant: const_value,
                 visible_annotations: Vec::new(),
-                invisible_annotations: annotations,
+                invisible_annotations: if is_const && property.visibility == Visibility::Private {
+                    Vec::new()
+                } else {
+                    annotations
+                },
             });
         }
         let getter = crate::code::getter_name(&property.name);
@@ -306,31 +330,35 @@ pub fn class<'a>(
                 .then(|| descriptor.clone())
             }),
             // A `var` sets the `IS_VAR` flag. A `val` with a literal initializer sets `HAS_CONSTANT`,
-            // which the default flags (`518`) carry too.
-            flags: (if delegate.is_some() {
-                DELEGATED_PROPERTY_FLAGS | if overriding { OPEN_BITS } else { 0 }
-            } else if private {
-                514
-            } else if overriding {
-                518 | OPEN_BITS
+            // which the default flags (`518`) carry too. A `const val` sets `IS_CONST | HAS_CONSTANT`.
+            flags: if is_const {
+                (visibility_bits(property.visibility) << 1) | 512 | (1 << 11) | HAS_CONSTANT_BIT
             } else {
-                0
-            })
-            .max(if property.is_var && !private { 518 } else { 0 })
-                | if property.is_var {
-                    IS_VAR_BIT | HAS_SETTER_BIT
+                (if delegate.is_some() {
+                    DELEGATED_PROPERTY_FLAGS | if overriding { OPEN_BITS } else { 0 }
+                } else if private {
+                    514
+                } else if overriding {
+                    518 | OPEN_BITS
                 } else {
                     0
-                }
-                | if has_constant_initializer(checked, &property.name) && !property.is_var {
-                    HAS_CONSTANT_BIT | if private { 514 } else { 518 }
-                } else {
-                    0
-                },
+                })
+                .max(if property.is_var && !private { 518 } else { 0 })
+                    | if property.is_var {
+                        IS_VAR_BIT | HAS_SETTER_BIT
+                    } else {
+                        0
+                    }
+                    | if has_constant_initializer(checked, &property.name) && !property.is_var {
+                        HAS_CONSTANT_BIT | if private { 514 } else { 518 }
+                    } else {
+                        0
+                    }
+            },
             name: property.name.clone(),
             class_name: code::metadata_class(&property.ty)?,
             nullable: code::is_marked_nullable(&property.ty),
-            getter_name: if private {
+            getter_name: if private || is_const {
                 String::new()
             } else {
                 getter.clone()
@@ -348,7 +376,7 @@ pub fn class<'a>(
                 String::new()
             },
         });
-        if property.visibility != Visibility::Private {
+        if property.visibility != Visibility::Private && !is_const {
             getters.push((property.clone(), getter, descriptor));
         }
     }
@@ -873,6 +901,9 @@ fn initialize_properties<'a>(
     statics: bool,
 ) -> Result<(), String> {
     for initialized in initializers {
+        if code::is_const_property(&initialized.symbol) {
+            continue;
+        }
         code.set_names(&initialized.locals);
         code.lambda_count = 0;
         if let Some(delegate) = &initialized.delegate {
@@ -1002,7 +1033,7 @@ fn constructor_method<'a>(
     }
     code.line(line);
     code.function_descriptor = descriptor.to_owned();
-    super_constructor_call(&mut code, super_call, super_locals, facades)?;
+    super_constructor_call(&mut code, line, super_call, super_locals, facades)?;
     for property in properties {
         let slot = parameters
             .iter()
@@ -1448,6 +1479,7 @@ fn interface_getters<'a>(checked: &CheckedClass<'a>) -> Vec<CheckedFunction<'a>>
 /// functions are all abstract (its default methods are not lowered yet).
 fn interface_class<'a>(
     checked: &CheckedClass<'a>,
+    companion: Option<&CheckedClass<'a>>,
     source_file: &str,
     facades: &Module<'a>,
     module: Option<&str>,
@@ -1482,16 +1514,41 @@ fn interface_class<'a>(
         ));
     }
     let mut fields = Vec::new();
-    if let (Some(companion), Some(field)) = (&symbol.companion, companion_simple_name(symbol)) {
+    if let (Some(companion_id), Some(field)) = (&symbol.companion, companion_simple_name(symbol)) {
         fields.push(FieldNode {
             access: op::ACC_PUBLIC | op::ACC_STATIC | op::ACC_FINAL,
             name: field,
-            descriptor: format!("L{};", companion.internal_name()),
+            descriptor: format!("L{};", companion_id.internal_name()),
             signature: None,
             constant: None::<Constant>,
             visible_annotations: Vec::new(),
             invisible_annotations: vec![annotation("Lorg/jetbrains/annotations/NotNull;")],
         });
+        // Non-private `const val`s of an interface's companion are also `public static final`
+        // `ConstantValue` fields on the interface itself.
+        if let Some(companion) = companion {
+            let companion_name = companion.symbol.id.internal_name();
+            for property in &companion.symbol.properties {
+                if code::is_const_property(property)
+                    && property.visibility != Visibility::Private
+                    && let Some(constant) = facades.const_value(&companion_name, &property.name)
+                {
+                    let descriptor = code::descriptor(&property.ty)?;
+                    fields.push(FieldNode {
+                        access: op::ACC_PUBLIC | op::ACC_STATIC | op::ACC_FINAL,
+                        name: property.name.clone(),
+                        descriptor,
+                        signature: None,
+                        constant: Some(constant),
+                        visible_annotations: Vec::new(),
+                        invisible_annotations: nullability(&property.ty)
+                            .map(annotation)
+                            .into_iter()
+                            .collect(),
+                    });
+                }
+            }
+        }
     }
     let mut methods = Vec::new();
     let mut signatures = Vec::new();
@@ -2443,6 +2500,33 @@ fn companion_statics<'a>(
                 "companion {companion_name}: only read-only properties with an initializer are lowered yet"
             ));
         }
+        if code::is_const_property(property)
+            && let Some(constant) = facades.const_value(&companion_name, &property.name)
+        {
+            let descriptor = code::descriptor(&property.ty)?;
+            let private = property.visibility == Visibility::Private;
+            statics.push(FieldNode {
+                access: if private {
+                    op::ACC_PRIVATE | op::ACC_STATIC | op::ACC_FINAL
+                } else {
+                    op::ACC_PUBLIC | op::ACC_STATIC | op::ACC_FINAL
+                },
+                name: property.name.clone(),
+                descriptor,
+                signature: None,
+                constant: Some(constant),
+                visible_annotations: Vec::new(),
+                invisible_annotations: if private {
+                    Vec::new()
+                } else {
+                    nullability(&property.ty)
+                        .map(annotation)
+                        .into_iter()
+                        .collect()
+                },
+            });
+            continue;
+        }
         if let Some(delegate) = &initialized.delegate {
             delegate_descriptor(&property.name, delegate)?;
             let field = format!("{}$delegate", property.name);
@@ -2834,8 +2918,53 @@ fn companion_class<'a>(
         signatures.push(signature);
     }
     methods.extend(lambdas);
+    let mut const_fields = Vec::new();
     let mut property_signatures = Vec::new();
     for property in &symbol.properties {
+        if code::is_const_property(property) {
+            let line = property
+                .declaration
+                .map_or(checked.line, |declaration| declaration.line);
+            if interface_outer
+                && property.visibility != Visibility::Private
+                && let Some(constant) = facades.const_value(&name, &property.name)
+            {
+                let descriptor = code::descriptor(&property.ty)?;
+                const_fields.push(FieldNode {
+                    access: op::ACC_PUBLIC | op::ACC_STATIC | op::ACC_FINAL,
+                    name: property.name.clone(),
+                    descriptor,
+                    signature: None,
+                    constant: Some(constant),
+                    visible_annotations: Vec::new(),
+                    invisible_annotations: nullability(&property.ty)
+                        .map(annotation)
+                        .into_iter()
+                        .collect(),
+                });
+            }
+            property_signatures.push(PropertySignature {
+                declared: line,
+                has_field: true,
+                field_name: None,
+                getter_flags: 0,
+                arguments: Vec::new(),
+                type_parameter: None,
+                field_descriptor: None,
+                flags: (visibility_bits(property.visibility) << 1)
+                    | 512
+                    | (1 << 11)
+                    | HAS_CONSTANT_BIT,
+                name: property.name.clone(),
+                class_name: code::metadata_class(&property.ty)?,
+                nullable: false,
+                getter_name: String::new(),
+                getter_descriptor: String::new(),
+                setter_name: String::new(),
+                setter_descriptor: String::new(),
+            });
+            continue;
+        }
         if let Some(delegate) = delegate_of(checked, &property.name) {
             delegate_descriptor(&property.name, delegate)?;
             let getter = crate::mangle::getter_name(&property.name, &property.ty);
@@ -2935,6 +3064,7 @@ fn companion_class<'a>(
             visible_annotations: Vec::new(),
             invisible_annotations: Vec::new(),
         });
+        fields.extend(const_fields);
         methods.push(companion_singleton_initializer(&name));
     } else {
         methods.push(sealed_marker_constructor(&name));
@@ -3077,12 +3207,18 @@ pub fn default_impls<'a>(
                     .map(|property| property.declaration.map_or(checked.line, |d| d.line))
             })
             .unwrap_or(checked.line);
+        let end_line = function
+            .symbol
+            .declaration
+            .filter(|d| d.end_line > d.line)
+            .map(|d| d.end_line);
         let mut method = default_impls_method(
             &interface,
             &code::method_name(&function.symbol),
             &descriptor,
             &parameters,
             Some(line),
+            end_line,
         );
         method.signature = signature;
         method.exceptions = function
@@ -3105,7 +3241,7 @@ pub fn default_impls<'a>(
     // nullability, generic signature and `@Throws` exceptions.
     for (method_name, descriptor, parameters, default_symbol) in &inherited {
         let mut method =
-            default_impls_method(&interface, method_name, descriptor, parameters, None);
+            default_impls_method(&interface, method_name, descriptor, parameters, None, None);
         method.signature =
             default_impls_signature(default_symbol, &receiver_type, &class_scope, facades)?;
         method.exceptions = default_symbol
@@ -3302,6 +3438,7 @@ fn default_impls_method(
     descriptor: &str,
     parameters: &[(String, String, bool)],
     line: Option<u32>,
+    end_line: Option<u32>,
 ) -> MethodNode {
     let result = result_of(descriptor);
     let receiver = format!("L{interface};");
@@ -3345,6 +3482,9 @@ fn default_impls_method(
         format!("({receiver}{arguments}){result}"),
         true,
     ));
+    if let Some(end_line) = end_line {
+        code.line(end_line);
+    }
     code.return_value(result);
     let end = code.new_label();
     code.mark(end);
@@ -3666,6 +3806,21 @@ fn anonymous_class<'a>(
     let mut fields = Fields::default();
     let mut captured_values = Vec::new();
     let mut field_nodes = Vec::new();
+    // kotlinc passes superclass constructor arguments before captured fields.
+    for capture in &checked.super_captures {
+        let Capture::Local { id, name, ty } = capture else {
+            return Err(format!(
+                "{name}: an anonymous object whose superclass call takes a receiver is not lowered yet"
+            ));
+        };
+        captured_values.push(AnonymousParameter {
+            field: None,
+            parameter: format!("${name}"),
+            descriptor: code::descriptor(ty)?,
+            local: Some(*id),
+            generic: parameter_generic_signature(ty, facades)?,
+        });
+    }
     for capture in &checked.captures {
         let local = match capture {
             Capture::Local { id, .. } => Some(*id),
@@ -3736,21 +3891,6 @@ fn anonymous_class<'a>(
             descriptor,
             local,
             generic,
-        });
-    }
-    // A local that only the superclass call takes is a constructor parameter, without a field.
-    for capture in &checked.super_captures {
-        let Capture::Local { id, name, ty } = capture else {
-            return Err(format!(
-                "{name}: an anonymous object whose superclass call takes a receiver is not lowered yet"
-            ));
-        };
-        captured_values.push(AnonymousParameter {
-            field: None,
-            parameter: format!("${name}"),
-            descriptor: code::descriptor(ty)?,
-            local: Some(*id),
-            generic: parameter_generic_signature(ty, facades)?,
         });
     }
     // The body properties with an initializer are fields, set by the constructor after the superclass
@@ -4072,6 +4212,7 @@ fn parameters_of_properties<'p, 'a>(
 /// synthetic one, or `Object`'s when the class has no superclass call.
 fn super_constructor_call<'a>(
     code: &mut Code<'a>,
+    line: u32,
     super_call: Option<&Expr<'a>>,
     super_locals: &[kt_front::fir::Local],
     facades: &Module<'a>,
@@ -4106,10 +4247,11 @@ fn super_constructor_call<'a>(
             code.set_names(super_locals);
             let function = std::mem::replace(&mut code.function_name, "_init_".to_owned());
             code.reference_unnamed = true;
-            let mask = code::arguments(code, facades, constructor, args);
+            let mask = code::arguments_with_lines(code, facades, constructor, args);
             code.reference_unnamed = false;
             code.function_name = function;
             let mask = mask?;
+            code.line(line);
             let owner = match &constructor.owner {
                 Owner::Class(class) => class.internal_name(),
                 _ => return Err("a superclass constructor of a class is expected".to_owned()),
@@ -4217,7 +4359,7 @@ fn anonymous_constructor<'a>(
         }
     }
     code.line(line);
-    super_constructor_call(&mut code, super_call, &[], facades)?;
+    super_constructor_call(&mut code, line, super_call, &[], facades)?;
     code.function_descriptor = format!(
         "({})V",
         captured
@@ -4538,9 +4680,7 @@ pub(crate) fn function_bridge_named(
             }
             Some(_) => {}
             None => {
-                return Err(format!(
-                    "a bridge of a primitive parameter {parameter} is not lowered yet"
-                ));
+                crate::lambda::unbox_result(&mut code, parameter)?;
             }
         }
     }
