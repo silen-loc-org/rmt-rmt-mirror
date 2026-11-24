@@ -103,7 +103,8 @@ pub fn compile<'a>(
                     .iter()
                     .find(|class| class.symbol.id.internal_name() == id.internal_name())
             });
-            let mut class = class::class(
+            let stash = shared.begin_body(index);
+            let lowered = class::class(
                 checked,
                 companion,
                 &source_file,
@@ -111,7 +112,13 @@ pub fn compile<'a>(
                 module,
                 &sealed_subclasses,
             )
-            .map_err(|error| format!("{}: {error}", checked.symbol.id.internal_name()))?;
+            .map_err(|error| format!("{}: {error}", checked.symbol.id.internal_name()));
+            let smap = lowered.as_ref().ok().and_then(|class| {
+                source_map(&shared, index, &class.name, &source_file, file.lines)
+            });
+            shared.end_body(index, stash);
+            let mut class = lowered?;
+            attach_source_map(&mut class, smap);
             if let Some((owner, method)) = &class.outer {
                 shared.record_outer(
                     class.name.clone(),
@@ -152,7 +159,18 @@ pub fn compile<'a>(
                 bytes: Vec::new(),
             });
             pending.push((outputs.len() - 1, class));
-            if let Some(mut impls) = class::default_impls(checked, &source_file, &shared)? {
+            let impls_stash = shared.begin_body(index);
+            let impls_result = class::default_impls(checked, &source_file, &shared);
+            let impls_smap = impls_result
+                .as_ref()
+                .ok()
+                .and_then(|opt| opt.as_ref())
+                .and_then(|impls| {
+                    source_map(&shared, index, &impls.name, &source_file, file.lines)
+                });
+            shared.end_body(index, impls_stash);
+            if let Some(mut impls) = impls_result? {
+                attach_source_map(&mut impls, impls_smap);
                 referenced_nested(&mut impls, &nested, &shared.synthetic_entries(), Scan::Rest);
                 outer_classes_first(&mut impls, &nested);
                 sort_inner_classes(&mut impls, &shared);
@@ -209,20 +227,8 @@ pub fn compile<'a>(
             Scan::Initializer,
         );
         referenced_nested(&mut class, &nested, &shared.synthetic_entries(), Scan::Rest);
-        if let Some(text) = source_map(&shared, index, &facade, &source_file, file.lines) {
-            class.source_debug = Some(text.clone());
-            class
-                .invisible_annotations
-                .push(kt_asm::tree::AnnotationNode {
-                    descriptor: "Lkotlin/jvm/internal/SourceDebugExtension;".to_owned(),
-                    values: vec![(
-                        "value".to_owned(),
-                        kt_asm::annotation::AnnotationValue::Array(vec![
-                            kt_asm::annotation::AnnotationValue::String(text),
-                        ]),
-                    )],
-                });
-        }
+        let smap = source_map(&shared, index, &facade, &source_file, file.lines);
+        attach_source_map(&mut class, smap);
         outputs.push(Output {
             path: format!("{facade}.class"),
             bytes: Vec::new(),
@@ -270,6 +276,24 @@ pub fn compile<'a>(
         bytes: kt_metadata::serialize_module(&parts),
     });
     Ok(outputs)
+}
+
+/// Attaches a `SourceDebugExtension` attribute and its matching invisible annotation to a class.
+fn attach_source_map(class: &mut kt_asm::tree::ClassNode, smap: Option<String>) {
+    if let Some(text) = smap {
+        class.source_debug = Some(text.clone());
+        class
+            .invisible_annotations
+            .push(kt_asm::tree::AnnotationNode {
+                descriptor: "Lkotlin/jvm/internal/SourceDebugExtension;".to_owned(),
+                values: vec![(
+                    "value".to_owned(),
+                    kt_asm::annotation::AnnotationValue::Array(vec![
+                        kt_asm::annotation::AnnotationValue::String(text),
+                    ]),
+                )],
+            });
+    }
 }
 
 /// The source map of a file's inlined code, which `SourceDebugExtension` holds: the lines of each
