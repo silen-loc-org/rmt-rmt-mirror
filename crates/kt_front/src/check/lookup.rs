@@ -192,6 +192,10 @@ pub fn member_functions<'a>(
             continue;
         };
         let mapped = is_mapped_java(&class);
+        // Functions declared in the same class are overloads, never overrides of each other; only
+        // record their keys into `signatures` after scanning the class so superclass methods with
+        // the same erased signature are hidden while same-class overloads are kept.
+        let mut class_keys: Vec<(String, usize)> = Vec::new();
         for function in class
             .functions
             .iter()
@@ -201,7 +205,8 @@ pub fn member_functions<'a>(
             let key = signature_key(session, function, &map);
             match signatures.get(&key) {
                 None => {
-                    signatures.insert(key, found.len());
+                    let index = found.len();
+                    class_keys.push((key, index));
                     found.push(Member {
                         symbol: Rc::clone(function),
                         substitution: map.clone(),
@@ -241,6 +246,9 @@ pub fn member_functions<'a>(
                     }
                 }
             }
+        }
+        for (key, index) in class_keys {
+            signatures.entry(key).or_insert(index);
         }
     }
     Ok(found)

@@ -12,7 +12,7 @@ use kt_asm::opcodes as op;
 use kt_asm::symbols::Constant;
 use kt_asm::tree::{AnnotationNode, ClassNode, FieldNode, InnerClassNode, Insn};
 use kt_front::symbols::{FunctionSymbol, Owner, PropertySymbol};
-use kt_front::types::{Type, TypeArg};
+use kt_front::types::{Type, TypeArg, TypeParamId};
 use kt_metadata::METADATA_VERSION;
 
 use crate::code::{self, Code};
@@ -692,6 +692,8 @@ fn reference_value_of<'a>(
             function,
             provided,
             params: &params,
+            result_type: &result_type,
+            type_names: &code.type_names,
             member_descriptor: &member_descriptor,
             line,
             outer: &code.owner,
@@ -844,6 +846,10 @@ struct ReferenceClass<'r, 'a> {
     reifies: bool,
     /// The parameter types of the function type: the receiver, then the parameters.
     params: &'r [Type],
+    /// The return type of the function type.
+    result_type: &'r Type,
+    /// The enclosing class/function's type parameter names in scope, for generic signatures.
+    type_names: &'r [(TypeParamId, String)],
     member_descriptor: &'r str,
     line: u32,
     outer: &'r str,
@@ -967,18 +973,54 @@ fn reference_class<'a>(
     let erased = format!("({}){OBJECT}", OBJECT.repeat(parameters.len()));
 
     let mut arguments = Vec::new();
-    for ty in class.params.iter() {
-        // A generic parameter is written in its generic form (`Ljava/util/List<...>;`), as a supertype.
-        arguments.push(match ty {
-            Type::Class { args, .. } if !args.is_empty() => code::supertype_generic(ty, &[])?,
-            _ => reference_type(ty)?,
-        });
+    let mut invoke_param_sigs = Vec::new();
+    let mut invoke_uses_type_param = false;
+    for (index, ty) in class.params.iter().enumerate() {
+        // A type parameter in scope is written as `T<name>;`, and a generic parameter in its generic form.
+        let arg = if let Some(param_name) = code::scoped_type_parameter(ty, class.type_names) {
+            invoke_uses_type_param = true;
+            format!("T{param_name};")
+        } else {
+            match ty {
+                Type::Class { args, .. } if !args.is_empty() => {
+                    code::supertype_generic(ty, class.type_names, Some(facades))?
+                }
+                _ => reference_type(ty)?,
+            }
+        };
+        if let Some((param_desc, _)) = parameters.get(index) {
+            if code::scoped_type_parameter(ty, class.type_names).is_some() {
+                invoke_param_sigs.push(arg.clone());
+            } else {
+                invoke_param_sigs.push(param_desc.clone());
+            }
+        }
+        arguments.push(arg);
     }
-    arguments.push(match &class.result_signature {
+    let result_arg = match &class.result_signature {
         Some(signature) => signature.clone(),
+        None if code::scoped_type_parameter(class.result_type, class.type_names).is_some() => {
+            invoke_uses_type_param = true;
+            format!(
+                "T{};",
+                code::scoped_type_parameter(class.result_type, class.type_names)
+                    .expect("checked above")
+            )
+        }
+        None if matches!(class.result_type, Type::Class { args, .. } if !args.is_empty()) => {
+            code::supertype_generic(class.result_type, class.type_names, Some(facades))?
+        }
         None if raw_result => reference_type(&class.function.return_type)?,
         None => invoked_return.clone(),
-    });
+    };
+    let invoke_result_sig = if let Some(param_name) =
+        code::scoped_type_parameter(class.result_type, class.type_names)
+    {
+        format!("T{param_name};")
+    } else {
+        invoked_return.clone()
+    };
+    arguments.push(result_arg);
     let signature = format!(
         "L{};L{}<{}>;",
         class.superclass,
@@ -1181,6 +1223,11 @@ fn reference_class<'a>(
             .rfind(')')
             .expect("a descriptor has a closing parenthesis");
         invoke_method.signature = Some(format!("{}{result}", &invoke_descriptor[..=close]));
+    } else if invoke_uses_type_param {
+        invoke_method.signature = Some(format!(
+            "({}){invoke_result_sig}",
+            invoke_param_sigs.concat()
+        ));
     }
 
     // The bridge of the function type's `invoke` is left out when the member already has its erasure.

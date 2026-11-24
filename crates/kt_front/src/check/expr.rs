@@ -3115,19 +3115,34 @@ impl<'s, 'a> Checker<'s, 'a> {
         &self,
         function: &FunctionSymbol<'a>,
         takes_receiver: bool,
+        receiver_type: Option<&Type>,
         expected_receiver: Option<&Type>,
         expected_params: &[Type],
     ) -> Result<bool, String> {
-        let mut declared: Vec<&Type> = Vec::new();
+        let substitution = match receiver_type {
+            Some(ty) if function.receiver.is_none() => self.member_substitution(ty, function)?,
+            _ => HashMap::new(),
+        };
+        let mut declared: Vec<Type> = Vec::new();
         if takes_receiver {
-            declared.extend(function.receiver.iter());
+            declared.extend(
+                function
+                    .receiver
+                    .iter()
+                    .map(|r| substitute(r, &substitution)),
+            );
         }
-        declared.extend(function.params.iter().map(|p| &p.ty));
+        declared.extend(
+            function
+                .params
+                .iter()
+                .map(|p| substitute(&p.ty, &substitution)),
+        );
         let mut expected: Vec<&Type> = expected_receiver.into_iter().collect();
         expected.extend(expected_params.iter());
-        for (declared, expected) in declared.into_iter().zip(expected) {
+        for (declared, expected) in declared.iter().zip(expected) {
             let fits = match declared {
-                Type::Param { id, .. } => {
+                Type::Param { id, .. } if function.type_params.contains(id) => {
                     let mut fits = true;
                     // The bounds are copied out first: a class that the check loads may add type parameters.
                     let bounds = self.session.type_param(*id).bounds.clone();
@@ -3422,6 +3437,7 @@ impl<'s, 'a> Checker<'s, 'a> {
                         && self.reference_fits(
                             &candidate.0,
                             candidate.1,
+                            receiver_type.as_ref(),
                             expected_receiver.as_ref(),
                             params,
                         )?

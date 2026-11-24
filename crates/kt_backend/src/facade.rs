@@ -13,9 +13,9 @@ use kt_front::check::CheckedProperty;
 use kt_front::fir::{Capture, Expr, Statement};
 use kt_front::symbols::{FunctionSymbol, Modality, Origin, Owner, Visibility};
 use kt_metadata::{
-    ABSTRACT_MODALITY, DEFAULT_FLAGS, FUNCTION_FLAG_INLINE, FunctionSignature, METADATA_VERSION,
-    MetaAnnotation, MetaValue, OPEN_MODALITY, OPERATOR_FUNCTION, RETURN_VALUE_STATUS,
-    TypeAliasSignature, ValueParameter, encode_file_facade,
+    ABSTRACT_MODALITY, DEFAULT_FLAGS, FUNCTION_FLAG_INLINE, FunctionSignature, INFIX_FUNCTION,
+    METADATA_VERSION, MetaAnnotation, MetaValue, OPEN_MODALITY, OPERATOR_FUNCTION,
+    RETURN_VALUE_STATUS, TypeAliasSignature, ValueParameter, encode_file_facade,
 };
 use std::rc::Rc;
 
@@ -531,7 +531,7 @@ fn generic_property_signature(
 ) -> Result<Option<String>, String> {
     match ty {
         kt_front::types::Type::Class { args, .. } if !args.is_empty() => {
-            code::supertype_generic(ty, scope).map(Some)
+            code::supertype_generic(ty, scope, None).map(Some)
         }
         _ if code::scoped_type_parameter(ty, scope).is_some() => {
             code::generic_descriptor(ty, scope).map(Some)
@@ -865,18 +865,19 @@ pub fn default_method<'a>(
     for (slot, parameter_descriptor) in &slots {
         code.load(parameter_descriptor, *slot);
     }
+    let method_name = code::method_name(symbol);
     match member {
         Some(_) => code.insn(Insn::Method(
             op::INVOKEVIRTUAL,
             owner.clone(),
-            symbol.name.clone(),
+            method_name.clone(),
             descriptor.clone(),
             false,
         )),
         None => code.insn(Insn::Method(
             op::INVOKESTATIC,
             owner.clone(),
-            symbol.name.clone(),
+            method_name.clone(),
             descriptor.clone(),
             false,
         )),
@@ -900,7 +901,7 @@ pub fn default_method<'a>(
         } else {
             op::ACC_PUBLIC | op::ACC_STATIC | op::ACC_SYNTHETIC
         },
-        name: format!("{}$default", symbol.name),
+        name: format!("{method_name}$default"),
         descriptor: format!("{parameters}I{OBJECT}){return_descriptor}"),
         signature: None,
         exceptions: Vec::new(),
@@ -998,10 +999,11 @@ pub fn interface_default_method<'a>(
     for (slot, parameter_descriptor) in &slots {
         code.load(parameter_descriptor, *slot);
     }
+    let method_name = code::method_name(symbol);
     code.insn(Insn::Method(
         op::INVOKEINTERFACE,
         interface.to_owned(),
-        symbol.name.clone(),
+        method_name.clone(),
         descriptor.clone(),
         true,
     ));
@@ -1013,7 +1015,7 @@ pub fn interface_default_method<'a>(
         .expect("a descriptor has a closing parenthesis")];
     Ok(Some(MethodNode {
         access: op::ACC_PUBLIC | op::ACC_STATIC | op::ACC_SYNTHETIC,
-        name: format!("{}$default", symbol.name),
+        name: format!("{method_name}$default"),
         descriptor: format!(
             "(L{interface};{}I{OBJECT}){return_descriptor}",
             &parameters[1..]
@@ -1107,10 +1109,11 @@ pub fn overload_methods<'a>(
         code.op(op::ACONST_NULL);
         call_descriptor.push_str(parameters);
         call_descriptor.push_str(&format!("I{OBJECT}){return_descriptor}"));
+        let method_name = code::method_name(symbol);
         code.insn(Insn::Method(
             op::INVOKESTATIC,
             class.to_owned(),
-            format!("{}$default", symbol.name),
+            format!("{method_name}$default"),
             call_descriptor,
             false,
         ));
@@ -1126,7 +1129,7 @@ pub fn overload_methods<'a>(
         };
         methods.push(MethodNode {
             access,
-            name: symbol.name.clone(),
+            name: method_name,
             descriptor: format!("({kept_descriptor}){return_descriptor}"),
             signature: None,
             exceptions: Vec::new(),
@@ -1186,10 +1189,11 @@ pub fn default_impls_forwarder<'a>(
     for (descriptor, slot) in &loads {
         code.load(descriptor, *slot);
     }
+    let method_name = code::method_name(symbol);
     code.insn(Insn::Method(
         op::INVOKESTATIC,
         interface.to_owned(),
-        format!("{}$default", symbol.name),
+        format!("{method_name}$default"),
         forwarded.clone(),
         true,
     ));
@@ -1198,7 +1202,7 @@ pub fn default_impls_forwarder<'a>(
     code.mark(end);
     Ok(Some(MethodNode {
         access: op::ACC_PUBLIC | op::ACC_STATIC | op::ACC_SYNTHETIC,
-        name: format!("{}$default", symbol.name),
+        name: format!("{method_name}$default"),
         descriptor: forwarded,
         signature: None,
         exceptions: Vec::new(),
@@ -1356,7 +1360,8 @@ pub(crate) fn type_parameter_signature(
     match bounds.as_slice() {
         [] => Ok(format!("{name}:Ljava/lang/Object;")),
         [bound] => {
-            let interface = matches!(bound, kt_front::types::Type::Class { id, .. } if module.is_interface(&id.internal_name()));
+            let interface = matches!(bound, kt_front::types::Type::Class { id, .. } if module.is_interface(&id.internal_name()))
+                || matches!(bound, kt_front::types::Type::Param { .. });
             let colon = if interface { "::" } else { ":" };
             Ok(format!(
                 "{name}{colon}{}",
@@ -1383,13 +1388,14 @@ fn is_default_any_bound(bound: &kt_front::types::Type) -> bool {
 /// The upper bounds of a type parameter as the metadata writes them, without the default `Any?`.
 pub(crate) fn metadata_bounds(
     bounds: &[kt_front::types::Type],
+    class_scope: &[(kt_front::types::TypeParamId, String)],
     scope: &[(kt_front::types::TypeParamId, String)],
 ) -> Result<Vec<kt_metadata::TypeSignature>, String> {
     bounds
         .iter()
         .filter(|bound| !is_default_any_bound(bound))
         .map(|bound| {
-            let type_parameter = code::type_parameter_reference(&[], scope, bound);
+            let type_parameter = code::type_parameter_reference(class_scope, scope, bound);
             let class_name = match type_parameter {
                 Some(_) => String::new(),
                 None => code::metadata_class(bound)?,
@@ -1397,7 +1403,7 @@ pub(crate) fn metadata_bounds(
             Ok(kt_metadata::TypeSignature {
                 class_name,
                 nullable: code::is_marked_nullable(bound),
-                arguments: code::type_argument_refs(&[], scope, bound)?,
+                arguments: code::type_argument_refs(class_scope, scope, bound)?,
                 type_parameter,
             })
         })
@@ -1701,7 +1707,34 @@ pub fn lower_function<'a>(
         .iter()
         .any(|value| value.vararg_element.is_some());
     let jvm_descriptor = descriptor.clone();
-    let mangled = (code::method_name(symbol) != symbol.name).then(|| code::method_name(symbol));
+    let jvm_method_name = code::method_name(symbol);
+    let explicit_jvm_name = symbol.jvm_name.clone();
+    let value_mangled = explicit_jvm_name.is_none() && jvm_method_name != symbol.name;
+    let mangled = (jvm_method_name != symbol.name).then_some(jvm_method_name.clone());
+    let mut invisible_annotations = Vec::new();
+    if let Some(ref jvm_name) = explicit_jvm_name {
+        invisible_annotations.push(AnnotationNode {
+            descriptor: "Lkotlin/jvm/JvmName;".to_owned(),
+            values: vec![(
+                "name".to_owned(),
+                kt_asm::annotation::AnnotationValue::String(jvm_name.clone()),
+            )],
+        });
+    }
+    invisible_annotations.extend(return_annotations);
+    let mut meta_annotations = Vec::new();
+    if symbol.flags.jvm_static && instance.is_some() {
+        meta_annotations.push(MetaAnnotation::new("kotlin/jvm/JvmStatic"));
+    }
+    if let Some(ref jvm_name) = explicit_jvm_name {
+        meta_annotations.push(MetaAnnotation {
+            class: "kotlin/jvm/JvmName".to_owned(),
+            arguments: vec![("name".to_owned(), MetaValue::String(jvm_name.clone()))],
+        });
+    }
+    if let Some(deprecation) = &deprecation {
+        meta_annotations.push(deprecation.meta.clone());
+    }
     let any_override = if symbol.flags.is_override {
         any_member_flags(&symbol.name, &descriptor)
     } else {
@@ -1736,10 +1769,7 @@ pub fn lower_function<'a>(
             } else {
                 op::ACC_PUBLIC | op::ACC_STATIC | op::ACC_FINAL
             },
-        name: fields
-            .local_name
-            .clone()
-            .unwrap_or_else(|| code::method_name(symbol)),
+        name: fields.local_name.clone().unwrap_or(jvm_method_name),
         descriptor,
         signature: generic_signature(symbol, &names, &scope, facades)?,
         exceptions: Vec::new(),
@@ -1750,7 +1780,7 @@ pub fn lower_function<'a>(
         } else {
             Vec::new()
         },
-        invisible_annotations: return_annotations,
+        invisible_annotations,
         visible_parameter_annotations: Vec::new(),
         invisible_parameter_annotations: if !private
             && parameter_annotations.iter().any(|a| !a.is_empty())
@@ -1768,13 +1798,7 @@ pub fn lower_function<'a>(
     let signature = FunctionSignature {
         type_parameter_offset: fields.type_params.len() as u32
             + instance.map_or(0, code::enclosing_type_parameter_count),
-        annotations: if symbol.flags.jvm_static && instance.is_some() {
-            vec![MetaAnnotation::new("kotlin/jvm/JvmStatic")]
-        } else if let Some(deprecation) = &deprecation {
-            vec![deprecation.meta.clone()]
-        } else {
-            Vec::new()
-        },
+        annotations: meta_annotations,
         declared: symbol.declaration.map_or(0, |declaration| declaration.line),
         receiver: symbol
             .receiver
@@ -1801,7 +1825,11 @@ pub fn lower_function<'a>(
                 Ok(kt_metadata::TypeParameterSignature {
                     name: name.clone(),
                     reified: facades.is_reified(*id),
-                    upper_bounds: metadata_bounds(&facades.type_param_bounds(*id), &scope)?,
+                    upper_bounds: metadata_bounds(
+                        &facades.type_param_bounds(*id),
+                        &fields.type_params,
+                        &scope,
+                    )?,
                 })
             })
             .collect::<Result<_, String>>()?,
@@ -1862,7 +1890,7 @@ pub fn lower_function<'a>(
             .transpose()?,
         jvm_descriptor: (has_vararg
             || erases_type_parameter(symbol, &scope)
-            || mangled.is_some()
+            || value_mangled
             || crate::mangle::is_value(&symbol.return_type)
             || boxed_result
             || nullable_primitive(&symbol.return_type)
@@ -1892,6 +1920,11 @@ pub fn lower_function<'a>(
             + any_override
             // An override of a function type's `invoke` is an operator with a used result; a declared
             // operator is an operator.
+            + if symbol.flags.infix {
+                INFIX_FUNCTION
+            } else {
+                0
+            }
             + if fields.boxed_return {
                 OPERATOR_FUNCTION + RETURN_VALUE_STATUS
             } else if symbol.flags.operator {

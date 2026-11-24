@@ -550,7 +550,11 @@ pub fn lambda<'a>(
     let nested = std::mem::take(&mut body.lambdas);
     code.lambdas.extend(nested);
     code.lambdas.push(MethodNode {
-        access: op::ACC_PRIVATE | op::ACC_STATIC | op::ACC_FINAL,
+        access: if facades.is_interface(&code.owner) {
+            op::ACC_PRIVATE | op::ACC_STATIC
+        } else {
+            op::ACC_PRIVATE | op::ACC_STATIC | op::ACC_FINAL
+        },
         name: name.clone(),
         descriptor: method_descriptor.clone(),
         signature: None,
@@ -605,7 +609,7 @@ pub fn lambda<'a>(
         owner: code.owner.clone(),
         name,
         descriptor: method_descriptor,
-        is_interface: false,
+        is_interface: facades.is_interface(&code.owner),
     };
     let bootstrap = Handle {
         tag: op::H_INVOKESTATIC,

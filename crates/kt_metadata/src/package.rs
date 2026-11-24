@@ -207,6 +207,8 @@ pub const DATA_CLASS: i32 = 1 << 10;
 pub const VALUE_CLASS: i32 = 1 << 13;
 /// The bit of a function that is an operator.
 pub const OPERATOR_FUNCTION: i32 = 1 << 8;
+/// The bit of a function that is `infix` (`Flags.IS_INFIX`, bit 9).
+pub const INFIX_FUNCTION: i32 = 1 << 9;
 /// The member kind of a function that the compiler generates: 3 in bits 6 and 7.
 pub const SYNTHESIZED_MEMBER: i32 = 3 << 6;
 /// A bit that kotlinc sets on the generated members of a data class and on the functions of the
@@ -737,12 +739,14 @@ fn facade_function_message(strings: &mut StringTable, function: &FunctionSignatu
     if function.version_requirement {
         message.int32(FIELD_FUNCTION_VERSION_REQUIREMENT, 0);
     }
-    if let Some(index) = jvm_signature {
+    if jvm_name.is_some() || jvm_signature.is_some() {
         let mut signature = Message::new();
         if let Some(name) = jvm_name {
             signature.int32(FIELD_JVM_METHOD_SIGNATURE_NAME, name);
         }
-        signature.int32(FIELD_JVM_METHOD_SIGNATURE_DESC, index);
+        if let Some(index) = jvm_signature {
+            signature.int32(FIELD_JVM_METHOD_SIGNATURE_DESC, index);
+        }
         message.message(FIELD_FUNCTION_JVM_SIGNATURE, signature);
     }
     for annotation in &function.annotations {

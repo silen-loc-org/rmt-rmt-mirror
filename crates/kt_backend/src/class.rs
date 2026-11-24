@@ -2990,10 +2990,10 @@ fn default_impls_id(interface: &kt_front::names::ClassId) -> kt_front::names::Cl
 
 /// `$DefaultImpls` of an interface with default methods: a final class whose static methods run the
 /// default methods through the interface's bridges. Its metadata is synthetic.
-pub fn default_impls(
-    checked: &CheckedClass<'_>,
+pub fn default_impls<'a>(
+    checked: &CheckedClass<'a>,
     source_file: &str,
-    facades: &Module<'_>,
+    facades: &Module<'a>,
 ) -> Result<Option<ClassNode>, String> {
     let symbol = &checked.symbol;
     if symbol.kind != ClassKind::Interface {
@@ -3012,6 +3012,24 @@ pub fn default_impls(
     if defaults.is_empty() && !with_defaults && inherited.is_empty() {
         return Ok(None);
     }
+    let class_scope = class_type_scope(symbol)?;
+    let receiver_type = Type::Class {
+        id: symbol.id.clone(),
+        args: class_scope
+            .iter()
+            .map(|(id, _)| {
+                kt_front::types::TypeArg::Type(
+                    Variance::Invariant,
+                    Type::Param {
+                        id: *id,
+                        nullable: false,
+                    },
+                )
+            })
+            .collect(),
+        nullable: false,
+        extension: false,
+    };
     let interface = symbol.id.internal_name();
     let mut methods = Vec::new();
     for function in functions {
@@ -3023,6 +3041,9 @@ pub fn default_impls(
         }
         let descriptor = code::function_descriptor(&function.symbol)?;
         let parameters = code::parameter_list(&function.symbol)?;
+        let signature =
+            default_impls_signature(&function.symbol, &receiver_type, &class_scope, facades)?;
+        let return_nullability = crate::facade::nullability(&function.symbol.return_type);
         // A getter has no declaration of its own: its property's line is the method's.
         let line = function
             .symbol
@@ -3036,13 +3057,19 @@ pub fn default_impls(
                     .map(|property| property.declaration.map_or(checked.line, |d| d.line))
             })
             .unwrap_or(checked.line);
-        methods.push(default_impls_method(
+        let mut method = default_impls_method(
             &interface,
-            &function.symbol.name,
+            &code::method_name(&function.symbol),
             &descriptor,
             &parameters,
             Some(line),
-        ));
+        );
+        method.signature = signature;
+        method.invisible_annotations = return_nullability
+            .map(crate::facade::annotation)
+            .into_iter()
+            .collect();
+        methods.push(method);
         if let Some(method) = crate::facade::default_impls_forwarder(&interface, function)? {
             methods.push(method);
         }
@@ -3072,6 +3099,72 @@ pub fn default_impls(
         fields: Vec::new(),
         methods,
     }))
+}
+
+/// The generic `Signature` of a static method in `Iface$DefaultImpls`: the interface's type
+/// parameters and the method's own type parameters, the interface receiver, the method's
+/// parameters, and its return type.
+fn default_impls_signature<'a>(
+    symbol: &FunctionSymbol<'a>,
+    receiver_type: &Type,
+    class_scope: &[(kt_front::types::TypeParamId, String)],
+    module: &Module<'a>,
+) -> Result<Option<String>, String> {
+    let mut scope = class_scope.to_vec();
+    if let Some(declaration) = symbol.declaration {
+        for (id, param) in symbol.type_params.iter().zip(&declaration.type_parameters) {
+            scope.push((*id, param.name.clone()));
+        }
+    }
+    let generic = |ty: &Type| {
+        code::has_type_arguments(ty) || code::scoped_type_parameter(ty, &scope).is_some()
+    };
+    let generic_parameter = |value: &kt_front::symbols::ValueParam| {
+        value.vararg_element.is_none() && generic(&value.ty)
+    };
+    if scope.is_empty()
+        && !symbol.params.iter().any(generic_parameter)
+        && !symbol.receiver.as_ref().is_some_and(generic)
+        && !generic(&symbol.return_type)
+    {
+        return Ok(None);
+    }
+    let mut text = String::new();
+    if !scope.is_empty() {
+        text.push('<');
+        for (id, name) in &scope {
+            text.push_str(&crate::facade::type_parameter_signature(
+                name,
+                &module.type_param_bounds(*id),
+                &scope,
+                module,
+            )?);
+        }
+        text.push('>');
+    }
+    text.push('(');
+    text.push_str(&code::parameter_generic_descriptor(
+        receiver_type,
+        &scope,
+        module,
+    )?);
+    if let Some(receiver) = &symbol.receiver {
+        text.push_str(&code::parameter_generic_descriptor(
+            receiver, &scope, module,
+        )?);
+    }
+    for value in &symbol.params {
+        if value.vararg_element.is_some() {
+            text.push_str(&code::parameter_descriptor(value)?);
+        } else {
+            text.push_str(&code::parameter_generic_descriptor(
+                &value.ty, &scope, module,
+            )?);
+        }
+    }
+    text.push(')');
+    text.push_str(&code::generic_descriptor(&symbol.return_type, &scope)?);
+    Ok(Some(text))
 }
 
 /// The default methods that an interface inherits from its module superinterfaces and does not
@@ -3418,7 +3511,8 @@ fn metadata_type_parameters(
                 Variance::Out => 1,
                 Variance::Invariant => 2,
             };
-            let bounds = crate::facade::metadata_bounds(&facades.type_param_bounds(*id), scope)?;
+            let bounds =
+                crate::facade::metadata_bounds(&facades.type_param_bounds(*id), &[], scope)?;
             Ok((name.clone(), variance, bounds))
         })
         .collect()
@@ -3489,11 +3583,11 @@ fn supertype_signature(
         return Ok(None);
     }
     let mut text = match generic_superclass {
-        Some(ty) => code::supertype_generic(ty, scope)?,
+        Some(ty) => code::supertype_generic(ty, scope, Some(facades))?,
         None => format!("L{superclass};"),
     };
     for ty in interfaces {
-        text.push_str(&code::supertype_generic(ty, scope)?);
+        text.push_str(&code::supertype_generic(ty, scope, Some(facades))?);
     }
     Ok(Some(text))
 }

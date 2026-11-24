@@ -271,15 +271,17 @@ fn function_message(strings: &mut StringTable, function: &FunctionSignature) -> 
     if flags != DEFAULT_FLAGS {
         message.int32(FIELD_FUNCTION_FLAGS, flags);
     }
-    if let Some(descriptor) = &function.jvm_descriptor {
+    if function.jvm_name.is_some() || function.jvm_descriptor.is_some() {
         let mut signature = Message::new();
         if let Some(name) = &function.jvm_name {
             signature.int32(FIELD_METHOD_SIGNATURE_NAME, strings.string_index(name));
         }
-        signature.int32(
-            FIELD_METHOD_SIGNATURE_DESC,
-            strings.string_index(descriptor),
-        );
+        if let Some(descriptor) = &function.jvm_descriptor {
+            signature.int32(
+                FIELD_METHOD_SIGNATURE_DESC,
+                strings.string_index(descriptor),
+            );
+        }
         message.message(FIELD_FUNCTION_JVM_SIGNATURE, signature);
     }
     if let Some(receiver) = &function.receiver {

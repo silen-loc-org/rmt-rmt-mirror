@@ -6812,16 +6812,21 @@ pub fn generic_type_signature(
     generic_text(ty, None, scope)
 }
 
-/// A supertype in a `Signature` attribute: its generic form with invariant type arguments, which
-/// are boxed, and no contravariance (a function type's inputs are not `-` as in a parameter).
-pub fn supertype_generic(ty: &Type, scope: &[(TypeParamId, String)]) -> Result<String, String> {
+/// A supertype in a `Signature` attribute: its generic form with invariant type arguments at top
+/// level (and declaration-site wildcards on nested type arguments when `module` is given), which
+/// are boxed, and no contravariance at top level.
+pub fn supertype_generic(
+    ty: &Type,
+    scope: &[(TypeParamId, String)],
+    module: Option<&Module<'_>>,
+) -> Result<String, String> {
     match ty {
         Type::Class { id, args, .. } if !args.is_empty() => {
             let mut text = format!("L{}<", jvm_name(&id.internal_name()));
             for argument in args {
                 match argument {
                     TypeArg::Type(Variance::Invariant, argument) => {
-                        text.push_str(&generic_argument(argument, None, scope)?)
+                        text.push_str(&generic_argument(argument, module, scope)?)
                     }
                     other => return Err(format!("type argument {other:?} is not lowered yet")),
                 }

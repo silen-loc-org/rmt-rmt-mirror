@@ -1843,7 +1843,7 @@ impl<'a> Session<'a> {
                 is_override: modifiers.has("override"),
                 body_class: None,
             },
-            jvm_name: None,
+            jvm_name: annotation_string_arg(modifiers, "JvmName"),
             jvm_descriptor: None,
             origin,
             declaration: Some(function),
@@ -2122,6 +2122,29 @@ fn has_annotation(modifiers: &Modifiers, name: &str) -> bool {
         matches!(&annotation.ty, kt_parse::ast::TypeRef::Named { parts, .. }
             if parts.last().is_some_and(|part| part.name == name))
     })
+}
+
+/// The string-literal first argument of an annotation with this simple name, such as `@JvmName("x")`.
+fn annotation_string_arg(modifiers: &Modifiers, name: &str) -> Option<String> {
+    let annotation = modifiers.annotations.iter().find(|annotation| {
+        annotation.target.is_none()
+            && matches!(&annotation.ty, kt_parse::ast::TypeRef::Named { parts, .. }
+                if parts.last().is_some_and(|part| part.name == name))
+    })?;
+    let first = annotation.arguments.first()?;
+    match &first.value {
+        kt_parse::ast::Expr::String { parts, .. } => {
+            let mut text = String::new();
+            for part in parts {
+                match part {
+                    kt_parse::ast::StringPart::Text(chunk) => text.push_str(chunk),
+                    _ => return None,
+                }
+            }
+            Some(text)
+        }
+        _ => None,
+    }
 }
 
 fn visibility_of_modifiers(modifiers: &Modifiers, default: Visibility) -> Visibility {
