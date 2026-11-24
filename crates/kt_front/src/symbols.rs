@@ -177,6 +177,7 @@ pub struct PropertySymbol<'a> {
     pub ty: Type,
     pub is_var: bool,
     pub is_const: bool,
+    pub is_jvm_field: bool,
     pub is_lateinit: bool,
     pub visibility: Visibility,
     pub modality: Modality,

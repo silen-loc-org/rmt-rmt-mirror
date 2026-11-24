@@ -12,6 +12,7 @@ const FIELD_PACKAGE_FUNCTION: u32 = 3;
 const FIELD_PACKAGE_PROPERTY: u32 = 4;
 const FIELD_PROPERTY_NAME: u32 = 2;
 const FIELD_PROPERTY_RETURN_TYPE: u32 = 3;
+const FIELD_PROPERTY_RECEIVER_TYPE: u32 = 5;
 const FIELD_PROPERTY_FLAGS: u32 = 11;
 const FIELD_PROPERTY_GETTER_FLAGS: u32 = 7;
 const FIELD_PROPERTY_JVM_SIGNATURE: u32 = 100;
@@ -607,6 +608,7 @@ pub(crate) fn value_type_message(strings: &mut StringTable, parameter: &ValuePar
 pub struct PackagePropertySignature {
     pub name: String,
     pub ty: ValueParameter,
+    pub receiver: Option<ValueParameter>,
     pub private: bool,
     /// Whether the property is a `val` with a literal initializer (`hasConstant`).
     pub constant: bool,
@@ -726,6 +728,12 @@ fn facade_property_message(
         FIELD_PROPERTY_RETURN_TYPE,
         value_type_message(strings, &property.ty),
     );
+    if let Some(receiver) = &property.receiver {
+        message.message(
+            FIELD_PROPERTY_RECEIVER_TYPE,
+            value_type_message(strings, receiver),
+        );
+    }
     let flags = (if property.private {
         PRIVATE_PROPERTY_FLAGS
     } else {

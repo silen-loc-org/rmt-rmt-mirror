@@ -111,6 +111,7 @@ pub fn class<'a>(
     let abstract_class = symbol.modality == Modality::Abstract || sealed;
     let object = symbol.kind == ClassKind::Object;
     let private_constructor = object
+        || sealed
         || symbol
             .constructors
             .first()
@@ -244,11 +245,13 @@ pub fn class<'a>(
         let delegate_field = delegate
             .map(|delegate| delegate_descriptor(&property.name, delegate))
             .transpose()?;
-        let has_field = delegate.is_some()
-            || property.constructor_parameter.is_some()
-            || checked.property_initializers.iter().any(|initialized| {
-                initialized.symbol.name == property.name && initialized.initializer.is_some()
-            });
+        let is_abstract = property.modality == Modality::Abstract;
+        let has_field = !is_abstract
+            && (delegate.is_some()
+                || property.constructor_parameter.is_some()
+                || checked.property_initializers.iter().any(|initialized| {
+                    initialized.symbol.name == property.name && initialized.initializer.is_some()
+                }));
         let is_const = code::is_const_property(property);
         let const_value = is_const
             .then(|| facades.const_value(&name, &property.name))
@@ -331,7 +334,9 @@ pub fn class<'a>(
             }),
             // A `var` sets the `IS_VAR` flag. A `val` with a literal initializer sets `HAS_CONSTANT`,
             // which the default flags (`518`) carry too. A `const val` sets `IS_CONST | HAS_CONSTANT`.
-            flags: if is_const {
+            flags: if is_abstract {
+                518 + ABSTRACT_BITS
+            } else if is_const {
                 (visibility_bits(property.visibility) << 1) | 512 | (1 << 11) | HAS_CONSTANT_BIT
             } else {
                 (if delegate.is_some() {
@@ -360,6 +365,8 @@ pub fn class<'a>(
             nullable: code::is_marked_nullable(&property.ty),
             alias: code::type_alias_ref(&class_scope, &class_scope, &property.ty)?,
             extension: property.ty.is_extension_function(),
+            backing_field_annotations: Vec::new(),
+            jvm_flags: 0,
             getter_name: if private || is_const {
                 String::new()
             } else {
@@ -449,7 +456,23 @@ pub fn class<'a>(
             .iter()
             .find(|initialized| initialized.symbol.name == property.name)
             .and_then(|initialized| initialized.getter.as_ref());
-        let mut method = if delegate_of(checked, &property.name).is_some() {
+        let mut method = if property.modality == Modality::Abstract {
+            MethodNode {
+                access: op::ACC_PUBLIC | op::ACC_ABSTRACT,
+                name: getter.clone(),
+                descriptor: format!("(){descriptor}"),
+                signature: None,
+                exceptions: Vec::new(),
+                visible_annotations: Vec::new(),
+                invisible_annotations: nullability(&property.ty)
+                    .map(annotation)
+                    .into_iter()
+                    .collect(),
+                visible_parameter_annotations: Vec::new(),
+                invisible_parameter_annotations: Vec::new(),
+                code: None,
+            }
+        } else if delegate_of(checked, &property.name).is_some() {
             delegated_getter(&name, line, property, getter, descriptor)?
         } else {
             getter_method(&name, line, property, getter, descriptor, body, facades)?
@@ -569,7 +592,11 @@ pub fn class<'a>(
         )?);
     }
     if sealed {
-        methods.push(sealed_marker_constructor(&name));
+        methods.push(sealed_marker_constructor(
+            &name,
+            &parameters,
+            &constructor_descriptor,
+        )?);
     }
     // The generic `invoke` bridge follows the members of a data object, as kotlinc orders them.
     methods.extend(invoke_bridge);
@@ -658,6 +685,13 @@ pub fn class<'a>(
             let own = checked.functions.iter().any(|function| {
                 function.symbol.name == method
                     && code::function_descriptor(&function.symbol).ok().as_deref()
+                        == Some(descriptor.as_str())
+            }) || symbol.properties.iter().any(|property| {
+                code::getter_name(&property.name) == method
+                    && code::descriptor(&property.ty)
+                        .ok()
+                        .map(|d| format!("(){d}"))
+                        .as_deref()
                         == Some(descriptor.as_str())
             });
             if !own
@@ -1559,7 +1593,7 @@ fn has_constant_initializer(checked: &CheckedClass<'_>, name: &str) -> bool {
 /// The getters of an interface's properties, as functions of the interface: an abstract getter for a
 /// property without a getter expression, and a default one whose body is the getter expression. They
 /// are lowered with the interface's functions, but their metadata is the property's.
-fn interface_getters<'a>(checked: &CheckedClass<'a>) -> Vec<CheckedFunction<'a>> {
+pub(crate) fn interface_getters<'a>(checked: &CheckedClass<'a>) -> Vec<CheckedFunction<'a>> {
     checked
         .symbol
         .properties
@@ -1656,8 +1690,8 @@ fn interface_class<'a>(
             visible_annotations: Vec::new(),
             invisible_annotations: vec![annotation("Lorg/jetbrains/annotations/NotNull;")],
         });
-        // Non-private `const val`s of an interface's companion are also `public static final`
-        // `ConstantValue` fields on the interface itself.
+        // Non-private `const val`s and `@JvmField` properties of an interface's companion are
+        // `public static final` fields on the interface itself.
         if let Some(companion) = companion {
             let companion_name = companion.symbol.id.internal_name();
             for property in &companion.symbol.properties {
@@ -1677,6 +1711,19 @@ fn interface_class<'a>(
                             .map(annotation)
                             .into_iter()
                             .collect(),
+                    });
+                } else if code::is_jvm_field(property) {
+                    let descriptor = code::descriptor(&property.ty)?;
+                    let mut invisible = vec![annotation("Lkotlin/jvm/JvmField;")];
+                    invisible.extend(nullability(&property.ty).map(annotation));
+                    fields.push(FieldNode {
+                        access: op::ACC_PUBLIC | op::ACC_STATIC | op::ACC_FINAL,
+                        name: property.name.clone(),
+                        descriptor,
+                        signature: generic_property_signature(&property.ty, &[])?,
+                        constant: None::<Constant>,
+                        visible_annotations: Vec::new(),
+                        invisible_annotations: invisible,
                     });
                 }
             }
@@ -1717,6 +1764,9 @@ fn interface_class<'a>(
         signatures.push(signature);
     }
     methods.extend(lambdas);
+    if let Some(companion_checked) = companion {
+        methods.extend(jvm_static_bridges(checked, companion_checked)?);
+    }
     // Each default method is called through the interface by a bridge, which `$DefaultImpls` calls.
     for function in getters
         .iter()
@@ -1744,12 +1794,16 @@ fn interface_class<'a>(
             inherited_line(checked),
         ));
     }
-    if let (Some(companion), Some(field)) = (&symbol.companion, companion_simple_name(symbol)) {
-        methods.push(interface_companion_initializer(
+    if let (Some(companion_id), Some(field)) = (&symbol.companion, companion_simple_name(symbol)) {
+        let (clinit, clinit_lambdas) = interface_companion_initializer(
             &name,
-            &companion.internal_name(),
+            &companion_id.internal_name(),
             &field,
-        ));
+            companion,
+            facades,
+        )?;
+        methods.extend(clinit_lambdas);
+        methods.push(clinit);
     }
     let impls = default_impls_id(&symbol.id);
     let mut property_signatures = Vec::new();
@@ -1789,6 +1843,8 @@ fn interface_class<'a>(
             nullable: code::is_marked_nullable(&property.ty),
             alias: code::type_alias_ref(&class_scope, &class_scope, &property.ty)?,
             extension: property.ty.is_extension_function(),
+            backing_field_annotations: Vec::new(),
+            jvm_flags: 0,
             getter_name: code::getter_name(&property.name),
             getter_descriptor: format!("(){descriptor}"),
             setter_name: String::new(),
@@ -1892,32 +1948,50 @@ fn interface_class<'a>(
 }
 
 /// The synthetic constructor of a sealed class that its subclasses call:
-/// `Shape(DefaultConstructorMarker $constructor_marker) { this(); }`.
-fn sealed_marker_constructor(class: &str) -> MethodNode {
+/// `Shape(params..., DefaultConstructorMarker $constructor_marker) { this(params...); }`.
+fn sealed_marker_constructor(
+    class: &str,
+    parameters: &[&kt_front::symbols::ValueParam],
+    descriptor: &str,
+) -> Result<MethodNode, String> {
     let mut code = Code::default();
     let start = code.new_label();
     code.mark(start);
     code.this_local(class, start);
+    let mut slots = Vec::new();
+    for parameter in parameters {
+        let param_desc = code::descriptor(&parameter.ty)?;
+        let slot = code.anonymous_parameter(&parameter.name, &param_desc, start);
+        slots.push((slot, param_desc));
+    }
     code.anonymous_parameter(
         "$constructor_marker",
         "Lkotlin/jvm/internal/DefaultConstructorMarker;",
         start,
     );
     code.insn(Insn::Var(op::ALOAD, 0));
+    for (slot, param_desc) in &slots {
+        code.load(param_desc, *slot);
+    }
     code.insn(Insn::Method(
         op::INVOKESPECIAL,
         class.to_owned(),
         "<init>".to_owned(),
-        "()V".to_owned(),
+        descriptor.to_owned(),
         false,
     ));
     code.op(op::RETURN);
     let end = code.new_label();
     code.mark(end);
-    MethodNode {
+    let close = descriptor.rfind(')').unwrap_or(0);
+    let marker_descriptor = format!(
+        "{}Lkotlin/jvm/internal/DefaultConstructorMarker;)V",
+        &descriptor[..close]
+    );
+    Ok(MethodNode {
         access: op::ACC_PUBLIC | op::ACC_SYNTHETIC,
         name: "<init>".to_owned(),
-        descriptor: "(Lkotlin/jvm/internal/DefaultConstructorMarker;)V".to_owned(),
+        descriptor: marker_descriptor,
         signature: None,
         exceptions: Vec::new(),
         visible_annotations: Vec::new(),
@@ -1925,7 +1999,7 @@ fn sealed_marker_constructor(class: &str) -> MethodNode {
         visible_parameter_annotations: Vec::new(),
         invisible_parameter_annotations: Vec::new(),
         code: Some(code.finish(end)),
-    }
+    })
 }
 
 /// An `enum class` with entries and no constructor parameters, properties or member functions.
@@ -2590,22 +2664,31 @@ fn jvm_static_bridges<'a>(
             false,
         ));
         if let Some(declaration) = symbol.declaration {
-            code.line(declaration.line);
+            code.line(declaration.end_line);
         }
         code.return_value(&return_descriptor);
         let end = code.new_label();
         code.mark(end);
+        let is_interface = outer.symbol.kind == ClassKind::Interface;
+        let mut invisible = Vec::new();
+        if let Some(jvm_name) = &symbol.jvm_name {
+            invisible.push(kt_asm::tree::AnnotationNode {
+                descriptor: "Lkotlin/jvm/JvmName;".to_owned(),
+                values: vec![(
+                    "name".to_owned(),
+                    kt_asm::annotation::AnnotationValue::String(jvm_name.clone()),
+                )],
+            });
+        }
+        invisible.extend(nullability(&symbol.return_type).map(annotation));
         bridges.push(MethodNode {
-            access: op::ACC_PUBLIC | op::ACC_STATIC | op::ACC_FINAL,
+            access: op::ACC_PUBLIC | op::ACC_STATIC | if is_interface { 0 } else { op::ACC_FINAL },
             name: code::method_name(symbol),
             descriptor,
             signature: None,
             exceptions: Vec::new(),
             visible_annotations: vec![annotation("Lkotlin/jvm/JvmStatic;")],
-            invisible_annotations: nullability(&symbol.return_type)
-                .map(annotation)
-                .into_iter()
-                .collect(),
+            invisible_annotations: invisible,
             visible_parameter_annotations: Vec::new(),
             invisible_parameter_annotations: parameter_annotations,
             code: Some(code.finish(end)),
@@ -2752,12 +2835,18 @@ fn companion_statics<'a>(
             ));
         };
         let descriptor = code::descriptor(&property.ty)?;
-        let invisible = nullability(&property.ty)
-            .map(annotation)
-            .into_iter()
-            .collect::<Vec<_>>();
+        let jvm_field = code::is_jvm_field(property);
+        let mut invisible = Vec::new();
+        if jvm_field {
+            invisible.push(annotation("Lkotlin/jvm/JvmField;"));
+        }
+        invisible.extend(nullability(&property.ty).map(annotation));
         statics.push(FieldNode {
-            access: op::ACC_PRIVATE | op::ACC_STATIC | op::ACC_FINAL,
+            access: if jvm_field {
+                op::ACC_PUBLIC | op::ACC_STATIC | if property.is_var { 0 } else { op::ACC_FINAL }
+            } else {
+                op::ACC_PRIVATE | op::ACC_STATIC | op::ACC_FINAL
+            },
             name: property.name.clone(),
             descriptor: descriptor.clone(),
             signature: generic_property_signature(&property.ty, &[])?,
@@ -2765,7 +2854,9 @@ fn companion_statics<'a>(
             visible_annotations: Vec::new(),
             invisible_annotations: invisible.clone(),
         });
-        if property.visibility != Visibility::Private || !companion.functions.is_empty() {
+        if !jvm_field
+            && (property.visibility != Visibility::Private || !companion.functions.is_empty())
+        {
             let mut accessor = Code::default();
             let accessor_start = accessor.new_label();
             accessor.mark(accessor_start);
@@ -2882,8 +2973,16 @@ pub fn nested_entry(symbol: &kt_front::symbols::ClassSymbol) -> InnerClassNode {
 /// `static { Outer.Companion = new Outer.Companion(null); }`, the static initializer of the outer
 /// class, which calls the companion's synthetic constructor with a `null` marker. No line numbers.
 /// The `<clinit>` of an interface: its `Companion` field is the companion's singleton.
-fn interface_companion_initializer(outer: &str, companion: &str, field: &str) -> MethodNode {
+fn interface_companion_initializer<'a>(
+    outer: &str,
+    companion: &str,
+    field: &str,
+    companion_checked: Option<&CheckedClass<'a>>,
+    facades: &Module<'a>,
+) -> Result<(MethodNode, Vec<MethodNode>), String> {
     let mut code = Code::default();
+    code.owner = outer.to_owned();
+    code.function_descriptor = "()V".to_owned();
     let start = code.new_label();
     code.mark(start);
     code.insn(Insn::Field(
@@ -2898,25 +2997,39 @@ fn interface_companion_initializer(outer: &str, companion: &str, field: &str) ->
         field.to_owned(),
         format!("L{companion};"),
     ));
+    if let Some(companion_checked) = companion_checked {
+        if let Origin::Source { file } = companion_checked.symbol.origin {
+            code.file = file;
+        }
+        for prop in &companion_checked.property_initializers {
+            if code::is_jvm_field(&prop.symbol) {
+                initialize_properties(&mut code, outer, facades, std::slice::from_ref(prop), true)?;
+            }
+        }
+    }
     code.op(op::RETURN);
     let end = code.new_label();
     code.mark(end);
-    MethodNode {
-        access: op::ACC_STATIC,
-        name: "<clinit>".to_owned(),
-        descriptor: "()V".to_owned(),
-        signature: None,
-        exceptions: Vec::new(),
-        visible_annotations: Vec::new(),
-        invisible_annotations: Vec::new(),
-        visible_parameter_annotations: Vec::new(),
-        invisible_parameter_annotations: Vec::new(),
-        code: Some(code.finish(end)),
-    }
+    let lambdas = std::mem::take(&mut code.lambdas);
+    Ok((
+        MethodNode {
+            access: op::ACC_STATIC,
+            name: "<clinit>".to_owned(),
+            descriptor: "()V".to_owned(),
+            signature: None,
+            exceptions: Vec::new(),
+            visible_annotations: Vec::new(),
+            invisible_annotations: Vec::new(),
+            visible_parameter_annotations: Vec::new(),
+            invisible_parameter_annotations: Vec::new(),
+            code: Some(code.finish(end)),
+        },
+        lambdas,
+    ))
 }
 
 /// The `<clinit>` of the companion of an interface: it creates the singleton `$$INSTANCE`, and
-/// initializes any non-const backing fields owned by the companion.
+/// initializes any non-const, non-`@JvmField` backing fields owned by the companion.
 fn companion_singleton_initializer<'a>(
     companion: &str,
     checked: &CheckedClass<'a>,
@@ -2945,13 +3058,17 @@ fn companion_singleton_initializer<'a>(
         "$$INSTANCE".to_owned(),
         format!("L{companion};"),
     ));
-    initialize_properties(
-        &mut code,
-        companion,
-        facades,
-        &checked.property_initializers,
-        true,
-    )?;
+    for prop in &checked.property_initializers {
+        if !code::is_jvm_field(&prop.symbol) {
+            initialize_properties(
+                &mut code,
+                companion,
+                facades,
+                std::slice::from_ref(prop),
+                true,
+            )?;
+        }
+    }
     code.op(op::RETURN);
     let end = code.new_label();
     code.mark(end);
@@ -3084,23 +3201,9 @@ fn companion_class<'a>(
         )?
         .0,
     ];
-    let mut signatures = Vec::new();
-    let mut lambdas = Vec::new();
-    for function in &checked.functions {
-        let (method, produced, signature) =
-            lower_function(function, facades, Some(&name), &Fields::default())?;
-        methods.push(method);
-        lambdas.extend(produced);
-        methods.extend(crate::facade::default_method(
-            function,
-            facades,
-            Some(&name),
-        )?);
-        signatures.push(signature);
-    }
-    methods.extend(lambdas);
     let mut const_fields = Vec::new();
     let mut property_signatures = Vec::new();
+    let mut member_methods: Vec<(u32, Vec<MethodNode>)> = Vec::new();
     for property in &symbol.properties {
         if code::is_const_property(property) {
             let line = property
@@ -3141,6 +3244,8 @@ fn companion_class<'a>(
                 nullable: false,
                 alias: code::type_alias_ref(&[], &[], &property.ty)?,
                 extension: property.ty.is_extension_function(),
+                backing_field_annotations: Vec::new(),
+                jvm_flags: 0,
                 getter_name: String::new(),
                 getter_descriptor: String::new(),
                 setter_name: String::new(),
@@ -3156,7 +3261,7 @@ fn companion_class<'a>(
                 .declaration
                 .map_or(checked.line, |declaration| declaration.line);
             let public = property.visibility != Visibility::Private;
-            methods.push(companion_delegated_getter(
+            let mut getter_method = companion_delegated_getter(
                 &name,
                 &outer,
                 line,
@@ -3164,12 +3269,15 @@ fn companion_class<'a>(
                 &getter,
                 &descriptor,
                 public,
-            ));
+            );
+            getter_method.signature = generic_property_signature(&property.ty, &[])?
+                .map(|signature| format!("(){signature}"));
+            member_methods.push((line, vec![getter_method]));
             property_signatures.push(PropertySignature {
                 declared: line,
                 has_field: true,
                 field_name: Some(format!("{}$delegate", property.name)),
-                arguments: Vec::new(),
+                arguments: code::type_argument_refs(&[], &[], &property.ty)?,
                 type_parameter: None,
                 field_descriptor: Some(LAZY.to_owned()),
                 getter_flags: 0x40 | (visibility_bits(property.visibility) << 1),
@@ -3184,6 +3292,8 @@ fn companion_class<'a>(
                 nullable: false,
                 alias: code::type_alias_ref(&[], &[], &property.ty)?,
                 extension: property.ty.is_extension_function(),
+                backing_field_annotations: Vec::new(),
+                jvm_flags: 0,
                 getter_name: getter,
                 getter_descriptor: format!("(){descriptor}"),
                 setter_name: String::new(),
@@ -3192,6 +3302,7 @@ fn companion_class<'a>(
             continue;
         }
         let descriptor = code::descriptor(&property.ty)?;
+        let jvm_field = code::is_jvm_field(property);
         let private = property.visibility == Visibility::Private;
         let internal = property.visibility == Visibility::Internal;
         let mut getter = crate::mangle::getter_name(&property.name, &property.ty);
@@ -3203,7 +3314,7 @@ fn companion_class<'a>(
             .iter()
             .find(|initialized| initialized.symbol.name == property.name)
             .map_or(checked.line, |initialized| initialized.line);
-        if interface_outer {
+        if interface_outer && !jvm_field {
             const_fields.push(FieldNode {
                 access: op::ACC_PRIVATE | op::ACC_STATIC | op::ACC_FINAL,
                 name: property.name.clone(),
@@ -3217,7 +3328,7 @@ fn companion_class<'a>(
                     .collect(),
             });
         }
-        if !private {
+        if !private && !jvm_field {
             let mut code = if interface_outer {
                 let mut code = Code::default();
                 let start = code.new_label();
@@ -3251,7 +3362,7 @@ fn companion_class<'a>(
             );
             getter_method.signature = generic_property_signature(&property.ty, &[])?
                 .map(|signature| format!("(){signature}"));
-            methods.push(getter_method);
+            member_methods.push((line, vec![getter_method]));
         }
         let has_const_init = has_constant_initializer(checked, &property.name);
         property_signatures.push(PropertySignature {
@@ -3260,12 +3371,14 @@ fn companion_class<'a>(
                 .map_or(0, |declaration| declaration.line),
             has_field: true,
             field_name: None,
-            getter_flags: 0,
+            getter_flags: if jvm_field { DEFAULT_FLAGS } else { 0 },
             arguments: code::type_argument_refs(&[], &[], &property.ty)?,
             type_parameter: None,
             // The field's descriptor is written when the value class erases to another type.
             field_descriptor: crate::mangle::is_value(&property.ty).then(|| descriptor.clone()),
-            flags: if private {
+            flags: if jvm_field {
+                519
+            } else if private {
                 514 | if has_const_init { HAS_CONSTANT_BIT } else { 0 }
             } else if internal {
                 512 | if has_const_init { HAS_CONSTANT_BIT } else { 0 }
@@ -3279,8 +3392,21 @@ fn companion_class<'a>(
             nullable: code::is_marked_nullable(&property.ty),
             alias: code::type_alias_ref(&[], &[], &property.ty)?,
             extension: property.ty.is_extension_function(),
-            getter_name: if private { String::new() } else { getter },
-            getter_descriptor: if private {
+            backing_field_annotations: if jvm_field {
+                vec![kt_metadata::MetaAnnotation {
+                    class: "kotlin/jvm/JvmField".to_owned(),
+                    arguments: Vec::new(),
+                }]
+            } else {
+                Vec::new()
+            },
+            jvm_flags: if jvm_field && interface_outer { 1 } else { 0 },
+            getter_name: if private || jvm_field {
+                String::new()
+            } else {
+                getter
+            },
+            getter_descriptor: if private || jvm_field {
                 String::new()
             } else {
                 format!("(){descriptor}")
@@ -3289,6 +3415,28 @@ fn companion_class<'a>(
             setter_descriptor: String::new(),
         });
     }
+    let mut signatures = Vec::new();
+    let mut lambdas = Vec::new();
+    for function in &checked.functions {
+        let line = function
+            .symbol
+            .declaration
+            .map_or(checked.line, |declaration| declaration.line);
+        let (method, produced, signature) =
+            lower_function(function, facades, Some(&name), &Fields::default())?;
+        let mut group = vec![method];
+        lambdas.extend(produced);
+        group.extend(crate::facade::default_method(
+            function,
+            facades,
+            Some(&name),
+        )?);
+        member_methods.push((line, group));
+        signatures.push(signature);
+    }
+    member_methods.sort_by_key(|(line, _)| *line);
+    methods.extend(member_methods.into_iter().flat_map(|(_, group)| group));
+    methods.extend(lambdas);
     let mut fields = Vec::new();
     if interface_outer {
         // The companion of an interface is a singleton, which the interface's field refers to.
@@ -3306,7 +3454,7 @@ fn companion_class<'a>(
         methods.extend(clinit_lambdas);
         methods.push(clinit);
     } else {
-        methods.push(sealed_marker_constructor(&name));
+        methods.push(sealed_marker_constructor(&name, &[], "()V")?);
     }
     // The metadata names a nested class with a dot, such as `Counter.Companion`.
     let (d1, d2) = encode_class(
@@ -4219,6 +4367,8 @@ fn anonymous_class<'a>(
             nullable: code::is_marked_nullable(&property.ty),
             alias: code::type_alias_ref(&[], &[], &property.ty)?,
             extension: property.ty.is_extension_function(),
+            backing_field_annotations: Vec::new(),
+            jvm_flags: 0,
             getter_name: if private {
                 String::new()
             } else {
@@ -4314,6 +4464,13 @@ fn anonymous_class<'a>(
             let own = checked.functions.iter().any(|function| {
                 function.symbol.name == method
                     && code::function_descriptor(&function.symbol).ok().as_deref()
+                        == Some(descriptor.as_str())
+            }) || symbol.properties.iter().any(|property| {
+                code::getter_name(&property.name) == method
+                    && code::descriptor(&property.ty)
+                        .ok()
+                        .map(|d| format!("(){d}"))
+                        .as_deref()
                         == Some(descriptor.as_str())
             });
             if !own
@@ -4544,27 +4701,6 @@ fn super_constructor_call<'a>(
     match super_call {
         Some(Expr::New {
             constructor, args, ..
-        }) if constructor.visibility == Visibility::Private => {
-            // A sealed superclass has a private constructor; its subclasses call the synthetic
-            // constructor that takes a `DefaultConstructorMarker`, which is passed as `null`.
-            if !args.is_empty() {
-                return Err("arguments of a sealed superclass are not lowered yet".to_owned());
-            }
-            let owner = match &constructor.owner {
-                Owner::Class(class) => class.internal_name(),
-                _ => return Err("a superclass constructor of a class is expected".to_owned()),
-            };
-            code.op(op::ACONST_NULL);
-            code.insn(Insn::Method(
-                op::INVOKESPECIAL,
-                owner,
-                "<init>".to_owned(),
-                "(Lkotlin/jvm/internal/DefaultConstructorMarker;)V".to_owned(),
-                false,
-            ));
-        }
-        Some(Expr::New {
-            constructor, args, ..
         }) => {
             // A lambda among the arguments of the superclass call is named after the constructor.
             code.set_names(super_locals);
@@ -4574,7 +4710,6 @@ fn super_constructor_call<'a>(
             code.reference_unnamed = false;
             code.function_name = function;
             let mask = mask?;
-            code.line(line);
             let owner = match &constructor.owner {
                 Owner::Class(class) => class.internal_name(),
                 _ => return Err("a superclass constructor of a class is expected".to_owned()),
@@ -4584,7 +4719,10 @@ fn super_constructor_call<'a>(
                 .rfind(')')
                 .expect("a descriptor has a closing parenthesis")
                 + 1];
+            let sealed_marker =
+                constructor.visibility == Visibility::Private || facades.is_sealed(&owner);
             if mask != 0 {
+                code.line(line);
                 // The superclass's synthetic constructor takes the mask and a `null` marker.
                 code.push_int(mask as i32);
                 code.op(op::ACONST_NULL);
@@ -4598,7 +4736,23 @@ fn super_constructor_call<'a>(
                     ),
                     false,
                 ));
+            } else if sealed_marker {
+                // A sealed superclass has a private constructor; its subclasses call the synthetic
+                // constructor that takes a `DefaultConstructorMarker`, passed as `null`.
+                code.op(op::ACONST_NULL);
+                code.line(line);
+                code.insn(Insn::Method(
+                    op::INVOKESPECIAL,
+                    owner,
+                    "<init>".to_owned(),
+                    format!(
+                        "{}{MARKER_DESCRIPTOR})V",
+                        &parameters[..parameters.len() - 1]
+                    ),
+                    false,
+                ));
             } else {
+                code.line(line);
                 code.insn(Insn::Method(
                     op::INVOKESPECIAL,
                     owner,
@@ -4858,12 +5012,14 @@ fn override_bridges(
         {
             continue;
         }
+        let param_names: Vec<String> = own.params.iter().map(|p| p.name.clone()).collect();
         methods.push(override_bridge(
             name,
             checked.line,
             &method,
             &erased,
             &target,
+            &param_names,
         )?);
     }
     Ok(())
@@ -4877,6 +5033,7 @@ fn override_bridge(
     name: &str,
     erased: &str,
     target: &str,
+    param_names: &[String],
 ) -> Result<MethodNode, String> {
     let parameters = descriptor_parameters(erased);
     let target_parameters = descriptor_parameters(target);
@@ -4887,7 +5044,12 @@ fn override_bridge(
     code.line(line);
     let mut slots = Vec::new();
     for (index, parameter) in parameters.iter().enumerate() {
-        slots.push(code.anonymous_parameter(&format!("p{}", index + 1), parameter, start));
+        let fallback = format!("p{}", index + 1);
+        let local_name = param_names
+            .get(index)
+            .map(String::as_str)
+            .unwrap_or(&fallback);
+        slots.push(code.anonymous_parameter(local_name, parameter, start));
     }
     code.insn(Insn::Var(op::ALOAD, 0));
     for ((slot, parameter), wanted) in slots.iter().zip(&parameters).zip(&target_parameters) {
@@ -4915,7 +5077,17 @@ fn override_bridge(
         target.to_owned(),
         false,
     ));
-    code.return_value(&erased[erased.rfind(')').unwrap_or(0) + 1..]);
+    let target_ret = &target[target.rfind(')').unwrap_or(0) + 1..];
+    let erased_ret = &erased[erased.rfind(')').unwrap_or(0) + 1..];
+    if target_ret != erased_ret
+        && erased_ret != "Ljava/lang/Object;"
+        && let Some(internal) = erased_ret
+            .strip_prefix('L')
+            .and_then(|rest| rest.strip_suffix(';'))
+    {
+        code.insn(Insn::Type(op::CHECKCAST, internal.to_owned()));
+    }
+    code.return_value(erased_ret);
     let end = code.new_label();
     code.mark(end);
     Ok(method(

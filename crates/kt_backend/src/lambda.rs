@@ -67,6 +67,9 @@ fn invoke_implementor<'a>(
             ));
         };
         let pushed = expression(code, facades, value)?;
+        if code::is_function_invoke(value) && pushed.starts_with('L') {
+            code.drop_checkcast();
+        }
         box_value(code, &pushed);
     }
     code.insn(Insn::Method(
@@ -602,13 +605,33 @@ pub fn lambda<'a>(
             format!("({})Ljava/lang/Object;", OBJECT.repeat(params.len())),
         ),
     };
-    let instantiated = format!(
-        "({})",
-        parameter_descriptors
+    let instantiated = if lambda.sam.is_some() {
+        let erased_close = erased.rfind(')').unwrap_or(0);
+        let erased_params = split_descriptor_params(&erased[1..erased_close]);
+        let erased_ret = &erased[erased_close + 1..];
+        let params_part: String = parameter_descriptors
             .iter()
-            .map(|descriptor| boxed(descriptor))
-            .collect::<String>()
-    ) + &boxed(&return_descriptor);
+            .enumerate()
+            .map(|(i, desc)| match erased_params.get(i).map(String::as_str) {
+                Some(ep) if !ep.starts_with('L') && !ep.starts_with('[') => desc.clone(),
+                _ => boxed(desc),
+            })
+            .collect();
+        let ret_part = if !erased_ret.starts_with('L') && !erased_ret.starts_with('[') {
+            erased_ret.to_owned()
+        } else {
+            boxed(&return_descriptor)
+        };
+        format!("({params_part}){ret_part}")
+    } else {
+        format!(
+            "({})",
+            parameter_descriptors
+                .iter()
+                .map(|descriptor| boxed(descriptor))
+                .collect::<String>()
+        ) + &boxed(&return_descriptor)
+    };
     let implementation = Handle {
         tag: op::H_INVOKESTATIC,
         owner: code.owner.clone(),
@@ -634,6 +657,24 @@ pub fn lambda<'a>(
         ],
     ));
     Ok(interface)
+}
+
+fn split_descriptor_params(mut rest: &str) -> Vec<String> {
+    let mut params = Vec::new();
+    while !rest.is_empty() {
+        let mut len = 0;
+        while rest.as_bytes().get(len) == Some(&b'[') {
+            len += 1;
+        }
+        if rest.as_bytes().get(len) == Some(&b'L') {
+            len = rest[len..].find(';').map_or(rest.len(), |i| len + i + 1);
+        } else {
+            len += 1;
+        }
+        params.push(rest[..len].to_owned());
+        rest = &rest[len..];
+    }
+    params
 }
 
 /// A call of a function value, `f(a, b)`: the receiver, the arguments boxed, `FunctionN.invoke`, and
@@ -686,6 +727,9 @@ pub fn invoke<'a>(
         // A reference is passed as it is: the function type's invoke takes an `Object`, so a generic result is not
         // cast to the parameter's type, as kotlinc does not.
         if pushed.starts_with('L') && code::descriptor(parameter)?.starts_with('L') {
+            if code::is_function_invoke(value) {
+                code.drop_checkcast();
+            }
         } else if pushed != code::descriptor(parameter)? {
             return Err(format!(
                 "{}: an argument of a function value has another type",

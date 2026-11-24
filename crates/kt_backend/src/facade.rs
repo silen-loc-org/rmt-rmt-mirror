@@ -179,6 +179,7 @@ pub fn class<'a>(
     let mut methods = Vec::new();
     // The getters and functions are emitted in the order of their declarations, as kotlinc emits them.
     let mut members: Vec<(u32, Vec<MethodNode>)> = Vec::new();
+    let mut lambdas = Vec::new();
     for property in properties {
         let descriptor = code::descriptor(&property.symbol.ty)?;
         let line = property
@@ -254,14 +255,15 @@ pub fn class<'a>(
             });
         }
         if property.symbol.visibility != Visibility::Private || computed {
-            let mut group = vec![property_getter(facade, property, &descriptor, facades)?];
+            let (getter, getter_lambdas) = property_getter(facade, property, &descriptor, facades)?;
+            lambdas.extend(getter_lambdas);
+            let mut group = vec![getter];
             if property.symbol.is_var {
                 group.push(property_setter(facade, property, &descriptor));
             }
             members.push((line, group));
         }
     }
-    let mut lambdas = Vec::new();
     let mut signatures = Vec::new();
     for function in functions {
         let (method, produced, signature) =
@@ -304,6 +306,35 @@ pub fn class<'a>(
         .iter()
         .map(|property| {
             let descriptor = code::descriptor(&property.symbol.ty)?;
+            let receiver_desc = property
+                .symbol
+                .receiver
+                .as_ref()
+                .map(code::descriptor)
+                .transpose()?;
+            let getter_descriptor = match &receiver_desc {
+                Some(recv) => format!("({recv}){descriptor}"),
+                None => format!("(){descriptor}"),
+            };
+            let receiver = property
+                .symbol
+                .receiver
+                .as_ref()
+                .map(|recv| -> Result<ValueParameter, String> {
+                    Ok(ValueParameter {
+                        noinline: false,
+                        name: "<this>".to_owned(),
+                        class_name: code::metadata_class(recv)?,
+                        nullable: code::is_marked_nullable(recv),
+                        type_parameter: None,
+                        arguments: code::type_argument_refs(&[], &[], recv)?,
+                        declares_default: false,
+                        alias: code::type_alias_ref(&[], &[], recv)?,
+                        extension: recv.is_extension_function(),
+                        vararg_element: None,
+                    })
+                })
+                .transpose()?;
             let private = property.symbol.visibility == Visibility::Private;
             let is_const = code::is_const_property(&property.symbol);
             Ok(kt_metadata::PackagePropertySignature {
@@ -320,6 +351,7 @@ pub fn class<'a>(
                     extension: property.symbol.ty.is_extension_function(),
                     vararg_element: None,
                 },
+                receiver,
                 private,
                 declared: property
                     .symbol
@@ -340,12 +372,8 @@ pub fn class<'a>(
                 } else {
                     0
                 },
-                getter: (!private && !is_const).then(|| {
-                    (
-                        code::getter_name(&property.symbol.name),
-                        format!("(){descriptor}"),
-                    )
-                }),
+                getter: (!private && !is_const)
+                    .then(|| (code::getter_name(&property.symbol.name), getter_descriptor)),
             })
         })
         .collect::<Result<Vec<_>, String>>()?;
@@ -492,7 +520,7 @@ fn property_getter<'a>(
     property: &CheckedProperty<'a>,
     descriptor: &str,
     facades: &Module<'a>,
-) -> Result<MethodNode, String> {
+) -> Result<(MethodNode, Vec<MethodNode>), String> {
     let mut code = Code::default();
     let name = code::getter_name(&property.symbol.name);
     let receiver_desc = property
@@ -535,7 +563,8 @@ fn property_getter<'a>(
     match &property.getter {
         Some(getter) if property.initializer.is_none() => {
             code.owner = facade.to_owned();
-            code.function_name = name.clone();
+            code.function_name = format!("_get_{}_", property.symbol.name);
+            code.enclosing_method = Some(name.clone());
             code.function_descriptor = method_descriptor.clone();
             if let Origin::Source { file } = &property.symbol.origin {
                 code.file = *file;
@@ -579,31 +608,35 @@ fn property_getter<'a>(
         None
     };
     let private = property.symbol.visibility == Visibility::Private;
-    Ok(MethodNode {
-        access: if private {
-            op::ACC_PRIVATE | op::ACC_STATIC | op::ACC_FINAL
-        } else {
-            op::ACC_PUBLIC | op::ACC_STATIC | op::ACC_FINAL
+    let lambdas = std::mem::take(&mut code.lambdas);
+    Ok((
+        MethodNode {
+            access: if private {
+                op::ACC_PRIVATE | op::ACC_STATIC | op::ACC_FINAL
+            } else {
+                op::ACC_PUBLIC | op::ACC_STATIC | op::ACC_FINAL
+            },
+            name,
+            descriptor: method_descriptor,
+            signature,
+            exceptions: Vec::new(),
+            visible_annotations: Vec::new(),
+            invisible_annotations: nullability(&property.symbol.ty)
+                .map(annotation)
+                .into_iter()
+                .collect(),
+            visible_parameter_annotations: Vec::new(),
+            invisible_parameter_annotations: if !private
+                && parameter_annotations.iter().any(|a| !a.is_empty())
+            {
+                parameter_annotations
+            } else {
+                Vec::new()
+            },
+            code: Some(code.finish(end)),
         },
-        name,
-        descriptor: method_descriptor,
-        signature,
-        exceptions: Vec::new(),
-        visible_annotations: Vec::new(),
-        invisible_annotations: nullability(&property.symbol.ty)
-            .map(annotation)
-            .into_iter()
-            .collect(),
-        visible_parameter_annotations: Vec::new(),
-        invisible_parameter_annotations: if !private
-            && parameter_annotations.iter().any(|a| !a.is_empty())
-        {
-            parameter_annotations
-        } else {
-            Vec::new()
-        },
-        code: Some(code.finish(end)),
-    })
+        lambdas,
+    ))
 }
 
 /// The `Signature` of a property's type when the type has type arguments, such as

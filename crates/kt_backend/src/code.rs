@@ -1462,6 +1462,66 @@ fn expression_inner<'a>(
                 // A top-level function of a library is a static method of its facade class.
                 return call_static(code, facades, function, &facade.clone(), args);
             }
+            // `a..b` on primitives (`Int.rangeTo(Int)`, `Long.rangeTo(Long)`, `Char.rangeTo(Char)`):
+            // `new kotlin/ranges/{Int,Long,Char}Range(a, b)`.
+            if let (Some(receiver), Owner::Class(class)) = (dispatch, &function.owner)
+                && function.name == "rangeTo"
+                && let [Argument::Value(end)] = args.as_slice()
+                && let Some((range_class, elem_desc)) = match class.internal_name().as_str() {
+                    "kotlin/Int" => Some(("kotlin/ranges/IntRange", "I")),
+                    "kotlin/Long" => Some(("kotlin/ranges/LongRange", "J")),
+                    "kotlin/Char" => Some(("kotlin/ranges/CharRange", "C")),
+                    _ => None,
+                }
+                && descriptor(&end.ty()).as_deref() == Ok(elem_desc)
+            {
+                code.insn(Insn::Type(op::NEW, range_class.to_owned()));
+                code.op(op::DUP);
+                expression(code, facades, receiver)?;
+                expression(code, facades, end)?;
+                code.insn(Insn::Method(
+                    op::INVOKESPECIAL,
+                    range_class.to_owned(),
+                    "<init>".to_owned(),
+                    format!("({elem_desc}{elem_desc})V"),
+                    false,
+                ));
+                return Ok(format!("L{range_class};"));
+            }
+            // `Boolean.not()` (`!flag`, `predicate(x).not()`): branch to 1 or 0, as kotlinc compiles it.
+            if let (Some(receiver), Owner::Class(class)) = (dispatch, &function.owner)
+                && class.internal_name() == "kotlin/Boolean"
+                && function.name == "not"
+                && args.is_empty()
+            {
+                expression(code, facades, receiver)?;
+                let is_false = code.new_label();
+                let end = code.new_label();
+                code.insn(Insn::Jump(op::IFNE, is_false));
+                code.op(op::ICONST_1);
+                code.insn(Insn::Jump(op::GOTO, end));
+                code.mark(is_false);
+                code.op(op::ICONST_0);
+                code.mark(end);
+                return Ok("Z".to_owned());
+            }
+            // `Any?.toString()` on a nullable receiver is `String.valueOf(Object)`.
+            if let (Some(receiver), Owner::Class(class)) = (dispatch, &function.owner)
+                && class.internal_name() == "kotlin/Any"
+                && function.name == "toString"
+                && args.is_empty()
+                && is_nullable(&receiver.ty())
+            {
+                expression(code, facades, receiver)?;
+                code.insn(Insn::Method(
+                    op::INVOKESTATIC,
+                    "java/lang/String".to_owned(),
+                    "valueOf".to_owned(),
+                    "(Ljava/lang/Object;)Ljava/lang/String;".to_owned(),
+                    false,
+                ));
+                return Ok("Ljava/lang/String;".to_owned());
+            }
             if let (Some(receiver), Owner::Class(class)) = (dispatch, &function.owner)
                 && class.internal_name() == "kotlin/Any"
                 && matches!(function.name.as_str(), "toString" | "hashCode" | "equals")
@@ -1476,6 +1536,7 @@ fn expression_inner<'a>(
                     function,
                     &class.internal_name(),
                     args,
+                    *line,
                 );
             }
             if let (
@@ -1491,6 +1552,7 @@ fn expression_inner<'a>(
                     function,
                     &class.internal_name(),
                     args,
+                    *line,
                 );
             }
             if let (None, Origin::Java, Owner::Class(class)) =
@@ -2520,6 +2582,11 @@ pub fn is_const_property(property: &kt_front::symbols::PropertySymbol<'_>) -> bo
         .is_some_and(|declaration| declaration.modifiers.has("const"))
 }
 
+/// Whether a property declaration or constructor parameter has the `@JvmField` annotation.
+pub fn is_jvm_field(property: &kt_front::symbols::PropertySymbol<'_>) -> bool {
+    property.is_jvm_field
+}
+
 /// The JVM `ConstantValue` of a `const val`'s initializer, if it can be folded at compile time.
 pub fn const_property_value(expr: &Expr<'_>) -> Option<Constant> {
     match expr {
@@ -3203,6 +3270,7 @@ fn set_java_property<'a>(
 fn erased_class(ty: &Type) -> Option<ClassId> {
     match ty {
         Type::Class { id, .. } => Some(id.clone()),
+        Type::Flexible(lower, _) => erased_class(lower),
         Type::Param { id, .. } => {
             let bound = TYPE_PARAM_BOUNDS.with(|table| {
                 table
@@ -3248,9 +3316,9 @@ fn get_property<'a>(
     if let kt_front::fir::PropertyTarget::Property(symbol) = property
         && symbol.java_field
         && symbol.is_static
-        && dispatch.is_none()
+        && (dispatch.is_none() || matches!(dispatch, Some(Expr::Object { .. })))
     {
-        // A static field of a Java class is read with `getstatic`.
+        // A static field of a Java class (or enum constant like `HttpClient.Version.HTTP_1_1`) is read with `getstatic`.
         let Owner::Class(class) = &symbol.owner else {
             return Err(format!(
                 "the Java field {} of a package is not lowered yet",
@@ -3357,6 +3425,38 @@ fn get_property<'a>(
         ));
         return Ok(field);
     }
+    // A `@JvmField` property of a source companion or object is a public static field on the outer
+    // class/interface (for a companion) or on the object itself, read directly with `getstatic`.
+    if is_jvm_field(symbol) {
+        if let Some((outer, _)) = facades.companion_of(&owner) {
+            code.insn(Insn::Field(
+                op::GETSTATIC,
+                outer,
+                symbol.name.clone(),
+                descriptor.clone(),
+            ));
+            return Ok(descriptor);
+        }
+        if is_object_class(&owner) {
+            code.insn(Insn::Field(
+                op::GETSTATIC,
+                owner,
+                symbol.name.clone(),
+                descriptor.clone(),
+            ));
+            return Ok(descriptor);
+        }
+        if let Some(receiver) = dispatch {
+            expression(code, facades, receiver)?;
+            code.insn(Insn::Field(
+                op::GETFIELD,
+                owner,
+                symbol.name.clone(),
+                descriptor.clone(),
+            ));
+            return Ok(descriptor);
+        }
+    }
     let receiver = dispatch.ok_or_else(|| {
         format!(
             "property {} without a receiver is not lowered yet",
@@ -3379,8 +3479,16 @@ fn get_property<'a>(
         && symbol.visibility != kt_front::symbols::Visibility::Private
         && matches!(receiver, Expr::This { .. })
         && code.this_class.as_deref() == Some(owner.as_str());
+    let overriding = symbol
+        .declaration
+        .is_some_and(|d| d.modifiers.has("override"))
+        || symbol
+            .constructor_parameter
+            .is_some_and(|p| p.modifiers.has("override"));
     let inside = has_field
         && !through_getter
+        && !overriding
+        && symbol.modality != kt_front::symbols::Modality::Open
         && matches!(receiver, Expr::This { .. })
         && code.this_class.as_deref() == Some(owner.as_str());
     // A final property of the class read through any other value of the class is read from its field
@@ -3478,11 +3586,18 @@ fn get_property<'a>(
             );
             return Ok("I".to_owned());
         }
-        expression(code, facades, receiver)?;
+        let pushed = expression(code, facades, receiver)?;
         // A built-in class that is a Java class (`String.length`) has the Java method under the
         // property's own name; a Kotlin property has its getter. The receiver's class names it.
         let named = receiver_class(receiver).unwrap_or_else(|| class.clone());
         let java_name = jvm_name(&named.internal_name());
+        if matches!(receiver, Expr::Call { .. })
+            && pushed.starts_with('L')
+            && pushed != format!("L{java_name};")
+            && java_name != "java/lang/Object"
+        {
+            code.insn(Insn::Type(op::CHECKCAST, java_name.clone()));
+        }
         let (owner, name) = if java_name != named.internal_name()
             && matches!(symbol.origin, Origin::Builtin)
             && facades.has_nullary_method(&java_name, &symbol.name)
@@ -3606,13 +3721,13 @@ pub fn push_argument<'a>(
         pushed = underlying;
     }
     if let Some(parameter) = function.params.get(index)
-        && let Some(name) = platform_java_field(value)
+        && let Some(text) = platform_text(value)
         && pushed.starts_with('L')
         && !is_nullable(&parameter.ty)
     {
-        // A platform value of a Java field passed to a non-null parameter is checked, as kotlinc does.
+        // A platform value of a Java field or call passed to a non-null parameter is checked, as kotlinc does.
         code.op(op::DUP);
-        code.insn(Insn::Ldc(Constant::String(name.to_owned())));
+        code.insn(Insn::Ldc(Constant::String(text)));
         code.insn(Insn::Method(
             op::INVOKESTATIC,
             "kotlin/jvm/internal/Intrinsics".to_owned(),
@@ -4008,8 +4123,24 @@ pub fn checkcast_parameter<'a>(
     if internal == "java/lang/Object" || target == pushed || !pushed.starts_with('L') {
         return Ok(());
     }
+    // A function value's `invoke` already emitted a `checkcast` from `Object` to its return class
+    // (`Response`); when immediately cast again to a supertype parameter (`HttpMessage`), replace
+    // that cast rather than stacking two `checkcast`s.
+    if is_function_invoke(value) {
+        code.drop_checkcast();
+    }
     code.insn(Insn::Type(op::CHECKCAST, internal.to_owned()));
     Ok(())
+}
+
+pub(crate) fn is_function_invoke(value: &Expr<'_>) -> bool {
+    matches!(
+        value,
+        Expr::Call { function, dispatch: Some(_), .. }
+            if function.name == "invoke"
+                && matches!(&function.owner, Owner::Class(class)
+                    if class.package == "kotlin" && class.relative.starts_with("Function"))
+    )
 }
 
 /// `new C(args)`: the object is created, duplicated under the arguments, and its constructor called.
@@ -4129,12 +4260,27 @@ fn call_member<'a>(
     function: &FunctionSymbol<'a>,
     owner: &str,
     args: &[Argument<'a>],
+    call_line: u32,
 ) -> Result<String, String> {
     if function.flags.jvm_static && facades.companion_of(owner).is_none() {
         // A `@JvmStatic` member of an object is a static method: the object is not passed.
         return call_static_member(code, facades, function, args);
     }
-    expression(code, facades, receiver)?;
+    let pushed = expression(code, facades, receiver)?;
+    // If a generic call receiver erased to a supertype (`HttpMessage`) of the target receiver
+    // class (`Request`), cast it before evaluating arguments and invoking the member.
+    if matches!(receiver, Expr::Call { .. })
+        && pushed.starts_with('L')
+        && let Some(id) = erased_class(&receiver.ty())
+    {
+        let target = jvm_name(&id.internal_name());
+        if pushed != format!("L{target};") && target != "java/lang/Object" {
+            code.insn(Insn::Type(op::CHECKCAST, target));
+        }
+    }
+    if call_line != 0 && call_line != receiver.line() {
+        code.line(call_line);
+    }
     let mask = arguments(code, facades, function, args)?;
     // The `invoke` of a class that implements a function type returns the boxed result.
     let boxed_invoke = function.name == "invoke"
@@ -4854,6 +5000,23 @@ pub fn closing_line_of<'a>(code: &mut Code<'a>, value: &Expr<'a>) {
         && let Expr::Block { end_line, .. } = &*lambda.body
     {
         code.line(*end_line);
+    } else if let Expr::Call { function, args, .. } = inner
+        && !function.flags.inline
+        && let Some(Argument::Value(last_arg)) = args.last()
+    {
+        let last_inner = match last_arg {
+            Expr::TypeOp {
+                operator: kt_front::fir::TypeOperator::SmartCast,
+                operand,
+                ..
+            } => operand.as_ref(),
+            other => other,
+        };
+        if let Expr::Lambda(lambda) = last_inner
+            && let Expr::Block { end_line, .. } = &*lambda.body
+        {
+            code.line(*end_line);
+        }
     }
     // A return of an inline call with a lambda's value is on the call's line again, as kotlinc writes it
     // (an expansion without such a lambda writes it already).

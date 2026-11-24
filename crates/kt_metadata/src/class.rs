@@ -51,6 +51,8 @@ const FIELD_VALUE_PARAMETER_FLAGS: u32 = 1;
 const FIELD_PROPERTY_NAME: u32 = 2;
 const FIELD_PROPERTY_RETURN_TYPE: u32 = 3;
 const FIELD_PROPERTY_SIGNATURE: u32 = 100;
+const FIELD_PROPERTY_JVM_FLAGS: u32 = 101;
+const FIELD_PROPERTY_BACKING_FIELD_ANNOTATION: u32 = 34;
 const FIELD_PROPERTY_FLAGS: u32 = 11;
 const FIELD_PROPERTY_GETTER_FLAGS: u32 = 7;
 const FIELD_PROPERTY_SIGNATURE_FIELD: u32 = 1;
@@ -135,6 +137,10 @@ pub struct PropertySignature {
     pub nullable: bool,
     pub alias: Option<AliasRef>,
     pub extension: bool,
+    /// Backing-field annotations, such as `kotlin/jvm/JvmField` (field 34).
+    pub backing_field_annotations: Vec<MetaAnnotation>,
+    /// JVM property flags (field 101), such as `1` (`IS_MOVED_FROM_INTERFACE_COMPANION`).
+    pub jvm_flags: i32,
     pub getter_name: String,
     pub getter_descriptor: String,
     /// The setter of a `var` that has one (`setX`), and its descriptor; empty when there is none.
@@ -194,6 +200,12 @@ fn property_message(strings: &mut StringTable, property: &PropertySignature) -> 
     if property.flags != 0 {
         message.int32(FIELD_PROPERTY_FLAGS, property.flags);
     }
+    for annotation in &property.backing_field_annotations {
+        message.message(
+            FIELD_PROPERTY_BACKING_FIELD_ANNOTATION,
+            annotation_message(strings, annotation),
+        );
+    }
     // The getter's names are numbered before the field's, as kotlinc numbers them.
     // A private property has no getter, which its metadata does not name.
     let getter = (!property.getter_name.is_empty())
@@ -227,6 +239,9 @@ fn property_message(strings: &mut StringTable, property: &PropertySignature) -> 
         jvm.message(FIELD_PROPERTY_SIGNATURE_SETTER, setter);
     }
     message.message(FIELD_PROPERTY_SIGNATURE, jvm);
+    if property.jvm_flags != 0 {
+        message.int32(FIELD_PROPERTY_JVM_FLAGS, property.jvm_flags);
+    }
     message
 }
 

@@ -613,6 +613,8 @@ pub fn value_class<'a>(
         nullable: false,
         alias: None,
         extension: false,
+        backing_field_annotations: Vec::new(),
+        jvm_flags: 0,
         getter_name: getter.clone(),
         getter_descriptor: format!("(){STRING}"),
         setter_name: String::new(),

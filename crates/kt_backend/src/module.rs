@@ -144,6 +144,9 @@ pub struct Module<'a> {
     companions: HashMap<String, (String, String)>,
     /// Compile-time constant values of `const val` properties in the module, keyed by `(owner, name)`.
     const_values: HashMap<(String, String), kt_asm::symbols::Constant>,
+    /// Internal names of `sealed class` declarations in the module (subclasses pass a
+    /// `DefaultConstructorMarker` to the sealed superclass's synthetic constructor).
+    sealed_classes: std::collections::HashSet<String>,
     /// Mangled module name suffix for `internal` members (`http4k_core`, or `main` by default).
     module_suffix: String,
     /// Each source class's `(type_params, supertypes)`, for substituting inherited `$DefaultImpls`
@@ -255,9 +258,10 @@ impl<'a> Module<'a> {
             .flatten()
             .filter(|class| class.symbol.kind == ClassKind::Interface)
             .map(|class| {
-                let defaults = class
-                    .functions
+                let getters = crate::class::interface_getters(class);
+                let defaults = getters
                     .iter()
+                    .chain(&class.functions)
                     .filter(|function| function.symbol.modality != Modality::Abstract)
                     .filter_map(|function| {
                         let descriptor = crate::code::function_descriptor(&function.symbol).ok()?;
@@ -440,9 +444,24 @@ impl<'a> Module<'a> {
                 .collect(),
             type_params: check.type_params.clone(),
             const_values,
+            sealed_classes: check
+                .classes
+                .iter()
+                .flatten()
+                .filter(|class| {
+                    class.symbol.kind == kt_front::symbols::ClassKind::Class
+                        && class.symbol.modality == kt_front::symbols::Modality::Sealed
+                })
+                .map(|class| class.symbol.id.internal_name())
+                .collect(),
             module_suffix: module.unwrap_or("main").replace('-', "_"),
             class_hierarchy,
         }
+    }
+
+    /// Whether `internal` is a `sealed class` declared in this module.
+    pub fn is_sealed(&self, internal: &str) -> bool {
+        self.sealed_classes.contains(internal)
     }
 
     /// Mangled module name suffix for `internal` JVM member names (e.g. `http4k_core`).
