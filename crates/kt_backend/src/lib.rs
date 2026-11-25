@@ -121,11 +121,12 @@ pub fn compile<'a>(
             let mut class = lowered?;
             attach_source_map(&mut class, smap);
             if let Some((owner, method)) = &class.outer {
-                shared.record_outer(
-                    class.name.clone(),
-                    owner.clone(),
-                    method.as_ref().map(|(m, _)| m.clone()),
-                );
+                let kotlin_method = checked
+                    .enclosing
+                    .as_ref()
+                    .map(|enclosing| enclosing.name.clone())
+                    .or_else(|| method.as_ref().map(|(m, _)| m.clone()));
+                shared.record_outer(class.name.clone(), owner.clone(), kotlin_method);
             }
             for entry in &mut class.inner_classes {
                 if let Some(full) = nested.iter().find(|full| full.name == entry.name) {

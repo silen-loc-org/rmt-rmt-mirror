@@ -111,6 +111,10 @@ pub struct FunctionFlags {
     pub is_override: bool,
     /// `@Throws(...)`: exception classes declared on the JVM method's `Exceptions` attribute.
     pub throws: Vec<ClassId>,
+    /// When an overriding method inherits defaults from a supertype with a more general return
+    /// type (`LensBuilder.required(): Lens` vs `BiDiLensBuilder.required(): BiDiLens`), holds the
+    /// supertype's return type used by the `$default` method's JVM descriptor.
+    pub default_return_type: Option<Type>,
 }
 
 /// What a function's call tells about its arguments when it returns (a Kotlin contract).

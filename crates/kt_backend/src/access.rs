@@ -22,8 +22,16 @@ pub enum Synthetic {
         descriptor: String,
         names: Vec<String>,
     },
+    /// A private top-level function on a file facade (`StyleKt.access$pseudo`).
+    StaticCall {
+        name: String,
+        descriptor: String,
+        names: Vec<String>,
+    },
     /// The private field `field` of type `descriptor`.
     Field { field: String, descriptor: String },
+    /// A private companion property's static field on its outer class (`access$getSeparator$cp`).
+    CompanionField { field: String, descriptor: String },
     /// The private constructor with `descriptor`, and the names of its parameters.
     Constructor {
         descriptor: String,
@@ -39,6 +47,11 @@ pub fn call_accessor(name: &str) -> String {
 /// The name of the static accessor of a private field: `access$getX$p`.
 pub fn field_accessor(field: &str) -> String {
     format!("access${}$p", getter_name(field))
+}
+
+/// The name of the static accessor of a private companion field: `access$getX$cp`.
+pub fn companion_field_accessor(field: &str) -> String {
+    format!("access${}$cp", getter_name(field))
 }
 
 /// The descriptor of the constructor that takes the `DefaultConstructorMarker` after its parameters.
@@ -129,6 +142,78 @@ pub fn member(owner: &str, synthetic: &Synthetic, line: u32) -> MethodNode {
                 format!("({receiver}{}", &descriptor[1..]),
                 "$this",
             )
+        }
+        Synthetic::StaticCall {
+            name,
+            descriptor,
+            names,
+        } => {
+            let (params, result) = split(descriptor);
+            let mut slot = 0u16;
+            for param in &params {
+                code.load(param, slot);
+                slot += width(param);
+            }
+            code.line(line);
+            code.insn(Insn::Method(
+                op::INVOKESTATIC,
+                owner.to_owned(),
+                name.clone(),
+                descriptor.clone(),
+                false,
+            ));
+            code.return_value(&result);
+            let end = code.new_label();
+            code.mark(end);
+            let mut body = code.finish(end);
+            let mut slot = 0u16;
+            for (param_name, param_desc) in names.iter().zip(&params) {
+                body.locals.push(LocalVariableNode {
+                    name: param_name.clone(),
+                    descriptor: param_desc.clone(),
+                    signature: None,
+                    start,
+                    end,
+                    index: i32::from(slot),
+                });
+                slot += width(param_desc);
+            }
+            return MethodNode {
+                access: STATIC_ACCESS,
+                name: call_accessor(name),
+                descriptor: descriptor.clone(),
+                signature: None,
+                exceptions: Vec::new(),
+                visible_annotations: Vec::new(),
+                invisible_annotations: Vec::new(),
+                visible_parameter_annotations: Vec::new(),
+                invisible_parameter_annotations: Vec::new(),
+                code: Some(body),
+            };
+        }
+        Synthetic::CompanionField { field, descriptor } => {
+            code.line(line);
+            code.insn(Insn::Field(
+                op::GETSTATIC,
+                owner.to_owned(),
+                field.clone(),
+                descriptor.clone(),
+            ));
+            code.return_value(descriptor);
+            let end = code.new_label();
+            code.mark(end);
+            return MethodNode {
+                access: STATIC_ACCESS,
+                name: companion_field_accessor(field),
+                descriptor: format!("(){descriptor}"),
+                signature: None,
+                exceptions: Vec::new(),
+                visible_annotations: Vec::new(),
+                invisible_annotations: Vec::new(),
+                visible_parameter_annotations: Vec::new(),
+                invisible_parameter_annotations: Vec::new(),
+                code: Some(code.finish(end)),
+            };
         }
         Synthetic::Field { field, descriptor } => {
             code.line(line);

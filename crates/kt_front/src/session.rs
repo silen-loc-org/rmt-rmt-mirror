@@ -336,6 +336,31 @@ impl<'a> Session<'a> {
             .unwrap_or_default())
     }
 
+    /// The expanded type of a typealias with its `abbreviated` metadata attached (using the
+    /// typealias's own type parameters), for SAM constructors invoked through a typealias (`Prop { ... }`).
+    pub fn typealias_sam_type(
+        &self,
+        package: &str,
+        name: &str,
+    ) -> Result<Option<(Vec<TypeParamId>, Type)>, String> {
+        let Some(alias) = self.alias(package, name)? else {
+            return Ok(None);
+        };
+        let mut expanded = alias.expanded.clone();
+        if let Type::Class { ref mut meta, .. } = expanded {
+            meta.set_abbreviated(Some(crate::types::TypeAbbrev {
+                id: ClassId::new(package, name),
+                args: alias
+                    .params
+                    .iter()
+                    .map(|p| TypeArg::Type(Variance::Invariant, Type::param(*p)))
+                    .collect(),
+                nullable: false,
+            }));
+        }
+        Ok(Some((alias.params.clone(), expanded)))
+    }
+
     fn alias(&self, package: &str, name: &str) -> Result<Option<Rc<Alias>>, String> {
         let key = (package.to_owned(), name.to_owned());
         if let Some(found) = self.aliases.borrow().get(&key) {
@@ -610,6 +635,7 @@ impl<'a> Session<'a> {
                 is_override: m::function_flags::member_kind(flags) == 1,
                 body_class: None,
                 throws: Vec::new(),
+                default_return_type: None,
             },
             jvm_name: function.jvm.as_ref().and_then(|s| s.name.clone()),
             jvm_descriptor: function.jvm.as_ref().and_then(|s| s.descriptor.clone()),
@@ -1857,6 +1883,7 @@ impl<'a> Session<'a> {
                 is_override: modifiers.has("override"),
                 body_class: None,
                 throws: self.throws_classes(modifiers, &context)?,
+                default_return_type: None,
             },
             jvm_name: annotation_string_arg(modifiers, "JvmName"),
             jvm_descriptor: None,

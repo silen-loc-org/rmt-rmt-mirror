@@ -829,6 +829,10 @@ const NULLABLE: &str = "Lorg/jetbrains/annotations/Nullable;";
 
 /// The annotation that kotlinc puts on a reference: `NotNull`, or `Nullable` when it admits `null`.
 pub fn nullability(ty: &kt_front::types::Type) -> Option<&'static str> {
+    // A Java platform type (`Type::Flexible`) carries no `@NotNull`/`@Nullable` annotation.
+    if matches!(ty, kt_front::types::Type::Flexible(..)) {
+        return None;
+    }
     // An explicitly nullable type parameter (`T?`) is `Nullable`; an unmarked one with a non-null
     // bound is `NotNull`; an unmarked one with a nullable bound has no annotation.
     if let kt_front::types::Type::Param { nullable, .. } = ty {
@@ -947,7 +951,30 @@ pub fn default_method<'a>(
         slots.push((slot, parameter_descriptor));
     }
     let mask = code.temporary("I");
-    let _marker = code.temporary("Ljava/lang/Object;");
+    let marker = code.temporary("Ljava/lang/Object;");
+    if member.is_some() && symbol.modality != kt_front::symbols::Modality::Final {
+        let super_call = code.new_label();
+        code.load("Ljava/lang/Object;", marker);
+        code.insn(Insn::Jump(op::IFNULL, super_call));
+        code.insn(Insn::Type(
+            op::NEW,
+            "java/lang/UnsupportedOperationException".to_owned(),
+        ));
+        code.op(op::DUP);
+        code.insn(Insn::Ldc(Constant::String(format!(
+            "Super calls with default arguments not supported in this target, function: {}",
+            symbol.name
+        ))));
+        code.insn(Insn::Method(
+            op::INVOKESPECIAL,
+            "java/lang/UnsupportedOperationException".to_owned(),
+            "<init>".to_owned(),
+            "(Ljava/lang/String;)V".to_owned(),
+            false,
+        ));
+        code.op(op::ATHROW);
+        code.mark(super_call);
+    }
     let decl_line = symbol.declaration.map(|d| d.line);
     for (index, default) in function.body.defaults.iter().enumerate() {
         let Some(default) = default else {
@@ -1708,6 +1735,7 @@ pub fn lower_function<'a>(
         code.this_local(owner, start);
         code.captured_fields = fields.captured.clone();
         code.outer_field = fields.outer.clone();
+        code.anonymous_class = fields.anonymous_class;
         code.receiver_fields = fields.receivers.clone();
     }
     if symbol.receiver.is_some() {
@@ -2167,6 +2195,9 @@ fn any_member_flags(name: &str, descriptor: &str) -> i32 {
     match (name, descriptor) {
         ("toString", "()Ljava/lang/String;") | ("hashCode", "()I") => MUST_USE_RETURN_VALUE,
         ("equals", "(Ljava/lang/Object;)Z") | ("iterator", "()Ljava/util/Iterator;") => {
+            MUST_USE_RETURN_VALUE | OPERATOR
+        }
+        ("getValue", desc) if desc.contains("Lkotlin/reflect/KProperty;)") => {
             MUST_USE_RETURN_VALUE | OPERATOR
         }
         _ => 0,

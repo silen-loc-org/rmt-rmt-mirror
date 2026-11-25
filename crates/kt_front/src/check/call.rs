@@ -644,6 +644,7 @@ impl<'s, 'a> Checker<'s, 'a> {
         kind: Option<ImportKind>,
         static_owner: Option<&ClassId>,
     ) -> Result<Vec<Candidate<'a>>, String> {
+        let mut alias_sam: Option<(Vec<TypeParamId>, Type)> = None;
         let id = match (kind, static_owner) {
             (_, Some(owner)) => {
                 let nested = owner.nested(name);
@@ -653,7 +654,10 @@ impl<'s, 'a> Checker<'s, 'a> {
                 nested
             }
             (Some(kind), None) => match self.classifier_in_import_scope(name, kind)? {
-                Some(id) => id,
+                Some((id, alias_info)) => {
+                    alias_sam = alias_info;
+                    id
+                }
                 None => return Ok(Vec::new()),
             },
             (None, None) => return Ok(Vec::new()),
@@ -670,15 +674,19 @@ impl<'s, 'a> Checker<'s, 'a> {
                 .collect(),
         );
         if class.kind == ClassKind::Interface {
+            let sam_type = match &alias_sam {
+                Some((_, expanded)) => expanded.clone(),
+                None => class_type,
+            };
             // A SAM constructor for a functional interface.
-            if let Some(sam) = self.sam_method(&class_type)? {
+            if let Some(sam) = self.sam_method(&sam_type)? {
                 return Ok(vec![Candidate {
                     function: sam,
                     substitution: HashMap::new(),
                     dispatch: None,
                     extension: None,
                     constructor_class: None,
-                    sam: Some(class_type),
+                    sam: Some(sam_type),
                     invoke: false,
                 }]);
             }
@@ -718,7 +726,7 @@ impl<'s, 'a> Checker<'s, 'a> {
         let id = match (kind, static_owner) {
             (_, Some(owner)) => owner.nested(name),
             (Some(kind), None) => match self.classifier_in_import_scope(name, kind)? {
-                Some(id) => id,
+                Some((id, _)) => id,
                 None => return Ok(Vec::new()),
             },
             (None, None) => return Ok(Vec::new()),
@@ -748,7 +756,7 @@ impl<'s, 'a> Checker<'s, 'a> {
         &self,
         name: &str,
         kind: ImportKind,
-    ) -> Result<Option<ClassId>, String> {
+    ) -> Result<Option<ResolvedClassifier>, String> {
         let source = &self.session.module.files[self.file];
         let candidates: Vec<ClassId> = match kind {
             ImportKind::ExplicitSimple => source
@@ -808,9 +816,9 @@ impl<'s, 'a> Checker<'s, 'a> {
             if self.session.module.classes.contains_key(&id)
                 || self.session.classpath.has_class(&id)
             {
-                return Ok(Some(id));
+                return Ok(Some((id, None)));
             }
-            // A typealias to a class: its constructors.
+            // A typealias to a class: its constructors / SAM constructor (preserving `abbreviated`).
             if let Ok(Some(crate::resolve::Classifier::TypeAlias(package, alias))) =
                 self.session.resolver.classifier_in(
                     &[ast::TypePart {
@@ -822,24 +830,11 @@ impl<'s, 'a> Checker<'s, 'a> {
                     &[],
                 )
                 && package == id.package
+                && let Some((params, expanded)) =
+                    self.session.typealias_sam_type(&package, &alias)?
+                && let Some(target) = expanded.class_id().cloned()
             {
-                let alias_type = self.session.type_of(
-                    &ast::TypeRef::Named {
-                        parts: vec![ast::TypePart {
-                            name: alias.clone(),
-                            arguments: Vec::new(),
-                        }],
-                        nullable: false,
-                        line: 0,
-                    },
-                    &crate::session::TypeContext {
-                        file: self.file,
-                        ..Default::default()
-                    },
-                )?;
-                if let Some(target) = alias_type.class_id() {
-                    return Ok(Some(target.clone()));
-                }
+                return Ok(Some((target, Some((params, expanded)))));
             }
         }
         Ok(None)
@@ -1192,11 +1187,21 @@ impl<'s, 'a> Checker<'s, 'a> {
         {
             type_params = class.type_params.clone();
         }
-        if let Some(sam) = &candidate.sam
-            && let Some(id) = sam.class_id()
-            && let Some(class) = self.session.class(id)?
-        {
-            type_params = class.type_params.clone();
+        if let Some(sam) = &candidate.sam {
+            if let Some(abbrev) = sam.abbreviated() {
+                type_params = abbrev
+                    .args
+                    .iter()
+                    .filter_map(|arg| match arg {
+                        TypeArg::Type(_, Type::Param { id, .. }) => Some(*id),
+                        _ => None,
+                    })
+                    .collect();
+            } else if let Some(id) = sam.class_id()
+                && let Some(class) = self.session.class(id)?
+            {
+                type_params = class.type_params.clone();
+            }
         }
         let fresh = inference.fresh(&type_params);
         if !explicit_type_args.is_empty() {
@@ -1980,6 +1985,8 @@ impl<'s, 'a> Checker<'s, 'a> {
         }
     }
 }
+
+type ResolvedClassifier = (ClassId, Option<(Vec<TypeParamId>, Type)>);
 
 /// The key under which a call is recorded as unconstrained: the callee's address and the line.
 fn call_key(expr: &Expr<'_>) -> Option<(usize, u32)> {

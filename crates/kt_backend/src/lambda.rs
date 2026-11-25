@@ -532,7 +532,11 @@ pub fn lambda<'a>(
     };
     for (id, ty) in lambda.parameters.iter().zip(declared) {
         let descriptor = code::descriptor(ty)?;
-        body.parameter(*id, &descriptor, start);
+        if body.names.get(id).map(String::as_str) == Some("_") {
+            body.unnamed_parameter(*id, &descriptor);
+        } else {
+            body.parameter(*id, &descriptor, start);
+        }
         parameter_descriptors.push(descriptor);
     }
     // A non-null reference parameter is checked on entry, as a parameter of a function is.
@@ -549,7 +553,11 @@ pub fn lambda<'a>(
                 }
             )
         {
-            let name = body.names.get(id).cloned().unwrap_or_default();
+            let name = match body.names.get(id).map(String::as_str) {
+                Some("_") => "<unused var>".to_owned(),
+                Some(name) => name.to_owned(),
+                None => String::new(),
+            };
             body.insn(Insn::Var(op::ALOAD, i32::from(slot)));
             body.insn(Insn::Ldc(Constant::String(name)));
             body.insn(Insn::Method(

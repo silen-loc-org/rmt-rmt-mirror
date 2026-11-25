@@ -610,7 +610,6 @@ pub fn class<'a>(
     {
         methods.push(zero_arg_default_constructor(&name, &parameters)?);
     }
-    methods.extend(lambdas);
     if symbol.is_data && object {
         let simple = symbol
             .id
@@ -642,6 +641,7 @@ pub fn class<'a>(
             &class_scope,
         )?);
     }
+    methods.extend(lambdas);
     if sealed {
         methods.push(sealed_marker_constructor(
             &name,
@@ -2254,6 +2254,27 @@ fn enum_class<'a>(
             invisible_annotations: vec![annotation("Lorg/jetbrains/annotations/NotNull;")],
         });
     }
+    // A constructor property is a private field, emitted BEFORE the enum entry static fields
+    // (matching kotlinc's field order), with its generic `Signature` and nullability annotation.
+    for property in symbol
+        .properties
+        .iter()
+        .filter(|property| property.constructor_parameter.is_some())
+    {
+        let descriptor = code::descriptor(&property.ty)?;
+        fields.push(FieldNode {
+            access: op::ACC_PRIVATE | op::ACC_FINAL,
+            name: property.name.clone(),
+            descriptor,
+            signature: generic_property_signature(&property.ty, &[])?,
+            constant: None::<Constant>,
+            visible_annotations: Vec::new(),
+            invisible_annotations: nullability(&property.ty)
+                .map(annotation)
+                .into_iter()
+                .collect(),
+        });
+    }
     fields.extend(entries.iter().map(|entry| FieldNode {
         access: op::ACC_PUBLIC | op::ACC_STATIC | op::ACC_FINAL | op::ACC_ENUM,
         name: entry.clone(),
@@ -2263,24 +2284,6 @@ fn enum_class<'a>(
         visible_annotations: Vec::new(),
         invisible_annotations: Vec::new(),
     }));
-    // A constructor property is a private field, which the constructor stores.
-    let property_fields: Vec<(String, String)> = symbol
-        .properties
-        .iter()
-        .filter(|property| property.constructor_parameter.is_some())
-        .map(|property| Ok((property.name.clone(), code::descriptor(&property.ty)?)))
-        .collect::<Result<_, String>>()?;
-    for (field, descriptor) in &property_fields {
-        fields.push(FieldNode {
-            access: op::ACC_PRIVATE | op::ACC_FINAL,
-            name: field.clone(),
-            descriptor: descriptor.clone(),
-            signature: None,
-            constant: None::<Constant>,
-            visible_annotations: Vec::new(),
-            invisible_annotations: Vec::new(),
-        });
-    }
     let synthetic = op::ACC_PRIVATE | op::ACC_STATIC | op::ACC_FINAL | op::ACC_SYNTHETIC;
     for (field, descriptor) in [
         ("$VALUES", array.as_str()),
@@ -2302,6 +2305,17 @@ fn enum_class<'a>(
         .iter()
         .map(|parameter| Ok((parameter.name.clone(), code::descriptor(&parameter.ty)?)))
         .collect::<Result<_, String>>()?;
+    let enum_ctor_sig = {
+        let mut text = String::from("(");
+        for parameter in &constructor.params {
+            match parameter_generic_signature(&parameter.ty, facades)? {
+                Some(sig) => text.push_str(&sig),
+                None => text.push_str(&code::descriptor(&parameter.ty)?),
+            }
+        }
+        text.push_str(")V");
+        Some(text)
+    };
     let stored: Vec<Option<(String, String)>> = constructor
         .params
         .iter()
@@ -2322,7 +2336,30 @@ fn enum_class<'a>(
         &parameters,
         &stored,
         &enum_constructor_descriptor,
+        enum_ctor_sig,
     )];
+    // A public constructor property has a getter (emitted before member functions); a private one
+    // is read directly from its field.
+    for property in symbol
+        .properties
+        .iter()
+        .filter(|property| property.constructor_parameter.is_some())
+        .filter(|property| property.visibility != Visibility::Private)
+    {
+        let descriptor = code::descriptor(&property.ty)?;
+        let mut getter = getter_method(
+            &name,
+            checked.line,
+            property,
+            &code::getter_name(&property.name),
+            &descriptor,
+            None,
+            facades,
+        )?;
+        getter.signature = generic_property_signature(&property.ty, &[])?
+            .map(|signature| format!("(){signature}"));
+        methods.push(getter);
+    }
     let mut signatures = Vec::new();
     for function in &checked.functions {
         let (method, produced, signature) =
@@ -2336,24 +2373,6 @@ fn enum_class<'a>(
         )?);
         methods.extend(crate::facade::overload_methods(function, &name)?);
         signatures.push(signature);
-    }
-    // A public constructor property has a getter; a private one is read in the class.
-    for property in symbol
-        .properties
-        .iter()
-        .filter(|property| property.constructor_parameter.is_some())
-        .filter(|property| property.visibility != Visibility::Private)
-    {
-        let descriptor = code::descriptor(&property.ty)?;
-        methods.push(getter_method(
-            &name,
-            checked.line,
-            property,
-            &code::getter_name(&property.name),
-            &descriptor,
-            None,
-            facades,
-        )?);
     }
     methods.push(enum_values(&name, &array));
     methods.push(enum_value_of(&name));
@@ -2390,6 +2409,64 @@ fn enum_class<'a>(
         alias: None,
         parameter_name: None,
     };
+    let enum_ctor_params: Vec<ValueParameter> = constructor
+        .params
+        .iter()
+        .map(|parameter| {
+            Ok::<_, String>(ValueParameter {
+                noinline: parameter.noinline,
+                name: parameter.name.clone(),
+                class_name: code::metadata_class(&parameter.ty)?,
+                nullable: code::is_marked_nullable(&parameter.ty),
+                type_parameter: None,
+                arguments: code::type_argument_refs(&[], &[], &parameter.ty)?,
+                declares_default: parameter.has_default,
+                alias: code::type_alias_ref(&[], &[], &parameter.ty)?,
+                extension: parameter.ty.is_extension_function(),
+                vararg_element: None,
+            })
+        })
+        .collect::<Result<_, _>>()?;
+    let mut enum_property_signatures = Vec::new();
+    for property in symbol
+        .properties
+        .iter()
+        .filter(|property| property.constructor_parameter.is_some())
+    {
+        let descriptor = code::descriptor(&property.ty)?;
+        let private_prop = property.visibility == Visibility::Private;
+        enum_property_signatures.push(PropertySignature {
+            declared: property
+                .declaration
+                .map_or(checked.line, |declaration| declaration.line),
+            has_field: true,
+            field_name: None,
+            getter_flags: 0,
+            arguments: code::type_argument_refs(&[], &[], &property.ty)?,
+            type_parameter: None,
+            field_descriptor: None,
+            flags: if private_prop { 514 } else { 0 },
+            name: property.name.clone(),
+            class_name: code::metadata_class(&property.ty)?,
+            nullable: code::is_marked_nullable(&property.ty),
+            alias: code::type_alias_ref(&[], &[], &property.ty)?,
+            extension: property.ty.is_extension_function(),
+            backing_field_annotations: Vec::new(),
+            jvm_flags: 0,
+            getter_name: if private_prop {
+                String::new()
+            } else {
+                code::getter_name(&property.name)
+            },
+            getter_descriptor: if private_prop {
+                String::new()
+            } else {
+                format!("(){descriptor}")
+            },
+            setter_name: String::new(),
+            setter_descriptor: String::new(),
+        });
+    }
     let (d1, d2) = encode_class(
         &name,
         visibility + ENUM_KIND + ENUM_HAS_ENTRIES,
@@ -2399,12 +2476,12 @@ fn enum_class<'a>(
         &[],
         Some(&ConstructorSignature {
             jvm_name: None,
-            parameters: Vec::new(),
-            descriptor: ENUM_CONSTRUCTOR_DESCRIPTOR.to_owned(),
+            parameters: enum_ctor_params,
+            descriptor: enum_constructor_descriptor.clone(),
             flags: PRIVATE_VISIBILITY,
         }),
         &[],
-        &[],
+        &enum_property_signatures,
         &signatures,
         &[],
         entries,
@@ -2417,6 +2494,13 @@ fn enum_class<'a>(
         None,
         &[],
     );
+    let mut inner_classes = Vec::new();
+    if symbol.id.relative.contains('.') {
+        inner_classes.push(inner_class_entry(&symbol.id));
+    }
+    if let Some(companion) = &symbol.companion {
+        inner_classes.push(inner_class_entry(companion));
+    }
     Ok(ClassNode {
         version: JAVA_8_MAJOR_VERSION,
         access: if private { 0 } else { op::ACC_PUBLIC }
@@ -2432,7 +2516,7 @@ fn enum_class<'a>(
         outer: None,
         copy_order: false,
         header_outer: None,
-        inner_classes: Vec::new(),
+        inner_classes,
         visible_annotations: vec![metadata_annotation(CLASS_KIND, d1, d2)],
         invisible_annotations: Vec::new(),
         fields,
@@ -2458,6 +2542,7 @@ fn enum_constructor(
     parameters: &[(String, String)],
     stored: &[Option<(String, String)>],
     descriptor: &str,
+    signature: Option<String>,
 ) -> MethodNode {
     let mut code = Code::default();
     let start = code.new_label();
@@ -2499,11 +2584,7 @@ fn enum_constructor(
         access: op::ACC_PRIVATE,
         name: "<init>".to_owned(),
         descriptor: descriptor.to_owned(),
-        signature: if parameters.is_empty() {
-            Some("()V".to_owned())
-        } else {
-            None
-        },
+        signature,
         exceptions: Vec::new(),
         visible_annotations: Vec::new(),
         invisible_annotations: Vec::new(),
@@ -2930,14 +3011,10 @@ fn companion_statics<'a>(
                 signature: None,
                 constant: Some(constant),
                 visible_annotations: Vec::new(),
-                invisible_annotations: if private {
-                    Vec::new()
-                } else {
-                    nullability(&property.ty)
-                        .map(annotation)
-                        .into_iter()
-                        .collect()
-                },
+                invisible_annotations: nullability(&property.ty)
+                    .map(annotation)
+                    .into_iter()
+                    .collect(),
             });
             continue;
         }
@@ -3029,9 +3106,7 @@ fn companion_statics<'a>(
             visible_annotations: Vec::new(),
             invisible_annotations: invisible.clone(),
         });
-        if !jvm_field
-            && (property.visibility != Visibility::Private || !companion.functions.is_empty())
-        {
+        if !jvm_field && property.visibility != Visibility::Private {
             let mut accessor = Code::default();
             let accessor_start = accessor.new_label();
             accessor.mark(accessor_start);
@@ -3062,6 +3137,20 @@ fn companion_statics<'a>(
         code.function_name = function;
         code.reference_scope = None;
         let pushed = pushed?;
+        if let Some(text) = code::platform_text(initializer)
+            && pushed.starts_with('L')
+            && !code::is_nullable(&property.ty)
+        {
+            code.op(op::DUP);
+            code.insn(Insn::Ldc(Constant::String(text)));
+            code.insn(Insn::Method(
+                op::INVOKESTATIC,
+                "kotlin/jvm/internal/Intrinsics".to_owned(),
+                "checkNotNullExpressionValue".to_owned(),
+                "(Ljava/lang/Object;Ljava/lang/String;)V".to_owned(),
+                false,
+            ));
+        }
         code::checkcast_parameter(&mut code, initializer, &pushed, &property.ty)?;
         code.insn(Insn::Field(
             op::PUTSTATIC,
@@ -4255,6 +4344,15 @@ fn interface_supertypes(
     facades: &Module<'_>,
     scope: &[(kt_front::types::TypeParamId, String)],
 ) -> Result<(Vec<String>, SupertypeMetadata), String> {
+    interface_supertypes_in(supertypes, facades, &[], scope)
+}
+
+fn interface_supertypes_in(
+    supertypes: &[Type],
+    facades: &Module<'_>,
+    class_scope: &[(kt_front::types::TypeParamId, String)],
+    scope: &[(kt_front::types::TypeParamId, String)],
+) -> Result<(Vec<String>, SupertypeMetadata), String> {
     let interfaces: Vec<&Type> = supertypes
         .iter()
         .filter(
@@ -4271,13 +4369,14 @@ fn interface_supertypes(
     let metadata = interfaces
         .iter()
         .filter_map(|ty| match ty {
-            // A supertype names a type parameter of the class by its name, not its index.
-            Type::Class { id, .. } => Some(code::type_argument_refs(&[], scope, ty).and_then(
-                |arguments| {
-                    let alias = code::type_alias_ref(&[], scope, ty)?;
+            // A named class's supertype names its own type parameters by name (`class_scope = &[]`);
+            // an anonymous class encodes enclosing type parameters by ID (`class_scope = scope`).
+            Type::Class { id, .. } => Some(
+                code::type_argument_refs(class_scope, scope, ty).and_then(|arguments| {
+                    let alias = code::type_alias_ref(class_scope, scope, ty)?;
                     Ok((id.internal_name(), arguments, alias))
-                },
-            )),
+                }),
+            ),
             _ => None,
         })
         .collect::<Result<_, String>>()?;
@@ -4315,8 +4414,16 @@ fn generic_property_signature(
 
 /// The generic form of a parameter's type in a `Signature`, with the wildcards of its type arguments.
 fn parameter_generic_signature(ty: &Type, facades: &Module<'_>) -> Result<Option<String>, String> {
-    if generic_needed(ty, &[]) {
-        code::parameter_generic_descriptor(ty, &[], facades).map(Some)
+    parameter_generic_signature_in(ty, &[], facades)
+}
+
+fn parameter_generic_signature_in(
+    ty: &Type,
+    scope: &[(kt_front::types::TypeParamId, String)],
+    facades: &Module<'_>,
+) -> Result<Option<String>, String> {
+    if generic_needed(ty, scope) {
+        code::parameter_generic_descriptor(ty, scope, facades).map(Some)
     } else {
         Ok(None)
     }
@@ -4447,7 +4554,26 @@ fn anonymous_class<'a>(
 ) -> Result<ClassNode, String> {
     let symbol = &checked.symbol;
     let name = symbol.id.internal_name();
-    let (interfaces, interface_metadata) = interface_supertypes(&symbol.supertypes, facades, &[])?;
+    let mut enclosing_scope: Vec<(kt_front::types::TypeParamId, String)> = Vec::new();
+    if let Some(enclosing) = &checked.enclosing {
+        if let Owner::Class(owner_class) = &enclosing.owner {
+            enclosing_scope.extend(facades.class_type_scope(&owner_class.internal_name()));
+        }
+        enclosing_scope.extend(
+            enclosing
+                .type_params
+                .iter()
+                .filter_map(|id| facades.type_param_name(*id).map(|name| (*id, name))),
+        );
+    } else if let Some(prop_owner) = &checked.property_owner {
+        enclosing_scope.extend(facades.class_type_scope(&prop_owner.internal_name()));
+    }
+    let (interfaces, interface_metadata) = interface_supertypes_in(
+        &symbol.supertypes,
+        facades,
+        &enclosing_scope,
+        &enclosing_scope,
+    )?;
     let superclass_type = symbol.supertypes.iter().find(|ty| {
         matches!(
             ty,
@@ -4469,8 +4595,13 @@ fn anonymous_class<'a>(
         Some(ty) => code::type_alias_ref(&[], &[], ty)?,
         None => None,
     };
-    let signature = supertype_signature(&superclass, &symbol.supertypes, facades, &[])?;
-    let mut fields = Fields::default();
+    let signature =
+        supertype_signature(&superclass, &symbol.supertypes, facades, &enclosing_scope)?;
+    let mut fields = Fields {
+        type_params: enclosing_scope.clone(),
+        anonymous_class: true,
+        ..Fields::default()
+    };
     let mut captured_values = Vec::new();
     let mut field_nodes = Vec::new();
     for (capture, needs_field) in &checked.captures {
@@ -4536,7 +4667,9 @@ fn anonymous_class<'a>(
             }
         };
         let field_signature = match capture {
-            Capture::Local { ty, .. } => generic_property_signature(ty, &[])?,
+            Capture::Local { ty, .. } | Capture::Receiver { ty, .. } => {
+                generic_property_signature(ty, &enclosing_scope)?
+            }
             _ => None,
         };
         field_nodes.push(FieldNode {
@@ -4549,7 +4682,9 @@ fn anonymous_class<'a>(
             invisible_annotations: Vec::new(),
         });
         let generic = match capture {
-            Capture::Local { ty, .. } => parameter_generic_signature(ty, facades)?,
+            Capture::Local { ty, .. } | Capture::Receiver { ty, .. } => {
+                parameter_generic_signature_in(ty, &enclosing_scope, facades)?
+            }
             _ => None,
         };
         captured_values.push(AnonymousParameter {
@@ -4725,8 +4860,6 @@ fn anonymous_class<'a>(
         }
     }
     methods.extend(lambdas);
-    methods.extend(invoke_bridge);
-    override_bridges(checked, &name, &mut methods)?;
     let mut bridged: Vec<(String, String)> = Vec::new();
     for interface in &interfaces {
         for (method, descriptor, parameters, _) in facades.interface_defaults(interface) {
@@ -4759,6 +4892,8 @@ fn anonymous_class<'a>(
             }
         }
     }
+    methods.extend(invoke_bridge);
+    override_bridges(checked, &name, &mut methods)?;
     let super_name_metadata = if superclass == "java/lang/Object" {
         "kotlin/Any".to_owned()
     } else {
@@ -4804,7 +4939,7 @@ fn anonymous_class<'a>(
             Some((
                 owner,
                 Some((
-                    enclosing.name.clone(),
+                    code::method_name(enclosing),
                     code::function_descriptor(enclosing)?,
                 )),
             ))

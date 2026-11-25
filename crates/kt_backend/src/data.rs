@@ -180,7 +180,7 @@ pub fn members<'a>(
         methods.push(hash_code(class, properties, &descriptors, module)?);
     }
     if !has_equals {
-        methods.push(equals(class, properties, &descriptors));
+        methods.push(equals(class, properties, &descriptors, module));
     }
     Ok(methods)
 }
@@ -589,6 +589,7 @@ fn equals<'a>(
     class: &str,
     properties: &[Rc<PropertySymbol<'a>>],
     descriptors: &[String],
+    module: &Module<'a>,
 ) -> MethodNode {
     let mut code = Code::default();
     let start = code.new_label();
@@ -650,6 +651,10 @@ fn equals<'a>(
                     false,
                 ));
                 code.insn(Insn::Jump(op::IFEQ, next));
+            }
+            _ if matches!(&property.ty, Type::Class { id, .. } if module.is_enum(&id.internal_name())) =>
+            {
+                code.insn(Insn::Jump(op::IF_ACMPEQ, next));
             }
             _ => {
                 code.insn(Insn::Method(

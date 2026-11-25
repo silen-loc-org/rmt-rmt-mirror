@@ -252,6 +252,8 @@ pub fn member_functions<'a>(
                         for (mine, theirs) in params.iter_mut().zip(&function.params) {
                             mine.has_default |= theirs.has_default;
                         }
+                        let mut flags = nearest.flags.clone();
+                        flags.default_return_type = Some(function.return_type.clone());
                         found[index].symbol = Rc::new(FunctionSymbol {
                             contract: Rc::clone(&nearest.contract),
                             name: nearest.name.clone(),
@@ -264,7 +266,7 @@ pub fn member_functions<'a>(
                             return_type: nearest.return_type.clone(),
                             visibility: nearest.visibility,
                             modality: nearest.modality,
-                            flags: nearest.flags.clone(),
+                            flags,
                             jvm_name: nearest.jvm_name.clone(),
                             jvm_descriptor: nearest.jvm_descriptor.clone(),
                             origin: nearest.origin,

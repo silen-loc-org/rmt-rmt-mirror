@@ -424,19 +424,8 @@ pub fn encode_class(
         .map(|constructor| constructor_message(&mut strings, constructor))
         .collect();
 
-    // The enum entries are numbered after the constructors and before the members, as kotlinc numbers
-    // them; their messages are written after the members.
-    let entry_messages: Vec<Message> = enum_entries
-        .iter()
-        .map(|entry| {
-            let mut message = Message::new();
-            message.int32(FIELD_ENUM_ENTRY_NAME, strings.string_index(entry));
-            message
-        })
-        .collect();
-
-    // The strings of the members are numbered in the order of their declarations, as kotlinc numbers
-    // them: a property and a function are ordered by their lines, and a property comes first on a tie.
+    // When an enum has constructor properties (declared on the class header), kotlinc numbers those
+    // properties BEFORE the enum entries, and then numbers the enum entries before the body members.
     let mut members: Vec<(u32, u8, usize)> = properties
         .iter()
         .enumerate()
@@ -451,13 +440,36 @@ pub fn encode_class(
     members.sort_by_key(|(declared, kind, _)| (*declared, *kind));
     let mut property_messages = Vec::with_capacity(properties.len());
     let mut function_messages = Vec::with_capacity(functions.len());
-    for (_, kind, index) in members {
-        if kind == 0 {
-            property_messages.push(property_message(&mut strings, &properties[index]));
-        } else {
-            function_messages.push(function_message(&mut strings, &functions[index]));
+    let entry_messages: Vec<Message> = if enum_entries.is_empty() {
+        for (_, kind, index) in members {
+            if kind == 0 {
+                property_messages.push(property_message(&mut strings, &properties[index]));
+            } else {
+                function_messages.push(function_message(&mut strings, &functions[index]));
+            }
         }
-    }
+        Vec::new()
+    } else {
+        for (_, kind, index) in &members {
+            if *kind == 0 {
+                property_messages.push(property_message(&mut strings, &properties[*index]));
+            }
+        }
+        let entries = enum_entries
+            .iter()
+            .map(|entry| {
+                let mut message = Message::new();
+                message.int32(FIELD_ENUM_ENTRY_NAME, strings.string_index(entry));
+                message
+            })
+            .collect();
+        for (_, kind, index) in &members {
+            if *kind == 1 {
+                function_messages.push(function_message(&mut strings, &functions[*index]));
+            }
+        }
+        entries
+    };
 
     if let Some(message) = primary_message {
         class.message(FIELD_CLASS_CONSTRUCTOR, message);

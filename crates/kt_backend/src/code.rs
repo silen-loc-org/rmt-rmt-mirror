@@ -108,6 +108,9 @@ pub struct Fields {
     pub boxed_return: bool,
     /// Whether this function overrides an `operator` function (inheriting `IS_OPERATOR` in metadata).
     pub inherited_operator: bool,
+    /// Whether this function belongs to an anonymous object (whose methods share one `$lambda$N`
+    /// counter across the anonymous class).
+    pub anonymous_class: bool,
     /// Whether the member inherits `protected` visibility from an overridden superclass member.
     pub protected_override: bool,
     /// The JVM name of a local function lowered as a private static method of its file's facade.
@@ -182,6 +185,9 @@ pub struct Code<'a> {
     /// The source line of the enclosing call while evaluating its arguments (used for synthetic
     /// bridge line numbers on inline lambda classes such as `caseInsensitiveEnum$1`).
     pub current_call_line: Option<u32>,
+    /// Whether this method belongs to an anonymous object (sharing one `$lambda$N` counter across
+    /// all methods of the anonymous class).
+    pub anonymous_class: bool,
     /// The lambda methods of the body, in the order they were made, and how many lambdas so far.
     pub lambdas: Vec<kt_asm::tree::MethodNode>,
     pub lambda_count: u32,
@@ -328,6 +334,8 @@ impl<'a> Code<'a> {
             let index = self.lambda_count;
             self.lambda_count += 1;
             index
+        } else if self.anonymous_class {
+            facades.next_lambda(&self.owner, "")
         } else {
             facades.next_lambda(&self.owner, &self.function_name)
         }
@@ -543,6 +551,14 @@ impl<'a> Code<'a> {
     /// Declares a parameter in the next free slot, from the start of the method.
     pub fn parameter(&mut self, id: LocalId, descriptor: &str, start: usize) {
         self.declare(id, descriptor, start, true);
+    }
+
+    /// Allocates a parameter slot without adding a `LocalVariableTable` entry (for unused `_`
+    /// lambda parameters).
+    pub fn unnamed_parameter(&mut self, id: LocalId, descriptor: &str) {
+        let slot = self.next_slot;
+        self.slots.insert(id, (slot, descriptor.to_owned()));
+        self.next_slot += width(descriptor);
     }
 
     /// Declares a local whose value is in its slot, from `start` (after its store). Returns the slot.
@@ -1805,7 +1821,7 @@ fn expression_inner<'a>(
                 code.op(op::DUP);
                 code.insn(Insn::Ldc(Constant::String(format!(
                     "null cannot be cast to non-null type {}",
-                    kotlin_name(target)?
+                    kotlin_name(target, code, facades)?
                 ))));
                 code.insn(Insn::Method(
                     op::INVOKESTATIC,
@@ -2535,6 +2551,47 @@ fn template<'a>(
             format!("({parameter})Ljava/lang/String;"),
             false,
         ));
+        return Ok("Ljava/lang/String;".to_owned());
+    }
+    // Fold a string template whose parts are all compile-time string constants (including
+    // `const val` references) into a single `ldc`, as kotlinc's `ConstEvaluationLowering` does.
+    let mut folded = String::new();
+    let mut all_const = true;
+    for part in parts {
+        match part {
+            Expr::Const {
+                value: kt_front::fir::Constant::String(s),
+                ..
+            } => folded.push_str(s),
+            Expr::GetProperty {
+                property: kt_front::fir::PropertyTarget::Property(symbol),
+                extension: None,
+                ..
+            } if is_const_property(symbol) => {
+                let owner_key = match (&symbol.owner, &symbol.origin) {
+                    (Owner::Class(class), _) => Some(class.internal_name()),
+                    (Owner::Package { .. }, Origin::Source { file }) => {
+                        Some(facades[*file].clone())
+                    }
+                    _ => None,
+                };
+                if let Some(owner_key) = owner_key
+                    && let Some(Constant::String(s)) = facades.const_value(&owner_key, &symbol.name)
+                {
+                    folded.push_str(&s);
+                } else {
+                    all_const = false;
+                    break;
+                }
+            }
+            _ => {
+                all_const = false;
+                break;
+            }
+        }
+    }
+    if all_const {
+        code.insn(Insn::Ldc(Constant::String(folded)));
         return Ok("Ljava/lang/String;".to_owned());
     }
     let builder = "java/lang/StringBuilder";
@@ -3716,15 +3773,30 @@ fn get_property<'a>(
                 .map(|(outer, _)| outer)
         })
         .flatten();
-    if let Some(outer) = private_companion_outer
-        && code.owner == outer
-    {
-        code.insn(Insn::Field(
-            op::GETSTATIC,
-            outer,
-            symbol.name.clone(),
-            descriptor.clone(),
-        ));
+    if let Some(outer) = private_companion_outer {
+        if code.owner == outer {
+            code.insn(Insn::Field(
+                op::GETSTATIC,
+                outer,
+                symbol.name.clone(),
+                descriptor.clone(),
+            ));
+        } else {
+            facades.request_member(
+                &outer,
+                crate::access::Synthetic::CompanionField {
+                    field: symbol.name.clone(),
+                    descriptor: descriptor.clone(),
+                },
+            );
+            code.insn(Insn::Method(
+                op::INVOKESTATIC,
+                outer,
+                crate::access::companion_field_accessor(&symbol.name),
+                format!("(){descriptor}"),
+                false,
+            ));
+        }
         return Ok(descriptor);
     }
     let private_field = has_field
@@ -4069,6 +4141,21 @@ pub(crate) fn platform_text(value: &Expr<'_>) -> Option<String> {
     }
     match value {
         Expr::Call { function, .. } => Some(format!("{}(...)", function.name)),
+        Expr::GetProperty {
+            property: kt_front::fir::PropertyTarget::JavaAccessor { getter, .. },
+            ..
+        } => Some(format!("{}(...)", getter.name)),
+        Expr::GetProperty {
+            property: kt_front::fir::PropertyTarget::Property(symbol),
+            ..
+        } if symbol.visibility == kt_front::symbols::Visibility::Private
+            && matches!(symbol.owner, Owner::Class(ref c) if c.relative.ends_with(".Companion") || c.relative == "Companion") =>
+        {
+            Some(format!(
+                "{}(...)",
+                crate::access::companion_field_accessor(&symbol.name)
+            ))
+        }
         _ => platform_java_field(value).map(str::to_owned),
     }
 }
@@ -4562,6 +4649,18 @@ fn call_member<'a>(
             code.insn(Insn::Type(op::CHECKCAST, target));
         }
     }
+    // When calling an inherited `$default` method declared on a supertype (`LensBuilder.required$default`
+    // or `PathLensSpec.of$default`) on a subtype receiver (`BiDiLensBuilder` / `BiDiPathLensSpec`),
+    // cast the receiver to the declaring supertype before evaluating arguments.
+    if args.iter().any(|a| matches!(a, Argument::Default))
+        && let Owner::Class(declaring) = &function.owner
+        && pushed.starts_with('L')
+    {
+        let declaring_name = jvm_name(&declaring.internal_name());
+        if pushed != format!("L{declaring_name};") && declaring_name != "java/lang/Object" {
+            code.insn(Insn::Type(op::CHECKCAST, declaring_name));
+        }
+    }
     if call_line != 0 && call_line != receiver.line() {
         code.line(call_line);
     }
@@ -4583,6 +4682,12 @@ fn call_member<'a>(
             ..
         } => (op::INVOKESPECIAL, id.internal_name()),
         other => match erased_class(&other.ty()) {
+            Some(id)
+                if owner_is_interface(facades, &id)
+                    && matches!(&function.owner, Owner::Class(decl) if decl.internal_name() == "kotlin/Any") =>
+            {
+                (op::INVOKEVIRTUAL, "java/lang/Object".to_owned())
+            }
             Some(id) if owner_is_interface(facades, &id) => {
                 (op::INVOKEINTERFACE, jvm_name(&id.internal_name()))
             }
@@ -4640,7 +4745,10 @@ fn call_member<'a>(
         let close = descriptor
             .rfind(')')
             .expect("a descriptor has a closing parenthesis");
-        let return_part = &descriptor[close + 1..];
+        let return_part = match &function.flags.default_return_type {
+            Some(ty) => self::descriptor(ty)?,
+            None => descriptor[close + 1..].to_owned(),
+        };
         code.push_int(mask as i32);
         code.op(op::ACONST_NULL);
         code.insn(Insn::Method(
@@ -4654,7 +4762,7 @@ fn call_member<'a>(
             ),
             owner_is_interface(facades, declaring),
         ));
-        return Ok(return_part.to_owned());
+        return Ok(return_part);
     }
     code.insn(Insn::Method(
         opcode,
@@ -4922,6 +5030,20 @@ fn call_static_extension<'a>(
         code.line(receiver.line());
     }
     let pushed = expression(code, facades, receiver)?;
+    if let Some(text) = platform_text(receiver)
+        && pushed.starts_with('L')
+        && !is_nullable(receiver_type)
+    {
+        code.op(op::DUP);
+        code.insn(Insn::Ldc(Constant::String(text)));
+        code.insn(Insn::Method(
+            op::INVOKESTATIC,
+            "kotlin/jvm/internal/Intrinsics".to_owned(),
+            "checkNotNullExpressionValue".to_owned(),
+            "(Ljava/lang/Object;Ljava/lang/String;)V".to_owned(),
+            false,
+        ));
+    }
     if pushed != wanted {
         checkcast_parameter(code, receiver, &pushed, receiver_type)?;
     }
@@ -4936,10 +5058,27 @@ fn call_static_extension<'a>(
         + 1..]
         .to_owned();
     if mask == 0 {
+        let mut target_name = method_name(function);
+        if function.visibility == kt_front::symbols::Visibility::Private
+            && matches!(function.origin, Origin::Source { .. })
+            && code.owner != owner
+        {
+            let mut names = vec!["$receiver".to_owned()];
+            names.extend(function.params.iter().map(|p| p.name.clone()));
+            facades.request_member(
+                owner,
+                crate::access::Synthetic::StaticCall {
+                    name: target_name.clone(),
+                    descriptor: descriptor.clone(),
+                    names,
+                },
+            );
+            target_name = crate::access::call_accessor(&target_name);
+        }
         code.insn(Insn::Method(
             op::INVOKESTATIC,
             owner.to_owned(),
-            method_name(function),
+            target_name,
             descriptor,
             false,
         ));
@@ -5169,10 +5308,23 @@ fn call_source_function<'a>(
         + 1..]
         .to_owned();
     if mask == 0 {
+        let mut target_name = method_name(function);
+        if function.visibility == kt_front::symbols::Visibility::Private && code.owner != *facade {
+            let names = function.params.iter().map(|p| p.name.clone()).collect();
+            facades.request_member(
+                facade,
+                crate::access::Synthetic::StaticCall {
+                    name: target_name.clone(),
+                    descriptor: descriptor.clone(),
+                    names,
+                },
+            );
+            target_name = crate::access::call_accessor(&target_name);
+        }
         code.insn(Insn::Method(
             op::INVOKESTATIC,
             facade.clone(),
-            method_name(function),
+            target_name,
             descriptor,
             false,
         ));
@@ -5391,7 +5543,7 @@ fn try_expression<'a>(
     code.line(line);
     code.op(op::NOP);
     let value = part_value(code, facades, body, result)?;
-    store_value(code, &value, result, value_slot)?;
+    store_value(code, body, &value, result, value_slot)?;
     let body_end = code.new_label();
     code.mark(body_end);
     let end = code.new_label();
@@ -5421,7 +5573,7 @@ fn try_expression<'a>(
         let after = code.here();
         code.declare(catch.parameter, &exception, after, false);
         let value = part_value(code, facades, &catch.body, result)?;
-        store_value(code, &value, result, value_slot)?;
+        store_value(code, &catch.body, &value, result, value_slot)?;
         let catch_end = code.new_label();
         code.mark(catch_end);
         handler_ranges.push((handler, catch_end));
@@ -5479,14 +5631,34 @@ fn try_expression<'a>(
 
 /// The value of a `try` part, stored in the temporary of the `try` (or dropped for a `try` without a
 /// value).
+fn ends_with_null(expr: &Expr<'_>) -> bool {
+    match expr {
+        Expr::Const {
+            value: kt_front::fir::Constant::Null,
+            ..
+        } => true,
+        Expr::Block { statements, .. } => {
+            matches!(statements.last(), Some(Statement::Expr(last)) if ends_with_null(last))
+        }
+        _ => false,
+    }
+}
+
 fn store_value<'a>(
     code: &mut Code<'a>,
+    part: &Expr<'a>,
     value: &str,
     result: &str,
     slot: Option<u16>,
 ) -> Result<(), String> {
     match slot {
         Some(slot) if value == result || (value.starts_with('L') && result.starts_with('L')) => {
+            if value != result && result != OBJECT_DESCRIPTOR && !ends_with_null(part) {
+                code.insn(Insn::Type(
+                    op::CHECKCAST,
+                    result[1..result.len() - 1].to_owned(),
+                ));
+            }
             code.store(result, slot);
             Ok(())
         }
@@ -5754,12 +5926,22 @@ fn when_expression<'a>(
         .flat_map(|branch| branch.conditions.iter())
         .find_map(|condition| crate::enum_when::entry_condition(condition, *temporary))
         .map(|(class, _)| class);
+    let named_subject = code
+        .names
+        .get(temporary)
+        .filter(|name| !name.starts_with('<'))
+        .cloned();
+    let subject_scope = named_subject.as_ref().map(|_| code.open_scope());
     let (slot, descriptor) = match &**value {
         Expr::GetLocal { id, .. } if code.slots.contains_key(id) => code.slot_of(*id),
         other => {
             let descriptor = expression(code, facades, other)?;
             let slot = code.temporary(&descriptor);
             code.store(&descriptor, slot);
+            if let Some(name) = &named_subject {
+                let after = code.here();
+                code.name_local(name, &descriptor, slot, after);
+            }
             (slot, descriptor)
         }
     };
@@ -5796,6 +5978,10 @@ fn when_expression<'a>(
         )?;
     } else {
         return Err("a when over this type is not lowered yet".to_owned());
+    }
+    if let Some(scope) = subject_scope {
+        let end = code.here();
+        code.close_scope(scope, end);
     }
     code.free_temporaries(saved);
     Ok(result.unwrap_or("V").to_owned())
@@ -6039,12 +6225,60 @@ fn instance_when<'a>(
 }
 
 /// The JVM internal name of a class type, such as `Shape` or `java/lang/String`.
-/// The name of a class type as the message of a failed cast writes it: its package and class names
-/// with dots, such as `java.net.HttpURLConnection`.
-fn kotlin_name(ty: &Type) -> Result<String, String> {
+/// The name of a type as the message of a failed cast writes it (`java.net.HttpURLConnection`,
+/// `org.http4k.lens.BiDiPathLens<OUT of org.http4k.lens.BiDiPathLensSpec>`).
+fn kotlin_name(ty: &Type, code: &Code<'_>, facades: &Module<'_>) -> Result<String, String> {
     match ty {
-        Type::Class { id, .. } if id.package.is_empty() => Ok(format!("<root>.{}", id.relative)),
-        Type::Class { id, .. } => Ok(format!("{}.{}", id.package, id.relative).replace('/', ".")),
+        Type::Class {
+            id, args, nullable, ..
+        } => {
+            let base = if id.package.is_empty() {
+                format!("<root>.{}", id.relative)
+            } else {
+                format!("{}.{}", id.package, id.relative).replace('/', ".")
+            };
+            let mut text = base;
+            if !args.is_empty() {
+                text.push('<');
+                for (i, arg) in args.iter().enumerate() {
+                    if i > 0 {
+                        text.push_str(", ");
+                    }
+                    match arg {
+                        TypeArg::Star => text.push('*'),
+                        TypeArg::Type(variance, inner) => {
+                            match variance {
+                                Variance::In => text.push_str("in "),
+                                Variance::Out => text.push_str("out "),
+                                Variance::Invariant => {}
+                            }
+                            text.push_str(&kotlin_name(inner, code, facades)?);
+                        }
+                    }
+                }
+                text.push('>');
+            }
+            if *nullable {
+                text.push('?');
+            }
+            Ok(text)
+        }
+        Type::Param { id, nullable, .. } => {
+            let name = facades
+                .type_param_name(*id)
+                .unwrap_or_else(|| "T".to_owned());
+            let owner = code.owner.replace(['/', '$'], ".");
+            let mut text = if owner.is_empty() {
+                name
+            } else {
+                format!("{name} of {owner}")
+            };
+            if *nullable {
+                text.push('?');
+            }
+            Ok(text)
+        }
+        Type::Flexible(lower, _) => kotlin_name(lower, code, facades),
         other => Err(format!("a cast to {other:?} is not lowered yet")),
     }
 }
@@ -7753,6 +7987,7 @@ pub fn jvm_name(internal: &str) -> String {
         return format!("kotlin/jvm/functions/Function{arity}");
     }
     match internal {
+        "kotlin/Any" => "java/lang/Object",
         "kotlin/collections/List" | "kotlin/collections/MutableList" => "java/util/List",
         "kotlin/collections/Collection" | "kotlin/collections/MutableCollection" => {
             "java/util/Collection"

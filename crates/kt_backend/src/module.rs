@@ -151,11 +151,16 @@ pub struct Module<'a> {
     /// Internal names of `sealed class` declarations in the module (subclasses pass a
     /// `DefaultConstructorMarker` to the sealed superclass's synthetic constructor).
     sealed_classes: std::collections::HashSet<String>,
+    /// Internal names of `enum class` declarations in the module (`data class` `equals` compares
+    /// enum fields with `if_acmpeq` instead of `Intrinsics.areEqual`).
+    enum_classes: std::collections::HashSet<String>,
     /// Mangled module name suffix for `internal` members (`http4k_core`, or `main` by default).
     module_suffix: String,
     /// Each source class's `(type_params, supertypes)`, for substituting inherited `$DefaultImpls`
     /// generic signatures across superinterfaces.
     class_hierarchy: HashMap<String, (Vec<TypeParamId>, Vec<Type>)>,
+    /// Each source class's `(TypeParamId, name)` scope, for anonymous objects nested inside it.
+    class_scopes: HashMap<String, Vec<(TypeParamId, String)>>,
 }
 
 /// The declared variance of a class's type parameters (`in`, `out` or invariant), and whether the
@@ -476,9 +481,62 @@ impl<'a> Module<'a> {
                 })
                 .map(|class| class.symbol.id.internal_name())
                 .collect(),
+            enum_classes: check
+                .classes
+                .iter()
+                .flatten()
+                .filter(|class| class.symbol.kind == kt_front::symbols::ClassKind::Enum)
+                .map(|class| class.symbol.id.internal_name())
+                .collect(),
             module_suffix: module.unwrap_or("main").replace('-', "_"),
             class_hierarchy,
+            class_scopes: check
+                .classes
+                .iter()
+                .flatten()
+                .filter(|class| !class.symbol.type_params.is_empty())
+                .map(|class| {
+                    let scope = class
+                        .symbol
+                        .type_params
+                        .iter()
+                        .copied()
+                        .zip(
+                            class
+                                .symbol
+                                .type_param_names
+                                .iter()
+                                .map(|(name, _)| name.clone()),
+                        )
+                        .collect();
+                    (class.symbol.id.internal_name(), scope)
+                })
+                .collect(),
         }
+    }
+
+    /// Whether a class (in this module or on the classpath) is an `enum class`.
+    pub fn is_enum(&self, internal: &str) -> bool {
+        if self.enum_classes.contains(internal) {
+            return true;
+        }
+        let Ok(Some(bytes)) = self.classpath.class_file(&crate::code::jvm_name(internal)) else {
+            return false;
+        };
+        let node = kt_asm::reader::read_class(&bytes);
+        node.access & kt_asm::opcodes::ACC_ENUM != 0
+    }
+
+    /// The declared `(TypeParamId, name)` scope of a source class, if any.
+    pub fn class_type_scope(&self, internal: &str) -> Vec<(TypeParamId, String)> {
+        self.class_scopes.get(internal).cloned().unwrap_or_default()
+    }
+
+    /// The source name of a type parameter by id.
+    pub fn type_param_name(&self, id: TypeParamId) -> Option<String> {
+        self.type_params
+            .get(id.0 as usize)
+            .map(|data| data.name.clone())
     }
 
     /// The compile-time `ConstantValue` of a Java `static final` field (`Deflater.DEFAULT_COMPRESSION`).
