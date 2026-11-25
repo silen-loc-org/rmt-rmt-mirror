@@ -303,6 +303,7 @@ pub fn class<'a>(
         }
         let private = property.visibility == Visibility::Private;
         let internal = property.visibility == Visibility::Internal;
+        let protected = property.visibility == Visibility::Protected;
         let getter = if internal {
             format!(
                 "{}${}",
@@ -361,6 +362,8 @@ pub fn class<'a>(
                     DELEGATED_PROPERTY_FLAGS | if overriding { OPEN_BITS } else { 0 }
                 } else if private {
                     514
+                } else if protected {
+                    516 | if overriding { OPEN_BITS } else { 0 }
                 } else if internal {
                     512 | if overriding { OPEN_BITS } else { 0 }
                 } else if overriding {
@@ -369,7 +372,13 @@ pub fn class<'a>(
                     0
                 })
                 .max(if property.is_var && !private {
-                    if internal { 512 } else { 518 }
+                    if protected {
+                        516
+                    } else if internal {
+                        512
+                    } else {
+                        518
+                    }
                 } else {
                     0
                 }) | if property.is_var {
@@ -380,6 +389,8 @@ pub fn class<'a>(
                     HAS_CONSTANT_BIT
                         | if private {
                             514
+                        } else if protected {
+                            516
                         } else if internal {
                             512
                         } else {
@@ -566,11 +577,11 @@ pub fn class<'a>(
         }
         methods.push(method);
         lambdas.extend(produced);
-        methods.extend(crate::facade::default_method(
-            function,
-            facades,
-            Some(&name),
-        )?);
+        let mut default_methods = crate::facade::default_method(function, facades, Some(&name))?;
+        if !default_methods.is_empty() {
+            methods.push(default_methods.remove(0));
+            lambdas.extend(default_methods);
+        }
         methods.extend(crate::facade::overload_methods(function, &name)?);
         signatures.push(signature);
     }
@@ -601,15 +612,6 @@ pub fn class<'a>(
             )?);
         }
     }
-    // When every primary constructor parameter has a default value, kotlinc emits a zero-arg
-    // constructor after the class's member functions (before lambda helpers).
-    if !private_constructor
-        && !parameters.is_empty()
-        && checked.constructor_defaults.len() == parameters.len()
-        && checked.constructor_defaults.iter().all(Option::is_some)
-    {
-        methods.push(zero_arg_default_constructor(&name, &parameters)?);
-    }
     if symbol.is_data && object {
         let simple = symbol
             .id
@@ -639,7 +641,17 @@ pub fn class<'a>(
             &constructor_properties,
             &checked.functions,
             &class_scope,
+            facades,
         )?);
+    }
+    // When every primary constructor parameter has a default value, kotlinc emits a zero-arg
+    // constructor after the class's member functions and data-class members (before lambda helpers).
+    if !private_constructor
+        && !parameters.is_empty()
+        && checked.constructor_defaults.len() == parameters.len()
+        && checked.constructor_defaults.iter().all(Option::is_some)
+    {
+        methods.push(zero_arg_default_constructor(&name, &parameters)?);
     }
     methods.extend(lambdas);
     if sealed {
@@ -1648,12 +1660,18 @@ fn overrides(property: &kt_front::symbols::PropertySymbol<'_>) -> bool {
             .is_some_and(|parameter| parameter.modifiers.has("override"))
 }
 
-/// The access of a getter: an `override` getter is open, the others are final.
+/// The access of a getter: visibility matches the property (`protected` -> `ACC_PROTECTED`), and
+/// an `override` or `open` getter is not `final`.
 fn getter_access(property: &kt_front::symbols::PropertySymbol<'_>) -> i32 {
-    if overrides(property) {
-        op::ACC_PUBLIC
+    let vis = match property.visibility {
+        Visibility::Protected => op::ACC_PROTECTED,
+        Visibility::Private => op::ACC_PRIVATE,
+        _ => op::ACC_PUBLIC,
+    };
+    if overrides(property) || property.modality == Modality::Open {
+        vis
     } else {
-        op::ACC_PUBLIC | op::ACC_FINAL
+        vis | op::ACC_FINAL
     }
 }
 

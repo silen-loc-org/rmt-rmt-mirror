@@ -119,6 +119,7 @@ pub fn compile<'a>(
             });
             shared.end_body(index, stash);
             let mut class = lowered?;
+            shared.add_enum_mappings(&class.name);
             attach_source_map(&mut class, smap);
             if let Some((owner, method)) = &class.outer {
                 let kotlin_method = checked

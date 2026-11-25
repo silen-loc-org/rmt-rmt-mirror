@@ -199,6 +199,11 @@ pub struct Checker<'s, 'a> {
     /// The key of the receiver of the function checked last, when it is an extension.
     pub last_function_key: u32,
     pub anonymous_count: HashMap<String, u32>,
+    /// Per-`(package/outer$name)` 0-based lambda ordinal counter assigned in source order
+    /// (default parameters first, then function body).
+    pub lambda_ordinals: HashMap<String, u32>,
+    /// Nesting depth of lambdas currently being checked (`0` = top level of current function).
+    pub lambda_depth: u32,
     /// The captures of each local function checked so far, by the checker's key.
     pub local_captures: HashMap<u32, Vec<Capture>>,
     pub context: TypeContext,
@@ -386,6 +391,8 @@ impl<'s, 'a> Checker<'s, 'a> {
             property_scope: None,
             last_function_key: 0,
             anonymous_count: HashMap::new(),
+            lambda_ordinals: HashMap::new(),
+            lambda_depth: 0,
             local_captures: HashMap::new(),
             context,
             locals: Vec::new(),
@@ -841,8 +848,10 @@ impl<'s, 'a> Checker<'s, 'a> {
             }
             for entry in &body.enum_entries {
                 if let Some(entry_body) = &entry.body {
+                    let entry_id = self.anonymous_class_id();
                     bodies += self
                         .check_anonymous_members(
+                            entry_id,
                             entry_body,
                             vec![Type::simple(id.clone())],
                             None,
@@ -1065,13 +1074,14 @@ impl<'s, 'a> Checker<'s, 'a> {
     /// members, then its member bodies are checked with it as `this`.
     pub fn check_anonymous_members(
         &mut self,
+        id: ClassId,
         body: &'a ast::ClassBody,
         supertypes: Vec<Type>,
         super_call: Option<Expr<'a>>,
         line: u32,
     ) -> Result<(ClassId, usize, Vec<Capture>), String> {
         let property_owner = self.property_scope.as_ref().map(|(class, _)| class.clone());
-        let id = self.anonymous_class_id();
+        let saved_lambda_depth = std::mem::replace(&mut self.lambda_depth, 0);
         let owner = Owner::Class(id.clone());
         let origin = Origin::Source { file: self.file };
         let mut functions = Vec::new();
@@ -1172,7 +1182,11 @@ impl<'s, 'a> Checker<'s, 'a> {
                     {
                         bodies += 1;
                         let line = property.line;
+                        let saved_prop = self
+                            .property_scope
+                            .replace((id.clone(), symbol.name.clone()));
                         self.check_property(&symbol)?;
+                        self.property_scope = saved_prop;
                         property_initializers.push(CheckedProperty {
                             symbol,
                             line,
@@ -1288,6 +1302,7 @@ impl<'s, 'a> Checker<'s, 'a> {
             entry_calls: Vec::new(),
             entry_locals: Vec::new(),
         });
+        self.lambda_depth = saved_lambda_depth;
         let passed = captures.into_iter().map(|(capture, _)| capture).collect();
         Ok((id, bodies, passed))
     }
@@ -1324,32 +1339,263 @@ impl<'s, 'a> Checker<'s, 'a> {
         Ok(pairs)
     }
 
+    /// The `(package, outer, name)` prefix for synthetic local classes and lambdas in the current
+    /// enclosing function or property initializer.
+    fn scope_prefix(&self) -> Option<(String, String, String)> {
+        // A member property initializer's scope (`Spec$multi$1`, `lensForStore$1$X_HTTP4K_CONTEXT$1`)
+        // takes priority over any outer enclosing function.
+        if let Some((class, name)) = &self.property_scope {
+            return Some((class.package.clone(), class.relative.clone(), name.clone()));
+        }
+        let enclosing = self.enclosing.as_ref()?;
+        let (package, outer) = match &enclosing.owner {
+            Owner::Class(class) => (class.package.clone(), class.relative.clone()),
+            _ => {
+                let package = self.session.module.files[self.file].package();
+                let path = &self.session.module.files[self.file].path;
+                let source = std::path::Path::new(path)
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .unwrap_or_default();
+                (package, facade_simple_name(source))
+            }
+        };
+        Some((package, outer, enclosing.name.clone()))
+    }
+
+    /// Next 1-based local-class number in the current enclosing function/property scope (shared
+    /// across anonymous objects, lambdas, and callable references in source order).
+    pub fn next_local_number(&mut self) -> u32 {
+        if self.lambda_depth > 0 {
+            return 0;
+        }
+        let Some((package, outer, name)) = self.scope_prefix() else {
+            return 0;
+        };
+        let prefix = format!("{package}/{outer}${name}");
+        let count = self.anonymous_count.entry(prefix).or_insert(0);
+        *count += 1;
+        *count
+    }
+
+    /// Next 0-based lambda ordinal in the current enclosing function (assigned defaults-first then
+    /// body, matching kotlinc's `JvmInventNamesForLocalClasses`).
+    pub fn next_lambda_ordinal(&mut self) -> Option<u32> {
+        if self.lambda_depth > 0 {
+            return None;
+        }
+        let enclosing = self.enclosing.as_ref()?;
+        // Anonymous object methods share one per-class lambda counter handled in the backend.
+        if matches!(&enclosing.owner, Owner::Class(c) if c.relative.contains('$') && c.relative.chars().last().is_some_and(|ch| ch.is_ascii_digit()))
+        {
+            return None;
+        }
+        let (package, outer, name) = self.scope_prefix()?;
+        let prefix = format!("{package}/{outer}${name}");
+        let entry = self.lambda_ordinals.entry(prefix).or_insert(0);
+        let current = *entry;
+        *entry += 1;
+        Some(current)
+    }
+
+    /// Walks a finished checked expression in exact source order (left-to-right), assigning
+    /// 1-based `local_number` and 0-based `lambda_ordinal` to top-level lambdas and callable
+    /// references without being affected by speculative overload or multi-pass checking.
+    pub fn assign_numbers_expr(&mut self, expr: &mut Expr<'a>) {
+        if self.lambda_depth > 0 {
+            return;
+        }
+        match expr {
+            Expr::Lambda(rc) => {
+                if rc.local_number == 0 {
+                    let local_number = self.next_local_number();
+                    let lambda_ordinal = self.next_lambda_ordinal();
+                    let mut cloned = (**rc).clone();
+                    cloned.local_number = local_number;
+                    cloned.lambda_ordinal = lambda_ordinal;
+                    *rc = Rc::new(cloned);
+                }
+            }
+            Expr::CallableReference {
+                bound,
+                local_number,
+                ..
+            } => {
+                if let Some(b) = bound {
+                    self.assign_numbers_expr(b);
+                }
+                if *local_number == 0 {
+                    *local_number = self.next_local_number();
+                }
+            }
+            Expr::Call {
+                dispatch,
+                extension,
+                args,
+                ..
+            } => {
+                if let Some(d) = dispatch {
+                    self.assign_numbers_expr(d);
+                }
+                if let Some(e) = extension {
+                    self.assign_numbers_expr(e);
+                }
+                for arg in args {
+                    match arg {
+                        crate::fir::Argument::Value(v) => self.assign_numbers_expr(v),
+                        crate::fir::Argument::Vararg(elems, _) => {
+                            for (_, e) in elems {
+                                self.assign_numbers_expr(e);
+                            }
+                        }
+                        crate::fir::Argument::Default => {}
+                    }
+                }
+            }
+            Expr::New { args, .. } => {
+                for arg in args {
+                    match arg {
+                        crate::fir::Argument::Value(v) => self.assign_numbers_expr(v),
+                        crate::fir::Argument::Vararg(elems, _) => {
+                            for (_, e) in elems {
+                                self.assign_numbers_expr(e);
+                            }
+                        }
+                        crate::fir::Argument::Default => {}
+                    }
+                }
+            }
+            Expr::GetProperty {
+                dispatch,
+                extension,
+                ..
+            } => {
+                if let Some(d) = dispatch {
+                    self.assign_numbers_expr(d);
+                }
+                if let Some(e) = extension {
+                    self.assign_numbers_expr(e);
+                }
+            }
+            Expr::SetProperty {
+                dispatch,
+                extension,
+                value,
+                ..
+            } => {
+                if let Some(d) = dispatch {
+                    self.assign_numbers_expr(d);
+                }
+                if let Some(e) = extension {
+                    self.assign_numbers_expr(e);
+                }
+                self.assign_numbers_expr(value);
+            }
+            Expr::SetLocal { value, .. }
+            | Expr::Throw { value, .. }
+            | Expr::TypeOp { operand: value, .. } => self.assign_numbers_expr(value),
+            Expr::Return { value: Some(v), .. } => self.assign_numbers_expr(v),
+            Expr::Template { parts, .. } => {
+                for part in parts {
+                    self.assign_numbers_expr(part);
+                }
+            }
+            Expr::And { left, right, .. }
+            | Expr::Or { left, right, .. }
+            | Expr::Equality { left, right, .. }
+            | Expr::Comparison { left, right, .. }
+            | Expr::Elvis { left, right, .. } => {
+                self.assign_numbers_expr(left);
+                self.assign_numbers_expr(right);
+            }
+            Expr::If {
+                condition,
+                then,
+                otherwise,
+                ..
+            } => {
+                self.assign_numbers_expr(condition);
+                self.assign_numbers_expr(then);
+                if let Some(o) = otherwise {
+                    self.assign_numbers_expr(o);
+                }
+            }
+            Expr::When {
+                subject, branches, ..
+            } => {
+                if let Some((_, s)) = subject {
+                    self.assign_numbers_expr(s);
+                }
+                for branch in branches {
+                    for c in &mut branch.conditions {
+                        self.assign_numbers_expr(c);
+                    }
+                    self.assign_numbers_expr(&mut branch.body);
+                }
+            }
+            Expr::Try {
+                body,
+                catches,
+                finally,
+                ..
+            } => {
+                self.assign_numbers_expr(body);
+                for catch in catches {
+                    self.assign_numbers_expr(&mut catch.body);
+                }
+                if let Some(f) = finally {
+                    self.assign_numbers_expr(f);
+                }
+            }
+            Expr::Block { statements, .. } => {
+                for stmt in statements {
+                    self.assign_numbers_stmt(stmt);
+                }
+            }
+            Expr::ClassLiteral { bound: Some(b), .. } => self.assign_numbers_expr(b),
+            _ => {}
+        }
+    }
+
+    pub fn assign_numbers_stmt(&mut self, stmt: &mut crate::fir::Statement<'a>) {
+        if self.lambda_depth > 0 {
+            return;
+        }
+        match stmt {
+            crate::fir::Statement::Local { value: Some(v), .. } => self.assign_numbers_expr(v),
+            crate::fir::Statement::Destructuring {
+                value, components, ..
+            } => {
+                self.assign_numbers_expr(value);
+                for (_, c) in components {
+                    self.assign_numbers_expr(c);
+                }
+            }
+            crate::fir::Statement::Expr(e) => self.assign_numbers_expr(e),
+            crate::fir::Statement::While {
+                condition, body, ..
+            }
+            | crate::fir::Statement::DoWhile {
+                condition, body, ..
+            } => {
+                self.assign_numbers_expr(condition);
+                self.assign_numbers_expr(body);
+            }
+            crate::fir::Statement::For { iterable, body, .. } => {
+                self.assign_numbers_expr(iterable);
+                self.assign_numbers_expr(body);
+            }
+            _ => {}
+        }
+    }
+
     /// The class of an anonymous object declared in the function being checked, named as kotlinc
     /// names it: the enclosing class (the file facade for a top-level function), the function, and
     /// the number of the object in that function, as `MainKt$makeNamed$1`.
-    fn anonymous_class_id(&mut self) -> ClassId {
-        // In a member property's initializer, the property is the scope: `Spec$multi$1`.
-        let (package, outer, name) = match (self.enclosing.clone(), self.property_scope.clone()) {
-            (Some(enclosing), _) => {
-                let (package, outer) = match &enclosing.owner {
-                    Owner::Class(class) => (class.package.clone(), class.relative.clone()),
-                    _ => {
-                        let package = self.session.module.files[self.file].package();
-                        let path = &self.session.module.files[self.file].path;
-                        let source = std::path::Path::new(path)
-                            .file_name()
-                            .and_then(|name| name.to_str())
-                            .unwrap_or_default();
-                        (package, facade_simple_name(source))
-                    }
-                };
-                (package, outer, enclosing.name.clone())
-            }
-            (None, Some((class, name))) => (class.package.clone(), class.relative.clone(), name),
-            (None, None) => {
-                let key = self.key();
-                return ClassId::new("<anonymous>", key.to_string());
-            }
+    pub fn anonymous_class_id(&mut self) -> ClassId {
+        let Some((package, outer, name)) = self.scope_prefix() else {
+            let key = self.key();
+            return ClassId::new("<anonymous>", key.to_string());
         };
         let prefix = format!("{package}/{outer}${name}");
         let count = self.anonymous_count.entry(prefix).or_insert(0);
@@ -1365,8 +1611,10 @@ impl<'s, 'a> Checker<'s, 'a> {
         symbol: &Rc<FunctionSymbol<'a>>,
     ) -> Result<(Body<'a>, Type), String> {
         let saved = self.enclosing.replace(Rc::clone(symbol));
+        let saved_lambda_depth = std::mem::replace(&mut self.lambda_depth, 0);
         let result = self.check_function_body(symbol);
         self.enclosing = saved;
+        self.lambda_depth = saved_lambda_depth;
         result
     }
 
@@ -1428,12 +1676,9 @@ impl<'s, 'a> Checker<'s, 'a> {
         for (parameter, value) in declaration.parameters.iter().zip(&symbol.params) {
             defaults.push(match &parameter.default {
                 Some(default) => {
-                    // A lambda that is a default takes a number of the function's anonymous classes,
-                    // before the body's, as kotlinc numbers it.
-                    if matches!(default, ast::Expr::Lambda(_)) {
-                        let _ = self.anonymous_class_id();
-                    }
-                    Some(self.expr(default, Some(&value.ty))?)
+                    let mut checked = self.expr(default, Some(&value.ty))?;
+                    self.assign_numbers_expr(&mut checked);
+                    Some(checked)
                 }
                 None => None,
             });
@@ -1453,7 +1698,8 @@ impl<'s, 'a> Checker<'s, 'a> {
         });
         let (body, ty) = match &declaration.body {
             Some(FunctionBody::Expression(value)) => {
-                let checked = self.expr(value, expected.as_ref())?;
+                let mut checked = self.expr(value, expected.as_ref())?;
+                self.assign_numbers_expr(&mut checked);
                 let ty = if implicit {
                     self.approximate_anonymous(checked.ty(), symbol.visibility)?
                 } else {
@@ -1522,7 +1768,8 @@ impl<'s, 'a> Checker<'s, 'a> {
                 expected: None,
                 returned: Vec::new(),
             });
-            let checked = self.expr(value, expected.as_ref())?;
+            let mut checked = self.expr(value, expected.as_ref())?;
+            self.assign_numbers_expr(&mut checked);
             self.targets.pop();
             if !declared {
                 ty = self.approximate_anonymous(checked.ty(), symbol.visibility)?;

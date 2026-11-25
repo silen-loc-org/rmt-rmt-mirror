@@ -168,6 +168,12 @@ pub struct Lambda<'a> {
     /// The abstract method of the functional interface that the lambda is converted to, when it is
     /// not a function type (`Filter { ... }`).
     pub sam: Option<(ClassId, Rc<FunctionSymbol<'a>>)>,
+    /// Source-order 1-based local-class number within the enclosing function (`$1`, `$2`, ...),
+    /// shared with anonymous objects and callable references (`0` when nested or outside a function).
+    pub local_number: u32,
+    /// Source-order 0-based lambda ordinal within the enclosing function (`$lambda$0`, ...),
+    /// assigned defaults-first then body (`None` when nested or outside a function).
+    pub lambda_ordinal: Option<u32>,
 }
 
 #[derive(Clone)]
@@ -362,6 +368,9 @@ pub enum Expr<'a> {
         bound: Option<Box<Expr<'a>>>,
         ty: Type,
         line: u32,
+        /// Source-order 1-based local-class number within the enclosing function (`$1`, `$2`, ...),
+        /// shared with anonymous objects and lambdas (`0` when nested or outside a function).
+        local_number: u32,
     },
     /// `T::class`: the class, or the class of a bound value. `reified` is the name of a reified type
     /// parameter, whose class is the type argument of the call.

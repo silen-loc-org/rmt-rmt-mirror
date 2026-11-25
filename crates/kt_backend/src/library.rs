@@ -1217,6 +1217,8 @@ pub(crate) fn reference_lambda<'a>(
         captures: Vec::new(),
         from_reference: true,
         sam: None,
+        local_number: 0,
+        lambda_ordinal: None,
     })
 }
 
@@ -1271,6 +1273,8 @@ pub(crate) fn property_lambda<'a>(
         captures: Vec::new(),
         from_reference: true,
         sam: None,
+        local_number: 0,
+        lambda_ordinal: None,
     })
 }
 
@@ -1469,6 +1473,7 @@ pub fn expand<'a>(
                 bound: None,
                 ty,
                 line,
+                ..
             } => {
                 let lambda = reference_lambda(function, true, None, ty, *line)?;
                 for (index, id) in lambda.parameters.iter().enumerate() {
@@ -1481,6 +1486,7 @@ pub fn expand<'a>(
                 bound: None,
                 ty,
                 line,
+                ..
             } => {
                 let lambda = reference_lambda(function, false, None, ty, *line)?;
                 // kotlinc names the parameters of a reference `p0`, `p1`, ...
@@ -1494,6 +1500,7 @@ pub fn expand<'a>(
                 bound: None,
                 ty,
                 line,
+                ..
             } => {
                 let lambda = property_lambda(property, ty, *line)?;
                 for (index, id) in lambda.parameters.iter().enumerate() {

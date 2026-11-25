@@ -2193,7 +2193,7 @@ impl<'s, 'a> Checker<'s, 'a> {
         let count = block.statements.len();
         for (index, statement) in block.statements.iter().enumerate() {
             let last = index + 1 == count;
-            let checked = if last && !function_body {
+            let mut checked = if last && !function_body {
                 match statement {
                     ast::Statement::Expression(value) => {
                         Statement::Expr(self.expr(value, expected)?)
@@ -2203,6 +2203,9 @@ impl<'s, 'a> Checker<'s, 'a> {
             } else {
                 self.statement(statement, None)?
             };
+            if self.lambda_depth == 0 {
+                self.assign_numbers_stmt(&mut checked);
+            }
             // A call whose contract says what holds once it returns (`require(x != null)`).
             if let Statement::Expr(call @ Expr::Call { function, .. }) = &checked
                 && !function.contract.is_empty()
@@ -2947,7 +2950,10 @@ impl<'s, 'a> Checker<'s, 'a> {
             expected: expected_body.clone(),
             returned: Vec::new(),
         });
-        let mut body = self.block(&lambda.body, expected_body.as_ref(), false)?;
+        self.lambda_depth += 1;
+        let block_result = self.block(&lambda.body, expected_body.as_ref(), false);
+        self.lambda_depth -= 1;
+        let mut body = block_result?;
         if let Expr::Block { statements, .. } = &mut body {
             statements.splice(0..0, destructured);
         }
@@ -2996,6 +3002,8 @@ impl<'s, 'a> Checker<'s, 'a> {
             captures: Vec::new(),
             from_reference: false,
             sam,
+            local_number: 0,
+            lambda_ordinal: None,
         };
         value.captures = Captures::of_lambda(&self.locals, &value, &self.local_captures);
         Ok(Expr::Lambda(Rc::new(value)))
@@ -3013,7 +3021,10 @@ impl<'s, 'a> Checker<'s, 'a> {
             &self.context,
             Origin::Source { file: self.file },
         )?);
-        let (body, ty, _) = self.check_local_function(&symbol)?;
+        self.lambda_depth += 1;
+        let checked_local = self.check_local_function(&symbol);
+        self.lambda_depth -= 1;
+        let (body, ty, _) = checked_local?;
         let params: Vec<Type> = symbol.params.iter().map(|p| p.ty.clone()).collect();
         let function_type = Type::function(symbol.receiver.clone(), params, ty.clone());
         let _ = expected;
@@ -3031,6 +3042,8 @@ impl<'s, 'a> Checker<'s, 'a> {
             captures: Vec::new(),
             from_reference: false,
             sam: None,
+            local_number: 0,
+            lambda_ordinal: None,
         };
         value.captures = Captures::of_lambda(&self.locals, &value, &self.local_captures);
         Ok(Expr::Lambda(Rc::new(value)))
@@ -3042,12 +3055,16 @@ impl<'s, 'a> Checker<'s, 'a> {
         body: Option<&'a ast::ClassBody>,
         line: u32,
     ) -> Result<Expr<'a>, String> {
+        let id = self.anonymous_class_id();
         let mut types = Vec::new();
         let mut super_call = None;
         for supertype in supertypes {
             let ty = self.written_type(&supertype.ty);
             if let Some(arguments) = &supertype.arguments {
                 super_call = self.check_super_call(&ty, arguments, supertype.line)?;
+                if let Some(ref mut sc) = super_call {
+                    self.assign_numbers_expr(sc);
+                }
             }
             types.push(ty);
         }
@@ -3057,7 +3074,7 @@ impl<'s, 'a> Checker<'s, 'a> {
             None => Box::leak(Box::new(empty)),
         };
         let end_line = body.end_line;
-        let (id, _, captures) = self.check_anonymous_members(body, types, super_call, line)?;
+        let (id, _, captures) = self.check_anonymous_members(id, body, types, super_call, line)?;
         Ok(Expr::AnonymousObject {
             class: id.clone(),
             ty: Type::simple(id),
@@ -3308,6 +3325,7 @@ impl<'s, 'a> Checker<'s, 'a> {
                     bound,
                     ty,
                     line,
+                    local_number: 0,
                 });
             }
         } else {
@@ -3413,6 +3431,7 @@ impl<'s, 'a> Checker<'s, 'a> {
                         bound: None,
                         ty,
                         line,
+                        local_number: 0,
                     });
                 }
             }
@@ -3528,6 +3547,7 @@ impl<'s, 'a> Checker<'s, 'a> {
             bound,
             ty,
             line,
+            local_number: 0,
         })
     }
 }

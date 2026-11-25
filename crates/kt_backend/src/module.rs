@@ -440,7 +440,7 @@ impl<'a> Module<'a> {
             synthetic: RefCell::new(Vec::new()),
             outers: RefCell::new(HashMap::new()),
             enum_mappings: RefCell::new(Vec::new()),
-            references: RefCell::new(anonymous_numbers(check)),
+            references: RefCell::new(HashMap::new()),
             inline_references: RefCell::new(HashMap::new()),
             inline_lambdas: RefCell::new(HashMap::new()),
             source_variance,
@@ -570,6 +570,17 @@ impl<'a> Module<'a> {
         let current = *entry;
         *entry += 1;
         current
+    }
+
+    /// Reserves at least `ordinal + 1` in the lambda counter for `(owner, method)`.
+    pub fn reserve_lambda(&self, owner: &str, method: &str, ordinal: u32) {
+        let mut counts = self.lambda_counts.borrow_mut();
+        let entry = counts
+            .entry((owner.to_owned(), method.to_owned()))
+            .or_insert(0);
+        if *entry <= ordinal {
+            *entry = ordinal + 1;
+        }
     }
 
     /// Whether `internal` is a `sealed class` declared in this module.
@@ -796,6 +807,15 @@ impl<'a> Module<'a> {
         let count = references.entry(format!("{outer}${method}")).or_insert(0);
         *count += 1;
         *count
+    }
+
+    /// Reserves a pre-assigned 1-based local-class number so fallback `next_reference` stays ahead.
+    pub fn reserve_reference(&self, outer: &str, method: &str, number: u32) {
+        let mut references = self.references.borrow_mut();
+        let count = references.entry(format!("{outer}${method}")).or_insert(0);
+        if *count < number {
+            *count = number;
+        }
     }
 
     /// The `InnerClasses` entries of the synthetic classes recorded so far, for the class that
@@ -1200,23 +1220,4 @@ fn inline_body<'a>(function: &CheckedFunction<'a>) -> Option<InlineBody<'a>> {
             other => other.line(),
         },
     })
-}
-
-/// The numbers that the anonymous objects of the module already take in each method (`Custom$invoke$2`
-/// for the second one of `invoke`), so that the reference classes of the method are numbered after them.
-fn anonymous_numbers(check: &ModuleCheck<'_>) -> HashMap<String, u32> {
-    let mut numbers: HashMap<String, u32> = HashMap::new();
-    for class in check.classes.iter().flatten() {
-        if class.symbol.visibility != kt_front::symbols::Visibility::Local {
-            continue;
-        }
-        let name = class.symbol.id.internal_name();
-        if let Some((prefix, number)) = name.rsplit_once('$')
-            && let Ok(number) = number.parse::<u32>()
-        {
-            let count = numbers.entry(prefix.to_owned()).or_insert(0);
-            *count = (*count).max(number);
-        }
-    }
-    numbers
 }

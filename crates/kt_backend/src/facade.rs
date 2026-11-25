@@ -907,11 +907,23 @@ pub fn default_method<'a>(
         .rfind(')')
         .expect("a descriptor has a closing parenthesis")
         + 1..];
+    let parameters_part = &descriptor[..descriptor
+        .rfind(')')
+        .expect("a descriptor has a closing parenthesis")];
+    let member = instance.filter(|_| !symbol.flags.jvm_static);
+    let default_descriptor = match member {
+        Some(class) => format!(
+            "(L{class};{}I{OBJECT}){return_descriptor}",
+            &parameters_part[1..]
+        ),
+        None => format!("{parameters_part}I{OBJECT}){return_descriptor}"),
+    };
     let mut code = Code::default();
     code.set_names(&function.body.locals);
     code.owner = owner.clone();
     code.function_name = symbol.name.clone();
-    code.function_descriptor = descriptor.clone();
+    code.enclosing_method = Some(format!("{}$default", code::method_name(symbol)));
+    code.function_descriptor = default_descriptor;
     if let Origin::Source { file } = &symbol.origin {
         code.file = *file;
     }
@@ -922,7 +934,6 @@ pub fn default_method<'a>(
     }
     // A member's `$default` method takes the receiver first, as a static method.
     // A static member's `$default` method has no receiver.
-    let member = instance.filter(|_| !symbol.flags.jvm_static);
     let receiver = match member {
         Some(class) => {
             let slot = code.temporary(&format!("L{class};"));
@@ -2200,6 +2211,7 @@ fn any_member_flags(name: &str, descriptor: &str) -> i32 {
         ("getValue", desc) if desc.contains("Lkotlin/reflect/KProperty;)") => {
             MUST_USE_RETURN_VALUE | OPERATOR
         }
+        ("compareTo", desc) if desc.ends_with(")I") => MUST_USE_RETURN_VALUE | OPERATOR,
         _ => 0,
     }
 }

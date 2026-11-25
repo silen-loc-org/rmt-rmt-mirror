@@ -278,9 +278,21 @@ pub fn property_instance<'a>(
         code::getter_name(&property.name)
     };
     let getter_descriptor = format!("(){descriptor}");
+    let plain_scope = !code.is_lambda
+        && code.reference_local.is_none()
+        && code.reference_scope.is_none()
+        && !code.reference_unnamed
+        && code.frames.is_empty();
     let naming = naming(code);
     let outer = naming.outer.clone();
-    let number = facades.next_reference(&outer, &naming.name_part);
+    let number = if let Some(pre) = code.reference_number
+        && plain_scope
+    {
+        facades.reserve_reference(&outer, &naming.name_part, pre);
+        pre
+    } else {
+        facades.next_reference(&outer, &naming.name_part)
+    };
     let name = class_name(&outer, &naming.name_part, number);
     record_inline_instance(code, facades, ordinal, &name);
 
@@ -675,9 +687,21 @@ fn reference_value_of<'a>(
         let name = facades.inlined_name(&code.owner, &prefix, &copy_root(code, &root));
         (name, Some(enclosing))
     } else {
+        let plain_scope = !code.is_lambda
+            && code.reference_local.is_none()
+            && code.reference_scope.is_none()
+            && !code.reference_unnamed
+            && code.frames.is_empty();
         let naming = naming(code);
         let outer = naming.outer.clone();
-        let number = facades.next_reference(&outer, &naming.name_part);
+        let number = if let Some(pre) = code.reference_number
+            && plain_scope
+        {
+            facades.reserve_reference(&outer, &naming.name_part, pre);
+            pre
+        } else {
+            facades.next_reference(&outer, &naming.name_part)
+        };
         let name = class_name(&outer, &naming.name_part, number);
         if bound.is_none() {
             record_inline_instance(code, facades, ordinal, &name);

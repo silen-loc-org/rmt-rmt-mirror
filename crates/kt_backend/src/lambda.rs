@@ -325,6 +325,16 @@ pub(crate) fn lower_body<'a>(
             statements,
             end_line,
             ..
+        } if return_descriptor == "V" => {
+            block_statements(code, facades, statements)?;
+            code.line_forced(*end_line);
+            code.op(op::RETURN);
+            Ok(())
+        }
+        Expr::Block {
+            statements,
+            end_line,
+            ..
         } if return_descriptor == UNIT => {
             block_statements(code, facades, statements)?;
             code.line_forced(*end_line);
@@ -370,7 +380,11 @@ pub(crate) fn lower_body<'a>(
         expression_body => {
             code.line(expression_body.line());
             let pushed = expression(code, facades, expression_body)?;
-            if return_descriptor == UNIT {
+            if return_descriptor == "V" {
+                discard(code, &pushed);
+                code.line_forced(line);
+                code.op(op::RETURN);
+            } else if return_descriptor == UNIT {
                 discard(code, &pushed);
                 code.line_forced(line);
                 code.insn(Insn::Field(
@@ -447,7 +461,16 @@ pub fn lambda<'a>(
             format!("{base}${}", *count - 1)
         }
         None => {
-            let ordinal = code.next_lambda_index(facades);
+            let ordinal = if !code.is_lambda
+                && !code.anonymous_class
+                && code.frames.is_empty()
+                && let Some(pre) = lambda.lambda_ordinal
+            {
+                facades.reserve_lambda(&code.owner, &code.function_name, pre);
+                pre
+            } else {
+                code.next_lambda_index(facades)
+            };
             if code.is_lambda {
                 format!("{}${ordinal}", code.function_name)
             } else {
@@ -460,7 +483,12 @@ pub fn lambda<'a>(
     }
     // A lambda takes a number of its method's class names too, as kotlinc numbers it before it is
     // known to be a class, so a reference after it is numbered after it.
-    let number = facades.next_reference(&code.owner, &code.function_name);
+    let number = if !code.is_lambda && code.frames.is_empty() && lambda.local_number != 0 {
+        facades.reserve_reference(&code.owner, &code.function_name, lambda.local_number);
+        lambda.local_number
+    } else {
+        facades.next_reference(&code.owner, &code.function_name)
+    };
     // A lambda of a public inline body is a class of its owner, as kotlinc makes it, when it captures
     // locals only (a SAM conversion is not lowered as a class yet).
     if code.public_inline && code.frames.is_empty() && class_form {
@@ -512,7 +540,7 @@ pub fn lambda<'a>(
     // the lambda is that parameter.
     let declared = if let Some(receiver) = &lambda.receiver {
         let descriptor = code::descriptor(receiver)?;
-        let slot = body.anonymous_parameter("$receiver", &descriptor, start);
+        let slot = body.anonymous_parameter("<this>", &descriptor, start);
         body.receiver = Some(slot);
         if descriptor.starts_with('L') && !code::is_nullable(receiver) {
             body.insn(Insn::Var(op::ALOAD, i32::from(slot)));
@@ -569,7 +597,15 @@ pub fn lambda<'a>(
             ));
         }
     }
-    let return_descriptor = lambda_return(&ret)?;
+    let sam_void = lambda
+        .sam
+        .as_ref()
+        .is_some_and(|(_, sam)| code::function_descriptor(sam).is_ok_and(|d| d.ends_with(")V")));
+    let return_descriptor = if sam_void {
+        "V".to_owned()
+    } else {
+        lambda_return(&ret)?
+    };
     lower_body(
         &mut body,
         facades,

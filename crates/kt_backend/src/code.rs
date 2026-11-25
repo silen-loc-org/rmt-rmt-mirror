@@ -204,6 +204,9 @@ pub struct Code<'a> {
     /// which runs in the outer class's static initializer (`Outer$Companion$x$1`); the reference is
     /// enclosed by the outer class without a method.
     pub reference_scope: Option<String>,
+    /// Source-order 1-based local-class number of the callable reference being lowered, when
+    /// pre-assigned in `kt_front` (defaults first, then body).
+    pub reference_number: Option<u32>,
     /// Whether the code is the arguments of a superclass call, whose references are named after the
     /// class alone (`Outer$1`), while its lambdas are named after the constructor.
     pub reference_unnamed: bool,
@@ -1416,6 +1419,28 @@ fn expression_inner<'a>(
                 ));
                 return Ok("Ljava/lang/String;".to_owned());
             }
+            // `Int.compareTo(Int)` / `Long.compareTo(Long)` is `Intrinsics.compare`.
+            if let (Some(receiver), Owner::Class(class), "compareTo", [Argument::Value(other)]) = (
+                dispatch,
+                &function.owner,
+                function.name.as_str(),
+                args.as_slice(),
+            ) && matches!(class.internal_name().as_str(), "kotlin/Int" | "kotlin/Long")
+                && descriptor(&receiver.ty()).ok() == descriptor(&other.ty()).ok()
+                && let Ok(prim) = descriptor(&receiver.ty())
+                && matches!(prim.as_str(), "I" | "J")
+            {
+                expression(code, facades, receiver)?;
+                expression(code, facades, other)?;
+                code.insn(Insn::Method(
+                    op::INVOKESTATIC,
+                    "kotlin/jvm/internal/Intrinsics".to_owned(),
+                    "compare".to_owned(),
+                    format!("({prim}{prim})I"),
+                    false,
+                ));
+                return Ok("I".to_owned());
+            }
             if let (Some(receiver), Owner::Class(class)) = (dispatch, &function.owner)
                 && class.internal_name() == "kotlin/Int"
                 && let Some(opcode) = int_operator(&function.name)
@@ -1873,8 +1898,10 @@ fn expression_inner<'a>(
             bound: None,
             ty,
             line,
+            local_number,
         } if crate::reference::needs_lambda(function) => {
-            let lambda = crate::library::reference_lambda(function, false, None, ty, *line)?;
+            let mut lambda = crate::library::reference_lambda(function, false, None, ty, *line)?;
+            lambda.local_number = *local_number;
             crate::lambda::lambda(code, facades, &lambda)
         }
         // A member of a companion or an `object` (`Duration.Companion::parseIsoString`) is called on
@@ -1884,12 +1911,14 @@ fn expression_inner<'a>(
             bound: Some(receiver),
             ty,
             line,
+            local_number,
         } if matches!(receiver.as_ref(), Expr::Object { .. })
             && crate::reference::needs_lambda(function)
             && !is_value_class_type(&function.return_type) =>
         {
-            let lambda =
+            let mut lambda =
                 crate::library::reference_lambda(function, false, Some(receiver), ty, *line)?;
+            lambda.local_number = *local_number;
             crate::lambda::lambda(code, facades, &lambda)
         }
         Expr::CallableReference {
@@ -1897,23 +1926,43 @@ fn expression_inner<'a>(
             bound: None,
             ty,
             line,
-        } => crate::reference::reference_instance(code, facades, function, ty, *line),
+            local_number,
+        } => {
+            code.reference_number = (*local_number != 0).then_some(*local_number);
+            let res = crate::reference::reference_instance(code, facades, function, ty, *line);
+            code.reference_number = None;
+            res
+        }
         Expr::CallableReference {
             target: kt_front::fir::CallableTarget::Constructor(constructor),
             bound: None,
             ty,
             line,
+            local_number,
         } => {
-            crate::reference::constructor_reference_instance(code, facades, constructor, ty, *line)
+            code.reference_number = (*local_number != 0).then_some(*local_number);
+            let res = crate::reference::constructor_reference_instance(
+                code,
+                facades,
+                constructor,
+                ty,
+                *line,
+            );
+            code.reference_number = None;
+            res
         }
         // A reference to a member property, as a function value, is the lambda that reads it.
         Expr::CallableReference {
             target: kt_front::fir::CallableTarget::Property(property),
             bound: None,
             line,
+            local_number,
             ..
         } if crate::reference::is_member_property(property) && !code.reference_reflect => {
-            crate::reference::property_instance(code, facades, property, *line)
+            code.reference_number = (*local_number != 0).then_some(*local_number);
+            let res = crate::reference::property_instance(code, facades, property, *line);
+            code.reference_number = None;
+            res
         }
         // A reference to a member property, as a function value, is the lambda that reads it.
         Expr::CallableReference {
@@ -1921,8 +1970,10 @@ fn expression_inner<'a>(
             bound: None,
             ty,
             line,
+            local_number,
         } => {
-            let lambda = crate::library::property_lambda(property, ty, *line)?;
+            let mut lambda = crate::library::property_lambda(property, ty, *line)?;
+            lambda.local_number = *local_number;
             crate::lambda::lambda(code, facades, &lambda)
         }
         Expr::CallableReference {
@@ -1930,8 +1981,14 @@ fn expression_inner<'a>(
             bound: Some(receiver),
             ty,
             line,
+            local_number,
         } => {
-            crate::reference::bound_reference_instance(code, facades, function, ty, receiver, *line)
+            code.reference_number = (*local_number != 0).then_some(*local_number);
+            let res = crate::reference::bound_reference_instance(
+                code, facades, function, ty, receiver, *line,
+            );
+            code.reference_number = None;
+            res
         }
         Expr::Comparison { .. } | Expr::Equality { .. } | Expr::And { .. } | Expr::Or { .. } => {
             condition_value(code, facades, expr)
@@ -3754,14 +3811,16 @@ fn get_property<'a>(
         && !through_getter
         && !overriding
         && symbol.modality != kt_front::symbols::Modality::Open
+        && facades.companion_of(&owner).is_none()
         && matches!(receiver, Expr::This { .. })
         && code.this_class.as_deref() == Some(owner.as_str());
     // A final property of the class read through any other value of the class is read from its field
-    // too, as kotlinc does inside the class.
+    // too, as kotlinc does inside the class (except companion properties, which live on the outer class).
     let through_value = has_field
         && !inside
         && !through_getter
         && symbol.modality == kt_front::symbols::Modality::Final
+        && facades.companion_of(&owner).is_none()
         && code.this_class.as_deref() == Some(owner.as_str())
         && matches!(&receiver.ty(), Type::Class { id, .. } if id.internal_name() == owner);
     let private_companion_outer = (has_field
@@ -5831,6 +5890,7 @@ pub(crate) fn when_branch<'a>(
             {
                 return Err("the branches of a when have different types".to_owned());
             }
+            cast_generic_branch(code, body, &pushed, descriptor);
             Ok(())
         }
         None => branch(code, facades, body),
@@ -5931,6 +5991,68 @@ fn when_expression<'a>(
         .get(temporary)
         .filter(|name| !name.starts_with('<'))
         .cloned();
+    // Single-condition `when (x) { 443 -> a; else -> b }` where `x` is a nullable boxed `Int?`
+    // (`Ljava/lang/Integer;`) and not a local/named variable: kotlinc avoids storing `x` in a slot,
+    // saving the primitive `Int` instead and unboxing `x` on the stack.
+    if named_subject.is_none()
+        && !local
+        && descriptor(&value.ty()).as_deref() == Ok("Ljava/lang/Integer;")
+        && branches.len() == 2
+        && branches[0].conditions.len() == 1
+        && branches[1].conditions.is_empty()
+        && let Ok(InstanceCheck::Equals(rhs, false)) =
+            instance_check(&branches[0].conditions[0], *temporary)
+        && descriptor(&rhs.ty()).as_deref() == Ok("I")
+    {
+        let else_label = code.new_label();
+        let end = code.new_label();
+        reference_equality(
+            code,
+            facades,
+            kt_front::fir::EqualityOperator::Equals,
+            value,
+            rhs,
+            else_label,
+            false,
+        )?;
+        if !matches!(branches[0].body, Expr::Block { .. }) {
+            code.line(branches[0].line);
+        }
+        when_branch(code, facades, &branches[0].body, result)?;
+        if !ends_with_return(&branches[0].body) {
+            code.insn(Insn::Jump(op::GOTO, end));
+        }
+        code.mark(else_label);
+        if !matches!(branches[1].body, Expr::Block { .. }) {
+            code.line(branches[1].line);
+        }
+        when_branch(code, facades, &branches[1].body, result)?;
+        code.mark(end);
+        code.free_temporaries(saved);
+        return Ok(result.unwrap_or("V").to_owned());
+    }
+    if named_subject.is_none()
+        && !local
+        && let Some(enum_class) = enum_class
+    {
+        let descriptor = expression(code, facades, value)?;
+        let owner = code.owner.clone();
+        crate::enum_when::enum_when(
+            code,
+            facades,
+            *temporary,
+            None,
+            &descriptor,
+            branches,
+            result,
+            exhaustive,
+            line,
+            &owner,
+            &enum_class,
+        )?;
+        code.free_temporaries(saved);
+        return Ok(result.unwrap_or("V").to_owned());
+    }
     let subject_scope = named_subject.as_ref().map(|_| code.open_scope());
     let (slot, descriptor) = match &**value {
         Expr::GetLocal { id, .. } if code.slots.contains_key(id) => code.slot_of(*id),
@@ -5947,15 +6069,13 @@ fn when_expression<'a>(
     };
     if descriptor == "I" {
         int_when(code, facades, *temporary, slot, branches, result)?;
-    } else if let Some(enum_class) = enum_class
-        && code.this_class.is_none()
-    {
+    } else if let Some(enum_class) = enum_class {
         let owner = code.owner.clone();
         crate::enum_when::enum_when(
             code,
             facades,
             *temporary,
-            slot,
+            Some(slot),
             &descriptor,
             branches,
             result,
@@ -6961,6 +7081,58 @@ fn reference_equality<'a>(
             },
             label,
         ));
+        return Ok(());
+    }
+    // Comparing a nullable boxed `Int?` (`Ljava/lang/Integer;`) with a primitive `Int` (`I`):
+    // kotlinc avoids boxing the `Int` by saving it in a temporary, checking the `Integer` for null,
+    // and unboxing with `Integer.intValue()` + `if_icmpne`/`if_icmpeq`.
+    if matches!(operator, Eq::Equals | Eq::NotEquals)
+        && descriptor(&left.ty()).as_deref() == Ok("Ljava/lang/Integer;")
+        && descriptor(&right.ty()).as_deref() == Ok("I")
+    {
+        expression(code, facades, left)?;
+        let saved = code.save_slots();
+        let prim_slot = code.temporary("I");
+        if right.line() != 0 {
+            code.line(right.line());
+        }
+        expression(code, facades, right)?;
+        code.store("I", prim_slot);
+        let unbox = code.new_label();
+        if jump_when_equal {
+            let fallthrough = code.new_label();
+            code.op(op::DUP);
+            code.insn(Insn::Jump(op::IFNONNULL, unbox));
+            code.op(op::POP);
+            code.insn(Insn::Jump(op::GOTO, fallthrough));
+            code.mark(unbox);
+            code.insn(Insn::Method(
+                op::INVOKEVIRTUAL,
+                "java/lang/Integer".to_owned(),
+                "intValue".to_owned(),
+                "()I".to_owned(),
+                false,
+            ));
+            code.load("I", prim_slot);
+            code.insn(Insn::Jump(op::IF_ICMPEQ, label));
+            code.mark(fallthrough);
+        } else {
+            code.op(op::DUP);
+            code.insn(Insn::Jump(op::IFNONNULL, unbox));
+            code.op(op::POP);
+            code.insn(Insn::Jump(op::GOTO, label));
+            code.mark(unbox);
+            code.insn(Insn::Method(
+                op::INVOKEVIRTUAL,
+                "java/lang/Integer".to_owned(),
+                "intValue".to_owned(),
+                "()I".to_owned(),
+                false,
+            ));
+            code.load("I", prim_slot);
+            code.insn(Insn::Jump(op::IF_ICMPNE, label));
+        }
+        code.free_temporaries(saved);
         return Ok(());
     }
     reference_operand(code, facades, left)?;

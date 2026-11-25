@@ -164,10 +164,13 @@ pub fn members<'a>(
             descriptor,
             signature,
         );
-        // A `componentN` of a private property is private and has no nullability annotation.
+        // A `componentN` of a private property is private and has no nullability annotation;
+        // an internal property's `componentN` is mangled with the module suffix.
         if property.visibility == Visibility::Private {
             method.access = op::ACC_PRIVATE | op::ACC_FINAL;
             method.invisible_annotations.clear();
+        } else if property.visibility == Visibility::Internal {
+            method.name = format!("{}${}", method.name, module.module_suffix());
         }
         methods.push(method);
     }
@@ -693,6 +696,7 @@ pub fn metadata<'a>(
     properties: &[Rc<PropertySymbol<'a>>],
     declared: &[kt_front::check::CheckedFunction<'a>],
     scope: &TypeScope,
+    module: &Module<'a>,
 ) -> Result<Vec<FunctionSignature>, String> {
     let has_to_string = declared
         .iter()
@@ -710,6 +714,8 @@ pub fn metadata<'a>(
         // A private property's `componentN` is private: its visibility replaces the public one.
         let flags = if property.visibility == Visibility::Private {
             member - DEFAULT_FLAGS + PRIVATE_VISIBILITY + OPERATOR_FUNCTION
+        } else if property.visibility == Visibility::Internal {
+            member - DEFAULT_FLAGS + OPERATOR_FUNCTION
         } else {
             member + OPERATOR_FUNCTION
         };
@@ -719,6 +725,9 @@ pub fn metadata<'a>(
             &property.ty,
             flags,
         )?;
+        if property.visibility == Visibility::Internal {
+            component.jvm_name = Some(format!("component{}${}", index + 1, module.module_suffix()));
+        }
         component.return_arguments = code::type_argument_refs(scope, scope, &property.ty)?;
         component.return_alias = code::type_alias_ref(scope, scope, &property.ty)?;
         component.return_extension = property.ty.is_extension_function();

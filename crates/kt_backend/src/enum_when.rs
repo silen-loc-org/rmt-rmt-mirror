@@ -225,7 +225,7 @@ pub fn enum_when<'a>(
     code: &mut Code<'a>,
     facades: &Module<'a>,
     temporary: LocalId,
-    slot: u16,
+    slot: Option<u16>,
     descriptor: &str,
     branches: &[WhenBranch<'a>],
     result: Option<&str>,
@@ -265,7 +265,9 @@ pub fn enum_when<'a>(
         |index: usize| else_index.is_none() && !exhaustive && Some(index) == last_reachable;
     let mapping_class = mapping_class_name(owner);
     let (field, _) = facades.enum_switch(owner, enum_class, &entry_name_of(branches, temporary));
-    code.load(descriptor, slot);
+    if let Some(slot) = slot {
+        code.load(descriptor, slot);
+    }
     code.insn(Insn::Field(
         op::GETSTATIC,
         mapping_class,
