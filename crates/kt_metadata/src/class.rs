@@ -288,6 +288,10 @@ fn function_message(strings: &mut StringTable, function: &FunctionSignature) -> 
         }
         message.message(FIELD_FUNCTION_TYPE_PARAMETER, type_parameter);
     }
+    if let Some(receiver) = &function.receiver {
+        let receiver_type = value_type_message(strings, receiver);
+        message.message(FIELD_FUNCTION_RECEIVER_TYPE, receiver_type);
+    }
     for parameter in &function.parameters {
         let value = value_parameter(strings, parameter);
         message.message(FIELD_FUNCTION_VALUE_PARAMETER, value);
@@ -313,10 +317,6 @@ fn function_message(strings: &mut StringTable, function: &FunctionSignature) -> 
             );
         }
         message.message(FIELD_FUNCTION_JVM_SIGNATURE, signature);
-    }
-    if let Some(receiver) = &function.receiver {
-        let receiver_type = value_type_message(strings, receiver);
-        message.message(FIELD_FUNCTION_RECEIVER_TYPE, receiver_type);
     }
     for annotation in &function.annotations {
         let value = crate::package::annotation_message(strings, annotation);

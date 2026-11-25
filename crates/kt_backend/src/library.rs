@@ -501,6 +501,7 @@ pub fn inlined_class<'a>(
                                 box_in_scope: true,
                                 call_line: None,
                                 fake_line: None,
+                                inline_only: false,
                             },
                         )?;
                         below_count += 1;
@@ -1614,24 +1615,82 @@ pub fn expand<'a>(
         }
         _ => false,
     };
+    // A pure constant receiver of a 1-arg `@InlineOnly` function (`"...".toRegex()`) loaded once
+    // in the body is pushed in-place at its `aload` instead of being stored in a temporary local.
+    let mut const_receiver: Option<&Expr<'a>> = if library.inline_only
+        && receiver.is_some()
+        && passed.len() == 1
+        && !stored.contains(&slot_of[0])
+        && loads.get(&slot_of[0]) == Some(&1)
+        && let Passed::Value(expr @ Expr::Const { .. }) = &passed[0]
+    {
+        Some(expr)
+    } else {
+        None
+    };
+    // A 2-arg `@InlineOnly` function whose default 2nd argument is loaded once right after the 1st
+    // (`String.toByteArray(Charsets.UTF_8)` -> `aload_0; aload_1; invokevirtual getBytes`) leaves
+    // the 2nd argument on the stack and emits `aload receiver; swap` instead of a temporary local.
+    let mut swap_second = library.inline_only
+        && passed.len() == 2
+        && matches!(passed[1], Passed::Default(_))
+        && !aliases.contains_key(&slot_of[0])
+        && !stored.contains(&slot_of[1])
+        && loads.get(&slot_of[1]) == Some(&1)
+        && {
+            let insns = &library.code.insns;
+            let mut i = 0;
+            let mut found = Vec::new();
+            while i < insns.len() && found.len() < 2 {
+                if matches!(insns[i], Insn::Var(op::ALOAD, _)) && is_parameter_check(insns, i) {
+                    i += 3;
+                    continue;
+                }
+                if matches!(insns[i], Insn::Label(_)) {
+                    i += 1;
+                    continue;
+                }
+                found.push(&insns[i]);
+                i += 1;
+            }
+            matches!(
+                found.as_slice(),
+                [Insn::Var(op::ALOAD, s0), Insn::Var(op::ALOAD, s1)]
+                    if *s0 as u32 == slot_of[0] && *s1 as u32 == slot_of[1]
+            )
+        };
     let mut pushed_receiver: Option<String> = None;
-    if let (Some(Passed::Value(value)), true) = (passed.first(), receiver.is_some())
+    let mut deferred_call_line = false;
+    if const_receiver.is_none()
+        && let (Some(Passed::Value(value)), true) = (passed.first(), receiver.is_some())
         && !aliases.contains_key(&slot_of[0])
         && !matches!(value, Expr::GetLocal { id, .. } if *id == code::STACKED)
     {
+        if value.line() != 0 && value.line() != call_line && code.take_line_at_end(call_line) {
+            code.line(value.line());
+            deferred_call_line = true;
+        }
         code.defer_call_line = receiver_is_inline_call;
         let pushed = expression(code, facades, value);
         code.defer_call_line = false;
         pushed_receiver = Some(pushed?);
+        if deferred_call_line && loads.get(&slot_of[0]).copied().unwrap_or(0) <= 1 {
+            code.line(call_line);
+            deferred_call_line = false;
+        }
     }
-    // The statement's line is at the start of the expansion; an aliased receiver takes it at its first load,
-    // as kotlinc puts the line on the argument's load, not on the allocation before it.
-    let mut alias_line = (slot_of
+    // The statement's line is at the start of the expansion; an aliased or inlined-constant receiver
+    // takes it at its first load, as kotlinc puts the line on the argument's load/ldc.
+    let mut alias_line = ((slot_of
         .first()
         .is_some_and(|slot| aliases.contains_key(slot))
+        || const_receiver.is_some())
         && code.take_line_at_end(call_line))
     .then_some(call_line);
-    let block = local_count(&library.code).max(next_parameter) - lambda_slots.len() as u32;
+    let skipped_slots = u32::from(const_receiver.is_some()) + u32::from(swap_second);
+    let block = local_count(&library.code)
+        .max(next_parameter)
+        .saturating_sub(lambda_slots.len() as u32 + skipped_slots);
     let base = code.reserve(block);
     let new_slot_base = |old: u32| -> u16 {
         let lambdas_below = lambda_slots.keys().filter(|slot| **slot < old).count() as u32;
@@ -1652,6 +1711,9 @@ pub fn expand<'a>(
     let mut skip_load: Option<u32> = None;
     let mut stacked_slots: Vec<u32> = Vec::new();
     for (index, parameter) in passed.iter().enumerate() {
+        if index == 0 && const_receiver.is_some() {
+            continue;
+        }
         if let Passed::Value(value) = parameter {
             if aliases.contains_key(&slot_of[index]) {
                 continue;
@@ -1694,6 +1756,9 @@ pub fn expand<'a>(
                 descriptors[index].clone()
             };
             code.store(&stored, new_slot(slot_of[index]));
+            if index == 0 && std::mem::take(&mut deferred_call_line) {
+                code.line(call_line);
+            }
             // A receiver that is itself an inline call ends with a `nop`, and the expansion that it feeds
             // starts with one too, as kotlinc marks the boundary.
             if index == 0 && receiver_is_inline_call {
@@ -1709,7 +1774,9 @@ pub fn expand<'a>(
             for insn in &defaults[&index] {
                 code.insn(insn.clone());
             }
-            code.store(&descriptors[index], new_slot(slot_of[index]));
+            if !(index == 1 && swap_second) {
+                code.store(&descriptors[index], new_slot(slot_of[index]));
+            }
         }
     }
 
@@ -1945,12 +2012,11 @@ pub fn expand<'a>(
                 Some(Insn::Var(op::ALOAD, slot)) => source_of.get(&(*slot as u32)).cloned(),
                 _ => None,
             };
-            // The receiver of a lambda with a receiver is the library's own parameter: it is read
-            // from there, and its load is not repeated.
-            // The receiver is read in place only when the library does not read it again.
+            // The receiver (or single parameter of `let`) is read in place from the library's
+            // parameter slot when the library does not read it again after `invoke`.
             let alias = match insns.get(index.wrapping_sub(1)) {
                 Some(Insn::Var(op::ALOAD, slot))
-                    if lambda.receiver.is_some()
+                    if (lambda.receiver.is_some() || lambda.parameters.len() == 1)
                         && source.is_some()
                         && !insns[index + 1..]
                             .iter()
@@ -1968,6 +2034,7 @@ pub fn expand<'a>(
                 _ => None,
             };
             let diverges = lambda_diverges(&lambda);
+            let same_line_lambda = lambda_first_line(&lambda) == call_line;
             let consumed = inline_lambda(
                 code,
                 facades,
@@ -1982,9 +2049,9 @@ pub fn expand<'a>(
                     box_in_scope: false,
                     call_line: Some(call_line),
                     invoke_line: last_virt,
-                    fake_line: library
-                        .inline_only
+                    fake_line: (library.inline_only && same_line_lambda)
                         .then(|| fake_line(facades, code.file, call_line)),
+                    inline_only: library.inline_only,
                 },
             )?;
             // A lambda that throws has no value, and the code after its `invoke` is dead, which kotlinc does not write.
@@ -2020,9 +2087,20 @@ pub fn expand<'a>(
                         if code.in_reference {
                         } else if remaining_call && !library.inline_only && result_cast.is_none() {
                             code.op(op::NOP);
-                        } else if value_call && !(library.inline_only && has_jumps) {
+                        } else if (value_call
+                            || (library.inline_only
+                                && function.flags.body_class.is_none()
+                                && !lambda_slots.is_empty()
+                                && !unit_expansion
+                                && !dead_after_lambda))
+                            && !(library.inline_only && has_jumps)
+                        {
                             raw_line(code, call_line);
+                            let nop_idx = code.insn_count();
                             code.op(op::NOP);
+                            if library.inline_only {
+                                code.trailing_inline_only_nop = Some(nop_idx);
+                            }
                             value_nop = true;
                         }
                     }
@@ -2043,6 +2121,7 @@ pub fn expand<'a>(
                     if !code.in_reference
                         && !defer_call_line
                         && !inline_value
+                        && !(value_nop && library.inline_only)
                         && receiver_cast.is_none()
                         && result_cast.is_none()
                         && !(*opcode == op::RETURN && unit_expansion)
@@ -2057,6 +2136,17 @@ pub fn expand<'a>(
             Insn::Var(opcode, slot) => {
                 if *opcode == op::ALOAD && skip_load == Some(*slot as u32) {
                     skip_load = None;
+                } else if *opcode == op::ALOAD
+                    && *slot as u32 == slot_of[0]
+                    && let Some(expr) = const_receiver.take()
+                {
+                    if let Some(line) = alias_line.take() {
+                        code.line(line);
+                    }
+                    expression(code, facades, expr)?;
+                } else if *opcode == op::ALOAD && swap_second && *slot as u32 == slot_of[1] {
+                    swap_second = false;
+                    code.op(op::SWAP);
                 } else {
                     if let Some(line) = alias_line
                         && *opcode == op::ALOAD
@@ -2134,6 +2224,7 @@ pub fn expand<'a>(
     // The expansion's slots are free again once its value is on the stack, as kotlinc frees them.
     code.free_temporaries(saved_slots);
     code.expansion_inline_only = library.inline_only && !value_nop;
+    code.last_expansion_jumps = has_jumps;
     // The value of a generic result that is kept unboxed has the type the call is expected to have.
     match (receiver_cast, result_cast, expected) {
         (Some(expected), _, _) => Ok(expected),
@@ -2187,6 +2278,57 @@ struct LineMap {
 }
 
 /// Whether a lambda's value is the result of a call or a constructor call.
+/// The closing `}` line of a multi-line braced `if`/`when`/`try` expression at the end of a
+/// lambda body (kotlinc emits an inner `nop` on this line inside the lambda's scope).
+fn lambda_closing_brace_line(lambda: &Lambda<'_>) -> Option<u32> {
+    let last = match &*lambda.body {
+        Expr::Block { statements, .. } => match statements.last() {
+            Some(Statement::Expr(expr)) => expr,
+            _ => return None,
+        },
+        other => other,
+    };
+    let inner = match last {
+        Expr::TypeOp {
+            operator: kt_front::fir::TypeOperator::SmartCast,
+            operand,
+            ..
+        } => operand.as_ref(),
+        other => other,
+    };
+    match inner {
+        Expr::When { end_line, .. } | Expr::Try { end_line, .. } => Some(*end_line),
+        Expr::If {
+            otherwise: Some(otherwise),
+            ..
+        } => match otherwise.as_ref() {
+            Expr::Block { end_line, .. } => Some(*end_line),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// The first executable source line of a lambda's body (for deciding whether an `@InlineOnly`
+/// lambda starts on the same line as its call and therefore gets a fake SMAP line).
+fn lambda_first_line(lambda: &Lambda<'_>) -> u32 {
+    match &*lambda.body {
+        Expr::Block {
+            statements, line, ..
+        } => match statements.first() {
+            Some(Statement::Expr(expr)) => expr.line(),
+            Some(Statement::Local { value: Some(v), .. }) => v.line(),
+            Some(
+                Statement::While { line, .. }
+                | Statement::DoWhile { line, .. }
+                | Statement::For { line, .. },
+            ) => *line,
+            _ => *line,
+        },
+        other => other.line(),
+    }
+}
+
 fn lambda_ends_with_call(lambda: &Lambda<'_>) -> bool {
     let value = match lambda.body.as_ref() {
         Expr::Block { statements, .. } => match statements.last() {
@@ -2361,6 +2503,8 @@ struct LambdaHints<'h> {
     call_line: Option<u32>,
     /// The virtual line of the `fake.kt` line that an inlined lambda's marker is on, in an `@InlineOnly` body.
     fake_line: Option<u32>,
+    /// Whether the enclosing library function is `@InlineOnly`.
+    inline_only: bool,
 }
 
 /// Inlines a lambda literal whose parameter is on the stack: its parameter is stored in a slot, and
@@ -2384,6 +2528,7 @@ fn inline_lambda<'a>(
         box_in_scope,
         call_line,
         fake_line,
+        inline_only,
     } = hints;
     let (parameters, return_type) = lambda::function_types(&lambda.ty)?;
     // The one value of a lambda with a receiver is its receiver, which the body reads as `this`;
@@ -2482,10 +2627,15 @@ fn inline_lambda<'a>(
     // table lists them.
     code.name_local(&marker, "I", marker_slot, marker_start);
     let outer_receiver = code.receiver;
+    let base = if code.is_lambda {
+        format!("{}${lambda_index}", code.function_name)
+    } else {
+        format!("{}$lambda${lambda_index}", code.function_name)
+    };
     if receiver {
         code.name_local(
-            // kotlinc escapes the `$` of the name in the table.
-            &format!("$this${}_u24lambda_u24{lambda_index}", code.function_name),
+            // kotlinc escapes every `$` of the enclosing lambda/function base name as `_u24`.
+            &format!("$this${}", base.replace('$', "_u24")),
             &descriptors[0],
             parameter_slots[0],
             parameter_start,
@@ -2511,11 +2661,6 @@ fn inline_lambda<'a>(
     let outer_reference = std::mem::replace(&mut code.in_reference, lambda.from_reference);
     let outer_local = code.marker_local.take();
     code.marker_scope.push(marker_suffix);
-    let base = if code.is_lambda {
-        format!("{}${lambda_index}", code.function_name)
-    } else {
-        format!("{}$lambda${lambda_index}", code.function_name)
-    };
     code.lambda_scope.push((base, 0));
     // The receiver of a lambda is named after the inline function that takes it (`$this_run`).
     let outer_callee = receiver.then(|| std::mem::replace(&mut code.callee, callee.to_owned()));
@@ -2541,22 +2686,53 @@ fn inline_lambda<'a>(
     let consumed = if unit {
         // A `Unit` lambda's value is dropped. The library pops the `Unit` that its call returns,
         // and otherwise the `Unit` object is pushed.
-        match pushed.as_str() {
-            // A `Unit` body that ends with a call leaves a `nop` before the expansion's value.
-            "V" => {
-                // The `nop` of the body's end is on the call's line, and the lambda's own end `nop` follows
-                // on the next line of the library.
-                // A body that returns ends its scope before the `nop`, which follows the scope's end.
-                if !returns {
-                    if let Some(line) = call_line {
+        let lambda_end = match &*lambda.body {
+            Expr::Block { end_line, .. } => Some(*end_line),
+            _ => None,
+        };
+        let popped_value = match pushed.as_str() {
+            "V" => code.last_real_is_pop(),
+            "J" | "D" => {
+                code.op(op::POP2);
+                true
+            }
+            _ => {
+                code.op(op::POP);
+                true
+            }
+        };
+        if inline_only {
+            if !returns {
+                if popped_value {
+                    // A multi-line `@InlineOnly` `Unit` lambda whose body ended in `pop` (e.g.
+                    // `apply { fn(this) }` spanning lines) emits a `nop` on its closing `}` line;
+                    // a single-line one (`apply { fn(this) }`) emits no `nop`.
+                    if let Some(end_line) = lambda_end
+                        && Some(end_line) != call_line
+                    {
+                        raw_line(code, end_line);
+                        code.op(op::NOP);
+                    }
+                } else {
+                    // A void call (`println(this)`) inside `@InlineOnly` `apply`/`also` emits one
+                    // `nop` on the closing `}` (or call) line, with no follow-up `unit_nop_pending`.
+                    if let Some(line) = lambda_end.or(call_line) {
                         raw_line(code, line);
                     }
                     code.op(op::NOP);
                 }
-                code.unit_nop_pending = !returns;
             }
-            "J" | "D" => code.op(op::POP2),
-            _ => code.op(op::POP),
+        } else if pushed == "V" {
+            // The `nop` of the body's end is on the call's line, and the lambda's own end `nop` follows
+            // on the next line of the library.
+            // A body that returns ends its scope before the `nop`, which follows the scope's end.
+            if !returns {
+                if let Some(line) = call_line {
+                    raw_line(code, line);
+                }
+                code.op(op::NOP);
+            }
+            code.unit_nop_pending = !returns;
         }
         let popped = matches!(following.first(), Some(Insn::Op(op::POP)));
         if !popped {
@@ -2588,6 +2764,12 @@ fn inline_lambda<'a>(
         let boxes = consumed == 0 && !result.starts_with('L') && expected != Some(result.as_str());
         if boxes && box_in_scope {
             lambda::box_value(code, &result);
+        }
+        // When an `@InlineOnly` lambda's value ends with a multi-line braced `if`/`when`/`try`,
+        // kotlinc emits a `nop` on that expression's closing `}` line inside the lambda's scope.
+        if inline_only && let Some(end_line) = lambda_closing_brace_line(lambda) {
+            code.line(end_line);
+            code.op(op::NOP);
         }
         let body_end = code.here();
         code.close_scope(scope, body_end);

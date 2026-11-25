@@ -13,9 +13,10 @@ use kt_front::symbols::FunctionSymbol;
 use kt_front::symbols::{ClassKind, Modality, Origin, Owner, Visibility};
 use kt_front::types::{Type, Variance};
 use kt_metadata::{
-    ABSTRACT_MODALITY, COMPANION_KIND, ConstructorSignature, DEFAULT_FLAGS, ENUM_HAS_ENTRIES,
-    ENUM_KIND, FUN_INTERFACE, INTERFACE_JVM_FLAGS, INTERFACE_KIND, OBJECT_KIND, OPEN_MODALITY,
-    PRIVATE_VISIBILITY, PROTECTED_VISIBILITY, PropertySignature, SEALED_MODALITY, TypeArgRef,
+    ABSTRACT_MODALITY, COMPANION_KIND, ConstructorSignature, DEFAULT_FLAGS, DELEGATION_MEMBER,
+    ENUM_HAS_ENTRIES, ENUM_KIND, FUN_INTERFACE, FunctionSignature, INTERFACE_JVM_FLAGS,
+    INTERFACE_KIND, OBJECT_KIND, OPEN_MODALITY, OPERATOR_FUNCTION, PRIVATE_VISIBILITY,
+    PROTECTED_VISIBILITY, PropertySignature, RETURN_VALUE_STATUS, SEALED_MODALITY, TypeArgRef,
     ValueParameter, encode_class,
 };
 
@@ -443,13 +444,84 @@ pub fn class<'a>(
         .filter(|property| property.constructor_parameter.is_some())
         .cloned()
         .collect();
+    // Interface delegations (`: I by expr`): a delegate that directly names a primary constructor
+    // `val` property reuses that property's field; any other expression gets a synthetic
+    // `private final $$delegate_N` field initialized in `<init>`.
+    let mut delegate_bindings: Vec<(String, String, &kt_front::check::CheckedDelegate<'_>)> =
+        Vec::new();
+    let mut delegate_inits: Vec<(String, String, &kt_front::check::CheckedDelegate<'_>)> =
+        Vec::new();
+    for (idx, delegate) in checked.delegates.iter().enumerate() {
+        let reused = if let Expr::GetLocal { id, .. } = &delegate.expr {
+            checked.super_locals.get(*id as usize).and_then(|local| {
+                constructor_properties
+                    .iter()
+                    .find(|p| p.name == local.name && !p.is_var)
+            })
+        } else {
+            None
+        };
+        if let Some(prop) = reused {
+            let prop_desc = code::descriptor(&prop.ty)?;
+            delegate_bindings.push((prop.name.clone(), prop_desc, delegate));
+        } else {
+            let field_name = format!("$$delegate_{idx}");
+            let (field_desc, field_sig) = match &delegate.expr {
+                Expr::CallableReference { ty, .. } => {
+                    let ret_ty = match ty {
+                        Type::Class { args, .. } => args.last().and_then(|arg| match arg {
+                            kt_front::types::TypeArg::Type(_, t) => Some(t.clone()),
+                            _ => None,
+                        }),
+                        _ => None,
+                    };
+                    let ret_sig = match ret_ty {
+                        Some(ret) => {
+                            let d = code::generic_descriptor(&ret, &class_scope)?;
+                            if d == "V" {
+                                "Lkotlin/Unit;".to_owned()
+                            } else {
+                                crate::lambda::boxed(&d)
+                            }
+                        }
+                        None => "Ljava/lang/Object;".to_owned(),
+                    };
+                    (
+                        "Lkotlin/reflect/KFunction;".to_owned(),
+                        Some(format!("Lkotlin/reflect/KFunction<{ret_sig}>;")),
+                    )
+                }
+                other => {
+                    let d = code::descriptor(&other.ty())?;
+                    let sig = generic_property_signature(&other.ty(), &class_scope)?;
+                    (d, sig)
+                }
+            };
+            fields.push(FieldNode {
+                access: op::ACC_PRIVATE | op::ACC_FINAL | op::ACC_SYNTHETIC,
+                name: field_name.clone(),
+                descriptor: field_desc.clone(),
+                signature: field_sig,
+                constant: None::<Constant>,
+                visible_annotations: Vec::new(),
+                invisible_annotations: Vec::new(),
+            });
+            delegate_inits.push((field_name.clone(), field_desc.clone(), delegate));
+            delegate_bindings.push((field_name, field_desc, delegate));
+        }
+    }
     let constructor_initializers: &[kt_front::check::CheckedProperty<'_>] = if object {
         &[]
     } else {
         &checked.property_initializers
     };
+    let class_file = match symbol.origin {
+        Origin::Source { file } => file,
+        _ => 0,
+    };
     let (mut constructor, constructor_lambdas) = constructor_method(
         &name,
+        class_file,
         checked.start_line,
         checked.line,
         &parameters,
@@ -457,6 +529,7 @@ pub fn class<'a>(
         constructor_properties.as_slice(),
         checked.super_call.as_ref(),
         &checked.super_locals,
+        &delegate_inits,
         constructor_initializers,
         &checked.init_blocks,
         facades,
@@ -644,6 +717,41 @@ pub fn class<'a>(
             facades,
         )?);
     }
+    // Interface delegation methods (`: (Req) -> R by handler`, `: Events by System.err::println`):
+    // emitted after data-class members and before synthetic bridges.
+    let mut delegated_bridges = Vec::new();
+    for (field_name, field_desc, delegate) in &delegate_bindings {
+        if crate::lambda::is_function_type(&delegate.interface) {
+            let (fn_params, fn_ret) = crate::lambda::function_types(&delegate.interface)?;
+            let already_declared = checked
+                .functions
+                .iter()
+                .any(|f| f.symbol.name == "invoke" && f.symbol.params.len() == fn_params.len());
+            if !already_declared {
+                let (delegated_method, bridge, sig) = delegated_function_invoke(
+                    &name,
+                    checked.line,
+                    field_name,
+                    field_desc,
+                    &fn_params,
+                    &fn_ret,
+                    &class_scope,
+                    facades,
+                )?;
+                methods.push(delegated_method);
+                if let Some(b) = bridge {
+                    delegated_bridges.push(b);
+                }
+                // Insert delegated metadata signature in alphabetical order among synthesized
+                // (`declared == u32::MAX`) functions (e.g. `equals`, `hashCode`, `invoke`, `toString`).
+                let pos = signatures
+                    .iter()
+                    .position(|s| s.declared == u32::MAX && s.name.as_str() > sig.name.as_str())
+                    .unwrap_or(signatures.len());
+                signatures.insert(pos, sig);
+            }
+        }
+    }
     // When every primary constructor parameter has a default value, kotlinc emits a zero-arg
     // constructor after the class's member functions and data-class members (before lambda helpers).
     if !private_constructor
@@ -661,9 +769,11 @@ pub fn class<'a>(
             &constructor_descriptor,
         )?);
     }
-    // The generic `invoke` bridge follows the members of a data object, as kotlinc orders them.
+    // The generic `invoke` bridge of declared overrides precedes `override_bridges` (so `override_bridges`
+    // does not duplicate it); delegated `invoke` bridges follow `override_bridges` (`compareTo`, then `invoke`).
     methods.extend(invoke_bridge);
     override_bridges(checked, &name, &mut methods)?;
+    methods.extend(delegated_bridges);
     if object {
         let (initializer, lambdas) =
             object_initializer(&name, facades, &checked.property_initializers)?;
@@ -1283,6 +1393,7 @@ fn initialize_properties<'a>(
 #[allow(clippy::too_many_arguments)]
 fn constructor_method<'a>(
     class: &str,
+    file: usize,
     start_line: u32,
     line: u32,
     parameters: &[&kt_front::symbols::ValueParam],
@@ -1290,6 +1401,7 @@ fn constructor_method<'a>(
     properties: &[std::rc::Rc<kt_front::symbols::PropertySymbol<'a>>],
     super_call: Option<&Expr<'a>>,
     super_locals: &[kt_front::fir::Local],
+    delegate_inits: &[(String, String, &kt_front::check::CheckedDelegate<'a>)],
     initializers: &[kt_front::check::CheckedProperty<'a>],
     init_blocks: &[(u32, kt_front::fir::Body<'a>)],
     facades: &Module<'a>,
@@ -1297,6 +1409,7 @@ fn constructor_method<'a>(
 ) -> Result<(MethodNode, Vec<MethodNode>), String> {
     let mut code = Code::default();
     code.owner = class.to_owned();
+    code.file = file;
     let start = code.new_label();
     code.mark(start);
     code.this_local(class, start);
@@ -1360,6 +1473,35 @@ fn constructor_method<'a>(
             index_id(index),
             (property.name.clone(), code::descriptor(&property.ty)?),
         );
+    }
+    for (field_name, field_desc, delegate) in delegate_inits {
+        code.insn(Insn::Var(op::ALOAD, 0));
+        let saved_unnamed = code.reference_unnamed;
+        let saved_enclosing = code.enclosing_method.clone();
+        let saved_desc = code.function_descriptor.clone();
+        let saved_reflect = code.reference_reflect;
+        code.reference_unnamed = true;
+        code.enclosing_method = Some("<init>".to_owned());
+        code.function_descriptor = descriptor.to_owned();
+        code.reference_reflect = matches!(delegate.expr, Expr::CallableReference { .. });
+        let pushed = code::expression(&mut code, facades, &delegate.expr);
+        code.reference_unnamed = saved_unnamed;
+        code.enclosing_method = saved_enclosing;
+        code.function_descriptor = saved_desc;
+        code.reference_reflect = saved_reflect;
+        let pushed = pushed?;
+        if field_desc == "Lkotlin/reflect/KFunction;" && pushed != "Lkotlin/reflect/KFunction;" {
+            code.insn(Insn::Type(
+                op::CHECKCAST,
+                "kotlin/reflect/KFunction".to_owned(),
+            ));
+        }
+        code.insn(Insn::Field(
+            op::PUTFIELD,
+            class.to_owned(),
+            field_name.clone(),
+            field_desc.clone(),
+        ));
     }
     initialize_properties_and_inits(&mut code, class, facades, initializers, init_blocks, false)?;
     if !properties.is_empty()
@@ -3469,12 +3611,14 @@ fn companion_class<'a>(
     let mut methods = vec![
         constructor_method(
             &name,
+            0,
             checked.start_line,
             checked.start_line,
             &[],
             "()V",
             &[],
             None,
+            &[],
             &[],
             &[],
             &[],
@@ -5706,6 +5850,198 @@ pub(crate) fn function_bridge(
     )
 }
 
+/// Emits the forwarding `invoke(...)` method, optional generic bridge `invoke(Object...)`, and
+/// `kotlin.Metadata` `FunctionSignature` for a class/object delegating to a `FunctionN` interface
+/// (`: (Request) -> R by handler`, `: Events by System.err::println`).
+#[allow(clippy::too_many_arguments)]
+fn delegated_function_invoke(
+    class: &str,
+    line: u32,
+    field_name: &str,
+    field_desc: &str,
+    params: &[Type],
+    ret: &Type,
+    class_scope: &TypeScope,
+    facades: &Module<'_>,
+) -> Result<(MethodNode, Option<MethodNode>, FunctionSignature), String> {
+    let arity = params.len();
+    let fn_iface = format!("kotlin/jvm/functions/Function{arity}");
+    let param_descs: Vec<String> = params
+        .iter()
+        .map(code::descriptor)
+        .collect::<Result<_, _>>()?;
+    let ret_desc = if matches!(ret, Type::Class { id, nullable: false, .. } if id.internal_name() == "kotlin/Unit")
+    {
+        "V".to_owned()
+    } else {
+        code::descriptor(ret)?
+    };
+    let descriptor = format!("({}){ret_desc}", param_descs.concat());
+    let mut code = Code::default();
+    let start = code.new_label();
+    code.mark(start);
+    code.this_local(class, start);
+    let mut slots = Vec::new();
+    let mut param_annotations = Vec::new();
+    for (i, (ty, pdesc)) in params.iter().zip(&param_descs).enumerate() {
+        let pname = format!("p{}", i + 1);
+        let slot = code.anonymous_parameter(&pname, pdesc, start);
+        slots.push((slot, pname, pdesc.clone(), ty));
+        param_annotations.push(nullability(ty).map(annotation).into_iter().collect());
+    }
+    for (slot, pname, pdesc, ty) in &slots {
+        if pdesc.starts_with('L') && nullability(ty) == Some(NOT_NULL) {
+            code.insn(Insn::Var(op::ALOAD, i32::from(*slot)));
+            code.insn(Insn::Ldc(Constant::String(pname.clone())));
+            code.insn(Insn::Method(
+                op::INVOKESTATIC,
+                "kotlin/jvm/internal/Intrinsics".to_owned(),
+                "checkNotNullParameter".to_owned(),
+                "(Ljava/lang/Object;Ljava/lang/String;)V".to_owned(),
+                false,
+            ));
+        }
+    }
+    code.insn(Insn::Var(op::ALOAD, 0));
+    code.insn(Insn::Field(
+        op::GETFIELD,
+        class.to_owned(),
+        field_name.to_owned(),
+        field_desc.to_owned(),
+    ));
+    if field_desc != format!("L{fn_iface};") {
+        code.insn(Insn::Type(op::CHECKCAST, fn_iface.clone()));
+    }
+    for (slot, _, pdesc, _) in &slots {
+        code.load(pdesc, *slot);
+        if !pdesc.starts_with('L') && !pdesc.starts_with('[') {
+            crate::lambda::box_value(&mut code, pdesc);
+        }
+    }
+    code.insn(Insn::Method(
+        op::INVOKEINTERFACE,
+        fn_iface,
+        "invoke".to_owned(),
+        format!("({}){OBJECT_DESCRIPTOR}", OBJECT_DESCRIPTOR.repeat(arity)),
+        true,
+    ));
+    if ret_desc == "V" {
+        code.op(op::POP);
+        code.op(op::RETURN);
+    } else if !ret_desc.starts_with('L') && !ret_desc.starts_with('[') {
+        crate::lambda::unbox_result(&mut code, &ret_desc)?;
+        code.return_value(&ret_desc);
+    } else {
+        if ret_desc != OBJECT_DESCRIPTOR {
+            code.insn(Insn::Type(
+                op::CHECKCAST,
+                ret_desc[1..ret_desc.len() - 1].to_owned(),
+            ));
+        }
+        code.return_value(&ret_desc);
+    }
+    let end = code.new_label();
+    code.mark(end);
+    let needs_sig =
+        params.iter().any(|t| generic_needed(t, class_scope)) || generic_needed(ret, class_scope);
+    let signature = if needs_sig {
+        let mut s = String::from("(");
+        for ty in params {
+            s.push_str(&code::parameter_generic_descriptor(
+                ty,
+                class_scope,
+                facades,
+            )?);
+        }
+        s.push(')');
+        if ret_desc == "V" {
+            s.push('V');
+        } else {
+            s.push_str(&code::generic_descriptor(ret, class_scope)?);
+        }
+        Some(s)
+    } else {
+        None
+    };
+    let ret_ann = if ret_desc == "V" {
+        Vec::new()
+    } else {
+        nullability(ret).map(annotation).into_iter().collect()
+    };
+    let mut delegated_method = method(
+        op::ACC_PUBLIC,
+        "invoke",
+        descriptor.clone(),
+        code,
+        end,
+        ret_ann,
+        if param_annotations.iter().any(|a: &Vec<_>| !a.is_empty()) {
+            param_annotations
+        } else {
+            Vec::new()
+        },
+    );
+    delegated_method.signature = signature;
+    let erased = format!("({}){OBJECT_DESCRIPTOR}", OBJECT_DESCRIPTOR.repeat(arity));
+    let bridge = if erased != descriptor {
+        Some(function_bridge(
+            class,
+            line,
+            &erased,
+            &descriptor,
+            &param_descs,
+        )?)
+    } else {
+        None
+    };
+    let meta_params: Vec<ValueParameter> = params
+        .iter()
+        .enumerate()
+        .map(|(i, ty)| {
+            Ok::<_, String>(ValueParameter {
+                noinline: false,
+                name: format!("p{}", i + 1),
+                class_name: code::metadata_class(ty)?,
+                nullable: code::is_marked_nullable(ty),
+                type_parameter: code::type_parameter_reference(class_scope, class_scope, ty),
+                arguments: code::type_argument_refs(class_scope, class_scope, ty)?,
+                declares_default: false,
+                alias: code::type_alias_ref(class_scope, class_scope, ty)?,
+                extension: ty.is_extension_function(),
+                vararg_element: None,
+            })
+        })
+        .collect::<Result<_, _>>()?;
+    let erases_param = params
+        .iter()
+        .any(|t| code::scoped_type_parameter(t, class_scope).is_some())
+        || code::scoped_type_parameter(ret, class_scope).is_some();
+    let meta_sig = FunctionSignature {
+        name: "invoke".to_owned(),
+        declared: u32::MAX,
+        type_parameters: Vec::new(),
+        type_parameter_offset: class_scope.len() as u32,
+        receiver: None,
+        parameters: meta_params,
+        return_type: code::metadata_class(ret)?,
+        return_nullable: code::is_marked_nullable(ret),
+        return_type_parameter: code::type_parameter_reference(class_scope, class_scope, ret),
+        return_arguments: code::type_argument_refs(class_scope, class_scope, ret)?,
+        return_alias: code::type_alias_ref(class_scope, class_scope, ret)?,
+        return_extension: ret.is_extension_function(),
+        jvm_descriptor: erases_param.then_some(descriptor),
+        jvm_name: None,
+        version_requirement: false,
+        flags: DEFAULT_FLAGS
+            | OPEN_MODALITY
+            | OPERATOR_FUNCTION
+            | RETURN_VALUE_STATUS
+            | DELEGATION_MEMBER,
+        annotations: Vec::new(),
+    };
+    Ok((delegated_method, bridge, meta_sig))
+}
+
 /// A bridge of a function type's `invoke` to the `target` method of that name. A primitive result of
 /// the target is boxed as the value class `result` (by its `box-impl`), or as its wrapper.
 pub(crate) fn function_bridge_named(
@@ -5762,7 +6098,14 @@ pub(crate) fn function_bridge_named(
         format!("{target_parameters}{return_descriptor}"),
         false,
     ));
-    if !return_descriptor.starts_with('L') && !return_descriptor.starts_with('[') {
+    if return_descriptor == "V" {
+        code.insn(Insn::Field(
+            op::GETSTATIC,
+            "kotlin/Unit".to_owned(),
+            "INSTANCE".to_owned(),
+            "Lkotlin/Unit;".to_owned(),
+        ));
+    } else if !return_descriptor.starts_with('L') && !return_descriptor.starts_with('[') {
         match result {
             Some(ty) => {
                 crate::code::box_for(&mut code, return_descriptor, ty);

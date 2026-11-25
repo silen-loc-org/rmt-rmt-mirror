@@ -15,11 +15,11 @@ pub use class::{
 };
 pub use module::serialize_module;
 pub use package::{
-    AliasRef, DATA_CLASS, DECLARES_DEFAULT_VALUE, DEFAULT_FLAGS, FunctionSignature, INFIX_FUNCTION,
-    METADATA_VERSION, MetaAnnotation, MetaValue, OPEN_MODALITY, OPERATOR_FUNCTION, PROJECTION_IN,
-    PROJECTION_OUT, PROJECTION_STAR, PackagePropertySignature, RETURN_VALUE_STATUS,
-    SYNTHESIZED_MEMBER, TypeAliasSignature, TypeArgRef, TypeParamRef, TypeParameterSignature,
-    TypeSignature, VALUE_CLASS, ValueParameter, encode_file_facade,
+    AliasRef, DATA_CLASS, DECLARES_DEFAULT_VALUE, DEFAULT_FLAGS, DELEGATION_MEMBER,
+    FunctionSignature, INFIX_FUNCTION, METADATA_VERSION, MetaAnnotation, MetaValue, OPEN_MODALITY,
+    OPERATOR_FUNCTION, PROJECTION_IN, PROJECTION_OUT, PROJECTION_STAR, PackagePropertySignature,
+    RETURN_VALUE_STATUS, SYNTHESIZED_MEMBER, TypeAliasSignature, TypeArgRef, TypeParamRef,
+    TypeParameterSignature, TypeSignature, VALUE_CLASS, ValueParameter, encode_file_facade,
 };
 
 pub use reader::{

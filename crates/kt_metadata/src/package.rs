@@ -318,6 +318,7 @@ pub const OPERATOR_FUNCTION: i32 = 1 << 8;
 /// The bit of a function that is `infix` (`Flags.IS_INFIX`, bit 9).
 pub const INFIX_FUNCTION: i32 = 1 << 9;
 /// The member kind of a function that the compiler generates: 3 in bits 6 and 7.
+pub const DELEGATION_MEMBER: i32 = 2 << 6;
 pub const SYNTHESIZED_MEMBER: i32 = 3 << 6;
 /// A bit that kotlinc sets on the generated members of a data class and on the functions of the
 /// standard library, whose meaning the metadata does not need here.

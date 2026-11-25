@@ -776,6 +776,16 @@ fn reference_value_of<'a>(
                     false,
                 ));
                 code::expression(code, facades, receiver)?;
+            } else if let Some(text) = code::platform_text(receiver) {
+                code.op(op::DUP);
+                code.insn(Insn::Ldc(Constant::String(text)));
+                code.insn(Insn::Method(
+                    op::INVOKESTATIC,
+                    "kotlin/jvm/internal/Intrinsics".to_owned(),
+                    "checkNotNullExpressionValue".to_owned(),
+                    "(Ljava/lang/Object;Ljava/lang/String;)V".to_owned(),
+                    false,
+                ));
             } else {
                 code.op(op::DUP);
                 code.insn(Insn::Method(
@@ -1042,6 +1052,8 @@ fn reference_class<'a>(
         member_return.clone()
     } else if let Some(specialized) = &specialized_return {
         specialized.clone()
+    } else if member_return == "V" && class.body.is_none() {
+        "V".to_owned()
     } else {
         invoked_result(&member_return)
     };
@@ -1090,6 +1102,7 @@ fn reference_class<'a>(
             code::supertype_generic(class.result_type, class.type_names, Some(facades))?
         }
         None if raw_result => reference_type(&class.function.return_type)?,
+        None if invoked_return == "V" => "Lkotlin/Unit;".to_owned(),
         None => invoked_return.clone(),
     };
     let invoke_result_sig = if let Some(param_name) =
@@ -1313,8 +1326,9 @@ fn reference_class<'a>(
                 class.owner_interface,
             ));
         }
-        // The member's result is made the function type's: `Unit.INSTANCE` for a unit, a box for a primitive.
+        // The member's result is made the function type's: `void` stays `void`, a primitive is boxed.
         let returned = match member_return.as_str() {
+            "V" if invoked_return == "V" => "V".to_owned(),
             "V" => {
                 invoke.insn(Insn::Field(
                     op::GETSTATIC,

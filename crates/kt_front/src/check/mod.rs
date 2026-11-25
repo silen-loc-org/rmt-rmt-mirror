@@ -115,6 +115,14 @@ pub struct CheckedConstructor<'a> {
 pub type OverridePairs<'a> = Vec<(Rc<FunctionSymbol<'a>>, Rc<FunctionSymbol<'a>>)>;
 pub type PropertyOverridePairs<'a> = Vec<(Rc<PropertySymbol<'a>>, Rc<PropertySymbol<'a>>)>;
 
+/// One `SuperInterface by expr` interface delegation clause of a class or object.
+#[derive(Clone)]
+pub struct CheckedDelegate<'a> {
+    pub interface: Type,
+    pub expr: Expr<'a>,
+    pub line: u32,
+}
+
 pub struct CheckedClass<'a> {
     pub symbol: Rc<ClassSymbol<'a>>,
     /// For an anonymous object in a member property's initializer, the class of that property.
@@ -142,6 +150,8 @@ pub struct CheckedClass<'a> {
     /// The superclass constructor call with the checked arguments, an `Expr::New` whose arguments
     /// may name the primary constructor's parameters (ids `0..n`, in declaration order).
     pub super_call: Option<Expr<'a>>,
+    /// `Interface by expr` interface delegations on the class/object header, in declaration order.
+    pub delegates: Vec<CheckedDelegate<'a>>,
     /// The table of the locals that the superclass call's arguments declare, by id.
     pub super_locals: Vec<Local>,
     /// The captures that only the superclass call of an anonymous object takes: constructor
@@ -699,6 +709,7 @@ impl<'s, 'a> Checker<'s, 'a> {
         let mut super_call = None;
         let mut constructor_defaults = Vec::new();
         let mut super_locals = Vec::new();
+        let mut delegates = Vec::new();
         let mut entry_calls: Vec<Option<Expr<'a>>> = Vec::new();
         let mut entry_locals: Vec<Local> = Vec::new();
         self.with_constructor_parameters(&class, declaration, false, |checker| {
@@ -719,7 +730,15 @@ impl<'s, 'a> Checker<'s, 'a> {
                     super_locals = checker.locals.clone();
                 }
                 if let Some(delegate) = &supertype.delegate {
-                    checker.expr(delegate, Some(ty))?;
+                    let expr = checker.expr(delegate, Some(ty))?;
+                    if super_locals.is_empty() {
+                        super_locals = checker.locals.clone();
+                    }
+                    delegates.push(CheckedDelegate {
+                        interface: ty.clone(),
+                        expr,
+                        line: supertype.line,
+                    });
                 }
             }
             if let Some(body) = &declaration.body {
@@ -891,6 +910,7 @@ impl<'s, 'a> Checker<'s, 'a> {
             deprecated: crate::deprecation::deprecated(&declaration.modifiers),
             enclosing: None,
             super_call,
+            delegates,
             super_locals,
             super_captures: Vec::new(),
             functions: checked_functions,
@@ -1291,6 +1311,7 @@ impl<'s, 'a> Checker<'s, 'a> {
             deprecated: Ok(None),
             enclosing: self.enclosing.clone(),
             super_call,
+            delegates: Vec::new(),
             super_locals: Vec::new(),
             super_captures: Vec::new(),
             functions: checked_functions,

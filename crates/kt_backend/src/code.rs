@@ -245,6 +245,11 @@ pub struct Code<'a> {
     /// Whether the last library expansion was of an `@InlineOnly` function, whose value ends with a `nop`
     /// that a `return` of the value drops.
     pub expansion_inline_only: bool,
+    /// Instruction index of a trailing `@InlineOnly` expansion `nop`, elided if immediately
+    /// followed by `goto` (moving its line number onto the `goto`, matching kotlinc).
+    pub trailing_inline_only_nop: Option<usize>,
+    /// Whether the last inline expansion has a jump, which kotlinc writes its own line for.
+    pub last_expansion_jumps: bool,
     /// Whether the code is the body of a lambda, whose lambdas are named after it (`main$lambda$0$0`).
     pub is_lambda: bool,
     /// The first slot that is free: locals and temporaries are allocated from it, and a scope frees
@@ -472,11 +477,43 @@ impl<'a> Code<'a> {
     }
 
     pub fn op(&mut self, opcode: i32) {
+        self.trailing_inline_only_nop = None;
         self.insns.push(Insn::Op(opcode));
     }
 
     pub fn insn(&mut self, insn: Insn) {
+        if let Some(nop_idx) = self.trailing_inline_only_nop.take()
+            && matches!(insn, Insn::Jump(op::GOTO, _))
+            && matches!(self.insns.get(nop_idx), Some(Insn::Op(op::NOP)))
+            && self.insns[nop_idx + 1..]
+                .iter()
+                .all(|i| matches!(i, Insn::Label(_)))
+        {
+            self.insns.remove(nop_idx);
+        }
         self.insns.push(insn);
+    }
+
+    /// Whether the most recently emitted non-label instruction is `pop` or `pop2`.
+    pub fn last_real_is_pop(&self) -> bool {
+        self.insns
+            .iter()
+            .rev()
+            .find(|insn| !matches!(insn, Insn::Label(_)))
+            .is_some_and(|insn| matches!(insn, Insn::Op(op::POP | op::POP2)))
+    }
+
+    /// Whether at least one real instruction has been emitted since the most recent line entry.
+    pub fn has_insn_since_last_line(&self) -> bool {
+        let Some(&(last_label, _)) = self.lines.last() else {
+            return true;
+        };
+        !self
+            .insns
+            .iter()
+            .rev()
+            .take_while(|insn| matches!(insn, Insn::Label(_)))
+            .any(|insn| matches!(insn, Insn::Label(found) if *found == last_label))
     }
 
     /// Removes the load of `slot` that ends the code so far, if there is one, and says whether it did.
@@ -2058,6 +2095,7 @@ fn expression_inner<'a>(
                     } = receiver.as_ref()
                     && let Some(folded) = fold_string_trim(&function.name, text, args)
                 {
+                    code.line(*line);
                     code.insn(Insn::Ldc(Constant::String(folded)));
                     return Ok("Ljava/lang/String;".to_owned());
                 }
@@ -5553,6 +5591,24 @@ pub fn closing_line_of<'a>(code: &mut Code<'a>, value: &Expr<'a>) {
         && *end_line != *line
     {
         code.line(*end_line);
+    } else if let Expr::Call {
+        function,
+        args,
+        safe,
+        line,
+        ..
+    } = inner
+        && function.flags.inline
+        && function.flags.body_class.is_some()
+        && let Some(Argument::Value(Expr::Lambda(lambda))) = args.last()
+        && let Expr::Block { end_line, .. } = &*lambda.body
+        && (!*safe || *end_line != *line)
+    {
+        if code.has_insn_since_last_line() && !code.last_expansion_jumps {
+            code.line_forced(*end_line);
+        } else {
+            code.line(*end_line);
+        }
     }
     // A return of an inline call with a lambda's value is on the call's line again, as kotlinc writes it
     // (an expansion without such a lambda writes it already).
@@ -6497,9 +6553,16 @@ fn if_value<'a>(
 /// (a generic call returning `Object`, or a subclass like `Matched`/`NotMatched` for `RoutingResult`)
 /// is cast to the `if`'s class at the end of the branch, as kotlinc casts it.
 fn cast_generic_branch(code: &mut Code<'_>, branch: &Expr<'_>, pushed: &str, result: &str) {
+    let tail = match branch {
+        Expr::Block { statements, .. } => match statements.last() {
+            Some(Statement::Expr(expr)) => expr,
+            _ => branch,
+        },
+        other => other,
+    };
     if !is_nothing(&branch.ty())
         && !matches!(
-            branch,
+            tail,
             Expr::Const {
                 value: kt_front::fir::Constant::Null,
                 ..
@@ -8367,19 +8430,50 @@ fn safe_access<'a>(
         code.mark(end);
         return Ok("V".to_owned());
     }
+    let inline_call_line = match &plain {
+        Expr::Call {
+            function,
+            args,
+            line,
+            ..
+        } if function.flags.inline
+            && function.flags.body_class.is_some()
+            && args
+                .iter()
+                .any(|a| matches!(a, Argument::Value(Expr::Lambda(_)))) =>
+        {
+            Some(*line)
+        }
+        _ => None,
+    };
     let Some(fallback) = fallback else {
         let result = crate::lambda::box_value(code, &result);
         code.insn(Insn::Jump(op::GOTO, end));
         code.mark(null);
+        if let Some(line) = inline_call_line {
+            code.raw_line(line);
+        }
         code.op(op::POP);
         code.op(op::ACONST_NULL);
         code.mark(end);
         return Ok(result);
     };
-    // The elvis: a null receiver is popped, and the right value is the result.
-    code.insn(Insn::Jump(op::GOTO, end));
+    if let Some(line) = inline_call_line {
+        code.raw_line(line);
+    }
+    // The elvis: a primitive result is never null (`goto end`), while a reference result is
+    // checked with `dup; ifnonnull end` before falling through to the shared `pop` + fallback.
+    if result.starts_with('L') || result.starts_with('[') {
+        code.op(op::DUP);
+        code.insn(Insn::Jump(op::IFNONNULL, end));
+    } else {
+        code.insn(Insn::Jump(op::GOTO, end));
+    }
     code.mark(null);
     code.op(op::POP);
+    if fallback.line() != 0 {
+        code.line(fallback.line());
+    }
     let mut right = expression(code, facades, fallback)?;
     // A primitive that is the wrapper of the left side's type is boxed to it.
     if !right.starts_with('L') && crate::lambda::boxed(&right) == result {
