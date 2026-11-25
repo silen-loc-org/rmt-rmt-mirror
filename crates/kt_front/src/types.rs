@@ -31,6 +31,11 @@ pub struct TypeAbbrev {
 struct TypeMetaInner {
     abbreviated: Option<TypeAbbrev>,
     parameter_name: Option<String>,
+    /// True when this typealias expansion originated in a class supertype's type argument
+    /// (`fun interface Filter : (HttpHandler) -> HttpHandler`), which FIR keeps unexpanded so
+    /// `FirJvmSignatureSerializer.mapTypeDefault` emits `methodSignature` when inferred as a
+    /// function's return type.
+    unexpanded_alias: bool,
 }
 
 /// Non-semantic metadata carried by a `Type` for Kotlin metadata emission (`abbreviated_type`
@@ -64,6 +69,23 @@ impl TypeMeta {
         self.0
             .as_ref()
             .and_then(|inner| inner.parameter_name.as_deref())
+    }
+
+    pub fn is_unexpanded_alias(&self) -> bool {
+        self.0.as_ref().is_some_and(|inner| inner.unexpanded_alias)
+    }
+
+    pub fn set_unexpanded_alias(&mut self, value: bool) {
+        if value {
+            self.0
+                .get_or_insert_with(|| Box::new(TypeMetaInner::default()))
+                .unexpanded_alias = true;
+        } else if let Some(inner) = self.0.as_mut() {
+            inner.unexpanded_alias = false;
+            if inner.abbreviated.is_none() && inner.parameter_name.is_none() {
+                self.0 = None;
+            }
+        }
     }
 
     pub fn set_abbreviated(&mut self, abbrev: Option<TypeAbbrev>) {
@@ -262,6 +284,14 @@ impl Type {
         match self {
             Type::Class { extension, .. } => *extension,
             Type::Flexible(lower, _) => lower.is_extension_function(),
+            _ => false,
+        }
+    }
+
+    pub fn is_unexpanded_alias(&self) -> bool {
+        match self {
+            Type::Class { meta, .. } => meta.is_unexpanded_alias(),
+            Type::Flexible(lower, _) => lower.is_unexpanded_alias(),
             _ => false,
         }
     }

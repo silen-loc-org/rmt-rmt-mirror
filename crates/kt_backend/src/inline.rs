@@ -99,7 +99,13 @@ fn expand_with<'a>(
                     .get(index)
                     .ok_or_else(|| format!("{}: an argument has no parameter", callee.name))?;
                 let descriptor = code::parameter_descriptor(parameter)?;
-                code::push_argument(code, facades, callee, index, argument)?;
+                let saved_call_line = code.current_call_line;
+                if call_line != 0 {
+                    code.current_call_line = Some(call_line);
+                }
+                let pushed = code::push_argument(code, facades, callee, index, argument);
+                code.current_call_line = saved_call_line;
+                pushed?;
                 let slot = code.temporary(&descriptor);
                 code.store(&descriptor, slot);
                 values.push((
@@ -122,7 +128,13 @@ fn expand_with<'a>(
                     .get(index)
                     .ok_or_else(|| format!("{}: an argument has no parameter", callee.name))?;
                 let descriptor = code::parameter_descriptor(parameter)?;
-                code::push_argument(code, facades, callee, index, argument)?;
+                let saved_call_line = code.current_call_line;
+                if call_line != 0 {
+                    code.current_call_line = Some(call_line);
+                }
+                let pushed = code::push_argument(code, facades, callee, index, argument);
+                code.current_call_line = saved_call_line;
+                pushed?;
                 let slot = code.temporary(&descriptor);
                 code.store(&descriptor, slot);
                 values.push((

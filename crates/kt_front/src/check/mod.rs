@@ -101,6 +101,10 @@ pub struct CheckedConstructor<'a> {
     /// The locals of the parameters, in order, then the locals of the body.
     pub parameters: Vec<LocalId>,
     pub locals: Vec<Local>,
+    /// The default value expression of each parameter, in order (`None` when it has no default).
+    pub defaults: Vec<Option<Expr<'a>>>,
+    /// The declaration line of the secondary constructor.
+    pub line: u32,
     /// The delegation call (`this(...)`, or `super(...)` in a class without a primary constructor).
     pub delegation: Option<Expr<'a>>,
     pub body: Option<Expr<'a>>,
@@ -988,6 +992,7 @@ impl<'s, 'a> Checker<'s, 'a> {
             )
         })?;
         let mut parameters = Vec::new();
+        let mut defaults = Vec::new();
         for (index, parameter) in constructor.parameters.iter().enumerate() {
             let ty = symbol
                 .params
@@ -996,13 +1001,14 @@ impl<'s, 'a> Checker<'s, 'a> {
                 .unwrap_or(Type::Error);
             parameters.push(self.declare_local(
                 &parameter.name,
-                ty,
+                ty.clone(),
                 LocalKind::Parameter,
                 parameter.line,
             ));
-            if let Some(default) = &parameter.default {
-                self.expr(default, None)?;
-            }
+            defaults.push(match &parameter.default {
+                Some(default) => Some(self.expr(default, Some(&ty))?),
+                None => None,
+            });
         }
         let mut delegation = None;
         if let Some(call) = &constructor.delegation {
@@ -1048,6 +1054,8 @@ impl<'s, 'a> Checker<'s, 'a> {
             symbol,
             parameters,
             locals,
+            defaults,
+            line: constructor.line,
             delegation,
             body,
         })

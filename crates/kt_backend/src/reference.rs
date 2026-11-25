@@ -1677,7 +1677,7 @@ fn build_lambda_class<'a>(
     if erased != method_descriptor {
         methods.push(crate::class::function_bridge(
             &name,
-            lambda.line,
+            code.current_call_line.unwrap_or(lambda.line),
             &erased,
             &method_descriptor,
             &descriptors,

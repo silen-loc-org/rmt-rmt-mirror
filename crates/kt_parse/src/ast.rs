@@ -437,6 +437,7 @@ pub enum Expr {
         /// Whether the call has parentheses: `Foo<Bar>` alone (as in `Foo<Bar>::class`) has none.
         parenthesized: bool,
         line: u32,
+        end_line: u32,
     },
     Index {
         receiver: Box<Expr>,

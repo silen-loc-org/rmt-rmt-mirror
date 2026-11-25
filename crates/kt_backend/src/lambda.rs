@@ -36,7 +36,11 @@ fn invoke_implementor<'a>(
     function: &FunctionSymbol<'a>,
     args: &[Argument<'a>],
     result: &Type,
+    call_line: u32,
 ) -> Result<String, String> {
+    if call_line != 0 && receiver.line() != 0 && receiver.line() != call_line {
+        code.line(receiver.line());
+    }
     let receiver_descriptor = expression(code, facades, receiver)?;
     if !receiver_descriptor.starts_with('L') {
         return Err(format!(
@@ -59,6 +63,10 @@ fn invoke_implementor<'a>(
     {
         code.insn(Insn::Type(op::CHECKCAST, interface.clone()));
     }
+    if call_line != 0 && call_line != receiver.line() {
+        code.line(call_line);
+    }
+    let mut moved = false;
     for argument in args {
         let Argument::Value(value) = argument else {
             return Err(format!(
@@ -66,11 +74,20 @@ fn invoke_implementor<'a>(
                 function.name
             ));
         };
+        if value.line() != 0 {
+            code.line(value.line());
+            if value.line() != call_line {
+                moved = true;
+            }
+        }
         let pushed = expression(code, facades, value)?;
         if code::is_function_invoke(value) && pushed.starts_with('L') {
             code.drop_checkcast();
         }
         box_value(code, &pushed);
+    }
+    if moved && call_line != 0 {
+        code.line(call_line);
     }
     code.insn(Insn::Method(
         op::INVOKEINTERFACE,
@@ -686,12 +703,13 @@ pub fn invoke<'a>(
     function: &FunctionSymbol<'a>,
     args: &[Argument<'a>],
     result: &Type,
+    call_line: u32,
 ) -> Result<String, String> {
     let receiver_type = receiver.ty();
     if !is_function_type(&receiver_type) {
         // A class that implements a function type (`class Mode : (In) -> Out`) is called through
         // the `FunctionN` interface it implements, and its result is cast to the call's type.
-        return invoke_implementor(code, facades, receiver, function, args, result);
+        return invoke_implementor(code, facades, receiver, function, args, result, call_line);
     }
     let (params, ret) = function_types(&receiver_type)?;
     if params.len() != args.len() {
@@ -701,6 +719,9 @@ pub fn invoke<'a>(
         ));
     }
     let interface = function_interface(&receiver_type)?;
+    if call_line != 0 && receiver.line() != 0 && receiver.line() != call_line {
+        code.line(receiver.line());
+    }
     let mut receiver_descriptor = expression(code, facades, receiver)?;
     // A property of a function type is cast to its interface before it is invoked, as kotlinc casts it.
     if matches!(receiver, Expr::GetProperty { .. })
@@ -716,6 +737,10 @@ pub fn invoke<'a>(
     if receiver_descriptor != interface {
         return Err("a function value of another representation is not lowered yet".to_owned());
     }
+    if call_line != 0 && call_line != receiver.line() {
+        code.line(call_line);
+    }
+    let mut moved = false;
     for (argument, parameter) in args.iter().zip(&params) {
         let Argument::Value(value) = argument else {
             return Err(format!(
@@ -723,6 +748,12 @@ pub fn invoke<'a>(
                 function.name
             ));
         };
+        if value.line() != 0 {
+            code.line(value.line());
+            if value.line() != call_line {
+                moved = true;
+            }
+        }
         let pushed = expression(code, facades, value)?;
         // A reference is passed as it is: the function type's invoke takes an `Object`, so a generic result is not
         // cast to the parameter's type, as kotlinc does not.
@@ -737,6 +768,9 @@ pub fn invoke<'a>(
             ));
         }
         box_value(code, &pushed);
+    }
+    if moved && call_line != 0 {
+        code.line(call_line);
     }
     code.insn(Insn::Method(
         op::INVOKEINTERFACE,

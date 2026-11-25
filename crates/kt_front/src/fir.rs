@@ -237,6 +237,7 @@ pub enum Expr<'a> {
         safe: bool,
         ty: Type,
         line: u32,
+        end_line: u32,
     },
     New {
         constructor: Rc<FunctionSymbol<'a>>,
@@ -244,6 +245,7 @@ pub enum Expr<'a> {
         args: Vec<Argument<'a>>,
         ty: Type,
         line: u32,
+        end_line: u32,
     },
     GetProperty {
         property: PropertyTarget<'a>,

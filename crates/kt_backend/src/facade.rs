@@ -2112,6 +2112,10 @@ pub fn lower_function<'a>(
             || crate::mangle::is_value(&symbol.return_type)
             || boxed_result
             || nullable_primitive(&symbol.return_type)
+            || (symbol
+                .declaration
+                .is_some_and(|decl| decl.return_type.is_none())
+                && symbol.return_type.is_unexpanded_alias())
             || symbol
                 .params
                 .iter()
@@ -2123,29 +2127,29 @@ pub fn lower_function<'a>(
                 value.vararg_element.is_none() && crate::lambda::is_function_type(&value.ty)
             }),
         flags: visibility_flags(effective_visibility)
-            + if abstract_member {
+            | if abstract_member {
                 ABSTRACT_MODALITY
             } else if open {
                 OPEN_MODALITY
             } else {
                 0
             }
-            + if symbol.flags.inline {
+            | if symbol.flags.inline {
                 FUNCTION_FLAG_INLINE as i32
             } else {
                 0
             }
-            + any_override
+            | any_override
             // An override of a function type's `invoke` is an operator with a used result; a declared
-            // operator is an operator.
-            + if symbol.flags.infix {
+            // operator (or override of one) is an operator.
+            | if symbol.flags.infix {
                 INFIX_FUNCTION
             } else {
                 0
             }
-            + if fields.boxed_return {
-                OPERATOR_FUNCTION + RETURN_VALUE_STATUS
-            } else if symbol.flags.operator {
+            | if fields.boxed_return {
+                OPERATOR_FUNCTION | RETURN_VALUE_STATUS
+            } else if symbol.flags.operator || fields.inherited_operator {
                 OPERATOR_FUNCTION
             } else {
                 0

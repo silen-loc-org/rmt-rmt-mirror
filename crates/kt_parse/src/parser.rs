@@ -1417,7 +1417,7 @@ impl Parser {
             }
             if self.at_op(".") || self.at_op("?.") {
                 let safe = self.advance().tok == Tok::Op("?.");
-                let line = expr.line();
+                let line = self.line();
                 let name = match self.tok().clone() {
                     Tok::Ident(name) | Tok::Quoted(name) => {
                         self.advance();
@@ -1500,6 +1500,7 @@ impl Parser {
         if type_arguments.is_empty() && !parenthesized && trailing_lambda.is_none() {
             return Ok(None);
         }
+        let end_line = self.last_line();
         Ok(Some(Expr::Call {
             callee: Box::new(callee.clone()),
             type_arguments,
@@ -1507,6 +1508,7 @@ impl Parser {
             trailing_lambda: trailing_lambda.map(Box::new),
             parenthesized,
             line,
+            end_line,
         }))
     }
 

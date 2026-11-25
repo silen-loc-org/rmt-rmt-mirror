@@ -1851,6 +1851,7 @@ impl<'s, 'a> Checker<'s, 'a> {
                 args: call_args,
                 ty: return_type,
                 line,
+                end_line: line,
             };
             if fell_back {
                 self.mark_unconstrained(&call);
@@ -1891,6 +1892,7 @@ impl<'s, 'a> Checker<'s, 'a> {
             safe: false,
             ty: return_type,
             line,
+            end_line: line,
         };
         if fell_back {
             self.mark_unconstrained(&call);
@@ -2188,6 +2190,7 @@ pub fn make_safe(call: Expr<'_>) -> Expr<'_> {
             args,
             ty,
             line,
+            end_line,
             ..
         } => Expr::Call {
             function,
@@ -2202,6 +2205,7 @@ pub fn make_safe(call: Expr<'_>) -> Expr<'_> {
                 ty.with_nullable(true)
             },
             line,
+            end_line,
         },
         other => other,
     }

@@ -209,15 +209,25 @@ impl<'s, 'a> Checker<'s, 'a> {
                 arguments,
                 trailing_lambda,
                 line,
+                end_line,
                 ..
-            } => self.call(
-                callee,
-                type_arguments,
-                arguments,
-                trailing_lambda.as_deref(),
-                expected,
-                *line,
-            )?,
+            } => {
+                let mut result = self.call(
+                    callee,
+                    type_arguments,
+                    arguments,
+                    trailing_lambda.as_deref(),
+                    expected,
+                    *line,
+                )?;
+                match &mut result {
+                    Expr::Call { end_line: el, .. } | Expr::New { end_line: el, .. } => {
+                        *el = *end_line;
+                    }
+                    _ => {}
+                }
+                result
+            }
             ast::Expr::Index {
                 receiver,
                 indices,
@@ -1668,6 +1678,7 @@ impl<'s, 'a> Checker<'s, 'a> {
                 safe: false,
                 ty: Type::boolean(),
                 line,
+                end_line: line,
             },
             None => value,
         })
@@ -3696,6 +3707,7 @@ fn replace_local<'a>(expr: Expr<'a>, id: LocalId, value: Expr<'a>) -> Expr<'a> {
             safe,
             ty,
             line,
+            end_line,
         } => Expr::Call {
             function,
             dispatch: dispatch.map(|d| Box::new(replace_local(*d, id, value.clone()))),
@@ -3711,6 +3723,7 @@ fn replace_local<'a>(expr: Expr<'a>, id: LocalId, value: Expr<'a>) -> Expr<'a> {
             safe,
             ty,
             line,
+            end_line,
         },
         Expr::TypeOp {
             operator,

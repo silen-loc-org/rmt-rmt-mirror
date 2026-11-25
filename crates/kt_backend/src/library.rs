@@ -1186,6 +1186,7 @@ pub(crate) fn reference_lambda<'a>(
             args,
             ty: ret.clone(),
             line,
+            end_line: line,
         }
     } else {
         let (dispatch, extension) = match (&function.owner, function.receiver.is_some()) {
@@ -1202,6 +1203,7 @@ pub(crate) fn reference_lambda<'a>(
             safe: false,
             ty: ret.clone(),
             line,
+            end_line: line,
         }
     };
     Ok(Lambda {

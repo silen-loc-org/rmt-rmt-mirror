@@ -106,6 +106,8 @@ pub struct Fields {
     /// Whether the member overrides a generic member of a function type, so that its result is
     /// boxed (`invoke(String)Integer` for `(String) -> Int`).
     pub boxed_return: bool,
+    /// Whether this function overrides an `operator` function (inheriting `IS_OPERATOR` in metadata).
+    pub inherited_operator: bool,
     /// Whether the member inherits `protected` visibility from an overridden superclass member.
     pub protected_override: bool,
     /// The JVM name of a local function lowered as a private static method of its file's facade.
@@ -177,6 +179,9 @@ pub struct Code<'a> {
     pub type_names: TypeScope,
     /// The caller's state while an inline function is expanded, innermost last.
     pub frames: Vec<Frame<'a>>,
+    /// The source line of the enclosing call while evaluating its arguments (used for synthetic
+    /// bridge line numbers on inline lambda classes such as `caseInsensitiveEnum$1`).
+    pub current_call_line: Option<u32>,
     /// The lambda methods of the body, in the order they were made, and how many lambdas so far.
     pub lambdas: Vec<kt_asm::tree::MethodNode>,
     pub lambda_count: u32,
@@ -423,6 +428,20 @@ impl<'a> Code<'a> {
     }
 
     pub fn line_at(&mut self, label: usize, line: u32) {
+        // Drop any pending line entry at the exact same instruction position (no instructions
+        // emitted since it) when the new line differs from it, matching kotlinc's LineNumberTable
+        // (0 same-PC entries) while preserving `line_again`/`line_forced` entries for the same line.
+        if let Some(&(prev_label, prev_line)) = self.lines.last()
+            && prev_line != line
+            && self
+                .insns
+                .iter()
+                .rev()
+                .take_while(|insn| matches!(insn, Insn::Label(_)))
+                .any(|insn| matches!(insn, Insn::Label(found) if *found == prev_label))
+        {
+            self.lines.pop();
+        }
         if self.lines.last().is_none_or(|&(_, last)| last != line) {
             self.lines.push((label, line));
         }
@@ -1407,13 +1426,21 @@ fn expression_inner<'a>(
                 let mut parts = Vec::new();
                 string_operands(left, &mut parts);
                 string_operands(right, &mut parts);
-                return template(code, facades, &parts);
+                return template(code, facades, &parts, *line);
             }
             if let (Some(receiver), "invoke") = (dispatch, function.name.as_str())
                 && matches!(&function.owner, Owner::Class(class) if class.package == "kotlin"
                     && class.relative.starts_with("Function"))
             {
-                return crate::lambda::invoke(code, facades, receiver, function, args, &expr.ty());
+                return crate::lambda::invoke(
+                    code,
+                    facades,
+                    receiver,
+                    function,
+                    args,
+                    &expr.ty(),
+                    *line,
+                );
             }
             // A member is expanded on an object (its receiver is stored, as kotlinc does), and a companion's
             // or a class's member is still called; a `noinline` lambda used as a value is not lowered yet.
@@ -1493,7 +1520,7 @@ fn expression_inner<'a>(
             ) = (dispatch, &function.owner)
             {
                 // A top-level function of a library is a static method of its facade class.
-                return call_static(code, facades, function, &facade.clone(), args);
+                return call_static(code, facades, function, &facade.clone(), args, *line);
             }
             // `a..b` on primitives (`Int.rangeTo(Int)`, `Long.rangeTo(Long)`, `Char.rangeTo(Char)`):
             // `new kotlin/ranges/{Int,Long,Char}Range(a, b)`.
@@ -1538,12 +1565,11 @@ fn expression_inner<'a>(
                 code.mark(end);
                 return Ok("Z".to_owned());
             }
-            // `Any?.toString()` on a nullable receiver is `String.valueOf(Object)`.
-            if let (Some(receiver), Owner::Class(class)) = (dispatch, &function.owner)
-                && class.internal_name() == "kotlin/Any"
+            // `Any?.toString()` on a nullable (not platform/flexible) receiver is `String.valueOf(Object)`.
+            if let Some(receiver) = dispatch
                 && function.name == "toString"
                 && args.is_empty()
-                && is_nullable(&receiver.ty())
+                && receiver.ty().is_marked_nullable()
             {
                 expression(code, facades, receiver)?;
                 code.insn(Insn::Method(
@@ -1591,7 +1617,7 @@ fn expression_inner<'a>(
             if let (None, Origin::Java, Owner::Class(class)) =
                 (dispatch, &function.origin, &function.owner)
             {
-                return call_static(code, facades, function, &class.internal_name(), args);
+                return call_static(code, facades, function, &class.internal_name(), args, *line);
             }
             // A `@JvmStatic` member of a companion is called on the companion object, which the outer
             // class holds in its field.
@@ -1606,6 +1632,7 @@ fn expression_inner<'a>(
                     function,
                     &class.internal_name(),
                     args,
+                    *line,
                 );
             }
             // A primitive array builtin of the stdlib (`byteArrayOf(...)`) is the array of its
@@ -1630,7 +1657,7 @@ fn expression_inner<'a>(
                 (dispatch, &function.origin, &function.owner)
                 && (function.flags.jvm_static || function.flags.is_static)
             {
-                return call_static_member(code, facades, function, args);
+                return call_static_member(code, facades, function, args, *line);
             }
             Err(format!(
                 "unsupported call of `{}` at line {} {:?} {:?} {}",
@@ -1641,9 +1668,9 @@ fn expression_inner<'a>(
                 dispatch.is_some()
             ))
         }
-        Expr::Template { parts, .. } => {
+        Expr::Template { parts, line } => {
             let parts: Vec<&Expr<'a>> = parts.iter().collect();
-            template(code, facades, &parts)
+            template(code, facades, &parts, *line)
         }
         Expr::This {
             target: kt_front::fir::ThisTarget::Class(class),
@@ -1673,8 +1700,9 @@ fn expression_inner<'a>(
             constructor,
             args,
             ty,
+            line,
             ..
-        } => new_instance(code, facades, constructor, args, ty),
+        } => new_instance(code, facades, constructor, args, ty, *line),
         Expr::TypeOp {
             operator: kt_front::fir::TypeOperator::SmartCast,
             operand,
@@ -1904,6 +1932,7 @@ fn expression_inner<'a>(
             args,
             safe: false,
             ty,
+            line,
             ..
         } if function.name == "invoke"
             && matches!(&function.owner, Owner::Class(class) if class.package == "kotlin"
@@ -1911,7 +1940,7 @@ fn expression_inner<'a>(
         {
             let mut with_receiver = vec![Argument::Value((**extension).clone())];
             with_receiver.extend(args.iter().cloned());
-            crate::lambda::invoke(code, facades, value, function, &with_receiver, ty)
+            crate::lambda::invoke(code, facades, value, function, &with_receiver, ty, *line)
         }
         Expr::Call {
             function,
@@ -1939,6 +1968,7 @@ fn expression_inner<'a>(
             extension: Some(receiver),
             args,
             safe: false,
+            line,
             ..
         } => match &function.owner {
             Owner::Local(key) => call_local(code, facades, function, *key, Some(receiver), args),
@@ -1958,12 +1988,20 @@ fn expression_inner<'a>(
                     code.insn(Insn::Ldc(Constant::String(folded)));
                     return Ok("Ljava/lang/String;".to_owned());
                 }
-                call_static_extension(code, facades, function, &facade.clone(), receiver, args)
+                call_static_extension(
+                    code,
+                    facades,
+                    function,
+                    &facade.clone(),
+                    receiver,
+                    args,
+                    *line,
+                )
             }
             Owner::Package { facade: None, .. } => match &function.origin {
                 Origin::Source { file } => {
                     let facade = facades[*file].clone();
-                    call_static_extension(code, facades, function, &facade, receiver, args)
+                    call_static_extension(code, facades, function, &facade, receiver, args, *line)
                 }
                 _ => Err(format!(
                     "an extension call of `{}` is not lowered yet",
@@ -2048,9 +2086,21 @@ fn expression_inner<'a>(
                     Some(right),
                 );
             }
-            let descriptor = expression(code, facades, left)?;
+            let mut descriptor = expression(code, facades, left)?;
             if !descriptor.starts_with('L') {
                 return Err("an elvis of a primitive value is not lowered yet".to_owned());
+            }
+            // A generic call on the LHS (`labels[key] ?: "UNMAPPED"`) erased to `Object` is cast
+            // to its class before `dup; ifnonnull`, so the merge stack frame carries that class.
+            if matches!(left.as_ref(), Expr::Call { .. })
+                && descriptor == OBJECT_DESCRIPTOR
+                && let Some(id) = erased_class(&left.ty())
+            {
+                let target = jvm_name(&id.internal_name());
+                if target != "java/lang/Object" {
+                    code.insn(Insn::Type(op::CHECKCAST, target.clone()));
+                    descriptor = format!("L{target};");
+                }
             }
             let end = code.new_label();
             code.op(op::DUP);
@@ -2469,6 +2519,7 @@ fn template<'a>(
     code: &mut Code<'a>,
     facades: &Module<'a>,
     parts: &[&Expr<'a>],
+    template_line: u32,
 ) -> Result<String, String> {
     if let [single] = parts {
         let descriptor = expression(code, facades, single)?;
@@ -2498,6 +2549,8 @@ fn template<'a>(
     ));
     let mut index = 0;
     while index < parts.len() {
+        let part_line = parts[index].line();
+        let mut changed_line = false;
         let parameter = match parts[index] {
             Expr::Const {
                 value: kt_front::fir::Constant::String(first),
@@ -2521,12 +2574,20 @@ fn template<'a>(
                         "C".to_owned()
                     }
                     _ => {
+                        if part_line != 0 && part_line != template_line {
+                            code.line(part_line);
+                            changed_line = true;
+                        }
                         code.insn(Insn::Ldc(Constant::String(merged)));
                         "Ljava/lang/String;".to_owned()
                     }
                 }
             }
             other => {
+                if part_line != 0 && part_line != template_line {
+                    code.line(part_line);
+                    changed_line = true;
+                }
                 let descriptor = expression(code, facades, other)?;
                 match descriptor.as_str() {
                     "I" | "Z" | "C" | "J" | "D" | "F" | "Ljava/lang/String;" => descriptor,
@@ -2535,6 +2596,9 @@ fn template<'a>(
             }
         };
         index += 1;
+        if changed_line && template_line != 0 {
+            code.line(template_line);
+        }
         code.insn(Insn::Method(
             op::INVOKEVIRTUAL,
             builder.to_owned(),
@@ -3917,29 +3981,81 @@ pub fn arguments<'a>(
     Ok(mask)
 }
 
-/// Like `arguments`, but emits each value argument's source line before evaluating it (for
-/// multi-line superclass constructor calls).
+/// The leftmost source line of an expression (walking through chained call/property receivers),
+/// used as the start line of a multi-line vararg or argument expression.
+fn expr_start_line(expr: &Expr<'_>) -> u32 {
+    match expr {
+        Expr::Call {
+            dispatch: Some(r), ..
+        }
+        | Expr::Call {
+            extension: Some(r), ..
+        }
+        | Expr::GetProperty {
+            dispatch: Some(r), ..
+        }
+        | Expr::GetProperty {
+            extension: Some(r), ..
+        }
+        | Expr::TypeOp { operand: r, .. } => {
+            let inner = expr_start_line(r);
+            if inner != 0 { inner } else { expr.line() }
+        }
+        _ => expr.line(),
+    }
+}
+
+/// Like `arguments`, but emits each value argument's source line before evaluating it and, when
+/// `restore_line` is true, restores `call_line` after arguments before the call instruction.
+/// When `track_call_line` is true (`Expr::Call`, not `Expr::New`), records `call_line` in
+/// `code.current_call_line` for inline lambda class bridge line numbers.
 pub fn arguments_with_lines<'a>(
     code: &mut Code<'a>,
     facades: &Module<'a>,
     function: &FunctionSymbol<'a>,
     args: &[Argument<'a>],
     call_line: u32,
+    restore_line: bool,
+    track_call_line: bool,
 ) -> Result<u32, String> {
+    let saved_call_line = code.current_call_line;
+    if track_call_line && call_line != 0 {
+        code.current_call_line = Some(call_line);
+    }
     let mut mask = 0;
+    let mut moved = false;
     for (index, argument) in args.iter().enumerate() {
         match argument {
             Argument::Value(value) => {
-                code.line(value.line());
+                let arg_line = expr_start_line(value);
+                if arg_line != 0 {
+                    code.line(arg_line);
+                    if arg_line != call_line {
+                        moved = true;
+                    }
+                }
             }
             Argument::Default => {
-                code.line(call_line);
+                if moved && call_line != 0 {
+                    code.line(call_line);
+                }
             }
-            _ => {}
+            Argument::Vararg(elements, _) => {
+                if elements
+                    .iter()
+                    .any(|(_, e)| expr_start_line(e) != call_line)
+                {
+                    moved = true;
+                }
+            }
         }
         if push_argument(code, facades, function, index, argument)? {
             mask |= 1 << index;
         }
+    }
+    code.current_call_line = saved_call_line;
+    if restore_line && !args.is_empty() && call_line != 0 {
+        code.line(call_line);
     }
     Ok(mask)
 }
@@ -4058,19 +4174,33 @@ pub(crate) fn vararg_array<'a>(
         new_array(code);
         return Ok(());
     }
+    let vararg_line = expr_start_line(&elements[0].1);
+    if vararg_line != 0 {
+        code.line(vararg_line);
+    }
     let slot = code.temporary(&array);
     code.push_int(i32::try_from(elements.len()).expect("too many arguments"));
     new_array(code);
     code.store(&array, slot);
     for (index, (_, value)) in elements.iter().enumerate() {
+        if vararg_line != 0 {
+            code.line(vararg_line);
+        }
         code.load(&array, slot);
         code.push_int(i32::try_from(index).expect("too many arguments"));
+        let elem_line = expr_start_line(value);
+        if elem_line != 0 {
+            code.line(elem_line);
+        }
         let pushed = expression(code, facades, value)?;
         // A primitive stored in an array of references is boxed first.
         if element_descriptor.starts_with('L') && !pushed.starts_with('L') {
             crate::lambda::box_value(code, &pushed);
         }
         code.op(store);
+    }
+    if vararg_line != 0 {
+        code.line(vararg_line);
     }
     code.load(&array, slot);
     Ok(())
@@ -4264,7 +4394,13 @@ pub fn checkcast_parameter<'a>(
     else {
         return Ok(());
     };
-    if internal == "java/lang/Object" || target == pushed || !pushed.starts_with('L') {
+    if internal == "java/lang/Object" {
+        if is_function_invoke(value) {
+            code.drop_checkcast();
+        }
+        return Ok(());
+    }
+    if target == pushed || !pushed.starts_with('L') {
         return Ok(());
     }
     // A function value's `invoke` already emitted a `checkcast` from `Object` to its return class
@@ -4294,6 +4430,7 @@ fn new_instance<'a>(
     constructor: &FunctionSymbol<'a>,
     args: &[Argument<'a>],
     ty: &Type,
+    call_line: u32,
 ) -> Result<String, String> {
     let Owner::Class(class) = &constructor.owner else {
         return Err("a constructor of a class is expected".to_owned());
@@ -4325,7 +4462,7 @@ fn new_instance<'a>(
     let owner = class.internal_name();
     code.insn(Insn::Type(op::NEW, owner.clone()));
     code.op(op::DUP);
-    let mask = arguments(code, facades, constructor, args)?;
+    let mask = arguments_with_lines(code, facades, constructor, args, call_line, true, false)?;
     let descriptor = function_descriptor(constructor)?;
     let parameters = &descriptor[..descriptor
         .rfind(')')
@@ -4408,7 +4545,10 @@ fn call_member<'a>(
 ) -> Result<String, String> {
     if function.flags.jvm_static && facades.companion_of(owner).is_none() {
         // A `@JvmStatic` member of an object is a static method: the object is not passed.
-        return call_static_member(code, facades, function, args);
+        return call_static_member(code, facades, function, args, call_line);
+    }
+    if call_line != 0 && receiver.line() != 0 && receiver.line() != call_line {
+        code.line(receiver.line());
     }
     let pushed = expression(code, facades, receiver)?;
     // If a generic call receiver erased to a supertype (`HttpMessage`) of the target receiver
@@ -4425,7 +4565,7 @@ fn call_member<'a>(
     if call_line != 0 && call_line != receiver.line() {
         code.line(call_line);
     }
-    let mask = arguments(code, facades, function, args)?;
+    let mask = arguments_with_lines(code, facades, function, args, call_line, true, true)?;
     // The `invoke` of a class that implements a function type returns the boxed result.
     let boxed_invoke = function.name == "invoke"
         && matches!(&function.owner, Owner::Class(declaring)
@@ -4710,6 +4850,7 @@ fn call_static_member<'a>(
     facades: &Module<'a>,
     function: &FunctionSymbol<'a>,
     args: &[Argument<'a>],
+    call_line: u32,
 ) -> Result<String, String> {
     let Owner::Class(declaring) = &function.owner else {
         return Err(format!(
@@ -4717,7 +4858,7 @@ fn call_static_member<'a>(
             function.name
         ));
     };
-    let mask = arguments(code, facades, function, args)?;
+    let mask = arguments_with_lines(code, facades, function, args, call_line, true, true)?;
     let descriptor = function_descriptor(function)?;
     let close = descriptor
         .rfind(')')
@@ -4758,6 +4899,7 @@ fn call_static_extension<'a>(
     owner: &str,
     receiver: &Expr<'a>,
     args: &[Argument<'a>],
+    call_line: u32,
 ) -> Result<String, String> {
     let receiver_type = function.receiver.as_ref().ok_or_else(|| {
         format!(
@@ -4776,11 +4918,17 @@ fn call_static_extension<'a>(
         } if descriptor(&operand.ty()).ok().as_deref() == Some(wanted.as_str()) => operand.as_ref(),
         other => other,
     };
+    if call_line != 0 && receiver.line() != 0 && receiver.line() != call_line {
+        code.line(receiver.line());
+    }
     let pushed = expression(code, facades, receiver)?;
     if pushed != wanted {
         checkcast_parameter(code, receiver, &pushed, receiver_type)?;
     }
-    let mask = arguments(code, facades, function, args)?;
+    if call_line != 0 && call_line != receiver.line() {
+        code.line(call_line);
+    }
+    let mask = arguments_with_lines(code, facades, function, args, call_line, true, true)?;
     let descriptor = function_descriptor(function)?;
     let return_part = descriptor[descriptor
         .rfind(')')
@@ -4823,6 +4971,7 @@ fn call_companion_static<'a>(
     function: &FunctionSymbol<'a>,
     companion: &str,
     args: &[Argument<'a>],
+    call_line: u32,
 ) -> Result<String, String> {
     let (outer, field) = facades
         .companion_of(companion)
@@ -4833,7 +4982,7 @@ fn call_companion_static<'a>(
         field,
         format!("L{companion};"),
     ));
-    let mask = arguments(code, facades, function, args)?;
+    let mask = arguments_with_lines(code, facades, function, args, call_line, true, true)?;
     no_defaults(mask, &function.name)?;
     let descriptor = function_descriptor(function)?;
     code.insn(Insn::Method(
@@ -4978,8 +5127,9 @@ fn call_static<'a>(
     function: &FunctionSymbol<'a>,
     owner: &str,
     args: &[Argument<'a>],
+    call_line: u32,
 ) -> Result<String, String> {
-    let mask = arguments(code, facades, function, args)?;
+    let mask = arguments_with_lines(code, facades, function, args, call_line, true, true)?;
     no_defaults(mask, &function.name)?;
     let descriptor = function_descriptor(function)?;
     code.insn(Insn::Method(
@@ -5007,7 +5157,7 @@ fn call_source_function<'a>(
     let facade = facades
         .get(file)
         .ok_or_else(|| format!("{}: the file of the function is unknown", function.name))?;
-    let mask = arguments(code, facades, function, args)?;
+    let mask = arguments_with_lines(code, facades, function, args, line, true, true)?;
     if starts_with_empty_vararg(args) {
         // An empty `vararg` array emits no line of its own, so the call's line is set at the call.
         code.line(line);
@@ -5161,23 +5311,37 @@ pub fn closing_line_of<'a>(code: &mut Code<'a>, value: &Expr<'a>) {
         && let Expr::Block { end_line, .. } = &*lambda.body
     {
         code.line(*end_line);
-    } else if let Expr::Call { function, args, .. } = inner
+    } else if let Expr::Call {
+        function,
+        args,
+        line,
+        end_line,
+        ..
+    } = inner
         && !function.flags.inline
-        && let Some(Argument::Value(last_arg)) = args.last()
     {
-        let last_inner = match last_arg {
-            Expr::TypeOp {
-                operator: kt_front::fir::TypeOperator::SmartCast,
-                operand,
-                ..
-            } => operand.as_ref(),
-            other => other,
-        };
-        if let Expr::Lambda(lambda) = last_inner
-            && let Expr::Block { end_line, .. } = &*lambda.body
-        {
+        if *end_line != 0 && *end_line != *line {
             code.line(*end_line);
+        } else if let Some(Argument::Value(last_arg)) = args.last() {
+            let last_inner = match last_arg {
+                Expr::TypeOp {
+                    operator: kt_front::fir::TypeOperator::SmartCast,
+                    operand,
+                    ..
+                } => operand.as_ref(),
+                other => other,
+            };
+            if let Expr::Lambda(lambda) = last_inner
+                && let Expr::Block { end_line, .. } = &*lambda.body
+            {
+                code.line(*end_line);
+            }
         }
+    } else if let Expr::New { line, end_line, .. } = inner
+        && *end_line != 0
+        && *end_line != *line
+    {
+        code.line(*end_line);
     }
     // A return of an inline call with a lambda's value is on the call's line again, as kotlinc writes it
     // (an expansion without such a lambda writes it already).
@@ -5975,11 +6139,20 @@ fn if_value<'a>(
     Ok(result.to_owned())
 }
 
-/// A branch of an `if` value that is a call with an erased `Object` result (a generic one, such as `List.get`) is
-/// cast to the `if`'s class at the end of the branch, as kotlinc casts it.
+/// A branch of an `if` value whose stack type differs from the `if`'s non-`Object` result class
+/// (a generic call returning `Object`, or a subclass like `Matched`/`NotMatched` for `RoutingResult`)
+/// is cast to the `if`'s class at the end of the branch, as kotlinc casts it.
 fn cast_generic_branch(code: &mut Code<'_>, branch: &Expr<'_>, pushed: &str, result: &str) {
-    if matches!(branch, Expr::Call { .. })
-        && pushed == OBJECT_DESCRIPTOR
+    if !is_nothing(&branch.ty())
+        && !matches!(
+            branch,
+            Expr::Const {
+                value: kt_front::fir::Constant::Null,
+                ..
+            }
+        )
+        && pushed.starts_with('L')
+        && pushed != result
         && result.starts_with('L')
         && result != OBJECT_DESCRIPTOR
     {
@@ -6094,6 +6267,7 @@ fn compare_call<'a>(
         safe: false,
         ty: Type::int(),
         line,
+        end_line: line,
     }
 }
 
@@ -7892,6 +8066,7 @@ fn safe_call_with<'a>(
             safe: false,
             ty: ty.clone(),
             line: *line,
+            end_line: *line,
         }
     })
 }

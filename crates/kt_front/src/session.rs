@@ -1513,7 +1513,9 @@ impl<'a> Session<'a> {
         )?;
         let mut supertypes = Vec::new();
         for supertype in &declaration.supertypes {
-            supertypes.push(self.type_of(&supertype.ty, &header)?);
+            supertypes.push(mark_supertype_aliases(
+                self.type_of(&supertype.ty, &header)?,
+            ));
         }
         if kind == ClassKind::Enum {
             supertypes.insert(
@@ -2268,6 +2270,63 @@ fn modality_of_modifiers(modifiers: &Modifiers, class_kind: ClassKind) -> Modali
         Modality::Open
     } else {
         Modality::Final
+    }
+}
+
+/// Marks typealias expansions appearing inside a supertype's type arguments as unexpanded aliases
+/// (matching FIR's `FirJvmSignatureSerializer.mapTypeDefault` behavior on inferred return types).
+fn mark_supertype_aliases(ty: Type) -> Type {
+    fn mark_arg(ty: Type) -> Type {
+        match ty {
+            Type::Class {
+                id,
+                args,
+                nullable,
+                extension,
+                mut meta,
+            } => {
+                if meta.abbreviated().is_some() {
+                    meta.set_unexpanded_alias(true);
+                }
+                let args = args
+                    .into_iter()
+                    .map(|arg| match arg {
+                        TypeArg::Star => TypeArg::Star,
+                        TypeArg::Type(v, inner) => TypeArg::Type(v, mark_arg(inner)),
+                    })
+                    .collect();
+                Type::Class {
+                    id,
+                    args,
+                    nullable,
+                    extension,
+                    meta,
+                }
+            }
+            other => other,
+        }
+    }
+    match ty {
+        Type::Class {
+            id,
+            args,
+            nullable,
+            extension,
+            meta,
+        } => Type::Class {
+            id,
+            args: args
+                .into_iter()
+                .map(|arg| match arg {
+                    TypeArg::Star => TypeArg::Star,
+                    TypeArg::Type(v, inner) => TypeArg::Type(v, mark_arg(inner)),
+                })
+                .collect(),
+            nullable,
+            extension,
+            meta,
+        },
+        other => other,
     }
 }
 

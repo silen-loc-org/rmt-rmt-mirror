@@ -524,15 +524,18 @@ pub fn class<'a>(
     }
     for secondary in &checked.secondary {
         methods.push(secondary_constructor(&name, secondary, facades)?);
-    }
-    // When every primary constructor parameter has a default value, kotlinc emits a zero-arg
-    // constructor after the property accessors/secondary constructors.
-    if !private_constructor
-        && !parameters.is_empty()
-        && checked.constructor_defaults.len() == parameters.len()
-        && checked.constructor_defaults.iter().all(Option::is_some)
-    {
-        methods.push(zero_arg_default_constructor(&name, &parameters)?);
+        if secondary.defaults.iter().any(Option::is_some) {
+            let sec_params: Vec<&kt_front::symbols::ValueParam> =
+                secondary.symbol.params.iter().collect();
+            methods.push(constructor_default_method(
+                &name,
+                secondary.line,
+                secondary.line,
+                &sec_params,
+                &secondary.defaults,
+                facades,
+            )?);
+        }
     }
 
     let mut signatures = Vec::new();
@@ -552,6 +555,7 @@ pub fn class<'a>(
         });
         let fields = Fields {
             boxed_return: overrides_invoke,
+            inherited_operator: inherits_operator(checked, function),
             protected_override: inherits_protected_visibility(checked, function),
             ..class_fields.clone()
         };
@@ -596,6 +600,15 @@ pub fn class<'a>(
                 &parameters,
             )?);
         }
+    }
+    // When every primary constructor parameter has a default value, kotlinc emits a zero-arg
+    // constructor after the class's member functions (before lambda helpers).
+    if !private_constructor
+        && !parameters.is_empty()
+        && checked.constructor_defaults.len() == parameters.len()
+        && checked.constructor_defaults.iter().all(Option::is_some)
+    {
+        methods.push(zero_arg_default_constructor(&name, &parameters)?);
     }
     methods.extend(lambdas);
     if symbol.is_data && object {
@@ -1882,6 +1895,7 @@ fn interface_class<'a>(
         });
         let function_fields = Fields {
             boxed_return: overrides_invoke,
+            inherited_operator: inherits_operator(checked, function),
             ..class_fields.clone()
         };
         let (method, produced, signature) =
@@ -1931,17 +1945,27 @@ fn interface_class<'a>(
             &function.symbol.name,
             &descriptor,
             &parameters,
+            result_of(&descriptor),
             checked.line,
         ));
     }
-    // The defaults an interface inherits from its superinterfaces are bridged in it too, on the line
-    // of its last own default (kotlinc's line for them).
-    for (method, descriptor, parameters, _) in inherited_defaults(checked, facades) {
+    // The defaults an interface inherits from its superinterfaces are bridged in it too, with
+    // superinterface type arguments substituted (e.g. `Store<OUT> : LensInjector<OUT, Request>`).
+    for (method, descriptor, _parameters, default_symbol) in inherited_defaults(checked, facades) {
+        let subst = match &default_symbol.owner {
+            Owner::Class(declaring) => {
+                facades.supertype_substitution(&name, &declaring.internal_name())
+            }
+            _ => std::collections::HashMap::new(),
+        };
+        let (sub_params, sub_result, _) =
+            substituted_default_signature(&default_symbol, &subst, facades)?;
         methods.push(default_access_bridge(
             &name,
             &method,
             &descriptor,
-            &parameters,
+            &sub_params,
+            &sub_result,
             inherited_line(checked),
         ));
     }
@@ -3768,15 +3792,28 @@ pub fn default_impls<'a>(
     }
     // The inherited defaults have no line numbers in `$DefaultImpls`, and carry their own
     // nullability, substituted generic signature and `@Throws` exceptions.
-    for (method_name, descriptor, parameters, default_symbol) in &inherited {
-        let mut method =
-            default_impls_method(&interface, method_name, descriptor, parameters, None, None);
+    for (method_name, _descriptor, _parameters, default_symbol) in &inherited {
         let subst = match &default_symbol.owner {
             Owner::Class(declaring) => {
                 facades.supertype_substitution(&interface, &declaring.internal_name())
             }
             _ => std::collections::HashMap::new(),
         };
+        let (sub_params, sub_result, ret_not_null) =
+            substituted_default_signature(default_symbol, &subst, facades)?;
+        let sub_args: String = sub_params
+            .iter()
+            .map(|(_, parameter, _)| parameter.as_str())
+            .collect();
+        let sub_descriptor = format!("({sub_args}){sub_result}");
+        let mut method = default_impls_method(
+            &interface,
+            method_name,
+            &sub_descriptor,
+            &sub_params,
+            None,
+            None,
+        );
         method.signature = default_impls_signature_substituted(
             default_symbol,
             &receiver_type,
@@ -3792,6 +3829,7 @@ pub fn default_impls<'a>(
             .collect();
         let ret_ty = kt_front::session::substitute(&default_symbol.return_type, &subst);
         method.invisible_annotations = crate::facade::nullability(&ret_ty)
+            .or(ret_not_null.then_some("Lorg/jetbrains/annotations/NotNull;"))
             .map(crate::facade::annotation)
             .into_iter()
             .collect();
@@ -3928,9 +3966,55 @@ fn inherited_defaults<'a>(
         .collect()
 }
 
-/// The line of an interface's inherited default bridges: the line of the interface's declaration.
+/// The line of an interface's inherited default bridges: the start line of the interface
+/// declaration (including annotations such as `@Deprecated`).
 fn inherited_line(checked: &CheckedClass<'_>) -> u32 {
-    checked.line
+    checked.start_line
+}
+
+/// Computes the substituted JVM parameter list and return descriptor for an inherited interface
+/// default method under `subst` (e.g. `LensInjector<OUT, Request>.inject<R : IN>(value: OUT, target: R): R`
+/// erases `R` through its substituted upper bound `Request` to `(Object, Request)Request`).
+type SubstitutedDefault = (Vec<(String, String, bool)>, String, bool);
+
+fn substituted_default_signature(
+    symbol: &kt_front::symbols::FunctionSymbol<'_>,
+    subst: &std::collections::HashMap<kt_front::types::TypeParamId, kt_front::types::TypeArg>,
+    facades: &Module<'_>,
+) -> Result<SubstitutedDefault, String> {
+    fn erased_subst(
+        ty: &Type,
+        subst: &std::collections::HashMap<kt_front::types::TypeParamId, kt_front::types::TypeArg>,
+        facades: &Module<'_>,
+    ) -> Result<(String, bool), String> {
+        let sub = kt_front::session::substitute(ty, subst);
+        if let Type::Param { id, nullable, .. } = &sub
+            && let Some(first_bound) = facades.type_param_bounds(*id).first()
+        {
+            let bound = kt_front::session::substitute(first_bound, subst);
+            let desc = code::descriptor(&bound)?;
+            let checked = !nullable
+                && desc.starts_with('L')
+                && desc != OBJECT_DESCRIPTOR
+                && !code::is_nullable(&bound);
+            return Ok((desc, checked));
+        }
+        let desc = code::descriptor(&sub)?;
+        let checked =
+            desc.starts_with('L') && !code::is_nullable(&sub) && !matches!(sub, Type::Param { .. });
+        Ok((desc, checked))
+    }
+    let mut parameters = Vec::new();
+    if let Some(receiver) = &symbol.receiver {
+        let (desc, checked) = erased_subst(receiver, subst, facades)?;
+        parameters.push(("$this$".to_owned(), desc, checked));
+    }
+    for param in &symbol.params {
+        let (desc, checked) = erased_subst(&param.ty, subst, facades)?;
+        parameters.push((param.name.clone(), desc, checked));
+    }
+    let (ret_desc, ret_checked) = erased_subst(&symbol.return_type, subst, facades)?;
+    Ok((parameters, ret_desc, ret_checked))
 }
 
 /// The return descriptor of a method descriptor.
@@ -3948,9 +4032,10 @@ fn default_access_bridge(
     name: &str,
     descriptor: &str,
     parameters: &[(String, String, bool)],
+    bridge_result: &str,
     line: u32,
 ) -> MethodNode {
-    let result = result_of(descriptor);
+    let raw_result = result_of(descriptor);
     let receiver = format!("L{interface};");
     let arguments: String = parameters
         .iter()
@@ -3976,13 +4061,22 @@ fn default_access_bridge(
         descriptor.to_owned(),
         true,
     ));
-    code.return_value(result);
+    if bridge_result != raw_result
+        && bridge_result.starts_with('L')
+        && bridge_result != OBJECT_DESCRIPTOR
+    {
+        code.insn(Insn::Type(
+            op::CHECKCAST,
+            bridge_result[1..bridge_result.len() - 1].to_owned(),
+        ));
+    }
+    code.return_value(bridge_result);
     let end = code.new_label();
     code.mark(end);
     MethodNode {
         access: op::ACC_PUBLIC | op::ACC_STATIC | op::ACC_SYNTHETIC,
         name: format!("access${name}$jd"),
-        descriptor: format!("({receiver}{arguments}){result}"),
+        descriptor: format!("({receiver}{arguments}){bridge_result}"),
         signature: None,
         exceptions: Vec::new(),
         visible_annotations: Vec::new(),
@@ -4590,6 +4684,7 @@ fn anonymous_class<'a>(
         });
         let function_fields = Fields {
             boxed_return: overrides_invoke,
+            inherited_operator: inherits_operator(checked, function),
             protected_override: inherits_protected_visibility(checked, function),
             ..fields.clone()
         };
@@ -4981,7 +5076,8 @@ fn super_constructor_call<'a>(
             code.set_names(super_locals);
             let function = std::mem::replace(&mut code.function_name, "_init_".to_owned());
             code.reference_unnamed = true;
-            let mask = code::arguments_with_lines(code, facades, constructor, args, line);
+            let mask =
+                code::arguments_with_lines(code, facades, constructor, args, line, false, false);
             code.reference_unnamed = false;
             code.function_name = function;
             let mask = mask?;
@@ -5269,6 +5365,14 @@ fn inherits_protected_visibility(
     checked.overrides.iter().any(|(own, overridden)| {
         std::rc::Rc::ptr_eq(own, &function.symbol) && overridden.visibility == Visibility::Protected
     })
+}
+
+/// Whether an `override` member inherits the `operator` modifier from its overridden function.
+fn inherits_operator(checked: &CheckedClass<'_>, function: &CheckedFunction<'_>) -> bool {
+    function.symbol.flags.is_override
+        && checked.overrides.iter().any(|(own, overridden)| {
+            std::rc::Rc::ptr_eq(own, &function.symbol) && overridden.flags.operator
+        })
 }
 
 fn override_bridges(
