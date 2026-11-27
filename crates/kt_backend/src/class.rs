@@ -824,6 +824,7 @@ pub fn class<'a>(
             };
             Ok(ValueParameter {
                 noinline: parameter.noinline,
+                crossinline: parameter.crossinline,
                 name: parameter.name.clone(),
                 class_name,
                 nullable: code::is_marked_nullable(&parameter.ty),
@@ -1318,8 +1319,18 @@ fn initialize_properties<'a>(
                 &mut code.function_name,
                 format!("{}_delegate", initialized.symbol.name),
             );
-            let pushed = code::expression(code, facades, delegate)?;
+            // Its classes are named after the property (`Owner$x$2`) and enclosed by the constructor.
+            let class_scope = code.class_scope.replace(initialized.symbol.name.clone());
+            let saved_enclosing = if !statics {
+                code.enclosing_method.replace("<init>".to_owned())
+            } else {
+                code.enclosing_method.clone()
+            };
+            let pushed = code::expression(code, facades, delegate);
             code.function_name = function;
+            code.class_scope = class_scope;
+            code.enclosing_method = saved_enclosing;
+            let pushed = pushed?;
             if pushed != lazy {
                 return Err(format!(
                     "{}: the delegate does not have the type of the delegate field",
@@ -2575,6 +2586,7 @@ fn enum_class<'a>(
         .map(|parameter| {
             Ok::<_, String>(ValueParameter {
                 noinline: parameter.noinline,
+                crossinline: parameter.crossinline,
                 name: parameter.name.clone(),
                 class_name: code::metadata_class(&parameter.ty)?,
                 nullable: code::is_marked_nullable(&parameter.ty),
@@ -5575,6 +5587,7 @@ fn secondary_signature<'a>(
             };
             Ok(ValueParameter {
                 noinline: parameter.noinline,
+                crossinline: parameter.crossinline,
                 name: parameter.name.clone(),
                 class_name,
                 nullable: code::is_marked_nullable(&parameter.ty),
@@ -6000,6 +6013,7 @@ fn delegated_function_invoke(
         .map(|(i, ty)| {
             Ok::<_, String>(ValueParameter {
                 noinline: false,
+                crossinline: false,
                 name: format!("p{}", i + 1),
                 class_name: code::metadata_class(ty)?,
                 nullable: code::is_marked_nullable(ty),
@@ -6105,6 +6119,12 @@ pub(crate) fn function_bridge_named(
             "INSTANCE".to_owned(),
             "Lkotlin/Unit;".to_owned(),
         ));
+    } else if let Some(ty) = result
+        && return_descriptor.starts_with('L')
+        && matches!(ty, Type::Class { id, .. } if crate::code::value_class_underlying(id).as_deref() == Some(return_descriptor))
+    {
+        // A value class over a reference is boxed as well (`box-impl`).
+        crate::code::box_for(&mut code, return_descriptor, ty);
     } else if !return_descriptor.starts_with('L') && !return_descriptor.starts_with('[') {
         match result {
             Some(ty) => {

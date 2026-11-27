@@ -774,6 +774,7 @@ pub fn metadata<'a>(
             "equals",
             vec![ValueParameter {
                 noinline: false,
+                crossinline: false,
                 alias: None,
                 extension: false,
                 vararg_element: None,
@@ -810,6 +811,7 @@ pub fn metadata<'a>(
 fn value_parameter(name: &str, ty: &Type, scope: &TypeScope) -> Result<ValueParameter, String> {
     Ok(ValueParameter {
         noinline: false,
+        crossinline: false,
         alias: code::type_alias_ref(scope, scope, ty)?,
         extension: ty.is_extension_function(),
         vararg_element: None,
@@ -876,6 +878,7 @@ pub fn object_metadata() -> Vec<FunctionSignature> {
             "equals",
             vec![ValueParameter {
                 noinline: false,
+                crossinline: false,
                 alias: None,
                 extension: false,
                 vararg_element: None,

@@ -174,6 +174,10 @@ pub struct Lambda<'a> {
     /// Source-order 0-based lambda ordinal within the enclosing function (`$lambda$0`, ...),
     /// assigned defaults-first then body (`None` when nested or outside a function).
     pub lambda_ordinal: Option<u32>,
+    /// The names between the enclosing scope and `local_number` in the class name kotlinc invents for
+    /// the lambda (`g` in `MainKt$f$g$1` for `val g = { ... }`, `1` for a lambda in the body of
+    /// lambda `$1`), joined with `$`; empty when the lambda is directly in its scope.
+    pub local_path: String,
 }
 
 #[derive(Clone)]
@@ -371,6 +375,8 @@ pub enum Expr<'a> {
         /// Source-order 1-based local-class number within the enclosing function (`$1`, `$2`, ...),
         /// shared with anonymous objects and lambdas (`0` when nested or outside a function).
         local_number: u32,
+        /// The names between the enclosing scope and `local_number` (`Lambda::local_path`).
+        local_path: String,
     },
     /// `T::class`: the class, or the class of a bound value. `reified` is the name of a reified type
     /// parameter, whose class is the type argument of the call.

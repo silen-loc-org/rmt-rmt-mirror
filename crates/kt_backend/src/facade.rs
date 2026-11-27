@@ -195,12 +195,18 @@ pub fn class<'a>(
                 signature: None,
                 constant: None,
                 visible_annotations: Vec::new(),
-                invisible_annotations: Vec::new(),
+                // The `Lazy` is not null, as kotlinc annotates it.
+                invisible_annotations: vec![annotation(NOT_NULL)],
             });
             if property.symbol.visibility != Visibility::Private {
                 members.push((
                     line,
-                    vec![delegated_property_getter(facade, property, &descriptor)],
+                    vec![delegated_property_getter(
+                        facade,
+                        property,
+                        &descriptor,
+                        facades,
+                    )?],
                 ));
             }
             continue;
@@ -293,14 +299,17 @@ pub fn class<'a>(
     {
         methods.push(entry_point(facade));
     }
-    methods.extend(lambdas);
+    // The lambdas of the static initializer come before the functions' lambdas, as kotlinc orders them.
     if properties.iter().any(|property| {
         (!code::is_const_property(&property.symbol) && property.initializer.is_some())
             || property.delegate.is_some()
     }) {
         let (initializer, initializer_lambdas) = property_initializer(facade, properties, facades)?;
         methods.extend(initializer_lambdas);
+        methods.extend(lambdas);
         methods.push(initializer);
+    } else {
+        methods.extend(lambdas);
     }
     let property_signatures = properties
         .iter()
@@ -323,6 +332,7 @@ pub fn class<'a>(
                 .map(|recv| -> Result<ValueParameter, String> {
                     Ok(ValueParameter {
                         noinline: false,
+                        crossinline: false,
                         name: "<this>".to_owned(),
                         class_name: code::metadata_class(recv)?,
                         nullable: code::is_marked_nullable(recv),
@@ -341,6 +351,7 @@ pub fn class<'a>(
                 name: property.symbol.name.clone(),
                 ty: kt_metadata::ValueParameter {
                     noinline: false,
+                    crossinline: false,
                     name: String::new(),
                     class_name: code::metadata_class(&property.symbol.ty)?,
                     nullable: code::is_marked_nullable(&property.symbol.ty),
@@ -367,11 +378,14 @@ pub fn class<'a>(
                     )
                 }),
                 has_field: !(property.getter.is_some() && property.initializer.is_none()),
-                getter_flags: if property.getter.is_some() && property.initializer.is_none() {
+                getter_flags: if (property.getter.is_some() && property.initializer.is_none())
+                    || property.delegate.is_some()
+                {
                     0x40 | (crate::class::visibility_bits(property.symbol.visibility) << 1)
                 } else {
                     0
                 },
+                delegated: property.delegate.is_some(),
                 getter: (!private && !is_const)
                     .then(|| (code::getter_name(&property.symbol.name), getter_descriptor)),
             })
@@ -406,14 +420,28 @@ fn delegated_property_getter<'a>(
     facade: &str,
     property: &CheckedProperty<'a>,
     descriptor: &str,
-) -> MethodNode {
+    facades: &Module<'a>,
+) -> Result<MethodNode, String> {
     let mut code = Code::default();
     code.owner = facade.to_owned();
     let start = code.new_label();
     code.mark(start);
     let mut parameters = String::new();
+    let mut parameter_annotations = Vec::new();
     if let Some(receiver) = &property.symbol.receiver {
         let receiver_descriptor = code::descriptor(receiver).unwrap_or_default();
+        // The receiver is the parameter `$this$<name>`, annotated with its nullability.
+        code.anonymous_parameter(
+            &format!("$this${}", property.symbol.name),
+            &receiver_descriptor,
+            start,
+        );
+        parameter_annotations.push(
+            nullability(receiver)
+                .map(annotation)
+                .into_iter()
+                .collect::<Vec<_>>(),
+        );
         if !code::is_nullable(receiver) {
             code.insn(Insn::Var(op::ALOAD, 0));
             code.insn(Insn::Ldc(Constant::String("<this>".to_owned())));
@@ -437,11 +465,26 @@ fn delegated_property_getter<'a>(
     crate::class::delegate_value(&mut code, property.line, descriptor);
     let end = code.new_label();
     code.mark(end);
-    MethodNode {
+    // The generic signature of the value (and of the receiver), as a getter has it.
+    let signature = if let Some(ret_sig) = generic_property_signature(&property.symbol.ty, &[])? {
+        let recv_sig = match &property.symbol.receiver {
+            Some(recv) => code::parameter_generic_descriptor(recv, &[], facades)?,
+            None => String::new(),
+        };
+        Some(format!("({recv_sig}){ret_sig}"))
+    } else if let Some(recv) = &property.symbol.receiver
+        && code::has_type_arguments(recv)
+    {
+        let recv_sig = code::parameter_generic_descriptor(recv, &[], facades)?;
+        Some(format!("({recv_sig}){descriptor}"))
+    } else {
+        None
+    };
+    Ok(MethodNode {
         access: op::ACC_PUBLIC | op::ACC_STATIC | op::ACC_FINAL,
         name: code::getter_name(&property.symbol.name),
         descriptor: format!("({parameters}){descriptor}"),
-        signature: None,
+        signature,
         exceptions: Vec::new(),
         visible_annotations: Vec::new(),
         invisible_annotations: nullability(&property.symbol.ty)
@@ -449,9 +492,13 @@ fn delegated_property_getter<'a>(
             .into_iter()
             .collect(),
         visible_parameter_annotations: Vec::new(),
-        invisible_parameter_annotations: Vec::new(),
+        invisible_parameter_annotations: if parameter_annotations.iter().any(|a| !a.is_empty()) {
+            parameter_annotations
+        } else {
+            Vec::new()
+        },
         code: Some(code.finish(end)),
-    }
+    })
 }
 
 /// Whether a property's initializer is a literal other than `null`, which kotlinc records as a
@@ -690,7 +737,12 @@ fn property_initializer<'a>(
                 &mut code.function_name,
                 format!("{}_delegate", property.symbol.name),
             );
+            // Its classes are named after the property (`MainKt$X$2`) and enclosed by the facade alone.
+            code.class_scope = Some(property.symbol.name.clone());
+            code.scope_enclosing = Some(None);
             let pushed = code::expression(&mut code, facades, delegate);
+            code.class_scope = None;
+            code.scope_enclosing = None;
             code.function_name = function;
             let pushed = pushed?;
             if pushed != LAZY {
@@ -730,7 +782,12 @@ fn property_initializer<'a>(
         let copy = code
             .initializer_copy
             .replace(("special".to_owned(), "<clinit>".to_owned()));
+        // Its classes are named after the property (`MainKt$x$1`) and enclosed by the facade alone.
+        code.class_scope = Some(property.symbol.name.clone());
+        code.scope_enclosing = Some(None);
         let pushed = code::expression(&mut code, facades, initializer);
+        code.class_scope = None;
+        code.scope_enclosing = None;
         code.initializer_copy = copy;
         code.function_name = function;
         let pushed = pushed?;
@@ -2046,6 +2103,7 @@ pub fn lower_function<'a>(
             .map(|receiver| -> Result<ValueParameter, String> {
                 Ok(ValueParameter {
                     noinline: false,
+                    crossinline: false,
                     name: "<this>".to_owned(),
                     class_name: code::metadata_class(receiver)?,
                     nullable: code::is_marked_nullable(receiver),
@@ -2091,6 +2149,7 @@ pub fn lower_function<'a>(
                 };
                 Ok(ValueParameter {
                     noinline: value.noinline,
+                    crossinline: value.crossinline,
                     name: value.name.clone(),
                     class_name: match &value.vararg_element {
                         Some(_) => "kotlin/Array".to_owned(),

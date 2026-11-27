@@ -445,9 +445,18 @@ pub fn lambda<'a>(
             .captures
             .iter()
             .all(|capture| matches!(capture, Capture::Local { .. }));
+    // A lambda of a public inline body may also capture the class's `this` or the extension receiver.
+    let public_class_form = code.lambda_scope.is_empty()
+        && lambda.sam.is_none()
+        && lambda.captures.iter().all(|capture| {
+            matches!(
+                capture,
+                Capture::Local { .. } | Capture::This | Capture::Receiver { .. }
+            )
+        });
     // A lambda of a public inline function's body, lowered in a call of it, is the class the function's owner
     // made (`SB$f$1`), which the call makes an instance of.
-    if class_form
+    if public_class_form
         && !code.frames.is_empty()
         && let Some(interface) =
             crate::reference::inline_lambda_instance(code, facades, lambda, ordinal)?
@@ -483,7 +492,10 @@ pub fn lambda<'a>(
     }
     // A lambda takes a number of its method's class names too, as kotlinc numbers it before it is
     // known to be a class, so a reference after it is numbered after it.
-    let number = if !code.is_lambda && code.frames.is_empty() && lambda.local_number != 0 {
+    let invented = crate::reference::invented_name(code, lambda.local_number, &lambda.local_path);
+    let number = if invented.is_some() {
+        lambda.local_number
+    } else if !code.is_lambda && code.frames.is_empty() && lambda.local_number != 0 {
         facades.reserve_reference(&code.owner, &code.function_name, lambda.local_number);
         lambda.local_number
     } else {
@@ -491,11 +503,20 @@ pub fn lambda<'a>(
     };
     // A lambda of a public inline body is a class of its owner, as kotlinc makes it, when it captures
     // locals only (a SAM conversion is not lowered as a class yet).
-    if code.public_inline && code.frames.is_empty() && class_form {
+    if code.public_inline && code.frames.is_empty() && public_class_form {
         return crate::reference::lambda_class(code, facades, lambda, number, ordinal);
     }
     // A lambda whose result is `Nothing` is a class too, as kotlinc makes it (its `invoke` returns `Void`).
-    if class_form && code::is_nothing(&ret) {
+    // So is a lambda that takes or returns a value class over a non-null reference, which
+    // `LambdaMetafactory` cannot adapt (`TypeAdaptationConstraint.CONFLICT`).
+    // Kotlin: compiler/ir/backend.jvm/lower/src/org/jetbrains/kotlin/backend/jvm/lower/indy/LambdaMetafactoryArguments.kt:getTypeAdaptationConstraint
+    let value_conflict = |ty: &kt_front::types::Type| {
+        matches!(ty, kt_front::types::Type::Class { id, nullable: false, .. }
+            if code::value_class_underlying(id).is_some_and(|u| u.starts_with('L') || u.starts_with('[')))
+    };
+    if class_form
+        && (code::is_nothing(&ret) || params.iter().any(value_conflict) || value_conflict(&ret))
+    {
         return crate::reference::nothing_lambda_class(code, facades, lambda, number, ordinal);
     }
     let mut captured_descriptors = Vec::new();
@@ -510,6 +531,11 @@ pub fn lambda<'a>(
         });
     }
     let mut body = code.lambda_child(&name);
+    body.invented = invented.as_ref().and_then(|(class, _)| {
+        class
+            .strip_prefix(&format!("{}$", code.owner))
+            .map(str::to_owned)
+    });
     let start = body.new_label();
     body.mark(start);
     for (capture, descriptor) in lambda.captures.iter().zip(&captured_descriptors) {

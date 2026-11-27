@@ -698,10 +698,21 @@ impl<'s, 'a> Checker<'s, 'a> {
         ) {
             return Ok(Vec::new());
         }
+        // A private constructor is seen only inside its class (and the classes nested in it): elsewhere
+        // `LensGet { ... }` is the companion's `invoke`, not the private constructor.
+        let inside = self.tower.iter().any(|element| {
+            matches!(element, TowerElement::Static(scope)
+                if scope.package == id.package
+                    && (scope.relative == id.relative
+                        || scope.relative.starts_with(&format!("{}$", id.relative))))
+        });
         Ok(class
             .constructors
             .iter()
             .filter(|constructor| !constructor.hidden_library_member())
+            .filter(|constructor| {
+                inside || constructor.visibility != crate::symbols::Visibility::Private
+            })
             .map(|constructor| Candidate {
                 function: Rc::clone(constructor),
                 substitution: HashMap::new(),
@@ -1749,9 +1760,20 @@ impl<'s, 'a> Checker<'s, 'a> {
             let lambda_expr = self.lambda(lambda, Some(&target), label)?;
             // A lambda whose body is `Nothing` returns `Nothing`, which its type does not say until the result
             // is fixed: the result variable gets `Nothing` as a lower bound, as kotlinc has it.
+            // A lambda with a parameter whose type is not written (`{ throw Exception(it) }`) waits for
+            // its expected type, and a body of `Nothing` gives its result variable no bound: the variable
+            // is fixed from the other arguments (`T` of `BiDiMapping({ throw Exception(it) },
+            // Throwable::asString)` is `Throwable`, measured with kotlinc).
+            let untyped_parameter = function_type_parts(&target)
+                .is_some_and(|(_, inputs, _)| !inputs.is_empty())
+                && (lambda.parameters.is_empty()
+                    || lambda.parameters.iter().any(|parameter| {
+                        !matches!(parameter, ast::LambdaParameter::Name { ty: Some(_), .. })
+                    }));
             let nothing_result =
                 matches!(&lambda_expr, Expr::Lambda(value) if is_nothing(&value.return_type));
-            if let Some((_, _, result)) = function_type_parts(&target)
+            if !(untyped_parameter && nothing_result)
+                && let Some((_, _, result)) = function_type_parts(&target)
                 && let Some((_, _, lambda_result)) = function_type_parts(&lambda_expr.ty())
                 && !result.is_class(&kotlin("Unit"))
                 && !inference.add_subtype(

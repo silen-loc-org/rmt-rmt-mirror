@@ -207,6 +207,20 @@ pub struct Code<'a> {
     /// Source-order 1-based local-class number of the callable reference being lowered, when
     /// pre-assigned in `kt_front` (defaults first, then body).
     pub reference_number: Option<u32>,
+    /// The names between the scope and the number of the callable reference being lowered, from
+    /// `kt_front` (`Lambda::local_path`).
+    pub reference_path: String,
+    /// The name that the classes of the code are named after when it is not the method's name: the
+    /// property of a delegate (`X` in `MainKt$X$2`, not `X_delegate`), or the function around a
+    /// lambda's body (`f` in `MainKt$f$1$1`, not `f$lambda$0`).
+    pub class_scope: Option<String>,
+    /// The enclosing method (name and descriptor) of the classes of the code when it is not the
+    /// method itself: `None` inside for a top-level property's initializer (the class alone), the
+    /// function around a lambda's body.
+    pub scope_enclosing: Option<Option<(String, String)>>,
+    /// In a lambda's body, the class name kotlinc invents for the lambda without its owner
+    /// (`f$g$1`), which names the markers of the inline calls in it.
+    pub invented: Option<String>,
     /// Whether the code is the arguments of a superclass call, whose references are named after the
     /// class alone (`Outer$1`), while its lambdas are named after the constructor.
     pub reference_unnamed: bool,
@@ -687,7 +701,10 @@ impl<'a> Code<'a> {
                 "{}${}",
                 self.owner.rsplit('/').next().unwrap_or_default(),
                 if self.is_lambda {
-                    lambda_class_name(&self.function_name)
+                    // The class name kotlinc invents for the lambda, when kt_front numbered it.
+                    self.invented
+                        .clone()
+                        .unwrap_or_else(|| lambda_class_name(&self.function_name))
                 } else {
                     self.function_name.clone()
                 }
@@ -721,6 +738,19 @@ impl<'a> Code<'a> {
         Code {
             owner: self.owner.clone(),
             function_name: name.to_owned(),
+            class_scope: Some(
+                self.class_scope
+                    .clone()
+                    .unwrap_or_else(|| self.function_name.clone()),
+            ),
+            scope_enclosing: Some(self.scope_enclosing.clone().unwrap_or_else(|| {
+                Some((
+                    self.enclosing_method
+                        .clone()
+                        .unwrap_or_else(|| self.function_name.clone()),
+                    self.function_descriptor.clone(),
+                ))
+            })),
             is_lambda: true,
             names: self.names.clone(),
             this_class: self.this_class.clone(),
@@ -1936,9 +1966,11 @@ fn expression_inner<'a>(
             ty,
             line,
             local_number,
+            local_path,
         } if crate::reference::needs_lambda(function) => {
             let mut lambda = crate::library::reference_lambda(function, false, None, ty, *line)?;
             lambda.local_number = *local_number;
+            lambda.local_path = local_path.clone();
             crate::lambda::lambda(code, facades, &lambda)
         }
         // A member of a companion or an `object` (`Duration.Companion::parseIsoString`) is called on
@@ -1949,6 +1981,7 @@ fn expression_inner<'a>(
             ty,
             line,
             local_number,
+            local_path,
         } if matches!(receiver.as_ref(), Expr::Object { .. })
             && crate::reference::needs_lambda(function)
             && !is_value_class_type(&function.return_type) =>
@@ -1956,6 +1989,7 @@ fn expression_inner<'a>(
             let mut lambda =
                 crate::library::reference_lambda(function, false, Some(receiver), ty, *line)?;
             lambda.local_number = *local_number;
+            lambda.local_path = local_path.clone();
             crate::lambda::lambda(code, facades, &lambda)
         }
         Expr::CallableReference {
@@ -1964,10 +1998,13 @@ fn expression_inner<'a>(
             ty,
             line,
             local_number,
+            local_path,
         } => {
             code.reference_number = (*local_number != 0).then_some(*local_number);
+            code.reference_path = local_path.clone();
             let res = crate::reference::reference_instance(code, facades, function, ty, *line);
             code.reference_number = None;
+            code.reference_path.clear();
             res
         }
         Expr::CallableReference {
@@ -1976,8 +2013,10 @@ fn expression_inner<'a>(
             ty,
             line,
             local_number,
+            local_path,
         } => {
             code.reference_number = (*local_number != 0).then_some(*local_number);
+            code.reference_path = local_path.clone();
             let res = crate::reference::constructor_reference_instance(
                 code,
                 facades,
@@ -1986,6 +2025,7 @@ fn expression_inner<'a>(
                 *line,
             );
             code.reference_number = None;
+            code.reference_path.clear();
             res
         }
         // A reference to a member property, as a function value, is the lambda that reads it.
@@ -1994,11 +2034,14 @@ fn expression_inner<'a>(
             bound: None,
             line,
             local_number,
+            local_path,
             ..
         } if crate::reference::is_member_property(property) && !code.reference_reflect => {
             code.reference_number = (*local_number != 0).then_some(*local_number);
+            code.reference_path = local_path.clone();
             let res = crate::reference::property_instance(code, facades, property, *line);
             code.reference_number = None;
+            code.reference_path.clear();
             res
         }
         // A reference to a member property, as a function value, is the lambda that reads it.
@@ -2008,9 +2051,11 @@ fn expression_inner<'a>(
             ty,
             line,
             local_number,
+            local_path,
         } => {
             let mut lambda = crate::library::property_lambda(property, ty, *line)?;
             lambda.local_number = *local_number;
+            lambda.local_path = local_path.clone();
             crate::lambda::lambda(code, facades, &lambda)
         }
         Expr::CallableReference {
@@ -2019,12 +2064,15 @@ fn expression_inner<'a>(
             ty,
             line,
             local_number,
+            local_path,
         } => {
             code.reference_number = (*local_number != 0).then_some(*local_number);
+            code.reference_path = local_path.clone();
             let res = crate::reference::bound_reference_instance(
                 code, facades, function, ty, receiver, *line,
             );
             code.reference_number = None;
+            code.reference_path.clear();
             res
         }
         Expr::Comparison { .. } | Expr::Equality { .. } | Expr::And { .. } | Expr::Or { .. } => {
@@ -4068,6 +4116,18 @@ pub fn push_argument<'a>(
         other => other,
     };
     let mut pushed = expression(code, facades, value)?;
+    // A value class passed for a type parameter (`listOf(Name("a"))`) is boxed (`box-impl`).
+    if let Some(parameter) = function.params.get(index)
+        && matches!(parameter.ty, Type::Param { .. })
+        && let Type::Class {
+            id,
+            nullable: false,
+            ..
+        } = &value.ty()
+        && value_class_underlying(id).as_deref() == Some(pushed.as_str())
+    {
+        pushed = box_for(code, &pushed, &value.ty());
+    }
     // A wrapper passed for a primitive parameter (a smart cast of `Long?` to `Long`) is unboxed.
     if let Some(parameter) = function.params.get(index)
         && let Ok(wanted) = descriptor(&parameter.ty)

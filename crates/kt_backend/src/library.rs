@@ -1220,6 +1220,7 @@ pub(crate) fn reference_lambda<'a>(
         sam: None,
         local_number: 0,
         lambda_ordinal: None,
+        local_path: String::new(),
     })
 }
 
@@ -1276,6 +1277,7 @@ pub(crate) fn property_lambda<'a>(
         sam: None,
         local_number: 0,
         lambda_ordinal: None,
+        local_path: String::new(),
     })
 }
 
@@ -1491,6 +1493,25 @@ pub fn expand<'a>(
             } => {
                 let lambda = reference_lambda(function, false, None, ty, *line)?;
                 // kotlinc names the parameters of a reference `p0`, `p1`, ...
+                for (index, id) in lambda.parameters.iter().enumerate() {
+                    code.names.insert(*id, format!("p{index}"));
+                }
+                Passed::Lambda(Rc::new(lambda))
+            }
+            // A member bound to a local (`xs.map(m::apply)`) is inlined as a call on the local, which
+            // kotlinc reads where it is, with no class of its own.
+            Expr::CallableReference {
+                target: CallableTarget::Function(function),
+                bound: Some(receiver),
+                ty,
+                line,
+                ..
+            } if matches!(receiver.as_ref(), Expr::GetLocal { .. })
+                && matches!(function.owner, Owner::Class(_))
+                && function.receiver.is_none()
+                && !function.flags.is_static =>
+            {
+                let lambda = reference_lambda(function, false, Some(receiver), ty, *line)?;
                 for (index, id) in lambda.parameters.iter().enumerate() {
                     code.names.insert(*id, format!("p{index}"));
                 }

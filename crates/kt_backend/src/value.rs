@@ -583,6 +583,7 @@ pub fn value_class<'a>(
 
     let parameter = ValueParameter {
         noinline: false,
+        crossinline: false,
         alias: None,
         extension: false,
         vararg_element: None,
@@ -625,6 +626,7 @@ pub fn value_class<'a>(
             "equals",
             vec![ValueParameter {
                 noinline: false,
+                crossinline: false,
                 alias: None,
                 extension: false,
                 vararg_element: None,

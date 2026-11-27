@@ -3004,6 +3004,7 @@ impl<'s, 'a> Checker<'s, 'a> {
             sam,
             local_number: 0,
             lambda_ordinal: None,
+            local_path: String::new(),
         };
         value.captures = Captures::of_lambda(&self.locals, &value, &self.local_captures);
         Ok(Expr::Lambda(Rc::new(value)))
@@ -3044,6 +3045,7 @@ impl<'s, 'a> Checker<'s, 'a> {
             sam: None,
             local_number: 0,
             lambda_ordinal: None,
+            local_path: String::new(),
         };
         value.captures = Captures::of_lambda(&self.locals, &value, &self.local_captures);
         Ok(Expr::Lambda(Rc::new(value)))
@@ -3326,6 +3328,7 @@ impl<'s, 'a> Checker<'s, 'a> {
                     ty,
                     line,
                     local_number: 0,
+                    local_path: String::new(),
                 });
             }
         } else {
@@ -3432,6 +3435,7 @@ impl<'s, 'a> Checker<'s, 'a> {
                         ty,
                         line,
                         local_number: 0,
+                        local_path: String::new(),
                     });
                 }
             }
@@ -3548,6 +3552,7 @@ impl<'s, 'a> Checker<'s, 'a> {
             ty,
             line,
             local_number: 0,
+            local_path: String::new(),
         })
     }
 }

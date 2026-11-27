@@ -327,6 +327,8 @@ pub const RETURN_VALUE_STATUS: i32 = 1 << 16;
 pub const DECLARES_DEFAULT_VALUE: i32 = 2;
 /// The `IS_NOINLINE` flag of a value parameter.
 pub const IS_NOINLINE: i32 = 8;
+/// The `IS_CROSSINLINE` flag of a value parameter.
+pub const IS_CROSSINLINE: i32 = 4;
 
 /// The flags of a value parameter: whether it declares a default value, and whether it is `noinline`.
 pub fn parameter_flags(parameter: &ValueParameter) -> i32 {
@@ -336,7 +338,12 @@ pub fn parameter_flags(parameter: &ValueParameter) -> i32 {
         0
     };
     let noinline = if parameter.noinline { IS_NOINLINE } else { 0 };
-    default | noinline
+    let crossinline = if parameter.crossinline {
+        IS_CROSSINLINE
+    } else {
+        0
+    };
+    default | crossinline | noinline
 }
 
 /// A type written in the metadata as a bound: a class with its type arguments and nullability, or a
@@ -452,6 +459,8 @@ pub struct ValueParameter {
     pub declares_default: bool,
     /// Whether the parameter is a `noinline` function type (kotlinc's `IS_NOINLINE` flag).
     pub noinline: bool,
+    /// Whether the parameter is a `crossinline` function type (kotlinc's `IS_CROSSINLINE` flag).
+    pub crossinline: bool,
     /// The typealias that the parameter's type is written as, if any.
     pub alias: Option<AliasRef>,
     /// Whether the parameter's type is an extension function type (`@ExtensionFunctionType`).
@@ -627,6 +636,8 @@ pub struct PackagePropertySignature {
     pub has_field: bool,
     /// The getter's flags when the getter is written (`get() = ...`), else 0.
     pub getter_flags: i32,
+    /// Whether the property is delegated (`IS_DELEGATED`): its field is `<name>$delegate`, a `Lazy`.
+    pub delegated: bool,
 }
 
 /// The `Type` message of an alias's expansion: its class and type arguments.
@@ -748,7 +759,8 @@ fn facade_property_message(
             IS_VAR_BIT | HAS_SETTER_BIT
         } else {
             0
-        };
+        }
+        | if property.delegated { 1 << 15 } else { 0 };
     if flags != PROPERTY_DEFAULT_FLAGS {
         message.int32(FIELD_PROPERTY_FLAGS, flags);
     }
@@ -756,15 +768,26 @@ fn facade_property_message(
     if property.getter_flags != 0 {
         message.int32(FIELD_PROPERTY_GETTER_FLAGS, property.getter_flags);
     }
+    // The getter's names are numbered before the delegate field's, as kotlinc numbers them.
+    let getter = property
+        .getter
+        .as_ref()
+        .map(|(name, descriptor)| crate::class::method_signature(strings, name, descriptor));
     let mut jvm = Message::new();
-    if property.has_field {
+    if property.delegated {
+        jvm.message(
+            FIELD_PROPERTY_JVM_FIELD,
+            crate::class::method_signature(
+                strings,
+                &format!("{}$delegate", property.name),
+                "Lkotlin/Lazy;",
+            ),
+        );
+    } else if property.has_field {
         jvm.message(FIELD_PROPERTY_JVM_FIELD, Message::new());
     }
-    if let Some((name, descriptor)) = &property.getter {
-        jvm.message(
-            FIELD_PROPERTY_JVM_GETTER,
-            crate::class::method_signature(strings, name, descriptor),
-        );
+    if let Some(getter) = getter {
+        jvm.message(FIELD_PROPERTY_JVM_GETTER, getter);
     }
     if let Some((name, descriptor)) = &property.setter {
         jvm.message(

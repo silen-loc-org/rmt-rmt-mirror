@@ -25,6 +25,10 @@ use kt_front::fir::{Capture, Lambda};
 const SUPER: &str = "kotlin/jvm/internal/FunctionReferenceImpl";
 const ADAPTED_SUPER: &str = "kotlin/jvm/internal/AdaptedFunctionReference";
 const PROPERTY_SUPER: &str = "kotlin/jvm/internal/PropertyReference1Impl";
+/// The capture of the class's `this` among the captured locals of a lambda class.
+const THIS_CAPTURE: kt_front::fir::LocalId = kt_front::fir::LocalId::MAX - 1;
+/// The capture of an extension receiver among the captured locals of a lambda class.
+const RECEIVER_CAPTURE: kt_front::fir::LocalId = kt_front::fir::LocalId::MAX - 2;
 const OBJECT: &str = "Ljava/lang/Object;";
 const INTRINSICS: &str = "kotlin/jvm/internal/Intrinsics";
 /// The class flags of a reference class: `final`, `super` and `synthetic`.
@@ -213,6 +217,58 @@ fn naming(code: &mut Code<'_>) -> Naming {
     }
 }
 
+/// The name kotlinc invents for a local class that `kt_front` numbered in a lambda's body, a local's
+/// initializer or a delegate (`MainKt$f$g$1$1`, `MainKt$X$2`): the scope, the names of the path, then
+/// the number, with its enclosing method (`None` for the class alone). Other classes are named by the
+/// method's own counters.
+// Kotlin: compiler/ir/backend.common/src/org/jetbrains/kotlin/backend/common/lower/InventNamesForLocalClasses.kt:NameBuilder.build
+pub(crate) fn invented_name(
+    code: &Code<'_>,
+    number: u32,
+    path: &str,
+) -> Option<(String, Option<(String, String)>)> {
+    if number == 0
+        || !code.frames.is_empty()
+        || code.reference_unnamed
+        || code.reference_scope.is_some()
+        || (path.is_empty() && !code.is_lambda && code.class_scope.is_none())
+    {
+        return None;
+    }
+    let scope = code
+        .class_scope
+        .clone()
+        .unwrap_or_else(|| code.function_name.clone());
+    let name = if path.is_empty() {
+        format!("{}${scope}${number}", code.owner)
+    } else {
+        format!("{}${scope}${path}${number}", code.owner)
+    };
+    let enclosing = match &code.scope_enclosing {
+        Some(enclosing) => enclosing.clone(),
+        None => Some((
+            code.enclosing_method
+                .clone()
+                .unwrap_or_else(|| code.function_name.clone()),
+            code.function_descriptor.clone(),
+        )),
+    };
+    Some((name, enclosing))
+}
+
+/// A class in a lambda's body is sorted among the `InnerClasses` of its owner by the lambda's method
+/// (`MainKt.f$lambda$0`), which is its parent once lambdas are methods, though its `EnclosingMethod`
+/// is the function around the lambda.
+fn record_lambda_outer(code: &Code<'_>, facades: &Module<'_>, name: &str) {
+    if code.is_lambda && code.frames.is_empty() {
+        facades.record_outer(
+            name.to_owned(),
+            code.owner.clone(),
+            Some(code.function_name.clone()),
+        );
+    }
+}
+
 fn class_name(outer: &str, name_part: &str, number: u32) -> String {
     if name_part.is_empty() {
         format!("{outer}${number}")
@@ -253,7 +309,7 @@ pub fn property_instance<'a>(
     property: &Rc<kt_front::symbols::PropertySymbol<'a>>,
     line: u32,
 ) -> Result<String, String> {
-    let Owner::Class(owner) = &property.owner else {
+    let Owner::Class(owner_id) = &property.owner else {
         return Err(format!(
             "{}: a reference to a property of a file is not lowered yet",
             property.name
@@ -267,9 +323,9 @@ pub fn property_instance<'a>(
     // A property of a built-in class is the member of its JVM class, named as the Java member (`name()`).
     let builtin = matches!(property.origin, kt_front::symbols::Origin::Builtin);
     let owner = if builtin {
-        code::jvm_name(&owner.internal_name())
+        code::jvm_name(&owner_id.internal_name())
     } else {
-        owner.internal_name()
+        owner_id.internal_name()
     };
     let descriptor = code::descriptor(&property.ty)?;
     let getter = if builtin {
@@ -283,17 +339,33 @@ pub fn property_instance<'a>(
         && code.reference_scope.is_none()
         && !code.reference_unnamed
         && code.frames.is_empty();
+    let invented = invented_name(
+        code,
+        code.reference_number.unwrap_or(0),
+        &code.reference_path.clone(),
+    );
     let naming = naming(code);
     let outer = naming.outer.clone();
-    let number = if let Some(pre) = code.reference_number
-        && plain_scope
-    {
-        facades.reserve_reference(&outer, &naming.name_part, pre);
-        pre
-    } else {
-        facades.next_reference(&outer, &naming.name_part)
+    let (name, enclosing) = match invented {
+        Some((name, enclosing)) => (name, enclosing),
+        None => {
+            let number = if let Some(pre) = code.reference_number
+                && plain_scope
+            {
+                facades.reserve_reference(&outer, &naming.name_part, pre);
+                pre
+            } else {
+                facades.next_reference(&outer, &naming.name_part)
+            };
+            (
+                class_name(&outer, &naming.name_part, number),
+                naming
+                    .method
+                    .clone()
+                    .map(|method| (method, code.function_descriptor.clone())),
+            )
+        }
     };
-    let name = class_name(&outer, &naming.name_part, number);
     record_inline_instance(code, facades, ordinal, &name);
 
     let mut init = Code::default();
@@ -340,10 +412,17 @@ pub fn property_instance<'a>(
     get.line(line);
     get.insn(Insn::Var(op::ALOAD, i32::from(receiver)));
     get.insn(Insn::Type(op::CHECKCAST, owner.clone()));
+    // The underlying property of a value class is read from a boxed value with `unbox-impl`.
+    let underlying = property.constructor_parameter.is_some()
+        && code::value_class_underlying(owner_id).is_some_and(|u| u == descriptor);
     get.insn(Insn::Method(
         op::INVOKEVIRTUAL,
         owner.clone(),
-        getter.clone(),
+        if underlying {
+            "unbox-impl".to_owned()
+        } else {
+            getter.clone()
+        },
         getter_descriptor.clone(),
         false,
     ));
@@ -411,12 +490,7 @@ pub fn property_instance<'a>(
         interfaces: Vec::new(),
         source_file: source.as_ref().map(|_| facades.file_name(code.file)),
         source_debug: source.clone(),
-        outer: Some((
-            code.owner.clone(),
-            naming
-                .method
-                .map(|method| (method, code.function_descriptor.clone())),
-        )),
+        outer: Some((code.owner.clone(), enclosing)),
         copy_order: false,
         header_outer: None,
         inner_classes: vec![InnerClassNode {
@@ -453,6 +527,7 @@ pub fn property_instance<'a>(
         methods: vec![constructor, get_method, initializer],
     };
     facades.add_synthetic(class);
+    record_lambda_outer(code, facades, &name);
     code.insn(Insn::Field(
         op::GETSTATIC,
         name.clone(),
@@ -679,6 +754,7 @@ fn reference_value_of<'a>(
         ));
     }
     let (root, root_owner, root_descriptor) = code.outermost_callee();
+    let mut enclosing_descriptor = code.function_descriptor.clone();
     let (name, method) = if copy {
         let (prefix, enclosing) = code
             .initializer_copy
@@ -692,21 +768,39 @@ fn reference_value_of<'a>(
             && code.reference_scope.is_none()
             && !code.reference_unnamed
             && code.frames.is_empty();
+        let invented = invented_name(
+            code,
+            code.reference_number.unwrap_or(0),
+            &code.reference_path.clone(),
+        );
         let naming = naming(code);
         let outer = naming.outer.clone();
-        let number = if let Some(pre) = code.reference_number
-            && plain_scope
-        {
-            facades.reserve_reference(&outer, &naming.name_part, pre);
-            pre
-        } else {
-            facades.next_reference(&outer, &naming.name_part)
+        let (name, method) = match invented {
+            Some((name, enclosing)) => {
+                if let Some((_, descriptor)) = &enclosing {
+                    enclosing_descriptor = descriptor.clone();
+                }
+                (name, Some(enclosing.map(|(method, _)| method)))
+            }
+            None => {
+                let number = if let Some(pre) = code.reference_number
+                    && plain_scope
+                {
+                    facades.reserve_reference(&outer, &naming.name_part, pre);
+                    pre
+                } else {
+                    facades.next_reference(&outer, &naming.name_part)
+                };
+                (
+                    class_name(&outer, &naming.name_part, number),
+                    naming.method.map(Some),
+                )
+            }
         };
-        let name = class_name(&outer, &naming.name_part, number);
         if bound.is_none() {
             record_inline_instance(code, facades, ordinal, &name);
         }
-        (name, naming.method)
+        (name, method.flatten())
     };
     // A copy is named for the class of the inlined function's reference (`MainKt$pick$1`).
     let copy_of = copy.then(|| CopyOf {
@@ -738,7 +832,7 @@ fn reference_value_of<'a>(
             method: method.as_deref(),
             copy_of,
             reifies: class_reifies,
-            enclosing: &code.function_descriptor,
+            enclosing: &enclosing_descriptor,
             is_static,
             body: body_lambda.as_ref(),
             facade_owner: matches!(function.owner, Owner::Package { .. }) && !enum_value,
@@ -749,6 +843,7 @@ fn reference_value_of<'a>(
         facades,
     )?;
     facades.add_synthetic(class);
+    record_lambda_outer(code, facades, &name);
     match bound {
         None => code.insn(Insn::Field(
             op::GETSTATIC,
@@ -945,12 +1040,31 @@ fn reference_class<'a>(
         }
         _ => None,
     };
-    let descriptor = match &value_receiver {
-        Some(underlying) => format!("({underlying}{}", &class.member_descriptor[1..]),
-        None => class.member_descriptor.to_owned(),
+    // A constructor of a value class is its static `constructor-impl`, which returns the underlying
+    // value (`constructor-impl(Ljava/lang/String;)Ljava/lang/String;`), boxed by the bridge.
+    let value_constructor = if class.constructor {
+        match &function.owner {
+            Owner::Class(id) => code::value_class_underlying(id),
+            _ => None,
+        }
+    } else {
+        None
+    };
+    let descriptor = match (&value_receiver, &value_constructor) {
+        (Some(underlying), _) => format!("({underlying}{}", &class.member_descriptor[1..]),
+        (None, Some(underlying)) => {
+            let close = class
+                .member_descriptor
+                .rfind(')')
+                .expect("a descriptor has a closing parenthesis");
+            format!("{}{underlying}", &class.member_descriptor[..=close])
+        }
+        (None, None) => class.member_descriptor.to_owned(),
     };
     let descriptor = descriptor.as_str();
-    let member_return = if class.constructor {
+    let member_return = if let Some(underlying) = &value_constructor {
+        underlying.clone()
+    } else if class.constructor {
         format!("L{};", class.owner)
     } else {
         descriptor[descriptor
@@ -1033,7 +1147,13 @@ fn reference_class<'a>(
     // The function type's result is an object: a unit member's result is `Unit`, and a primitive's is
     // its wrapper.
     // A value class result is the underlying value in the mangled `invoke`, and the bridge boxes it.
-    let raw_result = member_return != "V" && code::is_value_class_type(&class.function.return_type);
+    let raw_type = if value_constructor.is_some() {
+        class.result_type
+    } else {
+        &class.function.return_type
+    };
+    let raw_result = value_constructor.is_some()
+        || (member_return != "V" && code::is_value_class_type(&class.function.return_type));
     // When the member's erased return is `Object` (e.g. `CredentialsProvider<Credentials>::invoke`),
     // and the function type expects a concrete reference class (`Credentials`), `invoke` returns
     // that class with a `checkcast`, and the generic `Object invoke(...)` is a bridge to it.
@@ -1101,7 +1221,7 @@ fn reference_class<'a>(
             invoke_needs_signature = true;
             code::supertype_generic(class.result_type, class.type_names, Some(facades))?
         }
-        None if raw_result => reference_type(&class.function.return_type)?,
+        None if raw_result => reference_type(raw_type)?,
         None if invoked_return == "V" => "Lkotlin/Unit;".to_owned(),
         None => invoked_return.clone(),
     };
@@ -1148,8 +1268,13 @@ fn reference_class<'a>(
         init.insn(Insn::Ldc(Constant::Class(class.owner.to_owned())));
     }
     init.insn(Insn::Ldc(Constant::String(function.name.clone())));
+    let signature_name = if value_constructor.is_some() {
+        "constructor-impl"
+    } else {
+        jvm_name.as_str()
+    };
     init.insn(Insn::Ldc(Constant::String(format!(
-        "{jvm_name}{descriptor}"
+        "{signature_name}{descriptor}"
     ))));
     // The last argument is the flags: `1` for a top-level function, which has no owner class.
     init.push_int(i32::from(class.facade_owner));
@@ -1213,7 +1338,7 @@ fn reference_class<'a>(
         if !class.bound {
             invoke.line(class.line);
         }
-        if class.constructor {
+        if class.constructor && value_constructor.is_none() {
             invoke.insn(Insn::Type(op::NEW, class.owner.to_owned()));
             invoke.op(op::DUP);
         }
@@ -1255,11 +1380,15 @@ fn reference_class<'a>(
                 format!("({value_of_arg})Ljava/lang/String;"),
                 false,
             ));
-        } else if class.is_static || value_receiver.is_some() {
+        } else if class.is_static || value_receiver.is_some() || value_constructor.is_some() {
             invoke.insn(Insn::Method(
                 op::INVOKESTATIC,
                 class.owner.to_owned(),
-                jvm_name.clone(),
+                if value_constructor.is_some() {
+                    "constructor-impl".to_owned()
+                } else {
+                    jvm_name.clone()
+                },
                 descriptor.to_owned(),
                 false,
             ));
@@ -1396,7 +1525,7 @@ fn reference_class<'a>(
                 .map(|(parameter, _)| parameter.clone())
                 .collect::<Vec<_>>(),
             &unboxed,
-            raw_result.then_some(&class.function.return_type),
+            raw_result.then_some(raw_type),
         )?)
     };
 
@@ -1587,7 +1716,10 @@ pub fn lambda_class<'a>(
     number: u32,
     ordinal: u32,
 ) -> Result<String, String> {
-    let name = format!("{}${}${number}", code.owner, code.function_name);
+    let name = invented_name(code, lambda.local_number, &lambda.local_path).map_or_else(
+        || format!("{}${}${number}", code.owner, code.function_name),
+        |(name, _)| name,
+    );
     build_lambda_class(code, facades, lambda, name, None, ordinal, true)
 }
 
@@ -1600,7 +1732,10 @@ pub fn nothing_lambda_class<'a>(
     number: u32,
     ordinal: u32,
 ) -> Result<String, String> {
-    let name = format!("{}${}${number}", code.owner, code.function_name);
+    let name = invented_name(code, lambda.local_number, &lambda.local_path).map_or_else(
+        || format!("{}${}${number}", code.owner, code.function_name),
+        |(name, _)| name,
+    );
     build_lambda_class(code, facades, lambda, name, None, ordinal, false)
 }
 
@@ -1670,21 +1805,97 @@ fn build_lambda_class<'a>(
     let erased = format!("({})Ljava/lang/Object;", OBJECT.repeat(parameters.len()));
 
     let mut captured = Vec::new();
+    // The generic signatures of the captured values: the field's, and the constructor parameter's with
+    // declaration-site wildcards (`Function1<-TOUT;+TNEXT;>`).
+    let mut field_signatures = Vec::new();
+    let mut parameter_signatures = Vec::new();
+    // The captured extension receivers: their place among the captures, their key and type.
+    let mut receivers: Vec<(usize, u32, Type)> = Vec::new();
     for capture in &lambda.captures {
-        let Capture::Local {
-            id, name: local, ..
-        } = capture
-        else {
-            return Err("a lambda of a public inline body captures other than locals".to_owned());
-        };
-        let descriptor = code::local_descriptor(code, *id)?;
-        captured.push((*id, format!("${local}"), descriptor));
+        match capture {
+            Capture::Local {
+                id, name: local, ..
+            } => {
+                let descriptor = code::local_descriptor(code, *id)?;
+                match code.types.get(id) {
+                    Some(ty) if public => {
+                        field_signatures.push(code::generic_type_signature(ty, &code.type_names)?);
+                        parameter_signatures.push(
+                            if matches!(ty, Type::Class { args, .. } if !args.is_empty()) {
+                                code::parameter_generic_descriptor(ty, &code.type_names, facades)?
+                            } else {
+                                code::generic_type_signature(ty, &code.type_names)?
+                            },
+                        );
+                    }
+                    _ => {
+                        field_signatures.push(descriptor.clone());
+                        parameter_signatures.push(descriptor.clone());
+                    }
+                }
+                captured.push((*id, format!("${local}"), descriptor));
+            }
+            // The `this` of the function's class is kept in `this$0`, and passed as `$receiver`.
+            Capture::This if public => {
+                let class = code
+                    .this_class
+                    .clone()
+                    .ok_or_else(|| "a lambda captures `this` in a static method".to_owned())?;
+                let descriptor = format!("L{class};");
+                let scope = facades.class_type_scope(&class);
+                let signature = if scope.is_empty() {
+                    descriptor.clone()
+                } else {
+                    let arguments: String = scope
+                        .iter()
+                        .map(|(_, param)| format!("T{param};"))
+                        .collect();
+                    format!("L{class}<{arguments}>;")
+                };
+                field_signatures.push(signature.clone());
+                parameter_signatures.push(signature);
+                captured.push((THIS_CAPTURE, "this$0".to_owned(), descriptor));
+            }
+            // The extension receiver of the function is kept in `$this_<function>`, and passed as
+            // `$receiver`.
+            Capture::Receiver { key, ty } if public => {
+                let field = crate::code::receiver_capture_name(code, *key)?;
+                let descriptor = code::descriptor(ty)?;
+                field_signatures.push(code::generic_type_signature(ty, &code.type_names)?);
+                parameter_signatures.push(
+                    if matches!(ty, Type::Class { args, .. } if !args.is_empty()) {
+                        code::parameter_generic_descriptor(ty, &code.type_names, facades)?
+                    } else {
+                        code::generic_type_signature(ty, &code.type_names)?
+                    },
+                );
+                receivers.push((captured.len(), *key, ty.clone()));
+                captured.push((RECEIVER_CAPTURE, field, descriptor));
+            }
+            _ => {
+                return Err(
+                    "a lambda of a public inline body captures other than locals".to_owned(),
+                );
+            }
+        }
     }
     let captured_descriptors = captured
         .iter()
         .map(|(_, _, descriptor)| descriptor.as_str())
         .collect::<String>();
     let constructor_descriptor = format!("({captured_descriptors})V");
+    let constructor_signature = format!("({})V", parameter_signatures.concat());
+    // A class whose signature names a reified type parameter of the function needs it reified where it
+    // is made, as its body's reified operations do.
+    let signature_reifies = public
+        && code.type_names.iter().any(|(id, param)| {
+            facades.is_reified(*id)
+                && (field_signatures
+                    .iter()
+                    .any(|signature| signature.contains(&format!("T{param};")))
+                    || code::generic_type_signature(&lambda_ty, &code.type_names)
+                        .is_ok_and(|signature| signature.contains(&format!("T{param};"))))
+        });
 
     let stash = facades.begin_body(code.file);
     let lowered = lower_lambda_invoke(
@@ -1694,6 +1905,10 @@ fn build_lambda_class<'a>(
         &name,
         copy_of.as_ref().map(|(source, _)| source.as_str()),
         &captured,
+        &receivers
+            .iter()
+            .map(|(at, key, _)| (*key, captured[*at].1.clone(), captured[*at].2.clone()))
+            .collect::<Vec<_>>(),
         &descriptors,
         &parameters,
         &return_descriptor,
@@ -1710,16 +1925,47 @@ fn build_lambda_class<'a>(
         facades.line_count(code.file),
     );
     facades.end_body(code.file, stash);
-    let (invoke, mut methods, reified, reified_enum) = lowered?;
-    methods.push(invoke);
-    if erased != method_descriptor {
-        methods.push(crate::class::function_bridge(
+    let (mut invoke, mut methods, reified, reified_enum) = lowered?;
+    // A lambda over value classes has the mangled `invoke` of the underlying values (`invoke-0_IN3yc`),
+    // which its bridge unboxes the arguments for and boxes the result of.
+    let mangled = crate::mangle::suffix(parameters.iter(), &ret);
+    let value = mangled.is_some();
+    if let Some(suffix) = &mangled {
+        invoke.name = format!("invoke-{suffix}");
+        invoke.signature = None;
+        let unboxed: Vec<Option<String>> = parameters
+            .iter()
+            .map(|ty| match ty {
+                Type::Class {
+                    id,
+                    nullable: false,
+                    ..
+                } if code::value_class_underlying(id).is_some() => Some(id.internal_name()),
+                _ => None,
+            })
+            .collect();
+        let invoke_name = invoke.name.clone();
+        methods.push(invoke);
+        methods.push(crate::class::function_bridge_named(
             &name,
             code.current_call_line.unwrap_or(lambda.line),
             &erased,
-            &method_descriptor,
+            (&invoke_name, &method_descriptor),
             &descriptors,
+            &unboxed,
+            crate::mangle::is_value(&ret).then_some(&ret),
         )?);
+    } else {
+        methods.push(invoke);
+        if erased != method_descriptor {
+            methods.push(crate::class::function_bridge(
+                &name,
+                code.current_call_line.unwrap_or(lambda.line),
+                &erased,
+                &method_descriptor,
+                &descriptors,
+            )?);
+        }
     }
 
     let mut init = Code::default();
@@ -1727,8 +1973,13 @@ fn build_lambda_class<'a>(
     init.mark(start);
     init.this_local(&name, start);
     let mut slots = Vec::new();
-    for (_, field, descriptor) in &captured {
-        slots.push(init.anonymous_parameter(field, descriptor, start));
+    for (id, field, descriptor) in &captured {
+        let parameter = if *id == THIS_CAPTURE || *id == RECEIVER_CAPTURE {
+            "$receiver"
+        } else {
+            field.as_str()
+        };
+        slots.push(init.anonymous_parameter(parameter, descriptor, start));
     }
     for ((_, field, descriptor), slot) in captured.iter().zip(&slots) {
         init.insn(Insn::Var(op::ALOAD, 0));
@@ -1751,7 +2002,7 @@ fn build_lambda_class<'a>(
     init.op(op::RETURN);
     let init_end = init.new_label();
     init.mark(init_end);
-    let constructor = method(
+    let mut constructor = method(
         if public { op::ACC_PUBLIC } else { 0 },
         "<init>",
         constructor_descriptor.clone(),
@@ -1760,6 +2011,9 @@ fn build_lambda_class<'a>(
         Vec::new(),
         Vec::new(),
     );
+    if constructor_signature != constructor_descriptor {
+        constructor.signature = Some(constructor_signature);
+    }
     let mut all_methods = vec![constructor];
     all_methods.extend(methods);
     // A lambda without captures is one instance, which the class keeps in `INSTANCE`.
@@ -1822,11 +2076,11 @@ fn build_lambda_class<'a>(
             op::ACC_FINAL | op::ACC_SUPER
         },
         name: name.clone(),
-        signature: public
+        signature: (public || value)
             .then(|| {
                 Ok::<_, String>(format!(
                     "Ljava/lang/Object;{}",
-                    code::generic_type_signature(&lambda_ty, &code.type_names)?
+                    code::supertype_generic(&lambda_ty, &code.type_names, Some(facades))?
                 ))
             })
             .transpose()?,
@@ -1836,7 +2090,10 @@ fn build_lambda_class<'a>(
         source_debug: public.then(|| source.clone()),
         outer: Some((
             code.owner.clone(),
-            Some((code.function_name.clone(), code.function_descriptor.clone())),
+            match invented_name(code, lambda.local_number, &lambda.local_path) {
+                Some((_, enclosing)) if source_class.is_none() => enclosing,
+                _ => Some((code.function_name.clone(), code.function_descriptor.clone())),
+            },
         )),
         copy_order: header.is_some(),
         header_outer: header.map(|(owner, method, descriptor)| (owner, Some((method, descriptor)))),
@@ -1881,11 +2138,12 @@ fn build_lambda_class<'a>(
         } else {
             captured
                 .iter()
-                .map(|(_, field, descriptor)| FieldNode {
+                .zip(&field_signatures)
+                .map(|((_, field, descriptor), signature)| FieldNode {
                     access: op::ACC_FINAL | op::ACC_SYNTHETIC,
                     name: field.clone(),
                     descriptor: descriptor.clone(),
-                    signature: None,
+                    signature: (signature != descriptor).then(|| signature.clone()),
                     constant: None,
                     visible_annotations: Vec::new(),
                     invisible_annotations: Vec::new(),
@@ -1895,11 +2153,17 @@ fn build_lambda_class<'a>(
         methods: all_methods,
     };
     if source_class.is_none() {
-        facades.record_inline_lambda(&code.owner, &code.function_name, ordinal, &name, reified);
+        facades.record_inline_lambda(
+            &code.owner,
+            &code.function_name,
+            ordinal,
+            &name,
+            reified || signature_reifies,
+        );
     }
     facades.add_synthetic(class);
 
-    if reified && source_class.is_none() {
+    if (reified || signature_reifies) && source_class.is_none() {
         code.insn(Insn::Method(
             op::INVOKESTATIC,
             INTRINSICS.to_owned(),
@@ -1918,8 +2182,14 @@ fn build_lambda_class<'a>(
     } else {
         code.insn(Insn::Type(op::NEW, name.clone()));
         code.op(op::DUP);
-        for (id, _, _) in &captured {
-            crate::code::load_local(code, *id)?;
+        for (index, (id, _, _)) in captured.iter().enumerate() {
+            if *id == THIS_CAPTURE {
+                crate::code::load_current_this(code)?;
+            } else if let Some((_, key, ty)) = receivers.iter().find(|(at, _, _)| *at == index) {
+                crate::code::load_receiver(code, *key, ty)?;
+            } else {
+                crate::code::load_local(code, *id)?;
+            }
         }
         code.insn(Insn::Method(
             op::INVOKESPECIAL,
@@ -1946,6 +2216,7 @@ fn lower_lambda_invoke<'a>(
     name: &str,
     copy_source: Option<&str>,
     captured: &[(kt_front::fir::LocalId, String, String)],
+    receivers: &[(u32, String, String)],
     descriptors: &[String],
     parameters: &[Type],
     return_descriptor: &str,
@@ -1980,26 +2251,54 @@ fn lower_lambda_invoke<'a>(
     body.this_local(name, start);
     body.captured_fields = captured
         .iter()
+        .filter(|(id, _, _)| *id != THIS_CAPTURE && *id != RECEIVER_CAPTURE)
         .map(|(id, field, descriptor)| (*id, (field.clone(), descriptor.clone())))
         .collect();
+    // A captured `this` is read from the class's `this$0` field.
+    if let Some((_, field, descriptor)) = captured.iter().find(|(id, _, _)| *id == THIS_CAPTURE) {
+        let outer = descriptor[1..descriptor.len() - 1].to_owned();
+        body.outer_field = Some((outer, field.clone(), descriptor.clone()));
+        body.this_class = Some(name.to_owned());
+        body.this_slot = Some(0);
+    }
+    // A captured extension receiver is read from its field.
+    if !receivers.is_empty() {
+        body.receiver = None;
+        for (key, field, descriptor) in receivers {
+            body.receiver_fields
+                .insert(*key, (field.clone(), descriptor.clone()));
+        }
+        body.this_class = Some(name.to_owned());
+        body.this_slot = Some(0);
+    }
     for (id, descriptor) in lambda.parameters.iter().zip(descriptors) {
-        body.parameter(*id, descriptor, start);
+        // An unused parameter (`_`) has no entry in the table.
+        if body.names.get(id).map(String::as_str) == Some("_") {
+            body.unnamed_parameter(*id, descriptor);
+        } else {
+            body.parameter(*id, descriptor, start);
+        }
     }
     // A non-null reference parameter is checked on entry, as a parameter of a function is.
     for (id, ty) in lambda.parameters.iter().zip(parameters) {
         let Some((slot, descriptor)) = body.slots.get(id).cloned() else {
             continue;
         };
+        // So is a type parameter with a non-null bound (`TARGET : Any`).
         if descriptor.starts_with('L')
-            && matches!(
+            && (matches!(
                 ty,
                 Type::Class {
                     nullable: false,
                     ..
                 }
-            )
+            ) || (matches!(ty, Type::Param { .. }) && !code::is_nullable(ty)))
         {
-            let name = body.names.get(id).cloned().unwrap_or_default();
+            let name = match body.names.get(id).map(String::as_str) {
+                Some("_") => "<unused var>".to_owned(),
+                Some(name) => name.to_owned(),
+                None => String::new(),
+            };
             body.insn(Insn::Var(op::ALOAD, i32::from(slot)));
             body.insn(Insn::Ldc(Constant::String(name)));
             body.insn(Insn::Method(
@@ -2032,9 +2331,16 @@ fn lower_lambda_invoke<'a>(
         Vec::new(),
         Vec::new(),
     );
+    // A parameter's type has its declaration-site wildcards (`List<+TT;>`).
     let mut generic = String::new();
     for ty in generic_parameters {
-        generic.push_str(&code::generic_type_signature(ty, &code.type_names)?);
+        generic.push_str(
+            &if matches!(ty, Type::Class { args, .. } if !args.is_empty()) {
+                code::parameter_generic_descriptor(ty, &code.type_names, facades)?
+            } else {
+                code::generic_type_signature(ty, &code.type_names)?
+            },
+        );
     }
     let generic_method = format!(
         "({generic}){}",

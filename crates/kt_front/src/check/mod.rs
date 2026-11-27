@@ -214,6 +214,11 @@ pub struct Checker<'s, 'a> {
     pub lambda_ordinals: HashMap<String, u32>,
     /// Nesting depth of lambdas currently being checked (`0` = top level of current function).
     pub lambda_depth: u32,
+    /// While numbering local classes, the names kotlinc puts between the enclosing scope and a class's
+    /// number: the locals whose initializer holds it and the numbers of the lambdas around it.
+    pub name_path: Vec<String>,
+    /// While numbering local classes, how many lambda bodies enclose the expression being numbered.
+    pub numbering_in_lambda: u32,
     /// The captures of each local function checked so far, by the checker's key.
     pub local_captures: HashMap<u32, Vec<Capture>>,
     pub context: TypeContext,
@@ -403,6 +408,8 @@ impl<'s, 'a> Checker<'s, 'a> {
             anonymous_count: HashMap::new(),
             lambda_ordinals: HashMap::new(),
             lambda_depth: 0,
+            name_path: Vec::new(),
+            numbering_in_lambda: 0,
             local_captures: HashMap::new(),
             context,
             locals: Vec::new(),
@@ -1385,7 +1392,9 @@ impl<'s, 'a> Checker<'s, 'a> {
     }
 
     /// Next 1-based local-class number in the current enclosing function/property scope (shared
-    /// across anonymous objects, lambdas, and callable references in source order).
+    /// across anonymous objects, lambdas, and callable references in source order), counted per
+    /// enclosing name as kotlinc counts them: the scope, then the locals and lambdas of `name_path`.
+    // Kotlin: compiler/ir/backend.common/src/org/jetbrains/kotlin/backend/common/lower/InventNamesForLocalClasses.kt:appendName
     pub fn next_local_number(&mut self) -> u32 {
         if self.lambda_depth > 0 {
             return 0;
@@ -1393,16 +1402,62 @@ impl<'s, 'a> Checker<'s, 'a> {
         let Some((package, outer, name)) = self.scope_prefix() else {
             return 0;
         };
-        let prefix = format!("{package}/{outer}${name}");
+        let mut prefix = format!("{package}/{outer}${name}");
+        for part in &self.name_path {
+            prefix.push('$');
+            prefix.push_str(part);
+        }
         let count = self.anonymous_count.entry(prefix).or_insert(0);
         *count += 1;
         *count
     }
 
+    /// Reserves the first number of the current scope, as kotlinc does for a delegated property (in
+    /// case a property reference class is needed), so that its delegate's classes start at `$2`.
+    // Kotlin: compiler/ir/backend.common/src/org/jetbrains/kotlin/backend/common/lower/InventNamesForLocalClasses.kt:visitDeclaration
+    fn reserve_local_number(&mut self) {
+        if let Some((package, outer, name)) = self.scope_prefix() {
+            let count = self
+                .anonymous_count
+                .entry(format!("{package}/{outer}${name}"))
+                .or_insert(0);
+            *count = (*count).max(1);
+        }
+    }
+
+    /// Numbers the classes of a property's initializer or delegate (`val X by lazyOf(...)`): the
+    /// property is their scope (a top-level one is in the file facade), and for a delegate its first
+    /// number is reserved.
+    pub fn assign_property_numbers(
+        &mut self,
+        symbol: &PropertySymbol<'a>,
+        value: &mut Expr<'a>,
+        delegated: bool,
+    ) {
+        let saved = self.property_scope.clone();
+        if saved.is_none() && self.enclosing.is_none() {
+            let package = self.session.module.files[self.file].package();
+            let path = &self.session.module.files[self.file].path;
+            let source = std::path::Path::new(path)
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or_default();
+            self.property_scope = Some((
+                ClassId::new(package, facade_simple_name(source)),
+                symbol.name.clone(),
+            ));
+        }
+        if delegated && self.property_scope.is_some() {
+            self.reserve_local_number();
+        }
+        self.assign_numbers_expr(value);
+        self.property_scope = saved;
+    }
+
     /// Next 0-based lambda ordinal in the current enclosing function (assigned defaults-first then
     /// body, matching kotlinc's `JvmInventNamesForLocalClasses`).
     pub fn next_lambda_ordinal(&mut self) -> Option<u32> {
-        if self.lambda_depth > 0 {
+        if self.lambda_depth > 0 || self.numbering_in_lambda > 0 {
             return None;
         }
         let enclosing = self.enclosing.as_ref()?;
@@ -1434,12 +1489,24 @@ impl<'s, 'a> Checker<'s, 'a> {
                     let mut cloned = (**rc).clone();
                     cloned.local_number = local_number;
                     cloned.lambda_ordinal = lambda_ordinal;
+                    cloned.local_path = self.name_path.join("$");
+                    // The classes of the body are named after the lambda's own class name
+                    // (`MainKt$f$1$1`), as kotlinc names them before lambdas become methods.
+                    // Kotlin: compiler/ir/backend.common/src/org/jetbrains/kotlin/backend/common/lower/InventNamesForLocalClasses.kt:visitFunctionExpression
+                    if local_number != 0 {
+                        self.name_path.push(local_number.to_string());
+                        self.numbering_in_lambda += 1;
+                        self.assign_numbers_expr(&mut cloned.body);
+                        self.numbering_in_lambda -= 1;
+                        self.name_path.pop();
+                    }
                     *rc = Rc::new(cloned);
                 }
             }
             Expr::CallableReference {
                 bound,
                 local_number,
+                local_path,
                 ..
             } => {
                 if let Some(b) = bound {
@@ -1447,6 +1514,7 @@ impl<'s, 'a> Checker<'s, 'a> {
                 }
                 if *local_number == 0 {
                     *local_number = self.next_local_number();
+                    *local_path = self.name_path.join("$");
                 }
             }
             Expr::Call {
@@ -1583,7 +1651,28 @@ impl<'s, 'a> Checker<'s, 'a> {
             return;
         }
         match stmt {
-            crate::fir::Statement::Local { value: Some(v), .. } => self.assign_numbers_expr(v),
+            // A local's initializer is named after the local (`MainKt$f$g$1` for `val g = ...`).
+            // Kotlin: compiler/ir/backend.common/src/org/jetbrains/kotlin/backend/common/lower/InventNamesForLocalClasses.kt:visitVariable
+            crate::fir::Statement::Local { id, value: Some(v) } => {
+                let name = self
+                    .locals
+                    .get(*id as usize)
+                    .filter(|local| matches!(local.kind, LocalKind::Val | LocalKind::Var))
+                    .map(|local| local.name.clone())
+                    .filter(|name| {
+                        name.chars()
+                            .next()
+                            .is_some_and(|c| c.is_alphabetic() || c == '_')
+                    });
+                match name {
+                    Some(name) => {
+                        self.name_path.push(name);
+                        self.assign_numbers_expr(v);
+                        self.name_path.pop();
+                    }
+                    None => self.assign_numbers_expr(v),
+                }
+            }
             crate::fir::Statement::Destructuring {
                 value, components, ..
             } => {
@@ -1790,7 +1879,7 @@ impl<'s, 'a> Checker<'s, 'a> {
                 returned: Vec::new(),
             });
             let mut checked = self.expr(value, expected.as_ref())?;
-            self.assign_numbers_expr(&mut checked);
+            self.assign_property_numbers(symbol, &mut checked, false);
             self.targets.pop();
             if !declared {
                 ty = self.approximate_anonymous(checked.ty(), symbol.visibility)?;
@@ -1798,7 +1887,8 @@ impl<'s, 'a> Checker<'s, 'a> {
             self.last_initializer = Some(checked);
         }
         if let Some(delegate) = &declaration.delegate {
-            let checked = self.expr(delegate, None)?;
+            let mut checked = self.expr(delegate, None)?;
+            self.assign_property_numbers(symbol, &mut checked, true);
             let delegate_type = checked.ty();
             let value = self.delegate_value_type(&delegate_type, declaration.line)?;
             if !declared {
