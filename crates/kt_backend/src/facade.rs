@@ -271,6 +271,7 @@ pub fn class<'a>(
         }
     }
     let mut signatures = Vec::new();
+    let mut overloads = Vec::new();
     for function in functions {
         let (method, produced, signature) =
             lower_function(function, facades, None, &Fields::default())
@@ -279,14 +280,22 @@ pub fn class<'a>(
             .symbol
             .declaration
             .map_or(0, |declaration| declaration.line);
+        overloads.extend(overload_methods(function, facades, None, facade, &method)?);
         let mut group = vec![method];
-        group.extend(default_method(function, facades, None)?);
-        members.push((line, group));
         lambdas.extend(produced);
+        // The lambdas of the default values follow the facade's functions, as the body's do.
+        let mut defaults = default_method(function, facades, None)?;
+        if !defaults.is_empty() {
+            group.push(defaults.remove(0));
+            lambdas.extend(defaults);
+        }
+        members.push((line, group));
         signatures.push(signature);
     }
     members.sort_by_key(|(line, _)| *line);
     methods.extend(members.into_iter().flat_map(|(_, group)| group));
+    // The `@JvmOverloads` wrappers are added to the end of the facade's functions.
+    methods.extend(overloads);
     // An annotated typealias has a synthetic method that holds its annotation, as kotlinc writes it.
     for (alias, deprecation) in alias_deprecations {
         methods.push(alias_annotations_method(alias, deprecation));
@@ -967,7 +976,10 @@ pub fn default_method<'a>(
     let parameters_part = &descriptor[..descriptor
         .rfind(')')
         .expect("a descriptor has a closing parenthesis")];
-    let member = instance.filter(|_| !symbol.flags.jvm_static);
+    // A `@JvmStatic` member of an object is static; one of a companion is an instance method of the
+    // companion, so its `$default` takes the companion first (kotlinc, measured on `jvm15g9f`).
+    let member = instance
+        .filter(|class| !(symbol.flags.jvm_static && facades.companion_of(class).is_none()));
     let default_descriptor = match member {
         Some(class) => format!(
             "(L{class};{}I{OBJECT}){return_descriptor}",
@@ -1288,56 +1300,92 @@ pub fn interface_default_method<'a>(
     }))
 }
 
-/// The `@JvmOverloads` methods of a class member with defaults: one for each run of trailing
-/// defaulted parameters that is left out. Each checks its parameters, and calls the `$default`
-/// method with placeholders for the parameters it leaves out.
+/// The `@JvmOverloads` methods of a function with defaults, as kotlinc's
+/// `JvmOverloadsAnnotationLowering` adds them to the end of the class: for `i` from the count of
+/// defaulted parameters down to 0, the overload keeps the parameters without a default and the
+/// first `i` defaulted ones, checks them, and calls the `$default` method with placeholders and the
+/// mask of the others. It copies the annotations of the function (and so its `@JvmStatic`), its
+/// parameter annotations and its generic `Signature`, without line numbers.
+///
+/// `instance` is the class of a member (`None` for a top-level function of the facade `owner`).
+// Kotlin: compiler/ir/backend.jvm/lower/src/org/jetbrains/kotlin/backend/jvm/lower/JvmOverloadsAnnotationLowering.kt:generateWrappers
 pub fn overload_methods<'a>(
     function: &CheckedFunction<'a>,
-    class: &str,
+    facades: &Module<'a>,
+    instance: Option<&str>,
+    owner: &str,
+    original: &MethodNode,
 ) -> Result<Vec<MethodNode>, String> {
     let symbol = &function.symbol;
     if !symbol.flags.jvm_overloads || !function.body.defaults.iter().any(Option::is_some) {
         return Ok(Vec::new());
     }
-    let is_static = symbol.flags.jvm_static;
+    // A `@JvmStatic` member of an object is static; one of a companion is an instance method.
+    let member = instance
+        .filter(|class| !(symbol.flags.jvm_static && facades.companion_of(class).is_none()));
     let descriptor = code::function_descriptor(symbol)?;
     let close = descriptor
         .rfind(')')
         .expect("a descriptor has a closing parenthesis");
     let return_descriptor = descriptor[close + 1..].to_owned();
     let parameters = &descriptor[1..close];
-    let count = symbol.params.len();
-    let trailing = function
+    let defaulted: Vec<usize> = function
         .body
         .defaults
         .iter()
-        .rev()
-        .take_while(|default| default.is_some())
-        .count();
+        .enumerate()
+        .filter_map(|(index, default)| default.as_ref().map(|_| index))
+        .collect();
+    let signature_parts = original
+        .signature
+        .as_deref()
+        .map(split_method_signature)
+        .transpose()?;
+    let receiver_offset = usize::from(symbol.receiver.is_some());
+    let method_name = code::method_name(symbol);
     let mut methods = Vec::new();
-    for omitted in 1..=trailing {
-        let kept = count - omitted;
+    for keep in (0..defaulted.len()).rev() {
+        let omitted = &defaulted[keep..];
+        let kept: Vec<usize> = (0..symbol.params.len())
+            .filter(|index| !omitted.contains(index))
+            .collect();
         let mut code = Code::default();
         let start = code.new_label();
         code.mark(start);
-        if !is_static {
+        if let Some(class) = member {
             code.this_local(class, start);
         }
-        let mut slots = Vec::new();
+        let mut checks = Vec::new();
         let mut kept_descriptor = String::new();
-        for value in &symbol.params[..kept] {
+        let receiver = match &symbol.receiver {
+            Some(ty) => {
+                let receiver_descriptor = code::descriptor(ty)?;
+                let slot = code.anonymous_parameter(
+                    &format!("$this${}", symbol.name),
+                    &receiver_descriptor,
+                    start,
+                );
+                kept_descriptor.push_str(&receiver_descriptor);
+                if nullability(ty) == Some(NOT_NULL) {
+                    checks.push((slot, "<this>".to_owned()));
+                }
+                Some((slot, receiver_descriptor))
+            }
+            None => None,
+        };
+        let mut slots = Vec::new();
+        for &index in &kept {
+            let value = &symbol.params[index];
             let parameter_descriptor = code::parameter_descriptor(value)?;
             let slot = code.anonymous_parameter(&value.name, &parameter_descriptor, start);
             kept_descriptor.push_str(&parameter_descriptor);
-            slots.push((
-                slot,
-                parameter_descriptor,
-                value.name.clone(),
-                value.ty.clone(),
-            ));
+            if nullability(&value.ty) == Some(NOT_NULL) {
+                checks.push((slot, value.name.clone()));
+            }
+            slots.push((index, slot, parameter_descriptor));
         }
-        for (slot, _, name, ty) in &slots {
-            if nullability(ty) == Some(NOT_NULL) {
+        if symbol.visibility != Visibility::Private {
+            for (slot, name) in &checks {
                 code.insn(Insn::Var(op::ALOAD, i32::from(*slot)));
                 code.insn(Insn::Ldc(Constant::String(name.clone())));
                 code.insn(Insn::Method(
@@ -1350,27 +1398,27 @@ pub fn overload_methods<'a>(
             }
         }
         let mut call_descriptor = String::from("(");
-        if !is_static {
+        if let Some(class) = member {
             code.insn(Insn::Var(op::ALOAD, 0));
             call_descriptor.push_str(&format!("L{class};"));
         }
+        if let Some((slot, receiver_descriptor)) = &receiver {
+            code.load(receiver_descriptor, *slot);
+        }
         for (index, value) in symbol.params.iter().enumerate() {
-            if index < kept {
-                let (slot, parameter_descriptor, _, _) = &slots[index];
-                code.load(parameter_descriptor, *slot);
-            } else {
-                code::placeholder(&mut code, &code::parameter_descriptor(value)?)?;
+            match slots.iter().find(|(kept_index, _, _)| *kept_index == index) {
+                Some((_, slot, parameter_descriptor)) => code.load(parameter_descriptor, *slot),
+                None => code::placeholder(&mut code, &code::parameter_descriptor(value)?)?,
             }
         }
-        let mask: u32 = (kept..count).map(|index| 1 << index).sum();
+        let mask: u32 = omitted.iter().map(|index| 1 << index).sum();
         code.push_int(mask as i32);
         code.op(op::ACONST_NULL);
         call_descriptor.push_str(parameters);
         call_descriptor.push_str(&format!("I{OBJECT}){return_descriptor}"));
-        let method_name = code::method_name(symbol);
         code.insn(Insn::Method(
             op::INVOKESTATIC,
-            class.to_owned(),
+            owner.to_owned(),
             format!("{method_name}$default"),
             call_descriptor,
             false,
@@ -1378,27 +1426,94 @@ pub fn overload_methods<'a>(
         code.return_value(&return_descriptor);
         let end = code.new_label();
         code.mark(end);
-        let private = symbol.visibility == Visibility::Private;
-        let access = match (is_static, private) {
-            (true, true) => op::ACC_PRIVATE | op::ACC_STATIC | op::ACC_FINAL,
-            (true, false) => op::ACC_PUBLIC | op::ACC_STATIC | op::ACC_FINAL,
-            (false, true) => op::ACC_PRIVATE | op::ACC_FINAL,
-            (false, false) => op::ACC_PUBLIC | op::ACC_FINAL,
+        let visibility = original.access & (op::ACC_PUBLIC | op::ACC_PRIVATE | op::ACC_PROTECTED);
+        let is_static = member.is_none();
+        let access = visibility | op::ACC_FINAL | if is_static { op::ACC_STATIC } else { 0 };
+        let signature = signature_parts.as_ref().map(|(head, types, tail)| {
+            let mut text = head.clone();
+            if receiver_offset == 1 {
+                text.push_str(&types[0]);
+            }
+            for &index in &kept {
+                text.push_str(&types[index + receiver_offset]);
+            }
+            text.push_str(tail);
+            text
+        });
+        let parameter_annotations = if original.invisible_parameter_annotations.is_empty() {
+            Vec::new()
+        } else {
+            (0..receiver_offset)
+                .chain(kept.iter().map(|index| index + receiver_offset))
+                .map(|index| {
+                    original
+                        .invisible_parameter_annotations
+                        .get(index)
+                        .cloned()
+                        .unwrap_or_default()
+                })
+                .collect()
         };
         methods.push(MethodNode {
             access,
-            name: method_name,
+            name: method_name.clone(),
             descriptor: format!("({kept_descriptor}){return_descriptor}"),
-            signature: None,
-            exceptions: Vec::new(),
-            visible_annotations: Vec::new(),
-            invisible_annotations: Vec::new(),
+            signature,
+            exceptions: original.exceptions.clone(),
+            visible_annotations: original.visible_annotations.clone(),
+            invisible_annotations: original.invisible_annotations.clone(),
             visible_parameter_annotations: Vec::new(),
-            invisible_parameter_annotations: Vec::new(),
+            invisible_parameter_annotations: parameter_annotations,
             code: Some(code.finish(end)),
         });
     }
     Ok(methods)
+}
+
+/// Splits a method `Signature` into its head (type parameters and `(`), its parameter types and its
+/// tail (`)` and the result).
+pub(crate) fn split_method_signature(
+    signature: &str,
+) -> Result<(String, Vec<String>, String), String> {
+    let open = signature
+        .find('(')
+        .ok_or_else(|| format!("{signature}: a method signature is expected"))?;
+    let bytes = signature.as_bytes();
+    let mut types = Vec::new();
+    let mut index = open + 1;
+    while bytes.get(index) != Some(&b')') {
+        let start = index;
+        index = signature_type_end(bytes, index)
+            .ok_or_else(|| format!("{signature}: a malformed signature"))?;
+        types.push(signature[start..index].to_owned());
+    }
+    Ok((
+        signature[..=open].to_owned(),
+        types,
+        signature[index..].to_owned(),
+    ))
+}
+
+/// The end of the signature type that starts at `index`.
+fn signature_type_end(bytes: &[u8], mut index: usize) -> Option<usize> {
+    while *bytes.get(index)? == b'[' {
+        index += 1;
+    }
+    match *bytes.get(index)? {
+        b'L' | b'T' => {
+            let mut depth = 0;
+            loop {
+                match *bytes.get(index)? {
+                    b'<' => depth += 1,
+                    b'>' => depth -= 1,
+                    b';' if depth == 0 => return Some(index + 1),
+                    _ => {}
+                }
+                index += 1;
+            }
+        }
+        _ => Some(index + 1),
+    }
 }
 
 /// The `$default` method of `DefaultImpls`: it passes its arguments on to the interface's
@@ -1548,6 +1663,52 @@ fn generic_signature<'a>(
     Ok(Some(text))
 }
 
+/// A JVM annotation of a function declaration that the backend writes itself.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum JvmAnnotation {
+    Static,
+    Overloads,
+    Name,
+}
+
+/// The JVM annotations of a function in the order of its declaration, as kotlinc copies a
+/// declaration's annotations into the class file and the metadata (`@JvmStatic @JvmName
+/// @JvmOverloads` keeps that order).
+pub(crate) fn jvm_annotation_order(symbol: &FunctionSymbol<'_>) -> Vec<JvmAnnotation> {
+    let flagged = |kind: JvmAnnotation| match kind {
+        JvmAnnotation::Static => symbol.flags.jvm_static,
+        JvmAnnotation::Overloads => symbol.flags.jvm_overloads,
+        JvmAnnotation::Name => symbol.jvm_name.is_some(),
+    };
+    let mut order = Vec::new();
+    if let Some(declaration) = symbol.declaration {
+        for annotation in &declaration.modifiers.annotations {
+            if annotation.target.is_some() {
+                continue;
+            }
+            let kind = match annotation.simple_name() {
+                Some("JvmStatic") => JvmAnnotation::Static,
+                Some("JvmOverloads") => JvmAnnotation::Overloads,
+                Some("JvmName") => JvmAnnotation::Name,
+                _ => continue,
+            };
+            if flagged(kind) && !order.contains(&kind) {
+                order.push(kind);
+            }
+        }
+    }
+    for kind in [
+        JvmAnnotation::Static,
+        JvmAnnotation::Overloads,
+        JvmAnnotation::Name,
+    ] {
+        if flagged(kind) && !order.contains(&kind) {
+            order.push(kind);
+        }
+    }
+    order
+}
+
 /// A type in a `Signature`: a type parameter of the function is `T<name>;`, else its generic form.
 fn generic_type(
     scope: &[(kt_front::types::TypeParamId, String)],
@@ -1558,7 +1719,7 @@ fn generic_type(
     if parameter {
         code::parameter_generic_descriptor(ty, scope, module)
     } else {
-        code::generic_descriptor(ty, scope)
+        code::return_generic_descriptor(ty, scope, module)
     }
 }
 
@@ -1998,27 +2159,39 @@ pub fn lower_function<'a>(
         )
         .is_some();
     let mangled = (jvm_method_name != symbol.name).then_some(jvm_method_name.clone());
+    // The JVM annotations of the declaration (`@JvmStatic`, `@JvmOverloads`, `@JvmName`) are written
+    // in source order, in the class file (the invisible ones) and in the metadata.
     let mut invisible_annotations = Vec::new();
-    if let Some(ref jvm_name) = explicit_jvm_name {
-        invisible_annotations.push(AnnotationNode {
-            descriptor: "Lkotlin/jvm/JvmName;".to_owned(),
-            values: vec![(
-                "name".to_owned(),
-                kt_asm::annotation::AnnotationValue::String(jvm_name.clone()),
-            )],
-        });
+    let mut meta_annotations = Vec::new();
+    for kind in jvm_annotation_order(symbol) {
+        match kind {
+            JvmAnnotation::Static => {
+                if instance.is_some() {
+                    meta_annotations.push(MetaAnnotation::new("kotlin/jvm/JvmStatic"));
+                }
+            }
+            JvmAnnotation::Overloads => {
+                invisible_annotations.push(annotation("Lkotlin/jvm/JvmOverloads;"));
+                meta_annotations.push(MetaAnnotation::new("kotlin/jvm/JvmOverloads"));
+            }
+            JvmAnnotation::Name => {
+                if let Some(ref jvm_name) = explicit_jvm_name {
+                    invisible_annotations.push(AnnotationNode {
+                        descriptor: "Lkotlin/jvm/JvmName;".to_owned(),
+                        values: vec![(
+                            "name".to_owned(),
+                            kt_asm::annotation::AnnotationValue::String(jvm_name.clone()),
+                        )],
+                    });
+                    meta_annotations.push(MetaAnnotation {
+                        class: "kotlin/jvm/JvmName".to_owned(),
+                        arguments: vec![("name".to_owned(), MetaValue::String(jvm_name.clone()))],
+                    });
+                }
+            }
+        }
     }
     invisible_annotations.extend(return_annotations);
-    let mut meta_annotations = Vec::new();
-    if symbol.flags.jvm_static && instance.is_some() {
-        meta_annotations.push(MetaAnnotation::new("kotlin/jvm/JvmStatic"));
-    }
-    if let Some(ref jvm_name) = explicit_jvm_name {
-        meta_annotations.push(MetaAnnotation {
-            class: "kotlin/jvm/JvmName".to_owned(),
-            arguments: vec![("name".to_owned(), MetaValue::String(jvm_name.clone()))],
-        });
-    }
     if let Some(deprecation) = &deprecation {
         meta_annotations.push(deprecation.meta.clone());
     }

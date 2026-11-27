@@ -729,6 +729,8 @@ impl<'s, 'a> Checker<'s, 'a> {
                         None => None,
                     });
                 }
+                // The locals that the defaults declare (a lambda's `it`) are in the table too.
+                super_locals = checker.locals.clone();
             }
             for (supertype, ty) in declaration.supertypes.iter().zip(&class.supertypes) {
                 if let Some(arguments) = &supertype.arguments {
@@ -738,9 +740,7 @@ impl<'s, 'a> Checker<'s, 'a> {
                 }
                 if let Some(delegate) = &supertype.delegate {
                     let expr = checker.expr(delegate, Some(ty))?;
-                    if super_locals.is_empty() {
-                        super_locals = checker.locals.clone();
-                    }
+                    super_locals = checker.locals.clone();
                     delegates.push(CheckedDelegate {
                         interface: ty.clone(),
                         expr,
@@ -1258,6 +1258,7 @@ impl<'s, 'a> Checker<'s, 'a> {
             &self.locals,
             id.clone(),
             &function_bodies,
+            0,
             &member_receivers,
             &self.local_captures,
         );
@@ -1286,11 +1287,16 @@ impl<'s, 'a> Checker<'s, 'a> {
             ordered_bodies.push((2, line, &func.body));
         }
         ordered_bodies.sort_by_key(|(tier, line, _)| (*tier, *line));
+        let direct = ordered_bodies
+            .iter()
+            .filter(|(tier, _, _)| *tier < 2)
+            .count();
         let all_bodies: Vec<&Body<'a>> = ordered_bodies.into_iter().map(|(_, _, b)| b).collect();
         let all_captures = Captures::of_members(
             &self.locals,
             id.clone(),
             &all_bodies,
+            direct,
             &member_receivers,
             &self.local_captures,
         );
@@ -1989,6 +1995,17 @@ impl<'s, 'a> Checker<'s, 'a> {
         if visibility == crate::symbols::Visibility::Private {
             return Ok(ty);
         }
+        // The inferred type of a public or protected declaration is not a platform type: kotlinc
+        // approximates it to its lower bound (`val authority = StringBuilder()...toString()` is a
+        // `String`, checked where it is stored), as it approximates public declarations' types.
+        let ty = if matches!(
+            visibility,
+            crate::symbols::Visibility::Public | crate::symbols::Visibility::Protected
+        ) {
+            approximate_flexible(ty)
+        } else {
+            ty
+        };
         let Some(id) = ty.class_id() else {
             return Ok(ty);
         };
@@ -2196,5 +2213,18 @@ fn capture_key(capture: &Capture) -> (u8, u32) {
         Capture::Local { id, .. } => (0, *id),
         Capture::Receiver { key, .. } => (1, *key),
         Capture::This => (2, 0),
+    }
+}
+
+/// A type without platform types: each flexible type is its lower bound.
+// Derived from kotlinc 2.4.21 output (the approximation's source was not followed here): a public
+// `val` or function whose inferred type is a platform type has a `@NotNull` type and its value is
+// checked; an `internal` or `private` one keeps the platform type (`jvm15g9f`, `Recording`).
+fn approximate_flexible(ty: Type) -> Type {
+    // Only the type itself: its arguments stay platform types (`MutableIterator<String!>`, which the
+    // metadata writes with `kotlin.jvm.PlatformType`).
+    match ty {
+        Type::Flexible(lower, _) => *lower,
+        other => other,
     }
 }

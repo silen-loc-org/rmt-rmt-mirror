@@ -1773,6 +1773,22 @@ pub fn expand<'a>(
                 source_of.insert(slot_of[index], pushed.clone());
                 pushed
             } else {
+                // A platform value (`body.payload.array()`) given for a non-null parameter is
+                // checked before it is stored, as kotlinc does.
+                if (pushed.starts_with('L') || pushed.starts_with('['))
+                    && !code::is_nullable(&types[index])
+                    && let Some(text) = code::platform_text(value)
+                {
+                    code.op(op::DUP);
+                    code.insn(Insn::Ldc(Constant::String(text)));
+                    code.insn(Insn::Method(
+                        op::INVOKESTATIC,
+                        "kotlin/jvm/internal/Intrinsics".to_owned(),
+                        "checkNotNullExpressionValue".to_owned(),
+                        "(Ljava/lang/Object;Ljava/lang/String;)V".to_owned(),
+                        false,
+                    ));
+                }
                 checkcast_parameter(code, value, &pushed, &types[index])?;
                 descriptors[index].clone()
             };

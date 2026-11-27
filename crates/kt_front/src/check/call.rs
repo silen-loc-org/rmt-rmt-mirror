@@ -134,10 +134,14 @@ impl<'s, 'a> Checker<'s, 'a> {
             ast::Expr::Parenthesized(inner) if matches!(inner.as_ref(), ast::Expr::Lambda(_)) => {
                 self.pre_value(inner)?
             }
-            ast::Expr::Integer { .. } => PreValue::Integer(value),
+            // An integer literal takes the type of the parameter it is passed for, unless it has the
+            // `L` suffix, which makes it a `Long` (`f(2L)` does not choose `f(Int)`).
+            ast::Expr::Integer { text, .. } if !text.ends_with('L') => PreValue::Integer(value),
             ast::Expr::Prefix {
                 operator, operand, ..
-            } if operator == "-" && matches!(operand.as_ref(), ast::Expr::Integer { .. }) => {
+            } if operator == "-"
+                && matches!(operand.as_ref(), ast::Expr::Integer { text, .. } if !text.ends_with('L')) =>
+            {
                 PreValue::Integer(value)
             }
             ast::Expr::CallableReference { .. } | ast::Expr::AnonymousFunction(_) => {

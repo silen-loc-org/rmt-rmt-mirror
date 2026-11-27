@@ -1897,7 +1897,14 @@ fn build_lambda_class<'a>(
                         .is_ok_and(|signature| signature.contains(&format!("T{param};"))))
         });
 
-    let stash = facades.begin_body(code.file);
+    // A copy is in the source file of the inline function that holds the lambda, with that file's
+    // lines and source map, as kotlinc regenerates the class it copies (`SourceFile` "BiDiMapping.kt").
+    let body_file = if copy_of.is_some() {
+        code.callee_file
+    } else {
+        code.file
+    };
+    let stash = facades.begin_body(body_file);
     let lowered = lower_lambda_invoke(
         code,
         facades,
@@ -1919,12 +1926,12 @@ fn build_lambda_class<'a>(
     let source_name = source_class.clone().unwrap_or_else(|| name.clone());
     let smap = crate::source_map(
         facades,
-        code.file,
+        body_file,
         &source_name,
-        &facades.file_name(code.file),
-        facades.line_count(code.file),
+        &facades.file_name(body_file),
+        facades.line_count(body_file),
     );
-    facades.end_body(code.file, stash);
+    facades.end_body(body_file, stash);
     let (mut invoke, mut methods, reified, reified_enum) = lowered?;
     // A lambda over value classes has the mangled `invoke` of the underlying values (`invoke-0_IN3yc`),
     // which its bridge unboxes the arguments for and boxes the result of.
@@ -2022,7 +2029,9 @@ fn build_lambda_class<'a>(
         let mut clinit = Code::default();
         let start = clinit.new_label();
         clinit.mark(start);
-        if reified_enum {
+        // A copy that still has reified operations (made in another reified inline function) is
+        // reified where it is used, not in its own initializer.
+        if reified_enum && source_class.is_none() {
             clinit.insn(Insn::Method(
                 op::INVOKESTATIC,
                 INTRINSICS.to_owned(),
@@ -2060,12 +2069,12 @@ fn build_lambda_class<'a>(
         ));
     }
 
-    let source_file = facades.file_name(code.file);
+    let source_file = facades.file_name(body_file);
     let source_name = source_class.clone().unwrap_or_else(|| name.clone());
     let source = smap.unwrap_or_else(|| {
         format!(
             "SMAP\n{source_file}\nKotlin\n*S Kotlin\n*F\n+ 1 {source_file}\n{source_name}\n*L\n1#1,{}:1\n*E\n",
-            facades.line_count(code.file)
+            facades.line_count(body_file)
         )
     });
     let class = ClassNode {
@@ -2092,7 +2101,15 @@ fn build_lambda_class<'a>(
             code.owner.clone(),
             match invented_name(code, lambda.local_number, &lambda.local_path) {
                 Some((_, enclosing)) if source_class.is_none() => enclosing,
-                _ => Some((code.function_name.clone(), code.function_descriptor.clone())),
+                // A copy made in a property's getter or initializer is enclosed by that method
+                // (`getALLOW`, `<clinit>`).
+                _ => Some((
+                    code.initializer_copy
+                        .as_ref()
+                        .filter(|_| source_class.is_some())
+                        .map_or_else(|| code.function_name.clone(), |(_, method)| method.clone()),
+                    code.function_descriptor.clone(),
+                )),
             },
         )),
         copy_order: header.is_some(),
@@ -2109,7 +2126,7 @@ fn build_lambda_class<'a>(
         }],
         visible_annotations: vec![synthetic_metadata(if !public {
             SYNTHETIC_EXTRA_FLAGS
-        } else if source_class.is_some() {
+        } else if source_class.is_some() && !reified {
             INLINED_COPY_EXTRA_FLAGS
         } else {
             ENUM_VALUE_OF_EXTRA_FLAGS
@@ -2163,7 +2180,7 @@ fn build_lambda_class<'a>(
     }
     facades.add_synthetic(class);
 
-    if (reified || signature_reifies) && source_class.is_none() {
+    if (reified || signature_reifies) && (source_class.is_none() || reified) {
         code.insn(Insn::Method(
             op::INVOKESTATIC,
             INTRINSICS.to_owned(),
@@ -2233,9 +2250,14 @@ fn lower_lambda_invoke<'a>(
     String,
 > {
     let mut body = code.lambda_child(name);
+    if copy_source.is_some() {
+        body.file = code.callee_file;
+    }
     // A body names its markers after the method of its class (`ci$lambda$0` for `SB$ci$1`): a copy after the
     // owner's class and method, as the owner's body does.
-    let number = name
+    // A copy is numbered as the class it copies (`StringBiDiMappings$caseInsensitiveEnum$1`).
+    let number = copy_source
+        .unwrap_or(name)
         .rsplit('$')
         .next()
         .and_then(|number| number.parse::<u32>().ok())

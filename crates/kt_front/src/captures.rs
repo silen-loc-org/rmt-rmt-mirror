@@ -1,6 +1,9 @@
 //! The captures of a lambda or an anonymous object: what its body takes from the code around it.
 //! A local of the enclosing code is captured by value, and so is the `this` of the enclosing class.
-//! The captures are in the order they are first used, as kotlinc passes them.
+//! The captures are in the order kotlinc's `ClosureAnnotator` gives them: the values a body uses
+//! itself, in the order they are first used, then the closures it includes (a nested lambda, an
+//! anonymous object, a called local function, a member of an anonymous object), each in turn.
+// Kotlin: compiler/ir/backend.common/src/org/jetbrains/kotlin/backend/common/lower/ClosureAnnotator.kt:ClosureBuilder.buildClosure
 
 use std::collections::{HashMap, HashSet};
 
@@ -17,6 +20,9 @@ pub struct Captures<'l> {
     declared: HashSet<LocalId>,
     declared_receivers: HashSet<u32>,
     uses: Vec<Capture>,
+    /// The closures this one includes, in the order they are met: their values follow the values
+    /// this body uses itself.
+    nested: Vec<Vec<Capture>>,
     /// The captures of the local functions declared before, by the checker's key: a call of one of
     /// them takes these values too.
     callees: &'l HashMap<u32, Vec<Capture>>,
@@ -35,6 +41,7 @@ impl<'l> Captures<'l> {
             declared: HashSet::new(),
             declared_receivers: HashSet::from([lambda.key]),
             uses: Vec::new(),
+            nested: Vec::new(),
             callees,
         };
         captures.declared.extend(lambda.parameters.iter().copied());
@@ -43,23 +50,44 @@ impl<'l> Captures<'l> {
     }
 
     /// The captures of an anonymous object with the class `own`, from the bodies of its members.
+    ///
+    /// The first `direct` bodies (property initializers, `init` blocks, the superclass constructor
+    /// call) are the class's own; each one after them is a member function, whose closure the
+    /// class includes.
     pub fn of_members(
         locals: &'l [Local],
         own: ClassId,
         bodies: &[&Body<'_>],
+        direct: usize,
         receivers: &[u32],
         callees: &'l HashMap<u32, Vec<Capture>>,
     ) -> Vec<Capture> {
         let mut captures = Captures {
             locals,
-            own: Some(own),
+            own: Some(own.clone()),
             declared: HashSet::new(),
             declared_receivers: receivers.iter().copied().collect(),
             uses: Vec::new(),
+            nested: Vec::new(),
             callees,
         };
-        for body in bodies {
-            captures.body(body);
+        for (index, body) in bodies.iter().enumerate() {
+            if index < direct {
+                captures.body(body);
+            } else {
+                let mut member = Captures {
+                    locals,
+                    own: Some(own.clone()),
+                    declared: HashSet::new(),
+                    declared_receivers: receivers.iter().copied().collect(),
+                    uses: Vec::new(),
+                    nested: Vec::new(),
+                    callees,
+                };
+                member.body(body);
+                let member = member.finish();
+                captures.nested.push(member);
+            }
         }
         captures.finish()
     }
@@ -78,13 +106,19 @@ impl<'l> Captures<'l> {
             declared: HashSet::new(),
             declared_receivers: receiver.into_iter().collect(),
             uses: Vec::new(),
+            nested: Vec::new(),
             callees,
         };
         captures.body(body);
         captures.finish()
     }
 
-    fn finish(self) -> Vec<Capture> {
+    fn finish(mut self) -> Vec<Capture> {
+        for group in std::mem::take(&mut self.nested) {
+            for capture in group {
+                self.include(&capture);
+            }
+        }
         let declared = self.declared;
         let declared_receivers = self.declared_receivers;
         self.uses
@@ -107,6 +141,28 @@ impl<'l> Captures<'l> {
                 key,
                 ty: ty.clone(),
             });
+        }
+    }
+
+    /// A value of an included closure.
+    fn include(&mut self, capture: &Capture) {
+        match capture {
+            Capture::Local { id, .. } => self.local(*id),
+            Capture::Receiver { key, ty } => self.receiver(*key, ty),
+            Capture::This => self.this_use(),
+        }
+    }
+
+    /// A closure nested in this one: a lambda, or a local function's body.
+    fn sub(&self) -> Captures<'l> {
+        Captures {
+            locals: self.locals,
+            own: self.own.clone(),
+            declared: HashSet::new(),
+            declared_receivers: HashSet::new(),
+            uses: Vec::new(),
+            nested: Vec::new(),
+            callees: self.callees,
         }
     }
 
@@ -223,7 +279,10 @@ impl<'l> Captures<'l> {
             }
             Statement::Function { id, body, .. } => {
                 self.declare(*id);
-                self.body(body);
+                let mut local = self.sub();
+                local.body(body);
+                let local = local.finish();
+                self.nested.push(local);
             }
         }
     }
@@ -257,20 +316,16 @@ impl<'l> Captures<'l> {
                 args,
                 ..
             } => {
-                if let Owner::Local(key) = &function.owner {
-                    let callees = self.callees;
-                    for capture in callees.get(key).into_iter().flatten() {
-                        match capture {
-                            Capture::Local { id, .. } => self.local(*id),
-                            Capture::Receiver { key, ty } => self.receiver(*key, ty),
-                            Capture::This => self.this_use(),
-                        }
-                    }
-                }
                 self.optional(dispatch.as_deref());
                 self.optional(extension.as_deref());
                 for argument in args {
                     self.argument(argument);
+                }
+                // A call of a local function includes its closure.
+                if let Owner::Local(key) = &function.owner
+                    && let Some(callee) = self.callees.get(key)
+                {
+                    self.nested.push(callee.clone());
                 }
             }
             Expr::New { args, .. } => {
@@ -350,25 +405,23 @@ impl<'l> Captures<'l> {
                 }
             }
             Expr::Lambda(lambda) => {
-                self.declare_all(&lambda.parameters);
-                self.declared_receivers.insert(lambda.key);
-                self.expr(&lambda.body);
+                let mut inner = self.sub();
+                inner.declare_all(&lambda.parameters);
+                inner.declared_receivers.insert(lambda.key);
+                inner.expr(&lambda.body);
+                let inner = inner.finish();
+                self.nested.push(inner);
             }
             Expr::CallableReference { bound, .. } | Expr::ClassLiteral { bound, .. } => {
                 self.optional(bound.as_deref());
             }
             Expr::AnonymousObject { captures, .. } => {
-                for capture in captures {
-                    match capture {
-                        Capture::Local { id, .. } => self.local(*id),
-                        Capture::This => {
-                            if self.own.is_none() {
-                                self.this_use();
-                            }
-                        }
-                        Capture::Receiver { key, ty } => self.receiver(*key, ty),
-                    }
-                }
+                let included = captures
+                    .iter()
+                    .filter(|capture| !matches!(capture, Capture::This) || self.own.is_none())
+                    .cloned()
+                    .collect();
+                self.nested.push(included);
             }
             Expr::IncDec { target, .. } => self.expr(target),
         }

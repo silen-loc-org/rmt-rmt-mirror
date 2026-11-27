@@ -30,6 +30,8 @@ pub enum Synthetic {
     },
     /// The private field `field` of type `descriptor`.
     Field { field: String, descriptor: String },
+    /// A private top-level property's static field on its file facade (`access$getRFC822$p`).
+    StaticField { field: String, descriptor: String },
     /// A private companion property's static field on its outer class (`access$getSeparator$cp`).
     CompanionField { field: String, descriptor: String },
     /// The private constructor with `descriptor`, and the names of its parameters.
@@ -37,6 +39,10 @@ pub enum Synthetic {
         descriptor: String,
         names: Vec<String>,
     },
+    /// The place of a companion's marker constructor (`Companion(DefaultConstructorMarker)`), which
+    /// the companion has already: the outer class's static initializer asks for it when it makes the
+    /// companion, and the accessors asked for later follow it.
+    CompanionMarker,
 }
 
 /// The name of the static accessor of a private method: `access$name`.
@@ -117,6 +123,9 @@ pub fn member(owner: &str, synthetic: &Synthetic, line: u32) -> MethodNode {
     code.mark(start);
     let mut call_param_locals: Vec<(String, String)> = Vec::new();
     let (name, access, descriptor, this_name) = match synthetic {
+        Synthetic::CompanionMarker => {
+            unreachable!("a companion's marker constructor is not made from a request")
+        }
         Synthetic::Call {
             name,
             descriptor,
@@ -205,6 +214,30 @@ pub fn member(owner: &str, synthetic: &Synthetic, line: u32) -> MethodNode {
             return MethodNode {
                 access: STATIC_ACCESS,
                 name: companion_field_accessor(field),
+                descriptor: format!("(){descriptor}"),
+                signature: None,
+                exceptions: Vec::new(),
+                visible_annotations: Vec::new(),
+                invisible_annotations: Vec::new(),
+                visible_parameter_annotations: Vec::new(),
+                invisible_parameter_annotations: Vec::new(),
+                code: Some(code.finish(end)),
+            };
+        }
+        Synthetic::StaticField { field, descriptor } => {
+            code.line(line);
+            code.insn(Insn::Field(
+                op::GETSTATIC,
+                owner.to_owned(),
+                field.clone(),
+                descriptor.clone(),
+            ));
+            code.return_value(descriptor);
+            let end = code.new_label();
+            code.mark(end);
+            return MethodNode {
+                access: STATIC_ACCESS,
+                name: field_accessor(field),
                 descriptor: format!("(){descriptor}"),
                 signature: None,
                 exceptions: Vec::new(),
@@ -327,6 +360,11 @@ pub fn member(owner: &str, synthetic: &Synthetic, line: u32) -> MethodNode {
 
 /// Adds the members that other classes use to `class`, after its own members and before its static
 /// initializer. A marker constructor that the class has comes last, as kotlinc writes it.
+///
+/// The marker constructor of a companion is where the outer class asked for it
+/// (`Synthetic::CompanionMarker`): kotlinc creates the accessors in the order it meets their uses,
+/// and the outer class makes its companion at the start of its static initializer.
+// Kotlin: compiler/ir/backend.jvm/lower/src/org/jetbrains/kotlin/backend/jvm/lower/SyntheticAccessorLowering.kt:lower
 pub fn add_members(class: &mut ClassNode, members: &[Synthetic], line: u32) {
     let owner = class.name.clone();
     let mut at = class
@@ -334,14 +372,28 @@ pub fn add_members(class: &mut ClassNode, members: &[Synthetic], line: u32) {
         .iter()
         .position(|method| method.name == "<clinit>")
         .unwrap_or(class.methods.len());
+    let mut marker = None;
     if at > 0
         && class.methods[at - 1].name == "<init>"
         && class.methods[at - 1].descriptor == format!("({MARKER})V")
     {
         at -= 1;
+        if members.contains(&Synthetic::CompanionMarker) {
+            marker = Some(class.methods.remove(at));
+        }
     }
     for synthetic in members {
+        if *synthetic == Synthetic::CompanionMarker {
+            if let Some(method) = marker.take() {
+                class.methods.insert(at, method);
+                at += 1;
+            }
+            continue;
+        }
         class.methods.insert(at, member(&owner, synthetic, line));
         at += 1;
+    }
+    if let Some(method) = marker {
+        class.methods.insert(at, method);
     }
 }

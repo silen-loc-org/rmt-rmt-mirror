@@ -2261,10 +2261,56 @@ fn expression_inner<'a>(
                     descriptor = format!("L{target};");
                 }
             }
+            // A primitive elvis over a wrapper (`(length ?: 0L).toInt()` with `length: Long?`): the
+            // left value is unboxed where it is not null, and the right primitive is computed where it
+            // is (kotlinc 2.4.21, measured on `jvm15g9f`).
+            if let Ok(wanted) = self::descriptor(&expr.ty())
+                && !wanted.starts_with('L')
+                && wanted != "V"
+                && crate::lambda::boxed(&wanted) == descriptor
+                && self::descriptor(&right.ty()).is_ok_and(|right| right == wanted)
+            {
+                let null = code.new_label();
+                let end = code.new_label();
+                code.op(op::DUP);
+                code.insn(Insn::Jump(op::IFNULL, null));
+                let method = match wanted.as_str() {
+                    "I" => "intValue",
+                    "B" => "byteValue",
+                    "S" => "shortValue",
+                    "Z" => "booleanValue",
+                    "C" => "charValue",
+                    "J" => "longValue",
+                    "D" => "doubleValue",
+                    _ => "floatValue",
+                };
+                code.insn(Insn::Method(
+                    op::INVOKEVIRTUAL,
+                    descriptor[1..descriptor.len() - 1].to_owned(),
+                    method.to_owned(),
+                    format!("(){wanted}"),
+                    false,
+                ));
+                code.insn(Insn::Jump(op::GOTO, end));
+                code.mark(null);
+                code.op(op::POP);
+                expression(code, facades, right)?;
+                code.mark(end);
+                return Ok(wanted);
+            }
+            // The test is on the line where the elvis starts, and the right value on its own line
+            // (`when { ... } ?: EMPTY_STREAM` over several lines).
+            let start = expr_start_line(left);
+            if start != 0 {
+                code.line(start);
+            }
             let end = code.new_label();
             code.op(op::DUP);
             code.insn(Insn::Jump(op::IFNONNULL, end));
             code.op(op::POP);
+            if right.line() != 0 {
+                code.line(right.line());
+            }
             let mut right_descriptor = expression(code, facades, right)?;
             // A primitive that is the wrapper of the left side's type is boxed to it.
             if !right_descriptor.starts_with('L')
@@ -2277,6 +2323,26 @@ fn expression_inner<'a>(
                 && !is_nothing(&right.ty())
             {
                 return Err("the sides of an elvis have different types".to_owned());
+            }
+            // A right value of a subclass (`?: EMPTY_STREAM`, a `ByteArrayInputStream` for an
+            // `InputStream`) is cast to the elvis's class, as kotlinc casts a `when` branch.
+            if right_descriptor.starts_with('L')
+                && right_descriptor != descriptor
+                && descriptor != OBJECT_DESCRIPTOR
+                && !is_nothing(&right.ty())
+                && !matches!(
+                    right.as_ref(),
+                    Expr::Const {
+                        value: kt_front::fir::Constant::Null,
+                        ..
+                    }
+                )
+                && self::descriptor(&expr.ty()).is_ok_and(|elvis| elvis == descriptor)
+            {
+                code.insn(Insn::Type(
+                    op::CHECKCAST,
+                    descriptor[1..descriptor.len() - 1].to_owned(),
+                ));
             }
             code.mark(end);
             Ok(descriptor)
@@ -2329,10 +2395,13 @@ fn expression_inner<'a>(
             ));
             Ok(format!("L{name};"))
         }
-        // A companion used inside its own class is `this`, as kotlinc loads it.
+        // A companion used implicitly inside its own class is `this`, as kotlinc loads it; one named
+        // explicitly (`Companion.a(3)`, `C(5)` for the companion's `invoke`) is read from its field
+        // (measured with kotlinc 2.4.21, probe `jvm15g9f`).
         Expr::Object {
             class,
             companion_of: Some(_),
+            implicit: true,
             ..
         } if code.this_class.as_deref() == Some(class.internal_name().as_str()) => {
             load_this(code, class)
@@ -2364,7 +2433,8 @@ fn expression_inner<'a>(
                 ),
                 Some(outer)
                     if facades.is_interface(&outer.internal_name())
-                        && code.owner.starts_with(&format!("{class_internal}$")) =>
+                        && (code.owner == class_internal
+                            || code.owner.starts_with(&format!("{class_internal}$"))) =>
                 {
                     (class_internal.clone(), "$$INSTANCE".to_owned())
                 }
@@ -3269,6 +3339,18 @@ fn enum_values<'a>(
             .map(|(_, argument)| argument.clone()),
         other => Some(other.clone()),
     };
+    // A type argument that is itself a type parameter of the function being compiled (a copy made in
+    // another reified inline function, `Header.enum<T>()`) stays reified, under its own name.
+    let (class, marker_name) = match class {
+        Some(Type::Param { id, .. }) => (
+            None,
+            code.type_names
+                .iter()
+                .find(|(param, _)| *param == id)
+                .map(|(_, name)| name.clone()),
+        ),
+        other => (other, None),
+    };
     match class {
         Some(class) => {
             let name = class_constant_name(&descriptor(&class)?);
@@ -3285,7 +3367,9 @@ fn enum_values<'a>(
             code.push_int(5);
             code.reified_marker = true;
             code.reified_enum = true;
-            code.insn(Insn::Ldc(Constant::String("T".to_owned())));
+            code.insn(Insn::Ldc(Constant::String(
+                marker_name.unwrap_or_else(|| "T".to_owned()),
+            )));
             code.insn(Insn::Method(
                 op::INVOKESTATIC,
                 "kotlin/jvm/internal/Intrinsics".to_owned(),
@@ -3444,6 +3528,28 @@ fn package_property<'a>(
         ));
         let line = symbol.declaration.map_or(0, |declaration| declaration.line);
         crate::class::delegate_value(code, line, &descriptor);
+    } else if file == code.file
+        && !delegated
+        && !computed
+        && symbol.visibility == kt_front::symbols::Visibility::Private
+        && code.owner != facade
+    {
+        // A private top-level property read from another class of its file goes through the
+        // facade's static accessor (`CookieKt.access$getRFC822$p()`).
+        facades.request_member(
+            &facade,
+            crate::access::Synthetic::StaticField {
+                field: symbol.name.clone(),
+                descriptor: descriptor.clone(),
+            },
+        );
+        code.insn(Insn::Method(
+            op::INVOKESTATIC,
+            facade,
+            crate::access::field_accessor(&symbol.name),
+            format!("(){descriptor}"),
+            false,
+        ));
     } else if file == code.file && !delegated && !computed {
         code.insn(Insn::Field(
             op::GETSTATIC,
@@ -4321,9 +4427,16 @@ fn platform_java_field<'a>(value: &'a Expr<'_>) -> Option<&'a str> {
     match value {
         Expr::GetProperty {
             property: kt_front::fir::PropertyTarget::Property(symbol),
-            dispatch: None,
+            dispatch,
             ..
-        } if symbol.java_field && matches!(symbol.ty, Type::Flexible(..)) => Some(&symbol.name),
+        } if symbol.java_field
+            && matches!(symbol.ty, Type::Flexible(..))
+            && (dispatch.is_none() || symbol.is_static) =>
+        {
+            // A static field imported by its name (`import java.time.Duration.ZERO`) is read through
+            // its class.
+            Some(&symbol.name)
+        }
         _ => None,
     }
 }
@@ -4704,17 +4817,34 @@ fn new_instance<'a>(
         return Ok(underlying);
     }
     let owner = class.internal_name();
-    code.insn(Insn::Type(op::NEW, owner.clone()));
-    code.op(op::DUP);
-    let mask = arguments_with_lines(code, facades, constructor, args, call_line, true, false)?;
     let descriptor = function_descriptor(constructor)?;
     let parameters = &descriptor[..descriptor
         .rfind(')')
         .expect("a descriptor has a closing parenthesis")
         + 1];
-    if constructor.visibility == kt_front::symbols::Visibility::Private
-        && code.this_class.as_deref() != Some(owner.as_str())
-    {
+    let private_access = constructor.visibility == kt_front::symbols::Visibility::Private
+        && code.this_class.as_deref() != Some(owner.as_str());
+    // The accessor of a private constructor is requested before the arguments are lowered, as
+    // kotlinc's `SyntheticAccessorLowering` creates it before it visits the call's arguments
+    // (`MimeTypes(standardTypes.map + overrides)`: the constructor, then `access$getMap$p`).
+    // Kotlin: compiler/ir/backend.jvm/lower/src/org/jetbrains/kotlin/backend/jvm/lower/SyntheticAccessorLowering.kt:visitFunctionAccess
+    if private_access {
+        facades.request_member(
+            &owner,
+            crate::access::Synthetic::Constructor {
+                descriptor: format!("{parameters}V"),
+                names: constructor
+                    .params
+                    .iter()
+                    .map(|param| param.name.clone())
+                    .collect(),
+            },
+        );
+    }
+    code.insn(Insn::Type(op::NEW, owner.clone()));
+    code.op(op::DUP);
+    let mask = arguments_with_lines(code, facades, constructor, args, call_line, true, false)?;
+    if private_access {
         // A private constructor called from another class goes through the constructor that the
         // owner holds for it, which takes the `DefaultConstructorMarker` after the parameters.
         if mask != 0 {
@@ -4724,17 +4854,6 @@ fn new_instance<'a>(
             ));
         }
         let target = format!("{parameters}V");
-        facades.request_member(
-            &owner,
-            crate::access::Synthetic::Constructor {
-                descriptor: target.clone(),
-                names: constructor
-                    .params
-                    .iter()
-                    .map(|param| param.name.clone())
-                    .collect(),
-            },
-        );
         code.op(op::ACONST_NULL);
         code.insn(Insn::Method(
             op::INVOKESPECIAL,
@@ -7954,6 +8073,8 @@ pub fn has_type_arguments(ty: &Type) -> bool {
             })
         }
         Type::Class { args, .. } => !args.is_empty(),
+        // A platform type is written as its lower bound (`MutableIterator<Event>`).
+        Type::Flexible(lower, _) => has_type_arguments(lower),
         _ => false,
     }
 }
@@ -7990,6 +8111,72 @@ pub fn scoped_type_parameter(ty: &Type, scope: &[(TypeParamId, String)]) -> Opti
 /// type arguments are lowered yet. A return type or a supertype has no wildcards.
 pub fn generic_descriptor(ty: &Type, scope: &[(TypeParamId, String)]) -> Result<String, String> {
     generic_text(ty, None, scope, true)
+}
+
+/// The generic form of a field's or a result's type, as kotlinc's `getOptimalModeForReturnType`
+/// maps it: the declaration-site variance of the type arguments is not written (a use-site
+/// projection of an invariant parameter is), except under a contravariant argument, where every
+/// argument has its wildcard unless it cannot be more precise (`Function1<Function1<? super
+/// Request, ? extends R>, Function1<Request, R>>`).
+// Kotlin: core/compiler.common.jvm/src/org/jetbrains/kotlin/load/kotlin/typeSignatureMapping.kt:getOptimalModeForSignaturePart
+pub fn return_generic_descriptor(
+    ty: &Type,
+    scope: &[(TypeParamId, String)],
+    module: &Module<'_>,
+) -> Result<String, String> {
+    if let Some(name) = scoped_type_parameter(ty, scope) {
+        return Ok(format!("T{name};"));
+    }
+    match ty {
+        Type::Flexible(lower, _) => return_generic_descriptor(lower, scope, module),
+        Type::Class { id, args, .. }
+            if !args.is_empty()
+                && !is_reflect_function(id)
+                && id.internal_name() != "kotlin/Array" =>
+        {
+            let name = class_internal_name(ty)?;
+            let declared = module.class_variance(id).parameters;
+            let mut text = format!("L{name}<");
+            for (index, argument) in args.iter().enumerate() {
+                match argument {
+                    TypeArg::Type(use_site, argument) => {
+                        let variance = declared.get(index).copied().unwrap_or(Variance::Invariant);
+                        if variance == Variance::Invariant {
+                            text.push_str(match use_site {
+                                Variance::In => "-",
+                                Variance::Out => "+",
+                                Variance::Invariant => "",
+                            });
+                        }
+                        let effective = if *use_site == Variance::Invariant {
+                            variance
+                        } else {
+                            *use_site
+                        };
+                        let nested = match argument {
+                            Type::Class { id, .. } if id.internal_name() == "kotlin/Unit" => {
+                                UNIT_OBJECT.to_owned()
+                            }
+                            Type::Class { id, .. } if value_class_underlying(id).is_some() => {
+                                format!("L{};", jvm_name(&id.internal_name()))
+                            }
+                            other if effective == Variance::In => crate::lambda::boxed(
+                                &generic_text(other, Some(module), scope, true)?,
+                            ),
+                            other => crate::lambda::boxed(&return_generic_descriptor(
+                                other, scope, module,
+                            )?),
+                        };
+                        text.push_str(&nested);
+                    }
+                    TypeArg::Star => text.push('*'),
+                }
+            }
+            text.push_str(">;");
+            Ok(text)
+        }
+        other => generic_text(other, None, scope, true),
+    }
 }
 
 /// The generic form of a parameter's type: as `generic_descriptor`, with a wildcard for each type
@@ -8041,6 +8228,7 @@ fn generic_text(
         return Ok(format!("T{name};"));
     }
     match ty {
+        Type::Flexible(lower, _) => generic_text(lower, module, scope, skip_final_out),
         // A function type of reflection is `KFunction` of its result, as kotlinc writes it.
         Type::Class { id, args, .. } if is_reflect_function(id) && !args.is_empty() => {
             let result = match args.last() {

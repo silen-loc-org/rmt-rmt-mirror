@@ -45,6 +45,16 @@ pub struct Annotation {
     pub line: u32,
 }
 
+impl Annotation {
+    /// The simple name of the annotation class (`JvmName` for `@kotlin.jvm.JvmName("x")`).
+    pub fn simple_name(&self) -> Option<&str> {
+        match &self.ty {
+            TypeRef::Named { parts, .. } => parts.last().map(|part| part.name.as_str()),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum Declaration {
     Class(Box<ClassDeclaration>),
