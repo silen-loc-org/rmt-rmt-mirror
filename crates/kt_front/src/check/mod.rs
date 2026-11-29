@@ -1159,6 +1159,7 @@ impl<'s, 'a> Checker<'s, 'a> {
             companion: None,
             nested: Vec::new(),
             enum_entries: Vec::new(),
+            enum_entry_bodies: Vec::new(),
             constructors: Vec::new(),
             functions,
             properties,
