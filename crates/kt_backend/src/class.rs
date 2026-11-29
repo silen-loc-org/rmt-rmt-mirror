@@ -253,6 +253,12 @@ pub fn class<'a>(
                 || checked.property_initializers.iter().any(|initialized| {
                     initialized.symbol.name == property.name && initialized.initializer.is_some()
                 }));
+        // A getter with no backing field that overrides a reference-typed getter keeps that type.
+        let descriptor = if has_field {
+            descriptor
+        } else {
+            overridden_getter_descriptor(checked, property, descriptor)?
+        };
         let is_const = code::is_const_property(property);
         let const_value = is_const
             .then(|| facades.const_value(&name, &property.name))
@@ -1675,6 +1681,29 @@ fn setter_method(
     }
 }
 
+/// The descriptor of a getter with no backing field that overrides a getter whose erasure is a reference
+/// (`override val length get() = ...` of a `Long?` property): kotlinc keeps the overridden reference type,
+/// so the getter returns the boxed value and no bridge is needed. Other getters keep `own`.
+fn overridden_getter_descriptor(
+    checked: &CheckedClass<'_>,
+    property: &kt_front::symbols::PropertySymbol<'_>,
+    own: String,
+) -> Result<String, String> {
+    let Some((_, overridden)) = checked
+        .property_overrides
+        .iter()
+        .find(|(own_property, _)| own_property.name == property.name)
+    else {
+        return Ok(own);
+    };
+    let erased = code::descriptor(&overridden.ty)?;
+    if own.len() == 1 && erased.starts_with('L') {
+        Ok(erased)
+    } else {
+        Ok(own)
+    }
+}
+
 fn getter_method<'a>(
     class: &str,
     line: u32,
@@ -1692,7 +1721,15 @@ fn getter_method<'a>(
         // A getter written as `get() = expr` returns the expression.
         Some(expr) => {
             code.line(line);
-            let pushed = code::expression(&mut code, facades, expr)?;
+            let mut pushed = code::expression(&mut code, facades, expr)?;
+            // A primitive value returned from a getter whose descriptor is the boxed type (an override of
+            // a `Long?` getter) is boxed, as kotlinc does.
+            if pushed.len() == 1
+                && descriptor.starts_with('L')
+                && crate::lambda::boxed(&pushed) == descriptor
+            {
+                pushed = crate::lambda::box_value(&mut code, &pushed);
+            }
             if pushed != descriptor && !(pushed.starts_with('L') && descriptor.starts_with('L')) {
                 return Err(format!(
                     "{}: the getter does not have the type of the property",
@@ -1725,10 +1762,12 @@ fn getter_method<'a>(
     }
     let end = code.new_label();
     code.mark(end);
-    let return_annotations = nullability(&property.ty)
-        .map(annotation)
-        .into_iter()
-        .collect();
+    // A non-null value boxed for a reference getter (an override of a `Long?` getter) is `NotNull`.
+    let return_annotation = nullability(&property.ty).or_else(|| {
+        (descriptor.starts_with('L') && !code::is_nullable(&property.ty))
+            .then_some("Lorg/jetbrains/annotations/NotNull;")
+    });
+    let return_annotations = return_annotation.map(annotation).into_iter().collect();
     Ok(MethodNode {
         access: getter_access(property),
         name: getter.to_owned(),
@@ -3960,8 +3999,9 @@ fn companion_class<'a>(
             type_parameter: None,
             // The field's descriptor is written when the value class erases to another type.
             field_descriptor: crate::mangle::is_value(&property.ty).then(|| descriptor.clone()),
+            // A `@JvmField` with a constant initializer (`"empty"`) also has `HAS_CONSTANT`.
             flags: if jvm_field {
-                519
+                519 | if has_const_init { HAS_CONSTANT_BIT } else { 0 }
             } else if private {
                 514 | if has_const_init { HAS_CONSTANT_BIT } else { 0 }
             } else if internal {
