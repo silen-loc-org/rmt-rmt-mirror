@@ -1506,6 +1506,17 @@ impl<'a> Session<'a> {
     fn source_class(&self, id: &ClassId) -> Result<ClassSymbol<'a>, String> {
         let source = &self.module.classes[id];
         let declaration: &'a ClassDeclaration = source.declaration;
+        // An enum entry with a body is a subclass of the enum, which is not lowered yet (step 15r10b).
+        if declaration
+            .body
+            .as_ref()
+            .is_some_and(|body| body.enum_entries.iter().any(|entry| entry.body.is_some()))
+        {
+            return Err(format!(
+                "enum {}: entries with bodies are not lowered yet",
+                id.internal_name()
+            ));
+        }
         let modifiers = &declaration.modifiers;
         let kind = match declaration.kind {
             AstClassKind::Interface => ClassKind::Interface,
