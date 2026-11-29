@@ -1652,7 +1652,10 @@ impl<'a> Session<'a> {
                 return_type: class_type.clone(),
                 visibility: visibility_of_modifiers(&primary.modifiers, Visibility::Public),
                 modality: Modality::Final,
-                flags: FunctionFlags::default(),
+                flags: FunctionFlags {
+                    jvm_overloads: has_annotation(&primary.modifiers, "JvmOverloads"),
+                    ..FunctionFlags::default()
+                },
                 jvm_name: None,
                 jvm_descriptor: None,
                 origin,

@@ -556,6 +556,12 @@ pub fn class<'a>(
         text.push_str(")V");
         constructor.signature = Some(text);
     }
+    // A primary constructor with `@JvmOverloads` has the annotation, as its overloads do.
+    if symbol.constructors[0].flags.jvm_overloads {
+        constructor
+            .invisible_annotations
+            .push(annotation("Lkotlin/jvm/JvmOverloads;"));
+    }
     methods.push(constructor);
     // The lambdas of the constructors' default values (`_init_$lambda$0`) follow the class's
     // functions, after the lambdas of the primary constructor's body.
@@ -663,6 +669,20 @@ pub fn class<'a>(
     let mut invoke_descriptor = None;
     let mut invoke_bridge = None;
     let mut overloads = Vec::new();
+    // The `@JvmOverloads` constructors of the primary constructor come first among the overloads.
+    let primary = &symbol.constructors[0];
+    if primary.flags.jvm_overloads && checked.constructor_defaults.iter().any(Option::is_some) {
+        overloads.extend(constructor_overload_methods(
+            &name,
+            &primary.params.iter().collect::<Vec<_>>(),
+            &checked.constructor_defaults,
+            if primary.visibility == Visibility::Private {
+                op::ACC_PRIVATE
+            } else {
+                op::ACC_PUBLIC
+            },
+        )?);
+    }
     for function in &checked.functions {
         let overrides_invoke = function_arity.is_some_and(|arity| {
             function.symbol.name == "invoke" && function.symbol.params.len() == arity
@@ -6366,4 +6386,106 @@ pub(crate) fn function_bridge_named(
         Vec::new(),
         Vec::new(),
     ))
+}
+
+/// The `@JvmOverloads` constructors of a primary constructor with defaults, as kotlinc's
+/// `JvmOverloadsAnnotationLowering` writes them: for `keep` from the count of defaulted parameters down to 0,
+/// a constructor with the parameters without a default and the first `keep` defaulted ones. It checks the
+/// non-null parameters it keeps, calls the `$default` constructor (the `<init>` with the `DefaultConstructorMarker`)
+/// with placeholders and the mask of the omitted parameters, and has no line numbers.
+// Kotlin: compiler/ir/backend.jvm/lower/src/org/jetbrains/kotlin/backend/jvm/lower/JvmOverloadsAnnotationLowering.kt:generateWrappers
+fn constructor_overload_methods(
+    class: &str,
+    parameters: &[&kt_front::symbols::ValueParam],
+    defaults: &[Option<kt_front::fir::Expr<'_>>],
+    access: i32,
+) -> Result<Vec<MethodNode>, String> {
+    let defaulted: Vec<usize> = defaults
+        .iter()
+        .enumerate()
+        .filter_map(|(index, default)| default.as_ref().map(|_| index))
+        .collect();
+    let mut all_descriptor = String::new();
+    for value in parameters {
+        all_descriptor.push_str(&code::parameter_descriptor(value)?);
+    }
+    let mut methods = Vec::new();
+    for keep in (0..defaulted.len()).rev() {
+        let omitted = &defaulted[keep..];
+        let mut code = Code::default();
+        let start = code.new_label();
+        code.mark(start);
+        code.this_local(class, start);
+        let mut slots = Vec::new();
+        let mut kept_descriptor = String::new();
+        let mut checks = Vec::new();
+        let mut kept_nullability = Vec::new();
+        for (index, value) in parameters.iter().enumerate() {
+            if omitted.contains(&index) {
+                continue;
+            }
+            kept_nullability
+                .push(nullability(&value.ty) != Some("Lorg/jetbrains/annotations/NotNull;"));
+            let descriptor = code::parameter_descriptor(value)?;
+            let slot = code.anonymous_parameter(&value.name, &descriptor, start);
+            kept_descriptor.push_str(&descriptor);
+            if nullability(&value.ty) == Some("Lorg/jetbrains/annotations/NotNull;") {
+                checks.push((slot, value.name.clone()));
+            }
+            slots.push((index, slot, descriptor));
+        }
+        for (slot, name) in &checks {
+            code.insn(Insn::Var(op::ALOAD, i32::from(*slot)));
+            code.insn(Insn::Ldc(Constant::String(name.clone())));
+            code.insn(Insn::Method(
+                op::INVOKESTATIC,
+                "kotlin/jvm/internal/Intrinsics".to_owned(),
+                "checkNotNullParameter".to_owned(),
+                "(Ljava/lang/Object;Ljava/lang/String;)V".to_owned(),
+                false,
+            ));
+        }
+        code.insn(Insn::Var(op::ALOAD, 0));
+        for (index, value) in parameters.iter().enumerate() {
+            match slots.iter().find(|(kept_index, _, _)| *kept_index == index) {
+                Some((_, slot, descriptor)) => code.load(descriptor, *slot),
+                None => code::placeholder(&mut code, &code::parameter_descriptor(value)?)?,
+            }
+        }
+        let mask: u32 = omitted.iter().map(|index| 1 << index).sum();
+        code.push_int(mask as i32);
+        code.op(op::ACONST_NULL);
+        code.insn(Insn::Method(
+            op::INVOKESPECIAL,
+            class.to_owned(),
+            "<init>".to_owned(),
+            format!("({all_descriptor}I{MARKER_DESCRIPTOR})V"),
+            false,
+        ));
+        code.return_value("V");
+        let end = code.new_label();
+        code.mark(end);
+        methods.push(MethodNode {
+            access,
+            name: "<init>".to_owned(),
+            descriptor: format!("({kept_descriptor})V"),
+            signature: None,
+            exceptions: Vec::new(),
+            visible_annotations: Vec::new(),
+            invisible_annotations: vec![annotation("Lkotlin/jvm/JvmOverloads;")],
+            visible_parameter_annotations: Vec::new(),
+            // A kept non-null parameter is `NotNull`, as the constructor's own parameter is.
+            invisible_parameter_annotations: kept_nullability
+                .iter()
+                .map(|nullable| {
+                    (!nullable)
+                        .then(|| annotation("Lorg/jetbrains/annotations/NotNull;"))
+                        .into_iter()
+                        .collect()
+                })
+                .collect(),
+            code: Some(code.finish(end)),
+        });
+    }
+    Ok(methods)
 }
