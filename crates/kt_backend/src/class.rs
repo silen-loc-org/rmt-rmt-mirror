@@ -2522,6 +2522,12 @@ fn enum_class<'a>(
         .collect::<Result<_, _>>()?;
     let enum_constructor_descriptor = format!("(Ljava/lang/String;I{parameter_descriptors})V");
     let entries = &symbol.enum_entries;
+    // An enum with an entry body, or with an abstract member, is abstract: its entries are subclasses.
+    let abstract_enum = !symbol.enum_entry_bodies.is_empty()
+        || checked
+            .functions
+            .iter()
+            .any(|function| function.symbol.modality == Modality::Abstract);
     let companion_info = match (&symbol.companion, companion) {
         (None, _) => None,
         (Some(_), Some(companion))
@@ -2689,6 +2695,7 @@ fn enum_class<'a>(
         checked.entry_line,
         &checked.entry_lines,
         entries,
+        &symbol.enum_entry_bodies,
         &array,
         entries_descriptor,
         companion_info
@@ -2702,6 +2709,12 @@ fn enum_class<'a>(
         },
     )?;
     methods.extend(lambdas);
+    if abstract_enum {
+        methods.push(enum_marker_constructor(
+            &name,
+            &enum_constructor_descriptor,
+        )?);
+    }
     methods.push(initializer);
 
     let visibility = if private {
@@ -2811,7 +2824,11 @@ fn enum_class<'a>(
     Ok(ClassNode {
         version: JAVA_8_MAJOR_VERSION,
         access: if private { 0 } else { op::ACC_PUBLIC }
-            | op::ACC_FINAL
+            | if abstract_enum {
+                op::ACC_ABSTRACT
+            } else {
+                op::ACC_FINAL
+            }
             | op::ACC_SUPER
             | op::ACC_ENUM,
         name: name.clone(),
@@ -3047,6 +3064,7 @@ fn enum_initializer(
     line: u32,
     entry_lines: &[u32],
     entries: &[String],
+    bodies: &[String],
     array: &str,
     entries_descriptor: &str,
     companion: Option<(&str, &str)>,
@@ -3058,8 +3076,14 @@ fn enum_initializer(
     code.mark(start);
     code.line(line);
     for (index, entry) in entries.iter().enumerate() {
+        // An entry with a body is an instance of its own subclass, `Op$PLUS`.
+        let owner = if bodies.contains(entry) {
+            format!("{class}${entry}")
+        } else {
+            class.to_owned()
+        };
         code.line(entry_lines.get(index).copied().unwrap_or(line));
-        code.insn(Insn::Type(op::NEW, class.to_owned()));
+        code.insn(Insn::Type(op::NEW, owner.clone()));
         code.op(op::DUP);
         code.insn(Insn::Ldc(Constant::String(entry.clone())));
         code.push_int(i32::try_from(index).expect("too many entries"));
@@ -3078,7 +3102,7 @@ fn enum_initializer(
                 }
                 code.insn(Insn::Method(
                     op::INVOKESPECIAL,
-                    class.to_owned(),
+                    owner.clone(),
                     "<init>".to_owned(),
                     arguments.constructor.to_owned(),
                     false,
@@ -3086,7 +3110,7 @@ fn enum_initializer(
             }
             _ => code.insn(Insn::Method(
                 op::INVOKESPECIAL,
-                class.to_owned(),
+                owner.clone(),
                 "<init>".to_owned(),
                 ENUM_CONSTRUCTOR_DESCRIPTOR.to_owned(),
                 false,
@@ -6488,4 +6512,128 @@ fn constructor_overload_methods(
         });
     }
     Ok(methods)
+}
+
+/// The synthetic public constructor of an enum with entry bodies, which the entries' subclasses call through the
+/// `DefaultConstructorMarker`: `Op(String, int, DefaultConstructorMarker)` calls the private `(String, int)` constructor.
+// Kotlin: compiler/ir/backend.jvm/lower/src/org/jetbrains/kotlin/backend/jvm/lower/EnumClassLowering.kt
+fn enum_marker_constructor(class: &str, enum_descriptor: &str) -> Result<MethodNode, String> {
+    if enum_descriptor != ENUM_CONSTRUCTOR_DESCRIPTOR {
+        return Err(format!(
+            "enum {class}: entries with bodies of an enum with constructor parameters are not lowered yet"
+        ));
+    }
+    let mut code = Code::default();
+    let start = code.new_label();
+    code.mark(start);
+    code.this_local(class, start);
+    let name_slot = code.anonymous_parameter("$enum$name", "Ljava/lang/String;", start);
+    let ordinal_slot = code.anonymous_parameter("$enum$ordinal", "I", start);
+    code.anonymous_parameter(
+        "$constructor_marker",
+        "Lkotlin/jvm/internal/DefaultConstructorMarker;",
+        start,
+    );
+    code.insn(Insn::Var(op::ALOAD, 0));
+    code.load("Ljava/lang/String;", name_slot);
+    code.load("I", ordinal_slot);
+    code.insn(Insn::Method(
+        op::INVOKESPECIAL,
+        class.to_owned(),
+        "<init>".to_owned(),
+        ENUM_CONSTRUCTOR_DESCRIPTOR.to_owned(),
+        false,
+    ));
+    code.return_value("V");
+    let end = code.new_label();
+    code.mark(end);
+    Ok(MethodNode {
+        access: op::ACC_PUBLIC | op::ACC_SYNTHETIC,
+        name: "<init>".to_owned(),
+        descriptor: "(Ljava/lang/String;ILkotlin/jvm/internal/DefaultConstructorMarker;)V"
+            .to_owned(),
+        signature: None,
+        exceptions: Vec::new(),
+        visible_annotations: Vec::new(),
+        invisible_annotations: Vec::new(),
+        visible_parameter_annotations: Vec::new(),
+        invisible_parameter_annotations: Vec::new(),
+        code: Some(code.finish(end)),
+    })
+}
+
+/// The enum of an entry with a body: the entry's class is a subclass of the enum, named `Enum$Entry`.
+pub fn enum_entry_super(checked: &CheckedClass<'_>, facades: &Module<'_>) -> Option<String> {
+    let [Type::Class { id, .. }] = checked.symbol.supertypes.as_slice() else {
+        return None;
+    };
+    let name = checked.symbol.id.internal_name();
+    let enum_name = id.internal_name();
+    let entry = name.strip_prefix(&format!("{enum_name}$"))?;
+    let identifier = entry
+        .chars()
+        .next()
+        .is_some_and(|c| c.is_alphabetic() || c == '_');
+    (identifier && !entry.contains('$') && facades.is_enum(&enum_name)).then_some(enum_name)
+}
+
+/// The constructor of an enum entry's subclass: package-private `(String, int)`, which calls the enum's
+/// `(String, int, DefaultConstructorMarker)` constructor with `null`, as kotlinc writes it.
+pub fn enum_entry_constructor(class: &mut ClassNode, enum_name: &str, line: u32) {
+    class.methods.retain(|method| method.name != "<init>");
+    // The subclass is a final class of its own, not public.
+    class.access = op::ACC_FINAL | op::ACC_SUPER;
+    let mut code = Code::default();
+    let start = code.new_label();
+    code.mark(start);
+    code.this_local(&class.name, start);
+    let name_slot = code.anonymous_parameter("$enum$name", "Ljava/lang/String;", start);
+    let ordinal_slot = code.anonymous_parameter("$enum$ordinal", "I", start);
+    code.line(line);
+    code.insn(Insn::Var(op::ALOAD, 0));
+    code.load("Ljava/lang/String;", name_slot);
+    code.load("I", ordinal_slot);
+    code.op(op::ACONST_NULL);
+    code.insn(Insn::Method(
+        op::INVOKESPECIAL,
+        enum_name.to_owned(),
+        "<init>".to_owned(),
+        "(Ljava/lang/String;ILkotlin/jvm/internal/DefaultConstructorMarker;)V".to_owned(),
+        false,
+    ));
+    code.return_value("V");
+    let end = code.new_label();
+    code.mark(end);
+    class.methods.insert(
+        0,
+        MethodNode {
+            access: 0,
+            name: "<init>".to_owned(),
+            descriptor: "(Ljava/lang/String;I)V".to_owned(),
+            signature: Some("()V".to_owned()),
+            exceptions: Vec::new(),
+            visible_annotations: Vec::new(),
+            invisible_annotations: Vec::new(),
+            visible_parameter_annotations: Vec::new(),
+            invisible_parameter_annotations: Vec::new(),
+            code: Some(code.finish(end)),
+        },
+    );
+}
+
+/// The enum and the entry name of an enum entry's subclass, read from its supertype and its name (`Op$PLUS`).
+pub fn enum_entry_of_symbol(
+    symbol: &kt_front::symbols::ClassSymbol<'_>,
+) -> Option<(String, String)> {
+    let [Type::Class { id, .. }] = symbol.supertypes.as_slice() else {
+        return None;
+    };
+    let owner = id.internal_name();
+    let name = symbol.id.internal_name();
+    let entry = name.strip_prefix(&format!("{owner}$"))?;
+    let identifier = entry
+        .chars()
+        .next()
+        .is_some_and(|c| c.is_alphabetic() || c == '_');
+    (identifier && !entry.contains('$')).then(|| (owner, entry.to_owned()))
 }

@@ -829,6 +829,20 @@ impl<'a> Module<'a> {
             .filter(|class| !class.name.contains("$inlined$"))
             .map(|class| match class.name.strip_suffix("$WhenMappings") {
                 Some(owner) => crate::enum_when::mapping_entry(owner),
+                // An enum entry's subclass is a nested `static final` class of the enum, named by the entry.
+                None if class
+                    .name
+                    .rsplit_once('$')
+                    .is_some_and(|(owner, entry)| !entry.contains('$') && self.is_enum(owner)) =>
+                {
+                    let (owner, entry) = class.name.rsplit_once('$').unwrap_or_default();
+                    kt_asm::tree::InnerClassNode {
+                        name: class.name.clone(),
+                        outer: Some(owner.to_owned()),
+                        inner: Some(entry.to_owned()),
+                        access: kt_asm::opcodes::ACC_STATIC | kt_asm::opcodes::ACC_FINAL,
+                    }
+                }
                 None => kt_asm::tree::InnerClassNode {
                     name: class.name.clone(),
                     outer: None,
