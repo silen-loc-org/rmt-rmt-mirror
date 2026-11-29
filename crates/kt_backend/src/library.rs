@@ -1636,14 +1636,16 @@ pub fn expand<'a>(
         }
         _ => false,
     };
-    // A pure constant receiver of a 1-arg `@InlineOnly` function (`"...".toRegex()`) loaded once
-    // in the body is pushed in-place at its `aload` instead of being stored in a temporary local.
+    // A pure constant or a (non-inline) call receiver of a 1-arg `@InlineOnly` function (`"...".toRegex()`,
+    // `greet().uppercase()`) loaded once in the body is pushed in-place at its `aload` instead of being stored in a
+    // temporary local.
     let mut const_receiver: Option<&Expr<'a>> = if library.inline_only
         && receiver.is_some()
         && passed.len() == 1
         && !stored.contains(&slot_of[0])
         && loads.get(&slot_of[0]) == Some(&1)
-        && let Passed::Value(expr @ Expr::Const { .. }) = &passed[0]
+        && let Passed::Value(expr @ (Expr::Const { .. } | Expr::Call { .. })) = &passed[0]
+        && !matches!(expr, Expr::Call { function, .. } if function.flags.inline)
     {
         Some(expr)
     } else {
