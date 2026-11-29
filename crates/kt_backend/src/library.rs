@@ -1895,6 +1895,14 @@ pub fn expand<'a>(
     let mut pending: Option<Rc<Lambda<'a>>> = None;
     // A body that returns its receiver (`else this` of `ifEmpty`) has the erasure of the receiver's type
     // parameter as one of its values, which the call's own type replaces with a cast.
+    // A function that returns its receiver's own type parameter (`T.apply(): T`) has the receiver's type
+    // as its value, so kotlinc does not cast it.
+    let returns_own_receiver_type = matches!(
+        (&function.receiver, &function.return_type),
+        (Some(Type::Param { id: receiver, .. }), Type::Param { id: returned, .. }) if receiver == returned
+    );
+    let own_receiver_return =
+        returns_own_receiver_type && returns_receiver(&library.code, slot_of.first().copied());
     let receiver_cast: Option<String> = match expected.as_deref() {
         Some(expected)
             if result == OBJECT
@@ -1903,6 +1911,7 @@ pub fn expand<'a>(
                     .receiver
                     .as_ref()
                     .is_some_and(|ty| matches!(ty, Type::Param { .. }))
+                && !returns_own_receiver_type
                 && !code.in_reference
                 && returns_receiver(&library.code, slot_of.first().copied()) =>
         {
@@ -1925,7 +1934,8 @@ pub fn expand<'a>(
                 && expected.starts_with('L')
                 && expected != OBJECT
                 && !code.in_reference
-                && !lambda_returns_result =>
+                && !lambda_returns_result
+                && !own_receiver_return =>
         {
             Some(expected.to_owned())
         }
@@ -2252,7 +2262,7 @@ pub fn expand<'a>(
         ));
     }
     if !defer_call_line && !unit_expansion {
-        if receiver_cast.is_some() || result_cast.is_some() {
+        if receiver_cast.is_some() || result_cast.is_some() || own_receiver_return {
             code.line_again(call_line);
         } else {
             code.line(call_line);
