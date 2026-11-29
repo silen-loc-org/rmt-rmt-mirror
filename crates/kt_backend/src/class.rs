@@ -5314,8 +5314,13 @@ fn anonymous_class<'a>(
     } else {
         superclass.clone()
     };
+    // An enum entry's subclass is named as a nested class of the enum (`Op.PLUS`), as kotlinc writes it.
+    let metadata_name = match enum_entry_of_symbol(&checked.symbol) {
+        Some((owner, entry)) => format!("{owner}.{entry}"),
+        None => name.clone(),
+    };
     let (d1, d2) = encode_class(
-        &name,
+        &metadata_name,
         LOCAL_CLASS_FLAGS,
         &super_name_metadata,
         &superclass_arguments,
