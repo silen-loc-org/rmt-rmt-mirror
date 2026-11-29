@@ -57,8 +57,11 @@ fn invoke_implementor<'a>(
         }
         _ => format!("kotlin/jvm/functions/Function{}", args.len()),
     };
-    // A property read is cast to the interface it is called through, as kotlinc casts it.
-    if matches!(receiver, Expr::GetProperty { .. })
+    // A property read, or a local initialized by a callable reference (typed `KFunction`), is cast to the
+    // interface it is called through, as kotlinc casts it.
+    let reflect_local = matches!(receiver, Expr::GetLocal { .. })
+        && receiver_descriptor == "Lkotlin/reflect/KFunction;";
+    if (matches!(receiver, Expr::GetProperty { .. }) || reflect_local)
         && receiver_descriptor != format!("L{interface};")
     {
         code.insn(Insn::Type(op::CHECKCAST, interface.clone()));
