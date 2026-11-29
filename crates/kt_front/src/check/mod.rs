@@ -874,7 +874,11 @@ impl<'s, 'a> Checker<'s, 'a> {
             }
             for entry in &body.enum_entries {
                 if let Some(entry_body) = &entry.body {
-                    let entry_id = self.anonymous_class_id();
+                    // An entry's class is named after the enum and the entry, as kotlinc names it (`Op$PLUS`).
+                    let entry_id = ClassId::new(
+                        id.package.clone(),
+                        format!("{}${}", id.relative, entry.name),
+                    );
                     bodies += self
                         .check_anonymous_members(
                             entry_id,
