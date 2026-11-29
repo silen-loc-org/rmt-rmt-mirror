@@ -428,6 +428,16 @@ impl<'a> Code<'a> {
         self.lines.push((label, mapped));
     }
 
+    /// The return of an inline call that is the value of a lambda: kotlinc writes that line at the
+    /// return alone, so the entry the expansion wrote at its end (for the same line) is replaced.
+    pub fn line_at_return(&mut self, line: u32) {
+        let mapped = self.map_line(line);
+        if self.lines.last().is_some_and(|(_, last)| *last == mapped) {
+            self.lines.pop();
+        }
+        self.line_again(line);
+    }
+
     /// Drops the line entry of `line` that is at the end of the code, so the next instruction gets the line
     /// instead (a value that is stored first, as kotlinc does).
     pub fn drop_line_at_end(&mut self, line: u32) {

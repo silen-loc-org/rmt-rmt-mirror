@@ -377,6 +377,11 @@ pub(crate) fn lower_body<'a>(
             }
             checkcast_result(code, &pushed, return_descriptor)?;
             code::closing_line_of(code, value);
+            // The return of an inline call's value is on the call's line again, as kotlinc writes it
+            // (`x.uppercase()`, `x.trim()`).
+            if matches!(value, Expr::Call { function, .. } if function.flags.inline) {
+                code.line_at_return(value.line());
+            }
             code.return_value(return_descriptor);
             Ok(())
         }
@@ -403,6 +408,11 @@ pub(crate) fn lower_body<'a>(
             } else {
                 checkcast_result(code, &pushed, return_descriptor)?;
                 code::closing_line_of(code, expression_body);
+                // The return of an inline call's value is on the call's line again, as kotlinc writes it
+                // (`x.uppercase()`, `x.trim()`).
+                if matches!(expression_body, Expr::Call { function, .. } if function.flags.inline) {
+                    code.line_at_return(expression_body.line());
+                }
                 code.return_value(return_descriptor);
             }
             Ok(())
