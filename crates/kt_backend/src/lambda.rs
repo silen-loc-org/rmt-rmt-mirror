@@ -593,19 +593,20 @@ pub fn lambda<'a>(
         }
         parameter_descriptors.push(descriptor);
     }
-    // A non-null reference parameter is checked on entry, as a parameter of a function is.
+    // A non-null reference parameter is checked on entry, as a parameter of a function is; so is
+    // one of a type parameter whose bound is not nullable (`IN : Any`).
     for (id, ty) in lambda.parameters.iter().zip(declared) {
         let Some((slot, descriptor)) = body.slots.get(id).cloned() else {
             continue;
         };
         if descriptor.starts_with('L')
-            && matches!(
+            && (matches!(
                 ty,
                 Type::Class {
                     nullable: false,
                     ..
                 }
-            )
+            ) || matches!(ty, Type::Param { .. }) && !code::is_nullable(ty))
         {
             let name = match body.names.get(id).map(String::as_str) {
                 Some("_") => "<unused var>".to_owned(),

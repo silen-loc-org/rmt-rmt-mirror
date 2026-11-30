@@ -6,6 +6,8 @@
 //! reduced to what the writer needs. The replay order is the order in which kotlinc visits a class;
 //! the constant pool follows it.
 
+use std::collections::{HashMap, HashSet};
+
 use crate::annotation::AnnotationValue;
 use crate::class::ClassWriter;
 use crate::method::{LocalVariable, MethodWriter};
@@ -345,7 +347,66 @@ impl MethodNode {
 }
 
 impl CodeNode {
+    /// The jump targets that kotlinc's optimizer redirects: a branch to a label that is followed
+    /// (through other labels and `nop`s, but no line number) by a `goto` jumps to that `goto`'s
+    /// target instead, following chains of them.
+    // Kotlin: compiler/backend/src/org/jetbrains/kotlin/codegen/optimization/RedundantGotoMethodTransformer.kt:transform
+    fn redirected_jumps(&self) -> HashMap<usize, usize> {
+        let line_labels: HashSet<usize> = self.lines.iter().map(|(label, _)| *label).collect();
+        let mut current: HashSet<usize> = HashSet::new();
+        let mut replace: HashMap<usize, usize> = HashMap::new();
+        let mut pending: Option<usize> = None;
+        for insn in self.insns.iter().rev() {
+            match insn {
+                Insn::Label(label) => {
+                    // A line number follows its label, so it is seen first going backwards.
+                    if line_labels.contains(label) {
+                        current.clear();
+                        pending = None;
+                    }
+                    current.insert(*label);
+                    if let Some(target) = pending {
+                        replace.insert(*label, target);
+                    }
+                }
+                Insn::Jump(opcode, target) if *opcode == crate::opcodes::GOTO => {
+                    pending = Some(*target);
+                    if !current.contains(target) {
+                        current.clear();
+                    }
+                }
+                Insn::Op(opcode) if *opcode == crate::opcodes::NOP => {}
+                _ => {
+                    current.clear();
+                    pending = None;
+                }
+            }
+        }
+        let mut redirected = HashMap::new();
+        for insn in &self.insns {
+            let Insn::Jump(_, target) = insn else {
+                continue;
+            };
+            let mut last = *target;
+            let mut visited = vec![last];
+            let mut cycle = false;
+            while let Some(next) = replace.get(&last) {
+                if visited.contains(next) {
+                    cycle = true;
+                    break;
+                }
+                visited.push(*next);
+                last = *next;
+            }
+            if !cycle && last != *target {
+                redirected.insert(*target, last);
+            }
+        }
+        redirected
+    }
+
     fn accept(&self, writer: &mut ClassWriter, method: &mut MethodWriter) {
+        let redirected = self.redirected_jumps();
         let labels: Vec<usize> = (0..self.label_count).map(|_| method.new_label()).collect();
         for handler in &self.handlers {
             method.visit_try_catch_block(
@@ -373,6 +434,7 @@ impl CodeNode {
                 Insn::InvokeDynamic(name, descriptor, bootstrap, arguments) => method
                     .visit_invoke_dynamic_insn(symbols, name, descriptor, bootstrap, arguments),
                 Insn::Jump(opcode, label) => {
+                    let label = redirected.get(label).unwrap_or(label);
                     method.visit_jump_insn(symbols, *opcode, labels[*label])
                 }
                 Insn::Ldc(constant) => method.visit_ldc_insn(symbols, constant),

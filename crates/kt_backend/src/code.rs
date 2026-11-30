@@ -757,6 +757,9 @@ impl<'a> Code<'a> {
             outer_field: self.outer_field.clone(),
             receiver_name: self.receiver_name.clone(),
             reified: self.reified.clone(),
+            // The classes made in a lambda's body (a callable reference's class) are in the scope of
+            // the enclosing function's type parameters, which their `Signature`s name.
+            type_names: self.type_names.clone(),
             file: self.file,
             ..Code::default()
         }
@@ -2244,6 +2247,13 @@ fn expression_inner<'a>(
                     *line,
                     Some(right),
                 );
+            }
+            // The elvis is a block whose temporary holds the left value: its declaration marks the
+            // line where the left value starts, before the value is computed.
+            // Kotlin: compiler/ir/backend.jvm/codegen/src/org/jetbrains/kotlin/backend/jvm/codegen/ExpressionCodegen.kt:visitVariable
+            let left_start = expr_start_line(left);
+            if left_start != 0 {
+                code.line(left_start);
             }
             let mut descriptor = expression(code, facades, left)?;
             if !descriptor.starts_with('L') {
@@ -8106,11 +8116,138 @@ pub fn scoped_type_parameter(ty: &Type, scope: &[(TypeParamId, String)]) -> Opti
     }
 }
 
+/// The `TypeMappingMode` a `Signature` maps a type with: which declaration-site wildcards it
+/// writes, and the mode of each type argument.
+// Kotlin: core/compiler.common.jvm/src/org/jetbrains/kotlin/load/kotlin/TypeMappingMode.kt:TypeMappingMode
+// Kotlin: compiler/backend.common.jvm/src/org/jetbrains/kotlin/load/kotlin/TypeMappingModeExtensions.kt:getOptimalModeForSignaturePart
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MappingMode {
+    /// No wildcards at all (a type mapped without the module's declarations).
+    Plain,
+    /// `GENERIC_ARGUMENT`: every declaration-site wildcard is written.
+    Generic,
+    /// `getOptimalModeForValueParameter`: declaration-site wildcards unless the argument cannot be
+    /// more precise; an invariant argument is mapped in the return-type mode.
+    Parameter,
+    /// `getOptimalModeForReturnType`: no declaration-site wildcards, except under a contravariant
+    /// argument.
+    Return,
+    /// The contravariant argument mode of a return type: declaration-site wildcards unless the
+    /// argument cannot be more precise.
+    Contravariant,
+}
+
+impl MappingMode {
+    fn skip_declaration_site_wildcards(self) -> bool {
+        self == MappingMode::Return
+    }
+
+    fn skip_declaration_site_wildcards_if_possible(self) -> bool {
+        matches!(
+            self,
+            MappingMode::Parameter | MappingMode::Return | MappingMode::Contravariant
+        )
+    }
+
+    // Kotlin: core/compiler.common.jvm/src/org/jetbrains/kotlin/load/kotlin/TypeMappingMode.kt:toGenericArgumentMode
+    fn argument_mode(self, effective: Variance) -> MappingMode {
+        match (self, effective) {
+            (MappingMode::Parameter, Variance::Invariant) => MappingMode::Return,
+            (MappingMode::Return, Variance::In) => MappingMode::Contravariant,
+            (mode, _) => mode,
+        }
+    }
+}
+
+/// The variance of a use of a type parameter: the projection, or else the declared variance; a
+/// projection against the declared variance is a star (`out`).
+// Kotlin: core/compiler.common/src/org/jetbrains/kotlin/types/typeUtil.kt:getEffectiveVariance
+fn effective_variance(declared: Variance, projection: Variance) -> Variance {
+    if declared == Variance::Invariant {
+        return projection;
+    }
+    if projection == Variance::Invariant || projection == declared {
+        return declared;
+    }
+    Variance::Out
+}
+
+/// Whether a type is a final class (not an enum class) whose arguments cannot be more precise
+/// either, so that `out` it is the type itself.
+// Kotlin: core/compiler.common/src/org/jetbrains/kotlin/types/TypeSystemCommonBackendContext.kt:canHaveSubtypesIgnoringNullability
+fn can_have_subtypes(ty: &Type, module: &Module<'_>) -> bool {
+    match ty {
+        Type::Flexible(lower, _) => can_have_subtypes(lower, module),
+        Type::Class { id, args, .. } => {
+            let class = module.class_variance(id);
+            let final_class = class.final_class || id.internal_name() == "kotlin/Array";
+            if !final_class {
+                return true;
+            }
+            for (index, argument) in args.iter().enumerate() {
+                let TypeArg::Type(projection, argument) = argument else {
+                    return true;
+                };
+                let declared = class
+                    .parameters
+                    .get(index)
+                    .copied()
+                    .unwrap_or(Variance::Invariant);
+                match effective_variance(declared, *projection) {
+                    Variance::Out if can_have_subtypes(argument, module) => return true,
+                    Variance::In if !is_any_type(argument) => return true,
+                    _ => {}
+                }
+            }
+            false
+        }
+        _ => true,
+    }
+}
+
+// Kotlin: core/compiler.common/src/org/jetbrains/kotlin/types/TypeSystemCommonBackendContext.kt:isMostPreciseContravariantArgument
+fn is_any_type(ty: &Type) -> bool {
+    match ty {
+        Type::Flexible(lower, _) => is_any_type(lower),
+        Type::Class { id, .. } => id.internal_name() == "kotlin/Any",
+        _ => false,
+    }
+}
+
+/// The wildcard of a type argument: `-` (`? super`), `+` (`? extends`) or none.
+// Kotlin: compiler/backend/src/org/jetbrains/kotlin/codegen/state/KotlinTypeMapper.kt:getVarianceForWildcard
+fn wildcard_variance(
+    declared: Variance,
+    projection: Variance,
+    argument: &Type,
+    mode: MappingMode,
+    module: &Module<'_>,
+) -> Variance {
+    if declared == Variance::Invariant {
+        return projection;
+    }
+    if mode.skip_declaration_site_wildcards() {
+        return Variance::Invariant;
+    }
+    if projection == Variance::Invariant || projection == declared {
+        if mode.skip_declaration_site_wildcards_if_possible() {
+            if declared == Variance::Out && !can_have_subtypes(argument, module) {
+                return Variance::Invariant;
+            }
+            if declared == Variance::In && is_any_type(argument) {
+                return Variance::Invariant;
+            }
+        }
+        return declared;
+    }
+    Variance::Out
+}
+
 /// The generic form of a class type, as a `Signature` attribute writes it: its descriptor with the
-/// type arguments in angle brackets, such as `Ljava/util/List<Ljava/lang/String;>;`. Only invariant
-/// type arguments are lowered yet. A return type or a supertype has no wildcards.
+/// type arguments in angle brackets, such as `Ljava/util/List<Ljava/lang/String;>;`, without
+/// wildcards.
 pub fn generic_descriptor(ty: &Type, scope: &[(TypeParamId, String)]) -> Result<String, String> {
-    generic_text(ty, None, scope, true)
+    generic_text(ty, None, scope, MappingMode::Plain)
 }
 
 /// The generic form of a field's or a result's type, as kotlinc's `getOptimalModeForReturnType`
@@ -8118,156 +8255,107 @@ pub fn generic_descriptor(ty: &Type, scope: &[(TypeParamId, String)]) -> Result<
 /// projection of an invariant parameter is), except under a contravariant argument, where every
 /// argument has its wildcard unless it cannot be more precise (`Function1<Function1<? super
 /// Request, ? extends R>, Function1<Request, R>>`).
-// Kotlin: core/compiler.common.jvm/src/org/jetbrains/kotlin/load/kotlin/typeSignatureMapping.kt:getOptimalModeForSignaturePart
+// Kotlin: compiler/backend.common.jvm/src/org/jetbrains/kotlin/load/kotlin/TypeMappingModeExtensions.kt:getOptimalModeForReturnType
 pub fn return_generic_descriptor(
     ty: &Type,
     scope: &[(TypeParamId, String)],
     module: &Module<'_>,
 ) -> Result<String, String> {
-    if let Some(name) = scoped_type_parameter(ty, scope) {
-        return Ok(format!("T{name};"));
-    }
-    match ty {
-        Type::Flexible(lower, _) => return_generic_descriptor(lower, scope, module),
-        Type::Class { id, args, .. }
-            if !args.is_empty()
-                && !is_reflect_function(id)
-                && id.internal_name() != "kotlin/Array" =>
-        {
-            let name = class_internal_name(ty)?;
-            let declared = module.class_variance(id).parameters;
-            let mut text = format!("L{name}<");
-            for (index, argument) in args.iter().enumerate() {
-                match argument {
-                    TypeArg::Type(use_site, argument) => {
-                        let variance = declared.get(index).copied().unwrap_or(Variance::Invariant);
-                        if variance == Variance::Invariant {
-                            text.push_str(match use_site {
-                                Variance::In => "-",
-                                Variance::Out => "+",
-                                Variance::Invariant => "",
-                            });
-                        }
-                        let effective = if *use_site == Variance::Invariant {
-                            variance
-                        } else {
-                            *use_site
-                        };
-                        let nested = match argument {
-                            Type::Class { id, .. } if id.internal_name() == "kotlin/Unit" => {
-                                UNIT_OBJECT.to_owned()
-                            }
-                            Type::Class { id, .. } if value_class_underlying(id).is_some() => {
-                                format!("L{};", jvm_name(&id.internal_name()))
-                            }
-                            other if effective == Variance::In => crate::lambda::boxed(
-                                &generic_text(other, Some(module), scope, true)?,
-                            ),
-                            other => crate::lambda::boxed(&return_generic_descriptor(
-                                other, scope, module,
-                            )?),
-                        };
-                        text.push_str(&nested);
-                    }
-                    TypeArg::Star => text.push('*'),
-                }
-            }
-            text.push_str(">;");
-            Ok(text)
-        }
-        other => generic_text(other, None, scope, true),
-    }
+    generic_text(ty, Some(module), scope, MappingMode::Return)
 }
 
-/// The generic form of a parameter's type: as `generic_descriptor`, with a wildcard for each type
-/// argument whose declared variance the use does not repeat (see `declaration_wildcard`).
+/// The generic form of a parameter's type, as kotlinc's `getOptimalModeForValueParameter` maps
+/// it: a wildcard for each type argument whose declared variance the use does not repeat, unless
+/// the argument cannot be more precise (a final class, `Any` for `in`); an invariant argument's own
+/// arguments are mapped as a return type's.
+// Kotlin: compiler/backend.common.jvm/src/org/jetbrains/kotlin/load/kotlin/TypeMappingModeExtensions.kt:getOptimalModeForValueParameter
 pub fn parameter_generic_descriptor(
     ty: &Type,
     scope: &[(TypeParamId, String)],
     module: &Module<'_>,
 ) -> Result<String, String> {
-    generic_text(ty, Some(module), scope, true)
+    generic_text(ty, Some(module), scope, MappingMode::Parameter)
 }
 
-/// The wildcard of a type argument of a parameter's type: its use-site variance, or else the
-/// declared variance of its class. `-` for an `in` argument (not `Any`), and `+` for an `out` one
-/// (skipping final classes when `skip_final_out` is set, as `TypeMappingMode.DEFAULT` does, and
-/// keeping them in `TypeMappingMode.GENERIC_ARGUMENT` inside supertypes).
-fn argument_wildcard(
-    use_site: Variance,
-    declared: Variance,
-    argument: &Type,
+/// The generic form of a type in `TypeMappingMode.GENERIC_ARGUMENT` (an upper bound of a type
+/// parameter): every declaration-site wildcard is written.
+// Kotlin: compiler/backend/src/org/jetbrains/kotlin/codegen/state/KotlinTypeMapper.kt:writeFormalTypeParameter
+pub fn generic_argument_descriptor(
+    ty: &Type,
+    scope: &[(TypeParamId, String)],
     module: &Module<'_>,
-    skip_final_out: bool,
-) -> &'static str {
-    let is_any = matches!(argument, Type::Class { id, .. } if id.internal_name() == "kotlin/Any");
-    let is_final = skip_final_out
-        && match argument {
-            Type::Class { id, .. } => module.class_variance(id).final_class,
-            _ => false,
-        };
-    let effective = if use_site == Variance::Invariant {
-        declared
-    } else {
-        use_site
-    };
-    match effective {
-        Variance::In if !is_any => "-",
-        Variance::Out if !is_final => "+",
-        _ => "",
-    }
+) -> Result<String, String> {
+    generic_text(ty, Some(module), scope, MappingMode::Generic)
 }
 
+// Kotlin: compiler/ir/backend.jvm/src/org/jetbrains/kotlin/backend/jvm/mapping/IrTypeMapper.kt:writeGenericArguments
+// Kotlin: compiler/backend.common.jvm/src/org/jetbrains/kotlin/types/AbstractTypeMapper.kt:mapArrayType
 fn generic_text(
     ty: &Type,
     module: Option<&Module<'_>>,
     scope: &[(TypeParamId, String)],
-    skip_final_out: bool,
+    mode: MappingMode,
 ) -> Result<String, String> {
     if let Some(name) = scoped_type_parameter(ty, scope) {
         return Ok(format!("T{name};"));
     }
     match ty {
-        Type::Flexible(lower, _) => generic_text(lower, module, scope, skip_final_out),
-        // A function type of reflection is `KFunction` of its result, as kotlinc writes it.
-        Type::Class { id, args, .. } if is_reflect_function(id) && !args.is_empty() => {
-            let result = match args.last() {
-                Some(TypeArg::Type(_, result)) => {
-                    generic_argument(result, module, scope, skip_final_out)?
-                }
-                _ => "*".to_owned(),
-            };
-            Ok(format!("Lkotlin/reflect/KFunction<{result}>;"))
-        }
+        Type::Flexible(lower, _) => generic_text(lower, module, scope, mode),
         Type::Class { id, args, .. } if id.internal_name() == "kotlin/Array" => {
             match args.first() {
                 Some(TypeArg::Type(Variance::In, _)) => Ok(format!("[{OBJECT_DESCRIPTOR}")),
-                Some(TypeArg::Type(_, element)) => Ok(format!(
+                Some(TypeArg::Type(variance, element)) => Ok(format!(
                     "[{}",
-                    generic_argument(element, module, scope, skip_final_out)?
+                    generic_argument(element, module, scope, mode.argument_mode(*variance))?
                 )),
                 _ => Ok(format!("[{OBJECT_DESCRIPTOR}")),
             }
         }
         Type::Class { id, args, .. } if !args.is_empty() => {
-            let name = class_internal_name(ty)?;
+            // A function type of reflection is `KFunction` of its result, as kotlinc writes it.
+            let reflect = is_reflect_function(id);
+            let name = if reflect {
+                "kotlin/reflect/KFunction".to_owned()
+            } else {
+                class_internal_name(ty)?
+            };
             let declared = module.map(|module| module.class_variance(id).parameters);
             let mut text = format!("L{name}<");
             for (index, argument) in args.iter().enumerate() {
+                if reflect && index + 1 != args.len() {
+                    continue;
+                }
+                let variance = match &declared {
+                    _ if reflect => Variance::Out,
+                    Some(declared) => declared.get(index).copied().unwrap_or(Variance::Invariant),
+                    None => Variance::Invariant,
+                };
                 match argument {
-                    TypeArg::Type(use_site, argument) => {
-                        if let (Some(module), Some(declared)) = (module, &declared) {
-                            let variance =
-                                declared.get(index).copied().unwrap_or(Variance::Invariant);
-                            text.push_str(argument_wildcard(
-                                *use_site,
-                                variance,
-                                argument,
-                                module,
-                                skip_final_out,
-                            ));
+                    // `In<Nothing>` is `In<*>`.
+                    TypeArg::Type(_, argument)
+                        if module.is_some() && variance == Variance::In && is_nothing(argument) =>
+                    {
+                        text.push('*')
+                    }
+                    TypeArg::Type(projection, argument) => {
+                        if let Some(module) = module.filter(|_| mode != MappingMode::Plain) {
+                            text.push_str(
+                                match wildcard_variance(
+                                    variance,
+                                    *projection,
+                                    argument,
+                                    mode,
+                                    module,
+                                ) {
+                                    Variance::In => "-",
+                                    Variance::Out => "+",
+                                    Variance::Invariant => "",
+                                },
+                            );
                         }
-                        text.push_str(&generic_argument(argument, module, scope, skip_final_out)?)
+                        let argument_mode =
+                            mode.argument_mode(effective_variance(variance, *projection));
+                        text.push_str(&generic_argument(argument, module, scope, argument_mode)?)
                     }
                     TypeArg::Star => text.push('*'),
                 }
@@ -8285,7 +8373,7 @@ fn generic_argument(
     ty: &Type,
     module: Option<&Module<'_>>,
     scope: &[(TypeParamId, String)],
-    skip_final_out: bool,
+    mode: MappingMode,
 ) -> Result<String, String> {
     match ty {
         Type::Class { id, .. } if id.internal_name() == "kotlin/Unit" => Ok(UNIT_OBJECT.to_owned()),
@@ -8294,7 +8382,7 @@ fn generic_argument(
             Ok(format!("L{};", jvm_name(&id.internal_name())))
         }
         other => {
-            let descriptor = generic_text(other, module, scope, skip_final_out)?;
+            let descriptor = generic_text(other, module, scope, mode)?;
             Ok(crate::lambda::boxed(&descriptor))
         }
     }
@@ -8305,12 +8393,13 @@ pub fn generic_type_signature(
     ty: &Type,
     scope: &[(TypeParamId, String)],
 ) -> Result<String, String> {
-    generic_text(ty, None, scope, true)
+    generic_text(ty, None, scope, MappingMode::Plain)
 }
 
-/// A supertype in a `Signature` attribute: its generic form with invariant type arguments at top
-/// level (and declaration-site wildcards on nested type arguments when `module` is given), which
-/// are boxed, and no contravariance at top level.
+/// A supertype in a `Signature` attribute: its generic form in `TypeMappingMode.SUPER_TYPE`, with
+/// invariant type arguments at top level (and declaration-site wildcards on nested type arguments,
+/// `GENERIC_ARGUMENT`, when `module` is given), which are boxed.
+// Kotlin: core/compiler.common.jvm/src/org/jetbrains/kotlin/load/kotlin/TypeMappingMode.kt:SUPER_TYPE
 pub fn supertype_generic(
     ty: &Type,
     scope: &[(TypeParamId, String)],
@@ -8318,11 +8407,16 @@ pub fn supertype_generic(
 ) -> Result<String, String> {
     match ty {
         Type::Class { id, args, .. } if !args.is_empty() => {
+            let mode = if module.is_some() {
+                MappingMode::Generic
+            } else {
+                MappingMode::Plain
+            };
             let mut text = format!("L{}<", jvm_name(&id.internal_name()));
             for argument in args {
                 match argument {
                     TypeArg::Type(Variance::Invariant, argument) => {
-                        text.push_str(&generic_argument(argument, module, scope, false)?)
+                        text.push_str(&generic_argument(argument, module, scope, mode)?)
                     }
                     other => return Err(format!("type argument {other:?} is not lowered yet")),
                 }
@@ -8645,6 +8739,13 @@ fn safe_access<'a>(
     fallback: Option<&Expr<'a>>,
     access: impl FnOnce(Expr<'a>) -> Expr<'a>,
 ) -> Result<String, String> {
+    // The safe access is a block whose temporary holds the receiver: its declaration marks the
+    // line where the receiver starts, before the receiver is computed.
+    // Kotlin: compiler/ir/backend.jvm/codegen/src/org/jetbrains/kotlin/backend/jvm/codegen/ExpressionCodegen.kt:visitVariable
+    let receiver_start = expr_start_line(receiver);
+    if receiver_start != 0 {
+        code.line(receiver_start);
+    }
     let mut receiver_descriptor = expression(code, facades, receiver)?;
     code.op(op::DUP);
     let null = code.new_label();

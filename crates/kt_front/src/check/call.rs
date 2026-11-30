@@ -1320,7 +1320,24 @@ impl<'s, 'a> Checker<'s, 'a> {
                         }
                     }
                     PreValue::Generic(_, provisional) => {
-                        self.class_fits(&provisional.ty(), &inference.apply(&target))?
+                        let target = inference.apply(&target);
+                        match &target {
+                            // A type parameter in scope (not a variable of the call) takes no
+                            // value of another class: `defaulted(name, Lens(..) { default })` is
+                            // not `defaulted(name, default: OUT)`. A provisional `Any` stands
+                            // for a result that is a variable of the nested call.
+                            Type::Param { id, .. } if inference.is_variable(&target).is_none() => {
+                                let have = provisional.ty();
+                                match &have {
+                                    Type::Param { id: have_id, .. } => have_id == id,
+                                    Type::Class { id: class, .. } => {
+                                        class.internal_name() == "kotlin/Any" || is_nothing(&have)
+                                    }
+                                    _ => true,
+                                }
+                            }
+                            _ => self.class_fits(&provisional.ty(), &target)?,
+                        }
                     }
                     PreValue::Integer(_) => integer_fits(&inference.apply(&target)),
                     PreValue::Lambda(lambda, _) => {
@@ -1592,6 +1609,43 @@ impl<'s, 'a> Checker<'s, 'a> {
             ..
         } = chosen;
         let _ = receiver;
+        // A function without a declared return type has the type of its body, which FIR resolves
+        // before the call is completed, so the expected type bounds its variables before the
+        // arguments are checked (`BiDiMapping({ it }, { it })` for a `BiDiMapping<String, T>`).
+        // Kotlin: compiler/fir/resolve/src/org/jetbrains/kotlin/fir/resolve/transformers/body/resolve/FirImplicitBodyResolve.kt:ReturnTypeCalculatorWithJump
+        let inferred_return = if candidate.constructor_class.is_none()
+            && candidate.sam.is_none()
+            && matches!(candidate.function.return_type, Type::Error)
+        {
+            let inferred = self.function_return_type(&candidate.function)?;
+            let map: HashMap<TypeParamId, TypeArg> = candidate
+                .function
+                .type_params
+                .iter()
+                .copied()
+                .zip(
+                    type_args
+                        .iter()
+                        .cloned()
+                        .map(|t| TypeArg::Type(Variance::Invariant, t)),
+                )
+                .collect();
+            let inferred = substitute(&substitute(&inferred, &candidate.substitution), &map);
+            if let Some(expected) = expected
+                && !matches!(expected, Type::Error)
+                && !expected.is_class(&kotlin("Unit"))
+                && inference.mentions_unfixed(&inferred)
+            {
+                inference.add_subtype(&inferred, expected)?;
+            }
+            Some(inferred)
+        } else {
+            None
+        };
+        let return_type = match &inferred_return {
+            Some(inferred) => inferred.clone(),
+            None => return_type,
+        };
         // Integer literals and deferred arguments first, then lambdas, after fixing the variables
         // their parameter types mention.
         let mut checked: Vec<Option<Expr<'a>>> = vec![None; args.len()];
@@ -1622,9 +1676,45 @@ impl<'s, 'a> Checker<'s, 'a> {
                         // inner call's variables their bounds (FIR infers both calls in one
                         // constraint system).
                         let generic = matches!(args[index].value, PreValue::Generic(..));
+                        // FIR infers a nested call in the outer call's constraint system: a
+                        // variable of the outer call that nothing bounds yet is inferred from the
+                        // nested call (`csv(d, BiDiMapping({ it }, { it }))` makes `T` a
+                        // `String` from the lambdas). The nested call is checked first with those
+                        // variables open; only when that leaves its own variables unconstrained
+                        // are the outer variables taken as plain types.
+                        // Kotlin: compiler/fir/resolve/src/org/jetbrains/kotlin/fir/resolve/inference/FirCallCompleter.kt:completeCall
+                        let open = generic && inference.mentions_unfixed(&target);
+                        let mut checked_value = None;
+                        if open {
+                            let before = self.errors.len();
+                            // The context-free check marked the call unconstrained.
+                            let key = match &args[index].value {
+                                PreValue::Generic(_, first) => call_key(first),
+                                _ => None,
+                            };
+                            let was_marked = key.is_some_and(|key| self.unconstrained.remove(&key));
+                            let saved = std::mem::replace(&mut self.lambda_mismatch, false);
+                            let loose = inference.without_open(&target);
+                            let attempt = self.expr(value_ast(&args[index].value), Some(&loose))?;
+                            let mismatch = std::mem::replace(&mut self.lambda_mismatch, saved);
+                            if self.errors.len() == before
+                                && !self.is_unconstrained(&attempt)
+                                && !mismatch
+                            {
+                                checked_value = Some(attempt);
+                            } else {
+                                self.errors.truncate(before);
+                                if was_marked && let Some(key) = key {
+                                    self.unconstrained.insert(key);
+                                }
+                            }
+                        }
                         let expected = (generic || !inference.mentions_unfixed(&target))
                             .then_some(target.clone());
-                        let value = self.expr(value, expected.as_ref())?;
+                        let value = match checked_value {
+                            Some(checked_value) => checked_value,
+                            None => self.expr(value, expected.as_ref())?,
+                        };
                         inference.add_subtype(&value.ty(), &target)?;
                         checked[index] = Some(value);
                     }
@@ -1670,6 +1760,23 @@ impl<'s, 'a> Checker<'s, 'a> {
                     match &args[index].value {
                         PreValue::Lambda(..) if pass == 1 => pending.push((index, target)),
                         PreValue::Deferred(value) if pass == 0 => {
+                            // The variables of the input types of a callable reference are fixed
+                            // first when they have bounds (`xs.let(::PriorityList)`: `T` of `let`
+                            // is the receiver's type), as FIR fixes a postponed argument's inputs.
+                            // Kotlin: compiler/resolution.common/src/org/jetbrains/kotlin/resolve/calls/inference/components/PostponedArgumentInputTypesResolver.kt:fixNextReadyVariableForParameterTypeIfNeeded
+                            let applied = inference.apply(&target);
+                            if let Some((receiver, inputs, _)) = function_type_parts(&applied) {
+                                let mut variables = Vec::new();
+                                if let Some(receiver) = &receiver {
+                                    inference.variables_in(receiver, &mut variables);
+                                }
+                                for input in &inputs {
+                                    inference.variables_in(input, &mut variables);
+                                }
+                                for variable in variables {
+                                    inference.fix_if_constrained(variable)?;
+                                }
+                            }
                             let target = inference.apply(&target);
                             let expected =
                                 (!inference.mentions_unfixed(&target)).then_some(target.clone());
@@ -1698,6 +1805,33 @@ impl<'s, 'a> Checker<'s, 'a> {
         // A lambda whose body throws has the type `Nothing`, but its result is the variable it was checked
         // against: it gets the variable's solved type once the call is fixed.
         let mut diverging: Vec<(usize, Type)> = Vec::new();
+        // The parameter types written in a lambda bound the expected ones as soon as the candidate
+        // is resolved, before any lambda is analyzed: FIR adds the lambda's function type (written
+        // parameter types, a fresh result) as a subtype of the parameter's type when it
+        // preprocesses the argument (`BiDiLens(meta, { t -> ... }, { v: T?, t: Request -> t })`
+        // makes `IN` a `Request` for the first lambda).
+        // Kotlin: compiler/fir/resolve/src/org/jetbrains/kotlin/fir/resolve/calls/stages/ArgumentCheckingProcessor.kt:createResolvedLambdaAtom
+        for (index, target) in &pending {
+            let PreValue::Lambda(lambda, _) = &args[*index].value else {
+                continue;
+            };
+            let target = inference.apply(target);
+            let function_type = match function_type_parts(&target) {
+                Some(_) => Some(target.clone()),
+                None => self.sam_function_type(&target)?,
+            };
+            if let Some((_, inputs, _)) = function_type.as_ref().and_then(function_type_parts) {
+                for (parameter, input) in lambda.parameters.iter().zip(&inputs) {
+                    if let ast::LambdaParameter::Name {
+                        ty: Some(written), ..
+                    } = parameter
+                    {
+                        let written = self.written_type(written);
+                        inference.add_subtype(input, &written)?;
+                    }
+                }
+            }
+        }
         // Lambdas whose input types are known go first; a lambda waits while its inputs depend on
         // another lambda's result (FIR postpones such arguments until their inputs are ready).
         while !pending.is_empty() {
@@ -1761,7 +1895,20 @@ impl<'s, 'a> Checker<'s, 'a> {
             }
             let target = inference.apply(&function_type.unwrap_or(target));
             let label = label.clone().or_else(|| Some(name.to_owned()));
-            let lambda_expr = self.lambda(lambda, Some(&target), label)?;
+            self.lambda_result_bound =
+                function_type_parts(&target).and_then(|(_, _, result)| match &result {
+                    Type::Param {
+                        id,
+                        nullable: false,
+                        ..
+                    } if inference.is_variable(&result).is_some() => {
+                        inference.proper_upper_bound(*id)
+                    }
+                    _ => None,
+                });
+            let lambda_expr = self.lambda(lambda, Some(&target), label);
+            self.lambda_result_bound = None;
+            let lambda_expr = lambda_expr?;
             // A lambda whose body is `Nothing` returns `Nothing`, which its type does not say until the result
             // is fixed: the result variable gets `Nothing` as a lower bound, as kotlinc has it.
             // A lambda with a parameter whose type is not written (`{ throw Exception(it) }`) waits for
@@ -1799,27 +1946,6 @@ impl<'s, 'a> Checker<'s, 'a> {
             }
             checked[index] = Some(lambda_expr);
         }
-        let return_type = if candidate.constructor_class.is_none()
-            && candidate.sam.is_none()
-            && matches!(candidate.function.return_type, Type::Error)
-        {
-            let inferred = self.function_return_type(&candidate.function)?;
-            let map: HashMap<TypeParamId, TypeArg> = candidate
-                .function
-                .type_params
-                .iter()
-                .copied()
-                .zip(
-                    type_args
-                        .iter()
-                        .cloned()
-                        .map(|t| TypeArg::Type(Variance::Invariant, t)),
-                )
-                .collect();
-            substitute(&substitute(&inferred, &candidate.substitution), &map)
-        } else {
-            return_type
-        };
         if let Some(expected) = expected
             && !matches!(expected, Type::Error)
             && !expected.is_class(&kotlin("Unit"))
@@ -2241,5 +2367,13 @@ pub fn make_safe(call: Expr<'_>) -> Expr<'_> {
             end_line,
         },
         other => other,
+    }
+}
+
+/// The expression of an argument that is checked against its parameter's type.
+fn value_ast<'a>(value: &PreValue<'a>) -> &'a ast::Expr {
+    match value {
+        PreValue::Integer(value) | PreValue::Generic(value, _) | PreValue::Deferred(value) => value,
+        PreValue::Lambda(..) | PreValue::Checked(_) => unreachable!("not a re-checked argument"),
     }
 }

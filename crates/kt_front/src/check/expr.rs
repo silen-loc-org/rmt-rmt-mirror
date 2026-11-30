@@ -332,7 +332,16 @@ impl<'s, 'a> Checker<'s, 'a> {
                 supertypes,
                 body,
                 line,
-            } => self.object_expression(supertypes, body.as_ref(), *line)?,
+            } => {
+                // An anonymous object in a property initializer reads the properties, not the
+                // constructor parameters of the same names, as a lambda there does (derived from
+                // kotlinc output: `open val multi = object : ... { ... location ... }` captures only
+                // `this$0`).
+                let hidden = self.hide_constructor_parameters();
+                let object = self.object_expression(supertypes, body.as_ref(), *line);
+                self.restore_scopes(hidden);
+                object?
+            }
             ast::Expr::If {
                 condition,
                 then,
@@ -2789,7 +2798,8 @@ impl<'s, 'a> Checker<'s, 'a> {
         label: Option<String>,
     ) -> Result<Expr<'a>, String> {
         let hidden = self.hide_constructor_parameters();
-        let result = self.lambda_body(lambda, expected, label);
+        let bound = self.lambda_result_bound.take();
+        let result = self.lambda_body(lambda, expected, label, bound);
         self.restore_scopes(hidden);
         result
     }
@@ -2821,6 +2831,7 @@ impl<'s, 'a> Checker<'s, 'a> {
         lambda: &'a ast::Lambda,
         expected: Option<&Type>,
         label: Option<String>,
+        result_bound: Option<Type>,
     ) -> Result<Expr<'a>, String> {
         let expected = match expected {
             Some(Type::Flexible(lower, _)) => Some(lower.as_ref().clone()),
@@ -2941,9 +2952,17 @@ impl<'s, 'a> Checker<'s, 'a> {
         let unit_result = expected_result
             .as_ref()
             .is_some_and(|r| r.is_class(&kotlin("Unit")));
-        let expected_body = expected_result.clone().filter(|r| {
-            !unit_result && !matches!(r, Type::Param { .. }) && !matches!(r, Type::Error)
-        });
+        // A result that is a variable of the call is not an expected type of the body, but the
+        // variable's upper bound is: FIR checks the body's result in the call's constraint system,
+        // so a generic call there is bounded by it (`{ t -> store[t][name] }` for a result `F`
+        // with `F <: T?` makes `get<X>` return a `T?`). The lambda's result stays the body's type.
+        // Kotlin: compiler/fir/resolve/src/org/jetbrains/kotlin/fir/resolve/inference/PostponedArgumentsAnalyzer.kt:analyzeLambda
+        let expected_body = expected_result
+            .clone()
+            .filter(|r| {
+                !unit_result && !matches!(r, Type::Param { .. }) && !matches!(r, Type::Error)
+            })
+            .or_else(|| result_bound.filter(|_| !unit_result));
         self.targets.push(ReturnTarget {
             key,
             label: label.clone(),
@@ -3417,14 +3436,30 @@ impl<'s, 'a> Checker<'s, 'a> {
                     .cloned();
                 if let Some(constructor) = constructor {
                     let used = wanted.unwrap_or(constructor.params.len());
+                    // The class's type parameters are those of the expected function type, where
+                    // it has them (`xs.let(::PriorityList)` with `xs: List<Weighted<T>>` is a
+                    // `PriorityList<T>`), as for a generic function below.
+                    let mut substitution = HashMap::new();
+                    if let Some((_, expected_params, expected_return)) = &expected_parts {
+                        bind_type_parameters(&class_type, expected_return, &mut substitution);
+                        for (parameter, expected) in constructor.params.iter().zip(expected_params)
+                        {
+                            bind_type_parameters(&parameter.ty, expected, &mut substitution);
+                        }
+                    }
                     let mut args: Vec<TypeArg> = constructor
                         .params
                         .iter()
                         .take(used)
-                        .map(|p| TypeArg::Type(Variance::Invariant, p.ty.clone()))
+                        .map(|p| {
+                            TypeArg::Type(Variance::Invariant, substitute(&p.ty, &substitution))
+                        })
                         .collect();
                     let arity = args.len();
-                    args.push(TypeArg::Type(Variance::Invariant, class_type));
+                    args.push(TypeArg::Type(
+                        Variance::Invariant,
+                        substitute(&class_type, &substitution),
+                    ));
                     let ty = Type::class(
                         ClassId::new("kotlin.reflect", format!("KFunction{arity}")),
                         args,

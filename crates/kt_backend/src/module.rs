@@ -182,6 +182,7 @@ fn metadata_variance(variance: kt_metadata::model::MVariance) -> Variance {
 
 /// The class-file flag of a final class.
 const ACC_FINAL: i32 = 0x0010;
+const ACC_ENUM: i32 = 0x4000;
 
 /// The primitive classes of the standard library, which are final.
 const PRIMITIVES: [&str; 9] = [
@@ -365,8 +366,10 @@ impl<'a> Module<'a> {
                     .iter()
                     .map(|(_, variance)| *variance)
                     .collect();
-                let final_class = class.symbol.kind == ClassKind::Class
-                    && class.symbol.modality == Modality::Final;
+                // Kotlin: compiler/ir/ir.tree/src/org/jetbrains/kotlin/ir/types/IrTypeSystemContext.kt:isFinalClassOrEnumEntryOrAnnotationClassConstructor
+                let final_class =
+                    !matches!(class.symbol.kind, ClassKind::Interface | ClassKind::Enum)
+                        && class.symbol.modality == Modality::Final;
                 (
                     class.symbol.id.internal_name(),
                     ClassVariance {
@@ -685,7 +688,10 @@ impl<'a> Module<'a> {
         let jvm = crate::code::jvm_name(&id.internal_name());
         let file = self.classpath.class_file(&jvm).ok().flatten();
         let final_class = match &file {
-            Some(bytes) => kt_asm::reader::read_class(bytes).access & ACC_FINAL != 0,
+            Some(bytes) => {
+                let access = kt_asm::reader::read_class(bytes).access;
+                access & ACC_FINAL != 0 && access & ACC_ENUM == 0
+            }
             None => false,
         } || (id.package == "kotlin"
             && PRIMITIVES.contains(&id.relative.as_str()));

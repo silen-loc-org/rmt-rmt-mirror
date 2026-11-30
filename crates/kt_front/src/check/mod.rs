@@ -234,6 +234,9 @@ pub struct Checker<'s, 'a> {
     pub lambda_keys: Vec<u32>,
     /// Set when a lambda's result did not fit the parameter type of the call being completed.
     pub lambda_mismatch: bool,
+    /// The upper bound of the result variable of the lambda being checked, which its body is
+    /// checked against (see `Checker::lambda`).
+    pub lambda_result_bound: Option<Type>,
     /// Calls whose type variables were fixed without constraints: (callee address, line).
     pub unconstrained: std::collections::HashSet<(usize, u32)>,
     /// How deep inference of implicit types has nested, to stop cycles.
@@ -422,6 +425,7 @@ impl<'s, 'a> Checker<'s, 'a> {
             errors: Vec::new(),
             lambda_keys: Vec::new(),
             lambda_mismatch: false,
+            lambda_result_bound: None,
             unconstrained: std::collections::HashSet::new(),
             depth: 0,
         }

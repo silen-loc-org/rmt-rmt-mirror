@@ -5050,7 +5050,7 @@ fn anonymous_class<'a>(
             },
             name: property.name.clone(),
             descriptor: descriptor.clone(),
-            signature: generic_property_signature(&property.ty, &[], facades)?,
+            signature: generic_property_signature(&property.ty, &enclosing_scope, facades)?,
             constant: None::<Constant>,
             visible_annotations: Vec::new(),
             invisible_annotations: Vec::new(),
@@ -5064,8 +5064,8 @@ fn anonymous_class<'a>(
             has_field: true,
             field_name: None,
             getter_flags: 0,
-            arguments: code::type_argument_refs(&[], &[], &property.ty)?,
-            type_parameter: None,
+            arguments: code::type_argument_refs(&enclosing_scope, &[], &property.ty)?,
+            type_parameter: code::type_parameter_reference(&enclosing_scope, &[], &property.ty),
             field_descriptor: None,
             flags: if private {
                 514
@@ -5129,7 +5129,7 @@ fn anonymous_class<'a>(
         let line = property.declaration.map_or(initialized.line, |d| d.line);
         let mut method = getter_method(&name, line, property, &getter, &descriptor, None, facades)?;
         method.invisible_annotations.clear();
-        method.signature = generic_property_signature(&property.ty, &[], facades)?
+        method.signature = generic_property_signature(&property.ty, &enclosing_scope, facades)?
             .map(|signature| format!("(){signature}"));
         methods.push(method);
     }

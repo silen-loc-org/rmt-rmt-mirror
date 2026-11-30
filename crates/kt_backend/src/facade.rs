@@ -1795,7 +1795,7 @@ pub(crate) fn type_parameter_signature(
             let colon = if interface { "::" } else { ":" };
             Ok(format!(
                 "{name}{colon}{}",
-                code::parameter_generic_descriptor(bound, scope, module)?
+                code::generic_argument_descriptor(bound, scope, module)?
             ))
         }
         _ => Err(format!("{name}: several upper bounds are not lowered yet")),
@@ -2133,10 +2133,12 @@ pub fn lower_function<'a>(
         .map(annotation)
         .into_iter()
         .collect();
+    // Kotlin: compiler/ir/backend.jvm/codegen/src/org/jetbrains/kotlin/backend/jvm/codegen/FunctionCodegen.kt:calculateMethodFlags
+    // (`ACC_VARARGS` only when the last parameter is the `vararg`)
     let varargs = if symbol
         .params
-        .iter()
-        .any(|value| value.vararg_element.is_some())
+        .last()
+        .is_some_and(|value| value.vararg_element.is_some())
     {
         op::ACC_VARARGS
     } else {

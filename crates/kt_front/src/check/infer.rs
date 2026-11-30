@@ -240,6 +240,10 @@ impl<'s, 'a> Inference<'s, 'a> {
     fn add_equal(&mut self, left: &Type, right: &Type) -> Result<bool, String> {
         let left = self.apply(left);
         let right = self.apply(right);
+        // `Error` accepts any type and bounds nothing, as in `add_subtype`.
+        if matches!(left, Type::Error) || matches!(right, Type::Error) {
+            return Ok(true);
+        }
         if let Some(variable) = self.is_variable(&right) {
             let entry = self.variables.get_mut(&variable).expect("a variable");
             if !entry.equal.contains(&left) {
@@ -274,6 +278,31 @@ impl<'s, 'a> Inference<'s, 'a> {
         } else {
             substitute(ty, &map)
         }
+    }
+
+    /// The type with each variable that is neither fixed nor bounded replaced by `Error`, which
+    /// accepts any type: the part of an expected type that a nested call has to infer itself.
+    pub fn without_open(&self, ty: &Type) -> Type {
+        let map: HashMap<TypeParamId, TypeArg> = self
+            .variables
+            .keys()
+            .filter(|id| !self.has_bounds(**id))
+            .map(|id| (*id, TypeArg::Type(Variance::Invariant, Type::Error)))
+            .collect();
+        substitute(&self.apply(ty), &map)
+    }
+
+    /// The upper bound of a variable that has no other bound yet, when it names no open variable.
+    pub fn proper_upper_bound(&self, variable: TypeParamId) -> Option<Type> {
+        let state = self.variables.get(&variable)?;
+        if state.fixed.is_some() || !state.equal.is_empty() || !state.lower.is_empty() {
+            return None;
+        }
+        state
+            .upper
+            .iter()
+            .map(|ty| self.apply(ty))
+            .find(|ty| !self.mentions_unfixed(ty) && !matches!(ty, Type::Error))
     }
 
     /// Fixes a variable from its bounds.
