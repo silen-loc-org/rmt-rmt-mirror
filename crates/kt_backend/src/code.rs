@@ -948,10 +948,7 @@ impl<'a> Code<'a> {
             .filter_map(|(_, insn)| match insn {
                 Insn::Var(opcode, slot) => Some(
                     *slot as u16
-                        + if matches!(
-                            *opcode,
-                            op::LLOAD | op::DLOAD | op::LSTORE | op::DSTORE
-                        ) {
+                        + if matches!(*opcode, op::LLOAD | op::DLOAD | op::LSTORE | op::DSTORE) {
                             2
                         } else {
                             1

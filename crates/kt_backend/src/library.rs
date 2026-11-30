@@ -1642,7 +1642,8 @@ pub fn expand<'a>(
             && !stored.contains(&slot_of[index])
             && let Some((local_slot, local_descriptor)) = code.slots.get(id).cloned()
         {
-            let reference = |descriptor: &str| descriptor.starts_with('L') || descriptor.starts_with('[');
+            let reference =
+                |descriptor: &str| descriptor.starts_with('L') || descriptor.starts_with('[');
             let no_boxing = if reference(&local_descriptor) {
                 reference(&descriptors[index]) && !crate::code::is_value_class_type(&types[index])
             } else {
@@ -1747,9 +1748,7 @@ pub fn expand<'a>(
     let skipped_slots = u32::from(const_receiver.is_some()) + u32::from(swap_second);
     let block = local_count(&library.code)
         .max(next_parameter)
-        .saturating_sub(
-            lambda_slots.len() as u32 + skipped_slots + remapped.values().sum::<u32>(),
-        );
+        .saturating_sub(lambda_slots.len() as u32 + skipped_slots + remapped.values().sum::<u32>());
     // An `@InlineOnly` body whose receiver is an inline call starts one slot after the first free
     // one (derived from kotlinc output: `xs.map { .. }.let { y -> .. }` stores `y` in slot 2 after
     // `xs` in slot 0).
