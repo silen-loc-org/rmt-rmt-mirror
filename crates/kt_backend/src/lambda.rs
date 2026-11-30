@@ -425,7 +425,11 @@ pub(crate) fn checkcast_result(
     // from kotlinc output: `{ m.f(it) }` for a `(T) -> CharSequence` has only `checkcast
     // CharSequence` after `invoke`).
     let insns = code.insns();
-    if let [.., Insn::Method(_, _, _, descriptor, _), Insn::Type(op::CHECKCAST, class)] = insns
+    if let [
+        ..,
+        Insn::Method(_, _, _, descriptor, _),
+        Insn::Type(op::CHECKCAST, class),
+    ] = insns
         && descriptor.ends_with(")Ljava/lang/Object;")
         && pushed == format!("L{class};")
     {
