@@ -249,6 +249,12 @@ pub struct Code<'a> {
     /// The loads and stores of the values under a top-level inline lambda, by their place in the code and
     /// their offset from the first spill slot, which the method sets once all its markers are known.
     pub spill_sites: Vec<(usize, u16)>,
+    /// The width of the values that the enclosing inline calls have spilled to the spill slots, which
+    /// the spills of a nested call come after.
+    pub(crate) spill_depth: u16,
+    /// Set when the last line entry is the line an inline call's expansion ends on: a `checkcast` of
+    /// its value that follows is still on the expansion's last line, before the entry.
+    pub(crate) line_after_expansion: bool,
     /// The descriptors of the values that an enclosing operation has pushed and not yet consumed, bottom
     /// first: an inline lambda call under them spills them while its body runs, as kotlinc does.
     pub(crate) operands: Vec<String>,
@@ -449,6 +455,28 @@ impl<'a> Code<'a> {
         }
     }
 
+    /// The instructions written so far.
+    pub(crate) fn insns(&self) -> &[Insn] {
+        &self.insns
+    }
+
+    /// Removes the last instruction.
+    pub(crate) fn pop_insn(&mut self) -> Option<Insn> {
+        self.insns.pop()
+    }
+
+    /// Whether the last line entry is at the end of the code: no instruction follows its label.
+    pub fn line_is_at_end(&self) -> bool {
+        let Some(&(label, _)) = self.lines.last() else {
+            return false;
+        };
+        self.insns
+            .iter()
+            .rev()
+            .take_while(|insn| matches!(insn, Insn::Label(_)))
+            .any(|insn| matches!(insn, Insn::Label(found) if *found == label))
+    }
+
     /// Removes the line entry of `line` that is at the end of the code, and reports whether it did.
     pub fn take_line_at_end(&mut self, line: u32) -> bool {
         let before = self.lines.len();
@@ -492,10 +520,25 @@ impl<'a> Code<'a> {
 
     pub fn op(&mut self, opcode: i32) {
         self.trailing_inline_only_nop = None;
+        self.line_after_expansion = false;
         self.insns.push(Insn::Op(opcode));
     }
 
     pub fn insn(&mut self, insn: Insn) {
+        // kotlinc writes the line after an inline call when the next expression or the call
+        // instruction marks it, after the value's coercion (derived from kotlinc output:
+        // `xs.map { .. } + ys.map { .. }` has the line at `ys`'s load, after `checkcast`).
+        if std::mem::take(&mut self.line_after_expansion)
+            && matches!(insn, Insn::Type(op::CHECKCAST, _))
+            && self.line_is_at_end()
+            && let Some((_, line)) = self.lines.pop()
+        {
+            self.insns.push(insn);
+            let label = self.here();
+            self.lines.push((label, line));
+            self.line_after_expansion = true;
+            return;
+        }
         if let Some(nop_idx) = self.trailing_inline_only_nop.take()
             && matches!(insn, Insn::Jump(op::GOTO, _))
             && matches!(self.insns.get(nop_idx), Some(Insn::Op(op::NOP)))
@@ -891,10 +934,43 @@ impl<'a> Code<'a> {
             node.end = end;
             locals.push(node);
         }
-        // The spilled values of the top-level inline lambdas take the slots after the highest marker of
-        // the method, as kotlinc numbers them.
+        // The spilled values of the top-level inline calls take the slots after the highest marker of
+        // the method, and after every other local, as kotlinc's `FixStackMethodTransformer` numbers
+        // them from the method's `maxLocals`.
+        // Kotlin: compiler/backend/src/org/jetbrains/kotlin/codegen/optimization/fixStack/FixStackMethodTransformer.kt:transform
         let mut insns = self.insns;
-        let spill_base = self.marker_max + 1;
+        let spill_indices: std::collections::HashSet<usize> =
+            self.spill_sites.iter().map(|(index, _)| *index).collect();
+        let max_locals = insns
+            .iter()
+            .enumerate()
+            .filter(|(index, _)| !spill_indices.contains(index))
+            .filter_map(|(_, insn)| match insn {
+                Insn::Var(opcode, slot) => Some(
+                    *slot as u16
+                        + if matches!(
+                            *opcode,
+                            op::LLOAD | op::DLOAD | op::LSTORE | op::DSTORE
+                        ) {
+                            2
+                        } else {
+                            1
+                        },
+                ),
+                Insn::Iinc(slot, _) => Some(*slot as u16 + 1),
+                _ => None,
+            })
+            .chain(locals.iter().map(|local| {
+                local.index as u16
+                    + if matches!(local.descriptor.as_str(), "J" | "D") {
+                        2
+                    } else {
+                        1
+                    }
+            }))
+            .max()
+            .unwrap_or(0);
+        let spill_base = (self.marker_max + 1).max(max_locals);
         for (index, offset) in &self.spill_sites {
             if let Insn::Var(_, slot) = &mut insns[*index] {
                 *slot = i32::from(spill_base + offset);
@@ -5798,6 +5874,16 @@ pub fn closing_line_of<'a>(code: &mut Code<'a>, value: &Expr<'a>) {
         } else {
             code.line(*end_line);
         }
+    } else if let Expr::Call { function, args, .. } = inner
+        && function.flags.inline
+        && function.flags.body_class.is_some()
+        && let Some(Argument::Value(Expr::CallableReference { line, .. })) = args.last()
+        && code.has_insn_since_last_line()
+    {
+        // A callable reference inlined as a lambda ends on its own line, which the return is on
+        // again (derived from kotlinc output: `= xs.let(::P)` ends with `nop` and `areturn` on the
+        // reference's line).
+        code.line_forced(*line);
     }
     // A return of an inline call with a lambda's value is on the call's line again, as kotlinc writes it
     // (an expansion without such a lambda writes it already).

@@ -420,6 +420,17 @@ pub(crate) fn checkcast_result(
     if !(pushed.starts_with('L') && wanted.starts_with('L')) {
         return Err("a lambda body does not have the type of its function type".to_owned());
     }
+    // The erased value of a generic call is cast to the lambda's result once, not to the call's own
+    // type first: kotlinc coerces the `Object` the call returns to the type it is needed as (derived
+    // from kotlinc output: `{ m.f(it) }` for a `(T) -> CharSequence` has only `checkcast
+    // CharSequence` after `invoke`).
+    let insns = code.insns();
+    if let [.., Insn::Method(_, _, _, descriptor, _), Insn::Type(op::CHECKCAST, class)] = insns
+        && descriptor.ends_with(")Ljava/lang/Object;")
+        && pushed == format!("L{class};")
+    {
+        code.pop_insn();
+    }
     if wanted != OBJECT {
         code.insn(Insn::Type(
             op::CHECKCAST,

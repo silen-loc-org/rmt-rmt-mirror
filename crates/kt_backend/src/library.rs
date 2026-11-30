@@ -1623,6 +1623,37 @@ pub fn expand<'a>(
             }
         }
     }
+    // An inline (function-typed) parameter, or a parameter of an `@InlineOnly` function other than its
+    // receiver, whose argument is a local of the caller reads that local: kotlinc passes the local
+    // itself, with no copy and no entry in the table (`b.map(nextFn)` reads `nextFn`).
+    // Kotlin: compiler/ir/backend.jvm/codegen/src/org/jetbrains/kotlin/backend/jvm/codegen/IrInlineCodegen.kt:genValueAndPut
+    // The parameters that read a local of the caller take no slot of the body.
+    let mut remapped: HashMap<u32, u32> = HashMap::new();
+    let first_value = usize::from(receiver.is_some());
+    for (index, parameter) in passed.iter().enumerate().skip(first_value) {
+        let Some(declared) = function.params.get(index - first_value) else {
+            continue;
+        };
+        let inline_parameter = lambda::is_function_type(&declared.ty) && !declared.noinline;
+        if let Passed::Value(Expr::GetLocal { id, .. }) = parameter
+            && (inline_parameter || library.inline_only)
+            && !has_defaults
+            && !aliases.contains_key(&slot_of[index])
+            && !stored.contains(&slot_of[index])
+            && let Some((local_slot, local_descriptor)) = code.slots.get(id).cloned()
+        {
+            let reference = |descriptor: &str| descriptor.starts_with('L') || descriptor.starts_with('[');
+            let no_boxing = if reference(&local_descriptor) {
+                reference(&descriptors[index]) && !crate::code::is_value_class_type(&types[index])
+            } else {
+                local_descriptor == descriptors[index]
+            };
+            if no_boxing {
+                aliases.insert(slot_of[index], local_slot);
+                remapped.insert(slot_of[index], Kind::width(&descriptors[index]));
+            }
+        }
+    }
     // A receiver is evaluated before the body's locals are reserved, as kotlinc does: a receiver that is
     // itself an inline call takes the slots from the caller's first free one, and the body's locals come
     // after its value is on the stack.
@@ -1695,7 +1726,12 @@ pub fn expand<'a>(
         let pushed = expression(code, facades, value);
         code.defer_call_line = false;
         pushed_receiver = Some(pushed?);
-        if deferred_call_line && loads.get(&slot_of[0]).copied().unwrap_or(0) <= 1 {
+        // A receiver that is an inline call is stored first: the call's line is on the `nop` that
+        // starts the body (below).
+        if deferred_call_line
+            && !receiver_is_inline_call
+            && loads.get(&slot_of[0]).copied().unwrap_or(0) <= 1
+        {
             code.line(call_line);
             deferred_call_line = false;
         }
@@ -1711,11 +1747,24 @@ pub fn expand<'a>(
     let skipped_slots = u32::from(const_receiver.is_some()) + u32::from(swap_second);
     let block = local_count(&library.code)
         .max(next_parameter)
-        .saturating_sub(lambda_slots.len() as u32 + skipped_slots);
+        .saturating_sub(
+            lambda_slots.len() as u32 + skipped_slots + remapped.values().sum::<u32>(),
+        );
+    // An `@InlineOnly` body whose receiver is an inline call starts one slot after the first free
+    // one (derived from kotlinc output: `xs.map { .. }.let { y -> .. }` stores `y` in slot 2 after
+    // `xs` in slot 0).
+    if receiver_is_inline_call && library.inline_only {
+        code.reserve(1);
+    }
     let base = code.reserve(block);
     let new_slot_base = |old: u32| -> u16 {
         let lambdas_below = lambda_slots.keys().filter(|slot| **slot < old).count() as u32;
-        (base + old - lambdas_below) as u16
+        let remapped_below: u32 = remapped
+            .iter()
+            .filter(|(slot, _)| **slot < old)
+            .map(|(_, width)| *width)
+            .sum();
+        (base + old - lambdas_below - remapped_below) as u16
     };
     let new_slot = |old: u32| -> u16 {
         aliases
@@ -1792,13 +1841,20 @@ pub fn expand<'a>(
                 checkcast_parameter(code, value, &pushed, &types[index])?;
                 descriptors[index].clone()
             };
+            // An `@InlineOnly` body's receiver store is the store of its lambda's parameter, which
+            // is on the call's line.
+            if index == 0 && receiver_is_inline_call && library.inline_only {
+                code.line(call_line);
+            }
             code.store(&stored, new_slot(slot_of[index]));
             if index == 0 && std::mem::take(&mut deferred_call_line) {
                 code.line(call_line);
             }
             // A receiver that is itself an inline call ends with a `nop`, and the expansion that it feeds
             // starts with one too, as kotlinc marks the boundary.
-            if index == 0 && receiver_is_inline_call {
+            // An `@InlineOnly` body has no locals for its parameters, so it keeps no `nop`
+            // (`RedundantNopsCleanupMethodTransformer`).
+            if index == 0 && receiver_is_inline_call && !library.inline_only {
                 code.line(call_line);
                 code.op(op::NOP);
             }
@@ -1817,6 +1873,62 @@ pub fn expand<'a>(
         }
     }
 
+    // A body with a loop (a backward jump) or exception handlers runs on an empty stack: the values
+    // under the call are stored in spill slots after the arguments, the top first, and reloaded
+    // after the body, under its value.
+    // Kotlin: compiler/ir/backend.jvm/codegen/src/org/jetbrains/kotlin/backend/jvm/codegen/IrInlineCodegen.kt:inlineCall
+    // Kotlin: compiler/backend/src/org/jetbrains/kotlin/codegen/optimization/fixStack/FixStackMethodTransformer.kt:transform
+    let spill_top_level = code.marker_scope.is_empty();
+    let mut stack_spills: Vec<(u16, Kind)> = Vec::new();
+    if requires_empty_stack(&library.code)
+        && !code.in_reference
+        && skip_load.is_none()
+        && !swap_second
+        && let Some(stack) = caller_stack(code)
+    {
+        let mut offset = code.spill_depth;
+        for kind in stack {
+            let slot = if spill_top_level {
+                offset
+            } else {
+                code.temporary(kind.descriptor())
+            };
+            offset += if kind.wide() { 2 } else { 1 };
+            stack_spills.push((slot, kind));
+        }
+        for (slot, kind) in stack_spills.iter().rev() {
+            if spill_top_level {
+                let index = code.insn_count();
+                code.store(kind.descriptor(), 0);
+                code.spill_sites.push((index, *slot));
+            } else {
+                code.store(kind.descriptor(), *slot);
+            }
+        }
+    }
+    let spill_width: u16 = stack_spills
+        .iter()
+        .map(|(_, kind)| if kind.wide() { 2 } else { 1 })
+        .sum();
+    if spill_top_level {
+        code.spill_depth += spill_width;
+    }
+    // The inlined body starts with a `nop`, which kotlinc keeps when it is the only instruction
+    // between a line number (the call's, written after the arguments) and the start of the
+    // parameters' locals (`$this$map$iv`), so that the line keeps an instruction.
+    // Kotlin: compiler/ir/backend.jvm/codegen/src/org/jetbrains/kotlin/backend/jvm/codegen/IrInlineCodegen.kt:inlineCall
+    // Kotlin: compiler/backend/src/org/jetbrains/kotlin/codegen/optimization/RedundantNopsCleanupMethodTransformer.kt:recordNopsRequiredForDebugger
+    if !library.inline_only
+        && !code.in_reference
+        && code.line_is_at_end()
+        && library.code.locals.iter().any(|local| {
+            (local.index as u32) < next_parameter
+                && !lambda_slots.contains_key(&(local.index as u32))
+                && !aliases.contains_key(&(local.index as u32))
+        })
+    {
+        code.op(op::NOP);
+    }
     let LineMap {
         lines_by_label: lines,
         virt_of_line,
@@ -1931,6 +2043,7 @@ pub fn expand<'a>(
         }
         _ => None,
     };
+    let mut line_after_reload = false;
     let mut pending_nop = false;
     // Whether the `nop` that a lambda's call value ends the expansion with was written, which an
     // `@InlineOnly` expansion's return does not drop.
@@ -2163,7 +2276,12 @@ pub fn expand<'a>(
                         && result_cast.is_none()
                         && !(*opcode == op::RETURN && unit_expansion)
                     {
-                        code.line_again(call_line);
+                        // After spilled values, the line follows their reload.
+                        if stack_spills.is_empty() {
+                            code.line_again(call_line);
+                        } else {
+                            line_after_reload = true;
+                        }
                     }
                 } else {
                     code.insn(Insn::Jump(op::GOTO, end));
@@ -2245,6 +2363,13 @@ pub fn expand<'a>(
         }
     }
     code.mark(end);
+    if spill_top_level {
+        code.spill_depth -= spill_width;
+    }
+    reload_spills(code, &stack_spills, &result, spill_top_level);
+    if line_after_reload {
+        code.line_again(call_line);
+    }
     if let Some(expected) = receiver_cast.as_deref().or(result_cast.as_deref()) {
         code.insn(Insn::Type(
             op::CHECKCAST,
@@ -2256,6 +2381,7 @@ pub fn expand<'a>(
             code.line_again(call_line);
         } else {
             code.line(call_line);
+            code.line_after_expansion = true;
         }
     }
     // The expansion's slots are free again once its value is on the stack, as kotlinc frees them.
@@ -2271,6 +2397,176 @@ pub fn expand<'a>(
         }
         _ => Ok(result),
     }
+}
+
+/// Reloads the values spilled under an inline call once its value (`result`) is on the stack: with
+/// one value under a one-slot result, the value is loaded and swapped under it; otherwise the result
+/// waits in the slot after the spilled values while they are reloaded.
+// Kotlin: compiler/backend/src/org/jetbrains/kotlin/codegen/optimization/fixStack/FixStackMethodTransformer.kt:transformAfterInlineCallMarker
+fn reload_spills(code: &mut Code<'_>, spills: &[(u16, Kind)], result: &str, top_level: bool) {
+    if spills.is_empty() {
+        return;
+    }
+    let load = |code: &mut Code<'_>, descriptor: &str, slot: u16| {
+        if top_level {
+            let index = code.insn_count();
+            code.load(descriptor, 0);
+            code.spill_sites.push((index, slot));
+        } else {
+            code.load(descriptor, slot);
+        }
+    };
+    let store = |code: &mut Code<'_>, descriptor: &str, slot: u16| {
+        if top_level {
+            let index = code.insn_count();
+            code.store(descriptor, 0);
+            code.spill_sites.push((index, slot));
+        } else {
+            code.store(descriptor, slot);
+        }
+    };
+    if result == "V" {
+        for (slot, kind) in spills {
+            load(code, kind.descriptor(), *slot);
+        }
+        return;
+    }
+    let wide_result = matches!(result, "J" | "D");
+    if let [(slot, kind)] = spills
+        && !kind.wide()
+        && !wide_result
+    {
+        load(code, kind.descriptor(), *slot);
+        code.op(op::SWAP);
+        return;
+    }
+    let after = spills
+        .iter()
+        .map(|(slot, kind)| slot + if kind.wide() { 2 } else { 1 })
+        .max()
+        .unwrap_or(0);
+    let descriptor = Kind::of_descriptor(result).map_or(OBJECT, Kind::descriptor);
+    let result_slot = if top_level {
+        after
+    } else {
+        code.temporary(descriptor)
+    };
+    store(code, descriptor, result_slot);
+    for (slot, kind) in spills {
+        load(code, kind.descriptor(), *slot);
+    }
+    load(code, descriptor, result_slot);
+}
+
+/// Whether kotlinc empties the operand stack before inlining a body: the body has exception
+/// handlers or a backward jump.
+// Kotlin: compiler/ir/backend.jvm/codegen/src/org/jetbrains/kotlin/backend/jvm/codegen/IrInlineCodegen.kt:requiresEmptyStackOnEntry
+fn requires_empty_stack(code: &CodeNode) -> bool {
+    if !code.handlers.is_empty() {
+        return true;
+    }
+    let mut seen: HashSet<usize> = HashSet::new();
+    for insn in &code.insns {
+        match insn {
+            Insn::Label(label) => {
+                seen.insert(*label);
+            }
+            Insn::Jump(_, target) if seen.contains(target) => return true,
+            Insn::TableSwitch {
+                default, labels, ..
+            }
+            | Insn::LookupSwitch {
+                default, labels, ..
+            } if seen.contains(default) || labels.iter().any(|label| seen.contains(label)) => {
+                return true;
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+/// The operand stack of the caller at the end of its code, or `None` when it is not known or holds an
+/// object whose constructor has not run yet (a `new` waiting for its arguments).
+fn caller_stack(code: &Code<'_>) -> Option<Vec<Kind>> {
+    let mut stack: Vec<Kind> = Vec::new();
+    // Whether each value is an object that is not initialized yet.
+    let mut fresh: Vec<bool> = Vec::new();
+    let mut at_label: HashMap<usize, Vec<Kind>> = HashMap::new();
+    let mut fresh_at: HashMap<usize, Vec<bool>> = HashMap::new();
+    for handler in &code.handlers {
+        at_label.insert(handler.handler, vec![Kind::A]);
+        fresh_at.insert(handler.handler, vec![false]);
+    }
+    let mut reachable = true;
+    for insn in code.insns() {
+        if let Insn::Label(label) = insn {
+            if !reachable {
+                stack = at_label.get(label).cloned().unwrap_or_default();
+                fresh = fresh_at
+                    .get(label)
+                    .cloned()
+                    .unwrap_or_else(|| vec![false; stack.len()]);
+                reachable = true;
+            }
+            continue;
+        }
+        if !reachable {
+            continue;
+        }
+        // A constructor call initializes the copy of its receiver that `dup` left under it.
+        let initializes = match insn {
+            Insn::Method(op::INVOKESPECIAL, _, name, descriptor, _) if name == "<init>" => {
+                let arguments = signature(descriptor).0.len();
+                stack
+                    .len()
+                    .checked_sub(arguments + 1)
+                    .and_then(|index| fresh.get(index).copied())
+                    .unwrap_or(false)
+            }
+            _ => false,
+        };
+        let duplicated = fresh.last().copied().unwrap_or(false);
+        simulate(insn, &mut stack, &mut at_label, &mut reachable).ok()?;
+        fresh.truncate(stack.len());
+        fresh.resize(stack.len(), false);
+        match insn {
+            Insn::Type(op::NEW, _) => {
+                if let Some(last) = fresh.last_mut() {
+                    *last = true;
+                }
+            }
+            Insn::Op(op::DUP) => {
+                if let Some(last) = fresh.last_mut() {
+                    *last = duplicated;
+                }
+            }
+            _ => {}
+        }
+        if initializes && let Some(index) = fresh.iter().rposition(|fresh| *fresh) {
+            fresh[index] = false;
+        }
+        match insn {
+            Insn::Jump(_, label) => {
+                fresh_at.entry(*label).or_insert_with(|| fresh.clone());
+            }
+            Insn::TableSwitch {
+                default, labels, ..
+            }
+            | Insn::LookupSwitch {
+                default, labels, ..
+            } => {
+                for label in labels.iter().chain(std::iter::once(default)) {
+                    fresh_at.entry(*label).or_insert_with(|| fresh.clone());
+                }
+            }
+            _ => {}
+        }
+    }
+    if fresh.iter().any(|fresh| *fresh) {
+        return None;
+    }
+    Some(stack)
 }
 
 /// Whether a library body loads its receiver's slot and returns the value (the receiver is one of the
@@ -2612,7 +2908,7 @@ fn inline_lambda<'a>(
     let top_level = code.marker_scope.is_empty();
     // The slots are numbered from the bottom of the stack up, so the top value takes the highest.
     let mut slots: Vec<u16> = vec![0; below.len()];
-    let mut offset = 0u16;
+    let mut offset = code.spill_depth;
     for (index, kind) in below.iter().enumerate().rev() {
         slots[index] = if top_level {
             offset
@@ -2821,10 +3117,11 @@ fn inline_lambda<'a>(
                 result.clone()
             };
             let slot = if top_level {
-                let width: u16 = spills
-                    .iter()
-                    .map(|(_, kind)| if kind.wide() { 2 } else { 1 })
-                    .sum();
+                let width: u16 = code.spill_depth
+                    + spills
+                        .iter()
+                        .map(|(_, kind)| if kind.wide() { 2 } else { 1 })
+                        .sum::<u16>();
                 let index = code.insn_count();
                 code.store(&descriptor, 0);
                 code.spill_sites.push((index, width));
@@ -2860,10 +3157,11 @@ fn inline_lambda<'a>(
         if top_level {
             let index = code.insn_count();
             code.load(&descriptor, 0);
-            let width: u16 = spills
-                .iter()
-                .map(|(_, kind)| if kind.wide() { 2 } else { 1 })
-                .sum();
+            let width: u16 = code.spill_depth
+                + spills
+                    .iter()
+                    .map(|(_, kind)| if kind.wide() { 2 } else { 1 })
+                    .sum::<u16>();
             code.spill_sites.push((index, width));
         } else {
             code.load(&descriptor, slot);

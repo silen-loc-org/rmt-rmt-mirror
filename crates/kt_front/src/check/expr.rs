@@ -2694,7 +2694,22 @@ impl<'s, 'a> Checker<'s, 'a> {
             let assign_name = format!("{name}Assign");
             let members = lookup::member_functions(self.session, &target_value.ty(), &assign_name)?;
             let local_var = matches!(target, ast::Expr::Name { name, .. } if self.lookup_local(name).is_some_and(|id| self.locals[id as usize].kind == LocalKind::Var));
-            if !members.is_empty() && !local_var {
+            // A target that cannot be assigned (a `val`) takes only the `plusAssign` form, a member
+            // or an extension (`received += e` for a `val received: CopyOnWriteArrayList<E>`).
+            // Kotlin: compiler/fir/resolve/src/org/jetbrains/kotlin/fir/resolve/transformers/body/resolve/FirExpressionsResolveTransformer.kt:transformAugmentedAssignment
+            let reassignable = match &target_value {
+                Expr::GetLocal { id, .. } => self.locals[*id as usize].kind == LocalKind::Var,
+                Expr::GetProperty {
+                    property: PropertyTarget::Property(property),
+                    ..
+                } => property.is_var,
+                Expr::GetProperty {
+                    property: PropertyTarget::JavaAccessor { setter, .. },
+                    ..
+                } => setter.is_some(),
+                _ => true,
+            };
+            if (!members.is_empty() && !local_var) || !reassignable {
                 return self.operator_call(target_value, &assign_name, vec![value], None, line);
             }
             let combined = self.operator_call(target_value, name, vec![value], None, line)?;
