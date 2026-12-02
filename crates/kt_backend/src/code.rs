@@ -794,6 +794,23 @@ impl<'a> Code<'a> {
 
     /// The suffix of the next marker of the base, and its number. The method's own markers without a
     /// local are numbered together with its lambdas; the others are numbered within their base.
+    /// The marker of an inline lambda whose number the front end gave (`local_number`, counted per
+    /// enclosing name, so that overloads of one name share it, as kotlinc's
+    /// `InventNamesForLocalClasses` counts); other lambdas are numbered here.
+    pub fn next_marker_for(&mut self, local_number: u32) -> (String, u32) {
+        if local_number != 0
+            && self.marker_scope.is_empty()
+            && self.marker_local.is_none()
+            && self.frames.is_empty()
+            && !self.is_lambda
+        {
+            let base = self.marker_base();
+            self.method_markers = self.method_markers.max(local_number);
+            return (format!("{base}${local_number}"), local_number);
+        }
+        self.next_marker()
+    }
+
     pub fn next_marker(&mut self) -> (String, u32) {
         let base = self.marker_base();
         // In an expansion of an inline function, the markers are numbered within its base, with a `$iv` per depth.
@@ -959,6 +976,78 @@ impl<'a> Code<'a> {
     /// Records that an inline lambda's marker is at a slot.
     pub fn note_marker(&mut self, slot: u16) {
         self.marker_max = self.marker_max.max(slot);
+    }
+
+    /// kotlinc's temporary-value elimination for the store at `store`: when the next instruction
+    /// (after labels that no jump goes to, and `nop`s) loads the stored slot, and nothing reads the
+    /// slot again before it is written, both go and the value stays on the stack.
+    // Kotlin: compiler/backend/src/org/jetbrains/kotlin/codegen/optimization/temporaryVals/TemporaryVariablesEliminationTransformer.kt:optimizeTemporaryVals
+    pub fn eliminate_temporary(&mut self, store: usize) -> bool {
+        let Some(Insn::Var(store_opcode, slot)) = self.insns.get(store).cloned() else {
+            return false;
+        };
+        if !(op::ISTORE..=op::ASTORE).contains(&store_opcode) {
+            return false;
+        }
+        let load_opcode = store_opcode - (op::ISTORE - op::ILOAD);
+        let targets: HashSet<usize> = self
+            .insns
+            .iter()
+            .flat_map(|insn| match insn {
+                Insn::Jump(_, label) => vec![*label],
+                Insn::TableSwitch {
+                    default, labels, ..
+                }
+                | Insn::LookupSwitch {
+                    default, labels, ..
+                } => std::iter::once(*default)
+                    .chain(labels.iter().copied())
+                    .collect(),
+                _ => Vec::new(),
+            })
+            .chain(self.handlers.iter().map(|handler| handler.handler))
+            .collect();
+        let mut load = store + 1;
+        while let Some(insn) = self.insns.get(load) {
+            match insn {
+                Insn::Label(label) if !targets.contains(label) => {}
+                Insn::Op(op::NOP | OPTIONAL_NOP) => {}
+                _ => break,
+            }
+            load += 1;
+        }
+        if !matches!(self.insns.get(load), Some(Insn::Var(opcode, s)) if *opcode == load_opcode && *s == slot)
+        {
+            return false;
+        }
+        for insn in &self.insns[load + 1..] {
+            match insn {
+                Insn::Var(opcode, s) if *s == slot => {
+                    if (op::ILOAD..=op::ALOAD).contains(opcode) {
+                        return false;
+                    }
+                    break;
+                }
+                Insn::Iinc(s, _) if *s == slot => return false,
+                _ => {}
+            }
+        }
+        self.insns.remove(load);
+        self.insns.remove(store);
+        let shift = |index: usize| {
+            if index > load {
+                index - 2
+            } else if index > store {
+                index - 1
+            } else {
+                index
+            }
+        };
+        for site in &mut self.spill_sites {
+            site.0 = shift(site.0);
+        }
+        self.trailing_inline_only_nop = self.trailing_inline_only_nop.map(shift);
+        true
     }
 
     /// A `nop` that kotlinc writes before its cleanup (the end of an inlined lambda or of an inline
@@ -1893,8 +1982,11 @@ fn expression_inner<'a>(
             ))
         }
         Expr::Template { parts, line } => {
-            let parts: Vec<&Expr<'a>> = parts.iter().collect();
-            template(code, facades, &parts, *line)
+            let mut flat: Vec<&Expr<'a>> = Vec::new();
+            for part in parts {
+                string_operands(part, &mut flat);
+            }
+            template(code, facades, &flat, *line)
         }
         Expr::This {
             target: kt_front::fir::ThisTarget::Class(class),
@@ -1939,7 +2031,15 @@ fn expression_inner<'a>(
                 return Ok(wanted);
             }
             if !wanted.starts_with('L') {
-                // A boxed value that is known to be non-null is unboxed to its primitive.
+                // A boxed value that is known to be non-null is unboxed to its primitive, by its
+                // wrapper's own accessor when it is that wrapper (`Long?` is `Long.longValue`).
+                if crate::lambda::boxed(&wanted) == pushed {
+                    let length = code.insns.len();
+                    unbox_wrapper(code, &wanted);
+                    // The value is that wrapper already: no cast.
+                    code.insns.remove(length);
+                    return Ok(wanted);
+                }
                 return crate::lambda::unbox_result(code, &wanted);
             }
             code.insn(Insn::Type(op::CHECKCAST, class_internal_name(target)?));
@@ -6350,6 +6450,33 @@ pub(crate) fn when_branch<'a>(
     }
 }
 
+/// The line of a value whose code starts with the read of a local (`it.f(..)`, `x`), which
+/// kotlinc marks at that read.
+fn reads_local_first(value: &Expr<'_>) -> Option<u32> {
+    match value {
+        Expr::GetLocal { line, .. } if *line != 0 => Some(*line),
+        Expr::Call {
+            dispatch: Some(receiver),
+            extension: None,
+            safe: false,
+            ..
+        }
+        | Expr::Call {
+            dispatch: None,
+            extension: Some(receiver),
+            safe: false,
+            ..
+        }
+        | Expr::GetProperty {
+            dispatch: Some(receiver),
+            extension: None,
+            safe: false,
+            ..
+        } => reads_local_first(receiver),
+        _ => None,
+    }
+}
+
 /// A `when` without a subject: each branch's conditions are Boolean, and jump to its body when one
 /// holds. The conditions of a branch are tested in order, the last one jumping to the next branch.
 fn conditional_when<'a>(
@@ -6381,6 +6508,12 @@ fn conditional_when<'a>(
         }
         jump(code, facades, last, next, false)?;
         code.mark(body);
+        // The branch's value marks its line where it starts (kotlinc marks the line of a read of a
+        // local at the read, `it.f()` on the next line has its line at `aload`).
+        // Kotlin: compiler/ir/backend.jvm/codegen/src/org/jetbrains/kotlin/backend/jvm/codegen/ExpressionCodegen.kt:visitGetValue
+        if let Some(start) = reads_local_first(&branch.body) {
+            code.line(start);
+        }
         when_branch(code, facades, &branch.body, result)?;
         let falls_into_end = else_index.is_none() && Some(index) == last_check && !exhaustive;
         if !ends_with_return(&branch.body) && !falls_into_end {
@@ -8827,8 +8960,39 @@ fn string_operands<'b, 'a>(expr: &'b Expr<'a>, out: &mut Vec<&'b Expr<'a>>) {
         for part in parts {
             string_operands(part, out);
         }
+    } else if let Some(receiver) = to_string_receiver(expr) {
+        // A `toString()` in a concatenation is its receiver, which the builder appends.
+        // Kotlin: compiler/ir/backend.common/src/org/jetbrains/kotlin/backend/common/lower/FlattenStringConcatenationLowering.kt:collectStringConcatenationArguments
+        string_operands(receiver, out);
     } else {
         out.push(expr);
+    }
+}
+
+/// The receiver of a call of `Any.toString()` (or an override of it, not through `super`) or of
+/// the `Any?.toString()` extension.
+fn to_string_receiver<'b, 'a>(expr: &'b Expr<'a>) -> Option<&'b Expr<'a>> {
+    let Expr::Call {
+        function,
+        dispatch,
+        extension,
+        args,
+        safe: false,
+        ..
+    } = expr
+    else {
+        return None;
+    };
+    if function.name != "toString" || !args.is_empty() || !function.params.is_empty() {
+        return None;
+    }
+    match (dispatch.as_deref(), extension.as_deref(), &function.owner) {
+        (Some(Expr::Super { .. }), _, _) => None,
+        (Some(receiver), None, Owner::Class(_)) => Some(receiver),
+        (None, Some(receiver), Owner::Package { package, .. }) if package == "kotlin" => {
+            Some(receiver)
+        }
+        _ => None,
     }
 }
 

@@ -1175,6 +1175,8 @@ fn movable_argument(facades: &Module<'_>, expr: &Expr<'_>) -> Option<bool> {
             movable_argument(facades, operand)
         }
         Expr::Template { parts, .. } => all(facades, parts),
+        // Its jumps stay inside it, and it stores nothing.
+        Expr::Elvis { left, right, .. } => all(facades, [&**left, &**right]),
         _ => None,
     }
 }
@@ -2010,6 +2012,9 @@ pub fn expand<'a>(
     // only once, stays there: its load in the body is left out, as kotlinc does.
     let mut skip_loads: HashSet<u32> = HashSet::new();
     let mut stacked_slots: Vec<u32> = Vec::new();
+    // The store of the last argument that was stored, which kotlinc's temporary-value elimination
+    // drops with the body's first load of it (`@InlineOnly`, whose arguments have no table entry).
+    let mut last_parameter_store: Option<usize> = None;
     for (index, parameter) in passed.iter().enumerate() {
         if index == 0 && const_receiver.is_some() {
             continue;
@@ -2086,6 +2091,7 @@ pub fn expand<'a>(
             if index == 0 && receiver_is_inline_call && library.inline_only {
                 code.line(call_line);
             }
+            last_parameter_store = Some(code.insn_count());
             code.store(&stored, new_slot(slot_of[index]));
             if index == 0 && std::mem::take(&mut deferred_call_line) {
                 code.line(call_line);
@@ -2101,6 +2107,7 @@ pub fn expand<'a>(
         }
         if let Passed::Vararg(elements) = parameter {
             code::vararg_array(code, facades, function, elements, None)?;
+            last_parameter_store = Some(code.insn_count());
             code.store(&descriptors[index], new_slot(slot_of[index]));
         }
         if let Passed::Default(_) = parameter {
@@ -2108,7 +2115,10 @@ pub fn expand<'a>(
                 code.insn(insn.clone());
             }
             if !(index == 1 && swap_second) {
+                last_parameter_store = Some(code.insn_count());
                 code.store(&descriptors[index], new_slot(slot_of[index]));
+            } else {
+                last_parameter_store = None;
             }
         }
     }
@@ -2685,6 +2695,12 @@ pub fn expand<'a>(
         }
     }
     // The expansion's slots are free again once its value is on the stack, as kotlinc frees them.
+    if library.inline_only
+        && !code.in_reference
+        && let Some(store) = last_parameter_store
+    {
+        code.eliminate_temporary(store);
+    }
     code.free_temporaries(saved_slots);
     code.expansion_inline_only = library.inline_only && !value_nop;
     code.last_expansion_jumps = has_jumps;
@@ -2936,6 +2952,33 @@ fn lambda_closing_brace_line(lambda: &Lambda<'_>) -> Option<u32> {
             ..
         } => match otherwise.as_ref() {
             Expr::Block { end_line, .. } => Some(*end_line),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// The line where a lambda's value ends when the value is a call of an inline function with a
+/// lambda (`y.let { .. }`), whose expansion leaves the line to the return.
+fn lambda_inline_value_end(lambda: &Lambda<'_>) -> Option<u32> {
+    let last = match &*lambda.body {
+        Expr::Block { statements, .. } => match statements.last() {
+            Some(Statement::Expr(expr)) => expr,
+            _ => return None,
+        },
+        other => other,
+    };
+    match last {
+        Expr::Call {
+            function,
+            args,
+            line,
+            ..
+        } if function.flags.inline => match args.last() {
+            Some(Argument::Value(Expr::Lambda(inner))) => match &*inner.body {
+                Expr::Block { end_line, .. } if *end_line != 0 => Some(*end_line),
+                _ => Some(*line),
+            },
             _ => None,
         },
         _ => None,
@@ -3254,7 +3297,7 @@ fn inline_lambda<'a>(
     code.store("I", marker_slot);
     let marker_start = code.here();
     let lambda_index = code.next_lambda_index(facades);
-    let (marker_suffix, _) = code.next_marker();
+    let (marker_suffix, _) = code.next_marker_for(lambda.local_number);
     let marker = format!("$i$a$-{callee}-{marker_suffix}");
     // The marker's variable is declared first, so that it ends before the parameter, as kotlinc's
     // table lists them.
@@ -3400,9 +3443,18 @@ fn inline_lambda<'a>(
         }
         // When an `@InlineOnly` lambda's value ends with a multi-line braced `if`/`when`/`try`,
         // kotlinc emits a `nop` on that expression's closing `}` line inside the lambda's scope.
-        if inline_only && let Some(end_line) = lambda_closing_brace_line(lambda) {
-            code.line(end_line);
-            code.op(op::NOP);
+        // The lambda's return is on the line where its value ends, written again after an inline
+        // call (whose expansion leaves no last line), and becomes a `nop` that the cleanup keeps
+        // when nothing else is on that line (`MethodInliner.processReturns`).
+        // Kotlin: compiler/backend/src/org/jetbrains/kotlin/codegen/inline/MethodInliner.kt:processReturns
+        if inline_only {
+            if let Some(end_line) = lambda_closing_brace_line(lambda) {
+                code.line(end_line);
+                code.op(op::NOP);
+            } else if let Some(end_line) = lambda_inline_value_end(lambda) {
+                raw_line(code, end_line);
+                code.optional_nop();
+            }
         }
         let body_end = code.here();
         code.close_scope(scope, body_end);
