@@ -1923,6 +1923,13 @@ pub fn expand<'a>(
         && passed.iter().all(|parameter| {
             matches!(parameter, Passed::Value(value) if movable_argument(facades, value).is_some())
         })
+        // A platform value checked for a non-null parameter has its check after the argument's
+        // end marker, which kotlinc's parser of in-place arguments rejects
+        // (`InplaceArgumentsMethodTransformer.parseArg`): the arguments are stored.
+        && passed.iter().zip(&types).all(|(parameter, ty)| {
+            !matches!(parameter, Passed::Value(value)
+                if !code::is_nullable(ty) && code::platform_text(value).is_some())
+        })
         && can_inline_arguments_in_place(&library.code, &descriptors)
         && starts_with_argument_loads(&library.code, &slot_of)
         && !requires_empty_stack(&library.code);

@@ -379,6 +379,7 @@ pub fn class<'a>(
                     .map_or(0, |declaration| declaration.line),
                 constant: !property.symbol.is_var && has_literal_initializer(property),
                 is_const,
+                internal: property.symbol.visibility == Visibility::Internal,
                 mutable: property.symbol.is_var,
                 setter: (property.symbol.is_var && !private).then(|| {
                     (

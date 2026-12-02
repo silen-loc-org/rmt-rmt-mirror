@@ -1018,6 +1018,15 @@ impl<'a> Code<'a> {
             }
             load += 1;
         }
+        // `astore t; aload x; aload t` is `aload x; swap`.
+        let mut swap_after: Option<usize> = None;
+        if store_opcode == op::ASTORE
+            && matches!(self.insns.get(load), Some(Insn::Var(op::ALOAD, x)) if *x != slot)
+            && matches!(self.insns.get(load + 1), Some(Insn::Var(op::ALOAD, s)) if *s == slot)
+        {
+            swap_after = Some(load);
+            load += 1;
+        }
         if !matches!(self.insns.get(load), Some(Insn::Var(opcode, s)) if *opcode == load_opcode && *s == slot)
         {
             return false;
@@ -1033,6 +1042,18 @@ impl<'a> Code<'a> {
                 Insn::Iinc(s, _) if *s == slot => return false,
                 _ => {}
             }
+        }
+        if let Some(at) = swap_after {
+            // The load of `t` becomes the `swap`.
+            self.insns[load] = Insn::Op(op::SWAP);
+            let _ = at;
+            self.insns.remove(store);
+            let shift = |index: usize| if index > store { index - 1 } else { index };
+            for site in &mut self.spill_sites {
+                site.0 = shift(site.0);
+            }
+            self.trailing_inline_only_nop = self.trailing_inline_only_nop.map(shift);
+            return true;
         }
         self.insns.remove(load);
         self.insns.remove(store);
@@ -7784,7 +7805,10 @@ fn reference_equality<'a>(
     }
     reference_operand(code, facades, left)?;
     reference_operand(code, facades, right)?;
-    if matches!(operator, Eq::Identity | Eq::NotIdentity) {
+    // An enum value is compared by reference.
+    // Kotlin: compiler/ir/backend.jvm/codegen/src/org/jetbrains/kotlin/backend/jvm/intrinsics/Equals.kt:isEnumValue
+    let enum_value = |value: &Expr<'_>| matches!(value.ty(), Type::Class { id, .. } if facades.is_enum(&id.internal_name()));
+    if matches!(operator, Eq::Identity | Eq::NotIdentity) || enum_value(left) || enum_value(right) {
         code.insn(Insn::Jump(
             if jump_when_equal {
                 op::IF_ACMPEQ

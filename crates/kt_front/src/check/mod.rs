@@ -136,6 +136,9 @@ pub struct CheckedClass<'a> {
     pub line: u32,
     /// The line where the class declaration starts: its first annotation's, else `line`.
     pub start_line: u32,
+    /// The line of the primary constructor (its `constructor` keyword or the class's name), which
+    /// the `$default` constructor is on.
+    pub constructor_line: u32,
     /// The closing line of the primary constructor's parameter list (`)`), or `line` if none.
     pub constructor_end_line: u32,
     /// The `@Deprecated` annotation on the class, if any.
@@ -922,6 +925,10 @@ impl<'s, 'a> Checker<'s, 'a> {
                 .primary_constructor
                 .as_ref()
                 .map_or(declaration.line, |primary| primary.end_line),
+            constructor_line: declaration
+                .primary_constructor
+                .as_ref()
+                .map_or(declaration.line, |primary| primary.line),
             deprecated: crate::deprecation::deprecated(&declaration.modifiers),
             enclosing: None,
             super_call,
@@ -1329,6 +1336,7 @@ impl<'s, 'a> Checker<'s, 'a> {
             entry_line: line,
             entry_lines: Vec::new(),
             start_line: line,
+            constructor_line: line,
             constructor_end_line: line,
             deprecated: Ok(None),
             enclosing: self.enclosing.clone(),

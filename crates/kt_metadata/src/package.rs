@@ -624,6 +624,8 @@ pub struct PackagePropertySignature {
     pub constant: bool,
     /// Whether the property is a `const val` (`IS_CONST` and `HAS_CONSTANT`, no getter).
     pub is_const: bool,
+    /// `internal`: the visibility bits are 0.
+    pub internal: bool,
     /// Whether the property is a `var`, which has a setter (`IS_VAR` and `HAS_SETTER`).
     pub mutable: bool,
     /// The setter of a public `var`, its name and descriptor.
@@ -748,6 +750,8 @@ fn facade_property_message(
     }
     let flags = (if property.private {
         PRIVATE_PROPERTY_FLAGS
+    } else if property.internal {
+        PROPERTY_DEFAULT_FLAGS & !(7 << 1)
     } else {
         PROPERTY_DEFAULT_FLAGS
     }) | if property.constant || property.is_const {
