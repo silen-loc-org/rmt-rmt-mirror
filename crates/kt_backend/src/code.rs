@@ -4360,7 +4360,7 @@ fn get_property<'a>(
             && facades.has_nullary_method(&java_name, &symbol.name)
         {
             (java_name, symbol.name.clone())
-        } else if let Some(special) = special_builtin_getter(&class, &symbol.name) {
+        } else if let Some(special) = special_builtin_getter(class, &symbol.name) {
             // `Map.keys`, `values` and `entries` are `keySet()`, `values()` and `entrySet()`.
             // Kotlin: core/compiler.common.jvm/src/org/jetbrains/kotlin/load/java/BuiltinSpecialProperties.kt
             (java_name, special.to_owned())
