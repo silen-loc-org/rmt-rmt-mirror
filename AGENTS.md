@@ -41,10 +41,17 @@ rmt is a Rust port of the Kotlin/JVM compiler, modeled on
    the diff shows the missing instruction, attribute or constant-pool entry.
 5. Hill-climb: change one thing, keep it only if the corpus moves forward.
 6. `mise run fmt`, then `mise run ci` (fmt check, clippy with `-D warnings`, nextest) and
-   `mise run corpus` (byte compare of every fixture in `tests/fixtures`) must both pass.
+   `mise run corpus-fast` (every fixture compiled with rmt in parallel and compared with its
+   committed `expected/`, in about a second) must both pass. On a project step, also
+   `mise run project-fast` (2 s; it writes `target/project/http4k-core/identical.txt`, and `comm`
+   with the list from before the change shows any class the change lost).
 7. Update the status row in `docs/ROADMAP.md`, commit on the working branch, then fast-forward
    `main` (the main checkout is `/home/silen/rmt`, which is a worktree-shared repo).
 8. Push only when asked.
+
+The fast checks are the default loop. The slow gates, `mise run corpus` (kotlinc run live on every
+fixture, minutes) and the full `mise run project`, run once when a whole numbered step of the
+roadmap is finished (all of step 15, then step 16), not after each sub-step or commit.
 
 ## Things learned from kotlinc output (do not rediscover them)
 

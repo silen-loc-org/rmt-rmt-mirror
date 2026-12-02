@@ -53,6 +53,16 @@ done
 scripts/gradle-oracle.sh tests/gradle || exit 1
 """
 
+[tasks.corpus-fast]
+description = "Compare rmt with the committed kotlinc baselines of every fixture, in parallel (no kotlinc; seconds)"
+depends = ["build"]
+run = "scripts/corpus-fast.sh"
+
+[tasks.project-fast]
+description = "Compile and compare the http4k core project only (no diagnostic passes)"
+depends = ["build"]
+run = "FAST=1 scripts/project-status.sh tests/projects/http4k-core"
+
 [tasks.project]
 description = "Measure rmt on the http4k core project (step 15g): files parsed, compile, class files identical"
 depends = ["build"]

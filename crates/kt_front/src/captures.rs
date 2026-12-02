@@ -234,7 +234,7 @@ impl<'l> Captures<'l> {
     fn statement(&mut self, statement: &Statement<'_>) {
         match statement {
             Statement::Expr(value) => self.expr(value),
-            Statement::Local { id, value } => {
+            Statement::Local { id, value, .. } => {
                 self.declare(*id);
                 self.optional(value.as_ref());
             }

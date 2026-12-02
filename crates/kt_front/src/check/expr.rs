@@ -2266,6 +2266,7 @@ impl<'s, 'a> Checker<'s, 'a> {
                         return Ok(Statement::Local {
                             id,
                             value: Some(checked),
+                            line: property.line,
                         });
                     }
                     (None, None) => None,
@@ -2283,7 +2284,11 @@ impl<'s, 'a> Checker<'s, 'a> {
                     property.line,
                 );
                 // A `val` initialized with a smart-cast value keeps the cast type.
-                Statement::Local { id, value }
+                Statement::Local {
+                    id,
+                    value,
+                    line: property.line,
+                }
             }
             ast::Statement::Declaration(ast::Declaration::Function(function)) => {
                 let key = self.key();
@@ -2935,12 +2940,14 @@ impl<'s, 'a> Checker<'s, 'a> {
                                 components.push((local, call));
                             }
                         }
+                        // The parameter is taken apart before the body, with no line of its
+                        // own (kotlinc's first line entry is the body's first statement).
                         destructured.push(Statement::Destructuring {
                             temporary: id,
                             value: Expr::GetLocal {
                                 id,
                                 ty: expected_type.clone(),
-                                line: lambda.line,
+                                line: 0,
                             },
                             components,
                         });

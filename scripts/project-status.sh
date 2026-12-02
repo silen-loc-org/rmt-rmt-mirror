@@ -39,6 +39,10 @@ if [[ ! -f "$work/kotlinc.key" || "$(cat "$work/kotlinc.key")" != "$key" ]]; the
   echo "$key" > "$work/kotlinc.key"
 fi
 
+# FAST=1 skips the parse, type, symbol and check passes and only compiles and compares (the edit
+# loop); the full run is the measurement that goes into the roadmap.
+fast=${FAST:-0}
+if [[ $fast != 1 ]]; then
 parse_log="$work/parse.log"
 "$rmt" -Xrmt-parse-only "${sources[@]}" > "$parse_log" 2>&1 || true
 parsed=$(grep -c '^ok ' "$parse_log" || true)
@@ -55,6 +59,7 @@ check_log="$work/check.log"
 "$rmt" -Xrmt-check "${classpath_args[@]}" "${sources[@]}" > "$check_log" 2>&1 || true
 checked=$(grep '^check:' "$check_log" | sed 's/^check: //')
 check_errors=$(grep -c '^error ' "$check_log" || true)
+fi
 
 rm -rf "$work/rmt"
 mkdir -p "$work/rmt"
@@ -68,10 +73,14 @@ fi
 
 total=0
 identical=0
+# The identical classes, one per line, so that two runs can be compared (`comm` of two copies
+# shows a class that a change lost).
+: > "$work/identical.txt"
 while IFS= read -r class; do
   total=$((total + 1))
   if cmp -s "$work/kotlinc/$class" "$work/rmt/$class"; then
     identical=$((identical + 1))
+    echo "$class" >> "$work/identical.txt"
   fi
 done < <(cd "$work/kotlinc" && find . -name '*.class' | sort)
 
@@ -82,10 +91,12 @@ else
 fi
 
 echo "project:  $project"
+if [[ $fast != 1 ]]; then
 echo "parse:    $parsed/${#sources[@]}"
 echo "types:    $unresolved unresolved"
 echo "check:    ${checked:-0/${#sources[@]}} files without errors ($check_errors errors)"
 echo "symbols:  $symbol_problems problems ($(grep '^symbols:' "$symbols_log" | sed 's/^symbols: //'))"
+fi
 echo "compile:  $compiled$([[ $compiled == no ]] && echo " ($(head -n 1 "$compile_log"))")"
 echo "classes:  $identical/$total"
 echo "module identical: $module"

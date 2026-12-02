@@ -6,9 +6,8 @@ use std::process::{Command, ExitStatus};
 /// bytes with the kotlinc 2.4.21 output stored in `tests/fixtures/<name>/expected`.
 #[test]
 fn fixtures_match_kotlinc_output_byte_for_byte() {
-    for fixture in fixture_dirs() {
+    for (fixture, output) in compile_all("bytes") {
         let name = fixture_name(&fixture);
-        let output = compile(&fixture, "bytes");
         assert!(output.1.success(), "{name}: rmt exited with {}", output.1);
         for file in files_under(&fixture.join("expected")) {
             let relative = file.strip_prefix(fixture.join("expected")).unwrap();
@@ -32,10 +31,9 @@ fn fixtures_match_kotlinc_output_byte_for_byte() {
 fn fixture_count() {
     let mut identical = Vec::new();
     let mut total = 0;
-    for fixture in fixture_dirs() {
+    for (fixture, (output, status)) in compile_all("count") {
         total += 1;
         let name = fixture_name(&fixture);
-        let (output, status) = compile(&fixture, "count");
         if !status.success() {
             continue;
         }
@@ -55,6 +53,30 @@ fn fixture_count() {
         identical.iter().any(|name| name == "hello"),
         "hello must be byte-identical"
     );
+}
+
+/// Compiles every fixture, on as many threads as there are cores, and returns each fixture with its
+/// output directory and exit status, in the fixtures' order.
+fn compile_all(tag: &str) -> Vec<(PathBuf, (PathBuf, ExitStatus))> {
+    let fixtures = fixture_dirs();
+    let threads = std::thread::available_parallelism().map_or(4, |n| n.get());
+    let chunk = fixtures.len().div_ceil(threads);
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = fixtures
+            .chunks(chunk)
+            .map(|part| {
+                scope.spawn(move || {
+                    part.iter()
+                        .map(|fixture| (fixture.clone(), compile(fixture, tag)))
+                        .collect::<Vec<_>>()
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .flat_map(|handle| handle.join().expect("a compile thread panicked"))
+            .collect()
+    })
 }
 
 /// Runs `rmt` on a fixture's sources with the fixture's module name and classpath, writing to a

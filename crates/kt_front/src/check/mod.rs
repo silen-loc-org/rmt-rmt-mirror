@@ -1663,7 +1663,9 @@ impl<'s, 'a> Checker<'s, 'a> {
         match stmt {
             // A local's initializer is named after the local (`MainKt$f$g$1` for `val g = ...`).
             // Kotlin: compiler/ir/backend.common/src/org/jetbrains/kotlin/backend/common/lower/InventNamesForLocalClasses.kt:visitVariable
-            crate::fir::Statement::Local { id, value: Some(v) } => {
+            crate::fir::Statement::Local {
+                id, value: Some(v), ..
+            } => {
                 let name = self
                     .locals
                     .get(*id as usize)

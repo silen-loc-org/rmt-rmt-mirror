@@ -413,6 +413,8 @@ pub enum Statement<'a> {
     Local {
         id: LocalId,
         value: Option<Expr<'a>>,
+        /// The declaration's line, which kotlinc marks again at the store of the value.
+        line: u32,
     },
     /// `val (a, b) = value`: the temporary holding the value and the `componentN` calls on it.
     Destructuring {

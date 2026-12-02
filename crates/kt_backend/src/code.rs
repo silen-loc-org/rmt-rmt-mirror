@@ -505,6 +505,16 @@ impl<'a> Code<'a> {
         }
     }
 
+    /// A line entry at the current place unless the line is the last one's; an entry of another
+    /// line at the same offset is kept.
+    pub fn line_keeping(&mut self, line: u32) {
+        let label = self.here();
+        let mapped = self.map_line(line);
+        if self.lines.last().is_none_or(|&(_, last)| last != mapped) {
+            self.lines.push((label, mapped));
+        }
+    }
+
     /// A line entry at the current place, even when the line is the last one's.
     pub fn raw_line(&mut self, line: u32) {
         let label = self.here();
@@ -676,6 +686,11 @@ impl<'a> Code<'a> {
             index: i32::from(slot),
         };
         if parameter {
+            // A destructured lambda parameter (`<destruct>`) is not in the table.
+            if node.name.starts_with('<') && node.name != "<unused var>" {
+                self.next_slot += width(descriptor);
+                return slot;
+            }
             self.parameters.push(node);
         } else {
             self.open.push(node);
@@ -2799,7 +2814,10 @@ fn expression_inner<'a>(
                     if code.expansion_inline_only && matches!(value.as_ref(), Expr::Call { .. }) {
                         code.drop_last_nop();
                     }
-                    if is_control_flow(value) {
+                    // The `return` marks its line at the return instruction, which a value on
+                    // other lines (`a\n.b()`) has left.
+                    // Kotlin: compiler/ir/backend.jvm/codegen/src/org/jetbrains/kotlin/backend/jvm/codegen/ExpressionCodegen.kt:visitReturn
+                    if *line != 0 {
                         code.line(*line);
                     }
                     // A primitive returned from a function whose result is boxed (`Int?`) is boxed.
@@ -7629,6 +7647,7 @@ fn statement_after<'a>(
         Statement::Local {
             id,
             value: Some(value),
+            line: declaration_line,
         } => {
             if after_unit {
                 code.statement_line(value.line());
@@ -7702,6 +7721,14 @@ fn statement_after<'a>(
                 }
                 _ => pushed,
             };
+            // The declaration's line is marked again at the store, which a value on other lines
+            // (`val r =\n f()`, `val r = a\n.b()`) has left.
+            // Kotlin: compiler/ir/backend.jvm/codegen/src/org/jetbrains/kotlin/backend/jvm/codegen/ExpressionCodegen.kt:visitVariable
+            // The initializer's line, marked just before it after an inline call, stays at the
+            // same offset (kotlinc writes both entries).
+            if *declaration_line != 0 {
+                code.line_keeping(*declaration_line);
+            }
             name_inline_local(code, *id);
             match reserved {
                 Some(slot) => {
@@ -7763,7 +7790,10 @@ fn statement_after<'a>(
             value,
             components,
         } => {
-            code.line(value.line());
+            // A destructured lambda parameter (line 0) has no line entry of its own.
+            if value.line() != 0 {
+                code.line(value.line());
+            }
             // A value that is a local is read in place; any other is stored in a temporary first.
             match value {
                 Expr::GetLocal { id, ty, .. }

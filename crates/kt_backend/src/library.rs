@@ -1871,6 +1871,12 @@ pub fn expand<'a>(
             }
         }
     }
+    // The body of an `@InlineOnly` function is on the call's line, which starts after the
+    // arguments (a receiver on an earlier line, `x\n.apply { }`, keeps its own line).
+    // An aliased receiver takes the line at its first load instead (`alias_line`).
+    if library.inline_only && !code.in_reference && !defer_call_line && alias_line.is_none() {
+        code.line(call_line);
+    }
 
     // A body with a loop (a backward jump) or exception handlers runs on an empty stack: the values
     // under the call are stored in spill slots after the arguments, the top first, and reloaded
@@ -2003,6 +2009,12 @@ pub fn expand<'a>(
     let mut last_virt: Option<u32> = None;
     let mut after_lambda = false;
     let mut dead_after_lambda = false;
+    let inline_only_lines: HashSet<usize> = if library.inline_only && !code.in_reference {
+        library.code.lines.iter().map(|(label, _)| *label).collect()
+    } else {
+        HashSet::new()
+    };
+    let mut lambda_since_line = false;
     let mut pending: Option<Rc<Lambda<'a>>> = None;
     // A body that returns its receiver (`else this` of `ifEmpty`) has the erasure of the receiver's type
     // parameter as one of its values, which the call's own type replaces with a cast.
@@ -2010,6 +2022,7 @@ pub fn expand<'a>(
         Some(expected)
             if result == OBJECT
                 && expected.starts_with('L')
+                && expected != OBJECT
                 && function
                     .receiver
                     .as_ref()
@@ -2079,6 +2092,12 @@ pub fn expand<'a>(
                     last_virt = Some(*virt);
                 }
                 code.op(op::NOP);
+            }
+            // An `@InlineOnly` body's line entries are all the call's line (kotlinc's
+            // `SourceMapper` maps them to the call site); one after a lambda's body is written
+            // again, as the lambda's lines are between them (`return this` of `apply`).
+            if inline_only_lines.contains(label) && std::mem::take(&mut lambda_since_line) {
+                code.line_again(call_line);
             }
             if let Some(line) = lines.get(label) {
                 current = Some(*line);
@@ -2208,6 +2227,7 @@ pub fn expand<'a>(
             last_virt = None;
             index += 1 + consumed;
             after_lambda = true;
+            lambda_since_line = !diverges;
             if std::mem::take(&mut code.unit_nop_pending) {
                 pending_nop = true;
             }
