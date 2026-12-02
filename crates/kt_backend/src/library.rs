@@ -841,7 +841,7 @@ fn simulate(
 
 fn simulate_op(opcode: i32, stack: &mut Vec<Kind>, reachable: &mut bool) -> Result<(), String> {
     match opcode {
-        op::NOP => {}
+        op::NOP | code::OPTIONAL_NOP => {}
         op::ACONST_NULL => stack.push(Kind::A),
         op::ICONST_M1..=op::ICONST_5 => stack.push(Kind::I),
         9..=10 => stack.push(Kind::J),
@@ -1614,6 +1614,8 @@ pub fn expand<'a>(
     // An expansion that is an argument evaluated in place: the call that it is an argument of has
     // marked its line already, before its arguments, so the return of this one has no line.
     let in_place_argument = std::mem::take(&mut code.in_place_argument);
+    // Whether the expansion is the value of a condition that is jumped on.
+    let in_condition = std::mem::take(&mut code.in_condition);
     let part = function
         .flags
         .body_class
@@ -2529,7 +2531,9 @@ pub fn expand<'a>(
                     if (*opcode == op::ARETURN && !unit_expansion) || *opcode == op::RETURN {
                         if code.in_reference {
                         } else if remaining_call && !library.inline_only && result_cast.is_none() {
-                            code.op(op::NOP);
+                            // The body's `return` is a `nop` (`processReturns`), which the cleanup
+                            // keeps only when a line starts at it.
+                            code.optional_nop();
                         } else if (value_call
                             || (library.inline_only
                                 && function.flags.body_class.is_none()
@@ -2570,9 +2574,14 @@ pub fn expand<'a>(
                         && !code.in_reference
                         && receiver_cast.is_none()
                         && result_cast.is_none();
+                    // In a condition, kotlinc writes the call's line again after the expansion
+                    // and the `nop` goes (`markLineNumberAfterInlineIfNeeded(isInsideCondition)`).
+                    // Kotlin: compiler/ir/backend.jvm/codegen/src/org/jetbrains/kotlin/backend/jvm/codegen/IrInlineCodegen.kt:genInlineCall
                     if inline_value {
                         raw_line(code, call_line);
-                        code.op(op::NOP);
+                        if !in_condition {
+                            code.op(op::NOP);
+                        }
                     }
                     // The return of the expansion is on the call's line; a reference has no lines.
                     if !code.in_reference
@@ -2657,7 +2666,16 @@ pub fn expand<'a>(
                 keys: keys.clone(),
                 labels: targets.iter().map(|label| labels[*label]).collect(),
             }),
-            other => code.insn(other.clone()),
+            other => {
+                // kotlinc lists no `InnerClasses` entry for a class that only the inlined
+                // bytecode of a library refers to (`Map$Entry` in `filterKeys`).
+                for name in crate::referenced_names(other) {
+                    if name.contains('$') {
+                        facades.note_inlined_reference(&code.owner, &name);
+                    }
+                }
+                code.insn(other.clone())
+            }
         }
         index += 1;
     }
@@ -3064,11 +3082,21 @@ fn line_runs(
             run.source == source && input >= run.first && input < run.first + run.count
         }) {
             Some(position) => runs[position].virt + (input - runs[position].first),
+            // The last range is extended to a line after it when the gap is under 10 lines, as
+            // the range ends the file's lines so far (`RangeMapping.canReuseFor`: `635,7:59`
+            // for lines 635 to 638 and 641).
+            // Kotlin: compiler/backend/src/org/jetbrains/kotlin/codegen/inline/SMAP.kt:mapNewLineNumber
             None => match runs.last_mut() {
-                Some(last) if last.source == source && input == last.first + last.count => {
-                    last.count += 1;
-                    next += 1;
-                    last.virt + last.count - 1
+                Some(last)
+                    if last.source == source
+                        && input >= last.first
+                        && input - last.first < last.count + 10
+                        && last.virt + last.count == next =>
+                {
+                    let count = input - last.first + 1;
+                    next += count - last.count;
+                    last.count = count;
+                    last.virt + (input - last.first)
                 }
                 _ => {
                     runs.push(LineRun {
@@ -3296,17 +3324,23 @@ fn inline_lambda<'a>(
     code.push_int(0);
     code.store("I", marker_slot);
     let marker_start = code.here();
-    let lambda_index = code.next_lambda_index(facades);
     let (marker_suffix, _) = code.next_marker_for(lambda.local_number);
     let marker = format!("$i$a$-{callee}-{marker_suffix}");
     // The marker's variable is declared first, so that it ends before the parameter, as kotlinc's
     // table lists them.
     code.name_local(&marker, "I", marker_slot, marker_start);
     let outer_receiver = code.receiver;
-    let base = if code.is_lambda {
-        format!("{}${lambda_index}", code.function_name)
+    // A lambda inlined inside another inlined lambda is numbered in that lambda's scope
+    // (`match$lambda$0$1`), as kotlinc names the lambdas it inlines.
+    let base = if let Some((outer, count)) = code.lambda_scope.last_mut() {
+        *count += 1;
+        format!("{outer}${}", *count - 1)
+    } else if code.is_lambda {
+        let index = code.next_lambda_index(facades);
+        format!("{}${index}", code.function_name)
     } else {
-        format!("{}$lambda${lambda_index}", code.function_name)
+        let index = code.next_lambda_index(facades);
+        format!("{}$lambda${index}", code.function_name)
     };
     if receiver {
         code.name_local(

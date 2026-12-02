@@ -503,7 +503,12 @@ pub fn lambda<'a>(
     let name = match code.lambda_scope.last_mut() {
         Some((base, count)) => {
             *count += 1;
-            format!("{base}${}", *count - 1)
+            let name = format!("{base}${}", *count - 1);
+            // The lambda takes a local class number of the inlined lambda it is in, which the
+            // markers of the lambdas inlined after it count on from (`$match$1$2`).
+            let marker_base = code.marker_base();
+            *code.marker_counts.entry(marker_base).or_insert(0) += 1;
+            name
         }
         None => {
             let ordinal = if !code.is_lambda

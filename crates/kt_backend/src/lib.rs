@@ -408,6 +408,21 @@ enum Scan {
     All,
 }
 
+/// The class names that an instruction refers to, as `InnerClasses` counts them.
+pub(crate) fn referenced_names(insn: &kt_asm::tree::Insn) -> Vec<String> {
+    use kt_asm::tree::Insn;
+    match insn {
+        Insn::Type(_, name) => vec![name.clone()],
+        Insn::Ldc(kt_asm::symbols::Constant::Class(name)) => vec![name.clone()],
+        Insn::Field(_, owner, _, descriptor) | Insn::Method(_, owner, _, descriptor, _) => {
+            let mut names = vec![owner.clone()];
+            names.extend(descriptor_classes(descriptor));
+            names
+        }
+        _ => Vec::new(),
+    }
+}
+
 /// Adds the `InnerClasses` entry of each nested class that the class refers to. kotlinc lists the
 /// synthetic classes of the static initializer first, in the order they are made; the declared nested
 /// classes come next, and the rest (the classes that the methods refer to) are listed by name.
@@ -418,7 +433,6 @@ fn referenced_nested(
     shared: &module::Module<'_>,
     scan: Scan,
 ) {
-    use kt_asm::tree::Insn;
     let mut owners = Vec::new();
     for method in class.methods.iter().filter(|method| match scan {
         Scan::Initializer => method.name == "<clinit>",
@@ -430,21 +444,22 @@ fn referenced_nested(
             continue;
         };
         for insn in &code.insns {
-            match insn {
-                Insn::Type(_, name) => owners.push(name.clone()),
-                Insn::Ldc(kt_asm::symbols::Constant::Class(name)) => owners.push(name.clone()),
-                Insn::Field(_, owner, _, descriptor) => {
-                    owners.push(owner.clone());
-                    owners.extend(descriptor_classes(descriptor));
-                }
-                Insn::Method(_, owner, _, descriptor, _) => {
-                    owners.push(owner.clone());
-                    owners.extend(descriptor_classes(descriptor));
-                }
-                _ => {}
-            }
+            owners.extend(referenced_names(insn));
         }
     }
+    // A library nested class that only inlined library bytecode refers to has no entry.
+    let mut counts: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+    for owner in &owners {
+        *counts.entry(owner.as_str()).or_insert(0) += 1;
+    }
+    let inlined_only: Vec<String> = counts
+        .iter()
+        .filter(|(name, count)| {
+            name.contains('$') && shared.inlined_reference_count(&class.name, name) >= **count
+        })
+        .map(|(name, _)| (*name).to_owned())
+        .collect();
+    owners.retain(|owner| !inlined_only.contains(owner));
     // A library nested class that the class refers to (`Duration$Companion`, `Random$Default`,
     // `Map$Entry`, etc.) is listed with its `InnerClasses` entry from the library class file.
     let mut nested = nested.to_vec();

@@ -258,6 +258,8 @@ pub struct Code<'a> {
     /// Whether the expression being lowered is an argument of an inline call that kotlinc
     /// evaluates in place (`library::expand`).
     pub(crate) in_place_argument: bool,
+    /// Whether the call being lowered is a condition that is jumped on (`library::expand`).
+    pub(crate) in_condition: bool,
     /// The descriptors of the values that an enclosing operation has pushed and not yet consumed, bottom
     /// first: an inline lambda call under them spills them while its body runs, as kotlinc does.
     pub(crate) operands: Vec<String>,
@@ -1062,12 +1064,12 @@ impl<'a> Code<'a> {
             node.end = end;
             locals.push(node);
         }
-        let insns = remove_redundant_nops(self.insns, &self.lines, &locals, &self.handlers);
+
         // The spilled values of the top-level inline calls take the slots after the highest marker of
         // the method, and after every other local, as kotlinc's `FixStackMethodTransformer` numbers
         // them from the method's `maxLocals`.
         // Kotlin: compiler/backend/src/org/jetbrains/kotlin/codegen/optimization/fixStack/FixStackMethodTransformer.kt:transform
-        let mut insns = insns;
+        let mut insns = self.insns;
         let spill_indices: std::collections::HashSet<usize> =
             self.spill_sites.iter().map(|(index, _)| *index).collect();
         let max_locals = insns
@@ -1102,6 +1104,8 @@ impl<'a> Code<'a> {
                 *slot = i32::from(spill_base + offset);
             }
         }
+        // The spill sites are instruction indices, so the `nop`s go after they are rewritten.
+        let insns = remove_redundant_nops(insns, &self.lines, &locals, &self.handlers);
         CodeNode {
             label_count: self.label_count,
             insns,
@@ -6494,7 +6498,14 @@ pub(crate) fn when_branch<'a>(
 /// kotlinc marks at that read.
 fn reads_local_first(value: &Expr<'_>) -> Option<u32> {
     match value {
-        Expr::GetLocal { line, .. } if *line != 0 => Some(*line),
+        Expr::GetLocal { line, .. } | Expr::This { line, .. } if *line != 0 => Some(*line),
+        // A property of `this` or of an object starts with the read of its receiver.
+        Expr::GetProperty {
+            dispatch: None,
+            extension: None,
+            line,
+            ..
+        } if *line != 0 => Some(*line),
         Expr::Call {
             dispatch: Some(receiver),
             extension: None,
@@ -7593,7 +7604,10 @@ fn jump<'a>(
             Ok(())
         }
         other => {
-            let descriptor = expression(code, facades, other)?;
+            code.in_condition = matches!(other, Expr::Call { .. });
+            let descriptor = expression(code, facades, other);
+            code.in_condition = false;
+            let descriptor = descriptor?;
             if descriptor != "Z" {
                 return Err("a condition that is not Boolean is not lowered yet".to_owned());
             }

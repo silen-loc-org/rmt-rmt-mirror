@@ -148,6 +148,9 @@ pub struct Module<'a> {
     java_const_values: RefCell<HashMap<(String, String), Option<kt_asm::symbols::Constant>>>,
     /// Per-`(owner, method_name)` lambda ordinal counter so overloaded methods share numbering.
     lambda_counts: RefCell<HashMap<(String, String), u32>>,
+    /// The class names that the instructions copied from library inline bodies refer to, with
+    /// their counts, by the class they are copied into.
+    inlined_references: RefCell<HashMap<String, HashMap<String, usize>>>,
     /// Internal names of `sealed class` declarations in the module (subclasses pass a
     /// `DefaultConstructorMarker` to the sealed superclass's synthetic constructor).
     sealed_classes: std::collections::HashSet<String>,
@@ -474,6 +477,7 @@ impl<'a> Module<'a> {
             const_values,
             java_const_values: RefCell::new(HashMap::new()),
             lambda_counts: RefCell::new(HashMap::new()),
+            inlined_references: RefCell::new(HashMap::new()),
             sealed_classes: check
                 .classes
                 .iter()
@@ -565,6 +569,28 @@ impl<'a> Module<'a> {
     }
 
     /// Next lambda ordinal for `(owner, method_name)` (shared across overloaded methods of the same name).
+    /// Records a class name that an instruction copied from a library inline body into `owner`
+    /// refers to.
+    pub fn note_inlined_reference(&self, owner: &str, name: &str) {
+        *self
+            .inlined_references
+            .borrow_mut()
+            .entry(owner.to_owned())
+            .or_default()
+            .entry(name.to_owned())
+            .or_insert(0) += 1;
+    }
+
+    /// How many references to `name` in `owner` were copied from library inline bodies.
+    pub fn inlined_reference_count(&self, owner: &str, name: &str) -> usize {
+        self.inlined_references
+            .borrow()
+            .get(owner)
+            .and_then(|names| names.get(name))
+            .copied()
+            .unwrap_or(0)
+    }
+
     pub fn next_lambda(&self, owner: &str, method: &str) -> u32 {
         let mut counts = self.lambda_counts.borrow_mut();
         let entry = counts
