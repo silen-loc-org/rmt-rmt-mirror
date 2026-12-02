@@ -2477,7 +2477,25 @@ pub fn expand<'a>(
             && owner.starts_with("kotlin/jvm/functions/Function")
             && let Some(lambda) = pending.take()
         {
-            let below = stack_under_call(insns, index)?;
+            let mut below = stack_under_call(insns, index)?;
+            // kotlinc spills the whole stack under an inlined lambda, the caller's values too
+            // (`d(x, m.let { it })` stores `x` while the lambda runs), as `FixStackMethodTransformer`
+            // saves the stack at inline lambda markers.
+            // Kotlin: compiler/backend/src/org/jetbrains/kotlin/codegen/optimization/fixStack/FixStackMethodTransformer.kt:transform
+            let arguments = if lambda.receiver.is_some() {
+                1
+            } else {
+                lambda.parameters.len()
+            };
+            if !code.in_reference
+                && let Some(stack) = caller_stack(code)
+                && stack.len() >= arguments
+                && stack.len() - arguments > below.len()
+                && stack[stack.len() - arguments - below.len()..stack.len() - arguments]
+                    == below[..]
+            {
+                below = stack[..stack.len() - arguments].to_vec();
+            }
             let source = match insns.get(index.wrapping_sub(1)) {
                 Some(Insn::Var(op::ALOAD, slot)) => source_of.get(&(*slot as u32)).cloned(),
                 _ => None,
@@ -2587,6 +2605,7 @@ pub fn expand<'a>(
                             // next instruction has a line of its own.
                             // Kotlin: compiler/backend/src/org/jetbrains/kotlin/codegen/inline/MethodInliner.kt:doInline
                             raw_line(code, call_line);
+                            code.expansion_end_nop = Some(code.insn_count());
                             code.optional_nop();
                             value_nop = true;
                         }
@@ -2606,7 +2625,7 @@ pub fn expand<'a>(
                     if inline_value {
                         raw_line(code, call_line);
                         if !in_condition {
-                            code.op(op::NOP);
+                            code.optional_nop();
                         }
                     }
                     // The return of the expansion is on the call's line; a reference has no lines.
@@ -3334,6 +3353,12 @@ fn inline_lambda<'a>(
             code.store(descriptor, parameter_slots[index]);
         }
     }
+    // The fake line of the lambda is before the values under it are spilled.
+    if !spills.is_empty()
+        && let Some(virt) = fake_line
+    {
+        code.line_forced(virt);
+    }
     for (slot, kind) in &spills {
         if top_level {
             let index = code.insn_count();
@@ -3344,7 +3369,9 @@ fn inline_lambda<'a>(
         }
     }
     let parameter_start = code.here();
-    if let Some(virt) = fake_line {
+    if spills.is_empty()
+        && let Some(virt) = fake_line
+    {
         code.line_forced(virt);
     }
     code.push_int(0);
@@ -3419,6 +3446,9 @@ fn inline_lambda<'a>(
         pushed
     };
     let mut result_temp: Option<(u16, String)> = None;
+    // Whether the lambda leaves a value on the stack (a `Unit` lambda whose value the library
+    // pops leaves none).
+    let mut leaves_value = true;
     let consumed = if unit {
         // A `Unit` lambda's value is dropped. The library pops the `Unit` that its call returns,
         // and otherwise the `Unit` object is pushed.
@@ -3471,6 +3501,7 @@ fn inline_lambda<'a>(
             code.unit_nop_pending = !returns;
         }
         let popped = matches!(following.first(), Some(Insn::Op(op::POP)));
+        leaves_value = !popped;
         if !popped {
             code.insn(Insn::Field(
                 op::GETSTATIC,
@@ -3521,8 +3552,17 @@ fn inline_lambda<'a>(
         if boxes && !box_in_scope {
             lambda::box_value(code, &result);
         }
-        // With more than one spilled value, the result is kept above them while they are reloaded.
-        if spills.len() >= 2 {
+        // The result is kept in a slot while the spilled values are reloaded, as kotlinc restores
+        // the stack (`restoreStackWithReturnValue`); only a reference over one value becomes a
+        // `swap` (the temporary-value elimination's `astore t; aload x; aload t`).
+        // Kotlin: compiler/backend/src/org/jetbrains/kotlin/codegen/optimization/fixStack/StackTransformationUtils.kt:restoreStackWithReturnValue
+        let result_reference = (if boxes {
+            crate::lambda::boxed(&result)
+        } else {
+            result.clone()
+        })
+        .starts_with(['L', '[']);
+        if spills.len() >= 2 || (!spills.is_empty() && !result_reference) {
             let descriptor = if boxes {
                 crate::lambda::boxed(&result)
             } else {
@@ -3561,7 +3601,7 @@ fn inline_lambda<'a>(
         } else {
             code.load(kind.descriptor(), *slot);
         }
-        if result_temp.is_none() {
+        if result_temp.is_none() && leaves_value {
             code.op(op::SWAP);
         }
     }

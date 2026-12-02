@@ -260,6 +260,8 @@ pub struct Code<'a> {
     pub(crate) in_place_argument: bool,
     /// Whether the call being lowered is a condition that is jumped on (`library::expand`).
     pub(crate) in_condition: bool,
+    /// The index of the optional `nop` that ends the last `@InlineOnly` expansion with a lambda.
+    pub(crate) expansion_end_nop: Option<usize>,
     /// The end label of an elvis whose left value is the elvis being lowered.
     pub(crate) elvis_end: Option<usize>,
     /// The descriptors of the values that an enclosing operation has pushed and not yet consumed, bottom
@@ -570,6 +572,21 @@ impl<'a> Code<'a> {
             self.lines.push((label, line));
             self.line_after_expansion = true;
             return;
+        }
+        // A call after an inline expansion marks its line again (kotlinc's last line is unknown
+        // after an expansion), so that a `nop` before it keeps its own line.
+        // Kotlin: compiler/ir/backend.jvm/codegen/src/org/jetbrains/kotlin/backend/jvm/codegen/LineNumberMapper.kt:markLineNumberAfterInlineIfNeeded
+        if matches!(insn, Insn::Method(..))
+            && let Some(nop) = self.expansion_end_nop
+            && self
+                .insns
+                .iter()
+                .rposition(|insn| !matches!(insn, Insn::Label(_)))
+                == Some(nop)
+            && let Some(&(_, line)) = self.lines.last()
+        {
+            let label = self.here();
+            self.lines.push((label, line));
         }
         if let Some(nop_idx) = self.trailing_inline_only_nop.take()
             && matches!(insn, Insn::Jump(op::GOTO, _))
