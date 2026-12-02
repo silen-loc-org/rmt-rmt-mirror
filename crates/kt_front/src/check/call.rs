@@ -15,6 +15,7 @@ use super::infer::Inference;
 use super::lookup::{self, ImportKind, Member};
 use super::{Checker, ReceiverValue, TowerElement};
 use crate::fir::{Argument, Expr};
+use crate::fir::{LocalKind, Statement};
 use crate::names::ClassId;
 use crate::relations::is_nothing;
 use crate::session::substitute;
@@ -2001,6 +2002,73 @@ impl<'s, 'a> Checker<'s, 'a> {
                 Mapped::Default => Argument::Default,
             });
         }
+        // Named arguments out of the parameters' order are evaluated in source order, into
+        // temporaries, before the call.
+        // Kotlin: compiler/fir/fir2ir/src/org/jetbrains/kotlin/fir/backend/generators/CallAndReferenceGenerator.kt:applyArgumentsWithReorderingIfNeeded
+        let mut dispatch_receiver = candidate.dispatch;
+        let mut extension_receiver = candidate.extension;
+        let mut frozen: Vec<Statement<'a>> = Vec::new();
+        let source_params: Vec<usize> = (0..args.len())
+            .filter_map(|source| {
+                mapping.iter().position(|mapped| match mapped {
+                    Mapped::Single(index) => *index == source,
+                    Mapped::Vararg(indices) => indices.contains(&source),
+                    Mapped::Default => false,
+                })
+            })
+            .collect();
+        let reordered = source_params.windows(2).any(|pair| pair[1] < pair[0]);
+        let side_effects = call_args.iter().any(|arg| match arg {
+            Argument::Value(value) => !no_side_effects(value),
+            Argument::Vararg(..) => true,
+            Argument::Default => false,
+        });
+        if reordered
+            && side_effects
+            && mapping
+                .iter()
+                .all(|mapped| matches!(mapped, Mapped::Single(_) | Mapped::Default))
+        {
+            let mut freeze = |checker: &mut Self, value: Expr<'a>| -> Expr<'a> {
+                if checker.unchanging(&value) {
+                    return value;
+                }
+                let ty = value.ty();
+                let id = checker.declare_local("<tmp>", ty.clone(), LocalKind::Temporary, line);
+                frozen.push(Statement::Local {
+                    id,
+                    value: Some(value),
+                    line: 0,
+                });
+                Expr::GetLocal { id, ty, line }
+            };
+            if let Some(receiver) = dispatch_receiver.take() {
+                dispatch_receiver = Some(freeze(self, receiver));
+            }
+            if let Some(receiver) = extension_receiver.take() {
+                extension_receiver = Some(freeze(self, receiver));
+            }
+            for &param in &source_params {
+                if let Argument::Value(value) = &mut call_args[param] {
+                    let taken = std::mem::replace(value, Checker::error_expr(line));
+                    *value = freeze(self, taken);
+                }
+            }
+        }
+        let wrap = |call: Expr<'a>, frozen: Vec<Statement<'a>>| -> Expr<'a> {
+            if frozen.is_empty() {
+                return call;
+            }
+            let ty = call.ty();
+            let mut statements = frozen;
+            statements.push(Statement::Expr(call));
+            Expr::Block {
+                statements,
+                ty,
+                line,
+                end_line: line,
+            }
+        };
         if candidate.constructor_class.is_some() {
             let call = Expr::New {
                 constructor: candidate.function,
@@ -2013,7 +2081,7 @@ impl<'s, 'a> Checker<'s, 'a> {
             if fell_back {
                 self.mark_unconstrained(&call);
             }
-            return Ok(call);
+            return Ok(wrap(call, frozen));
         }
         if candidate.sam.is_some() {
             // `Filter { ... }`: the lambda converted to the interface, which is its abstract method.
@@ -2042,8 +2110,8 @@ impl<'s, 'a> Checker<'s, 'a> {
         }
         let call = Expr::Call {
             function: candidate.function,
-            dispatch: candidate.dispatch.map(Box::new),
-            extension: candidate.extension.map(Box::new),
+            dispatch: dispatch_receiver.map(Box::new),
+            extension: extension_receiver.map(Box::new),
             type_args,
             args: call_args,
             safe: false,
@@ -2054,7 +2122,17 @@ impl<'s, 'a> Checker<'s, 'a> {
         if fell_back {
             self.mark_unconstrained(&call);
         }
-        Ok(call)
+        Ok(wrap(call, frozen))
+    }
+
+    /// Whether a value is the same wherever it is read (a constant, `this`, an object, a `val`).
+    // Kotlin: compiler/ir/ir.tree/src/org/jetbrains/kotlin/ir/util/IrUtils.kt:isUnchanging
+    fn unchanging(&self, value: &Expr<'a>) -> bool {
+        match value {
+            Expr::Const { .. } | Expr::This { .. } | Expr::Object { .. } => true,
+            Expr::GetLocal { id, .. } => !matches!(self.locals[*id as usize].kind, LocalKind::Var),
+            _ => false,
+        }
     }
 
     /// Whether the input types of a lambda for this parameter type are known: each of their type
@@ -2245,6 +2323,14 @@ fn integer_fits(target: &Type) -> bool {
         Type::Param { .. } | Type::Error => true,
         Type::Flexible(..) => true,
     }
+}
+
+/// Whether evaluating a value has no effect (a constant or a read of a local).
+fn no_side_effects(value: &Expr<'_>) -> bool {
+    matches!(
+        value,
+        Expr::Const { .. } | Expr::GetLocal { .. } | Expr::This { .. }
+    )
 }
 
 /// Maps arguments to parameters: positional ones in order (a `vararg` takes all that follow),

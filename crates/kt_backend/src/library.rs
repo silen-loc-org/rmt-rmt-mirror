@@ -2068,6 +2068,25 @@ pub fn expand<'a>(
                 source_of.insert(slot_of[index], erasure.clone());
                 erasure.clone()
             } else if matches!(types[index], Type::Param { .. }) {
+                // The erased result of a generic call (`last()` is `Object`) is cast to the call's
+                // type first, as kotlinc materializes a call at its type.
+                let pushed = match value {
+                    Expr::Call { function, .. }
+                        if pushed == OBJECT
+                            && matches!(function.return_type, Type::Param { .. })
+                            && matches!(value.ty(), Type::Class { .. })
+                            && code::descriptor(&value.ty())
+                                .is_ok_and(|d| d.starts_with('L') && d != OBJECT) =>
+                    {
+                        let wanted = code::descriptor(&value.ty())?;
+                        code.insn(Insn::Type(
+                            op::CHECKCAST,
+                            wanted[1..wanted.len() - 1].to_owned(),
+                        ));
+                        wanted
+                    }
+                    _ => pushed,
+                };
                 source_of.insert(slot_of[index], pushed.clone());
                 pushed
             } else {
@@ -3461,7 +3480,7 @@ fn inline_lambda<'a>(
             ));
         }
         let body_end = code.here();
-        code.close_scope(scope, body_end);
+        code.close_lambda_scope(scope, body_end, parameter_start);
         if returns {
             if let Some(line) = invoke_line {
                 raw_line(code, line);
@@ -3498,7 +3517,7 @@ fn inline_lambda<'a>(
             }
         }
         let body_end = code.here();
-        code.close_scope(scope, body_end);
+        code.close_lambda_scope(scope, body_end, parameter_start);
         if boxes && !box_in_scope {
             lambda::box_value(code, &result);
         }

@@ -712,7 +712,8 @@ impl<'a> Code<'a> {
                 return slot;
             }
             self.parameters.push(node);
-        } else {
+        } else if !node.name.starts_with('<') || node.name == "<unused var>" {
+            // A temporary (`<tmp>`) has no entry in the table.
             self.open.push(node);
         }
         self.next_slot += width(descriptor);
@@ -748,6 +749,22 @@ impl<'a> Code<'a> {
     /// Closes a scope at `label`: its variables end there, and its slots are free again.
     pub fn close_scope(&mut self, scope: Scope, label: usize) {
         for mut node in self.open.split_off(scope.open) {
+            node.end = label;
+            self.closed.push(node);
+        }
+        self.next_slot = scope.slot;
+    }
+
+    /// Closes the scope of an inlined lambda: its parameters (the variables that start at
+    /// `parameters`) are listed after its other locals, as the table of the lambda's own method
+    /// lists them.
+    pub fn close_lambda_scope(&mut self, scope: Scope, label: usize, parameters: usize) {
+        let mut nodes = self.open.split_off(scope.open);
+        let (mut params, others): (Vec<_>, Vec<_>) =
+            nodes.drain(..).partition(|node| node.start == parameters);
+        let mut ordered = others;
+        ordered.append(&mut params);
+        for mut node in ordered {
             node.end = label;
             self.closed.push(node);
         }
@@ -1715,6 +1732,32 @@ fn expression_inner<'a>(
                     false,
                 ));
                 return Ok("Ljava/lang/String;".to_owned());
+            }
+            // `hashCode()` of a primitive is its wrapper's static `hashCode` (`Long.hashCode(J)`).
+            if let (Some(receiver), "hashCode", []) =
+                (dispatch, function.name.as_str(), args.as_slice())
+                && let Ok(primitive) = descriptor(&receiver.ty())
+                && let Some(wrapper) = match primitive.as_str() {
+                    "I" => Some("java/lang/Integer"),
+                    "J" => Some("java/lang/Long"),
+                    "D" => Some("java/lang/Double"),
+                    "F" => Some("java/lang/Float"),
+                    "C" => Some("java/lang/Character"),
+                    "Z" => Some("java/lang/Boolean"),
+                    "S" => Some("java/lang/Short"),
+                    "B" => Some("java/lang/Byte"),
+                    _ => None,
+                }
+            {
+                expression(code, facades, receiver)?;
+                code.insn(Insn::Method(
+                    op::INVOKESTATIC,
+                    wrapper.to_owned(),
+                    "hashCode".to_owned(),
+                    format!("({primitive})I"),
+                    false,
+                ));
+                return Ok("I".to_owned());
             }
             // `Int.compareTo(Int)` / `Long.compareTo(Long)` is `Intrinsics.compare`.
             if let (Some(receiver), Owner::Class(class), "compareTo", [Argument::Value(other)]) = (
@@ -7989,6 +8032,15 @@ fn statement_after<'a>(
                 Expr::Call { function, ty, .. } if function.flags.inline => {
                     Some(code.temporary(&descriptor(ty)?))
                 }
+                // A call whose arguments are reordered into temporaries (`Block`) has them after
+                // the local; in an inlined lambda, whose locals kotlinc remaps, after them.
+                Expr::Block { ty, .. } => {
+                    if code.marker_scope.is_empty() && code.lambda_scope.is_empty() {
+                        Some(code.temporary(&descriptor(ty)?))
+                    } else {
+                        None
+                    }
+                }
                 // Any other value's temporaries come after the local's slot, as kotlinc allocates it first.
                 _ => match code.types.get(id).cloned() {
                     // A call of a lambda is expanded in place, and its body's locals come first.
@@ -8048,6 +8100,12 @@ fn statement_after<'a>(
                 code.line_keeping(*declaration_line);
             }
             name_inline_local(code, *id);
+            // In an inlined lambda the local of a reordered call takes the slot after its
+            // temporaries, and is listed as a reserved one is.
+            let reserved = match (reserved, value) {
+                (None, Expr::Block { .. }) => Some(code.temporary(&descriptor)),
+                (reserved, _) => reserved,
+            };
             match reserved {
                 Some(slot) => {
                     code.store(&descriptor, slot);
