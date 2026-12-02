@@ -1017,6 +1017,190 @@ fn is_inline_only(facades: &Module<'_>, function: &FunctionSymbol<'_>) -> bool {
 }
 
 /// The first slot that the body of a method loads, after its parameter checks.
+/// Whether kotlinc can evaluate the arguments of a call of this body in place: the body loads every
+/// argument once, in order, before anything with a side effect, a jump or a protected range, and
+/// never reads or writes an argument after that.
+// Kotlin: compiler/backend/src/org/jetbrains/kotlin/codegen/inline/inlineArgumentsInPlace.kt:canInlineArgumentsInPlace
+fn can_inline_arguments_in_place(code: &CodeNode, descriptors: &[String]) -> bool {
+    let widths: Vec<u32> = descriptors.iter().map(|d| Kind::width(d)).collect();
+    let end: u32 = widths.iter().sum();
+    let starts: HashSet<usize> = code.handlers.iter().map(|handler| handler.start).collect();
+    let prohibited = |insn: &Insn| match insn {
+        Insn::Jump(..) | Insn::TableSwitch { .. } | Insn::LookupSwitch { .. } => true,
+        Insn::Op(opcode) => {
+            (op::IRETURN..=op::RETURN).contains(opcode)
+                || *opcode == op::ATHROW
+                || matches!(*opcode, op::MONITORENTER | op::MONITOREXIT)
+                || matches!(*opcode, op::IDIV | op::LDIV | op::IREM | op::LREM)
+                || (op::IALOAD..=op::SALOAD).contains(opcode)
+                || (op::IASTORE..=op::SASTORE).contains(opcode)
+        }
+        Insn::Field(opcode, owner, name, _) => match *opcode {
+            op::PUTSTATIC | op::PUTFIELD => true,
+            op::GETSTATIC => !matches!(
+                (owner.as_str(), name.as_str()),
+                ("kotlin/Result", "Companion") | ("kotlin/_Assertions", "ENABLED")
+            ),
+            _ => false,
+        },
+        Insn::Method(..) | Insn::InvokeDynamic(..) => true,
+        Insn::Type(opcode, _) => matches!(*opcode, op::CHECKCAST | op::ANEWARRAY),
+        Insn::IntOp(opcode, _) => *opcode == op::NEWARRAY,
+        Insn::MultiANewArray(..) => true,
+        _ => false,
+    };
+    let insns = &code.insns;
+    let mut expected = 0u32;
+    let mut argument = 0usize;
+    let mut index = 0;
+    while index < insns.len() && expected < end {
+        let insn = &insns[index];
+        if let Insn::Label(label) = insn
+            && starts.contains(label)
+        {
+            return false;
+        }
+        if let Insn::Var(opcode, slot) = insn {
+            let slot = *slot as u32;
+            if (op::ISTORE..=op::ASTORE).contains(opcode) && slot < end {
+                return false;
+            }
+            if (op::ILOAD..=op::ALOAD).contains(opcode) {
+                if *opcode == op::ALOAD && is_parameter_check(insns, index) {
+                    index += 3;
+                    continue;
+                }
+                if slot == expected {
+                    expected += widths[argument];
+                    argument += 1;
+                    index += 1;
+                    while matches!(&insns.get(index), Some(Insn::Var(o, s)) if o == opcode && *s as u32 == slot)
+                    {
+                        index += 1;
+                    }
+                    continue;
+                } else if slot < end {
+                    return false;
+                }
+                index += 1;
+                continue;
+            }
+        }
+        if let Insn::Iinc(slot, _) = insn
+            && (*slot as u32) < end
+        {
+            return false;
+        }
+        if prohibited(insn) {
+            return false;
+        }
+        index += 1;
+    }
+    if expected < end {
+        return false;
+    }
+    insns[index..].iter().all(|insn| match insn {
+        Insn::Var(_, slot) | Insn::Iinc(slot, _) => (*slot as u32) >= end,
+        _ => true,
+    })
+}
+
+/// Whether an argument can be evaluated in place: `None` when its code stores a local (an inline
+/// call that is not `@InlineOnly` or that takes a lambda, a `when`, a `try`, a block), which makes
+/// kotlinc keep all the call's arguments in locals; otherwise whether it has an inline call in it.
+// Kotlin: compiler/backend/src/org/jetbrains/kotlin/codegen/inline/InplaceArgumentsMethodTransformer.kt:isUnsafeToMove
+fn movable_argument(facades: &Module<'_>, expr: &Expr<'_>) -> Option<bool> {
+    fn values<'r, 'a>(args: &'r [Argument<'a>]) -> Option<Vec<&'r Expr<'a>>> {
+        let mut values = Vec::new();
+        for arg in args {
+            match arg {
+                Argument::Value(Expr::Lambda(_)) => return None,
+                Argument::Value(value) => values.push(value),
+                Argument::Vararg(elements, _) => values.extend(elements.iter().map(|(_, e)| e)),
+                Argument::Default => {}
+            }
+        }
+        Some(values)
+    }
+    fn all<'r, 'a: 'r>(
+        facades: &Module<'_>,
+        exprs: impl IntoIterator<Item = &'r Expr<'a>>,
+    ) -> Option<bool> {
+        let mut inline = false;
+        for expr in exprs {
+            inline |= movable_argument(facades, expr)?;
+        }
+        Some(inline)
+    }
+    match expr {
+        Expr::Const { .. }
+        | Expr::GetLocal { .. }
+        | Expr::This { .. }
+        | Expr::Object { .. }
+        | Expr::EnumEntry { .. }
+        | Expr::ClassLiteral { .. } => Some(false),
+        Expr::Call {
+            function,
+            dispatch,
+            extension,
+            args,
+            ..
+        } => {
+            let inner = all(
+                facades,
+                dispatch
+                    .iter()
+                    .chain(extension.iter())
+                    .map(|e| &**e)
+                    .chain(values(args)?),
+            )?;
+            if function.flags.inline {
+                if function.flags.body_class.is_none() || !is_inline_only(facades, function) {
+                    return None;
+                }
+                return Some(true);
+            }
+            Some(inner)
+        }
+        Expr::New { args, .. } => all(facades, values(args)?),
+        Expr::GetProperty {
+            dispatch,
+            extension,
+            ..
+        } => all(
+            facades,
+            dispatch.iter().chain(extension.iter()).map(|e| &**e),
+        ),
+        Expr::TypeOp { operand, .. } | Expr::NotNull { operand, .. } => {
+            movable_argument(facades, operand)
+        }
+        Expr::Template { parts, .. } => all(facades, parts),
+        _ => None,
+    }
+}
+
+/// Whether the body starts (after labels and parameter checks) with the loads of its arguments, in
+/// order, one after the other.
+fn starts_with_argument_loads(code: &CodeNode, slot_of: &[u32]) -> bool {
+    let insns = &code.insns;
+    let mut index = 0;
+    let mut next = 0;
+    while index < insns.len() && next < slot_of.len() {
+        match &insns[index] {
+            Insn::Label(_) => index += 1,
+            Insn::Var(op::ALOAD, _) if is_parameter_check(insns, index) => index += 3,
+            Insn::Var(opcode, slot)
+                if (op::ILOAD..=op::ALOAD).contains(opcode) && *slot as u32 == slot_of[next] =>
+            {
+                next += 1;
+                index += 1;
+            }
+            _ => return false,
+        }
+    }
+    next == slot_of.len()
+}
+
 fn first_load(code: &CodeNode) -> Option<u32> {
     let insns = &code.insns;
     let mut index = 0;
@@ -1425,6 +1609,9 @@ pub fn expand<'a>(
     // An expansion of a library function is nested in the expansion of the caller's inline function too.
     code.expansions += 1;
     let defer_call_line = std::mem::take(&mut code.defer_call_line);
+    // An expansion that is an argument evaluated in place: the call that it is an argument of has
+    // marked its line already, before its arguments, so the return of this one has no line.
+    let in_place_argument = std::mem::take(&mut code.in_place_argument);
     let part = function
         .flags
         .body_class
@@ -1714,9 +1901,31 @@ pub fn expand<'a>(
                     if *s0 as u32 == slot_of[0] && *s1 as u32 == slot_of[1]
             )
         };
+    // kotlinc evaluates the arguments of an `@InlineOnly` function without lambda parameters in
+    // place when its body loads them all first, in order, and never again: no argument is stored,
+    // and the body's loads of them are left out (`received += p1` is `getfield; aload_1; add`).
+    // Only a body that starts with those loads is handled here (`toRegex`'s `new; dup` first is
+    // `const_receiver`).
+    // Kotlin: compiler/ir/backend.jvm/codegen/src/org/jetbrains/kotlin/backend/jvm/codegen/IrInlineCodegen.kt:canInlineArgumentsInPlace
+    let in_place = library.inline_only
+        && lambda_slots.is_empty()
+        && !passed.is_empty()
+        && const_receiver.is_none()
+        && !swap_second
+        && passed.iter().all(|parameter| {
+            matches!(parameter, Passed::Value(value)
+                if !matches!(value, Expr::GetLocal { id, .. } if *id == code::STACKED))
+        })
+        && passed.iter().all(|parameter| {
+            matches!(parameter, Passed::Value(value) if movable_argument(facades, value).is_some())
+        })
+        && can_inline_arguments_in_place(&library.code, &descriptors)
+        && starts_with_argument_loads(&library.code, &slot_of)
+        && !requires_empty_stack(&library.code);
     let mut pushed_receiver: Option<String> = None;
     let mut deferred_call_line = false;
     if const_receiver.is_none()
+        && !in_place
         && let (Some(Passed::Value(value)), true) = (passed.first(), receiver.is_some())
         && !aliases.contains_key(&slot_of[0])
         && !matches!(value, Expr::GetLocal { id, .. } if *id == code::STACKED)
@@ -1747,6 +1956,26 @@ pub fn expand<'a>(
         || const_receiver.is_some())
         && code.take_line_at_end(call_line))
     .then_some(call_line);
+    // The body's line (the call's) is before the arguments, which kotlinc moves into the body. An
+    // argument with an inline call in it leaves a `nop` on the line where it was.
+    if in_place && code.in_reference {
+        // A reference has no lines but the one that an aliased receiver takes at its load.
+        if let Some(line) = alias_line.take() {
+            code.line(line);
+        }
+    }
+    if in_place && !code.in_reference {
+        alias_line = None;
+        if passed.iter().any(|parameter| {
+            matches!(parameter, Passed::Value(value) if movable_argument(facades, value) == Some(true))
+        }) {
+            code.line(call_line);
+            code.op(op::NOP);
+            code.line_again(call_line);
+        } else {
+            code.line(call_line);
+        }
+    }
     let skipped_slots = u32::from(const_receiver.is_some()) + u32::from(swap_second);
     let block = local_count(&library.code)
         .max(next_parameter)
@@ -1779,14 +2008,14 @@ pub fn expand<'a>(
     let mut source_of: HashMap<u32, String> = HashMap::new();
     // A receiver that is already on the stack (of a safe call), and that the body reads first and
     // only once, stays there: its load in the body is left out, as kotlinc does.
-    let mut skip_load: Option<u32> = None;
+    let mut skip_loads: HashSet<u32> = HashSet::new();
     let mut stacked_slots: Vec<u32> = Vec::new();
     for (index, parameter) in passed.iter().enumerate() {
         if index == 0 && const_receiver.is_some() {
             continue;
         }
         if let Passed::Value(value) = parameter {
-            if aliases.contains_key(&slot_of[index]) {
+            if aliases.contains_key(&slot_of[index]) && !in_place {
                 continue;
             }
             if let Expr::GetLocal { id, .. } = value
@@ -1798,13 +2027,18 @@ pub fn expand<'a>(
                 code.stacked
                     .take()
                     .ok_or_else(|| "a receiver on the stack is missing".to_owned())?;
-                skip_load = Some(slot_of[index]);
+                skip_loads.insert(slot_of[index]);
                 stacked_slots.push(slot_of[index]);
                 continue;
             }
             let pushed = match pushed_receiver.take() {
                 Some(pushed) if index == 0 => pushed,
-                _ => expression(code, facades, value)?,
+                _ => {
+                    code.in_place_argument = in_place;
+                    let pushed = expression(code, facades, value);
+                    code.in_place_argument = false;
+                    pushed?
+                }
             };
             let erasure = &descriptors[index];
             let stored = if matches!(types[index], Type::Param { .. })
@@ -1842,6 +2076,11 @@ pub fn expand<'a>(
                 checkcast_parameter(code, value, &pushed, &types[index])?;
                 descriptors[index].clone()
             };
+            if in_place {
+                skip_loads.insert(slot_of[index]);
+                stacked_slots.push(slot_of[index]);
+                continue;
+            }
             // An `@InlineOnly` body's receiver store is the store of its lambda's parameter, which
             // is on the call's line.
             if index == 0 && receiver_is_inline_call && library.inline_only {
@@ -1876,7 +2115,12 @@ pub fn expand<'a>(
     // The body of an `@InlineOnly` function is on the call's line, which starts after the
     // arguments (a receiver on an earlier line, `x\n.apply { }`, keeps its own line).
     // An aliased receiver takes the line at its first load instead (`alias_line`).
-    if library.inline_only && !code.in_reference && !defer_call_line && alias_line.is_none() {
+    if library.inline_only
+        && !code.in_reference
+        && !defer_call_line
+        && alias_line.is_none()
+        && !in_place
+    {
         code.line(call_line);
     }
 
@@ -1889,7 +2133,7 @@ pub fn expand<'a>(
     let mut stack_spills: Vec<(u16, Kind)> = Vec::new();
     if requires_empty_stack(&library.code)
         && !code.in_reference
-        && skip_load.is_none()
+        && skip_loads.is_empty()
         && !swap_second
         && let Some(stack) = caller_stack(code)
     {
@@ -2328,9 +2572,13 @@ pub fn expand<'a>(
                         && receiver_cast.is_none()
                         && result_cast.is_none()
                         && !(*opcode == op::RETURN && unit_expansion)
+                        && !(*opcode == op::RETURN
+                            && library.inline_only
+                            && lambda_slots.is_empty())
                     {
                         // After spilled values, the line follows their reload.
-                        if stack_spills.is_empty() {
+                        if in_place_argument {
+                        } else if stack_spills.is_empty() {
                             code.line_again(call_line);
                         } else {
                             line_after_reload = true;
@@ -2342,8 +2590,7 @@ pub fn expand<'a>(
             }
             Insn::Op(opcode) => code.op(*opcode),
             Insn::Var(opcode, slot) => {
-                if *opcode == op::ALOAD && skip_load == Some(*slot as u32) {
-                    skip_load = None;
+                if (op::ILOAD..=op::ALOAD).contains(opcode) && skip_loads.remove(&(*slot as u32)) {
                 } else if *opcode == op::ALOAD
                     && *slot as u32 == slot_of[0]
                     && let Some(expr) = const_receiver.take()

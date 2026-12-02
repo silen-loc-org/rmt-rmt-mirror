@@ -237,7 +237,8 @@ pub fn class<'a>(
         // A property with a getter expression and no initializer has no backing field. A delegated
         // property's field holds its delegate, `name$delegate`, which is a `Lazy`.
         let delegate = delegate_of(checked, &property.name);
-        let overriding = overrides(property);
+        // An `override` or `open` property has the open modality in its flags.
+        let overriding = overrides(property) || property.modality == Modality::Open;
         if delegate.is_some() && property.visibility == Visibility::Private {
             return Err(format!(
                 "class {name}: private delegated properties are not lowered yet"
