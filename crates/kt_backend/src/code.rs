@@ -1175,6 +1175,7 @@ impl<'a> Code<'a> {
             }
         }
         // The spill sites are instruction indices, so the `nop`s go after they are rewritten.
+        let insns = remove_box_unbox(insns);
         let insns = remove_redundant_nops(insns, &self.lines, &locals, &self.handlers);
         CodeNode {
             label_count: self.label_count,
@@ -4362,6 +4363,7 @@ fn get_property<'a>(
     let through_value = has_field
         && !inside
         && !through_getter
+        && !overriding
         && symbol.modality == kt_front::symbols::Modality::Final
         && facades.companion_of(&owner).is_none()
         && code.this_class.as_deref() == Some(owner.as_str())
@@ -5172,6 +5174,54 @@ pub(crate) fn is_function_invoke(value: &Expr<'_>) -> bool {
 }
 
 /// `new C(args)`: the object is created, duplicated under the arguments, and its constructor called.
+/// kotlinc's redundant boxing elimination in its simplest case: a primitive boxed and at once
+/// unboxed (`Character.valueOf(C); checkcast Character; charValue()`, a primitive given to an
+/// inlined lambda through `Function1.invoke`'s `Object`) stays the primitive.
+// Kotlin: compiler/backend/src/org/jetbrains/kotlin/codegen/optimization/boxing/RedundantBoxingMethodTransformer.kt:transform
+fn remove_box_unbox(insns: Vec<Insn>) -> Vec<Insn> {
+    let unbox_name = |primitive: &str| match primitive {
+        "I" => Some("intValue"),
+        "J" => Some("longValue"),
+        "D" => Some("doubleValue"),
+        "F" => Some("floatValue"),
+        "C" => Some("charValue"),
+        "Z" => Some("booleanValue"),
+        "S" => Some("shortValue"),
+        "B" => Some("byteValue"),
+        _ => None,
+    };
+    let mut out: Vec<Insn> = Vec::with_capacity(insns.len());
+    let mut index = 0;
+    while index < insns.len() {
+        if let Insn::Method(op::INVOKESTATIC, wrapper, name, descriptor, false) = &insns[index]
+            && name == "valueOf"
+            && descriptor.len() > 3
+            && descriptor.starts_with('(')
+            && descriptor[2..].starts_with(')')
+            && let Some(unbox) = unbox_name(&descriptor[1..2])
+        {
+            let primitive = &descriptor[1..2];
+            let mut next = index + 1;
+            if matches!(insns.get(next), Some(Insn::Type(op::CHECKCAST, class)) if class == wrapper || class == "java/lang/Number")
+            {
+                next += 1;
+            }
+            if let Some(Insn::Method(op::INVOKEVIRTUAL, owner, method, unboxed, _)) =
+                insns.get(next)
+                && (owner == wrapper || owner == "java/lang/Number")
+                && method == unbox
+                && *unboxed == format!("(){primitive}")
+            {
+                index = next + 1;
+                continue;
+            }
+        }
+        out.push(insns[index].clone());
+        index += 1;
+    }
+    out
+}
+
 /// The pseudo-opcode of an optional `nop` (`Code::optional_nop`); none is left after `finish`.
 pub const OPTIONAL_NOP: i32 = -2;
 

@@ -726,7 +726,7 @@ impl<'s, 'a> Checker<'s, 'a> {
         let mut delegates = Vec::new();
         let mut entry_calls: Vec<Option<Expr<'a>>> = Vec::new();
         let mut entry_locals: Vec<Local> = Vec::new();
-        self.with_constructor_parameters(&class, declaration, false, |checker| {
+        self.with_constructor_parameters_for(&class, declaration, false, true, |checker| {
             if let (Some(primary), Some(constructor)) =
                 (&declaration.primary_constructor, class.constructors.first())
             {
@@ -955,8 +955,26 @@ impl<'s, 'a> Checker<'s, 'a> {
         hidden_in_lambdas: bool,
         f: impl FnOnce(&mut Self) -> Result<R, String>,
     ) -> Result<R, String> {
+        self.with_constructor_parameters_for(class, declaration, hidden_in_lambdas, false, f)
+    }
+
+    /// Runs `f` with the primary constructor's parameters in a local scope; `arguments` is the
+    /// supertype list and the defaults, where every parameter is the parameter.
+    fn with_constructor_parameters_for<R>(
+        &mut self,
+        class: &ClassSymbol<'a>,
+        declaration: &'a ClassDeclaration,
+        hidden_in_lambdas: bool,
+        arguments: bool,
+        f: impl FnOnce(&mut Self) -> Result<R, String>,
+    ) -> Result<R, String> {
         let saved_locals = std::mem::take(&mut self.locals);
         let saved_scopes = std::mem::take(&mut self.scopes);
+        // Only a parameter that is also a property of the class (`val`, `var`) is hidden in the
+        // lambdas and objects of an initializer, which read the property instead; a plain
+        // parameter stays visible and is captured (derived from kotlinc output: `BiDiLensSpec`'s
+        // `object` captures `location`, `LensSpec`'s reads `this.location`).
+        self.scopes.push(LocalScope::default());
         self.scopes.push(LocalScope {
             hidden_in_lambdas,
             ..LocalScope::default()
@@ -965,12 +983,29 @@ impl<'s, 'a> Checker<'s, 'a> {
             (&declaration.primary_constructor, class.constructors.first())
         {
             for (parameter, value) in primary.parameters.iter().zip(&constructor.params) {
-                self.declare_local(
+                let id = self.declare_local(
                     &parameter.name,
                     value.ty.clone(),
                     LocalKind::Parameter,
                     parameter.line,
                 );
+                if hidden_in_lambdas && parameter.property.is_none() {
+                    let scopes = self.scopes.len();
+                    if let Some(scope) = self.scopes.get_mut(scopes - 1) {
+                        scope.values.remove(&parameter.name);
+                    }
+                    if let Some(scope) = self.scopes.get_mut(scopes - 2) {
+                        scope.values.insert(parameter.name.clone(), id);
+                    }
+                }
+                // In an initializer or an `init` block, a parameter that is a property is the
+                // property (`init { d }` reads `this.d`, by its getter when it is open).
+                if !arguments && parameter.property.is_some() {
+                    let scopes = self.scopes.len();
+                    for scope in &mut self.scopes[scopes - 2..] {
+                        scope.values.remove(&parameter.name);
+                    }
+                }
             }
         }
         let result = f(self);

@@ -5098,11 +5098,25 @@ fn anonymous_class<'a>(
                 ("this$0".to_owned(), "$receiver".to_owned(), descriptor)
             }
         };
+        // The `this` of a generic class is the class with its own type parameters
+        // (`BiDiLensSpec<TIN;TOUT;>`).
+        let this_generic = match capture {
+            Capture::This => {
+                let outer = &descriptor[1..descriptor.len() - 1];
+                let scope = facades.class_type_scope(outer);
+                (!scope.is_empty()).then(|| {
+                    let arguments: String =
+                        scope.iter().map(|(_, name)| format!("T{name};")).collect();
+                    format!("L{outer}<{arguments}>;")
+                })
+            }
+            _ => None,
+        };
         let field_signature = match capture {
             Capture::Local { ty, .. } | Capture::Receiver { ty, .. } => {
                 generic_property_signature(ty, &enclosing_scope, facades)?
             }
-            _ => None,
+            _ => this_generic.clone(),
         };
         field_nodes.push(FieldNode {
             access: op::ACC_FINAL | op::ACC_SYNTHETIC,
@@ -5117,7 +5131,7 @@ fn anonymous_class<'a>(
             Capture::Local { ty, .. } | Capture::Receiver { ty, .. } => {
                 parameter_generic_signature_in(ty, &enclosing_scope, facades)?
             }
-            _ => None,
+            _ => this_generic,
         };
         captured_values.push(AnonymousParameter {
             field: Some(field),
@@ -5389,7 +5403,17 @@ fn anonymous_class<'a>(
                 Some((outer, _)) if !facades.is_interface(&outer) => outer,
                 _ => owner_name,
             };
-            (enclosing, None)
+            // An object that captures a constructor parameter is made in the constructor, which
+            // encloses it (derived from kotlinc output: `BiDiLensSpec$multi$1`).
+            let captures_parameter = checked
+                .captures
+                .iter()
+                .any(|(capture, _)| matches!(capture, kt_front::fir::Capture::Local { .. }));
+            let method = captures_parameter
+                .then(|| facades.primary_constructor(&enclosing))
+                .flatten()
+                .map(|descriptor| ("<init>".to_owned(), descriptor.to_owned()));
+            (enclosing, method)
         }),
     };
     Ok(ClassNode {

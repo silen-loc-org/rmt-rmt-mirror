@@ -170,6 +170,8 @@ pub struct Module<'a> {
     /// Internal names of `enum class` declarations in the module (`data class` `equals` compares
     /// enum fields with `if_acmpeq` instead of `Intrinsics.areEqual`).
     enum_classes: std::collections::HashSet<String>,
+    /// The JVM descriptor of the primary constructor of each class of the module.
+    primary_constructors: HashMap<String, String>,
     /// Mangled module name suffix for `internal` members (`http4k_core`, or `main` by default).
     module_suffix: String,
     /// Each source class's `(type_params, supertypes)`, for substituting inherited `$DefaultImpls`
@@ -510,6 +512,17 @@ impl<'a> Module<'a> {
                 .filter(|class| class.symbol.kind == kt_front::symbols::ClassKind::Enum)
                 .map(|class| class.symbol.id.internal_name())
                 .collect(),
+            primary_constructors: check
+                .classes
+                .iter()
+                .flatten()
+                .filter_map(|class| {
+                    let constructor = class.symbol.constructors.first()?;
+                    let descriptor = crate::code::function_descriptor(constructor).ok()?;
+                    let parameters = &descriptor[..descriptor.rfind(')')? + 1];
+                    Some((class.symbol.id.internal_name(), format!("{parameters}V")))
+                })
+                .collect(),
             module_suffix: module.unwrap_or("main").replace('-', "_"),
             class_hierarchy,
             class_scopes: check
@@ -535,6 +548,11 @@ impl<'a> Module<'a> {
                 })
                 .collect(),
         }
+    }
+
+    /// The JVM descriptor of a module class's primary constructor.
+    pub fn primary_constructor(&self, internal: &str) -> Option<&str> {
+        self.primary_constructors.get(internal).map(String::as_str)
     }
 
     /// Whether a class (in this module or on the classpath) is an `enum class`.

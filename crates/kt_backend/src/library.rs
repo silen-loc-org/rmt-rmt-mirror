@@ -1939,7 +1939,15 @@ pub fn expand<'a>(
     let mut inline_only_receiver = false;
     if const_receiver.is_none()
         && !in_place
-        && let (Some(Passed::Value(value)), true) = (passed.first(), receiver.is_some())
+        && let (Some(Passed::Value(value)), true) = (
+            passed.first(),
+            // A first value argument that is an inline call is evaluated before the body's slots
+            // are taken too: kotlinc takes a parameter's slot when it stores it (`require(s.none
+            // { .. })` puts `none`'s locals first).
+            receiver.is_some()
+                || matches!(passed.first(), Some(Passed::Value(Expr::Call { function, .. }))
+                    if function.flags.inline && function.flags.body_class.is_some()),
+        )
         && !aliases.contains_key(&slot_of[0])
         && !matches!(value, Expr::GetLocal { id, .. } if *id == code::STACKED)
     {
@@ -2006,7 +2014,7 @@ pub fn expand<'a>(
     // An `@InlineOnly` body whose receiver is an inline call starts one slot after the first free
     // one (derived from kotlinc output: `xs.map { .. }.let { y -> .. }` stores `y` in slot 2 after
     // `xs` in slot 0).
-    if receiver_is_inline_call && library.inline_only {
+    if receiver_is_inline_call && library.inline_only && receiver.is_some() {
         code.reserve(1);
     }
     let base = code.reserve(block);
