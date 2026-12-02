@@ -63,6 +63,9 @@ pub struct TypeParamData {
     pub variance: Variance,
     pub reified: bool,
     pub bounds: Vec<Type>,
+    /// Whether the bounds are written in the source (`T : Any?` is kept in the metadata; an
+    /// implicit `Any?` is not).
+    pub written_bounds: bool,
 }
 
 #[derive(Debug, Clone)]

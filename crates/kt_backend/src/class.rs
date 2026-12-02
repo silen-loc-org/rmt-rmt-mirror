@@ -4879,8 +4879,12 @@ fn metadata_type_parameters(
                 Variance::Out => 1,
                 Variance::Invariant => 2,
             };
-            let bounds =
-                crate::facade::metadata_bounds(&facades.type_param_bounds(*id), &[], scope)?;
+            let bounds = crate::facade::metadata_bounds(
+                &facades.type_param_bounds(*id),
+                &[],
+                scope,
+                facades.written_bounds(*id),
+            )?;
             Ok((name.clone(), variance, bounds))
         })
         .collect()

@@ -1821,10 +1821,11 @@ pub(crate) fn metadata_bounds(
     bounds: &[kt_front::types::Type],
     class_scope: &[(kt_front::types::TypeParamId, String)],
     scope: &[(kt_front::types::TypeParamId, String)],
+    written: bool,
 ) -> Result<Vec<kt_metadata::TypeSignature>, String> {
     bounds
         .iter()
-        .filter(|bound| !is_default_any_bound(bound))
+        .filter(|bound| written || !is_default_any_bound(bound))
         .map(|bound| code::type_signature_ref(class_scope, scope, bound))
         .collect()
 }
@@ -2309,6 +2310,7 @@ pub fn lower_function<'a>(
                         &facades.type_param_bounds(*id),
                         &fields.type_params,
                         &scope,
+                        facades.written_bounds(*id),
                     )?,
                 })
             })

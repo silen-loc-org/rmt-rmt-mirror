@@ -260,6 +260,8 @@ pub struct Code<'a> {
     pub(crate) in_place_argument: bool,
     /// Whether the call being lowered is a condition that is jumped on (`library::expand`).
     pub(crate) in_condition: bool,
+    /// The end label of an elvis whose left value is the elvis being lowered.
+    pub(crate) elvis_end: Option<usize>,
     /// The descriptors of the values that an enclosing operation has pushed and not yet consumed, bottom
     /// first: an inline lambda call under them spills them while its body runs, as kotlinc does.
     pub(crate) operands: Vec<String>,
@@ -2536,7 +2538,19 @@ fn expression_inner<'a>(
             if left_start != 0 {
                 code.line(left_start);
             }
-            let mut descriptor = expression(code, facades, left)?;
+            // The end of an enclosing elvis whose left value this one is: a value found not null
+            // here goes there at once (`a ?: b ?: c` jumps from `a`'s test to the end, derived
+            // from kotlinc output).
+            let outer_end = code.elvis_end.take();
+            let end = code.new_label();
+            let nested = matches!(left.as_ref(), Expr::Elvis { left: inner, .. }
+                if !matches!(inner.as_ref(), Expr::Call { safe: true, .. } | Expr::GetProperty { safe: true, .. }));
+            if nested {
+                code.elvis_end = Some(end);
+            }
+            let descriptor = expression(code, facades, left);
+            code.elvis_end = None;
+            let mut descriptor = descriptor?;
             if !descriptor.starts_with('L') {
                 return Err("an elvis of a primitive value is not lowered yet".to_owned());
             }
@@ -2595,11 +2609,15 @@ fn expression_inner<'a>(
             if start != 0 {
                 code.line(start);
             }
-            let end = code.new_label();
             code.op(op::DUP);
-            code.insn(Insn::Jump(op::IFNONNULL, end));
+            code.insn(Insn::Jump(op::IFNONNULL, outer_end.unwrap_or(end)));
+            // In the left value of another elvis, the right value's line is on the `pop` (derived
+            // from kotlinc output: `loadPath(path) ?: loadPath(index) ?: NOT_FOUND`).
+            if outer_end.is_some() && right.line() != 0 {
+                code.line(right.line());
+            }
             code.op(op::POP);
-            if right.line() != 0 {
+            if outer_end.is_none() && right.line() != 0 {
                 code.line(right.line());
             }
             let mut right_descriptor = expression(code, facades, right)?;
@@ -3152,7 +3170,16 @@ fn template<'a>(
                     code.line(part_line);
                     changed_line = true;
                 }
-                let descriptor = expression(code, facades, other)?;
+                let mut descriptor = expression(code, facades, other)?;
+                // A generic call's erased `Object` whose type is `String` is cast and appended as
+                // a `String` (kotlinc materializes the call at its type).
+                if descriptor == OBJECT_DESCRIPTOR
+                    && matches!(other, Expr::Call { function, .. } if matches!(function.return_type, Type::Param { .. }))
+                    && self::descriptor(&other.ty()).as_deref() == Ok("Ljava/lang/String;")
+                {
+                    code.insn(Insn::Type(op::CHECKCAST, "java/lang/String".to_owned()));
+                    descriptor = "Ljava/lang/String;".to_owned();
+                }
                 match descriptor.as_str() {
                     "I" | "Z" | "C" | "J" | "D" | "F" | "Ljava/lang/String;" => descriptor,
                     _ => "Ljava/lang/Object;".to_owned(),

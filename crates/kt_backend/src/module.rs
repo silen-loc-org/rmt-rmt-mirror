@@ -686,6 +686,13 @@ impl<'a> Module<'a> {
 
     /// The upper bounds of a type parameter, as the declaration and its `where` clauses give them
     /// (an absent bound is `Any?`).
+    /// Whether a type parameter's bounds are written in the source.
+    pub fn written_bounds(&self, id: TypeParamId) -> bool {
+        self.type_params
+            .get(id.0 as usize)
+            .is_some_and(|param| param.written_bounds)
+    }
+
     pub fn type_param_bounds(&self, id: TypeParamId) -> Vec<Type> {
         self.type_params
             .get(id.0 as usize)

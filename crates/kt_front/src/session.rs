@@ -136,6 +136,7 @@ impl<'a> Session<'a> {
             variance,
             reified,
             bounds: Vec::new(),
+            written_bounds: false,
         });
         TypeParamId(u32::try_from(params.len() - 1).expect("too many type parameters"))
     }
@@ -431,6 +432,9 @@ impl<'a> Session<'a> {
                 None => vec![Type::nullable_any()],
             };
             self.set_bounds(*id, bounds);
+            if parameter.bound.is_some() {
+                self.params.borrow_mut()[id.0 as usize].written_bounds = true;
+            }
         }
         Ok(ids)
     }
