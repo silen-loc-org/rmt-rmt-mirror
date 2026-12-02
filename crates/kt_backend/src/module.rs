@@ -43,6 +43,9 @@ pub struct InlineBody<'a> {
 
 /// One expansion of an inline function, for one line run of its code: the lines of the file
 /// `file` (its source map id) that it covers, and the virtual lines they map to.
+/// The provisional inlined lines of a lambda method: its file, name, descriptor and ranges.
+type DeferredLines = (usize, String, String, Vec<InlineRange>);
+
 /// The first provisional virtual line of a lambda method's inlined lines, and the span of each.
 const PROVISIONAL_LINES: u32 = 1 << 30;
 const PROVISIONAL_SPAN: u32 = 1 << 16;
@@ -158,7 +161,7 @@ pub struct Module<'a> {
     /// The inlined lines of lambda methods, numbered provisionally while the lambda is lowered and
     /// given their virtual lines when the class's methods are in order (`finalize_lambda_lines`):
     /// the file, the method's name and descriptor, and its provisional ranges.
-    deferred_lines: RefCell<Vec<(usize, String, String, Vec<InlineRange>)>>,
+    deferred_lines: RefCell<Vec<DeferredLines>>,
     /// The next provisional base of a lambda's inlined lines.
     provisional: Cell<u32>,
     /// Internal names of `sealed class` declarations in the module (subclasses pass a
