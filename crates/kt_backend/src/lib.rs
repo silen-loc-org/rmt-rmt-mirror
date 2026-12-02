@@ -123,6 +123,10 @@ pub fn compile<'a>(
                 &sealed_subclasses,
             )
             .map_err(|error| format!("{}: {error}", checked.symbol.id.internal_name()));
+            let mut lowered = lowered;
+            if let Ok(class) = &mut lowered {
+                shared.finalize_lambda_lines(index, class);
+            }
             let smap = lowered.as_ref().ok().and_then(|class| {
                 source_map(&shared, index, &class.name, &source_file, file.lines)
             });
@@ -267,6 +271,7 @@ pub fn compile<'a>(
             &shared,
             Scan::Rest,
         );
+        shared.finalize_lambda_lines(index, &mut class);
         let smap = source_map(&shared, index, &facade, &source_file, file.lines);
         attach_source_map(&mut class, smap);
         outputs.push(Output {

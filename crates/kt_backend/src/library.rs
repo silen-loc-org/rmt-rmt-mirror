@@ -3317,23 +3317,48 @@ fn inline_lambda<'a>(
             .map(|descriptor| code.temporary(descriptor))
             .collect(),
     };
-    let marker_slot = code.temporary("I");
-    code.note_marker(marker_slot);
     // The values under the lambda are spilled while its body runs, the top first. A top-level lambda's
-    // spill slots are set when the method ends, after all its markers (`Code::finish`).
+    // spill slots are set when the method ends, after all its markers (`Code::finish`); in an inlined
+    // lambda they take the slots after the parameters, the top first, and the marker comes after
+    // them (derived from kotlinc output: `Cookie.attributes`).
     let top_level = code.marker_scope.is_empty();
+    // A copy of an inline function's lambda (`$$inlined$`) is regenerated with its marker first;
+    // its scope is the function's (`MainKt$parse`), with no lambda number.
+    let in_user_lambda = code.marker_scope.last().is_some_and(|scope| {
+        scope
+            .rsplit('$')
+            .next()
+            .is_some_and(|tail| !tail.is_empty() && tail.chars().all(|c| c.is_ascii_digit()))
+    });
+    let marker_first = top_level || below.is_empty() || !in_user_lambda;
+    let mut marker_slot = 0;
+    if marker_first {
+        marker_slot = code.temporary("I");
+        code.note_marker(marker_slot);
+    }
     // The slots are numbered from the bottom of the stack up, so the top value takes the highest.
     let mut slots: Vec<u16> = vec![0; below.len()];
     let mut offset = code.spill_depth;
-    for (index, kind) in below.iter().enumerate().rev() {
-        slots[index] = if top_level {
-            offset
-        } else {
-            code.temporary(kind.descriptor())
-        };
-        offset += if kind.wide() { 2 } else { 1 };
+    if top_level {
+        for (index, kind) in below.iter().enumerate().rev() {
+            slots[index] = offset;
+            offset += if kind.wide() { 2 } else { 1 };
+        }
+    } else if marker_first {
+        for (index, kind) in below.iter().enumerate().rev() {
+            slots[index] = code.temporary(kind.descriptor());
+        }
+    } else {
+        // In an inlined lambda the top value takes the first free slot.
+        for (index, kind) in below.iter().enumerate() {
+            slots[index] = code.temporary(kind.descriptor());
+        }
     }
     let spills: Vec<(u16, Kind)> = slots.into_iter().zip(below.iter().copied()).collect();
+    if !marker_first {
+        marker_slot = code.temporary("I");
+        code.note_marker(marker_slot);
+    }
     if alias.is_none() {
         // The values are on the stack in order, so the last parameter is the top of the stack.
         for (index, descriptor) in descriptors.iter().enumerate().rev() {
@@ -3583,7 +3608,8 @@ fn inline_lambda<'a>(
                     .iter()
                     .map(|(slot, kind)| slot + if kind.wide() { 2 } else { 1 })
                     .max()
-                    .unwrap_or(0);
+                    .unwrap_or(0)
+                    .max(marker_slot + 1);
                 code.store(&descriptor, end);
                 end
             };

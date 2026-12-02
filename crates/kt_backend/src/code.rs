@@ -811,18 +811,28 @@ impl<'a> Code<'a> {
                 self.callee_owner.rsplit('/').next().unwrap_or_default(),
                 self.callee
             ),
-            None => format!(
-                "{}${}",
-                self.owner.rsplit('/').next().unwrap_or_default(),
-                if self.is_lambda {
+            None => {
+                let name = if self.is_lambda {
                     // The class name kotlinc invents for the lambda, when kt_front numbered it.
                     self.invented
                         .clone()
                         .unwrap_or_else(|| lambda_class_name(&self.function_name))
                 } else {
                     self.function_name.clone()
+                };
+                // A constructor (its superclass call, an `init` block) names its local classes in
+                // the class's own scope (`FormField$1`, not `FormField$_init_$1`).
+                // (derived from kotlinc output: `FormField$1$1`, `C$1` in an `init` block)
+                let name = name
+                    .strip_prefix("_init_")
+                    .map_or(name.as_str(), |rest| rest.trim_start_matches('$'));
+                let owner = self.owner.rsplit('/').next().unwrap_or_default();
+                if name.is_empty() {
+                    owner.to_owned()
+                } else {
+                    format!("{owner}${name}")
                 }
-            ),
+            }
         };
         match &self.marker_local {
             Some(local) => format!("{outer}${local}"),

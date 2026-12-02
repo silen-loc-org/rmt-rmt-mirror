@@ -674,20 +674,25 @@ pub fn lambda<'a>(
     } else {
         lambda_return(&ret)?
     };
-    lower_body(
+    // kotlinc generates the lambda's method after the class's other methods: its inlined lines
+    // are numbered when the class's methods are in order.
+    let lines = facades.begin_lambda_lines(code.file);
+    let lowered = lower_body(
         &mut body,
         facades,
         &lambda.body,
         &return_descriptor,
         lambda.line,
-    )?;
-    let end = body.new_label();
-    body.mark(end);
+    );
     let method_descriptor = format!(
         "({}{}){return_descriptor}",
         captured_descriptors.concat(),
         parameter_descriptors.concat()
     );
+    facades.end_lambda_lines(code.file, lines, &name, &method_descriptor);
+    lowered?;
+    let end = body.new_label();
+    body.mark(end);
     // The lambdas inside this one are methods of the class too, before this one, as kotlinc has them.
     let nested = std::mem::take(&mut body.lambdas);
     code.lambdas.extend(nested);

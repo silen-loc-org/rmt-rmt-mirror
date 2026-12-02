@@ -43,6 +43,10 @@ pub struct InlineBody<'a> {
 
 /// One expansion of an inline function, for one line run of its code: the lines of the file
 /// `file` (its source map id) that it covers, and the virtual lines they map to.
+/// The first provisional virtual line of a lambda method's inlined lines, and the span of each.
+const PROVISIONAL_LINES: u32 = 1 << 30;
+const PROVISIONAL_SPAN: u32 = 1 << 16;
+
 #[derive(Clone, Copy)]
 pub struct InlineRange {
     pub file: u32,
@@ -151,6 +155,12 @@ pub struct Module<'a> {
     /// The class names that the instructions copied from library inline bodies refer to, with
     /// their counts, by the class they are copied into.
     inlined_references: RefCell<HashMap<String, HashMap<String, usize>>>,
+    /// The inlined lines of lambda methods, numbered provisionally while the lambda is lowered and
+    /// given their virtual lines when the class's methods are in order (`finalize_lambda_lines`):
+    /// the file, the method's name and descriptor, and its provisional ranges.
+    deferred_lines: RefCell<Vec<(usize, String, String, Vec<InlineRange>)>>,
+    /// The next provisional base of a lambda's inlined lines.
+    provisional: Cell<u32>,
     /// Internal names of `sealed class` declarations in the module (subclasses pass a
     /// `DefaultConstructorMarker` to the sealed superclass's synthetic constructor).
     sealed_classes: std::collections::HashSet<String>,
@@ -478,6 +488,8 @@ impl<'a> Module<'a> {
             java_const_values: RefCell::new(HashMap::new()),
             lambda_counts: RefCell::new(HashMap::new()),
             inlined_references: RefCell::new(HashMap::new()),
+            deferred_lines: RefCell::new(Vec::new()),
+            provisional: Cell::new(0),
             sealed_classes: check
                 .classes
                 .iter()
@@ -782,6 +794,92 @@ impl<'a> Module<'a> {
             ranges: std::mem::take(&mut lines.ranges),
             next,
             sources: std::mem::take(&mut lines.sources),
+        }
+    }
+
+    /// Starts the body of a lambda method: its inlined lines are numbered from a provisional base,
+    /// as kotlinc generates the lambda methods after the class's other methods. Returns the file's
+    /// next line and the base.
+    pub(crate) fn begin_lambda_lines(&self, file: usize) -> (u32, u32) {
+        let index = self.provisional.get();
+        self.provisional.set(index + 1);
+        let base = PROVISIONAL_LINES + index * PROVISIONAL_SPAN;
+        let files = self.files.borrow();
+        let next = files[file].next.get();
+        files[file].next.set(base);
+        (next, base)
+    }
+
+    /// Ends the body of a lambda method: its provisional ranges are set aside for the method, and
+    /// the file's next line is restored.
+    pub(crate) fn end_lambda_lines(
+        &self,
+        file: usize,
+        (next, base): (u32, u32),
+        method: &str,
+        descriptor: &str,
+    ) {
+        let mut files = self.files.borrow_mut();
+        let lines = &mut files[file];
+        let (own, rest): (Vec<InlineRange>, Vec<InlineRange>) = std::mem::take(&mut lines.ranges)
+            .into_iter()
+            .partition(|range| range.virt >= base && range.virt < base + PROVISIONAL_SPAN);
+        lines.ranges = rest;
+        lines.next.set(next);
+        if !own.is_empty() {
+            self.deferred_lines.borrow_mut().push((
+                file,
+                method.to_owned(),
+                descriptor.to_owned(),
+                own,
+            ));
+        }
+    }
+
+    /// Gives the lambda methods of a class their inlined lines, in the order of the class's
+    /// methods, after the lines of the other methods, and rewrites their line numbers.
+    pub(crate) fn finalize_lambda_lines(&self, file: usize, class: &mut kt_asm::tree::ClassNode) {
+        let mut deferred = self.deferred_lines.borrow_mut();
+        for method in &mut class.methods {
+            let Some(position) = deferred.iter().position(|(f, name, descriptor, _)| {
+                *f == file && *name == method.name && *descriptor == method.descriptor
+            }) else {
+                continue;
+            };
+            let (_, _, _, ranges) = deferred.remove(position);
+            let mut mapped: Vec<(u32, u32, u32)> = Vec::new();
+            {
+                let mut files = self.files.borrow_mut();
+                let lines = &mut files[file];
+                for range in ranges {
+                    // The one line of `fake.kt` is shared by the class's methods.
+                    let fake = lines
+                        .sources
+                        .get((range.file as usize).wrapping_sub(2))
+                        .is_some_and(|(name, _)| name == "fake.kt");
+                    if fake
+                        && let Some(known) =
+                            lines.ranges.iter().find(|known| known.file == range.file)
+                    {
+                        mapped.push((range.virt, range.count, known.virt));
+                        continue;
+                    }
+                    let virt = lines.next.get();
+                    lines.next.set(virt + range.count);
+                    mapped.push((range.virt, range.count, virt));
+                    lines.ranges.push(InlineRange { virt, ..range });
+                }
+            }
+            if let Some(code) = &mut method.code {
+                for (_, line) in &mut code.lines {
+                    if let Some((from, _, to)) = mapped
+                        .iter()
+                        .find(|(from, count, _)| *line >= *from && *line < from + count)
+                    {
+                        *line = to + (*line - from);
+                    }
+                }
+            }
         }
     }
 

@@ -253,6 +253,15 @@ pub fn class<'a>(
                 || property.constructor_parameter.is_some()
                 || checked.property_initializers.iter().any(|initialized| {
                     initialized.symbol.name == property.name && initialized.initializer.is_some()
+                })
+                // A property with default accessors and no initializer is assigned in an `init`
+                // block: it has its field.
+                || property.declaration.is_some_and(|declaration| {
+                    declaration.getter.is_none()
+                        && declaration.setter.is_none()
+                        && declaration.initializer.is_none()
+                        && declaration.delegate.is_none()
+                        && !property.is_lateinit
                 }));
         // A getter with no backing field that overrides a reference-typed getter keeps that type.
         let descriptor = if has_field {
@@ -1186,6 +1195,9 @@ fn secondary_constructor<'a>(
 ) -> Result<MethodNode, String> {
     let symbol = &checked.symbol;
     let mut code = Code::default();
+    // The local classes and markers of a constructor are named in the class's scope.
+    code.owner = class.to_owned();
+    code.function_name = "_init_".to_owned();
     let start = code.new_label();
     code.mark(start);
     code.this_local(class, start);
