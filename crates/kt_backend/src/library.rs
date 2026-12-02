@@ -1614,6 +1614,7 @@ pub fn expand<'a>(
     // An expansion that is an argument evaluated in place: the call that it is an argument of has
     // marked its line already, before its arguments, so the return of this one has no line.
     let in_place_argument = std::mem::take(&mut code.in_place_argument);
+    let no_return_line = std::mem::take(&mut code.no_return_line);
     // Whether the expansion is the value of a condition that is jumped on.
     let in_condition = std::mem::take(&mut code.in_condition);
     let part = function
@@ -1935,6 +1936,7 @@ pub fn expand<'a>(
         && !requires_empty_stack(&library.code);
     let mut pushed_receiver: Option<String> = None;
     let mut deferred_call_line = false;
+    let mut inline_only_receiver = false;
     if const_receiver.is_none()
         && !in_place
         && let (Some(Passed::Value(value)), true) = (passed.first(), receiver.is_some())
@@ -1946,7 +1948,17 @@ pub fn expand<'a>(
             deferred_call_line = true;
         }
         code.defer_call_line = receiver_is_inline_call;
+        // An `@InlineOnly` receiver of an `@InlineOnly` body with a lambda leaves no line: the
+        // body's first line entry, after the receiver's store, is the next one
+        // (`mutableListOf().apply { }`, derived from kotlinc output).
+        inline_only_receiver = library.inline_only
+            && !lambda_slots.is_empty()
+            && loads.get(&slot_of[0]).copied().unwrap_or(0) > 1
+            && matches!(value, Expr::Call { function, .. }
+                if function.flags.inline && is_inline_only(facades, function));
+        code.no_return_line = inline_only_receiver;
         let pushed = expression(code, facades, value);
+        code.no_return_line = false;
         code.defer_call_line = false;
         pushed_receiver = Some(pushed?);
         // A receiver that is an inline call is stored first: the call's line is on the `nop` that
@@ -2159,7 +2171,11 @@ pub fn expand<'a>(
         && alias_line.is_none()
         && !in_place
     {
-        code.line(call_line);
+        if inline_only_receiver {
+            code.line_again(call_line);
+        } else {
+            code.line(call_line);
+        }
     }
 
     // A body with a loop (a backward jump) or exception handlers runs on an empty stack: the values
@@ -2641,7 +2657,7 @@ pub fn expand<'a>(
                             && lambda_slots.is_empty())
                     {
                         // After spilled values, the line follows their reload.
-                        if in_place_argument {
+                        if in_place_argument || no_return_line {
                         } else if stack_spills.is_empty() {
                             code.line_again(call_line);
                         } else {

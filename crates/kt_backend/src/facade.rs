@@ -2063,7 +2063,20 @@ pub fn lower_function<'a>(
                 code::statement(&mut code, facades, statement)?;
             }
             if return_descriptor == "V" {
-                code.line_again(*end_line);
+                // After an `if` without `else` whose branch is a value that is dropped (a call
+                // that is not `Unit`), the end is on the last line without an entry of its own
+                // (derived from kotlinc output: `{ if (s != null) l.add(s) }`).
+                let dropped_branch = matches!(statements.last(), Some(Statement::Expr(Expr::If {
+                    otherwise: None,
+                    then,
+                    ..
+                })) if code::descriptor(&then.ty()).is_ok_and(|d| d != "V")
+                    && !then.ty().is_class(&kt_front::types::kotlin("Unit")));
+                if dropped_branch {
+                    code.line(*end_line);
+                } else {
+                    code.line_again(*end_line);
+                }
                 code.op(op::RETURN);
             }
         }

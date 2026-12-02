@@ -260,6 +260,9 @@ pub struct Code<'a> {
     pub(crate) in_place_argument: bool,
     /// Whether the call being lowered is a condition that is jumped on (`library::expand`).
     pub(crate) in_condition: bool,
+    /// Whether the expansion being lowered is the receiver of an `@InlineOnly` body with a lambda,
+    /// whose own first line follows it (`library::expand`).
+    pub(crate) no_return_line: bool,
     /// The index of the optional `nop` that ends the last `@InlineOnly` expansion with a lambda.
     pub(crate) expansion_end_nop: Option<usize>,
     /// The end label of an elvis whose left value is the elvis being lowered.
