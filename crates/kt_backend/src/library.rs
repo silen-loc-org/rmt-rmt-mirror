@@ -2026,8 +2026,16 @@ pub fn expand<'a>(
         (&function.receiver, &function.return_type),
         (Some(Type::Param { id: receiver, .. }), Type::Param { id: returned, .. }) if receiver == returned
     );
-    let own_receiver_return =
-        returns_own_receiver_type && returns_receiver(&library.code, slot_of.first().copied());
+    // The receiver keeps the class it was stored with; a value of another class (the erasure of a
+    // generic call's result, `ZipkinTraces(t, r).apply { }` stores an `HttpMessage`) is cast to the
+    // call's class (derived from kotlinc output).
+    let receiver_stored_as_expected = slot_of
+        .first()
+        .and_then(|slot| source_of.get(slot))
+        .is_none_or(|stored| Some(stored.as_str()) == expected.as_deref());
+    let own_receiver_return = returns_own_receiver_type
+        && receiver_stored_as_expected
+        && returns_receiver(&library.code, slot_of.first().copied());
     let receiver_cast: Option<String> = match expected.as_deref() {
         Some(expected)
             if result == OBJECT
@@ -2037,7 +2045,7 @@ pub fn expand<'a>(
                     .receiver
                     .as_ref()
                     .is_some_and(|ty| matches!(ty, Type::Param { .. }))
-                && !returns_own_receiver_type
+                && !(returns_own_receiver_type && receiver_stored_as_expected)
                 && !code.in_reference
                 && returns_receiver(&library.code, slot_of.first().copied()) =>
         {
@@ -2282,6 +2290,20 @@ pub fn expand<'a>(
                             if library.inline_only {
                                 code.trailing_inline_only_nop = Some(nop_idx);
                             }
+                            value_nop = true;
+                        } else if library.inline_only
+                            && !lambda_slots.is_empty()
+                            && calls_function
+                            && !unit_expansion
+                            && !dead_after_lambda
+                            && !has_jumps
+                        {
+                            // The line after the lambda (`MethodInliner`'s end label) and the
+                            // `nop` of the body's `return`, which the cleanup keeps only when the
+                            // next instruction has a line of its own.
+                            // Kotlin: compiler/backend/src/org/jetbrains/kotlin/codegen/inline/MethodInliner.kt:doInline
+                            raw_line(code, call_line);
+                            code.optional_nop();
                             value_nop = true;
                         }
                     }

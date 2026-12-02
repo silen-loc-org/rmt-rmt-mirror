@@ -2,7 +2,7 @@
 //! leaves its value on the stack and reports the JVM descriptor of the value (`V` for none).
 
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 use kt_asm::opcodes as op;
@@ -436,6 +436,11 @@ impl<'a> Code<'a> {
 
     /// The return of an inline call that is the value of a lambda: kotlinc writes that line at the
     /// return alone, so the entry the expansion wrote at its end (for the same line) is replaced.
+    /// The number of line entries so far.
+    pub fn line_count(&self) -> usize {
+        self.lines.len()
+    }
+
     pub fn line_at_return(&mut self, line: u32) {
         let mapped = self.map_line(line);
         if self.lines.last().is_some_and(|(_, last)| *last == mapped) {
@@ -953,17 +958,24 @@ impl<'a> Code<'a> {
         self.marker_max = self.marker_max.max(slot);
     }
 
+    /// A `nop` that kotlinc writes before its cleanup (the end of an inlined lambda or of an inline
+    /// body's `return`), which `finish` keeps only where the debugger needs it.
+    pub fn optional_nop(&mut self) {
+        self.insns.push(Insn::Op(OPTIONAL_NOP));
+    }
+
     pub fn finish(self, end: usize) -> CodeNode {
         let mut locals = self.closed;
         for mut node in self.open.into_iter().chain(self.parameters) {
             node.end = end;
             locals.push(node);
         }
+        let insns = remove_redundant_nops(self.insns, &self.lines, &locals, &self.handlers);
         // The spilled values of the top-level inline calls take the slots after the highest marker of
         // the method, and after every other local, as kotlinc's `FixStackMethodTransformer` numbers
         // them from the method's `maxLocals`.
         // Kotlin: compiler/backend/src/org/jetbrains/kotlin/codegen/optimization/fixStack/FixStackMethodTransformer.kt:transform
-        let mut insns = self.insns;
+        let mut insns = insns;
         let spill_indices: std::collections::HashSet<usize> =
             self.spill_sites.iter().map(|(index, _)| *index).collect();
         let max_locals = insns
@@ -4892,6 +4904,88 @@ pub(crate) fn is_function_invoke(value: &Expr<'_>) -> bool {
 }
 
 /// `new C(args)`: the object is created, duplicated under the arguments, and its constructor called.
+/// The pseudo-opcode of an optional `nop` (`Code::optional_nop`); none is left after `finish`.
+pub const OPTIONAL_NOP: i32 = -2;
+
+/// kotlinc's cleanup of `nop`s, for the optional ones: a `nop` stays only when it is the first `nop`
+/// of a range from a line number to the next line number or local variable boundary that has no
+/// other instruction, or the first instruction of an exception handler's range; the others go.
+// Kotlin: compiler/backend/src/org/jetbrains/kotlin/codegen/optimization/RedundantNopsCleanupMethodTransformer.kt:transform
+fn remove_redundant_nops(
+    insns: Vec<Insn>,
+    lines: &[(usize, u32)],
+    locals: &[LocalVariableNode],
+    handlers: &[TryCatchNode],
+) -> Vec<Insn> {
+    if !insns
+        .iter()
+        .any(|insn| matches!(insn, Insn::Op(OPTIONAL_NOP)))
+    {
+        return insns;
+    }
+    let is_nop = |insn: &Insn| matches!(insn, Insn::Op(op::NOP | OPTIONAL_NOP));
+    let mut line_count: HashMap<usize, usize> = HashMap::new();
+    for (label, _) in lines {
+        *line_count.entry(*label).or_default() += 1;
+    }
+    let boundaries: HashSet<usize> = locals
+        .iter()
+        .flat_map(|local| [local.start, local.end])
+        .collect();
+    let mut required: HashSet<usize> = HashSet::new();
+    // A range starts at the last line number of a label, and ends at the next special label.
+    let mut first_nop: Option<usize> = None;
+    let mut in_range = false;
+    for (index, insn) in insns.iter().enumerate() {
+        match insn {
+            Insn::Label(label) => {
+                let lines_here = line_count.get(label).copied().unwrap_or(0);
+                if boundaries.contains(label) || lines_here > 0 {
+                    if in_range && let Some(nop) = first_nop {
+                        required.insert(nop);
+                    }
+                    in_range = false;
+                    first_nop = None;
+                }
+                if lines_here > 0 {
+                    in_range = true;
+                }
+            }
+            _ if is_nop(insn) => {
+                if in_range && first_nop.is_none() {
+                    first_nop = Some(index);
+                }
+            }
+            _ => {
+                in_range = false;
+                first_nop = None;
+            }
+        }
+    }
+    // The first instruction of a handler's range is kept when it is a `nop`.
+    for handler in handlers {
+        let start = insns
+            .iter()
+            .position(|insn| matches!(insn, Insn::Label(label) if *label == handler.start));
+        if let Some(start) = start
+            && let Some(offset) = insns[start..]
+                .iter()
+                .position(|insn| !matches!(insn, Insn::Label(_)))
+            && is_nop(&insns[start + offset])
+        {
+            required.insert(start + offset);
+        }
+    }
+    insns
+        .into_iter()
+        .enumerate()
+        .filter_map(|(index, insn)| match insn {
+            Insn::Op(OPTIONAL_NOP) => required.contains(&index).then_some(Insn::Op(op::NOP)),
+            other => Some(other),
+        })
+        .collect()
+}
+
 fn new_instance<'a>(
     code: &mut Code<'a>,
     facades: &Module<'a>,

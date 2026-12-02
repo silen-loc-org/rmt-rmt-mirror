@@ -376,10 +376,14 @@ pub(crate) fn lower_body<'a>(
                 return Ok(());
             }
             checkcast_result(code, &pushed, return_descriptor)?;
+            let lines_before = code.line_count();
             code::closing_line_of(code, value);
             // The return of an inline call's value is on the call's line again, as kotlinc writes it
-            // (`x.uppercase()`, `x.trim()`).
-            if matches!(value, Expr::Call { function, .. } if function.flags.inline) {
+            // (`x.uppercase()`, `x.trim()`); a value that ends on a later line (`a.let {\n}`) has
+            // its closing line there already.
+            if matches!(value, Expr::Call { function, .. } if function.flags.inline)
+                && code.line_count() == lines_before
+            {
                 code.line_at_return(value.line());
             }
             code.return_value(return_descriptor);
@@ -407,10 +411,14 @@ pub(crate) fn lower_body<'a>(
                 return Ok(());
             } else {
                 checkcast_result(code, &pushed, return_descriptor)?;
+                let lines_before = code.line_count();
                 code::closing_line_of(code, expression_body);
                 // The return of an inline call's value is on the call's line again, as kotlinc writes it
-                // (`x.uppercase()`, `x.trim()`).
-                if matches!(expression_body, Expr::Call { function, .. } if function.flags.inline) {
+                // (`x.uppercase()`, `x.trim()`); a value that ends on a later line has its closing
+                // line there already.
+                if matches!(expression_body, Expr::Call { function, .. } if function.flags.inline)
+                    && code.line_count() == lines_before
+                {
                     code.line_at_return(expression_body.line());
                 }
                 code.return_value(return_descriptor);
