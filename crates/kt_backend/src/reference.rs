@@ -108,7 +108,7 @@ pub fn is_static_reference(function: &FunctionSymbol<'_>) -> bool {
     function.params.iter().all(|parameter| {
         !parameter.has_default
             && parameter.vararg_element.is_none()
-            && code::parameter_descriptor(parameter).is_ok_and(|d| is_reference(&d))
+            && code::parameter_descriptor(parameter).is_ok()
     })
 }
 
@@ -1135,13 +1135,8 @@ fn reference_class<'a>(
         })
     {
         let value_descriptor = code::parameter_descriptor(value)?;
-        if !is_reference(&value_descriptor) {
-            return Err(format!(
-                "{}: a reference to a member with a primitive parameter is not lowered yet",
-                function.name
-            ));
-        }
-        let non_null = !code::is_nullable(ty);
+        // A primitive parameter is not null-checked.
+        let non_null = !code::is_nullable(ty) && is_reference(&value_descriptor);
         parameters.push((value_descriptor, non_null));
     }
     // The function type's result is an object: a unit member's result is `Unit`, and a primitive's is

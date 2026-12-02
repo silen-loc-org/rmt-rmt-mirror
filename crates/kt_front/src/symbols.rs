@@ -215,6 +215,8 @@ pub struct ClassSymbol<'a> {
     pub companion: Option<ClassId>,
     pub nested: Vec<String>,
     pub enum_entries: Vec<String>,
+    /// The names of the entries that have a body (an anonymous subclass of the enum, `Op$PLUS`).
+    pub enum_entry_bodies: Vec<String>,
     pub constructors: Vec<Rc<FunctionSymbol<'a>>>,
     pub functions: Vec<Rc<FunctionSymbol<'a>>>,
     pub properties: Vec<Rc<PropertySymbol<'a>>>,

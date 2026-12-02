@@ -141,9 +141,11 @@ impl StringTable {
         }
         // A local or anonymous class (its last name after `$` is a number) keeps its plain name; a
         // nested class is a descriptor that the class id operation reads.
-        let local = class_name.rsplit('$').next().is_some_and(|last| {
-            class_name.contains('$') && last.starts_with(|c: char| c.is_ascii_digit())
-        });
+        // A dotted name is an enum entry's subclass (`Op.PLUS`), written plain as kotlinc does.
+        let local = class_name.contains('.')
+            || class_name.rsplit('$').next().is_some_and(|last| {
+                class_name.contains('$') && last.starts_with(|c: char| c.is_ascii_digit())
+            });
         let record = if local {
             self.push_string(class_name.to_owned());
             Record::default()

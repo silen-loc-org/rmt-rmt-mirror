@@ -889,6 +889,7 @@ impl<'a> Session<'a> {
             companion: None,
             nested: Vec::new(),
             enum_entries: Vec::new(),
+            enum_entry_bodies: Vec::new(),
             constructors: Vec::new(),
             functions,
             properties: Vec::new(),
@@ -984,6 +985,7 @@ impl<'a> Session<'a> {
             companion: class.companion_object.as_ref().map(|name| id.nested(name)),
             nested: class.nested_classes.clone(),
             enum_entries: class.enum_entries.clone(),
+            enum_entry_bodies: Vec::new(),
             constructors,
             functions,
             properties,
@@ -1450,6 +1452,7 @@ impl<'a> Session<'a> {
             companion: None,
             nested,
             enum_entries,
+            enum_entry_bodies: Vec::new(),
             constructors,
             functions,
             properties,
@@ -1597,6 +1600,17 @@ impl<'a> Session<'a> {
                 .as_ref()
                 .map(|body| body.enum_entries.iter().map(|e| e.name.clone()).collect())
                 .unwrap_or_default(),
+            enum_entry_bodies: declaration
+                .body
+                .as_ref()
+                .map(|body| {
+                    body.enum_entries
+                        .iter()
+                        .filter(|e| e.body.is_some())
+                        .map(|e| e.name.clone())
+                        .collect()
+                })
+                .unwrap_or_default(),
             constructors: Vec::new(),
             functions: Vec::new(),
             properties: Vec::new(),
@@ -1652,7 +1666,10 @@ impl<'a> Session<'a> {
                 return_type: class_type.clone(),
                 visibility: visibility_of_modifiers(&primary.modifiers, Visibility::Public),
                 modality: Modality::Final,
-                flags: FunctionFlags::default(),
+                flags: FunctionFlags {
+                    jvm_overloads: has_annotation(&primary.modifiers, "JvmOverloads"),
+                    ..FunctionFlags::default()
+                },
                 jvm_name: None,
                 jvm_descriptor: None,
                 origin,
@@ -1783,6 +1800,7 @@ impl<'a> Session<'a> {
             companion: skeleton.companion.clone(),
             nested: skeleton.nested.clone(),
             enum_entries: skeleton.enum_entries.clone(),
+            enum_entry_bodies: skeleton.enum_entry_bodies.clone(),
             constructors,
             functions,
             properties,

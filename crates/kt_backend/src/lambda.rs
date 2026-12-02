@@ -57,8 +57,11 @@ fn invoke_implementor<'a>(
         }
         _ => format!("kotlin/jvm/functions/Function{}", args.len()),
     };
-    // A property read is cast to the interface it is called through, as kotlinc casts it.
-    if matches!(receiver, Expr::GetProperty { .. })
+    // A property read, or a local initialized by a callable reference (typed `KFunction`), is cast to the
+    // interface it is called through, as kotlinc casts it.
+    let reflect_local = matches!(receiver, Expr::GetLocal { .. })
+        && receiver_descriptor == "Lkotlin/reflect/KFunction;";
+    if (matches!(receiver, Expr::GetProperty { .. }) || reflect_local)
         && receiver_descriptor != format!("L{interface};")
     {
         code.insn(Insn::Type(op::CHECKCAST, interface.clone()));
@@ -374,6 +377,11 @@ pub(crate) fn lower_body<'a>(
             }
             checkcast_result(code, &pushed, return_descriptor)?;
             code::closing_line_of(code, value);
+            // The return of an inline call's value is on the call's line again, as kotlinc writes it
+            // (`x.uppercase()`, `x.trim()`).
+            if matches!(value, Expr::Call { function, .. } if function.flags.inline) {
+                code.line_at_return(value.line());
+            }
             code.return_value(return_descriptor);
             Ok(())
         }
@@ -400,6 +408,11 @@ pub(crate) fn lower_body<'a>(
             } else {
                 checkcast_result(code, &pushed, return_descriptor)?;
                 code::closing_line_of(code, expression_body);
+                // The return of an inline call's value is on the call's line again, as kotlinc writes it
+                // (`x.uppercase()`, `x.trim()`).
+                if matches!(expression_body, Expr::Call { function, .. } if function.flags.inline) {
+                    code.line_at_return(expression_body.line());
+                }
                 code.return_value(return_descriptor);
             }
             Ok(())

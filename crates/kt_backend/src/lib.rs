@@ -70,13 +70,22 @@ pub fn compile<'a>(
                 .iter()
                 .flatten()
                 .filter(|class| class.symbol.visibility == kt_front::symbols::Visibility::Local)
-                .map(|class| kt_asm::tree::InnerClassNode {
-                    name: class.symbol.id.internal_name(),
-                    outer: None,
-                    inner: None,
-                    access: kt_asm::opcodes::ACC_PUBLIC
-                        | kt_asm::opcodes::ACC_STATIC
-                        | kt_asm::opcodes::ACC_FINAL,
+                .map(|class| match class::enum_entry_of_symbol(&class.symbol) {
+                    // An enum entry's subclass is a nested `static final` class of the enum, named by the entry.
+                    Some((owner, entry)) => kt_asm::tree::InnerClassNode {
+                        name: class.symbol.id.internal_name(),
+                        outer: Some(owner),
+                        inner: Some(entry),
+                        access: kt_asm::opcodes::ACC_STATIC | kt_asm::opcodes::ACC_FINAL,
+                    },
+                    None => kt_asm::tree::InnerClassNode {
+                        name: class.symbol.id.internal_name(),
+                        outer: None,
+                        inner: None,
+                        access: kt_asm::opcodes::ACC_PUBLIC
+                            | kt_asm::opcodes::ACC_STATIC
+                            | kt_asm::opcodes::ACC_FINAL,
+                    },
                 }),
         )
         .collect();
@@ -119,6 +128,10 @@ pub fn compile<'a>(
             });
             shared.end_body(index, stash);
             let mut class = lowered?;
+            // The subclass of an enum entry with a body has the entry's constructor (`Op$PLUS(String, int)`).
+            if let Some(enum_name) = class::enum_entry_super(checked, &shared) {
+                class::enum_entry_constructor(&mut class, &enum_name, checked.line);
+            }
             shared.add_enum_mappings(&class.name);
             attach_source_map(&mut class, smap);
             if let Some((owner, method)) = &class.outer {
