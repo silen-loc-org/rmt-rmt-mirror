@@ -2069,11 +2069,16 @@ pub fn lower_function<'a>(
             code.line(expression.line());
             let pushed = code::expression(&mut code, facades, expression)?;
             if return_descriptor != "V"
-                && pushed.starts_with('L')
-                && return_descriptor.starts_with('L')
+                && (pushed.starts_with('L') || pushed.starts_with('['))
+                && (return_descriptor.starts_with('L') || return_descriptor.starts_with('['))
                 && !code::is_nullable(&symbol.return_type)
                 && let Some(text) = code::platform_text(expression)
             {
+                // The check marks the value's line, written again after an inline call's
+                // expansion (which leaves no last line).
+                if matches!(expression, Expr::Call { function, .. } if function.flags.inline) {
+                    code.line_again(expression.line());
+                }
                 code.op(op::DUP);
                 code.insn(Insn::Ldc(Constant::String(text)));
                 code.insn(Insn::Method(

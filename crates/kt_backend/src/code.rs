@@ -4360,6 +4360,10 @@ fn get_property<'a>(
             && facades.has_nullary_method(&java_name, &symbol.name)
         {
             (java_name, symbol.name.clone())
+        } else if let Some(special) = special_builtin_getter(&class, &symbol.name) {
+            // `Map.keys`, `values` and `entries` are `keySet()`, `values()` and `entrySet()`.
+            // Kotlin: core/compiler.common.jvm/src/org/jetbrains/kotlin/load/java/BuiltinSpecialProperties.kt
+            (java_name, special.to_owned())
         } else if class.internal_name() == "kotlin/Enum"
             || (class.internal_name().starts_with("kotlin/collections/") && symbol.name == "size")
         {
@@ -4394,6 +4398,22 @@ fn get_property<'a>(
         ));
     }
     Ok(descriptor)
+}
+
+/// The JVM method of a built-in collection property that is not named by its getter.
+fn special_builtin_getter(class: &ClassId, name: &str) -> Option<&'static str> {
+    if !matches!(
+        class.internal_name().as_str(),
+        "kotlin/collections/Map" | "kotlin/collections/MutableMap"
+    ) {
+        return None;
+    }
+    match name {
+        "keys" => Some("keySet"),
+        "values" => Some("values"),
+        "entries" => Some("entrySet"),
+        _ => None,
+    }
 }
 
 /// The JVM name of the getter of a property: `get` and the name with a capital first letter.
@@ -4491,7 +4511,7 @@ pub fn push_argument<'a>(
     }
     if let Some(parameter) = function.params.get(index)
         && let Some(text) = platform_text(value)
-        && pushed.starts_with('L')
+        && (pushed.starts_with('L') || pushed.starts_with('['))
         && !is_nullable(&parameter.ty)
     {
         // A platform value of a Java field or call passed to a non-null parameter is checked, as kotlinc does.
@@ -4625,6 +4645,26 @@ pub fn arguments_with_lines<'a>(
 /// The text that kotlinc names a platform value by in its null check: the name of a Java field, or the
 /// name of a Java method with its arguments left out (`systemUTC(...)`).
 pub(crate) fn platform_text(value: &Expr<'_>) -> Option<String> {
+    // A built-in `Map` property read on a Java class (`ConcurrentHashMap.values`) is a platform
+    // value. Only those of `special_builtin_getter` are handled.
+    if let Expr::GetProperty {
+        property: kt_front::fir::PropertyTarget::Property(symbol),
+        dispatch: Some(receiver),
+        extension: None,
+        ..
+    } = value
+        && matches!(symbol.origin, Origin::Builtin)
+        && matches!(&symbol.owner, Owner::Class(class) if special_builtin_getter(class, &symbol.name).is_some())
+        && matches!(value.ty(), Type::Class { .. })
+        && receiver_class(receiver)
+            .is_some_and(|class| !class.internal_name().starts_with("kotlin/"))
+        && !matches!(
+            descriptor(&value.ty()).as_deref(),
+            Ok("I" | "Z" | "J" | "C" | "D" | "F" | "B" | "S")
+        )
+    {
+        return Some(format!("<get-{}>(...)", symbol.name));
+    }
     if !matches!(value.ty(), Type::Flexible(..)) {
         return None;
     }

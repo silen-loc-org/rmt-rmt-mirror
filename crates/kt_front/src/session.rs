@@ -1375,7 +1375,12 @@ impl<'a> Session<'a> {
         }
         let mut properties = Vec::new();
         for field in &class.fields {
-            if field.access & ACC_SYNTHETIC != 0 {
+            // A private or package-private field of a library class is not visible from the
+            // module's Kotlin code; a property of that name is the Kotlin view of a getter
+            // (`ConcurrentHashMap.values` is `values()`, not `AbstractMap`'s field).
+            if field.access & (ACC_SYNTHETIC | ACC_PRIVATE) != 0
+                || field.access & (ACC_PUBLIC | ACC_PROTECTED) == 0
+            {
                 continue;
             }
             let signature = field.signature.as_deref().unwrap_or(&field.descriptor);
