@@ -3042,6 +3042,13 @@ pub fn expand<'a>(
         (None, None, Some(expected)) if result == OBJECT && expected.len() == 1 => {
             Ok(expected.to_owned())
         }
+        // A function that returns its receiver (`also`) leaves the receiver on the stack, of the class it
+        // was stored with, which is the call's own class.
+        (None, None, Some(expected))
+            if own_receiver_return && result == OBJECT && expected.starts_with('L') =>
+        {
+            Ok(expected.to_owned())
+        }
         _ => Ok(result),
     }
 }
