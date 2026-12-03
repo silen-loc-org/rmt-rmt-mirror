@@ -75,6 +75,7 @@ pub(crate) struct FileState {
     ranges: Vec<InlineRange>,
     next: Rc<Cell<u32>>,
     sources: Vec<(String, String)>,
+    normal: Vec<usize>,
 }
 
 /// The class of a lambda of a public inline function, and whether the lambda is reified.
@@ -87,6 +88,10 @@ struct FileLines {
     next: Rc<Cell<u32>>,
     ranges: Vec<InlineRange>,
     sources: Vec<(String, String)>,
+    /// The sources in the order of their first use outside a lambda method's body; the sources that
+    /// only lambda methods use come after them (`finalize_lambda_lines`), as kotlinc generates the
+    /// lambda methods last.
+    normal: Vec<usize>,
 }
 
 /// A default method of an interface: its name, its descriptor, its parameters with their
@@ -164,6 +169,8 @@ pub struct Module<'a> {
     deferred_lines: RefCell<Vec<DeferredLines>>,
     /// The next provisional base of a lambda's inlined lines.
     provisional: Cell<u32>,
+    /// How many lambda method bodies are being lowered (`begin_lambda_lines`).
+    lambda_depth: Cell<u32>,
     /// Internal names of `sealed class` declarations in the module (subclasses pass a
     /// `DefaultConstructorMarker` to the sealed superclass's synthetic constructor).
     sealed_classes: std::collections::HashSet<String>,
@@ -447,6 +454,7 @@ impl<'a> Module<'a> {
                         next: Rc::new(Cell::new(count + 1)),
                         ranges: Vec::new(),
                         sources: Vec::new(),
+                        normal: Vec::new(),
                     })
                     .collect(),
             ),
@@ -495,6 +503,7 @@ impl<'a> Module<'a> {
             inlined_references: RefCell::new(HashMap::new()),
             deferred_lines: RefCell::new(Vec::new()),
             provisional: Cell::new(0),
+            lambda_depth: Cell::new(0),
             sealed_classes: check
                 .classes
                 .iter()
@@ -815,6 +824,7 @@ impl<'a> Module<'a> {
             ranges: std::mem::take(&mut lines.ranges),
             next,
             sources: std::mem::take(&mut lines.sources),
+            normal: std::mem::take(&mut lines.normal),
         }
     }
 
@@ -822,6 +832,7 @@ impl<'a> Module<'a> {
     /// as kotlinc generates the lambda methods after the class's other methods. Returns the file's
     /// next line and the base.
     pub(crate) fn begin_lambda_lines(&self, file: usize) -> (u32, u32) {
+        self.lambda_depth.set(self.lambda_depth.get() + 1);
         let index = self.provisional.get();
         self.provisional.set(index + 1);
         let base = PROVISIONAL_LINES + index * PROVISIONAL_SPAN;
@@ -840,6 +851,8 @@ impl<'a> Module<'a> {
         method: &str,
         descriptor: &str,
     ) {
+        self.lambda_depth
+            .set(self.lambda_depth.get().saturating_sub(1));
         let mut files = self.files.borrow_mut();
         let lines = &mut files[file];
         let (own, rest): (Vec<InlineRange>, Vec<InlineRange>) = std::mem::take(&mut lines.ranges)
@@ -861,6 +874,56 @@ impl<'a> Module<'a> {
     /// methods, after the lines of the other methods, and rewrites their line numbers.
     pub(crate) fn finalize_lambda_lines(&self, file: usize, class: &mut kt_asm::tree::ClassNode) {
         let mut deferred = self.deferred_lines.borrow_mut();
+        // The sources are numbered as kotlinc registers them: first those of the other methods, then
+        // those that only the lambda methods use, in the order of the class's methods.
+        {
+            let mut files = self.files.borrow_mut();
+            let lines = &mut files[file];
+            let mut order: Vec<usize> = lines.normal.clone();
+            for method in &class.methods {
+                for (f, name, descriptor, ranges) in deferred.iter() {
+                    if *f != file || *name != method.name || *descriptor != method.descriptor {
+                        continue;
+                    }
+                    for range in ranges {
+                        let index = (range.file as usize).wrapping_sub(2);
+                        if index < lines.sources.len() && !order.contains(&index) {
+                            order.push(index);
+                        }
+                    }
+                }
+            }
+            for index in 0..lines.sources.len() {
+                if !order.contains(&index) {
+                    order.push(index);
+                }
+            }
+            if order.iter().enumerate().any(|(new, old)| new != *old) {
+                let mut new_of = vec![0u32; lines.sources.len()];
+                for (new, old) in order.iter().enumerate() {
+                    new_of[*old] = new as u32;
+                }
+                let remap = |id: u32| -> u32 {
+                    let index = (id as usize).wrapping_sub(2);
+                    new_of.get(index).map_or(id, |new| new + 2)
+                };
+                lines.sources = order
+                    .iter()
+                    .map(|old| lines.sources[*old].clone())
+                    .collect();
+                for range in &mut lines.ranges {
+                    range.file = remap(range.file);
+                }
+                for (f, _, _, ranges) in deferred.iter_mut() {
+                    if *f == file {
+                        for range in ranges.iter_mut() {
+                            range.file = remap(range.file);
+                        }
+                    }
+                }
+            }
+            lines.normal = (0..lines.sources.len()).collect();
+        }
         for method in &mut class.methods {
             let Some(position) = deferred.iter().position(|(f, name, descriptor, _)| {
                 *f == file && *name == method.name && *descriptor == method.descriptor
@@ -911,6 +974,7 @@ impl<'a> Module<'a> {
         lines.ranges = state.ranges;
         lines.next = state.next;
         lines.sources = state.sources;
+        lines.normal = state.normal;
     }
 
     /// Records the class of the reference with this ordinal in the body of a public inline function.
@@ -1198,14 +1262,22 @@ impl<'a> Module<'a> {
 
     pub fn source_id(&self, file: usize, name: &str, facade: &str) -> u32 {
         let mut files = self.files.borrow_mut();
-        let sources = &mut files[file].sources;
-        let index = match sources.iter().position(|(n, f)| n == name && f == facade) {
+        let lines = &mut files[file];
+        let index = match lines
+            .sources
+            .iter()
+            .position(|(n, f)| n == name && f == facade)
+        {
             Some(index) => index,
             None => {
-                sources.push((name.to_owned(), facade.to_owned()));
-                sources.len() - 1
+                lines.sources.push((name.to_owned(), facade.to_owned()));
+                lines.sources.len() - 1
             }
         };
+        // A source first used outside a lambda method's body keeps its place.
+        if self.lambda_depth.get() == 0 && !lines.normal.contains(&index) {
+            lines.normal.push(index);
+        }
         index as u32 + 2
     }
 
