@@ -4870,9 +4870,10 @@ pub fn arguments_with_lines<'a>(
     let mut mask = 0;
     let mut moved = false;
     for (index, argument) in args.iter().enumerate() {
-        // A lambda that is an `invokedynamic` at the position of the line before it does not take
-        // that position's line (kotlinc keeps the call's: `fun plain() = take(\n { .. },`), so the
-        // line entries are restored when that is all the argument is.
+        // A lambda that is an `invokedynamic` has no line of its own in a call's arguments
+        // (`sampleStream(stream,\n { .. },`), and in a constructor's only where it does not take the
+        // position of the line before it (`fun plain() = take(\n { .. },` keeps the call's line), so
+        // the line entries are restored when that is all the argument is.
         let mut lambda_lines: Option<(Vec<(usize, u32)>, usize)> = None;
         match argument {
             Argument::Value(value) => {
@@ -4880,7 +4881,7 @@ pub fn arguments_with_lines<'a>(
                 if arg_line != 0 {
                     if matches!(value, Expr::Lambda(_))
                         && arg_line != call_line
-                        && !code.has_insn_since_last_line()
+                        && (track_call_line || !code.has_insn_since_last_line())
                     {
                         lambda_lines = Some((code.lines.clone(), code.insns.len()));
                     }
@@ -8238,22 +8239,76 @@ fn reference_equality<'a>(
         ));
         return Ok(());
     }
-    // Comparing a nullable boxed `Int?` (`Ljava/lang/Integer;`) with a primitive `Int` (`I`):
-    // kotlinc avoids boxing the `Int` by saving it in a temporary, checking the `Integer` for null,
-    // and unboxing with `Integer.intValue()` + `if_icmpne`/`if_icmpeq`.
+    // Comparing a nullable boxed `Int?` or `Long?` with a primitive of its type: kotlinc avoids
+    // boxing the primitive by saving it in a temporary, checking the wrapper for null, and unboxing
+    // it (`intValue` + `if_icmpne`/`if_icmpeq`, `longValue` + `lcmp`). An `Int` zero is not saved:
+    // the unboxed value is tested itself (`count == 0` is `intValue; ifne`).
+    let boxed = descriptor(&left.ty());
+    let primitive = descriptor(&right.ty());
     if matches!(operator, Eq::Equals | Eq::NotEquals)
-        && descriptor(&left.ty()).as_deref() == Ok("Ljava/lang/Integer;")
-        && descriptor(&right.ty()).as_deref() == Ok("I")
+        && let (Ok(boxed), Ok(primitive)) = (boxed.as_deref(), primitive.as_deref())
+        && let Some((wrapper, unbox_method)) = match (boxed, primitive) {
+            ("Ljava/lang/Integer;", "I") => Some(("java/lang/Integer", "intValue")),
+            ("Ljava/lang/Long;", "J") => Some(("java/lang/Long", "longValue")),
+            _ => None,
+        }
     {
         expression(code, facades, left)?;
         let saved = code.save_slots();
-        let prim_slot = code.temporary("I");
-        if right.line() != 0 {
-            code.line(right.line());
-        }
-        expression(code, facades, right)?;
-        code.store("I", prim_slot);
+        let int_zero = primitive == "I"
+            && matches!(
+                right,
+                Expr::Const {
+                    value: kt_front::fir::Constant::Int(0),
+                    ..
+                }
+            );
+        let prim_slot = if int_zero {
+            None
+        } else {
+            let slot = code.temporary(primitive);
+            if right.line() != 0 {
+                code.line(right.line());
+            }
+            expression(code, facades, right)?;
+            code.store(primitive, slot);
+            Some(slot)
+        };
         let unbox = code.new_label();
+        let compare = |code: &mut Code<'a>, equal_jump: bool, target: usize| {
+            code.insn(Insn::Method(
+                op::INVOKEVIRTUAL,
+                wrapper.to_owned(),
+                unbox_method.to_owned(),
+                format!("(){primitive}"),
+                false,
+            ));
+            match prim_slot {
+                None => code.insn(Insn::Jump(
+                    if equal_jump { op::IFEQ } else { op::IFNE },
+                    target,
+                )),
+                Some(slot) if primitive == "J" => {
+                    code.load("J", slot);
+                    code.op(op::LCMP);
+                    code.insn(Insn::Jump(
+                        if equal_jump { op::IFEQ } else { op::IFNE },
+                        target,
+                    ));
+                }
+                Some(slot) => {
+                    code.load("I", slot);
+                    code.insn(Insn::Jump(
+                        if equal_jump {
+                            op::IF_ICMPEQ
+                        } else {
+                            op::IF_ICMPNE
+                        },
+                        target,
+                    ));
+                }
+            }
+        };
         if jump_when_equal {
             let fallthrough = code.new_label();
             code.op(op::DUP);
@@ -8261,15 +8316,7 @@ fn reference_equality<'a>(
             code.op(op::POP);
             code.insn(Insn::Jump(op::GOTO, fallthrough));
             code.mark(unbox);
-            code.insn(Insn::Method(
-                op::INVOKEVIRTUAL,
-                "java/lang/Integer".to_owned(),
-                "intValue".to_owned(),
-                "()I".to_owned(),
-                false,
-            ));
-            code.load("I", prim_slot);
-            code.insn(Insn::Jump(op::IF_ICMPEQ, label));
+            compare(code, true, label);
             code.mark(fallthrough);
         } else {
             code.op(op::DUP);
@@ -8277,15 +8324,7 @@ fn reference_equality<'a>(
             code.op(op::POP);
             code.insn(Insn::Jump(op::GOTO, label));
             code.mark(unbox);
-            code.insn(Insn::Method(
-                op::INVOKEVIRTUAL,
-                "java/lang/Integer".to_owned(),
-                "intValue".to_owned(),
-                "()I".to_owned(),
-                false,
-            ));
-            code.load("I", prim_slot);
-            code.insn(Insn::Jump(op::IF_ICMPNE, label));
+            compare(code, false, label);
         }
         code.free_temporaries(saved);
         return Ok(());
