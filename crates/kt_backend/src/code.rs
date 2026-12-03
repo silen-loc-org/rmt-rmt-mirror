@@ -6826,7 +6826,34 @@ fn when_expression<'a>(
         return Ok(result.unwrap_or("V").to_owned());
     };
     let saved = code.save_slots();
-    let local = matches!(&**value, Expr::GetLocal { id, .. } if code.slots.contains_key(id));
+    // A `this` in its slot (of the class being lowered, or the extension receiver) is read as a
+    // parameter is: a `when (this)` with one `is` check reads it directly (kotlinc: `aload_0; instanceof`).
+    let unnamed = code
+        .names
+        .get(temporary)
+        .is_none_or(|name| name.starts_with('<'));
+    let this_slot: Option<(u16, String)> = match &**value {
+        Expr::This {
+            target: kt_front::fir::ThisTarget::Class(class),
+            ..
+        } if unnamed && code.this_class.as_deref() == Some(class.internal_name().as_str()) => code
+            .this_slot
+            .map(|slot| (slot, format!("L{};", class.internal_name()))),
+        Expr::This {
+            target: kt_front::fir::ThisTarget::Receiver(key),
+            ty,
+            ..
+        } if unnamed && !code.inline_receivers.contains_key(key) => {
+            match (code.receiver, descriptor(ty)) {
+                (Some(slot), Ok(descriptor)) => Some((slot, descriptor)),
+                _ => None,
+            }
+        }
+        _ => None,
+    };
+    let this_subject = this_slot.is_some();
+    let local = this_subject
+        || matches!(&**value, Expr::GetLocal { id, .. } if code.slots.contains_key(id));
     // An enum subject, whose conditions name entries, switches through its mapping.
     let enum_class = branches
         .iter()
@@ -6902,6 +6929,7 @@ fn when_expression<'a>(
     }
     let subject_scope = named_subject.as_ref().map(|_| code.open_scope());
     let (slot, descriptor) = match &**value {
+        _ if this_slot.is_some() => this_slot.clone().expect("the subject is a this in a slot"),
         Expr::GetLocal { id, .. } if code.slots.contains_key(id) => code.slot_of(*id),
         other => {
             let descriptor = expression(code, facades, other)?;
