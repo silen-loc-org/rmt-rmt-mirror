@@ -1873,6 +1873,21 @@ pub fn expand<'a>(
     // `greet().uppercase()`) loaded once in the body is pushed in-place at its `aload` instead of being stored in a
     // temporary local.
     let mut const_receiver: Option<&Expr<'a>> = if library.inline_only
+        && passed.len() == 1
+        && let Passed::Value(Expr::Const { .. }) = &passed[0]
+        && receiver.is_none()
+        && !stored.contains(&slot_of[0])
+        && loads.get(&slot_of[0]) == Some(&1)
+        && let Passed::Value(expr) = &passed[0]
+        && first_load(&library.code) == Some(slot_of[0])
+        && !library
+            .code
+            .insns
+            .iter()
+            .any(|i| matches!(i, Insn::Var(op::ASTORE, _)))
+    {
+        Some(expr)
+    } else if library.inline_only
         && receiver.is_some()
         && passed.len() == 1
         && !stored.contains(&slot_of[0])
