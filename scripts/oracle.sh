@@ -17,7 +17,8 @@ if [[ ! -x "$rmt" ]]; then
   exit 2
 fi
 
-mapfile -t sources < <(find "$src" -name '*.kt' -o -name '*.java' | sort)
+sources=()
+while IFS= read -r line; do sources+=("$line"); done < <(find "$src" -name '*.kt' -o -name '*.java' | sort)
 if [[ ${#sources[@]} -eq 0 ]]; then
   echo "oracle: no .kt or .java files under $src" >&2
   exit 2

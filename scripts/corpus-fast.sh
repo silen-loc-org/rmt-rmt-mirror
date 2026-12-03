@@ -22,7 +22,8 @@ one() {
   rm -rf "$out"
   mkdir -p "$out"
   local sources module_args=() classpath_args=()
-  mapfile -t sources < <(find "$dir" -path "$dir/expected" -prune -o \( -name '*.kt' -o -name '*.java' \) -print | sort)
+  sources=()
+  while IFS= read -r line; do sources+=("$line"); done < <(find "$dir" -path "$dir/expected" -prune -o \( -name '*.kt' -o -name '*.java' \) -print | sort)
   [[ -f "$dir/module-name" ]] && module_args=(-module-name "$(tr -d '[:space:]' < "$dir/module-name")")
   [[ -f "$dir/classpath" ]] && classpath_args=(-classpath "$(grep -v '^[[:space:]]*$' "$dir/classpath" | paste -sd: -)")
   if ! "$rmt" "${sources[@]}" "${module_args[@]}" "${classpath_args[@]}" -d "$out" > "$out.log" 2>&1; then
@@ -36,7 +37,7 @@ one() {
 export -f one
 export rmt work
 mkdir -p "$work"
-results=$(printf '%s\n' "${dirs[@]}" | xargs -P "$(nproc)" -I{} bash -c 'one "$@"' _ {})
+results=$(printf '%s\n' "${dirs[@]}" | xargs -P "$(getconf _NPROCESSORS_ONLN)" -I{} bash -c 'one "$@"' _ {})
 bad=$(grep -v '^ok ' <<< "$results" || true)
 total=$(wc -l <<< "$results")
 if [[ -n "$bad" ]]; then

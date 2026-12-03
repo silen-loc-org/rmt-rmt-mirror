@@ -10,7 +10,8 @@ jar_path=${2:?usage: scripts/build-library.sh <source-dir> <jar>}
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 
-mapfile -t sources < <(find "$src" -name '*.kt' | sort)
+sources=()
+while IFS= read -r line; do sources+=("$line"); done < <(find "$src" -name '*.kt' | sort)
 kotlinc "${sources[@]}" -d "$work/classes"
 jar --create --no-compress --file "$(realpath -m "$jar_path")" -C "$work/classes" .
 echo "build-library: wrote $jar_path"

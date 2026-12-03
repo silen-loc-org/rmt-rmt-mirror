@@ -17,7 +17,8 @@ if [[ ! -x "$rmt" ]]; then
   exit 2
 fi
 
-mapfile -t sources < <(find "$project" -name '*.kt' | sort)
+sources=()
+while IFS= read -r line; do sources+=("$line"); done < <(find "$project" -name '*.kt' | sort)
 module_args=()
 if [[ -f "$project/module-name" ]]; then
   module_args=(-module-name "$(tr -d '[:space:]' < "$project/module-name")")
@@ -25,7 +26,8 @@ fi
 classpath_args=()
 classpath_files=()
 if [[ -f "$project/classpath" ]]; then
-  mapfile -t classpath_files < <(grep -v '^[[:space:]]*$' "$project/classpath")
+  classpath_files=()
+  while IFS= read -r line; do classpath_files+=("$line"); done < <(grep -v '^[[:space:]]*$' "$project/classpath")
   classpath_args=(-classpath "$(printf '%s\n' "${classpath_files[@]}" | paste -sd: -)")
 fi
 
