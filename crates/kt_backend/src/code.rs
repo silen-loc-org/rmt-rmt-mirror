@@ -457,6 +457,21 @@ impl<'a> Code<'a> {
     /// The return of an inline call that is the value of a lambda: kotlinc writes that line at the
     /// return alone, so the entry the expansion wrote at its end (for the same line) is replaced.
     /// The number of line entries so far.
+    /// Drops the line entries written since `before` that only repeat the line of the entry before
+    /// them.
+    pub fn drop_repeated_line(&mut self, before: usize) {
+        if before == 0 || before > self.lines.len() {
+            return;
+        }
+        let previous = self.lines[before - 1].1;
+        if self.lines[before..]
+            .iter()
+            .all(|(_, line)| *line == previous)
+        {
+            self.lines.truncate(before);
+        }
+    }
+
     pub fn line_count(&self) -> usize {
         self.lines.len()
     }

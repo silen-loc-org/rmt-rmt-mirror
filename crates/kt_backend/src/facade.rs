@@ -2083,6 +2083,9 @@ pub fn lower_function<'a>(
         Some(expression) => {
             code.line(expression.line());
             let pushed = code::expression(&mut code, facades, expression)?;
+            // A platform value checked at the return has no closing line after its check, as
+            // kotlinc writes it (`Throwable.asString` of `BiDiMappingKt`).
+            let mut platform_checked = false;
             if return_descriptor != "V"
                 && (pushed.starts_with('L') || pushed.starts_with('['))
                 && (return_descriptor.starts_with('L') || return_descriptor.starts_with('['))
@@ -2103,12 +2106,19 @@ pub fn lower_function<'a>(
                     "(Ljava/lang/Object;Ljava/lang/String;)V".to_owned(),
                     false,
                 ));
+                platform_checked = true;
             }
             if return_descriptor == "V" {
                 code::closing_line_of(&mut code, expression);
                 code.op(op::RETURN);
             } else if pushed == return_descriptor {
+                // After a platform check, the closing line is written only when it is another line
+                // than the check's (`Sha.hmac`'s `run { }` ends on its own line).
+                let before = code.line_count();
                 code::closing_line_of(&mut code, expression);
+                if platform_checked {
+                    code.drop_repeated_line(before);
+                }
                 code.return_value(return_descriptor);
             } else if pushed.starts_with('L') && return_descriptor.starts_with('L') {
                 // A value of a subclass or an implementation is cast to the declared return type.

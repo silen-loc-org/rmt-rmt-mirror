@@ -2057,9 +2057,13 @@ impl<'s, 'a> Checker<'s, 'a> {
         // The inferred type of a public or protected declaration is not a platform type: kotlinc
         // approximates it to its lower bound (`val authority = StringBuilder()...toString()` is a
         // `String`, checked where it is stored), as it approximates public declarations' types.
+        // An `internal` one too (`internal fun Throwable.asString() = StringWriter().use { .. }` is a
+        // `String` with the platform check at its return, measured on `BiDiMappingKt`).
         let ty = if matches!(
             visibility,
-            crate::symbols::Visibility::Public | crate::symbols::Visibility::Protected
+            crate::symbols::Visibility::Public
+                | crate::symbols::Visibility::Protected
+                | crate::symbols::Visibility::Internal
         ) {
             approximate_flexible(ty)
         } else {

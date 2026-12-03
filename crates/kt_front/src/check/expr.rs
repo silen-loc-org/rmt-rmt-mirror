@@ -3566,7 +3566,18 @@ impl<'s, 'a> Checker<'s, 'a> {
                 bind_type_parameters(&parameter.ty, expected, &mut substitution);
             }
         }
-        let return_type = substitute(&self.function_return_type(&function)?, &substitution);
+        let mut return_type = substitute(&self.function_return_type(&function)?, &substitution);
+        // A reference to a Java class's `toString()` is the member of `Any`, whose result is a
+        // `String`, not a platform type (`UUID::toString` is a `KFunction1<UUID, String>`: kotlinc fixes
+        // `BiDiMapping(UUID::fromString, UUID::toString)` to `BiDiMapping<String, UUID!>`).
+        if matches!(function.origin, crate::symbols::Origin::Java)
+            && function.name == "toString"
+            && function.params.is_empty()
+            && !function.flags.is_static
+            && let Type::Flexible(lower, _) = &return_type
+        {
+            return_type = lower.as_ref().clone();
+        }
         let mut params: Vec<Type> = Vec::new();
         if takes_receiver {
             // The receiver is the type the reference names (`String::isEmpty` takes a `String`, though
