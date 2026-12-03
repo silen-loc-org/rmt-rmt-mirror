@@ -2762,7 +2762,20 @@ pub fn expand<'a>(
             }
             Insn::Op(opcode) => code.op(*opcode),
             Insn::Var(opcode, slot) => {
-                if (op::ILOAD..=op::ALOAD).contains(opcode) && skip_loads.remove(&(*slot as u32)) {
+                // A `Unit` expansion's result is not loaded to be returned: the call is the value of a
+                // statement, which kotlinc does not load (`use { it.write(b) }`).
+                let unit_result_dropped = *opcode == op::ALOAD
+                    && unit_expansion
+                    && matches!(expected.as_deref(), Some("V" | "Lkotlin/Unit;"))
+                    && matches!(
+                        insns[index + 1..]
+                            .iter()
+                            .find(|insn| !matches!(insn, Insn::Label(_))),
+                        Some(Insn::Op(op::ARETURN))
+                    );
+                if ((op::ILOAD..=op::ALOAD).contains(opcode) && skip_loads.remove(&(*slot as u32)))
+                    || unit_result_dropped
+                {
                 } else if *opcode == op::ALOAD
                     && *slot as u32 == slot_of[0]
                     && let Some(expr) = const_receiver.take()
@@ -3670,10 +3683,13 @@ fn inline_lambda<'a>(
                 } else {
                     // A void call (`println(this)`) inside `@InlineOnly` `apply`/`also` emits one
                     // `nop` on the closing `}` (or call) line, with no follow-up `unit_nop_pending`.
-                    if let Some(line) = lambda_end.or(call_line) {
-                        raw_line(code, line);
+                    // A `Unit` the library keeps (`use { it.mark(1) }` stores it) emits none.
+                    if matches!(following.first(), Some(Insn::Op(op::POP))) {
+                        if let Some(line) = lambda_end.or(call_line) {
+                            raw_line(code, line);
+                        }
+                        code.op(op::NOP);
                     }
-                    code.op(op::NOP);
                 }
             }
         } else if pushed == "V" {
@@ -3690,6 +3706,9 @@ fn inline_lambda<'a>(
         }
         let popped = matches!(following.first(), Some(Insn::Op(op::POP)));
         leaves_value = !popped;
+        // The body's locals end where the `Unit` value is pushed (`use { it.mark(1) }`), before it.
+        let body_end = code.here();
+        code.close_lambda_scope(scope, body_end, parameter_start);
         if !popped {
             code.insn(Insn::Field(
                 op::GETSTATIC,
@@ -3698,8 +3717,6 @@ fn inline_lambda<'a>(
                 "Lkotlin/Unit;".to_owned(),
             ));
         }
-        let body_end = code.here();
-        code.close_lambda_scope(scope, body_end, parameter_start);
         if returns {
             if let Some(line) = invoke_line {
                 raw_line(code, line);
