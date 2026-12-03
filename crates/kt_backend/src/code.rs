@@ -2409,8 +2409,18 @@ fn expression_inner<'a>(
         Expr::Comparison { .. } | Expr::Equality { .. } | Expr::And { .. } | Expr::Or { .. } => {
             condition_value(code, facades, expr)
         }
+        // `x is T` as a value is the `instanceof` result itself, as kotlinc pushes it.
         Expr::TypeOp {
-            operator: kt_front::fir::TypeOperator::Is | kt_front::fir::TypeOperator::NotIs,
+            operator: kt_front::fir::TypeOperator::Is,
+            operand,
+            target,
+            ..
+        } => {
+            instance_test(code, facades, operand, target)?;
+            Ok("Z".to_owned())
+        }
+        Expr::TypeOp {
+            operator: kt_front::fir::TypeOperator::NotIs,
             ..
         } => condition_value(code, facades, expr),
         // An extension function value (`"a".f(1)`) takes its receiver as its first argument.
