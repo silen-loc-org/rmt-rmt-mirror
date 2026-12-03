@@ -2663,6 +2663,7 @@ pub fn expand<'a>(
             if let Some(start) = frame_start {
                 code.set_next_slot(start);
             }
+            code.lambda_discarded = call_discarded;
             let consumed = inline_lambda(
                 code,
                 facades,
@@ -2692,6 +2693,12 @@ pub fn expand<'a>(
                     inline_only: library.inline_only,
                 },
             )?;
+            // A discarded `Unit` lambda returned by its `invoke` leaves no value, and the expansion does not
+            // either (`let { m[k] = v }` as a statement).
+            if std::mem::take(&mut code.lambda_discarded) && is_unit_result(&lambda) && consumed > 0
+            {
+                value_dropped = true;
+            }
             if frame_start.is_some() {
                 code.set_next_slot(reserved_next);
             }
@@ -3915,10 +3922,18 @@ fn inline_lambda_body<'a>(
             code.unit_nop_pending = !returns;
         }
         let popped = matches!(following.first(), Some(Insn::Op(op::POP)));
+        // A `Unit` lambda whose value is discarded, returned straight after its `invoke` (`let`), leaves
+        // no value: kotlinc does not load the `Unit`.
+        let discarded_unit = code.lambda_discarded
+            && is_unit_result(lambda)
+            && matches!(following.first(), Some(Insn::Op(op::ARETURN)));
+        let popped = popped || discarded_unit;
         leaves_value = !popped;
         // The body's locals end where the `Unit` value is pushed (`use { it.mark(1) }`), before it.
-        let body_end = code.here();
-        code.close_lambda_scope(scope, body_end, parameter_start);
+        if !discarded_unit {
+            let body_end = code.here();
+            code.close_lambda_scope(scope, body_end, parameter_start);
+        }
         if !popped {
             code.insn(Insn::Field(
                 op::GETSTATIC,
@@ -3926,6 +3941,25 @@ fn inline_lambda_body<'a>(
                 "INSTANCE".to_owned(),
                 "Lkotlin/Unit;".to_owned(),
             ));
+        }
+        // A discarded `Unit` returned straight after `invoke` leaves two `nop`s on the call's line
+        // (the body's end and the return), as kotlinc writes them; its locals end after them.
+        if discarded_unit {
+            if let Some(line) = call_line {
+                raw_line(code, line);
+            }
+            code.op(op::NOP);
+            // The locals end before the second `nop`, which has the call's line again, and the return
+            // (`goto`) too.
+            let body_end = code.here();
+            code.close_lambda_scope(scope, body_end, parameter_start);
+            if let Some(line) = call_line {
+                raw_line(code, line);
+            }
+            code.op(op::NOP);
+            if let Some(line) = call_line {
+                raw_line(code, line);
+            }
         }
         if returns {
             if let Some(line) = invoke_line {
@@ -4101,6 +4135,10 @@ fn lambda_value<'a>(
         return Ok(wanted);
     }
     Ok(pushed)
+}
+
+fn is_unit_result(lambda: &Lambda<'_>) -> bool {
+    matches!(&lambda.return_type, Type::Class { id, .. } if id.internal_name() == "kotlin/Unit")
 }
 
 fn lambda_body_value<'a>(

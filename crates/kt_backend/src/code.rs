@@ -280,6 +280,8 @@ pub struct Code<'a> {
     /// The end of the parameter slots of the inlined lambda lowered last, which an expansion that keeps
     /// its parameters' slots keeps too.
     pub(crate) lambda_parameters_end: u16,
+    /// Whether the value of the inlined lambda being expanded is discarded.
+    pub(crate) lambda_discarded: bool,
     /// Whether the next inline expansion keeps all its slots (an argument made before a constructor).
     pub(crate) keep_expansion_slots: bool,
     /// Whether the expansion being lowered is the receiver of an `@InlineOnly` body with a lambda,
