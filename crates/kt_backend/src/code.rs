@@ -263,6 +263,14 @@ pub struct Code<'a> {
     /// Whether the value being lowered is part of a condition that kotlinc generates as one (an
     /// elvis's left side), after which an inline call's line is written at once.
     pub(crate) inside_condition: bool,
+    /// Whether the next call is the value of a statement (set by the statement, taken by the call).
+    pub(crate) statement_call: bool,
+    /// Whether the call being lowered is the value of a statement, whose value is discarded.
+    pub(crate) call_discarded: bool,
+    /// The key of the receiver in `receiver` (a receiver lambda's own key, or `None` for a method's).
+    pub(crate) receiver_key: Option<u32>,
+    /// The receivers that a receiver lambda hides, innermost last, with their keys.
+    pub(crate) outer_receivers: Vec<(Option<u16>, Option<u32>)>,
     /// The slots of platform-typed locals already checked not null (`check_platform_local`).
     pub(crate) checked_platform_slots: HashSet<i32>,
     /// The end of the parameter slots of the inlined lambda lowered last, which an expansion that keeps
@@ -1711,6 +1719,8 @@ fn expression_value<'a>(
         Expr::Call { .. } => descriptor(&expr.ty()).ok(),
         _ => None,
     };
+    code.call_discarded =
+        std::mem::take(&mut code.statement_call) && matches!(expr, Expr::Call { .. });
     let mut pushed = expression_inner(code, facades, expr).map_err(|error| {
         if error.contains("(line ") {
             error
@@ -4909,10 +4919,15 @@ pub fn arguments_with_lines<'a>(
             mask |= 1 << index;
         }
         if let Some((lines, start)) = lambda_lines {
-            let mut emitted = code.insns[start..]
+            // The lambda's captured values are loaded before its `invokedynamic`, which is all it emits.
+            let emitted: Vec<&Insn> = code.insns[start..]
                 .iter()
-                .filter(|insn| !matches!(insn, Insn::Label(_)));
-            if matches!(emitted.next(), Some(Insn::InvokeDynamic(..))) && emitted.next().is_none() {
+                .filter(|insn| !matches!(insn, Insn::Label(_)))
+                .collect();
+            let only_loads = emitted.iter().rev().skip(1).all(|insn| {
+                matches!(insn, Insn::Var(opcode, _) if (op::ILOAD..=op::ALOAD).contains(opcode))
+            });
+            if matches!(emitted.last(), Some(Insn::InvokeDynamic(..))) && only_loads {
                 code.lines = lines;
             }
         }
@@ -8498,7 +8513,11 @@ fn statement_after<'a>(
                 }
             }
             let saved = code.save_slots();
-            let pushed = expression(code, facades, expr)?;
+            // The value of a call that is a statement is discarded, which its expansion does not load.
+            code.statement_call = matches!(expr, Expr::Call { .. });
+            let pushed = expression(code, facades, expr);
+            code.statement_call = false;
+            let pushed = pushed?;
             discard(code, &pushed);
             // A call of a function that returns `Nothing` is followed by kotlinc's exception for a
             // value that cannot come back, which ends the path.
@@ -9682,7 +9701,19 @@ pub fn load_receiver<'a>(code: &mut Code<'a>, key: u32, ty: &Type) -> Result<Str
         code.load(&slot_descriptor, slot);
         return Ok(slot_descriptor);
     }
-    if let Some(slot) = code.receiver {
+    // The receiver of the innermost receiver lambda is `this` only for its own key; another receiver
+    // (the enclosing function's, `payload` in `run { use { } }`) is one of the outer receivers.
+    let matches_key = |found: Option<u32>| found.is_none_or(|found| found == key);
+    let slot = if matches_key(code.receiver_key) {
+        code.receiver
+    } else {
+        code.outer_receivers
+            .iter()
+            .rev()
+            .find(|(slot, found)| slot.is_some() && matches_key(*found))
+            .and_then(|(slot, _)| *slot)
+    };
+    if let Some(slot) = slot {
         code.load(&descriptor, slot);
         return Ok(descriptor);
     }

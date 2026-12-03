@@ -1609,6 +1609,7 @@ pub fn expand<'a>(
     call_line: u32,
 ) -> Result<String, String> {
     let expected = code.call_result.take();
+    let call_discarded = std::mem::take(&mut code.call_discarded);
     // An expansion of a library function is nested in the expansion of the caller's inline function too.
     code.expansions += 1;
     let defer_call_line = std::mem::take(&mut code.defer_call_line);
@@ -2446,6 +2447,7 @@ pub fn expand<'a>(
         }
         _ => None,
     };
+    let mut value_dropped = false;
     let mut line_after_reload = false;
     let mut pending_nop = false;
     // Whether the `nop` that a lambda's call value ends the expansion with was written, which an
@@ -2858,8 +2860,24 @@ pub fn expand<'a>(
                             .find(|insn| !matches!(insn, Insn::Label(_))),
                         Some(Insn::Op(op::ARETURN))
                     );
+                // A value of any type that is the value of a statement is not loaded either, and the
+                // expansion leaves no value (`use { it.read() }` as a statement, `Int` result).
+                let discarded_result = (op::ILOAD..=op::ALOAD).contains(opcode)
+                    && !unit_expansion
+                    && call_discarded
+                    && !code.in_reference
+                    && matches!(
+                        insns[index + 1..]
+                            .iter()
+                            .find(|insn| !matches!(insn, Insn::Label(_))),
+                        Some(Insn::Op(op::IRETURN | op::ARETURN))
+                    );
+                if discarded_result {
+                    value_dropped = true;
+                }
                 if ((op::ILOAD..=op::ALOAD).contains(opcode) && skip_loads.remove(&(*slot as u32)))
                     || unit_result_dropped
+                    || discarded_result
                 {
                 } else if *opcode == op::ALOAD
                     && *slot as u32 == slot_of[0]
@@ -3009,6 +3027,9 @@ pub fn expand<'a>(
     });
     code.expansion_inline_only = library.inline_only && !value_nop;
     code.last_expansion_jumps = has_jumps;
+    if value_dropped {
+        return Ok("V".to_owned());
+    }
     // The value of a generic result that is kept unboxed has the type the call is expected to have.
     match (receiver_cast, result_cast, expected) {
         (Some(expected), _, _) => Ok(expected),
@@ -3744,6 +3765,7 @@ fn inline_lambda_body<'a>(
     // table lists them.
     code.name_local(&marker, "I", marker_slot, marker_start);
     let outer_receiver = code.receiver;
+    let outer_receiver_key = code.receiver_key;
     // A lambda inlined inside another inlined lambda is numbered in that lambda's scope
     // (`match$lambda$0$1`), as kotlinc names the lambdas it inlines.
     let base = if let Some((outer, count)) = code.lambda_scope.last_mut() {
@@ -3764,7 +3786,10 @@ fn inline_lambda_body<'a>(
             parameter_slots[0],
             parameter_start,
         );
+        code.outer_receivers
+            .push((outer_receiver, outer_receiver_key));
         code.receiver = Some(parameter_slots[0]);
+        code.receiver_key = Some(lambda.key);
     } else {
         // A parameter of a lambda inlined in an expansion of an inline function is named with its `$iv`s.
         for id in &lambda_parameters {
@@ -3799,6 +3824,10 @@ fn inline_lambda_body<'a>(
     code.marker_scope.pop();
     code.marker_local = outer_local;
     code.in_reference = outer_reference;
+    if receiver {
+        code.outer_receivers.pop();
+        code.receiver_key = outer_receiver_key;
+    }
     code.receiver = outer_receiver;
     let pushed = pushed?;
     let pushed = if diverges && pushed == "V" {
