@@ -1510,6 +1510,20 @@ impl<'s, 'a> Checker<'s, 'a> {
         Ok(applicable.swap_remove(best))
     }
 
+    /// The first upper bound of a type parameter, or the type itself.
+    fn upper_bound(&self, ty: &Type) -> Type {
+        match ty {
+            Type::Param { id, .. } => self
+                .session
+                .type_param(*id)
+                .bounds
+                .first()
+                .cloned()
+                .unwrap_or_else(|| ty.clone()),
+            _ => ty.clone(),
+        }
+    }
+
     /// Whether `a` is at least as specific as `b`: each argument's parameter type of `a` is a
     /// subtype of `b`'s; a candidate without `vararg` or defaults wins a tie.
     fn more_specific(
@@ -1539,6 +1553,14 @@ impl<'s, 'a> Checker<'s, 'a> {
         ) {
             a_types.push(ra.clone());
             b_types.push(rb.clone());
+        }
+        // Two type parameters at the same position compare by their upper bounds: `T.use` on
+        // `Closeable?` is more specific than `T.use` on `AutoCloseable?`, which kotlinc picks.
+        for (ta, tb) in a_types.iter_mut().zip(b_types.iter_mut()) {
+            if matches!(ta, Type::Param { .. }) && matches!(tb, Type::Param { .. }) {
+                *ta = self.upper_bound(ta);
+                *tb = self.upper_bound(tb);
+            }
         }
         // `a` is at least as specific as `b` when `b`'s parameters accept `a`'s, with `b`'s type
         // parameters free (ConeOverloadConflictResolver's `isMoreSpecific`).

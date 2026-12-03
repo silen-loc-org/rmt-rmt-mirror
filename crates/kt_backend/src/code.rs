@@ -5845,7 +5845,7 @@ fn call_static_extension<'a>(
     }
     let pushed = expression(code, facades, receiver)?;
     if let Some(text) = platform_text(receiver)
-        && pushed.starts_with('L')
+        && (pushed.starts_with('L') || pushed.starts_with('['))
         && !is_nullable(receiver_type)
     {
         code.op(op::DUP);
