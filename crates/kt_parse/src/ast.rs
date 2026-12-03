@@ -147,6 +147,8 @@ pub struct ConstructorDelegation {
     pub this: bool,
     pub arguments: Vec<Argument>,
     pub line: u32,
+    /// The line of the closing parenthesis, where the constructor returns.
+    pub end_line: u32,
 }
 
 #[derive(Debug, Clone, PartialEq)]

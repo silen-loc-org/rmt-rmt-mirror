@@ -1299,6 +1299,10 @@ fn secondary_constructor<'a>(
             }
         }
     }
+    // A constructor without a body returns on the line of its delegation's closing parenthesis.
+    if checked.body.is_none() {
+        code.line(checked.delegation_end_line);
+    }
     code.op(op::RETURN);
     let end = code.new_label();
     code.mark(end);

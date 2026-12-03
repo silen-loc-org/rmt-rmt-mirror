@@ -107,6 +107,8 @@ pub struct CheckedConstructor<'a> {
     pub line: u32,
     /// The delegation call (`this(...)`, or `super(...)` in a class without a primary constructor).
     pub delegation: Option<Expr<'a>>,
+    /// The line of the delegation call's closing parenthesis, where the constructor returns.
+    pub delegation_end_line: u32,
     pub body: Option<Expr<'a>>,
 }
 
@@ -1097,7 +1099,9 @@ impl<'s, 'a> Checker<'s, 'a> {
             });
         }
         let mut delegation = None;
+        let mut delegation_end_line = constructor.line;
         if let Some(call) = &constructor.delegation {
+            delegation_end_line = call.end_line;
             let target = if call.this {
                 Some(Type::simple(class.id.clone()))
             } else {
@@ -1143,6 +1147,7 @@ impl<'s, 'a> Checker<'s, 'a> {
             defaults,
             line: constructor.line,
             delegation,
+            delegation_end_line,
             body,
         })
     }

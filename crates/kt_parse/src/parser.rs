@@ -593,10 +593,12 @@ impl Parser {
                 };
                 self.advance();
                 let arguments = self.value_arguments()?;
+                let end_line = self.last_line();
                 Some(ConstructorDelegation {
                     this,
                     arguments,
                     line,
+                    end_line,
                 })
             } else {
                 None
