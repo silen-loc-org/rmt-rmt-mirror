@@ -224,6 +224,9 @@ pub struct Checker<'s, 'a> {
     /// While numbering local classes, the names kotlinc puts between the enclosing scope and a class's
     /// number: the locals whose initializer holds it and the numbers of the lambdas around it.
     pub name_path: Vec<String>,
+    /// The member function of an object expression whose body is checked: its locals and lambdas are
+    /// numbered within it (`multi$1$optional$1`, numbered from 1 in each member).
+    pub member_scope: Option<String>,
     /// While numbering local classes, how many lambda bodies enclose the expression being numbered.
     pub numbering_in_lambda: u32,
     /// The captures of each local function checked so far, by the checker's key.
@@ -419,6 +422,7 @@ impl<'s, 'a> Checker<'s, 'a> {
             lambda_ordinals: HashMap::new(),
             lambda_depth: 0,
             name_path: Vec::new(),
+            member_scope: None,
             numbering_in_lambda: 0,
             local_captures: HashMap::new(),
             context,
@@ -1247,7 +1251,10 @@ impl<'s, 'a> Checker<'s, 'a> {
                         .cloned()
                     {
                         bodies += 1;
-                        let (body, _) = self.check_function(&symbol)?;
+                        let saved_member = self.member_scope.replace(symbol.name.clone());
+                        let checked = self.check_function(&symbol);
+                        self.member_scope = saved_member;
+                        let (body, _) = checked?;
                         if symbol.receiver.is_some() {
                             member_receivers.push(self.last_function_key);
                         }
@@ -1487,6 +1494,10 @@ impl<'s, 'a> Checker<'s, 'a> {
             return 0;
         };
         let mut prefix = format!("{package}/{outer}${name}");
+        if let Some(member) = &self.member_scope {
+            prefix.push('$');
+            prefix.push_str(member);
+        }
         for part in &self.name_path {
             prefix.push('$');
             prefix.push_str(part);

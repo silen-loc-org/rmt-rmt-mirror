@@ -231,7 +231,10 @@ pub(crate) fn invented_name(
         || !code.frames.is_empty()
         || code.reference_unnamed
         || code.reference_scope.is_some()
-        || (path.is_empty() && !code.is_lambda && code.class_scope.is_none())
+        || (path.is_empty()
+            && !code.is_lambda
+            && code.class_scope.is_none()
+            && !code.owner.contains('$'))
     {
         return None;
     }
