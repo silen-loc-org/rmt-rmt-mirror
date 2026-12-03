@@ -496,6 +496,7 @@ pub fn inlined_class<'a>(
                             LambdaHints {
                                 invoke_line: None,
                                 source: None,
+                                param_sources: Vec::new(),
                                 expected: None,
                                 alias: None,
                                 box_in_scope: true,
@@ -2621,6 +2622,16 @@ pub fn expand<'a>(
                 &insns[index + 1..],
                 LambdaHints {
                     source: source.as_deref(),
+                    param_sources: (0..arguments)
+                        .map(
+                            |offset| match insns.get((index + offset).wrapping_sub(arguments)) {
+                                Some(Insn::Var(op::ALOAD, slot)) => {
+                                    source_of.get(&(*slot as u32)).cloned()
+                                }
+                                _ => None,
+                            },
+                        )
+                        .collect(),
                     expected: expected.as_deref(),
                     alias,
                     box_in_scope: false,
@@ -2762,6 +2773,22 @@ pub fn expand<'a>(
             }
             Insn::Op(opcode) => code.op(*opcode),
             Insn::Var(opcode, slot) => {
+                // A library local stored from another local keeps that local's source (`acc = initial`).
+                if *opcode == op::ASTORE {
+                    let copied = match index.checked_sub(1).and_then(|i| insns.get(i)) {
+                        Some(Insn::Var(op::ALOAD, from)) => source_of.get(&(*from as u32)).cloned(),
+                        _ => None,
+                    };
+                    match copied {
+                        Some(source) => {
+                            source_of.insert(*slot as u32, source);
+                        }
+                        None => {
+                            source_of.remove(&(*slot as u32));
+                        }
+                    }
+                }
+                // A library local stored from another local keeps that local's source (`acc = initial`).
                 // A `Unit` expansion's result is not loaded to be returned: the call is the value of a
                 // statement, which kotlinc does not load (`use { it.write(b) }`).
                 let unit_result_dropped = *opcode == op::ALOAD
@@ -3421,6 +3448,8 @@ struct LambdaHints<'h> {
     /// The virtual line of the library's `invoke`, which a returning body's `nop` is on.
     invoke_line: Option<u32>,
     source: Option<&'h str>,
+    /// The sources of each parameter's value, from the library's loads before `invoke`.
+    param_sources: Vec<Option<String>>,
     expected: Option<&'h str>,
     alias: Option<u16>,
     box_in_scope: bool,
@@ -3448,6 +3477,7 @@ fn inline_lambda<'a>(
     let LambdaHints {
         invoke_line,
         source,
+        param_sources: hints_param_sources,
         expected,
         alias,
         box_in_scope,
@@ -3551,7 +3581,9 @@ fn inline_lambda<'a>(
                 code.store(descriptor, parameter_slots[index]);
                 continue;
             }
-            let known = descriptors.len() == 1 && source == Some(descriptor.as_str());
+            let known = (descriptors.len() == 1 && source == Some(descriptor.as_str()))
+                || hints_param_sources.get(index).and_then(|s| s.as_deref())
+                    == Some(descriptor.as_str());
             if descriptor != OBJECT && !known {
                 code.insn(Insn::Type(
                     op::CHECKCAST,
