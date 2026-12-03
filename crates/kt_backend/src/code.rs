@@ -265,6 +265,10 @@ pub struct Code<'a> {
     pub(crate) inside_condition: bool,
     /// Whether the next call is the value of a statement (set by the statement, taken by the call).
     pub(crate) statement_call: bool,
+    /// Whether the expression lowered next is an elvis that is a statement (its value is discarded).
+    pub(crate) elvis_statement: bool,
+    /// Whether the safe access lowered next is the left side of an elvis statement.
+    pub(crate) safe_discard: bool,
     /// Whether the call being lowered is the value of a statement, whose value is discarded.
     pub(crate) call_discarded: bool,
     /// The key of the receiver in `receiver` (a receiver lambda's own key, or `None` for a method's).
@@ -2659,7 +2663,9 @@ fn expression_inner<'a>(
             // `left ?: right`: the left value stays when it is not null, else it is popped and the
             // right value is computed. A safe call on the left is the same test on its receiver, and
             // its result stays unboxed when it is primitive, as kotlinc has it.
+            let discarding = std::mem::take(&mut code.elvis_statement);
             if let Expr::Call { safe: true, .. } = left.as_ref() {
+                code.safe_discard = discarding;
                 return safe_call_with(code, facades, left, Some(right));
             }
             if let Expr::GetProperty {
@@ -8589,8 +8595,10 @@ fn statement_after<'a>(
             let saved = code.save_slots();
             // The value of a call that is a statement is discarded, which its expansion does not load.
             code.statement_call = matches!(expr, Expr::Call { .. });
+            code.elvis_statement = matches!(expr, Expr::Elvis { .. });
             let pushed = expression(code, facades, expr);
             code.statement_call = false;
+            code.elvis_statement = false;
             let pushed = pushed?;
             discard(code, &pushed);
             // A call of a function that returns `Nothing` is followed by kotlinc's exception for a
@@ -9913,6 +9921,8 @@ fn safe_access<'a>(
     // the next link, as kotlinc folds the chain.
     // Kotlin: compiler/ir/backend.jvm/lower/src/org/jetbrains/kotlin/backend/jvm/lower/JvmSafeCallChainFoldingLowering.kt
     let chain_null = code.chain_null.take();
+    // The left side of an elvis statement is discarded, and its right side runs on the null path.
+    let discarding = std::mem::take(&mut code.safe_discard) && fallback.is_some();
     let receiver_start = expr_start_line(receiver);
     if receiver_start != 0 {
         code.line(receiver_start);
@@ -9961,7 +9971,10 @@ fn safe_access<'a>(
     if chain_null.is_some() {
         code.inline_only_argument = true;
     }
+    // The value of an elvis statement's left call is discarded (kotlinc pushes nothing for it).
+    code.statement_call = discarding && matches!(plain, Expr::Call { .. });
     let result = expression(code, facades, &plain);
+    code.statement_call = false;
     code.inline_only_argument = false;
     let mut result = result?;
     if code.stacked.take().is_some() {
@@ -9984,6 +9997,15 @@ fn safe_access<'a>(
         code.insn(Insn::Jump(op::GOTO, end));
         code.mark(null);
         code.op(op::POP);
+        if discarding && let Some(fallback) = fallback {
+            // The elvis is a statement: its right side runs when the receiver is null, and its value
+            // is discarded.
+            if fallback.line() != 0 {
+                code.line(fallback.line());
+            }
+            let right = expression(code, facades, fallback)?;
+            discard(code, &right);
+        }
         code.mark(end);
         return Ok("V".to_owned());
     }
