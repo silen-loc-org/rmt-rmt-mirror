@@ -1853,6 +1853,11 @@ pub fn expand<'a>(
     // itself an inline call takes the slots from the caller's first free one, and the body's locals come
     // after its value is on the stack.
     let saved_slots = code.save_slots();
+    // An expansion that is an argument of an `@InlineOnly` call keeps its parameters' slots after it
+    // ends (`with(xs.map { }) { }`: `with`'s receiver takes the slot after `map`'s receiver); in a
+    // chain of other inline calls the next one reuses them (`xs.map { }.map { }`).
+    let keep_parameter_slots = std::mem::take(&mut code.inline_only_argument);
+    let mut parameters_end = saved_slots;
     // `enumValues<T>()` is kotlinc's intrinsic (`Owner.values()`), which has no expansion boundary.
     let receiver_is_inline_call = match passed.first() {
         Some(Passed::Value(Expr::Call { function, .. })) => {
@@ -1968,6 +1973,7 @@ pub fn expand<'a>(
                 if function.flags.inline && is_inline_only(facades, function));
         code.no_return_line = inline_only_receiver;
         code.direct_inline_value = true;
+        code.inline_only_argument = library.inline_only && !receiver_like_argument(receiver);
         let pushed = expression(code, facades, value);
         code.no_return_line = false;
         code.defer_call_line = false;
@@ -2074,6 +2080,8 @@ pub fn expand<'a>(
                 _ => {
                     code.in_place_argument = in_place;
                     code.direct_inline_value = true;
+                    code.inline_only_argument =
+                        library.inline_only && !receiver_like_argument(receiver);
                     let pushed = expression(code, facades, value);
                     code.in_place_argument = false;
                     let pushed = pushed?;
@@ -2161,6 +2169,14 @@ pub fn expand<'a>(
             }
             last_parameter_store = Some(code.insn_count());
             code.store(&stored, new_slot(slot_of[index]));
+            parameters_end = parameters_end.max(
+                new_slot(slot_of[index])
+                    + if matches!(stored.as_str(), "J" | "D") {
+                        2
+                    } else {
+                        1
+                    },
+            );
             if index == 0 && std::mem::take(&mut deferred_call_line) {
                 code.line(call_line);
             }
@@ -2177,6 +2193,14 @@ pub fn expand<'a>(
             code::vararg_array(code, facades, function, elements, None)?;
             last_parameter_store = Some(code.insn_count());
             code.store(&descriptors[index], new_slot(slot_of[index]));
+            parameters_end = parameters_end.max(
+                new_slot(slot_of[index])
+                    + if matches!(descriptors[index].as_str(), "J" | "D") {
+                        2
+                    } else {
+                        1
+                    },
+            );
         }
         if let Passed::Default(_) = parameter {
             for insn in &defaults[&index] {
@@ -2185,6 +2209,14 @@ pub fn expand<'a>(
             if !(index == 1 && swap_second) {
                 last_parameter_store = Some(code.insn_count());
                 code.store(&descriptors[index], new_slot(slot_of[index]));
+                parameters_end = parameters_end.max(
+                    new_slot(slot_of[index])
+                        + if matches!(descriptors[index].as_str(), "J" | "D") {
+                            2
+                        } else {
+                            1
+                        },
+                );
             } else {
                 last_parameter_store = None;
             }
@@ -2947,7 +2979,11 @@ pub fn expand<'a>(
     {
         code.eliminate_temporary(store);
     }
-    code.free_temporaries(saved_slots);
+    code.free_temporaries(if keep_parameter_slots {
+        parameters_end
+    } else {
+        saved_slots
+    });
     code.expansion_inline_only = library.inline_only && !value_nop;
     code.last_expansion_jumps = has_jumps;
     // The value of a generic result that is kept unboxed has the type the call is expected to have.
@@ -3018,6 +3054,11 @@ fn reload_spills(code: &mut Code<'_>, spills: &[(u16, Kind)], result: &str, top_
         load(code, kind.descriptor(), *slot);
     }
     load(code, descriptor, result_slot);
+}
+
+/// Whether the value being evaluated is an extension receiver (`x.apply { }`), not a value argument.
+fn receiver_like_argument(receiver: Option<&Expr<'_>>) -> bool {
+    receiver.is_some()
 }
 
 /// The load or store instruction of a local of a primitive descriptor, if it is one.

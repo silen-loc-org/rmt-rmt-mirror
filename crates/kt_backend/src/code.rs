@@ -267,6 +267,8 @@ pub struct Code<'a> {
     pub(crate) stored_expansion: bool,
     /// Set by `library::expand` for the value of one of its parameters, which `expression` takes.
     pub(crate) direct_inline_value: bool,
+    /// Set by `library::expand` for a value argument of an `@InlineOnly` call, which an expansion takes.
+    pub(crate) inline_only_argument: bool,
     /// How many calls' receivers and arguments enclose the expression being lowered.
     pub(crate) call_nesting: u32,
     /// The index of the optional `nop` that ends the last `@InlineOnly` expansion with a lambda.
