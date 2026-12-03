@@ -442,6 +442,19 @@ pub fn class<'a>(
                 String::new()
             },
         });
+        // An override of a property of the standard library inherits its must-use return value
+        // (`ReturnValueStatus.MUST_USE`, bits 17-18 of the property flags): `override val cause` of a
+        // `Throwable` (kotlinc 2.4.21, measured on `LensFailure`).
+        if overrides_stdlib_property(checked, &property.name)
+            && let Some(signature) = property_signatures.last_mut()
+        {
+            let flags = if signature.flags == 0 {
+                518
+            } else {
+                signature.flags
+            };
+            signature.flags = flags | MUST_USE_PROPERTY;
+        }
         if property.visibility != Visibility::Private && !is_const {
             getters.push((property.clone(), getter, descriptor));
         }
@@ -666,7 +679,12 @@ pub fn class<'a>(
                 class_file,
                 &secondary.locals,
                 secondary.line,
-                secondary.line,
+                // A constructor without a body: the stub returns on the delegation's closing line too.
+                if secondary.body.is_none() {
+                    secondary.delegation_end_line
+                } else {
+                    secondary.line
+                },
                 &sec_params,
                 &secondary.defaults,
                 facades,
@@ -2033,6 +2051,25 @@ fn lazy_platform_text(delegate: &Expr<'_>) -> Option<String> {
         }
         _ => None,
     })
+}
+
+/// `ReturnValueStatus.MUST_USE` in the property flags (`Flags.RETURN_VALUE_STATUS_PROPERTY`).
+const MUST_USE_PROPERTY: i32 = 1 << 17;
+
+/// Whether a property overrides a property of a class of the standard library (`kotlin.*`), whose
+/// metadata marks its return value as must-use.
+fn overrides_stdlib_property(checked: &CheckedClass<'_>, name: &str) -> bool {
+    checked
+        .property_overrides
+        .iter()
+        .find(|(own, _)| own.name == name)
+        .is_some_and(|(_, overridden)| {
+            !matches!(
+                overridden.origin,
+                kt_front::symbols::Origin::Source { .. } | kt_front::symbols::Origin::Java
+            ) && matches!(&overridden.owner, kt_front::symbols::Owner::Class(class)
+                    if class.package == "kotlin" || class.package.starts_with("kotlin."))
+        })
 }
 
 fn delegate_of<'c, 'a>(checked: &'c CheckedClass<'a>, name: &str) -> Option<&'c Expr<'a>> {

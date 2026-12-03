@@ -1593,6 +1593,22 @@ pub fn expression<'a>(
     // takes the slot after it, `ServerFilters.ContentDispositionAttachment.filename`); as the value of
     // an inline call's parameter itself (`s.split(",").map { }`) it frees it.
     let direct_inline_value = std::mem::take(&mut code.direct_inline_value);
+    // A constructor's `vararg` array is a temporary of the call too (`Report(Failure(..))`).
+    if let Expr::New { args, .. } = expr
+        && args
+            .iter()
+            .any(|argument| matches!(argument, Argument::Vararg(..)))
+        && (direct_inline_value
+            || code.call_nesting == 0
+            || !args
+                .iter()
+                .any(|argument| matches!(argument, Argument::Default)))
+    {
+        let saved = code.save_slots();
+        let pushed = expression_value(code, facades, expr)?;
+        code.free_temporaries(saved);
+        return Ok(pushed);
+    }
     if let Expr::Call { function, args, .. } = expr
         && !function.flags.inline
         && args
