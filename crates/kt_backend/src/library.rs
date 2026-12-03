@@ -2687,6 +2687,11 @@ pub fn expand<'a>(
             if frame_start.is_some() {
                 code.set_next_slot(reserved_next);
             }
+            // An `@InlineOnly` body's lambda parameters are in the frame of the expansion, which
+            // keeps them with its own parameters (`it` of `takeIf` in a chain).
+            if keep_parameter_slots && library.inline_only && alias.is_none() {
+                parameters_end = parameters_end.max(code.lambda_parameters_end);
+            }
             // A lambda that throws has no value, and the code after its `invoke` is dead, which kotlinc does not write.
             dead_after_lambda = diverges;
             last_virt = None;
@@ -3632,6 +3637,18 @@ fn inline_lambda_body<'a>(
             slots
         }
     };
+    code.lambda_parameters_end = parameter_slots
+        .iter()
+        .zip(&descriptors)
+        .map(|(slot, descriptor)| {
+            slot + if matches!(descriptor.as_str(), "J" | "D") {
+                2
+            } else {
+                1
+            }
+        })
+        .max()
+        .unwrap_or(0);
     // The values under the lambda are spilled while its body runs, the top first. A top-level lambda's
     // spill slots are set when the method ends, after all its markers (`Code::finish`); in an inlined
     // lambda they take the slots after the parameters, the top first, and the marker comes after

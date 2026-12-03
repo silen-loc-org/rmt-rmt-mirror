@@ -263,6 +263,9 @@ pub struct Code<'a> {
     /// Whether the value being lowered is part of a condition that kotlinc generates as one (an
     /// elvis's left side), after which an inline call's line is written at once.
     pub(crate) inside_condition: bool,
+    /// The end of the parameter slots of the inlined lambda lowered last, which an expansion that keeps
+    /// its parameters' slots keeps too.
+    pub(crate) lambda_parameters_end: u16,
     /// Whether the expansion being lowered is the receiver of an `@InlineOnly` body with a lambda,
     /// whose own first line follows it (`library::expand`).
     pub(crate) no_return_line: bool,
@@ -625,6 +628,12 @@ impl<'a> Code<'a> {
             && self.insns[nop_idx + 1..]
                 .iter()
                 .all(|i| matches!(i, Insn::Label(_)))
+            // A line at the `goto` (an elvis's test after the call) keeps the `nop` before it.
+            && !self.lines.last().is_some_and(|(label, _)| {
+                self.insns[nop_idx + 1..]
+                    .iter()
+                    .any(|i| matches!(i, Insn::Label(found) if found == label))
+            })
         {
             self.insns.remove(nop_idx);
         }
@@ -641,6 +650,18 @@ impl<'a> Code<'a> {
     }
 
     /// Whether at least one real instruction has been emitted since the most recent line entry.
+    /// Whether the value on top of the stack is an object just made (`new C; dup; ..; invokespecial
+    /// C.<init>`, then only `nop`s), which is never null.
+    pub fn top_is_new_object(&self) -> bool {
+        matches!(
+            self.insns
+                .iter()
+                .rev()
+                .find(|insn| !matches!(insn, Insn::Label(_) | Insn::Op(op::NOP | OPTIONAL_NOP))),
+            Some(Insn::Method(op::INVOKESPECIAL, _, name, _, _)) if name == "<init>"
+        )
+    }
+
     pub fn has_insn_since_last_line(&self) -> bool {
         let Some(&(last_label, _)) = self.lines.last() else {
             return true;
@@ -9714,7 +9735,14 @@ fn safe_access<'a>(
     };
     let plain = access(stacked);
     code.stacked = Some(receiver_descriptor);
-    let mut result = expression(code, facades, &plain)?;
+    // An inline call that is a link of a chain keeps its parameters' slots while the chain goes on
+    // (`header?.takeIf { }?.let(::Decision)`: the `let` takes the slots after `takeIf`'s).
+    if chain_null.is_some() {
+        code.inline_only_argument = true;
+    }
+    let result = expression(code, facades, &plain);
+    code.inline_only_argument = false;
+    let mut result = result?;
     if code.stacked.take().is_some() {
         return Err("a safe access does not use its receiver".to_owned());
     }
@@ -9746,9 +9774,12 @@ fn safe_access<'a>(
             ..
         } if function.flags.inline
             && function.flags.body_class.is_some()
-            && args
-                .iter()
-                .any(|a| matches!(a, Argument::Value(Expr::Lambda(_)))) =>
+            && args.iter().any(|a| {
+                matches!(
+                    a,
+                    Argument::Value(Expr::Lambda(_) | Expr::CallableReference { .. })
+                )
+            }) =>
         {
             Some(*line)
         }
@@ -9769,9 +9800,12 @@ fn safe_access<'a>(
     if let Some(line) = inline_call_line {
         code.raw_line(line);
     }
-    // The elvis: a primitive result is never null (`goto end`), while a reference result is
-    // checked with `dup; ifnonnull end` before falling through to the shared `pop` + fallback.
-    if result.starts_with('L') || result.starts_with('[') {
+    // The elvis: a primitive result is never null (`goto end`), and neither is a new object (the end of
+    // `?.let(::SamplingDecision)`, which kotlinc's `RedundantNullCheckMethodTransformer` knows), while
+    // another reference result is checked with `dup; ifnonnull end` before falling through to the
+    // shared `pop` + fallback.
+    let never_null = code.top_is_new_object();
+    if (result.starts_with('L') || result.starts_with('[')) && !never_null {
         code.op(op::DUP);
         code.insn(Insn::Jump(op::IFNONNULL, end));
     } else {
