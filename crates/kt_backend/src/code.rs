@@ -5662,6 +5662,47 @@ fn new_instance<'a>(
             },
         );
     }
+    // A constructor whose argument is an inline call's value takes its arguments first, into
+    // temporaries, and makes the object after them (`Mem(ByteArray(n).also { })` stores the array
+    // before `new`, as kotlinc does).
+    let inline_argument = args.iter().any(|argument| {
+        matches!(
+            argument,
+            Argument::Value(Expr::Call { function, args, .. })
+                if function.flags.inline
+                    && args.iter().any(|a| matches!(a, Argument::Value(Expr::Lambda(_))))
+        )
+    });
+    if inline_argument
+        && !private_access
+        && args
+            .iter()
+            .all(|argument| matches!(argument, Argument::Value(_)))
+    {
+        let saved = code.save_slots();
+        let mut temporaries = Vec::with_capacity(args.len());
+        for (index, argument) in args.iter().enumerate() {
+            push_argument(code, facades, constructor, index, argument)?;
+            let pdesc = parameter_descriptor(&constructor.params[index])?;
+            let slot = code.temporary(&pdesc);
+            code.store(&pdesc, slot);
+            temporaries.push((slot, pdesc));
+        }
+        code.insn(Insn::Type(op::NEW, owner.clone()));
+        code.op(op::DUP);
+        for (slot, pdesc) in &temporaries {
+            code.load(pdesc, *slot);
+        }
+        code.insn(Insn::Method(
+            op::INVOKESPECIAL,
+            owner,
+            "<init>".to_owned(),
+            format!("{parameters}V"),
+            false,
+        ));
+        code.free_temporaries(saved);
+        return self::descriptor(ty);
+    }
     code.insn(Insn::Type(op::NEW, owner.clone()));
     code.op(op::DUP);
     let mask = arguments_with_lines(code, facades, constructor, args, call_line, true, false)?;
