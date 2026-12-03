@@ -37,8 +37,8 @@ if [[ -f "$src/classpath" ]]; then
   classpath_args=(-classpath "$(grep -v '^[[:space:]]*$' "$src/classpath" | paste -sd: -)")
 fi
 
-kotlinc "${sources[@]}" "${module_args[@]}" "${classpath_args[@]}" -d "$work/kotlinc"
-"$rmt" "${sources[@]}" "${module_args[@]}" "${classpath_args[@]}" -d "$work/rmt"
+kotlinc "${sources[@]}" ${module_args[@]+"${module_args[@]}"} ${classpath_args[@]+"${classpath_args[@]}"} -d "$work/kotlinc"
+"$rmt" "${sources[@]}" ${module_args[@]+"${module_args[@]}"} ${classpath_args[@]+"${classpath_args[@]}"} -d "$work/rmt"
 
 if diff -r "$work/kotlinc" "$work/rmt"; then
   echo "oracle: byte-identical ($(find "$work/kotlinc" -type f | wc -l) files)"

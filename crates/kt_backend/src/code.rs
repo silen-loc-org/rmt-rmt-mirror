@@ -1205,12 +1205,13 @@ impl<'a> Code<'a> {
         }
         // The spill sites are instruction indices, so the `nop`s go after they are rewritten.
         let insns = remove_box_unbox(insns);
-        let insns = remove_redundant_nops(insns, &self.lines, &locals, &self.handlers);
+        let lines = drop_duplicate_lines(&insns, self.lines);
+        let insns = remove_redundant_nops(insns, &lines, &locals, &self.handlers);
         CodeNode {
             label_count: self.label_count,
             insns,
             handlers: self.handlers,
-            lines: self.lines,
+            lines,
             locals,
         }
     }
@@ -3853,12 +3854,32 @@ fn class_literal<'a>(
     cast: bool,
 ) -> Result<(), String> {
     if let Type::Param { id, .. } = class {
-        if let Some((_, argument)) = code.reified.iter().find(|(param, _)| param == id).cloned() {
-            let name = class_constant_name(&descriptor(&argument)?);
+        let found = code.reified.iter().find(|(param, _)| param == id).cloned();
+        // The argument is a reified type parameter of the function being compiled (`enum<T>()` calls
+        // `BiDiMapping<String, T>(..)`): the class stays its marker, named after that parameter.
+        let forwarded = match &found {
+            Some((_, Type::Param { id: outer, .. })) => code
+                .type_names
+                .iter()
+                .find(|(param, _)| param == outer)
+                .map(|(_, name)| name.clone()),
+            _ => None,
+        };
+        if let Some(argument) = found
+            .map(|(_, argument)| argument)
+            .filter(|_| forwarded.is_none())
+        {
+            // A value class is its own class, not its underlying value's (`kotlin/time/Duration`).
+            let name = match &argument {
+                Type::Class { id, .. } if value_class_underlying(id).is_some() => {
+                    id.internal_name()
+                }
+                _ => class_constant_name(&descriptor(&argument)?),
+            };
             code.insn(Insn::Ldc(Constant::Class(name)));
             return Ok(());
         }
-        let name = reified.unwrap_or("T");
+        let name = forwarded.as_deref().or(reified).unwrap_or("T");
         code.push_int(4);
         code.reified_marker = true;
         code.insn(Insn::Ldc(Constant::String(name.to_owned())));
@@ -4817,10 +4838,20 @@ pub fn arguments_with_lines<'a>(
     let mut mask = 0;
     let mut moved = false;
     for (index, argument) in args.iter().enumerate() {
+        // A lambda that is an `invokedynamic` at the position of the line before it does not take
+        // that position's line (kotlinc keeps the call's: `fun plain() = take(\n { .. },`), so the
+        // line entries are restored when that is all the argument is.
+        let mut lambda_lines: Option<(Vec<(usize, u32)>, usize)> = None;
         match argument {
             Argument::Value(value) => {
                 let arg_line = expr_start_line(value);
                 if arg_line != 0 {
+                    if matches!(value, Expr::Lambda(_))
+                        && arg_line != call_line
+                        && !code.has_insn_since_last_line()
+                    {
+                        lambda_lines = Some((code.lines.clone(), code.insns.len()));
+                    }
                     code.line(arg_line);
                     if arg_line != call_line {
                         moved = true;
@@ -4843,6 +4874,14 @@ pub fn arguments_with_lines<'a>(
         }
         if push_argument(code, facades, function, index, argument)? {
             mask |= 1 << index;
+        }
+        if let Some((lines, start)) = lambda_lines {
+            let mut emitted = code.insns[start..]
+                .iter()
+                .filter(|insn| !matches!(insn, Insn::Label(_)));
+            if matches!(emitted.next(), Some(Insn::InvokeDynamic(..))) && emitted.next().is_none() {
+                code.lines = lines;
+            }
         }
     }
     code.current_call_line = saved_call_line;
@@ -5332,6 +5371,33 @@ fn remove_box_unbox(insns: Vec<Insn>) -> Vec<Insn> {
 
 /// The pseudo-opcode of an optional `nop` (`Code::optional_nop`); none is left after `finish`.
 pub const OPTIONAL_NOP: i32 = -2;
+
+/// Keeps one of two entries of the same line at the same position (only labels between their
+/// labels), the later one: an inline call that ends an inlined lambda writes its line once, as
+/// kotlinc does (`pattern.toRegex().run { BiDiMapping(..) }` of `StringBiDiMappings.regex`).
+fn drop_duplicate_lines(insns: &[Insn], lines: Vec<(usize, u32)>) -> Vec<(usize, u32)> {
+    let mut position: HashMap<usize, usize> = HashMap::new();
+    for (index, insn) in insns.iter().enumerate() {
+        if let Insn::Label(label) = insn {
+            position.insert(*label, index);
+        }
+    }
+    let mut kept: Vec<(usize, u32)> = Vec::with_capacity(lines.len());
+    for (label, line) in lines {
+        if let Some(&(last_label, last_line)) = kept.last()
+            && last_line == line
+            && let (Some(&from), Some(&to)) = (position.get(&last_label), position.get(&label))
+            && from < to
+            && insns[from..=to]
+                .iter()
+                .all(|insn| matches!(insn, Insn::Label(_)))
+        {
+            kept.pop();
+        }
+        kept.push((label, line));
+    }
+    kept
+}
 
 /// kotlinc's cleanup of `nop`s, for the optional ones: a `nop` stays only when it is the first `nop`
 /// of a range from a line number to the next line number or local variable boundary that has no
@@ -6432,6 +6498,28 @@ pub fn closing_line_of<'a>(code: &mut Code<'a>, value: &Expr<'a>) {
         // again (derived from kotlinc output: `= xs.let(::P)` ends with `nop` and `areturn` on the
         // reference's line).
         code.line_forced(*line);
+    }
+    // The return of a call of a source inline function without lambdas, which spans lines, is on its
+    // closing line, not on the call's line that the expansion writes again (`StringBiDiMappings.locale`).
+    if let Expr::Call {
+        function,
+        line,
+        end_line,
+        ..
+    } = value
+        && function.flags.inline
+        && function.flags.body_class.is_none()
+        && *end_line != 0
+        && *end_line != *line
+        && !function
+            .params
+            .iter()
+            .any(|parameter| crate::lambda::is_function_type(&parameter.ty) && !parameter.noinline)
+        && !code.has_insn_since_last_line()
+        && let Some((_, last)) = code.lines.last_mut()
+        && *last == *line
+    {
+        *last = *end_line;
     }
     // A return of an inline call with a lambda's value is on the call's line again, as kotlinc writes it
     // (an expansion without such a lambda writes it already).

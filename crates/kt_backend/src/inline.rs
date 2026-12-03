@@ -86,6 +86,9 @@ fn expand_with<'a>(
     let iv = "$iv".repeat(code.frames.len() + 1);
     let mut params = HashMap::new();
     let mut values = Vec::new();
+    // Whether an argument wrote a line of its own, after which the call's line is on a `nop` before the
+    // body, as kotlinc writes it (`StringBiDiMappings.locale`).
+    let mut moved = false;
     for (index, (argument, id)) in args.iter().zip(&body.parameters).enumerate() {
         // A `noinline` lambda is a value of the call, not an inlined body (kotlinc stores its object in a local).
         let noinline = callee
@@ -121,13 +124,21 @@ fn expand_with<'a>(
                 params.insert(*id, (marker, Rc::clone(lambda)));
                 let _ = code.next_lambda_index(facades);
             }
-            Argument::Value(_) => {
+            Argument::Value(value) => {
                 // A value argument is evaluated once, into a temporary of the call, which the body reads.
                 let parameter = callee
                     .params
                     .get(index)
                     .ok_or_else(|| format!("{}: an argument has no parameter", callee.name))?;
                 let descriptor = code::parameter_descriptor(parameter)?;
+                // A reference on a line of its own has that line (its instance is read there).
+                if let Expr::CallableReference { line, .. } = value
+                    && *line != 0
+                    && *line != call_line
+                {
+                    code.line(*line);
+                    moved = true;
+                }
                 let saved_call_line = code.current_call_line;
                 if call_line != 0 {
                     code.current_call_line = Some(call_line);
@@ -215,6 +226,10 @@ fn expand_with<'a>(
         &mut code.reified,
         callee.type_params.iter().copied().zip(resolved).collect(),
     );
+    if moved && call_line != 0 {
+        code.line(call_line);
+        code.op(op::NOP);
+    }
     let slot = code.temporary("I");
     let marker_start = code.here();
     code.push_int(0);
