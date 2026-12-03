@@ -3486,12 +3486,19 @@ fn inline_lambda<'a>(
     let unit = result == "V"
         || matches!(&return_type, Type::Class { id, .. } if id.internal_name() == "kotlin/Unit");
     let scope = code.open_scope();
+    // The arguments are on the stack in order, so the last one is stored first and takes the lower slot
+    // (`fold { acc, s -> }`: `s` is slot 7, `acc` slot 8, as kotlinc numbers them).
     let parameter_slots: Vec<u16> = match alias {
         Some(slot) => vec![slot],
-        None => descriptors
-            .iter()
-            .map(|descriptor| code.temporary(descriptor))
-            .collect(),
+        None => {
+            let mut slots: Vec<u16> = descriptors
+                .iter()
+                .rev()
+                .map(|descriptor| code.temporary(descriptor))
+                .collect();
+            slots.reverse();
+            slots
+        }
     };
     // The values under the lambda are spilled while its body runs, the top first. A top-level lambda's
     // spill slots are set when the method ends, after all its markers (`Code::finish`); in an inlined
