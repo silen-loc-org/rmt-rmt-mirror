@@ -260,6 +260,9 @@ pub struct Code<'a> {
     pub(crate) in_place_argument: bool,
     /// Whether the call being lowered is a condition that is jumped on (`library::expand`).
     pub(crate) in_condition: bool,
+    /// Whether the value being lowered is part of a condition that kotlinc generates as one (an
+    /// elvis's left side), after which an inline call's line is written at once.
+    pub(crate) inside_condition: bool,
     /// Whether the expansion being lowered is the receiver of an `@InlineOnly` body with a lambda,
     /// whose own first line follows it (`library::expand`).
     pub(crate) no_return_line: bool,
@@ -2659,7 +2662,9 @@ fn expression_inner<'a>(
             if nested {
                 code.elvis_end = Some(end);
             }
+            let inside_condition = std::mem::replace(&mut code.inside_condition, true);
             let descriptor = expression(code, facades, left);
+            code.inside_condition = inside_condition;
             code.elvis_end = None;
             let mut descriptor = descriptor?;
             if !descriptor.starts_with('L') {

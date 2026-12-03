@@ -2231,7 +2231,8 @@ pub fn expand<'a>(
         && alias_line.is_none()
         && !in_place
     {
-        if inline_only_receiver {
+        // In a condition, the receiver's expansion wrote the line already (`markLineNumberAfterInlineIfNeeded`).
+        if inline_only_receiver && !code.inside_condition {
             code.line_again(call_line);
         } else {
             code.line(call_line);
@@ -2698,10 +2699,20 @@ pub fn expand<'a>(
                 .filter(|d| primitive_var_opcode(d, false).is_some());
             // The line after the lambda is at its end label, before the body goes on (`require`'s
             // `message` store), when the body has a line entry after it.
+            // So is a line before a test of the lambda's value (`takeIf`'s `ifeq`), which kotlinc's
+            // `MethodInliner` writes after each inlined lambda.
+            let tested = matches!(
+                insns[index..].iter().find(|insn| !matches!(insn, Insn::Label(_))),
+                Some(Insn::Jump(opcode, _)) if (op::IFEQ..=op::IF_ACMPNE).contains(opcode)
+                    || *opcode == op::IFNULL
+                    || *opcode == op::IFNONNULL
+            );
             if lambda_since_line
-                && insns[index..].iter().any(
-                    |insn| matches!(insn, Insn::Label(label) if inline_only_lines.contains(label)),
-                )
+                && library.inline_only
+                && (tested
+                    || insns[index..].iter().any(|insn| {
+                        matches!(insn, Insn::Label(label) if inline_only_lines.contains(label))
+                    }))
             {
                 code.line_again(call_line);
                 lambda_since_line = false;
@@ -2774,6 +2785,7 @@ pub fn expand<'a>(
                     let inline_value = (*opcode == op::ARETURN || *opcode == op::IRETURN)
                         && library.inline_only
                         && has_jumps
+                        && lambda_slots.is_empty()
                         && !unit_expansion
                         && !code.in_reference
                         && receiver_cast.is_none()
@@ -2965,7 +2977,13 @@ pub fn expand<'a>(
         ));
     }
     if !defer_call_line && !unit_expansion {
-        if receiver_cast.is_some() || result_cast.is_some() || own_receiver_return {
+        // Inside a condition (an elvis's left side), kotlinc writes the line at once.
+        // Kotlin: compiler/ir/backend.jvm/codegen/src/org/jetbrains/kotlin/backend/jvm/codegen/ExpressionCodegen.kt:markLineNumberAfterInlineIfNeeded
+        if receiver_cast.is_some()
+            || result_cast.is_some()
+            || own_receiver_return
+            || code.inside_condition
+        {
             code.line_again(call_line);
         } else {
             code.line(call_line);
@@ -3214,7 +3232,24 @@ fn returns_receiver(code: &CodeNode, receiver_slot: Option<u32>) -> bool {
         matches!(triple[0], Insn::Var(op::ALOAD, loaded) if loaded as u32 == slot)
             && matches!(triple[1], Insn::Label(_))
             && matches!(triple[2], Insn::Op(op::ARETURN))
+    }) || code.insns.windows(2).any(|pair| {
+        // `takeIf`: `aload this; goto end` to the `areturn` that the other path's `null` reaches.
+        matches!(pair[0], Insn::Var(op::ALOAD, loaded) if loaded as u32 == slot)
+            && matches!(&pair[1], Insn::Jump(op::GOTO, target) if returns_at(code, *target))
     })
+}
+
+/// Whether the code at a label is the `areturn` of the method (after other labels only).
+fn returns_at(code: &CodeNode, label: usize) -> bool {
+    code.insns
+        .iter()
+        .position(|insn| matches!(insn, Insn::Label(found) if *found == label))
+        .and_then(|start| {
+            code.insns[start..]
+                .iter()
+                .find(|insn| !matches!(insn, Insn::Label(_)))
+        })
+        .is_some_and(|insn| matches!(insn, Insn::Op(op::ARETURN)))
 }
 
 /// A local of the library method, in the caller: its name, its slot, and its range.
@@ -3516,6 +3551,23 @@ struct LambdaHints<'h> {
 /// library unboxes it right after the call, which is then left out. Returns how many of the following
 /// instructions of the library method that unboxing consumed.
 fn inline_lambda<'a>(
+    code: &mut Code<'a>,
+    facades: &Module<'a>,
+    lambda: &Lambda<'a>,
+    callee: &str,
+    below: &[Kind],
+    following: &[Insn],
+    hints: LambdaHints<'_>,
+) -> Result<usize, String> {
+    // The lambda's body is lowered by a codegen of its own, outside the caller's condition.
+    let inside_condition = std::mem::take(&mut code.inside_condition);
+    let consumed = inline_lambda_body(code, facades, lambda, callee, below, following, hints);
+    code.inside_condition = inside_condition;
+    consumed
+}
+
+#[allow(clippy::too_many_arguments)]
+fn inline_lambda_body<'a>(
     code: &mut Code<'a>,
     facades: &Module<'a>,
     lambda: &Lambda<'a>,
