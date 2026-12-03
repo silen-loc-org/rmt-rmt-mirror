@@ -2271,8 +2271,26 @@ impl<'s, 'a> Checker<'s, 'a> {
                     }
                     (None, None) => None,
                 };
-                let ty = declared
+                let mut ty = declared
                     .unwrap_or_else(|| value.as_ref().map(|v| v.ty()).unwrap_or(Type::Error));
+                // A local initialized with a Java class's `toString()` (which overrides
+                // `Any.toString()`) is a `String`, which kotlinc checks at the store
+                // (`val text = StringWriter().toString()`).
+                if property.ty.is_none()
+                    && let Some(Expr::Call {
+                        function,
+                        dispatch: Some(_),
+                        safe: false,
+                        ..
+                    }) = &value
+                    && matches!(function.origin, crate::symbols::Origin::Java)
+                    && function.name == "toString"
+                    && function.params.is_empty()
+                    && !function.flags.is_static
+                    && let Type::Flexible(lower, _) = &ty
+                {
+                    ty = lower.as_ref().clone();
+                }
                 let id = self.declare_local(
                     &property.name,
                     ty,

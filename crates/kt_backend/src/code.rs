@@ -4976,6 +4976,22 @@ pub(crate) fn check_platform_local(code: &mut Code<'_>, value: &Expr<'_>, receiv
     code.insn(Insn::Var(op::ALOAD, slot));
 }
 
+/// A call of a Java class's `toString()`: a non-null `String`, as it overrides `Any.toString()`, which
+/// kotlinc checks where it is stored or returned (`val text = StringWriter().toString()`), though not
+/// where it is passed on.
+pub(crate) fn is_java_to_string(value: &Expr<'_>) -> bool {
+    matches!(value, Expr::Call {
+        function,
+        dispatch: Some(receiver),
+        safe: false,
+        ..
+    } if matches!(function.origin, Origin::Java)
+        && function.name == "toString"
+        && function.params.is_empty()
+        && !function.flags.is_static
+        && !matches!(receiver.as_ref(), Expr::Super { .. }))
+}
+
 pub(crate) fn platform_text(value: &Expr<'_>) -> Option<String> {
     // A built-in `Map` property read on a Java class (`ConcurrentHashMap.values`) is a platform
     // value. Only those of `special_builtin_getter` are handled.
@@ -4996,6 +5012,9 @@ pub(crate) fn platform_text(value: &Expr<'_>) -> Option<String> {
         )
     {
         return Some(format!("<get-{}>(...)", symbol.name));
+    }
+    if is_java_to_string(value) {
+        return Some("toString(...)".to_owned());
     }
     if !matches!(value.ty(), Type::Flexible(..)) {
         return None;
@@ -5677,6 +5696,22 @@ fn call_member<'a>(
     if call_line != 0 && receiver.line() != 0 && receiver.line() != call_line {
         code.line(receiver.line());
     }
+    // A smart-cast receiver of a member that its original type declares is called on that type, with
+    // no cast (`e.printStackTrace(..)` of a `Throwable` smart-cast to `Exception`).
+    let receiver = match receiver {
+        Expr::TypeOp {
+            operator: kt_front::fir::TypeOperator::SmartCast,
+            operand,
+            ..
+        } if matches!((&function.owner, erased_class(&operand.ty())),
+            (Owner::Class(declaring), Some(original))
+                if jvm_name(&declaring.internal_name()) == jvm_name(&original.internal_name())
+                    && jvm_name(&original.internal_name()) != "java/lang/Object") =>
+        {
+            operand.as_ref()
+        }
+        other => other,
+    };
     let pushed = expression(code, facades, receiver)?;
     // If a generic call receiver erased to a supertype (`HttpMessage`) of the target receiver
     // class (`Request`), cast it before evaluating arguments and invoking the member.
@@ -8514,6 +8549,17 @@ fn statement_after<'a>(
                 }
             };
             code.marker_local = None;
+            if is_java_to_string(value) && pushed.starts_with('L') {
+                code.op(op::DUP);
+                code.insn(Insn::Ldc(Constant::String("toString(...)".to_owned())));
+                code.insn(Insn::Method(
+                    op::INVOKESTATIC,
+                    "kotlin/jvm/internal/Intrinsics".to_owned(),
+                    "checkNotNullExpressionValue".to_owned(),
+                    "(Ljava/lang/Object;Ljava/lang/String;)V".to_owned(),
+                    false,
+                ));
+            }
             if is_control_flow(value) {
                 code.line(value.line());
             }
