@@ -2265,6 +2265,9 @@ pub fn expand<'a>(
         .map(|_| code.new_label())
         .collect();
     let end = code.new_label();
+    // kotlinc drops the table entries of an `@InlineOnly` body's own locals (`require`'s
+    // `message`), derived from kotlinc output.
+    let drop_inline_only_locals = library.inline_only;
     let mut locals: Vec<&LocalVariableNode> = library
         .code
         .locals
@@ -2272,7 +2275,10 @@ pub fn expand<'a>(
         .filter(|local| !lambda_slots.contains_key(&(local.index as u32)))
         // An `@InlineOnly` function's parameters have no entries in the caller's table (kotlinc,
         // `reader` in `kotlin/io/ByteStreamsKt`); an inline function's do (`$this$map$iv`).
-        .filter(|local| !(library.inline_only && (local.index as u32) < next_parameter))
+        .filter(|local| {
+            !library.inline_only
+                || (local.index as u32) >= next_parameter && !drop_inline_only_locals
+        })
         .collect();
     let rewritten = copy_captured_lambdas(
         code,
@@ -2547,6 +2553,39 @@ pub fn expand<'a>(
             };
             let diverges = lambda_diverges(&lambda);
             let same_line_lambda = lambda_first_line(&lambda) == call_line;
+            // The lambda's frame starts after the body's locals seen so far, which kotlinc's
+            // `LocalVariablesSorter` numbers as it meets them; a local of the body met only after
+            // the lambda takes a slot of its frame again (`require`'s `message`).
+            // Kotlin: compiler/backend/src/org/jetbrains/kotlin/codegen/inline/MethodInliner.kt:doInline
+            let seen_end = insns[..index]
+                .iter()
+                .filter_map(|insn| match insn {
+                    Insn::Var(opcode, slot) => Some((*opcode, *slot as u32)),
+                    Insn::Iinc(slot, _) => Some((op::ILOAD, *slot as u32)),
+                    _ => None,
+                })
+                .filter(|(_, slot)| !lambda_slots.contains_key(slot))
+                .map(|(opcode, slot)| {
+                    let wide = matches!(opcode, op::LLOAD | op::DLOAD | op::LSTORE | op::DSTORE);
+                    new_slot(slot) + if wide { 2 } else { 1 }
+                })
+                .chain(
+                    (0..next_parameter)
+                        .filter(|slot| !lambda_slots.contains_key(slot))
+                        .map(|slot| new_slot(slot) + 1),
+                )
+                .filter(|end| *end > base as u16)
+                .max()
+                .unwrap_or(base as u16);
+            let reserved_next = code.next_slot();
+            let frame_start = if !code.in_reference && seen_end < reserved_next {
+                Some(seen_end)
+            } else {
+                None
+            };
+            if let Some(start) = frame_start {
+                code.set_next_slot(start);
+            }
             let consumed = inline_lambda(
                 code,
                 facades,
@@ -2566,12 +2605,25 @@ pub fn expand<'a>(
                     inline_only: library.inline_only,
                 },
             )?;
+            if frame_start.is_some() {
+                code.set_next_slot(reserved_next);
+            }
             // A lambda that throws has no value, and the code after its `invoke` is dead, which kotlinc does not write.
             dead_after_lambda = diverges;
             last_virt = None;
             index += 1 + consumed;
             after_lambda = true;
             lambda_since_line = !diverges;
+            // The line after the lambda is at its end label, before the body goes on (`require`'s
+            // `message` store), when the body has a line entry after it.
+            if lambda_since_line
+                && insns[index..].iter().any(
+                    |insn| matches!(insn, Insn::Label(label) if inline_only_lines.contains(label)),
+                )
+            {
+                code.line_again(call_line);
+                lambda_since_line = false;
+            }
             if std::mem::take(&mut code.unit_nop_pending) {
                 pending_nop = true;
             }

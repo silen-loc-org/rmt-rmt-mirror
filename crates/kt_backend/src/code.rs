@@ -793,6 +793,12 @@ impl<'a> Code<'a> {
         self.next_slot = scope.slot;
     }
 
+    /// Sets the first free slot (an inlined lambda's frame that starts below the body's
+    /// reserved locals).
+    pub fn set_next_slot(&mut self, slot: u16) {
+        self.next_slot = slot;
+    }
+
     pub fn save_slots(&self) -> u16 {
         self.next_slot
     }
