@@ -4052,7 +4052,23 @@ fn lambda_value<'a>(
     lambda: &Lambda<'a>,
 ) -> Result<String, String> {
     let pushed = lambda_body_value(code, facades, lambda)?;
+    // A `null` that the lambda returns is not cast: it is the null of the result, as kotlinc has it
+    // (`ifEmpty { null }`).
+    let returns_null = matches!(
+        match lambda.body.as_ref() {
+            Expr::Block { statements, .. } => match statements.last() {
+                Some(Statement::Expr(last)) => last,
+                _ => lambda.body.as_ref(),
+            },
+            other => other,
+        },
+        Expr::Const {
+            value: kt_front::fir::Constant::Null,
+            ..
+        }
+    );
     if pushed == OBJECT
+        && !returns_null
         && let Ok(wanted) = code::descriptor(&lambda.return_type)
         && wanted.starts_with('L')
         && wanted != OBJECT

@@ -1241,6 +1241,7 @@ impl<'a> Code<'a> {
         }
         // The spill sites are instruction indices, so the `nop`s go after they are rewritten.
         let insns = remove_box_unbox(insns);
+        let insns = remove_null_casts(insns);
         let lines = drop_duplicate_lines(&insns, self.lines);
         let insns = remove_redundant_nops(insns, &lines, &locals, &self.handlers);
         CodeNode {
@@ -5427,6 +5428,27 @@ pub(crate) fn is_function_invoke(value: &Expr<'_>) -> bool {
 /// unboxed (`Character.valueOf(C); checkcast Character; charValue()`, a primitive given to an
 /// inlined lambda through `Function1.invoke`'s `Object`) stays the primitive.
 // Kotlin: compiler/backend/src/org/jetbrains/kotlin/codegen/optimization/boxing/RedundantBoxingMethodTransformer.kt:transform
+/// A `checkcast` of the `null` that is just pushed is dropped: a cast of a known null is a no-op, and
+/// kotlinc's cleanup removes it (`ifEmpty { null }` of an inlined body has no cast after its `null`).
+fn remove_null_casts(insns: Vec<Insn>) -> Vec<Insn> {
+    let mut out: Vec<Insn> = Vec::with_capacity(insns.len());
+    for insn in insns {
+        if matches!(insn, Insn::Type(op::CHECKCAST, _))
+            && matches!(
+                out.iter().rev().find(|i| !matches!(i, Insn::Label(_))),
+                Some(Insn::Op(op::ACONST_NULL))
+            )
+            && out
+                .last()
+                .is_some_and(|i| matches!(i, Insn::Op(op::ACONST_NULL)))
+        {
+            continue;
+        }
+        out.push(insn);
+    }
+    out
+}
+
 fn remove_box_unbox(insns: Vec<Insn>) -> Vec<Insn> {
     let unbox_name = |primitive: &str| match primitive {
         "I" => Some("intValue"),
@@ -9951,7 +9973,8 @@ fn safe_access<'a>(
     // `?.let(::SamplingDecision)`, which kotlinc's `RedundantNullCheckMethodTransformer` knows), while
     // another reference result is checked with `dup; ifnonnull end` before falling through to the
     // shared `pop` + fallback.
-    let never_null = code.top_is_new_object();
+    // A `Unit` value (a `let` whose block returns `Unit`) is never tested: kotlinc takes it as it is.
+    let never_null = code.top_is_new_object() || is_unit(&plain.ty());
     if (result.starts_with('L') || result.starts_with('[')) && !never_null {
         code.op(op::DUP);
         code.insn(Insn::Jump(op::IFNONNULL, end));
