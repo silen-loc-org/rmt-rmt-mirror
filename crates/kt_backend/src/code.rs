@@ -2240,7 +2240,13 @@ fn expression_inner<'a>(
             if !wanted.starts_with('L') {
                 return Err("a cast to a primitive type is not lowered yet".to_owned());
             }
-            if !is_nullable(target) {
+            // A local or parameter of a non-null type is cast without the null check (kotlinc,
+            // measured: `(s as Shape.Circle)` on a `Shape` parameter); a call's value keeps it even
+            // when its type is not nullable (`thisRef.of(..) as BiDiBox<..>`, fixture `enum15g9b`).
+            let operand_nullable = !matches!(operand.as_ref(), Expr::GetLocal { .. } | Expr::This { .. })
+                || matches!(operand.ty(), Type::Flexible(..))
+                || is_nullable(&operand.ty());
+            if !is_nullable(target) && operand_nullable {
                 code.op(op::DUP);
                 code.insn(Insn::Ldc(Constant::String(format!(
                     "null cannot be cast to non-null type {}",
@@ -7887,6 +7893,11 @@ fn instance_test<'a>(
     let pushed = expression(code, facades, operand)?;
     if !pushed.starts_with('L') {
         return Err("a type check of a primitive value is not lowered yet".to_owned());
+    }
+    // A call's erased result is tested as it is: kotlinc does not cast it to the call's type first
+    // (`f(it) is Matched` on a `Function1.invoke` result).
+    if matches!(operand, Expr::Call { .. }) {
+        code.drop_checkcast();
     }
     let class = class_internal_name(target)?;
     if is_nullable(target) {

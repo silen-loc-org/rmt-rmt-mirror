@@ -449,6 +449,15 @@ fn referenced_nested(
             continue;
         };
         for insn in &code.insns {
+            // An `instanceof` alone does not list its class (kotlinc, measured on `RouterKt`: a nested
+            // class that only `is` checks name has no `InnerClasses` entry); a `checkcast`, a `new`
+            // and a member's owner do.
+            if matches!(
+                insn,
+                kt_asm::tree::Insn::Type(kt_asm::opcodes::INSTANCEOF, _)
+            ) {
+                continue;
+            }
             owners.extend(referenced_names(insn));
         }
     }
