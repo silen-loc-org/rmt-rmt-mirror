@@ -2119,7 +2119,14 @@ pub fn expand<'a>(
                     _ => pushed,
                 };
                 source_of.insert(slot_of[index], pushed.clone());
-                pushed
+                // A primitive value given for an erased type parameter (`fold(0)`) is boxed into the
+                // library's `Object` local, which the body loads as a reference.
+                if !pushed.starts_with('L') && !pushed.starts_with('[') && erasure == OBJECT {
+                    crate::lambda::box_value(code, &pushed);
+                    OBJECT.to_owned()
+                } else {
+                    pushed
+                }
             } else {
                 // A platform value (`body.payload.array()`) given for a non-null parameter is
                 // checked before it is stored, as kotlinc does.
