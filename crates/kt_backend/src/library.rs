@@ -1858,6 +1858,7 @@ pub fn expand<'a>(
     // ends (`with(xs.map { }) { }`: `with`'s receiver takes the slot after `map`'s receiver); in a
     // chain of other inline calls the next one reuses them (`xs.map { }.map { }`).
     let keep_parameter_slots = std::mem::take(&mut code.inline_only_argument);
+    let keep_all_slots = std::mem::take(&mut code.keep_expansion_slots);
     let mut parameters_end = saved_slots;
     // `enumValues<T>()` is kotlinc's intrinsic (`Owner.values()`), which has no expansion boundary.
     let receiver_is_inline_call = match passed.first() {
@@ -3025,11 +3026,13 @@ pub fn expand<'a>(
     {
         code.eliminate_temporary(store);
     }
-    code.free_temporaries(if keep_parameter_slots {
-        parameters_end
-    } else {
-        saved_slots
-    });
+    if !keep_all_slots {
+        code.free_temporaries(if keep_parameter_slots {
+            parameters_end
+        } else {
+            saved_slots
+        });
+    }
     code.expansion_inline_only = library.inline_only && !value_nop;
     code.last_expansion_jumps = has_jumps;
     if value_dropped {

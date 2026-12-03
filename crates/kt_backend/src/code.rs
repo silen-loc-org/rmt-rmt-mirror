@@ -280,6 +280,8 @@ pub struct Code<'a> {
     /// The end of the parameter slots of the inlined lambda lowered last, which an expansion that keeps
     /// its parameters' slots keeps too.
     pub(crate) lambda_parameters_end: u16,
+    /// Whether the next inline expansion keeps all its slots (an argument made before a constructor).
+    pub(crate) keep_expansion_slots: bool,
     /// Whether the expansion being lowered is the receiver of an `@InlineOnly` body with a lambda,
     /// whose own first line follows it (`library::expand`).
     pub(crate) no_return_line: bool,
@@ -5688,7 +5690,14 @@ fn new_instance<'a>(
         let saved = code.save_slots();
         let mut temporaries = Vec::with_capacity(args.len());
         for (index, argument) in args.iter().enumerate() {
-            push_argument(code, facades, constructor, index, argument)?;
+            // An `@InlineOnly` expansion keeps its slots while the arguments are made (kotlinc's temporary
+            // of the argument takes the slot after them).
+            code.inline_only_argument = true;
+            code.keep_expansion_slots = true;
+            let pushed = push_argument(code, facades, constructor, index, argument);
+            code.inline_only_argument = false;
+            code.keep_expansion_slots = false;
+            pushed?;
             let pdesc = parameter_descriptor(&constructor.params[index])?;
             let slot = code.temporary(&pdesc);
             code.store(&pdesc, slot);
