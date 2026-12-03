@@ -2330,6 +2330,11 @@ pub fn expand<'a>(
         HashSet::new()
     };
     let mut lambda_since_line = false;
+    // The primitive result of the lambda that the next `astore` of the body stores: the body's
+    // `Object` local holds the lambda's `Int` (or other primitive) value, which kotlinc stores as that
+    // primitive, and the slot is loaded as it (`use { it.read() }`).
+    let mut primitive_result: Option<String> = None;
+    let mut retyped: HashMap<u32, String> = HashMap::new();
     let mut line_after_lambda_written = false;
     let mut pending: Option<Rc<Lambda<'a>>> = None;
     // A body that returns its receiver (`else this` of `ifEmpty`) has the erasure of the receiver's type
@@ -2396,7 +2401,17 @@ pub fn expand<'a>(
     let mut value_nop = false;
     let mut index = 0;
     while index < insns.len() {
+        // kotlinc drops the `InlineMarker.finallyStart(1)` and `finallyEnd(1)` calls of a body's
+        // `finally` when it splices the body (they only mark the copies of the `finally` block).
+        // Kotlin: compiler/ir/backend.jvm/codegen/src/org/jetbrains/kotlin/backend/jvm/codegen/IrInlineCodegen.kt:genInlineCall
+        if is_finally_marker(insns, index) {
+            index += 2;
+            continue;
+        }
         let insn = &insns[index];
+        if !matches!(insn, Insn::Label(_) | Insn::Var(op::ASTORE, _)) {
+            primitive_result = None;
+        }
         let after_inline = std::mem::take(&mut after_lambda);
         if dead_after_lambda {
             if !matches!(insn, Insn::Label(_)) {
@@ -2616,6 +2631,10 @@ pub fn expand<'a>(
             index += 1 + consumed;
             after_lambda = true;
             lambda_since_line = !diverges;
+            primitive_result = (!diverges)
+                .then(|| crate::code::descriptor(&lambda.return_type).ok())
+                .flatten()
+                .filter(|d| primitive_var_opcode(d, false).is_some());
             // The line after the lambda is at its end label, before the body goes on (`require`'s
             // `message` store), when the body has a line entry after it.
             if lambda_since_line
@@ -2754,8 +2773,22 @@ pub fn expand<'a>(
                         code.line(line);
                         alias_line = None;
                     }
-                    code.insn(Insn::Var(*opcode, i32::from(new_slot(*slot as u32))));
-                    if *opcode == op::ALOAD
+                    // A lambda's primitive result is stored as its primitive, and loaded so.
+                    let mut opcode = *opcode;
+                    if opcode == op::ASTORE
+                        && let Some(prim) = primitive_result.take()
+                    {
+                        opcode = primitive_var_opcode(&prim, false).unwrap_or(opcode);
+                        retyped.insert(*slot as u32, prim);
+                    } else if opcode == op::ASTORE {
+                        retyped.remove(&(*slot as u32));
+                    } else if opcode == op::ALOAD
+                        && let Some(prim) = retyped.get(&(*slot as u32))
+                    {
+                        opcode = primitive_var_opcode(prim, true).unwrap_or(opcode);
+                    }
+                    code.insn(Insn::Var(opcode, i32::from(new_slot(*slot as u32))));
+                    if opcode == op::ALOAD
                         && let Some(class) = pending_casts.remove(&(*slot as u32))
                     {
                         code.insn(Insn::Type(op::CHECKCAST, class));
@@ -2816,6 +2849,15 @@ pub fn expand<'a>(
         }
     }
     code.mark(end);
+    // The exception table of the body is copied with its labels, after the handlers of the caller.
+    for handler in &library.code.handlers {
+        code.handlers.push(kt_asm::tree::TryCatchNode {
+            start: labels[handler.start],
+            end: labels[handler.end],
+            handler: labels[handler.handler],
+            catch_type: handler.catch_type.clone(),
+        });
+    }
     if spill_top_level {
         code.spill_depth -= spill_width;
     }
@@ -2915,6 +2957,35 @@ fn reload_spills(code: &mut Code<'_>, spills: &[(u16, Kind)], result: &str, top_
         load(code, kind.descriptor(), *slot);
     }
     load(code, descriptor, result_slot);
+}
+
+/// The load or store instruction of a local of a primitive descriptor, if it is one.
+fn primitive_var_opcode(descriptor: &str, load: bool) -> Option<i32> {
+    Some(match (descriptor, load) {
+        ("I" | "Z" | "C" | "B" | "S", true) => op::ILOAD,
+        ("I" | "Z" | "C" | "B" | "S", false) => op::ISTORE,
+        ("J", true) => op::LLOAD,
+        ("J", false) => op::LSTORE,
+        ("F", true) => op::FLOAD,
+        ("F", false) => op::FSTORE,
+        ("D", true) => op::DLOAD,
+        ("D", false) => op::DSTORE,
+        _ => return None,
+    })
+}
+
+/// Whether kotlinc splices the body's `InlineMarker.finallyStart(1)` or `finallyEnd(1)` call at
+/// `index` (the `iconst_1` and the call), which is left out of the caller's code.
+fn is_finally_marker(insns: &[Insn], index: usize) -> bool {
+    matches!(
+        (insns.get(index), insns.get(index + 1)),
+        (
+            Some(Insn::Op(op::ICONST_1)),
+            Some(Insn::Method(op::INVOKESTATIC, owner, name, descriptor, _)),
+        ) if owner == "kotlin/jvm/internal/InlineMarker"
+            && (name == "finallyStart" || name == "finallyEnd")
+            && descriptor == "(I)V"
+    )
 }
 
 /// Whether kotlinc empties the operand stack before inlining a body: the body has exception
