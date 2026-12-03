@@ -1259,7 +1259,10 @@ fn secondary_constructor<'a>(
     };
     code.line(*line);
     code.insn(Insn::Var(op::ALOAD, 0));
-    let mask = code::arguments(&mut code, facades, constructor, args)?;
+    // Each argument on its own line gets that line's entry, and the call's line is restored after them
+    // (kotlinc's delegating call, derived from kotlinc output).
+    let mask =
+        code::arguments_with_lines(&mut code, facades, constructor, args, *line, true, true)?;
     if mask != 0 {
         return Err(format!(
             "{class}: default arguments of a delegation are not lowered yet"
