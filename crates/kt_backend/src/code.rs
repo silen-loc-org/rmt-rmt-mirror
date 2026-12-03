@@ -338,6 +338,8 @@ pub struct Code<'a> {
     /// call, and whether it has one of the enum operation (5), which needs the class reified in a static
     /// initializer.
     pub(crate) reified_marker: bool,
+    /// The null exit of the safe-call chain whose next link is being lowered (`a?.b` of `a?.b?.c`).
+    pub(crate) chain_null: Option<usize>,
     pub(crate) reified_enum: bool,
     /// How many references with a class the body being lowered has made, in order: the ordinal of the
     /// next one, which names it in the body of a public inline function (`Module::inline_reference`).
@@ -9651,13 +9653,35 @@ fn safe_access<'a>(
     // The safe access is a block whose temporary holds the receiver: its declaration marks the
     // line where the receiver starts, before the receiver is computed.
     // Kotlin: compiler/ir/backend.jvm/codegen/src/org/jetbrains/kotlin/backend/jvm/codegen/ExpressionCodegen.kt:visitVariable
+    // A link of a chain (`a?.b?.c`) jumps to the null exit of the whole chain, and leaves its value for
+    // the next link, as kotlinc folds the chain.
+    // Kotlin: compiler/ir/backend.jvm/lower/src/org/jetbrains/kotlin/backend/jvm/lower/JvmSafeCallChainFoldingLowering.kt
+    let chain_null = code.chain_null.take();
     let receiver_start = expr_start_line(receiver);
     if receiver_start != 0 {
         code.line(receiver_start);
     }
-    let mut receiver_descriptor = expression(code, facades, receiver)?;
+    let null = chain_null.unwrap_or_else(|| code.new_label());
+    // The receiver of a link is the previous link with a smart cast to its non-null type.
+    let mut link = receiver;
+    while let Expr::TypeOp {
+        operator: kt_front::fir::TypeOperator::SmartCast,
+        operand,
+        ..
+    } = link
+    {
+        link = operand;
+    }
+    if matches!(
+        link,
+        Expr::Call { safe: true, .. } | Expr::GetProperty { safe: true, .. }
+    ) {
+        code.chain_null = Some(null);
+    }
+    let receiver_descriptor = expression(code, facades, receiver);
+    code.chain_null = None;
+    let mut receiver_descriptor = receiver_descriptor?;
     code.op(op::DUP);
-    let null = code.new_label();
     let end = code.new_label();
     code.insn(Insn::Jump(op::IFNULL, null));
     // A smart cast of the receiver to a primitive (`Long?` to `Long`) is unboxed once it is not null.
@@ -9676,9 +9700,21 @@ fn safe_access<'a>(
     };
     let plain = access(stacked);
     code.stacked = Some(receiver_descriptor);
-    let result = expression(code, facades, &plain)?;
+    let mut result = expression(code, facades, &plain)?;
     if code.stacked.take().is_some() {
         return Err("a safe access does not use its receiver".to_owned());
+    }
+    // An erased generic result (`List<String>.get`) is cast to its type before the paths join.
+    if result == "Ljava/lang/Object;"
+        && let Ok(wanted) = descriptor(&plain.ty())
+        && (wanted.starts_with('L') || wanted.starts_with('['))
+        && wanted != result
+    {
+        code.insn(Insn::Type(op::CHECKCAST, class_constant_name(&wanted)));
+        result = wanted;
+    }
+    if chain_null.is_some() && result != "V" {
+        return Ok(crate::lambda::box_value(code, &result));
     }
     if result == "V" {
         // A safe access of a `Unit` result leaves no value on either path.
