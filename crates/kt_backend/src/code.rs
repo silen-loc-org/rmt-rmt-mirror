@@ -4786,6 +4786,30 @@ pub fn arguments_with_lines<'a>(
 /// The name of a static Java field read as a platform value (`Instant.EPOCH`), if the expression is one.
 /// The text that kotlinc names a platform value by in its null check: the name of a Java field, or the
 /// name of a Java method with its arguments left out (`systemUTC(...)`).
+/// A platform value (of a Java method or field) given to a non-null extension receiver is checked, as
+/// kotlinc does, under the text of the call (`array().isEmpty()`).
+pub(crate) fn check_platform_receiver(
+    code: &mut Code<'_>,
+    value: &Expr<'_>,
+    pushed: &str,
+    receiver_type: &Type,
+) {
+    if !is_nullable(receiver_type)
+        && (pushed.starts_with('L') || pushed.starts_with('['))
+        && let Some(text) = platform_text(value)
+    {
+        code.op(op::DUP);
+        code.insn(Insn::Ldc(Constant::String(text)));
+        code.insn(Insn::Method(
+            op::INVOKESTATIC,
+            "kotlin/jvm/internal/Intrinsics".to_owned(),
+            "checkNotNullExpressionValue".to_owned(),
+            "(Ljava/lang/Object;Ljava/lang/String;)V".to_owned(),
+            false,
+        ));
+    }
+}
+
 pub(crate) fn platform_text(value: &Expr<'_>) -> Option<String> {
     // A built-in `Map` property read on a Java class (`ConcurrentHashMap.values`) is a platform
     // value. Only those of `special_builtin_getter` are handled.

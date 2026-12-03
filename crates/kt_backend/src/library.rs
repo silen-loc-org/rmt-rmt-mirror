@@ -1969,7 +1969,8 @@ pub fn expand<'a>(
         let pushed = expression(code, facades, value);
         code.no_return_line = false;
         code.defer_call_line = false;
-        pushed_receiver = Some(pushed?);
+        let pushed = pushed?;
+        pushed_receiver = Some(pushed);
         // A receiver that is an inline call is stored first: the call's line is on the `nop` that
         // starts the body (below).
         if deferred_call_line
@@ -2072,7 +2073,15 @@ pub fn expand<'a>(
                     code.in_place_argument = in_place;
                     let pushed = expression(code, facades, value);
                     code.in_place_argument = false;
-                    pushed?
+                    let pushed = pushed?;
+                    // A platform receiver that the body takes in place is checked where it is pushed; one
+                    // that is stored in a local is not (`payload.array().inputStream(..)` of `MemoryBody`).
+                    if let (0, Some(receiver_type), Some(_), true) =
+                        (index, &function.receiver, receiver, in_place)
+                    {
+                        code::check_platform_receiver(code, value, &pushed, receiver_type);
+                    }
+                    pushed
                 }
             };
             let erasure = &descriptors[index];
@@ -2761,7 +2770,10 @@ pub fn expand<'a>(
                     if let Some(line) = alias_line.take() {
                         code.line(line);
                     }
-                    expression(code, facades, expr)?;
+                    let pushed = expression(code, facades, expr)?;
+                    if let Some(receiver_type) = &function.receiver {
+                        code::check_platform_receiver(code, expr, &pushed, receiver_type);
+                    }
                 } else if *opcode == op::ALOAD && swap_second && *slot as u32 == slot_of[1] {
                     swap_second = false;
                     code.op(op::SWAP);
