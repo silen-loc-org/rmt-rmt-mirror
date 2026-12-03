@@ -263,6 +263,8 @@ pub struct Code<'a> {
     /// Whether the value being lowered is part of a condition that kotlinc generates as one (an
     /// elvis's left side), after which an inline call's line is written at once.
     pub(crate) inside_condition: bool,
+    /// The slots of platform-typed locals already checked not null (`check_platform_local`).
+    pub(crate) checked_platform_slots: HashSet<i32>,
     /// The end of the parameter slots of the inlined lambda lowered last, which an expansion that keeps
     /// its parameters' slots keeps too.
     pub(crate) lambda_parameters_end: u16,
@@ -1256,6 +1258,8 @@ impl<'a> Code<'a> {
     }
 
     pub fn store(&mut self, descriptor: &str, slot: u16) {
+        // A new value of the slot is not known to be checked.
+        self.checked_platform_slots.remove(&i32::from(slot));
         self.insn(Insn::Var(store_opcode(descriptor), i32::from(slot)));
     }
 
@@ -4930,6 +4934,7 @@ pub(crate) fn check_platform_receiver(
     pushed: &str,
     receiver_type: &Type,
 ) {
+    check_platform_local(code, value, receiver_type);
     if !is_nullable(receiver_type)
         && (pushed.starts_with('L') || pushed.starts_with('['))
         && let Some(text) = platform_text(value)
@@ -4944,6 +4949,31 @@ pub(crate) fn check_platform_receiver(
             false,
         ));
     }
+}
+
+/// A local of a platform type (a `with` receiver of `System.getProperty(..)`) given to a non-null
+/// extension receiver is checked with `Intrinsics.checkNotNull` before its load, the first time
+/// only: kotlinc's `RedundantNullCheckMethodTransformer` drops the later checks of the same local.
+pub(crate) fn check_platform_local(code: &mut Code<'_>, value: &Expr<'_>, receiver_type: &Type) {
+    if is_nullable(receiver_type) || !matches!(value.ty(), Type::Flexible(..)) {
+        return;
+    }
+    let Some(&Insn::Var(op::ALOAD, slot)) = code.insns.last() else {
+        return;
+    };
+    if !code.checked_platform_slots.insert(slot) {
+        return;
+    }
+    code.insns.pop();
+    code.insn(Insn::Var(op::ALOAD, slot));
+    code.insn(Insn::Method(
+        op::INVOKESTATIC,
+        "kotlin/jvm/internal/Intrinsics".to_owned(),
+        "checkNotNull".to_owned(),
+        "(Ljava/lang/Object;)V".to_owned(),
+        false,
+    ));
+    code.insn(Insn::Var(op::ALOAD, slot));
 }
 
 pub(crate) fn platform_text(value: &Expr<'_>) -> Option<String> {
@@ -6043,6 +6073,7 @@ fn call_static_extension<'a>(
     let pushed = expression(code, facades, receiver);
     code.call_nesting -= 1;
     let pushed = pushed?;
+    check_platform_local(code, receiver, receiver_type);
     if let Some(text) = platform_text(receiver)
         && (pushed.starts_with('L') || pushed.starts_with('['))
         && !is_nullable(receiver_type)
