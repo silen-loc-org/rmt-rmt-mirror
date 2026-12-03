@@ -7022,6 +7022,17 @@ pub(crate) fn when_branch<'a>(
     body: &Expr<'a>,
     result: Option<&str>,
 ) -> Result<(), String> {
+    if std::env::var("RMT_DEBUG_WB").is_ok() {
+        eprintln!(
+            "when_branch result={result:?} body={}",
+            match body {
+                Expr::Block { .. } => "block",
+                Expr::New { .. } => "new",
+                Expr::Call { .. } => "call",
+                _ => "other",
+            }
+        );
+    }
     match result {
         Some(descriptor) => {
             let mut pushed = expression(code, facades, body)?;

@@ -200,19 +200,60 @@ impl<'s, 'a> Checker<'s, 'a> {
                 };
                 vec![value, declared]
             }
+            Expr::TypeOp {
+                operator: crate::fir::TypeOperator::SmartCast,
+                operand,
+                ..
+            } if matches!(operand.as_ref(), Expr::This { .. }) => {
+                let declared = operand.as_ref().clone();
+                vec![value, declared]
+            }
             _ => vec![value],
         }
     }
 
     pub fn receiver_expr(&self, receiver: &super::Receiver, line: u32) -> Expr<'a> {
         match &receiver.value {
-            ReceiverValue::This(target) => Expr::This {
-                target: target.clone(),
-                ty: self
+            ReceiverValue::This(target) => {
+                let narrowed = self
                     .narrowed(&super::FlowKey::This(target.clone()))
-                    .unwrap_or_else(|| receiver.ty.clone()),
-                line,
-            },
+                    .filter(|ty| *ty != receiver.ty);
+                match narrowed {
+                    // A smart cast of `this` is a cast of the declared `this` (kotlinc casts it where it
+                    // is read: `checkcast Meta` before `getEvent()` in `when (this) { is Meta -> .. }`).
+                    Some(ty)
+                        if matches!(
+                            ty,
+                            Type::Class {
+                                nullable: false,
+                                ..
+                            }
+                        ) =>
+                    {
+                        Expr::TypeOp {
+                            operator: crate::fir::TypeOperator::SmartCast,
+                            operand: Box::new(Expr::This {
+                                target: target.clone(),
+                                ty: receiver.ty.clone(),
+                                line,
+                            }),
+                            target: ty.clone(),
+                            ty,
+                            line,
+                        }
+                    }
+                    Some(ty) => Expr::This {
+                        target: target.clone(),
+                        ty,
+                        line,
+                    },
+                    None => Expr::This {
+                        target: target.clone(),
+                        ty: receiver.ty.clone(),
+                        line,
+                    },
+                }
+            }
             ReceiverValue::Object(id) => Expr::Object {
                 class: id.clone(),
                 companion_of: super::companion_of(self.session, id),

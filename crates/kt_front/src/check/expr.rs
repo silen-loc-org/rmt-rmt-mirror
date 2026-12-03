@@ -2113,7 +2113,28 @@ impl<'s, 'a> Checker<'s, 'a> {
         self.scopes.pop();
         let exhaustive = has_else || self.when_is_exhaustive(&subject_checked, &branches)?;
         let ty = if exhaustive {
-            self.session.common_supertype(&types)?
+            let common = self.session.common_supertype(&types)?;
+            // A `when` with an expected class type has that type, as kotlinc types it: its branches
+            // are cast to it (`when (this) { is M -> M(..); else -> M(..) }` returning `Event`).
+            match expected {
+                Some(
+                    wanted @ Type::Class {
+                        nullable: false, ..
+                    },
+                ) if !wanted.is_class(&kotlin("Unit"))
+                    && matches!(
+                        common,
+                        Type::Class {
+                            nullable: false,
+                            ..
+                        }
+                    )
+                    && self.session.is_subtype(&common, wanted)? =>
+                {
+                    wanted.clone()
+                }
+                _ => common,
+            }
         } else {
             Type::unit()
         };
