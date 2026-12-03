@@ -1380,6 +1380,12 @@ pub fn method_name(function: &FunctionSymbol<'_>) -> String {
     if let Some(name) = &function.jvm_name {
         return name.clone();
     }
+    // `String.get(index)` is `charAt` on the JVM (kotlin.String is mapped to java.lang.String).
+    if function.name == "get"
+        && matches!(&function.owner, Owner::Class(class) if class.internal_name() == "kotlin/String")
+    {
+        return "charAt".to_owned();
+    }
     let mut name = match crate::mangle::suffix(
         function
             .receiver
