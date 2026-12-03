@@ -4374,8 +4374,10 @@ fn get_property<'a>(
         && facades.companion_of(&owner).is_none()
         && code.this_class.as_deref() == Some(owner.as_str())
         && matches!(&receiver.ty(), Type::Class { id, .. } if id.internal_name() == owner);
-    let private_companion_outer = (has_field
-        && symbol.visibility == kt_front::symbols::Visibility::Private)
+    // The backing field of a companion's property is a static field of the outer class. The outer
+    // class reads it directly, public or private, as kotlinc does; other classes call the getter, or
+    // the accessor of a private field.
+    let companion_outer = has_field
         .then(|| {
             facades
                 .companion_of(&owner)
@@ -4383,30 +4385,35 @@ fn get_property<'a>(
                 .map(|(outer, _)| outer)
         })
         .flatten();
+    if let Some(outer) = companion_outer
+        .as_ref()
+        .filter(|outer| code.owner == **outer)
+    {
+        code.insn(Insn::Field(
+            op::GETSTATIC,
+            outer.clone(),
+            symbol.name.clone(),
+            descriptor.clone(),
+        ));
+        return Ok(descriptor);
+    }
+    let private_companion_outer =
+        companion_outer.filter(|_| symbol.visibility == kt_front::symbols::Visibility::Private);
     if let Some(outer) = private_companion_outer {
-        if code.owner == outer {
-            code.insn(Insn::Field(
-                op::GETSTATIC,
-                outer,
-                symbol.name.clone(),
-                descriptor.clone(),
-            ));
-        } else {
-            facades.request_member(
-                &outer,
-                crate::access::Synthetic::CompanionField {
-                    field: symbol.name.clone(),
-                    descriptor: descriptor.clone(),
-                },
-            );
-            code.insn(Insn::Method(
-                op::INVOKESTATIC,
-                outer,
-                crate::access::companion_field_accessor(&symbol.name),
-                format!("(){descriptor}"),
-                false,
-            ));
-        }
+        facades.request_member(
+            &outer,
+            crate::access::Synthetic::CompanionField {
+                field: symbol.name.clone(),
+                descriptor: descriptor.clone(),
+            },
+        );
+        code.insn(Insn::Method(
+            op::INVOKESTATIC,
+            outer,
+            crate::access::companion_field_accessor(&symbol.name),
+            format!("(){descriptor}"),
+            false,
+        ));
         return Ok(descriptor);
     }
     let private_field = has_field
