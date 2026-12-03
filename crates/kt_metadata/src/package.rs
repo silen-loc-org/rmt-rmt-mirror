@@ -43,6 +43,8 @@ const FIELD_TYPE_CLASS_NAME: u32 = 6;
 pub(crate) const FIELD_TYPE_ARGUMENT: u32 = 2;
 pub(crate) const FIELD_ARGUMENT_TYPE: u32 = 2;
 const FIELD_TYPE_NULLABLE: u32 = 3;
+const FIELD_TYPE_FLEXIBLE_CAPABILITIES: u32 = 4;
+const FIELD_TYPE_FLEXIBLE_UPPER_BOUND: u32 = 5;
 pub(crate) const FIELD_TYPE_ABBREVIATED_TYPE: u32 = 13;
 pub(crate) const FIELD_TYPE_ANNOTATION: u32 = 100;
 const FIELD_TYPE_ALIAS_NAME: u32 = 12;
@@ -117,6 +119,12 @@ pub enum TypeArgRef {
     },
     /// A star projection (`Class<*>`): a projection with no type.
     Star,
+    /// A platform type (`Event!`): the lower bound's type, with the upper bound and the
+    /// `kotlin.jvm.PlatformType` capabilities.
+    Flexible {
+        lower: Box<TypeArgRef>,
+        upper: Box<TypeArgRef>,
+    },
 }
 
 /// The projection of a type argument as the metadata writes it: `in` is 0, `out` is 1.
@@ -173,8 +181,30 @@ fn type_argument_message_in(
         type_argument.int32(FIELD_ARGUMENT_PROJECTION, *projection);
         plain = argument;
     }
+    let argument_type = argument_type_message(strings, plain, underlying);
+    type_argument.message(FIELD_ARGUMENT_TYPE, argument_type);
+    type_argument
+}
+
+/// The `Type` message of a type argument that is not projected.
+fn argument_type_message(
+    strings: &mut StringTable,
+    plain: &TypeArgRef,
+    underlying: bool,
+) -> Message {
     let mut argument_type = Message::new();
     match plain {
+        // The lower bound's type, then the upper bound's, then the capabilities' string, as kotlinc
+        // numbers them (`FirElementSerializer.typeProto` of a flexible type).
+        TypeArgRef::Flexible { lower, upper } => {
+            argument_type = argument_type_message(strings, lower, underlying);
+            let upper = argument_type_message(strings, upper, underlying);
+            argument_type.int32(
+                FIELD_TYPE_FLEXIBLE_CAPABILITIES,
+                strings.string_index("kotlin.jvm.PlatformType"),
+            );
+            argument_type.message(FIELD_TYPE_FLEXIBLE_UPPER_BOUND, upper);
+        }
         TypeArgRef::Class {
             name,
             nullable,
@@ -275,8 +305,7 @@ fn type_argument_message_in(
         }
         TypeArgRef::Projected { .. } | TypeArgRef::Star => {}
     }
-    type_argument.message(FIELD_ARGUMENT_TYPE, argument_type);
-    type_argument
+    argument_type
 }
 
 /// A type parameter that a type is: a parameter of the function, by its name, or a parameter of the

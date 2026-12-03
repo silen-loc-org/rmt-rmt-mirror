@@ -9245,6 +9245,50 @@ pub fn type_argument_refs(
     type_args_refs(class_scope, scope, args)
 }
 
+/// The metadata reference of one type argument's type, without its projection. A platform type
+/// (`Event!`) keeps both bounds (`TypeArgRef::Flexible`).
+fn plain_type_arg_ref(
+    class_scope: &[(TypeParamId, String)],
+    scope: &[(TypeParamId, String)],
+    argument: &Type,
+) -> Result<kt_metadata::TypeArgRef, String> {
+    if let Type::Flexible(lower, upper) = argument {
+        return Ok(kt_metadata::TypeArgRef::Flexible {
+            lower: Box::new(plain_type_arg_ref(class_scope, scope, lower)?),
+            upper: Box::new(plain_type_arg_ref(class_scope, scope, upper)?),
+        });
+    }
+    let nullable = is_marked_nullable(argument);
+    let parameter_name = argument.parameter_name().map(str::to_owned);
+    let plain = match type_parameter_reference(class_scope, scope, argument) {
+        Some(reference) => kt_metadata::TypeArgRef::Param {
+            reference,
+            nullable,
+            parameter_name,
+        },
+        None => {
+            let alias = type_alias_ref(class_scope, scope, argument)?.map(Box::new);
+            match argument {
+                Type::Class { args, .. } if !args.is_empty() => kt_metadata::TypeArgRef::Generic {
+                    class: metadata_class(argument)?,
+                    nullable,
+                    arguments: type_argument_refs(class_scope, scope, argument)?,
+                    alias,
+                    parameter_name,
+                    extension: argument.is_extension_function(),
+                },
+                _ => kt_metadata::TypeArgRef::Class {
+                    name: metadata_class(argument)?,
+                    nullable,
+                    alias,
+                    parameter_name,
+                },
+            }
+        }
+    };
+    Ok(plain)
+}
+
 /// The metadata references of a list of type arguments, such as those a typealias use gives.
 pub fn type_args_refs(
     class_scope: &[(TypeParamId, String)],
@@ -9254,36 +9298,7 @@ pub fn type_args_refs(
     args.iter()
         .map(|argument| match argument {
             TypeArg::Type(use_site, argument) => {
-                let nullable = is_marked_nullable(argument);
-                let parameter_name = argument.parameter_name().map(str::to_owned);
-                let plain = match type_parameter_reference(class_scope, scope, argument) {
-                    Some(reference) => kt_metadata::TypeArgRef::Param {
-                        reference,
-                        nullable,
-                        parameter_name,
-                    },
-                    None => {
-                        let alias = type_alias_ref(class_scope, scope, argument)?.map(Box::new);
-                        match argument {
-                            Type::Class { args, .. } if !args.is_empty() => {
-                                kt_metadata::TypeArgRef::Generic {
-                                    class: metadata_class(argument)?,
-                                    nullable,
-                                    arguments: type_argument_refs(class_scope, scope, argument)?,
-                                    alias,
-                                    parameter_name,
-                                    extension: argument.is_extension_function(),
-                                }
-                            }
-                            _ => kt_metadata::TypeArgRef::Class {
-                                name: metadata_class(argument)?,
-                                nullable,
-                                alias,
-                                parameter_name,
-                            },
-                        }
-                    }
-                };
+                let plain = plain_type_arg_ref(class_scope, scope, argument)?;
                 Ok(match use_site {
                     Variance::Invariant => plain,
                     Variance::In => kt_metadata::TypeArgRef::Projected {
