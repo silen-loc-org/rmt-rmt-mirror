@@ -233,8 +233,11 @@ impl<'s, 'a> Checker<'s, 'a> {
                 indices,
                 line,
             } => {
+                // The `get` is on the line where its receiver chain starts (`(a ?: b)\n.f()[k]`).
+                let start = leftmost_line(receiver);
                 let receiver = self.expr(receiver, None)?;
-                self.operator_call(receiver, "get", indices.iter().collect(), expected, *line)?
+                let line = if start != 0 { start } else { *line };
+                self.operator_call(receiver, "get", indices.iter().collect(), expected, line)?
             }
             ast::Expr::Member {
                 receiver,
@@ -3884,5 +3887,23 @@ fn replace_local<'a>(expr: Expr<'a>, id: LocalId, value: Expr<'a>) -> Expr<'a> {
             line,
         },
         other => other,
+    }
+}
+
+/// The first line of an expression: the line where its leftmost receiver or callee starts.
+fn leftmost_line(expr: &ast::Expr) -> u32 {
+    match expr {
+        ast::Expr::Member { receiver, .. } | ast::Expr::Index { receiver, .. } => {
+            match leftmost_line(receiver) {
+                0 => match expr {
+                    ast::Expr::Member { line, .. } | ast::Expr::Index { line, .. } => *line,
+                    _ => 0,
+                },
+                line => line,
+            }
+        }
+        ast::Expr::Call { callee, .. } => leftmost_line(callee),
+        ast::Expr::Parenthesized(inner) => leftmost_line(inner),
+        other => other.line(),
     }
 }
