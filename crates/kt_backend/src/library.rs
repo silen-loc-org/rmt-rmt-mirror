@@ -2139,6 +2139,10 @@ pub fn expand<'a>(
                     pushed
                 }
             } else {
+                // An array argument is the source of its elements (`forEach` of a `String[]`).
+                if pushed.starts_with('[') {
+                    source_of.insert(slot_of[index], pushed.clone());
+                }
                 // A platform value (`body.payload.array()`) given for a non-null parameter is
                 // checked before it is stored, as kotlinc does.
                 if (pushed.starts_with('L') || pushed.starts_with('['))
@@ -2193,6 +2197,7 @@ pub fn expand<'a>(
         if let Passed::Vararg(elements) = parameter {
             code::vararg_array(code, facades, function, elements, None)?;
             last_parameter_store = Some(code.insn_count());
+            source_of.insert(slot_of[index], descriptors[index].clone());
             code.store(&descriptors[index], new_slot(slot_of[index]));
             parameters_end = parameters_end.max(
                 new_slot(slot_of[index])
@@ -3723,7 +3728,13 @@ fn inline_lambda_body<'a>(
                 code.store(descriptor, parameter_slots[index]);
                 continue;
             }
+            // The element of an array that is the source has its class (`forEach` of a `String[]`).
+            let element_of_source = descriptors.len() == 1
+                && source
+                    .and_then(|source| source.strip_prefix('['))
+                    .is_some_and(|element| element == descriptor.as_str());
             let known = (descriptors.len() == 1 && source == Some(descriptor.as_str()))
+                || element_of_source
                 || hints_param_sources.get(index).and_then(|s| s.as_deref())
                     == Some(descriptor.as_str());
             if descriptor != OBJECT && !known {
