@@ -123,6 +123,8 @@ pub struct CheckedDelegate<'a> {
     pub interface: Type,
     pub expr: Expr<'a>,
     pub line: u32,
+    /// The members of the interface that the delegate receives calls of (`lookup::delegable_members`).
+    pub members: Vec<Rc<crate::symbols::FunctionSymbol<'a>>>,
 }
 
 pub struct CheckedClass<'a> {
@@ -750,10 +752,12 @@ impl<'s, 'a> Checker<'s, 'a> {
                 if let Some(delegate) = &supertype.delegate {
                     let expr = checker.expr(delegate, Some(ty))?;
                     super_locals = checker.locals.clone();
+                    let members = lookup::delegable_members(checker.session, ty)?;
                     delegates.push(CheckedDelegate {
                         interface: ty.clone(),
                         expr,
                         line: supertype.line,
+                        members,
                     });
                 }
             }
@@ -894,6 +898,7 @@ impl<'s, 'a> Checker<'s, 'a> {
                             entry_body,
                             vec![Type::simple(id.clone())],
                             None,
+                            Vec::new(),
                             entry.line,
                         )?
                         .1;
@@ -1160,6 +1165,7 @@ impl<'s, 'a> Checker<'s, 'a> {
         body: &'a ast::ClassBody,
         supertypes: Vec<Type>,
         super_call: Option<Expr<'a>>,
+        delegates: Vec<CheckedDelegate<'a>>,
         line: u32,
     ) -> Result<(ClassId, usize, Vec<Capture>), String> {
         let property_owner = self.property_scope.as_ref().map(|(class, _)| class.clone());
@@ -1326,26 +1332,41 @@ impl<'s, 'a> Checker<'s, 'a> {
             receiver_key: None,
             return_key: None,
         });
-        // Order captures by tier: (0) property initializers & init blocks in source line order,
-        // (1) superclass constructor call arguments, (2) member functions in source line order.
+        let delegate_bodies: Vec<Body<'a>> = delegates
+            .iter()
+            .map(|delegate| Body {
+                locals: Vec::new(),
+                parameters: Vec::new(),
+                defaults: Vec::new(),
+                body: Some(delegate.expr.clone()),
+                receiver_key: None,
+                return_key: None,
+            })
+            .collect();
+        // Order captures by tier: (0) the delegates of `I by expr`, which kotlinc computes first,
+        // (1) property initializers & init blocks in source line order, (2) superclass constructor
+        // call arguments, (3) member functions in source line order.
         let mut ordered_bodies: Vec<(u8, u32, &Body<'a>)> = Vec::new();
+        for body in &delegate_bodies {
+            ordered_bodies.push((0, 0, body));
+        }
         for (line, body) in &initializer_bodies {
-            ordered_bodies.push((0, *line, body));
+            ordered_bodies.push((1, *line, body));
         }
         for (line, body) in &init_blocks {
-            ordered_bodies.push((0, *line, body));
+            ordered_bodies.push((1, *line, body));
         }
         if let Some(body) = &super_body {
-            ordered_bodies.push((1, 0, body));
+            ordered_bodies.push((2, 0, body));
         }
         for func in &checked_functions {
             let line = func.symbol.declaration.map_or(u32::MAX, |d| d.line);
-            ordered_bodies.push((2, line, &func.body));
+            ordered_bodies.push((3, line, &func.body));
         }
         ordered_bodies.sort_by_key(|(tier, line, _)| (*tier, *line));
         let direct = ordered_bodies
             .iter()
-            .filter(|(tier, _, _)| *tier < 2)
+            .filter(|(tier, _, _)| *tier < 3)
             .count();
         let all_bodies: Vec<&Body<'a>> = ordered_bodies.into_iter().map(|(_, _, b)| b).collect();
         let all_captures = Captures::of_members(
@@ -1381,7 +1402,7 @@ impl<'s, 'a> Checker<'s, 'a> {
             deprecated: Ok(None),
             enclosing: self.enclosing.clone(),
             super_call,
-            delegates: Vec::new(),
+            delegates,
             super_locals: Vec::new(),
             super_captures: Vec::new(),
             functions: checked_functions,

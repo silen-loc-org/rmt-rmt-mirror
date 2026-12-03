@@ -622,3 +622,47 @@ pub fn imported_object_members<'a>(
     }
     Ok(out)
 }
+
+/// The members that a class delegation (`: I by d`) forwards to its delegate: the functions of the
+/// interface and of its superinterfaces, the nearest declaration of each name, except the members of
+/// `Any` (`equals`, `hashCode`, `toString` are not delegated).
+pub fn delegable_members<'a>(
+    session: &Session<'a>,
+    ty: &Type,
+) -> Result<Vec<Rc<FunctionSymbol<'a>>>, String> {
+    let mut names: Vec<String> = Vec::new();
+    for (id, _) in hierarchy(session, ty)? {
+        if matches!(
+            id.internal_name().as_str(),
+            "kotlin/Any" | "java/lang/Object"
+        ) {
+            continue;
+        }
+        let Some(class) = session.class(&id)? else {
+            continue;
+        };
+        for function in &class.functions {
+            let any_member = matches!(
+                (function.name.as_str(), function.params.len()),
+                ("equals", 1) | ("hashCode", 0) | ("toString", 0)
+            );
+            if function.flags.is_static
+                || function.visibility == crate::symbols::Visibility::Private
+                || any_member
+                || names.contains(&function.name)
+            {
+                continue;
+            }
+            names.push(function.name.clone());
+        }
+    }
+    let mut out: Vec<Rc<FunctionSymbol<'a>>> = Vec::new();
+    for name in names {
+        for member in member_functions(session, ty, &name)? {
+            if !out.iter().any(|known| Rc::ptr_eq(known, &member.symbol)) {
+                out.push(member.symbol);
+            }
+        }
+    }
+    Ok(out)
+}

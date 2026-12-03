@@ -3119,6 +3119,7 @@ impl<'s, 'a> Checker<'s, 'a> {
         let id = self.anonymous_class_id();
         let mut types = Vec::new();
         let mut super_call = None;
+        let mut delegates = Vec::new();
         for supertype in supertypes {
             let ty = self.written_type(&supertype.ty);
             if let Some(arguments) = &supertype.arguments {
@@ -3126,6 +3127,17 @@ impl<'s, 'a> Checker<'s, 'a> {
                 if let Some(ref mut sc) = super_call {
                     self.assign_numbers_expr(sc);
                 }
+            }
+            // `I by expr`: the delegate is computed where the object is made, from the captured values.
+            if let Some(delegate) = &supertype.delegate {
+                let expr = self.expr(delegate, Some(&ty))?;
+                let members = lookup::delegable_members(self.session, &ty)?;
+                delegates.push(super::CheckedDelegate {
+                    interface: ty.clone(),
+                    expr,
+                    line: supertype.line,
+                    members,
+                });
             }
             types.push(ty);
         }
@@ -3135,7 +3147,8 @@ impl<'s, 'a> Checker<'s, 'a> {
             None => Box::leak(Box::new(empty)),
         };
         let end_line = body.end_line;
-        let (id, _, captures) = self.check_anonymous_members(id, body, types, super_call, line)?;
+        let (id, _, captures) =
+            self.check_anonymous_members(id, body, types, super_call, delegates, line)?;
         Ok(Expr::AnonymousObject {
             class: id.clone(),
             ty: Type::simple(id),

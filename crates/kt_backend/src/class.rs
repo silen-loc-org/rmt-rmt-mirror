@@ -824,6 +824,44 @@ pub fn class<'a>(
     // Interface delegation methods (`: (Req) -> R by handler`, `: Events by System.err::println`):
     // emitted after data-class members and before synthetic bridges.
     let mut delegated_bridges = Vec::new();
+    // The members of an interface delegation that the class does not declare forward to the delegate
+    // (`override fun greet()` is declared, `count()` is forwarded), as kotlinc writes them.
+    for (field_name, field_desc, delegate) in &delegate_bindings {
+        if crate::lambda::is_function_type(&delegate.interface) {
+            continue;
+        }
+        let Type::Class { id: interface, .. } = &delegate.interface else {
+            continue;
+        };
+        for member in &delegate.members {
+            let member_name = code::method_name(member);
+            let descriptor = code::function_descriptor(member)?;
+            let declared = checked.functions.iter().any(|f| {
+                code::method_name(&f.symbol) == member_name
+                    && code::function_descriptor(&f.symbol).ok().as_deref()
+                        == Some(descriptor.as_str())
+            });
+            if declared {
+                continue;
+            }
+            methods.push(delegated_member(
+                &member_name,
+                &descriptor,
+                &name,
+                field_name,
+                field_desc,
+                &interface.internal_name(),
+                member,
+                checked.start_line,
+            )?);
+            let sig = delegated_member_signature(member, &class_scope, facades)?;
+            let pos = signatures
+                .iter()
+                .position(|s| s.declared == u32::MAX && s.name.as_str() > sig.name.as_str())
+                .unwrap_or(signatures.len());
+            signatures.insert(pos, sig);
+        }
+    }
     for (field_name, field_desc, delegate) in &delegate_bindings {
         if crate::lambda::is_function_type(&delegate.interface) {
             let (fn_params, fn_ret) = crate::lambda::function_types(&delegate.interface)?;
@@ -5132,9 +5170,22 @@ fn anonymous_class<'a>(
     let mut field_nodes = Vec::new();
     for (capture, needs_field) in &checked.captures {
         if !needs_field {
+            // A receiver that only the constructor reads (the delegate of `object : I by this`) is a
+            // parameter of the constructor, which the delegate field is set from.
+            if let Capture::Receiver { key, ty } = capture {
+                captured_values.push(AnonymousParameter {
+                    field: None,
+                    parameter: "$receiver".to_owned(),
+                    descriptor: code::descriptor(ty)?,
+                    local: None,
+                    generic: None,
+                    receiver: Some(*key),
+                });
+                continue;
+            }
             let Capture::Local { id, name, ty } = capture else {
                 return Err(format!(
-                    "{name}: an anonymous object whose constructor takes a receiver is not lowered yet"
+                    "{name}: an anonymous object whose constructor takes a `this` is not lowered yet"
                 ));
             };
             captured_values.push(AnonymousParameter {
@@ -5143,6 +5194,7 @@ fn anonymous_class<'a>(
                 descriptor: code::descriptor(ty)?,
                 local: Some(*id),
                 generic: parameter_generic_signature(ty, facades)?,
+                receiver: None,
             });
             continue;
         }
@@ -5233,6 +5285,10 @@ fn anonymous_class<'a>(
             descriptor,
             local,
             generic,
+            receiver: match capture {
+                Capture::Receiver { key, .. } => Some(*key),
+                _ => None,
+            },
         });
     }
     // The body properties with an initializer are fields, set by the constructor after the superclass
@@ -5311,12 +5367,35 @@ fn anonymous_class<'a>(
             setter_descriptor: String::new(),
         });
     }
+    // The delegates of `I by expr` are private fields, set by the constructor (`$$delegate_N`).
+    let mut delegate_inits: Vec<(String, String, &kt_front::check::CheckedDelegate<'a>)> =
+        Vec::new();
+    for (index, delegate) in checked.delegates.iter().enumerate() {
+        if crate::lambda::is_function_type(&delegate.interface) {
+            return Err(format!(
+                "{name}: a function type delegated by an anonymous object is not lowered yet"
+            ));
+        }
+        let field_name = format!("$$delegate_{index}");
+        let field_desc = code::descriptor(&delegate.expr.ty())?;
+        property_fields.push(FieldNode {
+            access: op::ACC_PRIVATE | op::ACC_FINAL | op::ACC_SYNTHETIC,
+            name: field_name.clone(),
+            descriptor: field_desc.clone(),
+            signature: None,
+            constant: None::<Constant>,
+            visible_annotations: Vec::new(),
+            invisible_annotations: Vec::new(),
+        });
+        delegate_inits.push((field_name, field_desc, delegate));
+    }
     property_fields.extend(field_nodes);
     let field_nodes = property_fields;
     let (constructor, constructor_lambdas) = anonymous_constructor(
         &name,
         checked.line,
         &captured_values,
+        &delegate_inits,
         // `Any()` is the superclass call of `Object`, which the constructor calls with no arguments.
         checked.super_call.as_ref().filter(|call| {
             !matches!(call, Expr::New { constructor, .. }
@@ -5341,6 +5420,34 @@ fn anonymous_class<'a>(
         method.signature = generic_property_signature(&property.ty, &enclosing_scope, facades)?
             .map(|signature| format!("(){signature}"));
         methods.push(method);
+    }
+    // The members of the delegations that the object does not declare forward to their delegate.
+    for (field_name, field_desc, delegate) in &delegate_inits {
+        let Type::Class { id: interface, .. } = &delegate.interface else {
+            continue;
+        };
+        for member in &delegate.members {
+            let member_name = code::method_name(member);
+            let descriptor = code::function_descriptor(member)?;
+            let declared = checked.functions.iter().any(|f| {
+                code::method_name(&f.symbol) == member_name
+                    && code::function_descriptor(&f.symbol).ok().as_deref()
+                        == Some(descriptor.as_str())
+            });
+            if declared {
+                continue;
+            }
+            methods.push(delegated_member(
+                &member_name,
+                &descriptor,
+                &name,
+                field_name,
+                field_desc,
+                &interface.internal_name(),
+                member,
+                checked.line,
+            )?);
+        }
     }
     let mut signatures = Vec::new();
     let mut lambdas = constructor_lambdas;
@@ -5855,12 +5962,16 @@ struct AnonymousParameter {
     local: Option<kt_front::fir::LocalId>,
     /// The generic form of the parameter's type, when a `Signature` writes it.
     generic: Option<String>,
+    /// The key of the receiver that a constructor-only parameter holds (`this` of an extension).
+    receiver: Option<u32>,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn anonymous_constructor<'a>(
     class: &str,
     line: u32,
     captured: &[AnonymousParameter],
+    delegate_inits: &[(String, String, &kt_front::check::CheckedDelegate<'a>)],
     super_call: Option<&Expr<'a>>,
     initializers: &[kt_front::check::CheckedProperty<'a>],
     init_blocks: &[(u32, kt_front::fir::Body<'a>)],
@@ -5897,7 +6008,7 @@ fn anonymous_constructor<'a>(
             code.alias(local, *slot, &parameter.descriptor);
         }
     }
-    for (parameter, slot) in captured.iter().zip(slots) {
+    for (parameter, slot) in captured.iter().zip(slots.iter().copied()) {
         if let Some(field) = &parameter.field {
             code.insn(Insn::Var(op::ALOAD, 0));
             code.load(&parameter.descriptor, slot);
@@ -5911,6 +6022,35 @@ fn anonymous_constructor<'a>(
     }
     code.line(line);
     super_constructor_call(&mut code, line, super_call, &[], facades)?;
+    // A delegate is evaluated from the captured values, and stored in its field.
+    for (field_name, field_desc, delegate) in delegate_inits {
+        let receiver = captured
+            .iter()
+            .zip(&slots)
+            .find_map(|(parameter, slot)| parameter.receiver.map(|key| (key, *slot)));
+        let saved_receiver = code.receiver.take();
+        let saved_key = code.receiver_key.take();
+        if let Some((key, slot)) = receiver {
+            code.receiver = Some(slot);
+            code.receiver_key = Some(key);
+        }
+        code.insn(Insn::Var(op::ALOAD, 0));
+        let pushed = code::expression(&mut code, facades, &delegate.expr);
+        code.receiver = saved_receiver;
+        code.receiver_key = saved_key;
+        let pushed = pushed?;
+        if pushed != *field_desc && !(pushed.starts_with('L') && field_desc.starts_with('L')) {
+            return Err(format!(
+                "{field_name}: the delegate does not have the type of its field"
+            ));
+        }
+        code.insn(Insn::Field(
+            op::PUTFIELD,
+            class.to_owned(),
+            field_name.clone(),
+            field_desc.clone(),
+        ));
+    }
     code.function_descriptor = format!(
         "({})V",
         captured
@@ -6776,4 +6916,113 @@ pub fn enum_entry_of_symbol(
         .next()
         .is_some_and(|c| c.is_alphabetic() || c == '_');
     (identifier && !entry.contains('$')).then(|| (owner, entry.to_owned()))
+}
+
+/// A forwarder of a member of an interface delegation: the member is called on the delegate field
+/// with the member's parameters, and its result is returned (`count()` of `Greeter by inner`).
+#[allow(clippy::too_many_arguments)]
+fn delegated_member(
+    name: &str,
+    descriptor: &str,
+    class: &str,
+    field_name: &str,
+    field_desc: &str,
+    interface: &str,
+    member: &kt_front::symbols::FunctionSymbol<'_>,
+    line: u32,
+) -> Result<MethodNode, String> {
+    let mut code = Code::default();
+    let start = code.new_label();
+    code.mark(start);
+    code.this_local(class, start);
+    let mut slots = Vec::new();
+    for parameter in &member.params {
+        let pdesc = code::parameter_descriptor(parameter)?;
+        let slot = code.anonymous_parameter(&parameter.name, &pdesc, start);
+        slots.push((slot, pdesc));
+    }
+    code.insn(Insn::Var(op::ALOAD, 0));
+    code.insn(Insn::Field(
+        op::GETFIELD,
+        class.to_owned(),
+        field_name.to_owned(),
+        field_desc.to_owned(),
+    ));
+    for (slot, pdesc) in &slots {
+        code.load(pdesc, *slot);
+    }
+    code.insn(Insn::Method(
+        op::INVOKEINTERFACE,
+        interface.to_owned(),
+        name.to_owned(),
+        descriptor.to_owned(),
+        true,
+    ));
+    let ret = descriptor
+        .rfind(')')
+        .map_or("V", |close| &descriptor[close + 1..])
+        .to_owned();
+    code.return_value(&ret);
+    let end = code.new_label();
+    code.mark(end);
+    let _ = line;
+    Ok(method(
+        op::ACC_PUBLIC,
+        name,
+        descriptor.to_owned(),
+        code,
+        end,
+        Vec::new(),
+        Vec::new(),
+    ))
+}
+
+/// The metadata of a member that a class delegation forwards: its parameters and result as the
+/// interface declares them, flagged as a delegation member.
+fn delegated_member_signature(
+    member: &kt_front::symbols::FunctionSymbol<'_>,
+    class_scope: &TypeScope,
+    facades: &Module<'_>,
+) -> Result<FunctionSignature, String> {
+    let _ = facades;
+    let parameters: Vec<ValueParameter> = member
+        .params
+        .iter()
+        .map(|parameter| {
+            let ty = &parameter.ty;
+            Ok::<_, String>(ValueParameter {
+                noinline: false,
+                crossinline: false,
+                name: parameter.name.clone(),
+                class_name: code::metadata_class(ty)?,
+                nullable: code::is_marked_nullable(ty),
+                type_parameter: code::type_parameter_reference(class_scope, class_scope, ty),
+                arguments: code::type_argument_refs(class_scope, class_scope, ty)?,
+                declares_default: false,
+                alias: code::type_alias_ref(class_scope, class_scope, ty)?,
+                extension: ty.is_extension_function(),
+                vararg_element: None,
+            })
+        })
+        .collect::<Result<_, _>>()?;
+    let ret = &member.return_type;
+    Ok(FunctionSignature {
+        name: member.name.clone(),
+        declared: u32::MAX,
+        type_parameters: Vec::new(),
+        type_parameter_offset: class_scope.len() as u32,
+        receiver: None,
+        parameters,
+        return_type: code::metadata_class(ret)?,
+        return_nullable: code::is_marked_nullable(ret),
+        return_type_parameter: code::type_parameter_reference(class_scope, class_scope, ret),
+        return_arguments: code::type_argument_refs(class_scope, class_scope, ret)?,
+        return_alias: code::type_alias_ref(class_scope, class_scope, ret)?,
+        return_extension: ret.is_extension_function(),
+        jvm_descriptor: None,
+        jvm_name: None,
+        version_requirement: false,
+        flags: DEFAULT_FLAGS | OPEN_MODALITY | DELEGATION_MEMBER,
+        annotations: Vec::new(),
+    })
 }
