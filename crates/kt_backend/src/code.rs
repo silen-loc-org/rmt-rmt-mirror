@@ -7612,7 +7612,9 @@ fn jump<'a>(
             right,
             compare_to,
             line,
-        } if is_int_zero(right) || is_object_comparison(left, compare_to) => {
+        } if (is_int_zero(right) && is_int_typed(left))
+            || is_object_comparison(left, compare_to) =>
+        {
             match compare_to {
                 Some(function) if is_object_comparison(left, compare_to) => {
                     let call = compare_call(left, right, function, *line);
@@ -7636,7 +7638,7 @@ fn jump<'a>(
             left,
             right,
             ..
-        } if is_int_zero(right) => {
+        } if is_int_zero(right) && is_int_typed(left) => {
             expression(code, facades, left)?;
             let equal = matches!(operator, Eq::Equals | Eq::Identity);
             let jump_when_zero = equal == when_true;
@@ -7998,6 +8000,11 @@ fn reference_equality<'a>(
     Ok(())
 }
 
+/// Whether an expression is an `Int` value on the stack (a comparison with `0` is a jump on it).
+fn is_int_typed(expr: &Expr<'_>) -> bool {
+    matches!(descriptor(&expr.ty()).as_deref(), Ok("I"))
+}
+
 fn is_int_zero<'a>(expr: &Expr<'a>) -> bool {
     matches!(
         expr,
@@ -8016,6 +8023,21 @@ fn operands<'a>(
     right: &Expr<'a>,
 ) -> Result<String, String> {
     let first = expression(code, facades, left)?;
+    // A `Long` compared with an `Int` literal (`seconds >= 0`): kotlinc makes the literal a `Long`
+    // constant (`lconst_0`, `lcmp`).
+    if first == "J"
+        && let Expr::Const {
+            value: kt_front::fir::Constant::Int(literal),
+            ..
+        } = right
+    {
+        push_constant(
+            code,
+            &kt_asm::symbols::Constant::Long(i64::from(*literal)),
+            "J",
+        );
+        return Ok(first);
+    }
     let second = expression(code, facades, right)?;
     if first != second || !matches!(first.as_str(), "I" | "Z" | "C" | "J" | "F" | "D") {
         return Err("a comparison of other types is not lowered yet".to_owned());
