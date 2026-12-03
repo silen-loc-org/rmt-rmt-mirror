@@ -263,6 +263,8 @@ pub struct Code<'a> {
     /// Whether the expansion being lowered is the receiver of an `@InlineOnly` body with a lambda,
     /// whose own first line follows it (`library::expand`).
     pub(crate) no_return_line: bool,
+    /// Whether the inline call being lowered is the value of a local's assignment (`set_local`).
+    pub(crate) stored_expansion: bool,
     /// The index of the optional `nop` that ends the last `@InlineOnly` expansion with a lambda.
     pub(crate) expansion_end_nop: Option<usize>,
     /// The end label of an elvis whose left value is the elvis being lowered.
@@ -8194,7 +8196,15 @@ fn statement_after<'a>(
                         copy_line: true,
                     },
                 )?,
-                _ => expression(code, facades, value)?,
+                _ => {
+                    // An inline call stored in a local is a statement's expression, which kotlinc
+                    // marks with its line again after the expansion's return (`library::expand`).
+                    code.stored_expansion =
+                        matches!(value, Expr::Call { function, .. } if function.flags.inline);
+                    let pushed = expression(code, facades, value);
+                    code.stored_expansion = false;
+                    pushed?
+                }
             };
             code.marker_local = None;
             if is_control_flow(value) {
@@ -8362,7 +8372,12 @@ fn set_local<'a>(
             return Ok(());
         }
     }
-    let pushed = expression(code, facades, value)?;
+    // An inline call stored in a local is an expression of a statement, which kotlinc marks with its
+    // line again after the expansion's return (`library::expand`).
+    code.stored_expansion = matches!(value, Expr::Call { function, .. } if function.flags.inline);
+    let pushed = expression(code, facades, value);
+    code.stored_expansion = false;
+    let pushed = pushed?;
     if pushed != descriptor {
         return Err(format!(
             "an assignment of {pushed} to {descriptor} is not lowered yet"

@@ -1615,6 +1615,7 @@ pub fn expand<'a>(
     // marked its line already, before its arguments, so the return of this one has no line.
     let in_place_argument = std::mem::take(&mut code.in_place_argument);
     let no_return_line = std::mem::take(&mut code.no_return_line);
+    let stored_expansion = std::mem::take(&mut code.stored_expansion);
     // Whether the expansion is the value of a condition that is jumped on.
     let in_condition = std::mem::take(&mut code.in_condition);
     let part = function
@@ -2329,6 +2330,7 @@ pub fn expand<'a>(
         HashSet::new()
     };
     let mut lambda_since_line = false;
+    let mut line_after_lambda_written = false;
     let mut pending: Option<Rc<Lambda<'a>>> = None;
     // A body that returns its receiver (`else this` of `ifEmpty`) has the erasure of the receiver's type
     // parameter as one of its values, which the call's own type replaces with a cast.
@@ -2623,6 +2625,7 @@ pub fn expand<'a>(
             {
                 code.line_again(call_line);
                 lambda_since_line = false;
+                line_after_lambda_written = true;
             }
             if std::mem::take(&mut code.unit_nop_pending) {
                 pending_nop = true;
@@ -2715,6 +2718,7 @@ pub fn expand<'a>(
                         && !(*opcode == op::RETURN
                             && library.inline_only
                             && lambda_slots.is_empty())
+                        && !(line_after_lambda_written && !stored_expansion)
                     {
                         // After spilled values, the line follows their reload.
                         if in_place_argument || no_return_line {
