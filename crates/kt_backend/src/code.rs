@@ -265,6 +265,10 @@ pub struct Code<'a> {
     pub(crate) no_return_line: bool,
     /// Whether the inline call being lowered is the value of a local's assignment (`set_local`).
     pub(crate) stored_expansion: bool,
+    /// Set by `library::expand` for the value of one of its parameters, which `expression` takes.
+    pub(crate) direct_inline_value: bool,
+    /// How many calls' receivers and arguments enclose the expression being lowered.
+    pub(crate) call_nesting: u32,
     /// The index of the optional `nop` that ends the last `@InlineOnly` expansion with a lambda.
     pub(crate) expansion_end_nop: Option<usize>,
     /// The end label of an elvis whose left value is the elvis being lowered.
@@ -1582,11 +1586,21 @@ pub fn expression<'a>(
 ) -> Result<String, String> {
     // The array of a `vararg` is a temporary that is dead once the call has it, so kotlinc's next
     // local reuses its slot (`println(f(setOf(1, 2)))` stores the result in the array's slot).
+    // A call through its `$default` (an omitted argument, `split("/")`) keeps the array's slot when it is
+    // nested in another call's receiver or argument (`split("/").last().let { }`: the `let`'s `it`
+    // takes the slot after it, `ServerFilters.ContentDispositionAttachment.filename`); as the value of
+    // an inline call's parameter itself (`s.split(",").map { }`) it frees it.
+    let direct_inline_value = std::mem::take(&mut code.direct_inline_value);
     if let Expr::Call { function, args, .. } = expr
         && !function.flags.inline
         && args
             .iter()
             .any(|argument| matches!(argument, Argument::Vararg(..)))
+        && (direct_inline_value
+            || code.call_nesting == 0
+            || !args
+                .iter()
+                .any(|argument| matches!(argument, Argument::Default)))
     {
         let saved = code.save_slots();
         let pushed = expression_value(code, facades, expr)?;
@@ -5889,7 +5903,10 @@ fn call_static_extension<'a>(
     if call_line != 0 && receiver.line() != 0 && receiver.line() != call_line {
         code.line(receiver.line());
     }
-    let pushed = expression(code, facades, receiver)?;
+    code.call_nesting += 1;
+    let pushed = expression(code, facades, receiver);
+    code.call_nesting -= 1;
+    let pushed = pushed?;
     if let Some(text) = platform_text(receiver)
         && (pushed.starts_with('L') || pushed.starts_with('['))
         && !is_nullable(receiver_type)

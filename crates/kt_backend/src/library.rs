@@ -1967,6 +1967,7 @@ pub fn expand<'a>(
             && matches!(value, Expr::Call { function, .. }
                 if function.flags.inline && is_inline_only(facades, function));
         code.no_return_line = inline_only_receiver;
+        code.direct_inline_value = true;
         let pushed = expression(code, facades, value);
         code.no_return_line = false;
         code.defer_call_line = false;
@@ -2072,6 +2073,7 @@ pub fn expand<'a>(
                 Some(pushed) if index == 0 => pushed,
                 _ => {
                     code.in_place_argument = in_place;
+                    code.direct_inline_value = true;
                     let pushed = expression(code, facades, value);
                     code.in_place_argument = false;
                     let pushed = pushed?;
