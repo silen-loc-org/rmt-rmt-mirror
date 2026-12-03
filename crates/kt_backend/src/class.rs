@@ -621,7 +621,18 @@ pub fn class<'a>(
                 code: None,
             }
         } else if delegate_of(checked, &property.name).is_some() {
-            delegated_getter(&name, line, property, getter, descriptor)?
+            // The platform check of a `lazy` whose initializer's value is a Java call's result.
+            let platform = delegate_of(checked, &property.name)
+                .and_then(lazy_platform_text)
+                .filter(|_| !code::is_nullable(&property.ty));
+            delegated_getter(
+                &name,
+                line,
+                property,
+                getter,
+                descriptor,
+                platform.as_deref(),
+            )?
         } else {
             getter_method(&name, line, property, getter, descriptor, body, facades)?
         };
@@ -1820,7 +1831,12 @@ fn getter_method<'a>(
 /// The value of a delegate on the stack, which a getter returns: the delegate is kept in a temporary
 /// while its `getValue` is called, the result is cast to the property's type, and the return is on
 /// the line of the property.
-pub(crate) fn delegate_value(code: &mut Code<'_>, line: u32, descriptor: &str) {
+pub(crate) fn delegate_value(
+    code: &mut Code<'_>,
+    line: u32,
+    descriptor: &str,
+    platform: Option<&str>,
+) {
     let slot = code.temporary(LAZY);
     code.store(LAZY, slot);
     code.load(LAZY, slot);
@@ -1831,6 +1847,22 @@ pub(crate) fn delegate_value(code: &mut Code<'_>, line: u32, descriptor: &str) {
         format!("(){OBJECT_DESCRIPTOR}"),
         true,
     ));
+    // A `lazy` whose initializer is a platform value (a Java call's result) is checked where its
+    // getter returns it, under the text of `getValue(...)`, as kotlinc checks it.
+    let checked = platform.filter(|_| descriptor.starts_with('L'));
+    if let Some(text) = checked {
+        // The line of the getter is on the check, which kotlinc's line table starts there.
+        code.line_again(line);
+        code.op(op::DUP);
+        code.insn(Insn::Ldc(Constant::String(text.to_owned())));
+        code.insn(Insn::Method(
+            op::INVOKESTATIC,
+            "kotlin/jvm/internal/Intrinsics".to_owned(),
+            "checkNotNullExpressionValue".to_owned(),
+            "(Ljava/lang/Object;Ljava/lang/String;)V".to_owned(),
+            false,
+        ));
+    }
     if let Some(internal) = descriptor
         .strip_prefix('L')
         .and_then(|rest| rest.strip_suffix(';'))
@@ -1841,7 +1873,9 @@ pub(crate) fn delegate_value(code: &mut Code<'_>, line: u32, descriptor: &str) {
         // A primitive value is unboxed from its wrapper, which the delegate returns.
         crate::lambda::unbox_result(code, descriptor).expect("a primitive descriptor is unboxed");
     }
-    code.line_again(line);
+    if checked.is_none() {
+        code.line_again(line);
+    }
     code.return_value(descriptor);
 }
 
@@ -1870,7 +1904,7 @@ fn companion_delegated_getter(
         format!("(){LAZY}"),
         false,
     ));
-    delegate_value(&mut code, line, descriptor);
+    delegate_value(&mut code, line, descriptor, None);
     let end = code.new_label();
     code.mark(end);
     MethodNode {
@@ -1906,6 +1940,7 @@ fn delegated_getter<'a>(
     property: &kt_front::symbols::PropertySymbol<'a>,
     getter: &str,
     descriptor: &str,
+    platform: Option<&str>,
 ) -> Result<MethodNode, String> {
     let mut code = Code::default();
     let start = code.new_label();
@@ -1919,7 +1954,7 @@ fn delegated_getter<'a>(
         format!("{}$delegate", property.name),
         LAZY.to_owned(),
     ));
-    delegate_value(&mut code, line, descriptor);
+    delegate_value(&mut code, line, descriptor, platform);
     let end = code.new_label();
     code.mark(end);
     Ok(MethodNode {
@@ -1976,6 +2011,21 @@ fn property_line(
         .map(|parameter| parameter.line)
         .or_else(|| property.declaration.map(|declaration| declaration.line))
         .unwrap_or(checked.line)
+}
+
+/// The text of the platform check of a `lazy` delegate whose initializer is a flexible (Java) value.
+fn lazy_platform_text(delegate: &Expr<'_>) -> Option<String> {
+    let Expr::Call { args, .. } = delegate else {
+        return None;
+    };
+    args.iter().find_map(|argument| match argument {
+        kt_front::fir::Argument::Value(Expr::Lambda(lambda))
+            if matches!(lambda.body.ty(), Type::Flexible(..)) =>
+        {
+            Some("getValue(...)".to_owned())
+        }
+        _ => None,
+    })
 }
 
 fn delegate_of<'c, 'a>(checked: &'c CheckedClass<'a>, name: &str) -> Option<&'c Expr<'a>> {

@@ -472,7 +472,7 @@ fn delegated_property_getter<'a>(
         format!("{}$delegate", property.symbol.name),
         LAZY.to_owned(),
     ));
-    crate::class::delegate_value(&mut code, property.line, descriptor);
+    crate::class::delegate_value(&mut code, property.line, descriptor, None);
     let end = code.new_label();
     code.mark(end);
     // The generic signature of the value (and of the receiver), as a getter has it.

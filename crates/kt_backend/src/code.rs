@@ -3887,7 +3887,7 @@ fn package_property<'a>(
             "Lkotlin/Lazy;".to_owned(),
         ));
         let line = symbol.declaration.map_or(0, |declaration| declaration.line);
-        crate::class::delegate_value(code, line, &descriptor);
+        crate::class::delegate_value(code, line, &descriptor, None);
     } else if file == code.file
         && !delegated
         && !computed
