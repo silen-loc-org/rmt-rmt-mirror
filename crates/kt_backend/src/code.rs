@@ -5097,6 +5097,15 @@ pub(crate) fn vararg_array<'a>(
             code.line(elem_line);
         }
         let pushed = expression(code, facades, value)?;
+        // The store of an element marks no line, so the line an inline call's expansion repeats at its
+        // end is not written (`listOfNotNull(.., x.takeIf { })`).
+        if matches!(value, Expr::Call { function, .. } if function.flags.inline)
+            && !code.has_insn_since_last_line()
+            && let [.., (_, before), (_, last)] = code.lines.as_slice()
+            && before == last
+        {
+            code.lines.pop();
+        }
         // A primitive stored in an array of references is boxed first.
         if element_descriptor.starts_with('L') && !pushed.starts_with('L') {
             crate::lambda::box_value(code, &pushed);

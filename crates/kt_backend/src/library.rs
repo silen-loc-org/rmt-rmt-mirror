@@ -3651,24 +3651,26 @@ fn inline_lambda_body<'a>(
         marker_slot = code.temporary("I");
         code.note_marker(marker_slot);
     }
-    // The slots are numbered from the bottom of the stack up, so the top value takes the highest.
+    // The slot of each value under the lambda, from the bottom of the stack up: a top-level lambda's
+    // and a marker-first one's are numbered from the bottom up, and in an inlined lambda the top
+    // value takes the first free slot.
     let mut slots: Vec<u16> = vec![0; below.len()];
     let mut offset = code.spill_depth;
     if top_level {
-        for (index, kind) in below.iter().enumerate().rev() {
+        for (index, kind) in below.iter().enumerate() {
             slots[index] = offset;
             offset += if kind.wide() { 2 } else { 1 };
         }
     } else if marker_first {
-        for (index, kind) in below.iter().enumerate().rev() {
-            slots[index] = code.temporary(kind.descriptor());
-        }
-    } else {
-        // In an inlined lambda the top value takes the first free slot.
         for (index, kind) in below.iter().enumerate() {
             slots[index] = code.temporary(kind.descriptor());
         }
+    } else {
+        for (index, kind) in below.iter().enumerate().rev() {
+            slots[index] = code.temporary(kind.descriptor());
+        }
     }
+    // The values from the bottom of the stack up; they are stored top first, and reloaded bottom first.
     let spills: Vec<(u16, Kind)> = slots.into_iter().zip(below.iter().copied()).collect();
     if !marker_first {
         marker_slot = code.temporary("I");
@@ -3701,7 +3703,7 @@ fn inline_lambda_body<'a>(
     {
         code.line_forced(virt);
     }
-    for (slot, kind) in &spills {
+    for (slot, kind) in spills.iter().rev() {
         if top_level {
             let index = code.insn_count();
             code.store(kind.descriptor(), 0);
@@ -3940,7 +3942,7 @@ fn inline_lambda_body<'a>(
     };
     // With one spilled value the result is on top, and the value goes back under it with a `swap`. With
     // more, the result is kept in a temporary while the values are reloaded, as kotlinc does.
-    for (slot, kind) in spills.iter().rev() {
+    for (slot, kind) in &spills {
         if top_level {
             let index = code.insn_count();
             code.load(kind.descriptor(), 0);
