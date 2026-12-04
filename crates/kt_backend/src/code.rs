@@ -1210,7 +1210,7 @@ impl<'a> Code<'a> {
     /// (after labels that no jump goes to, and `nop`s) loads the stored slot, and nothing reads the
     /// slot again before it is written, both go and the value stays on the stack.
     // Kotlin: compiler/backend/src/org/jetbrains/kotlin/codegen/optimization/temporaryVals/TemporaryVariablesEliminationTransformer.kt:optimizeTemporaryVals
-    pub fn eliminate_temporary(&mut self, store: usize) -> bool {
+    pub fn eliminate_temporary(&mut self, store: usize, allow_swap: bool) -> bool {
         let Some(Insn::Var(store_opcode, slot)) = self.insns.get(store).cloned() else {
             return false;
         };
@@ -1246,7 +1246,8 @@ impl<'a> Code<'a> {
         }
         // `astore t; aload x; aload t` is `aload x; swap`.
         let mut swap_after: Option<usize> = None;
-        if store_opcode == op::ASTORE
+        if allow_swap
+            && store_opcode == op::ASTORE
             && matches!(self.insns.get(load), Some(Insn::Var(op::ALOAD, x)) if *x != slot)
             && matches!(self.insns.get(load + 1), Some(Insn::Var(op::ALOAD, s)) if *s == slot)
         {

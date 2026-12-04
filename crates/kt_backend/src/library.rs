@@ -2095,7 +2095,11 @@ pub fn expand<'a>(
     // An `@InlineOnly` body whose receiver is an inline call starts one slot after the first free
     // one (derived from kotlinc output: `xs.map { .. }.let { y -> .. }` stores `y` in slot 2 after
     // `xs` in slot 0).
-    if receiver_is_inline_call && library.inline_only && receiver.is_some() {
+    if receiver_is_inline_call
+        && library.inline_only
+        && receiver.is_some()
+        && !lambda_slots.is_empty()
+    {
         code.reserve(1);
     }
     let base = code.reserve(block);
@@ -2132,6 +2136,7 @@ pub fn expand<'a>(
     // The store of the last argument that was stored, which kotlinc's temporary-value elimination
     // drops with the body's first load of it (`@InlineOnly`, whose arguments have no table entry).
     let mut last_parameter_store: Option<usize> = None;
+    let mut last_store_is_receiver = false;
     for (index, parameter) in passed.iter().enumerate() {
         if index == 0 && const_receiver.is_some() {
             continue;
@@ -2156,6 +2161,16 @@ pub fn expand<'a>(
             let pushed = match pushed_receiver.take() {
                 Some(pushed) if index == 0 => pushed,
                 _ => {
+                    // A stored argument starts with its own line mark (`plusElement(toHeaderValue())`:
+                    // the implicit `this` load marks it).
+                    if !in_place
+                        && !code.in_reference
+                        && index > 0
+                        && matches!(value, Expr::Call { dispatch: Some(receiver), .. } if matches!(**receiver, Expr::This { .. }))
+                        && value.line() != 0
+                    {
+                        code.line(value.line());
+                    }
                     code.in_place_argument = in_place;
                     code.direct_inline_value = true;
                     code.inline_only_argument =
@@ -2265,10 +2280,15 @@ pub fn expand<'a>(
             }
             // An `@InlineOnly` body's receiver store is the store of its lambda's parameter, which
             // is on the call's line.
-            if index == 0 && receiver_is_inline_call && library.inline_only {
+            if index == 0
+                && receiver_is_inline_call
+                && library.inline_only
+                && !lambda_slots.is_empty()
+            {
                 code.line(call_line);
             }
             last_parameter_store = Some(code.insn_count());
+            last_store_is_receiver = index == 0;
             code.store(&stored, new_slot(slot_of[index]));
             parameters_end = parameters_end.max(
                 new_slot(slot_of[index])
@@ -3287,12 +3307,13 @@ pub fn expand<'a>(
     // kotlinc keeps the temporary of an inline call's receiver that is an inline call (x.also(a).also(b)):
     // the receiver is stored, and the block is loaded before its reload, with no `swap`.
     let receiver_inline_call = matches!(passed.first(), Some(Passed::Value(Expr::Call { function, .. })) if function.flags.inline);
+    // A receiver that is an inline call's value keeps its temporary unless its load follows at once
+    // (`x.also(a).also(b)` keeps it under the lambda's load).
     if library.inline_only
         && !code.in_reference
-        && !receiver_inline_call
         && let Some(store) = last_parameter_store
     {
-        code.eliminate_temporary(store);
+        code.eliminate_temporary(store, !(receiver_inline_call && last_store_is_receiver));
     }
     if !keep_all_slots {
         code.free_temporaries(if keep_parameter_slots {
