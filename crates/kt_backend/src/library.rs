@@ -2480,7 +2480,7 @@ pub fn expand<'a>(
             .locals
             .iter()
             .filter(|local| local.name.starts_with("$i$"))
-            .map(|local| local.index as i32)
+            .map(|local| local.index)
             .collect();
         let mut out = Vec::with_capacity(rewritten.len());
         let mut index = 0;
