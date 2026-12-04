@@ -1052,6 +1052,7 @@ impl<'a> Code<'a> {
                 ))
             })),
             is_lambda: true,
+            types: self.types.clone(),
             names: self.names.clone(),
             this_class: self.this_class.clone(),
             outer_field: self.outer_field.clone(),
@@ -9323,6 +9324,32 @@ fn statement_after<'a>(
                 }
             };
             code.marker_local = None;
+            // A reordered argument's temporary of a non-null type checks a platform value (`named =
+            // Duration.between(..)`), as kotlinc's temporary holds it with its not-null cast.
+            if code
+                .names
+                .get(id)
+                .is_some_and(|name| name.starts_with("<tmp>"))
+                && matches!(
+                    code.types.get(id),
+                    Some(Type::Class {
+                        nullable: false,
+                        ..
+                    })
+                )
+                && (pushed.starts_with('L') || pushed.starts_with('['))
+                && let Some(text) = platform_text(value)
+            {
+                code.op(op::DUP);
+                code.insn(Insn::Ldc(Constant::String(text)));
+                code.insn(Insn::Method(
+                    op::INVOKESTATIC,
+                    "kotlin/jvm/internal/Intrinsics".to_owned(),
+                    "checkNotNullExpressionValue".to_owned(),
+                    "(Ljava/lang/Object;Ljava/lang/String;)V".to_owned(),
+                    false,
+                ));
+            }
             if is_java_to_string(value) && pushed.starts_with('L') {
                 code.op(op::DUP);
                 code.insn(Insn::Ldc(Constant::String("toString(...)".to_owned())));

@@ -2053,12 +2053,17 @@ pub fn lower_function<'a>(
         let marker_start = code.here();
         code.name_local(&format!("$i$f${}", symbol.name), "I", slot, marker_start);
     }
+    // An expression body whose call's arguments are reordered into temporaries is a `Block` ending
+    // with the call's value: it returns that value, where a block body ends with its `return`.
+    let value_block = return_descriptor != "V"
+        && matches!(&function.body.body, Some(Expr::Block { statements, .. })
+            if matches!(statements.last(), Some(Statement::Expr(value)) if !code::is_nothing(&value.ty())));
     match &function.body.body {
         Some(Expr::Block {
             statements,
             end_line,
             ..
-        }) => {
+        }) if !value_block => {
             for statement in statements {
                 code::statement(&mut code, facades, statement)?;
             }

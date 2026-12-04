@@ -2092,29 +2092,52 @@ impl<'s, 'a> Checker<'s, 'a> {
                 .iter()
                 .all(|mapped| matches!(mapped, Mapped::Single(_) | Mapped::Default))
         {
-            let mut freeze = |checker: &mut Self, value: Expr<'a>| -> Expr<'a> {
+            // A platform value given for a non-null parameter is frozen as its non-null type, which
+            // the store checks (fir2ir's temporary takes the argument with its implicit not-null cast).
+            let mut freeze = |checker: &mut Self, value: Expr<'a>, non_null: bool| -> Expr<'a> {
                 if checker.unchanging(&value) {
                     return value;
                 }
-                let ty = value.ty();
+                let ty = match value.ty() {
+                    flexible @ Type::Flexible(..) if non_null => flexible.with_nullable(false),
+                    other => other,
+                };
                 let id = checker.declare_local("<tmp>", ty.clone(), LocalKind::Temporary, line);
+                // The temporary's load is on the argument's line (fir2ir gives it the argument's offsets).
+                let value_line = match value.line() {
+                    0 => line,
+                    found => found,
+                };
                 frozen.push(Statement::Local {
                     id,
                     value: Some(value),
                     line: 0,
                 });
-                Expr::GetLocal { id, ty, line }
+                Expr::GetLocal {
+                    id,
+                    ty,
+                    line: value_line,
+                }
             };
             if let Some(receiver) = dispatch_receiver.take() {
-                dispatch_receiver = Some(freeze(self, receiver));
+                dispatch_receiver = Some(freeze(self, receiver, false));
             }
             if let Some(receiver) = extension_receiver.take() {
-                extension_receiver = Some(freeze(self, receiver));
+                extension_receiver = Some(freeze(self, receiver, false));
             }
             for &param in &source_params {
+                let non_null = params.get(param).is_some_and(|declared| {
+                    matches!(
+                        declared.ty,
+                        Type::Class {
+                            nullable: false,
+                            ..
+                        }
+                    )
+                });
                 if let Argument::Value(value) = &mut call_args[param] {
                     let taken = std::mem::replace(value, Checker::error_expr(line));
-                    *value = freeze(self, taken);
+                    *value = freeze(self, taken, non_null);
                 }
             }
         }
