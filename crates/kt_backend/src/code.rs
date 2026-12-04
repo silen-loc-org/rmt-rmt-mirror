@@ -3390,8 +3390,37 @@ fn template<'a>(
         "()V".to_owned(),
         false,
     ));
+    // 23 values or more (consecutive literals counting once) are appended to a temporary builder, 23
+    // at a time, each chain's result dropped.
+    // Kotlin: compiler/ir/backend.jvm/lower/src/org/jetbrains/kotlin/backend/jvm/lower/JvmStringConcatenationLowering.kt:lowerConcatenationPlain
+    const MAX_STRING_CONCAT_DEPTH: usize = 23;
+    let is_literal = |expr: &Expr<'_>| {
+        matches!(
+            expr,
+            Expr::Const {
+                value: kt_front::fir::Constant::String(_),
+                ..
+            }
+        )
+    };
+    let units = parts
+        .iter()
+        .enumerate()
+        .filter(|(index, part)| !(is_literal(part) && *index > 0 && is_literal(parts[index - 1])))
+        .count();
+    let temporary = (units >= MAX_STRING_CONCAT_DEPTH).then(|| {
+        let slot = code.temporary("Ljava/lang/StringBuilder;");
+        code.store("Ljava/lang/StringBuilder;", slot);
+        slot
+    });
+    let mut unit = 0usize;
     let mut index = 0;
     while index < parts.len() {
+        if let Some(slot) = temporary
+            && unit.is_multiple_of(MAX_STRING_CONCAT_DEPTH)
+        {
+            code.load("Ljava/lang/StringBuilder;", slot);
+        }
         let part_line = parts[index].line();
         let mut changed_line = false;
         let parameter = match parts[index] {
@@ -3459,6 +3488,15 @@ fn template<'a>(
             format!("({parameter})Ljava/lang/StringBuilder;"),
             false,
         ));
+        unit += 1;
+        if temporary.is_some()
+            && (unit.is_multiple_of(MAX_STRING_CONCAT_DEPTH) || index >= parts.len())
+        {
+            code.op(op::POP);
+        }
+    }
+    if let Some(slot) = temporary {
+        code.load("Ljava/lang/StringBuilder;", slot);
     }
     code.insn(Insn::Method(
         op::INVOKEVIRTUAL,

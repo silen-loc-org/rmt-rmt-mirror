@@ -23,6 +23,8 @@ const NOT_NULL: &str = "Lorg/jetbrains/annotations/NotNull;";
 const NULLABLE: &str = "Lorg/jetbrains/annotations/Nullable;";
 const STRING: &str = "Ljava/lang/String;";
 const STRING_BUILDER: &str = "java/lang/StringBuilder";
+/// The largest number of values kotlinc appends to one `StringBuilder` chain.
+const MAX_STRING_CONCAT_DEPTH: usize = 23;
 
 /// The class flag of a data class, which kotlinc records in the metadata.
 pub const CLASS_FLAG: i32 = DATA_CLASS;
@@ -413,25 +415,63 @@ fn to_string<'a>(
         "()V".to_owned(),
         false,
     ));
+    // The appended values: the label and value of each property, then `)`.
+    enum Unit<'p> {
+        Label(String),
+        Value(&'p str, &'p String),
+        Close,
+    }
+    let mut units: Vec<Unit<'_>> = Vec::new();
     for (index, (property, descriptor)) in properties.iter().zip(descriptors).enumerate() {
-        let label = if index == 0 {
+        units.push(Unit::Label(if index == 0 {
             format!("{simple}({}=", property.name)
         } else {
             format!(", {}=", property.name)
-        };
-        code.insn(Insn::Ldc(Constant::String(label)));
-        append(&mut code, STRING);
-        code.insn(Insn::Var(op::ALOAD, 0));
-        code.insn(Insn::Field(
-            op::GETFIELD,
-            class.to_owned(),
-            property.name.clone(),
-            descriptor.clone(),
-        ));
-        append(&mut code, descriptor);
+        }));
+        units.push(Unit::Value(&property.name, descriptor));
     }
-    code.push_int(i32::from(b')'));
-    append(&mut code, "C");
+    units.push(Unit::Close);
+    // 23 values or more are appended to a temporary builder, 23 at a time, as kotlinc splits them.
+    // Kotlin: compiler/ir/backend.jvm/lower/src/org/jetbrains/kotlin/backend/jvm/lower/JvmStringConcatenationLowering.kt:lowerConcatenationPlain
+    let windowed = units.len() >= MAX_STRING_CONCAT_DEPTH;
+    if windowed {
+        code.insn(Insn::Var(op::ASTORE, 1));
+    }
+    let count = units.len();
+    for (index, unit) in units.into_iter().enumerate() {
+        if windowed && index.is_multiple_of(MAX_STRING_CONCAT_DEPTH) {
+            code.insn(Insn::Var(op::ALOAD, 1));
+        }
+        match unit {
+            Unit::Label(label) => {
+                code.insn(Insn::Ldc(Constant::String(label)));
+                append(&mut code, STRING);
+            }
+            Unit::Value(name, descriptor) => {
+                code.insn(Insn::Var(op::ALOAD, 0));
+                code.insn(Insn::Field(
+                    op::GETFIELD,
+                    class.to_owned(),
+                    name.to_owned(),
+                    descriptor.clone(),
+                ));
+                append(&mut code, descriptor);
+            }
+            Unit::Close => {
+                code.push_int(i32::from(b')'));
+                append(&mut code, "C");
+            }
+        }
+        if windowed
+            && (index % MAX_STRING_CONCAT_DEPTH == MAX_STRING_CONCAT_DEPTH - 1
+                || index + 1 == count)
+        {
+            code.op(op::POP);
+        }
+    }
+    if windowed {
+        code.insn(Insn::Var(op::ALOAD, 1));
+    }
     code.insn(Insn::Method(
         op::INVOKEVIRTUAL,
         STRING_BUILDER.to_owned(),
