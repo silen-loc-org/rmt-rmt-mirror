@@ -263,6 +263,9 @@ pub struct Code<'a> {
     /// inline function's), where the lambda keeps its own line.
     // Kotlin: compiler/ir/backend.jvm/lower/src/org/jetbrains/kotlin/backend/jvm/lower/PatchLambdaOffsetsLowering.kt:visitCall
     pub(crate) lambda_anchor: Option<u32>,
+    /// Set by an expansion whose value is read from a local of the body (`fold`'s accumulator), which
+    /// its use casts to the call's type.
+    pub(crate) expansion_erased_value: bool,
     /// Whether the expression being lowered is an argument of an inline call that kotlinc
     /// evaluates in place (`library::expand`).
     pub(crate) in_place_argument: bool,
@@ -1830,7 +1833,7 @@ fn expression_value<'a>(
                     Argument::Value(Expr::Lambda(_) | Expr::CallableReference { .. })
                 )
             });
-            if has_lambda {
+            if has_lambda && !std::mem::take(&mut code.expansion_erased_value) {
                 return Ok(wanted);
             }
             // An array is cast by its descriptor, a class by its name.

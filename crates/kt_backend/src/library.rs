@@ -2070,6 +2070,9 @@ pub fn expand<'a>(
     // aaload; astore e` of `fold` over a `vararg`): the element's class, which a lambda parameter
     // given that local needs no cast to. Only casts read it; the receiver is not read in place.
     let mut element_of: HashMap<u32, String> = HashMap::new();
+    // The library locals that ever hold an erased value (an `Object` call result given for a type
+    // parameter, or a copy of such a local): a value returned from one of them is cast by its use.
+    let mut erased_slots: HashSet<u32> = HashSet::new();
     // A receiver that is already on the stack (of a safe call), and that the body reads first and
     // only once, stays there: its load in the body is left out, as kotlinc does.
     let mut skip_loads: HashSet<u32> = HashSet::new();
@@ -2137,6 +2140,9 @@ pub fn expand<'a>(
                 let pushed = match value {
                     Expr::Call { function, .. }
                         if pushed == OBJECT
+                            // A body with a local of its own for the parameter stores the erased
+                            // value as it is; its uses cast it (`fold(next(request)) { }`).
+                            && library.inline_only
                             && matches!(function.return_type, Type::Param { .. })
                             && matches!(value.ty(), Type::Class { .. })
                             && code::descriptor(&value.ty())
@@ -2149,9 +2155,22 @@ pub fn expand<'a>(
                         ));
                         wanted
                     }
+                    // A function value's `invoke` casts its own result, which a body with a local of
+                    // its own stores erased all the same.
+                    _ if !library.inline_only
+                        && pushed.starts_with('L')
+                        && pushed != OBJECT
+                        && code::is_function_invoke(value)
+                        && code.drop_checkcast() =>
+                    {
+                        OBJECT.to_owned()
+                    }
                     _ => pushed,
                 };
                 source_of.insert(slot_of[index], pushed.clone());
+                if pushed == OBJECT {
+                    erased_slots.insert(slot_of[index]);
+                }
                 // A primitive value given for an erased type parameter (`fold(0)`) is boxed into the
                 // library's `Object` local, which the body loads as a reference.
                 if !pushed.starts_with('L') && !pushed.starts_with('[') && erasure == OBJECT {
@@ -2325,9 +2344,41 @@ pub fn expand<'a>(
     {
         code.op(op::NOP);
     }
+    // kotlinc maps the body's lines as it copies them, so the lines after a lambda's `invoke` come after
+    // the lines that the lambda's body maps (`fold { x?.let { } }`: `15555,2:472`, `1:474`,
+    // `15557:475`). The lines up to the first lambda are mapped now, the others after each lambda.
+    // Kotlin: compiler/backend/src/org/jetbrains/kotlin/codegen/inline/SMAP.kt:mapNewLineNumber
+    let lambda_invokes: Vec<usize> = library
+        .code
+        .insns
+        .iter()
+        .enumerate()
+        .filter(|(_, insn)| {
+            matches!(insn, Insn::Method(op::INVOKEINTERFACE, owner, name, _, _)
+                if name == "invoke" && owner.starts_with("kotlin/jvm/functions/Function"))
+        })
+        .map(|(index, _)| index)
+        .collect();
+    let mapped_lines = !(code.in_reference || library.inline_only);
+    // The first label after each lambda's `invoke`, where the next part of the body is mapped.
+    let phase_labels: Vec<Option<usize>> = lambda_invokes
+        .iter()
+        .map(|at| {
+            library.code.insns[*at..]
+                .iter()
+                .find_map(|insn| match insn {
+                    Insn::Label(label) => Some(*label),
+                    _ => None,
+                })
+        })
+        .collect();
+    let source_call = code
+        .frames
+        .first()
+        .map_or(call_line, |frame| frame.call_line);
     let LineMap {
         lines_by_label: lines,
-        virt_of_line,
+        mut virt_of_line,
     } = if code.in_reference || library.inline_only {
         // The body of a reference, or of an `@InlineOnly` function, has no lines of its own, and no
         // source of the library is recorded.
@@ -2338,11 +2389,14 @@ pub fn expand<'a>(
     } else {
         // The lines of an expansion inside an inline function's expansion are mapped at the outermost call, as the
         // source map of kotlinc has them (`6#1:12,2`).
-        let source_call = code
-            .frames
-            .first()
-            .map_or(call_line, |frame| frame.call_line);
-        line_runs(facades, code.file, source_call, &library)?
+        line_runs(
+            facades,
+            code.file,
+            source_call,
+            &library,
+            lambda_invokes.first().copied(),
+            &HashMap::new(),
+        )?
     };
     let labels: Vec<usize> = (0..library.code.label_count)
         .map(|_| code.new_label())
@@ -2492,6 +2546,21 @@ pub fn expand<'a>(
             continue;
         }
         let insn = &insns[index];
+        // Past a lambda's `invoke`, the body's lines up to the next lambda are mapped.
+        if mapped_lines
+            && let Insn::Label(label) = insn
+            && let Some(phase) = phase_labels.iter().position(|first| *first == Some(*label))
+        {
+            let more = line_runs(
+                facades,
+                code.file,
+                source_call,
+                &library,
+                lambda_invokes.get(phase + 1).copied(),
+                &virt_of_line,
+            )?;
+            virt_of_line.extend(more.virt_of_line);
+        }
         if !matches!(insn, Insn::Label(_) | Insn::Var(op::ASTORE, _)) {
             primitive_result = None;
         }
@@ -2687,7 +2756,7 @@ pub fn expand<'a>(
                 code.set_next_slot(start);
             }
             code.lambda_discarded = call_discarded;
-            let consumed = inline_lambda(
+            let consumed_lambda = inline_lambda(
                 code,
                 facades,
                 &lambda,
@@ -2725,6 +2794,7 @@ pub fn expand<'a>(
                     inline_only: library.inline_only,
                 },
             )?;
+            let consumed = consumed_lambda;
             // A discarded `Unit` lambda returned by its `invoke` leaves no value, and the expansion does not
             // either (`let { m[k] = v }` as a statement).
             if std::mem::take(&mut code.lambda_discarded) && is_unit_result(&lambda) && consumed > 0
@@ -2791,6 +2861,14 @@ pub fn expand<'a>(
         match insn {
             Insn::Op(opcode) if (op::IRETURN..=op::RETURN).contains(opcode) => {
                 if index == last_real {
+                    // A value read from a local of the body (`fold`'s accumulator) is erased: the
+                    // call's use casts it, as kotlinc's cast elimination keeps that cast.
+                    code.expansion_erased_value = *opcode == op::ARETURN
+                        && !library.inline_only
+                        && matches!(
+                            insns[..index].iter().rev().find(|insn| !matches!(insn, Insn::Label(_))),
+                            Some(Insn::Var(op::ALOAD, slot)) if erased_slots.contains(&(*slot as u32))
+                        );
                     // A value returned after a call that yields a value ends with a `nop`; a `Unit`
                     // lambda's expansion does not.
                     // An `@InlineOnly` body with a jump ends with the `nop` of `inline_value` instead.
@@ -2901,6 +2979,12 @@ pub fn expand<'a>(
                         None => {
                             element_of.remove(&(*slot as u32));
                         }
+                    }
+                    if let Some(Insn::Var(op::ALOAD, from)) =
+                        index.checked_sub(1).and_then(|i| insns.get(i))
+                        && erased_slots.contains(&(*from as u32))
+                    {
+                        erased_slots.insert(*slot as u32);
                     }
                     let copied = match index.checked_sub(1).and_then(|i| insns.get(i)) {
                         Some(Insn::Var(op::ALOAD, from)) => source_of.get(&(*from as u32)).cloned(),
@@ -3547,17 +3631,40 @@ fn line_runs(
     file: usize,
     call_line: u32,
     library: &LibraryMethod,
+    upto: Option<usize>,
+    done: &HashMap<u32, u32>,
 ) -> Result<LineMap, String> {
     if library.smap.is_absent() {
+        if !done.is_empty() {
+            return Ok(LineMap {
+                lines_by_label: HashMap::new(),
+                virt_of_line: HashMap::new(),
+            });
+        }
         return fake_lines(facades, file, call_line, library);
     }
+    let position: HashMap<usize, usize> = library
+        .code
+        .insns
+        .iter()
+        .enumerate()
+        .filter_map(|(index, insn)| match insn {
+            Insn::Label(label) => Some((*label, index)),
+            _ => None,
+        })
+        .collect();
     let mut lines_by_label = HashMap::new();
     let mut virt_of_line: HashMap<u32, u32> = HashMap::new();
     let mut runs: Vec<LineRun> = Vec::new();
     let mut next = facades.next_line(file);
     for (label, output) in &library.code.lines {
         lines_by_label.insert(*label, *output);
-        if virt_of_line.contains_key(output) {
+        if virt_of_line.contains_key(output) || done.contains_key(output) {
+            continue;
+        }
+        if let (Some(upto), Some(at)) = (upto, position.get(label))
+            && *at >= upto
+        {
             continue;
         }
         let (file_id, input) = library
@@ -3596,6 +3703,21 @@ fn line_runs(
                     let count = input - last.first + 1;
                     next += count - last.count;
                     last.count = count;
+                    last.virt + (input - last.first)
+                }
+                // A later part of the body extends the range its earlier part committed, while
+                // nothing was mapped after it.
+                None if !done.is_empty()
+                    && let Some(last) = facades.ranges(file).last().copied()
+                    && last.file == source
+                    && last.call_line == call_line
+                    && input >= last.first
+                    && input - last.first < last.count + 10
+                    && last.virt + last.count == next =>
+                {
+                    let count = input - last.first + 1;
+                    facades.extend_last_range(file, count);
+                    next = last.virt + count;
                     last.virt + (input - last.first)
                 }
                 _ => {

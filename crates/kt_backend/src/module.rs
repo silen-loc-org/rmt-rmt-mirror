@@ -1283,6 +1283,18 @@ impl<'a> Module<'a> {
 
     /// Records the line runs of one library expansion in `file`, and moves the next virtual line past
     /// them.
+    /// Extends the file's last range to `count` lines.
+    pub fn extend_last_range(&self, file: usize, count: u32) {
+        let mut files = self.files.borrow_mut();
+        let lines = &mut files[file];
+        if let Some(last) = lines.ranges.last_mut()
+            && count > last.count
+        {
+            last.count = count;
+            lines.next.set(lines.next.get().max(last.virt + count));
+        }
+    }
+
     pub fn commit_runs(&self, file: usize, call_line: u32, runs: &[LineRun]) {
         let mut files = self.files.borrow_mut();
         let lines = &mut files[file];
