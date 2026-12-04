@@ -724,7 +724,9 @@ pub fn class<'a>(
     }
     for function in &checked.functions {
         let overrides_invoke = function_arity.is_some_and(|arity| {
-            function.symbol.name == "invoke" && function.symbol.params.len() == arity
+            function.symbol.name == "invoke"
+                && function.symbol.params.len() == arity
+                && invoke_overrides_function_type(symbol, function, facades)
         });
         let fields = Fields {
             boxed_return: overrides_invoke,
@@ -2330,7 +2332,9 @@ fn interface_class<'a>(
             .declaration
             .map_or(0, |declaration| declaration.line);
         let overrides_invoke = function_arity.is_some_and(|arity| {
-            function.symbol.name == "invoke" && function.symbol.params.len() == arity
+            function.symbol.name == "invoke"
+                && function.symbol.params.len() == arity
+                && invoke_overrides_function_type(symbol, function, facades)
         });
         let function_fields = Fields {
             boxed_return: overrides_invoke,
@@ -5462,7 +5466,9 @@ fn anonymous_class<'a>(
     let mut invoke_bridge = None;
     for function in &checked.functions {
         let overrides_invoke = function_arity.is_some_and(|arity| {
-            function.symbol.name == "invoke" && function.symbol.params.len() == arity
+            function.symbol.name == "invoke"
+                && function.symbol.params.len() == arity
+                && invoke_overrides_function_type(symbol, function, facades)
         });
         let function_fields = Fields {
             boxed_return: overrides_invoke,
@@ -6384,6 +6390,32 @@ fn descriptor_parameters(descriptor: &str) -> Vec<String> {
         parameters.push(inner[start..index].to_owned());
     }
     parameters
+}
+
+/// Whether a class's `invoke` overrides the `invoke` of the function type it implements. A direct function
+/// type supertype gives its argument types, which the member's parameters must be; through a class, the
+/// argument types are not known here, so it is taken to override.
+// Kotlin: compiler/backend/src/org/jetbrains/kotlin/codegen/FunctionCodegen.kt:generateBridges
+fn invoke_overrides_function_type(
+    symbol: &kt_front::symbols::ClassSymbol<'_>,
+    function: &kt_front::check::CheckedFunction<'_>,
+    _facades: &Module<'_>,
+) -> bool {
+    let direct = symbol.supertypes.iter().find_map(|ty| match ty {
+        Type::Class { args, .. } if crate::lambda::is_function_type(ty) => Some(args.clone()),
+        _ => None,
+    });
+    let params = &function.symbol.params;
+    match direct {
+        Some(args) => params.iter().zip(args.iter()).all(|(param, arg)| {
+            let arg_ty = match arg {
+                kt_front::types::TypeArg::Type(_, ty) => ty.clone(),
+                _ => return true,
+            };
+            code::parameter_descriptor(param).ok() == code::descriptor(&arg_ty).ok()
+        }),
+        None => true,
+    }
 }
 
 /// The bridge of a generic member that a class overrides with a specific one: it takes the erased
