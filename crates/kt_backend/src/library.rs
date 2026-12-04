@@ -3406,6 +3406,28 @@ fn lambda_inline_value_end(lambda: &Lambda<'_>) -> Option<u32> {
     }
 }
 
+/// The last line of a lambda's value that is a call of a function that is not inline (or a
+/// constructor call) spanning lines (`let { xs.joinToString(\n ..) }`).
+fn lambda_call_value_end(lambda: &Lambda<'_>) -> Option<u32> {
+    let last = match &*lambda.body {
+        Expr::Block { statements, .. } => match statements.last() {
+            Some(Statement::Expr(expr)) => expr,
+            _ => return None,
+        },
+        other => other,
+    };
+    match last {
+        Expr::Call {
+            function,
+            line,
+            end_line,
+            ..
+        } if !function.flags.inline && *end_line != 0 && end_line != line => Some(*end_line),
+        Expr::New { line, end_line, .. } if *end_line != 0 && end_line != line => Some(*end_line),
+        _ => None,
+    }
+}
+
 /// The first executable source line of a lambda's body (for deciding whether an `@InlineOnly`
 /// lambda starts on the same line as its call and therefore gets a fake SMAP line).
 fn lambda_first_line(lambda: &Lambda<'_>) -> u32 {
@@ -3631,8 +3653,10 @@ fn inline_lambda<'a>(
 ) -> Result<usize, String> {
     // The lambda's body is lowered by a codegen of its own, outside the caller's condition.
     let inside_condition = std::mem::take(&mut code.inside_condition);
+    let anchor = code.lambda_anchor.take();
     let consumed = inline_lambda_body(code, facades, lambda, callee, below, following, hints);
     code.inside_condition = inside_condition;
+    code.lambda_anchor = anchor;
     consumed
 }
 
@@ -4014,6 +4038,13 @@ fn inline_lambda_body<'a>(
                 code.line(end_line);
                 code.op(op::NOP);
             } else if let Some(end_line) = lambda_inline_value_end(lambda) {
+                raw_line(code, end_line);
+                code.optional_nop();
+            } else if let Some(end_line) = lambda_call_value_end(lambda)
+                && code.last_line() != Some(end_line)
+            {
+                // A value that is a call spanning lines returns on its last line, unless that line
+                // is marked last already (kotlinc's return mark is deduplicated).
                 raw_line(code, end_line);
                 code.optional_nop();
             }

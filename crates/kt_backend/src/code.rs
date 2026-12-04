@@ -258,6 +258,11 @@ pub struct Code<'a> {
     /// The number of line entries when the last inline expansion ended: kotlinc forgets its last
     /// line there, so the next mark of any line writes an entry.
     pub(crate) line_reset_at: Option<usize>,
+    /// The start line of the nearest call around the expression being lowered, which a lambda that
+    /// is an `invokedynamic` takes as its own line; `None` in a declaration's body (a lambda's, an
+    /// inline function's), where the lambda keeps its own line.
+    // Kotlin: compiler/ir/backend.jvm/lower/src/org/jetbrains/kotlin/backend/jvm/lower/PatchLambdaOffsetsLowering.kt:visitCall
+    pub(crate) lambda_anchor: Option<u32>,
     /// Whether the expression being lowered is an argument of an inline call that kotlinc
     /// evaluates in place (`library::expand`).
     pub(crate) in_place_argument: bool,
@@ -606,6 +611,11 @@ impl<'a> Code<'a> {
     }
 
     /// A line entry at the current place, even when the line is the last one's.
+    /// The line of the last line entry.
+    pub fn last_line(&self) -> Option<u32> {
+        self.lines.last().map(|&(_, line)| line)
+    }
+
     pub fn raw_line(&mut self, line: u32) {
         let label = self.here();
         self.lines.push((label, line));
@@ -1762,7 +1772,16 @@ fn expression_value<'a>(
     };
     code.call_discarded =
         std::mem::take(&mut code.statement_call) && matches!(expr, Expr::Call { .. });
-    let mut pushed = expression_inner(code, facades, expr).map_err(|error| {
+    let saved_anchor = code.lambda_anchor;
+    // The call's offset is its name's (`.joinToString(` of a chain), not its receiver's.
+    if let Expr::Call { line, .. } = expr
+        && *line != 0
+    {
+        code.lambda_anchor = Some(*line);
+    }
+    let pushed = expression_inner(code, facades, expr);
+    code.lambda_anchor = saved_anchor;
+    let mut pushed = pushed.map_err(|error| {
         if error.contains("(line ") {
             error
         } else {
@@ -4943,22 +4962,14 @@ pub fn arguments_with_lines<'a>(
     let mut mask = 0;
     let mut moved = false;
     for (index, argument) in args.iter().enumerate() {
-        // A lambda that is an `invokedynamic` has no line of its own in a call's arguments
-        // (`sampleStream(stream,\n { .. },`), and in a constructor's only where it does not take the
-        // position of the line before it (`fun plain() = take(\n { .. },` keeps the call's line), so
-        // the line entries are restored when that is all the argument is.
-        let mut lambda_lines: Option<(Vec<(usize, u32)>, usize)> = None;
         match argument {
             Argument::Value(value) => {
                 let arg_line = expr_start_line(value);
+                // A lambda marks its own line (`lambda::lambda`).
                 if arg_line != 0 {
-                    if matches!(value, Expr::Lambda(_))
-                        && arg_line != call_line
-                        && (track_call_line || !code.has_insn_since_last_line())
-                    {
-                        lambda_lines = Some((code.lines.clone(), code.insns.len()));
+                    if !matches!(value, Expr::Lambda(_)) {
+                        code.line(arg_line);
                     }
-                    code.line(arg_line);
                     if arg_line != call_line {
                         moved = true;
                     }
@@ -4980,19 +4991,6 @@ pub fn arguments_with_lines<'a>(
         }
         if push_argument(code, facades, function, index, argument)? {
             mask |= 1 << index;
-        }
-        if let Some((lines, start)) = lambda_lines {
-            // The lambda's captured values are loaded before its `invokedynamic`, which is all it emits.
-            let emitted: Vec<&Insn> = code.insns[start..]
-                .iter()
-                .filter(|insn| !matches!(insn, Insn::Label(_)))
-                .collect();
-            let only_loads = emitted.iter().rev().skip(1).all(|insn| {
-                matches!(insn, Insn::Var(opcode, _) if (op::ILOAD..=op::ALOAD).contains(opcode))
-            });
-            if matches!(emitted.last(), Some(Insn::InvokeDynamic(..))) && only_loads {
-                code.lines = lines;
-            }
         }
     }
     code.current_call_line = saved_call_line;

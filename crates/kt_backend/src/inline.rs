@@ -306,7 +306,11 @@ fn expand_with<'a>(
         code.inline_receivers
             .insert(key, (*slot, descriptor.clone()));
     }
-    let value = inline_body(code, facades, body)?;
+    // The body is a declaration of its own: no call of the caller is around its lambdas.
+    let anchor = code.lambda_anchor.take();
+    let value = inline_body(code, facades, body);
+    code.lambda_anchor = anchor;
+    let value = value?;
     code.mark(return_label);
     // The receiver's and the values' locals are listed after the body's locals, as kotlinc lists them.
     let mut moved: Vec<String> = value_names;
@@ -466,6 +470,8 @@ pub fn invoke_lambda<'a>(
         }
     }
     code.swap_with_caller();
+    // The lambda's body is a declaration of its own: no call is around its lambdas.
+    let anchor = code.lambda_anchor.take();
     // The values under the lambda's call are spilled, the top first, while its body runs. A top-level lambda's
     // spill slots are numbered after the method's markers (`Code::finish`).
     let top_level = code.marker_scope.is_empty();
@@ -587,6 +593,7 @@ pub fn invoke_lambda<'a>(
             }
         }
         code.swap_with_caller();
+        code.lambda_anchor = anchor;
         return Ok(value);
     }
     code.line_forced(lambda_end);
@@ -596,6 +603,7 @@ pub fn invoke_lambda<'a>(
     code.line_forced(call_virtual);
     code.op(op::NOP);
     code.swap_with_caller();
+    code.lambda_anchor = anchor;
     Ok(value)
 }
 

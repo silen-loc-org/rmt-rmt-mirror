@@ -472,6 +472,16 @@ pub fn lambda<'a>(
     facades: &Module<'a>,
     lambda: &Lambda<'a>,
 ) -> Result<String, String> {
+    // A lambda is on the line of the call around it, or on its own line outside a call (and as a SAM
+    // conversion), marked before its captured values are loaded.
+    // Kotlin: compiler/ir/backend.jvm/lower/src/org/jetbrains/kotlin/backend/jvm/lower/PatchLambdaOffsetsLowering.kt:visitRichFunctionReference
+    let anchor = match code.lambda_anchor {
+        Some(line) if lambda.sam.is_none() => line,
+        _ => lambda.line,
+    };
+    if anchor != 0 {
+        code.line(anchor);
+    }
     // Every lambda of a body takes the next ordinal of the body, as its class (if it is one) is named by it.
     let ordinal = std::mem::take(&mut code.reference_ordinal);
     code.reference_ordinal = ordinal + 1;
