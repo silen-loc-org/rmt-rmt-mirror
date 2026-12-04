@@ -4028,14 +4028,17 @@ fn inline_lambda_body<'a>(
                     }
                 }
             }
-        } else if pushed == "V" {
-            // The `nop` of the body's end is on the call's line, and the lambda's own end `nop` follows
-            // on the next line of the library.
+        } else if pushed == "V" || popped_value {
+            // The lambda's return is marked on its closing line (kotlinc's mark is deduplicated, and
+            // an inline call in the body resets it), on a `nop`; the library's line follows on a
+            // `nop` of its own (`unit_nop_pending`).
             // A body that returns ends its scope before the `nop`, which follows the scope's end.
-            if !returns {
-                if let Some(line) = call_line {
-                    raw_line(code, line);
-                }
+            // Kotlin: compiler/ir/backend.jvm/codegen/src/org/jetbrains/kotlin/backend/jvm/codegen/LineNumberMapper.kt:markLineNumber
+            if !returns
+                && let Some(line) = lambda_end.or(call_line)
+                && (code.line_reset_at == Some(code.line_count()) || code.last_line() != Some(line))
+            {
+                raw_line(code, line);
                 code.op(op::NOP);
             }
             code.unit_nop_pending = !returns;
