@@ -162,6 +162,8 @@ pub fn boxed(descriptor: &str) -> String {
         "J" => "Ljava/lang/Long;",
         "D" => "Ljava/lang/Double;",
         "F" => "Ljava/lang/Float;",
+        "B" => "Ljava/lang/Byte;",
+        "S" => "Ljava/lang/Short;",
         other => other,
     }
     .to_owned()
@@ -176,6 +178,8 @@ pub fn box_value<'a>(code: &mut Code<'a>, descriptor: &str) -> String {
         "J" => ("java/lang/Long", "J"),
         "D" => ("java/lang/Double", "D"),
         "F" => ("java/lang/Float", "F"),
+        "B" => ("java/lang/Byte", "B"),
+        "S" => ("java/lang/Short", "S"),
         _ => return descriptor.to_owned(),
     };
     code.insn(Insn::Method(

@@ -2149,7 +2149,9 @@ pub fn lower_function<'a>(
                 code::checkcast_parameter(&mut code, expression, &pushed, &symbol.return_type)?;
                 code::closing_line_of(&mut code, expression);
                 code.return_value(return_descriptor);
-            } else if !pushed.starts_with('L') && return_descriptor == crate::lambda::boxed(&pushed)
+            } else if !pushed.starts_with('L')
+                && (return_descriptor == crate::lambda::boxed(&pushed)
+                    || return_descriptor == "Ljava/lang/Object;")
             {
                 // A primitive result of a member that overrides a generic member is boxed.
                 crate::lambda::box_value(&mut code, &pushed);
