@@ -4038,6 +4038,18 @@ fn inline_lambda_body<'a>(
                 code.line(end_line);
                 code.op(op::NOP);
             } else if let Some(end_line) = lambda_inline_value_end(lambda) {
+                // The inner call's line written after its expansion marks nothing when the return
+                // follows at once: kotlinc's next mark is the return's.
+                let value_line = match &*lambda.body {
+                    Expr::Block { statements, .. } => match statements.last() {
+                        Some(Statement::Expr(value)) => value.line(),
+                        _ => 0,
+                    },
+                    other => other.line(),
+                };
+                if value_line != 0 && value_line != end_line {
+                    code.drop_line_at_end(value_line);
+                }
                 raw_line(code, end_line);
                 code.optional_nop();
             } else if let Some(end_line) = lambda_call_value_end(lambda)
