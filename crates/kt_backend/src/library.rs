@@ -1984,6 +1984,16 @@ pub fn expand<'a>(
         if value.line() != 0 && value.line() != call_line && code.take_line_at_end(call_line) {
             code.line(value.line());
             deferred_call_line = true;
+        } else if !library.inline_only
+            && !code.in_reference
+            && matches!(value, Expr::GetLocal { id, .. } if *id != code::STACKED)
+            && value.line() != 0
+            && value.line() < call_line
+        {
+            // A local read marks its line, as kotlinc's `visitGetValue` does (`xs\n.map { }\n.map { }`
+            // in an initializer: the local's line comes before the first call's).
+            // Kotlin: compiler/ir/backend.jvm/codegen/src/org/jetbrains/kotlin/backend/jvm/codegen/ExpressionCodegen.kt:visitGetValue
+            code.line(value.line());
         }
         code.defer_call_line = receiver_is_inline_call;
         // An `@InlineOnly` receiver of an `@InlineOnly` body with a lambda leaves no line: the
@@ -3113,7 +3123,20 @@ pub fn expand<'a>(
                     if let Some(line) = alias_line.take() {
                         code.line(line);
                     }
-                    let pushed = expression(code, facades, expr)?;
+                    let mut pushed = expression(code, facades, expr)?;
+                    // An erased generic result (`l.first()`) is cast to its type first, as kotlinc
+                    // materializes the call at its type.
+                    if pushed == OBJECT
+                        && let Ok(wanted) = code::descriptor(&expr.ty())
+                        && wanted.starts_with('L')
+                        && wanted != OBJECT
+                    {
+                        code.insn(Insn::Type(
+                            op::CHECKCAST,
+                            wanted[1..wanted.len() - 1].to_owned(),
+                        ));
+                        pushed = wanted;
+                    }
                     if let Some(receiver_type) = &function.receiver {
                         code::check_platform_receiver(code, expr, &pushed, receiver_type);
                     }
