@@ -2088,7 +2088,9 @@ pub fn lower_function<'a>(
             // A platform value checked at the return has no closing line after its check, as
             // kotlinc writes it (`Throwable.asString` of `BiDiMappingKt`).
             let mut platform_checked = false;
-            if return_descriptor != "V"
+            // A body that never returns (`= error(..)`) ends with its `athrow`: no return follows.
+            if code::is_nothing(&expression.ty()) {
+            } else if return_descriptor != "V"
                 && (pushed.starts_with('L') || pushed.starts_with('['))
                 && (return_descriptor.starts_with('L') || return_descriptor.starts_with('['))
                 && !code::is_nullable(&symbol.return_type)
@@ -2110,7 +2112,8 @@ pub fn lower_function<'a>(
                 ));
                 platform_checked = true;
             }
-            if return_descriptor == "V" {
+            if code::is_nothing(&expression.ty()) {
+            } else if return_descriptor == "V" {
                 code::closing_line_of(&mut code, expression);
                 code.op(op::RETURN);
             } else if pushed == return_descriptor {

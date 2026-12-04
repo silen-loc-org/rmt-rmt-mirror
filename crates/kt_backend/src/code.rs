@@ -625,19 +625,6 @@ impl<'a> Code<'a> {
         )
     }
 
-    /// Whether the code ends with an elvis's null branch start (`ifnonnull L; pop`).
-    pub fn at_elvis_null_branch(&self) -> bool {
-        let mut real = self
-            .insns
-            .iter()
-            .rev()
-            .filter(|insn| !matches!(insn, Insn::Label(_)));
-        matches!(
-            (real.next(), real.next()),
-            (Some(Insn::Op(op::POP)), Some(Insn::Jump(op::IFNONNULL, _)))
-        )
-    }
-
     /// Whether the code ends with the null branch of an elvis over a local (`aload; dup; ifnonnull L;
     /// pop`).
     pub fn at_local_elvis_null_branch(&self) -> bool {
@@ -8986,10 +8973,18 @@ fn statement_after<'a>(
             if matches!(expr, Expr::Call { function, .. } if !function.flags.inline) {
                 code.drop_discarded_result_cast();
             }
-            discard(code, &pushed);
+            // An inlined call that never returns (`error(..)`) leaves no value to drop.
+            let inlined_nothing = is_nothing(&expr.ty())
+                && matches!(expr, Expr::Call { function, .. } if function.flags.inline && function.flags.body_class.is_some());
+            if !inlined_nothing {
+                discard(code, &pushed);
+            }
             // A call of a function that returns `Nothing` is followed by kotlinc's exception for a
             // value that cannot come back, which ends the path.
-            if matches!(expr, Expr::Call { .. }) && is_nothing(&expr.ty()) {
+            // An inlined call (`error(..)`) ends with its own `athrow`.
+            if matches!(expr, Expr::Call { function, .. } if !(function.flags.inline && function.flags.body_class.is_some()))
+                && is_nothing(&expr.ty())
+            {
                 nothing_value_exception(code);
             }
             code.free_temporaries(saved);

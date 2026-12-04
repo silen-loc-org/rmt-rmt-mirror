@@ -1880,8 +1880,7 @@ pub fn expand<'a>(
         && let Passed::Value(value) = &passed[0]
         && (matches!(value, Expr::Const { .. })
             || movable_argument(facades, value) == Some(false)
-                && !matches!(value, Expr::GetLocal { id, .. } if *id == code::STACKED)
-                && code.at_elvis_null_branch())
+                && !matches!(value, Expr::GetLocal { id, .. } if *id == code::STACKED))
         && receiver.is_none()
         && !stored.contains(&slot_of[0])
         && loads.get(&slot_of[0]) == Some(&1)
@@ -2020,7 +2019,11 @@ pub fn expand<'a>(
     let mut alias_line = ((slot_of
         .first()
         .is_some_and(|slot| aliases.contains_key(slot))
-        || const_receiver.is_some())
+        // A local given as the argument is reused rather than moved: the call's line stays at the
+        // body's start (`error(n)`).
+        || const_receiver.is_some_and(|expr| {
+            receiver.is_some() || !matches!(expr, Expr::GetLocal { .. })
+        }))
         && code.take_line_at_end(call_line))
     .then_some(call_line);
     // A receiver-less argument moved into the body on the call's line leaves kotlinc's line entry of
