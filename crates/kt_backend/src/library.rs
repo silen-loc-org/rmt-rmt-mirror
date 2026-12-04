@@ -4471,6 +4471,13 @@ fn inline_lambda_body<'a>(
             // a `nop`, in a body with locals of its own too (`flatMap { when (h) { .. } }`).
             code.line(end_line);
             code.op(op::NOP);
+        } else if let Some(end_line) = lambda_call_value_end(lambda)
+            && code.last_line() != Some(end_line)
+        {
+            // A value that is a call spanning lines returns on its last line, in a function's body too
+            // (`fold { r, n -> r.f(\n n,\n g\n) }`), on a `nop`.
+            raw_line(code, end_line);
+            code.optional_nop();
         } else if let Some(end_line) = lambda_inline_call_value_end(lambda) {
             // A lambda of a function with a body of its own whose value is an inline call without
             // lambdas (`map { it.trim() }`) returns on the value's last line: the expansion reset
