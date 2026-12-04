@@ -2024,6 +2024,8 @@ pub fn expand<'a>(
         || const_receiver.is_some_and(|expr| {
             receiver.is_some() || !matches!(expr, Expr::GetLocal { .. })
         }))
+        // An expansion that is an argument moved in place keeps the line its call wrote before it.
+        && !in_place_argument
         && code.take_line_at_end(call_line))
     .then_some(call_line);
     // A receiver-less argument moved into the body on the call's line leaves kotlinc's line entry of
@@ -2060,6 +2062,19 @@ pub fn expand<'a>(
         }
     }
     let skipped_slots = u32::from(const_receiver.is_some()) + u32::from(swap_second);
+    // Arguments evaluated in place take no slot of the body either (`require(c)`'s message is in the
+    // slot after the caller's locals).
+    if in_place {
+        for (index, parameter) in passed.iter().enumerate() {
+            if let Passed::Value(_) = parameter
+                && !aliases.contains_key(&slot_of[index])
+            {
+                remapped
+                    .entry(slot_of[index])
+                    .or_insert_with(|| Kind::width(&descriptors[index]));
+            }
+        }
+    }
     let block = local_count(&library.code)
         .max(next_parameter)
         .saturating_sub(lambda_slots.len() as u32 + skipped_slots + remapped.values().sum::<u32>());
@@ -2456,6 +2471,34 @@ pub fn expand<'a>(
         reified_arrays(&library.code.insns, type_args.first()),
         &lambda_slots,
     );
+    // An `@InlineOnly` body keeps no locals, so the marker of a lambda inlined into it (`require`'s
+    // `$i$a$-require-..`, overwritten by its message before any load) is a dead store that kotlinc's
+    // optimizations drop with its `iconst_0`.
+    let rewritten = if library.inline_only && !code.in_reference {
+        let markers: HashSet<i32> = library
+            .code
+            .locals
+            .iter()
+            .filter(|local| local.name.starts_with("$i$"))
+            .map(|local| local.index as i32)
+            .collect();
+        let mut out = Vec::with_capacity(rewritten.len());
+        let mut index = 0;
+        while index < rewritten.len() {
+            if let (Insn::Op(op::ICONST_0), Some(Insn::Var(op::ISTORE, slot))) =
+                (&rewritten[index], rewritten.get(index + 1))
+                && markers.contains(slot)
+            {
+                index += 2;
+                continue;
+            }
+            out.push(rewritten[index].clone());
+            index += 1;
+        }
+        out
+    } else {
+        rewritten
+    };
     let insns = &rewritten;
     let last_real = insns
         .iter()
@@ -2955,7 +2998,8 @@ pub fn expand<'a>(
                     // In a condition, kotlinc writes the call's line again after the expansion
                     // and the `nop` goes (`markLineNumberAfterInlineIfNeeded(isInsideCondition)`).
                     // Kotlin: compiler/ir/backend.jvm/codegen/src/org/jetbrains/kotlin/backend/jvm/codegen/IrInlineCodegen.kt:genInlineCall
-                    if inline_value {
+                    // An argument moved in place has no line of its own after it.
+                    if inline_value && !in_place_argument {
                         raw_line(code, call_line);
                         if !in_condition {
                             code.optional_nop();
@@ -3195,8 +3239,9 @@ pub fn expand<'a>(
     if !defer_call_line && !unit_expansion {
         // Inside a condition (an elvis's left side), kotlinc writes the line at once.
         // Kotlin: compiler/ir/backend.jvm/codegen/src/org/jetbrains/kotlin/backend/jvm/codegen/ExpressionCodegen.kt:markLineNumberAfterInlineIfNeeded
-        if no_return_line && !code.inside_condition {
-            // The value of an expansion that an inline call stores as its receiver has no return line.
+        if (no_return_line || in_place_argument) && !code.inside_condition {
+            // The value of an expansion that an inline call stores as its receiver has no return line,
+            // nor has an argument moved in place (its call marked the line before it).
         } else if receiver_cast.is_some()
             || result_cast.is_some()
             || own_receiver_return

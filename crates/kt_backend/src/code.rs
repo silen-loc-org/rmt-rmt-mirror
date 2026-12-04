@@ -1334,12 +1334,15 @@ impl<'a> Code<'a> {
         let insns = remove_box_unbox(insns);
         let insns = remove_null_casts(insns);
         let insns = simplify_known_safe_call_patterns(insns, &self.lines, &self.handlers);
-        let lines = drop_duplicate_lines(&insns, self.lines);
-        let insns = remove_redundant_nops(insns, &lines, &locals, &self.handlers);
+        let (insns, lines, handlers) = eliminate_dead_code(insns, self.lines, self.handlers);
+        let insns = remove_redundant_gotos(insns, &lines);
+        let (insns, lines, handlers) = eliminate_dead_code(insns, lines, handlers);
+        let lines = drop_duplicate_lines(&insns, lines);
+        let insns = remove_redundant_nops(insns, &lines, &locals, &handlers);
         CodeNode {
             label_count: self.label_count,
             insns,
-            handlers: self.handlers,
+            handlers,
             lines,
             locals,
         }
@@ -5850,6 +5853,196 @@ fn simplify_known_safe_call_patterns(
         }
     }
     out
+}
+
+/// kotlinc's removal of redundant `goto`s: a `goto` to a label right after it (only labels and `nop`s
+/// between) becomes a `nop`, and a jump to a label followed by a `goto` jumps to that `goto`'s
+/// target. A line entry stops both, as kotlinc keeps jumps over line numbers.
+// Kotlin: compiler/backend/src/org/jetbrains/kotlin/codegen/optimization/RedundantGotoMethodTransformer.kt:transform
+fn remove_redundant_gotos(mut insns: Vec<Insn>, lines: &[(usize, u32)]) -> Vec<Insn> {
+    let line_labels: HashSet<usize> = lines.iter().map(|(label, _)| *label).collect();
+    let mut removed: Vec<usize> = Vec::new();
+    let mut current: HashSet<usize> = HashSet::new();
+    let mut replace: HashMap<usize, usize> = HashMap::new();
+    let mut pending: Option<usize> = None;
+    for index in (0..insns.len()).rev() {
+        match &insns[index] {
+            Insn::Label(label) => {
+                // The line number node follows its label: walking backwards it comes first.
+                if line_labels.contains(label) {
+                    current.clear();
+                    pending = None;
+                }
+                current.insert(*label);
+                if let Some(goto) = pending {
+                    replace.insert(*label, goto);
+                }
+            }
+            Insn::Jump(op::GOTO, target) => {
+                pending = Some(index);
+                if current.contains(target) {
+                    removed.push(index);
+                } else {
+                    current.clear();
+                }
+            }
+            Insn::Op(op::NOP | OPTIONAL_NOP) => {}
+            _ => {
+                current.clear();
+                pending = None;
+            }
+        }
+    }
+    if !replace.is_empty() {
+        let targets: HashMap<usize, usize> = replace
+            .iter()
+            .filter_map(|(label, goto)| match insns[*goto] {
+                Insn::Jump(_, target) => Some((*label, target)),
+                _ => None,
+            })
+            .collect();
+        for insn in &mut insns {
+            if let Insn::Jump(_, target) = insn {
+                let mut seen: Vec<usize> = Vec::new();
+                let mut last = *target;
+                let mut cycle = false;
+                while let Some(next) = targets.get(&last) {
+                    if seen.contains(next) {
+                        cycle = true;
+                        break;
+                    }
+                    seen.push(*next);
+                    last = *next;
+                }
+                if !cycle {
+                    *target = last;
+                }
+            }
+        }
+    }
+    for index in removed {
+        insns[index] = Insn::Op(OPTIONAL_NOP);
+    }
+    insns
+}
+
+/// kotlinc's dead code elimination: instructions not reachable from the entry (nor from the handler of
+/// a range with reachable code) go, with the line entries whose run has only dead instructions, and
+/// the handlers left with empty ranges. Labels stay, as locals and lines refer to them.
+// Kotlin: compiler/backend/src/org/jetbrains/kotlin/codegen/optimization/DeadCodeEliminationMethodTransformer.kt:transform
+fn eliminate_dead_code(
+    insns: Vec<Insn>,
+    lines: Vec<(usize, u32)>,
+    handlers: Vec<TryCatchNode>,
+) -> (Vec<Insn>, Vec<(usize, u32)>, Vec<TryCatchNode>) {
+    let mut position: HashMap<usize, usize> = HashMap::new();
+    for (index, insn) in insns.iter().enumerate() {
+        if let Insn::Label(label) = insn {
+            position.insert(*label, index);
+        }
+    }
+    let at = |label: &usize| position.get(label).copied();
+    let mut live = vec![false; insns.len()];
+    let mut work: Vec<usize> = vec![0];
+    let mut handler_done = vec![false; handlers.len()];
+    loop {
+        while let Some(index) = work.pop() {
+            if index >= insns.len() || live[index] {
+                continue;
+            }
+            live[index] = true;
+            match &insns[index] {
+                Insn::Jump(opcode, target) => {
+                    if let Some(to) = at(target) {
+                        work.push(to);
+                    }
+                    if *opcode != op::GOTO {
+                        work.push(index + 1);
+                    }
+                }
+                Insn::TableSwitch {
+                    default, labels, ..
+                }
+                | Insn::LookupSwitch {
+                    default, labels, ..
+                } => {
+                    work.extend(std::iter::once(default).chain(labels).filter_map(&at));
+                }
+                Insn::Op(op::IRETURN..=op::RETURN | op::ATHROW) => {}
+                _ => work.push(index + 1),
+            }
+        }
+        // A handler is live when its range has a live instruction.
+        let mut more = false;
+        for (index, handler) in handlers.iter().enumerate() {
+            if handler_done[index] {
+                continue;
+            }
+            let (Some(start), Some(end)) = (at(&handler.start), at(&handler.end)) else {
+                continue;
+            };
+            if (start..end).any(|i| live[i] && !matches!(insns[i], Insn::Label(_))) {
+                handler_done[index] = true;
+                if let Some(to) = at(&handler.handler) {
+                    work.push(to);
+                    more = true;
+                }
+            }
+        }
+        if !more {
+            break;
+        }
+    }
+    let dead = |index: usize| !live[index] && !matches!(insns[index], Insn::Label(_));
+    if !(0..insns.len()).any(dead) {
+        return (insns, lines, handlers);
+    }
+    // A line entry is dead when its run (to the next entry of another line) has dead instructions only.
+    let mut line_at: HashMap<usize, Vec<u32>> = HashMap::new();
+    for (label, line) in &lines {
+        if let Some(index) = at(label) {
+            line_at.entry(index).or_default().push(*line);
+        }
+    }
+    let line_dead = |label: usize, line: u32| -> bool {
+        let Some(start) = at(&label) else {
+            return false;
+        };
+        let mut has_dead = false;
+        for index in start + 1..insns.len() {
+            if let Some(found) = line_at.get(&index)
+                && found.iter().any(|other| *other != line)
+            {
+                return has_dead;
+            }
+            match insns[index] {
+                Insn::Label(_) => {}
+                _ if live[index] => return false,
+                _ => has_dead = true,
+            }
+        }
+        true
+    };
+    let lines: Vec<(usize, u32)> = lines
+        .into_iter()
+        .filter(|(label, line)| !line_dead(*label, *line))
+        .collect();
+    let handlers: Vec<TryCatchNode> = handlers
+        .into_iter()
+        .filter(|handler| {
+            let (Some(start), Some(end)) = (at(&handler.start), at(&handler.end)) else {
+                return true;
+            };
+            (start..end).any(|i| live[i] && !matches!(insns[i], Insn::Label(_)))
+        })
+        .collect();
+    let insns = insns
+        .into_iter()
+        .enumerate()
+        .filter(|(index, insn)| live[*index] || matches!(insn, Insn::Label(_)))
+        .map(|(_, insn)| insn)
+        .collect();
+    (insns, lines, handlers)
 }
 
 /// The pseudo-opcode of an optional `nop` (`Code::optional_nop`); none is left after `finish`.
