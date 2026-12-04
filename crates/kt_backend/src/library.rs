@@ -2223,7 +2223,16 @@ pub fn expand<'a>(
                         1
                     },
             );
-            if index == 0 && std::mem::take(&mut deferred_call_line) {
+            // The call's line follows the receiver's store (kotlinc marks a call after its
+            // arguments); a receiver on an earlier line of a body with locals of its own has it
+            // even when the call's line was not written before (`a +\n xs\n.map { }`).
+            let receiver_before = index == 0
+                && !library.inline_only
+                && !code.in_reference
+                && !receiver_is_inline_call
+                && receiver.is_some()
+                && matches!(parameter, Passed::Value(value) if value.line() != 0 && value.line() < call_line);
+            if index == 0 && (std::mem::take(&mut deferred_call_line) || receiver_before) {
                 code.line(call_line);
             }
             // A receiver that is itself an inline call ends with a `nop`, and the expansion that it feeds

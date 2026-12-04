@@ -3404,8 +3404,9 @@ fn template<'a>(
                 let mut descriptor = expression(code, facades, other)?;
                 // A generic call's erased `Object` whose type is `String` is cast and appended as
                 // a `String` (kotlinc materializes the call at its type).
+                // So is a generic property's (`pair.first`).
                 if descriptor == OBJECT_DESCRIPTOR
-                    && matches!(other, Expr::Call { function, .. } if matches!(function.return_type, Type::Param { .. }))
+                    && matches!(other, Expr::Call { .. } | Expr::GetProperty { .. })
                     && self::descriptor(&other.ty()).as_deref() == Ok("Ljava/lang/String;")
                 {
                     code.insn(Insn::Type(op::CHECKCAST, "java/lang/String".to_owned()));
@@ -6908,6 +6909,27 @@ fn is_control_flow<'a>(expr: &Expr<'a>) -> bool {
 
 /// The closing brace of a `when` that is the value of an expression body: kotlinc's line for the
 /// return that follows it.
+/// The last source line of an expression: a call's closing line, or its last argument's.
+fn expr_last_line(expr: &Expr<'_>) -> u32 {
+    match expr {
+        Expr::Call {
+            line,
+            end_line,
+            args,
+            ..
+        } => {
+            let from_args = match args.last() {
+                Some(Argument::Value(value)) => expr_last_line(value),
+                _ => 0,
+            };
+            (*line).max(*end_line).max(from_args)
+        }
+        Expr::New { line, end_line, .. } => (*line).max(*end_line),
+        Expr::Block { end_line, line, .. } => (*line).max(*end_line),
+        other => other.line(),
+    }
+}
+
 pub fn closing_line_of<'a>(code: &mut Code<'a>, value: &Expr<'a>) {
     let inner = match value {
         Expr::TypeOp {
@@ -6957,6 +6979,12 @@ pub fn closing_line_of<'a>(code: &mut Code<'a>, value: &Expr<'a>) {
                 && let Expr::Block { end_line, .. } = &*lambda.body
             {
                 code.line(*end_line);
+            } else if *end_line == 0 || *end_line == *line {
+                // An operator call (`a +\n xs\n.map { }`) ends where its last operand ends.
+                let last = expr_last_line(last_inner);
+                if last > *line {
+                    code.line(last);
+                }
             }
         }
     } else if let Expr::New { line, end_line, .. } = inner
