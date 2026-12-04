@@ -6162,9 +6162,12 @@ fn has_inline_lambda_call(expr: &Expr<'_>) -> bool {
             ..
         } => {
             (function.flags.inline
-                && args
-                    .iter()
-                    .any(|a| matches!(a, Argument::Value(Expr::Lambda(_)))))
+                && args.iter().any(|a| {
+                    matches!(
+                        a,
+                        Argument::Value(Expr::Lambda(_) | Expr::CallableReference { .. })
+                    )
+                }))
                 || dispatch.as_deref().is_some_and(has_inline_lambda_call)
                 || extension.as_deref().is_some_and(has_inline_lambda_call)
                 || arg_has(args)
@@ -6371,11 +6374,12 @@ fn new_instance<'a>(
         && !private_access
         && args
             .iter()
-            .all(|argument| matches!(argument, Argument::Value(_)))
+            .all(|argument| matches!(argument, Argument::Value(_) | Argument::Default))
     {
         let saved = code.save_slots();
         // The arguments are on the stack, then stored top first, each in the next temporary.
         let mut descriptors = Vec::with_capacity(args.len());
+        let mut mask: u32 = 0;
         for (index, argument) in args.iter().enumerate() {
             // An argument on another line marks it where it starts; the constructor's line written at the
             // same place (where kotlinc's moved `new` was) stays.
@@ -6392,8 +6396,17 @@ fn new_instance<'a>(
             let pushed = push_argument(code, facades, constructor, index, argument);
             code.inline_only_argument = false;
             code.keep_expansion_slots = false;
-            pushed?;
+            if pushed? {
+                mask |= 1 << index;
+            }
             descriptors.push(parameter_descriptor(&constructor.params[index])?);
+        }
+        // A call with defaults passes the mask and a `null` marker, stored like the arguments.
+        if mask != 0 {
+            code.push_int(mask as i32);
+            code.op(op::ACONST_NULL);
+            descriptors.push("I".to_owned());
+            descriptors.push("Ljava/lang/Object;".to_owned());
         }
         // The constructor call marks its line after its arguments, at the first store (kotlinc's mark
         // is deduplicated, and reset by an expansion among the arguments).
@@ -6428,11 +6441,19 @@ fn new_instance<'a>(
             code.load(pdesc, 0);
             code.late_sites.push((at, *offset));
         }
+        let target = if mask == 0 {
+            format!("{parameters}V")
+        } else {
+            format!(
+                "{}I{MARKER_DESCRIPTOR})V",
+                &parameters[..parameters.len() - 1]
+            )
+        };
         code.insn(Insn::Method(
             op::INVOKESPECIAL,
             owner,
             "<init>".to_owned(),
-            format!("{parameters}V"),
+            target,
             false,
         ));
         code.free_temporaries(saved);
