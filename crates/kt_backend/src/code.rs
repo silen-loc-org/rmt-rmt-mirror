@@ -4040,7 +4040,20 @@ fn class_literal<'a>(
             "(ILjava/lang/String;)V".to_owned(),
             false,
         ));
-        code.insn(Insn::Ldc(Constant::Class("java/lang/Object".to_owned())));
+        // A `KClass` (`T::class`) is the class of `T`'s erasure (`Enum` for `T : Enum<T>`), a `Class`
+        // (`T::class.java`) is `Object` cast to `Class` (derived from kotlinc output).
+        let placeholder = if cast {
+            "java/lang/Object".to_owned()
+        } else {
+            descriptor(class)
+                .ok()
+                .filter(|d| d.starts_with('L'))
+                .map_or_else(
+                    || "java/lang/Object".to_owned(),
+                    |d| class_constant_name(&d),
+                )
+        };
+        code.insn(Insn::Ldc(Constant::Class(placeholder)));
         if cast {
             code.insn(Insn::Type(op::CHECKCAST, "java/lang/Class".to_owned()));
         }
@@ -4923,6 +4936,7 @@ pub fn push_argument<'a>(
             "(Ljava/lang/Object;Ljava/lang/String;)V".to_owned(),
             false,
         ));
+        reified_platform_cast(code, &pushed);
     }
     if let Some(parameter) = function.params.get(index) {
         // A primitive passed for a type parameter is boxed, as the erased parameter takes an object;
@@ -5067,6 +5081,18 @@ pub(crate) fn check_platform_receiver(
             "checkNotNullExpressionValue".to_owned(),
             "(Ljava/lang/Object;Ljava/lang/String;)V".to_owned(),
             false,
+        ));
+    }
+}
+
+/// kotlinc casts a checked platform value to its non-null type, a cast its redundant-cast elimination
+/// drops except in a method with a reified marker, which it does not optimize.
+// Kotlin: compiler/backend/src/org/jetbrains/kotlin/codegen/optimization/RedundantCheckCastElimination.kt:transform
+pub(crate) fn reified_platform_cast(code: &mut Code<'_>, pushed: &str) {
+    if code.reified_marker && pushed.starts_with('L') && pushed != OBJECT_DESCRIPTOR {
+        code.insn(Insn::Type(
+            op::CHECKCAST,
+            pushed[1..pushed.len() - 1].to_owned(),
         ));
     }
 }
@@ -6541,15 +6567,7 @@ fn call_static_extension<'a>(
             "(Ljava/lang/Object;Ljava/lang/String;)V".to_owned(),
             false,
         ));
-        // kotlinc casts the platform value to its non-null type, a cast its redundant-cast
-        // elimination drops except in a method with a reified marker, which it does not optimize.
-        // Kotlin: compiler/backend/src/org/jetbrains/kotlin/codegen/optimization/RedundantCheckCastElimination.kt:transform
-        if code.reified_marker && pushed.starts_with('L') && pushed != OBJECT_DESCRIPTOR {
-            code.insn(Insn::Type(
-                op::CHECKCAST,
-                pushed[1..pushed.len() - 1].to_owned(),
-            ));
-        }
+        reified_platform_cast(code, &pushed);
     }
     if pushed != wanted {
         checkcast_parameter(code, receiver, &pushed, receiver_type)?;
