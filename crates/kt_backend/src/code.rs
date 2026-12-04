@@ -249,6 +249,9 @@ pub struct Code<'a> {
     /// The loads and stores of the values under a top-level inline lambda, by their place in the code and
     /// their offset from the first spill slot, which the method sets once all its markers are known.
     pub spill_sites: Vec<(usize, u16)>,
+    /// The instructions that read or write a constructor's argument temporary, with its offset: kotlinc's
+    /// `UninitializedStoresProcessor` takes them after every local and stack spill of the method.
+    pub(crate) late_sites: Vec<(usize, u16)>,
     /// The width of the values that the enclosing inline calls have spilled to the spill slots, which
     /// the spills of a nested call come after.
     pub(crate) spill_depth: u16,
@@ -1297,8 +1300,12 @@ impl<'a> Code<'a> {
         // them from the method's `maxLocals`.
         // Kotlin: compiler/backend/src/org/jetbrains/kotlin/codegen/optimization/fixStack/FixStackMethodTransformer.kt:transform
         let mut insns = self.insns;
-        let spill_indices: std::collections::HashSet<usize> =
-            self.spill_sites.iter().map(|(index, _)| *index).collect();
+        let spill_indices: std::collections::HashSet<usize> = self
+            .spill_sites
+            .iter()
+            .chain(&self.late_sites)
+            .map(|(index, _)| *index)
+            .collect();
         let max_locals = insns
             .iter()
             .enumerate()
@@ -1326,9 +1333,18 @@ impl<'a> Code<'a> {
             .max()
             .unwrap_or(0);
         let spill_base = (self.marker_max + 1).max(max_locals);
+        let mut spill_end = spill_base;
         for (index, offset) in &self.spill_sites {
-            if let Insn::Var(_, slot) = &mut insns[*index] {
+            if let Insn::Var(opcode, slot) = &mut insns[*index] {
                 *slot = i32::from(spill_base + offset);
+                let wide = matches!(*opcode, op::LLOAD | op::DLOAD | op::LSTORE | op::DSTORE);
+                spill_end = spill_end.max(spill_base + offset + if wide { 2 } else { 1 });
+            }
+        }
+        // Kotlin: compiler/backend/src/org/jetbrains/kotlin/codegen/optimization/fixStack/UninitializedStoresProcessor.kt:run
+        for (index, offset) in &self.late_sites {
+            if let Insn::Var(_, slot) = &mut insns[*index] {
+                *slot = i32::from(spill_end + offset);
             }
         }
         // The spill sites are instruction indices, so the `nop`s go after they are rewritten.
@@ -6088,6 +6104,53 @@ fn eliminate_dead_code(
     (insns, lines, handlers)
 }
 
+/// Whether an expression has an inline call with a lambda argument in it (not inside a lambda).
+fn has_inline_lambda_call(expr: &Expr<'_>) -> bool {
+    let arg_has = |args: &[Argument<'_>]| {
+        args.iter().any(|argument| match argument {
+            Argument::Value(value) => has_inline_lambda_call(value),
+            Argument::Vararg(elements, _) => {
+                elements.iter().any(|(_, e)| has_inline_lambda_call(e))
+            }
+            Argument::Default => false,
+        })
+    };
+    match expr {
+        Expr::Call {
+            function,
+            dispatch,
+            extension,
+            args,
+            ..
+        } => {
+            (function.flags.inline
+                && args
+                    .iter()
+                    .any(|a| matches!(a, Argument::Value(Expr::Lambda(_)))))
+                || dispatch.as_deref().is_some_and(has_inline_lambda_call)
+                || extension.as_deref().is_some_and(has_inline_lambda_call)
+                || arg_has(args)
+        }
+        Expr::New { args, .. } => arg_has(args),
+        Expr::Elvis { left, right, .. } => {
+            has_inline_lambda_call(left) || has_inline_lambda_call(right)
+        }
+        Expr::TypeOp { operand, .. } | Expr::NotNull { operand, .. } => {
+            has_inline_lambda_call(operand)
+        }
+        Expr::Template { parts, .. } => parts.iter().any(has_inline_lambda_call),
+        Expr::GetProperty {
+            dispatch,
+            extension,
+            ..
+        } => {
+            dispatch.as_deref().is_some_and(has_inline_lambda_call)
+                || extension.as_deref().is_some_and(has_inline_lambda_call)
+        }
+        _ => false,
+    }
+}
+
 /// The pseudo-opcode of an optional `nop` (`Code::optional_nop`); none is left after `finish`.
 pub const OPTIONAL_NOP: i32 = -2;
 
@@ -6260,14 +6323,12 @@ fn new_instance<'a>(
     // A constructor whose argument is an inline call's value takes its arguments first, into
     // temporaries, and makes the object after them (`Mem(ByteArray(n).also { })` stores the array
     // before `new`, as kotlinc does).
-    let inline_argument = args.iter().any(|argument| {
-        matches!(
-            argument,
-            Argument::Value(Expr::Call { function, args, .. })
-                if function.flags.inline
-                    && args.iter().any(|a| matches!(a, Argument::Value(Expr::Lambda(_))))
-        )
-    });
+    // An argument with an inline call with a lambda anywhere in it (`listOfNotNull(c?.let { })`)
+    // does too: kotlinc's `UninitializedStoresProcessor` moves the `new` after the arguments.
+    // Kotlin: compiler/backend/src/org/jetbrains/kotlin/codegen/optimization/fixStack/UninitializedStoresProcessor.kt:run
+    let inline_argument = args.iter().any(
+        |argument| matches!(argument, Argument::Value(value) if has_inline_lambda_call(value)),
+    );
     if inline_argument
         && !private_access
         && args
@@ -6275,7 +6336,8 @@ fn new_instance<'a>(
             .all(|argument| matches!(argument, Argument::Value(_)))
     {
         let saved = code.save_slots();
-        let mut temporaries = Vec::with_capacity(args.len());
+        // The arguments are on the stack, then stored top first, each in the next temporary.
+        let mut descriptors = Vec::with_capacity(args.len());
         for (index, argument) in args.iter().enumerate() {
             // An `@InlineOnly` expansion keeps its slots while the arguments are made (kotlinc's temporary
             // of the argument takes the slot after them).
@@ -6285,15 +6347,28 @@ fn new_instance<'a>(
             code.inline_only_argument = false;
             code.keep_expansion_slots = false;
             pushed?;
-            let pdesc = parameter_descriptor(&constructor.params[index])?;
-            let slot = code.temporary(&pdesc);
-            code.store(&pdesc, slot);
-            temporaries.push((slot, pdesc));
+            descriptors.push(parameter_descriptor(&constructor.params[index])?);
+        }
+        // Their slots come after every other local of the method (`Code::finish`).
+        let mut temporaries = vec![(0u16, String::new()); descriptors.len()];
+        let mut offset = 0u16;
+        for (index, pdesc) in descriptors.iter().enumerate().rev() {
+            let at = code.insn_count();
+            code.store(pdesc, 0);
+            code.late_sites.push((at, offset));
+            temporaries[index] = (offset, pdesc.clone());
+            offset += if matches!(pdesc.as_str(), "J" | "D") {
+                2
+            } else {
+                1
+            };
         }
         code.insn(Insn::Type(op::NEW, owner.clone()));
         code.op(op::DUP);
-        for (slot, pdesc) in &temporaries {
-            code.load(pdesc, *slot);
+        for (offset, pdesc) in &temporaries {
+            let at = code.insn_count();
+            code.load(pdesc, 0);
+            code.late_sites.push((at, *offset));
         }
         code.insn(Insn::Method(
             op::INVOKESPECIAL,
