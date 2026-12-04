@@ -4736,7 +4736,9 @@ fn get_property<'a>(
         && !overriding
         && symbol.modality == kt_front::symbols::Modality::Final
         && facades.companion_of(&owner).is_none()
-        && code.this_class.as_deref() == Some(owner.as_str())
+        // A lambda's method of the class (static, without `this`) reads the field too.
+        && (code.this_class.as_deref() == Some(owner.as_str())
+            || code.this_class.is_none() && code.owner == owner)
         && matches!(&receiver.ty(), Type::Class { id, .. } if id.internal_name() == owner);
     // The backing field of a companion's property is a static field of the outer class. The outer
     // class reads it directly, public or private, as kotlinc does; other classes call the getter, or
