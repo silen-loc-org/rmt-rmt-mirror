@@ -2089,9 +2089,20 @@ pub fn expand<'a>(
             }
         }
     }
+    // A `vararg` parameter's array is made before the parameter's slot is taken (kotlinc stores it in the
+    // first free slot, then the parameter), so the slot is not reserved for it.
+    let vararg_width: u32 = passed
+        .iter()
+        .filter(|parameter| matches!(parameter, Passed::Vararg(_)))
+        .count() as u32;
     let block = local_count(&library.code)
         .max(next_parameter)
-        .saturating_sub(lambda_slots.len() as u32 + skipped_slots + remapped.values().sum::<u32>());
+        .saturating_sub(
+            lambda_slots.len() as u32
+                + skipped_slots
+                + remapped.values().sum::<u32>()
+                + vararg_width,
+        );
     // An `@InlineOnly` body whose receiver is an inline call starts one slot after the first free
     // one (derived from kotlinc output: `xs.map { .. }.let { y -> .. }` stores `y` in slot 2 after
     // `xs` in slot 0).
