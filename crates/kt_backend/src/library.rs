@@ -1984,7 +1984,6 @@ pub fn expand<'a>(
         // body's first line entry, after the receiver's store, is the next one
         // (`mutableListOf().apply { }`, derived from kotlinc output).
         inline_only_receiver = library.inline_only
-            && !lambda_slots.is_empty()
             && loads.get(&slot_of[0]).copied().unwrap_or(0) > 1
             && matches!(value, Expr::Call { function, .. }
                 if function.flags.inline && is_inline_only(facades, function));
@@ -3030,7 +3029,9 @@ pub fn expand<'a>(
     if !defer_call_line && !unit_expansion {
         // Inside a condition (an elvis's left side), kotlinc writes the line at once.
         // Kotlin: compiler/ir/backend.jvm/codegen/src/org/jetbrains/kotlin/backend/jvm/codegen/ExpressionCodegen.kt:markLineNumberAfterInlineIfNeeded
-        if receiver_cast.is_some()
+        if no_return_line && !code.inside_condition {
+            // The value of an expansion that an inline call stores as its receiver has no return line.
+        } else if receiver_cast.is_some()
             || result_cast.is_some()
             || own_receiver_return
             || code.inside_condition
@@ -3042,8 +3043,12 @@ pub fn expand<'a>(
         }
     }
     // The expansion's slots are free again once its value is on the stack, as kotlinc frees them.
+    // kotlinc keeps the temporary of an inline call's receiver that is an inline call (x.also(a).also(b)):
+    // the receiver is stored, and the block is loaded before its reload, with no `swap`.
+    let receiver_inline_call = matches!(passed.first(), Some(Passed::Value(Expr::Call { function, .. })) if function.flags.inline);
     if library.inline_only
         && !code.in_reference
+        && !receiver_inline_call
         && let Some(store) = last_parameter_store
     {
         code.eliminate_temporary(store);
