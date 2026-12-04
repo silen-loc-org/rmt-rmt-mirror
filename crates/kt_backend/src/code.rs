@@ -655,6 +655,23 @@ impl<'a> Code<'a> {
         }
     }
 
+    /// Drops a `getstatic Unit.INSTANCE` that is the last instruction; whether there was one.
+    pub fn drop_last_unit_push(&mut self) -> bool {
+        let Some(at) = self
+            .insns
+            .iter()
+            .rposition(|insn| !matches!(insn, Insn::Label(_)))
+        else {
+            return false;
+        };
+        if matches!(&self.insns[at], Insn::Field(op::GETSTATIC, owner, name, _) if owner == "kotlin/Unit" && name == "INSTANCE")
+        {
+            self.insns.remove(at);
+            return true;
+        }
+        false
+    }
+
     /// The line of the last line entry.
     pub fn last_line(&self) -> Option<u32> {
         self.lines.last().map(|&(_, line)| line)

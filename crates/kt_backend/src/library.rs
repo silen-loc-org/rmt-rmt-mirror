@@ -1772,11 +1772,15 @@ pub fn expand<'a>(
         }
     }
     let mut lambda_slots: HashMap<u32, Rc<Lambda<'a>>> = HashMap::new();
-    let unit_expansion = passed.iter().any(|parameter| match parameter {
-        Passed::Lambda(lambda) => lambda::function_types(&lambda.ty)
-            .is_ok_and(|(_, ret)| matches!(&ret, Type::Class { id, .. } if id.internal_name() == "kotlin/Unit")),
-        Passed::Value(_) | Passed::Vararg(_) | Passed::Default(_) => false,
-    });
+    // A function with a body of its own that returns a value of its own (`map { }`'s list) is not a
+    // `Unit` expansion for its `Unit` lambda.
+    let returns_value = !library.inline_only && !descriptor.ends_with(")V");
+    let unit_expansion = !returns_value
+        && passed.iter().any(|parameter| match parameter {
+            Passed::Lambda(lambda) => lambda::function_types(&lambda.ty)
+                .is_ok_and(|(_, ret)| matches!(&ret, Type::Class { id, .. } if id.internal_name() == "kotlin/Unit")),
+            Passed::Value(_) | Passed::Vararg(_) | Passed::Default(_) => false,
+        });
     for (index, parameter) in passed.iter().enumerate() {
         if let Passed::Lambda(lambda) = parameter {
             lambda_slots.insert(slot_of[index], Rc::clone(lambda));
@@ -2943,8 +2947,9 @@ pub fn expand<'a>(
             code.line_at(label, *virt);
             last_virt = Some(*virt);
         }
+        // The cleanup keeps it only where its line has no other instruction.
         if std::mem::take(&mut pending_nop) {
-            code.op(op::NOP);
+            code.optional_nop();
         }
         match insn {
             Insn::Op(opcode) if (op::IRETURN..=op::RETURN).contains(opcode) => {
@@ -4124,10 +4129,6 @@ fn inline_lambda_body<'a>(
                 }
                 continue;
             }
-            if unused[index] {
-                code.op(op::POP);
-                continue;
-            }
             // The element of an array that is the source has its class (`forEach` of a `String[]`).
             let element_of_source = descriptors.len() == 1
                 && source
@@ -4145,6 +4146,11 @@ fn inline_lambda_body<'a>(
                     descriptor[1..descriptor.len() - 1].to_owned()
                 };
                 code.insn(Insn::Type(op::CHECKCAST, class));
+            }
+            // An unused parameter (`_`) is cast all the same, then popped.
+            if unused[index] {
+                code.op(op::POP);
+                continue;
             }
             code.store(descriptor, parameter_slots[index]);
         }
@@ -4256,6 +4262,8 @@ fn inline_lambda_body<'a>(
     // Whether the lambda leaves a value on the stack (a `Unit` lambda whose value the library
     // pops leaves none).
     let mut leaves_value = true;
+    let mut deferred_unit = false;
+    let mut dropped_unit = false;
     let consumed = if unit {
         // A `Unit` lambda's value is dropped. The library pops the `Unit` that its call returns,
         // and otherwise the `Unit` object is pushed.
@@ -4265,6 +4273,13 @@ fn inline_lambda_body<'a>(
         };
         let popped_value = match pushed.as_str() {
             "V" => code.last_real_is_pop(),
+            // The `Unit` object a body ends with (`{ }`) is not pushed and popped: kotlinc's
+            // pop-backward propagation drops the pair.
+            // Kotlin: compiler/backend/src/org/jetbrains/kotlin/codegen/optimization/PopBackwardPropagationTransformer.kt:transform
+            "Lkotlin/Unit;" if code.drop_last_unit_push() => {
+                dropped_unit = true;
+                true
+            }
             "J" | "D" => {
                 code.op(op::POP2);
                 true
@@ -4274,7 +4289,17 @@ fn inline_lambda_body<'a>(
                 true
             }
         };
-        if inline_only {
+        if inline_only
+            && dropped_unit
+            && !returns
+            && matches!(following.first(), Some(Insn::Op(op::POP)))
+        {
+            // The pair `getstatic Unit; pop` becomes a `nop` on the lambda's line.
+            if let Some(line) = lambda_end.or(call_line) {
+                raw_line(code, line);
+            }
+            code.op(op::NOP);
+        } else if inline_only {
             if !returns {
                 if popped_value {
                     // A multi-line `@InlineOnly` `Unit` lambda whose body ended in `pop` (e.g.
@@ -4326,7 +4351,10 @@ fn inline_lambda_body<'a>(
             let body_end = code.here();
             code.close_lambda_scope(scope, body_end, parameter_start);
         }
-        if !popped {
+        // Over one spilled value, the `Unit` value is pushed after its reload (a constant needs no
+        // temporary nor `swap`).
+        deferred_unit = !popped && spills.len() == 1 && result_temp.is_none();
+        if !popped && !deferred_unit {
             code.insn(Insn::Field(
                 op::GETSTATIC,
                 "kotlin/Unit".to_owned(),
@@ -4484,9 +4512,17 @@ fn inline_lambda_body<'a>(
         } else {
             code.load(kind.descriptor(), *slot);
         }
-        if result_temp.is_none() && leaves_value {
+        if result_temp.is_none() && leaves_value && !deferred_unit {
             code.op(op::SWAP);
         }
+    }
+    if deferred_unit {
+        code.insn(Insn::Field(
+            op::GETSTATIC,
+            "kotlin/Unit".to_owned(),
+            "INSTANCE".to_owned(),
+            "Lkotlin/Unit;".to_owned(),
+        ));
     }
     if let Some((slot, descriptor)) = result_temp {
         if top_level {
