@@ -3911,13 +3911,30 @@ fn inline_lambda_body<'a>(
     let scope = code.open_scope();
     // The arguments are on the stack in order, so the last one is stored first and takes the lower slot
     // (`fold { acc, s -> }`: `s` is slot 7, `acc` slot 8, as kotlinc numbers them).
+    // An unused parameter (`_`) is popped, with no slot nor local (derived from kotlinc output:
+    // `fold { acc, _ -> }` numbers `acc` and the marker as if `_` were not there).
+    let unused: Vec<bool> = (0..descriptors.len())
+        .map(|index| {
+            alias.is_none()
+                && lambda_parameters
+                    .get(index)
+                    .is_some_and(|id| code.names.get(id).is_some_and(|name| name == "_"))
+        })
+        .collect();
     let parameter_slots: Vec<u16> = match alias {
         Some(slot) => vec![slot],
         None => {
             let mut slots: Vec<u16> = descriptors
                 .iter()
+                .enumerate()
                 .rev()
-                .map(|descriptor| code.temporary(descriptor))
+                .map(|(index, descriptor)| {
+                    if unused[index] {
+                        u16::MAX
+                    } else {
+                        code.temporary(descriptor)
+                    }
+                })
                 .collect();
             slots.reverse();
             slots
@@ -3926,6 +3943,7 @@ fn inline_lambda_body<'a>(
     code.lambda_parameters_end = parameter_slots
         .iter()
         .zip(&descriptors)
+        .filter(|(slot, _)| **slot != u16::MAX)
         .map(|(slot, descriptor)| {
             slot + if matches!(descriptor.as_str(), "J" | "D") {
                 2
@@ -3985,7 +4003,19 @@ fn inline_lambda_body<'a>(
             // A primitive parameter arrives boxed, and is unboxed into its slot.
             if !descriptor.starts_with('L') {
                 crate::lambda::unbox_result(code, descriptor)?;
-                code.store(descriptor, parameter_slots[index]);
+                if unused[index] {
+                    code.op(if matches!(descriptor.as_str(), "J" | "D") {
+                        op::POP2
+                    } else {
+                        op::POP
+                    });
+                } else {
+                    code.store(descriptor, parameter_slots[index]);
+                }
+                continue;
+            }
+            if unused[index] {
+                code.op(op::POP);
                 continue;
             }
             // The element of an array that is the source has its class (`forEach` of a `String[]`).
@@ -4070,6 +4100,9 @@ fn inline_lambda_body<'a>(
             }
         }
         for (index, id) in lambda_parameters.iter().enumerate() {
+            if unused.get(index).copied().unwrap_or(false) {
+                continue;
+            }
             code.declare_at(
                 *id,
                 &descriptors[index],
