@@ -255,6 +255,9 @@ pub struct Code<'a> {
     /// Set when the last line entry is the line an inline call's expansion ends on: a `checkcast` of
     /// its value that follows is still on the expansion's last line, before the entry.
     pub(crate) line_after_expansion: bool,
+    /// The number of line entries when the last inline expansion ended: kotlinc forgets its last
+    /// line there, so the next mark of any line writes an entry.
+    pub(crate) line_reset_at: Option<usize>,
     /// Whether the expression being lowered is an argument of an inline call that kotlinc
     /// evaluates in place (`library::expand`).
     pub(crate) in_place_argument: bool,
@@ -498,6 +501,17 @@ impl<'a> Code<'a> {
         }
     }
 
+    /// A mark of `line` as kotlinc's `markLineNumber` does it: written when it differs from the last
+    /// line, or when an inline expansion has ended since the last entry (kotlinc resets its last line
+    /// after inlining).
+    // Kotlin: compiler/ir/backend.jvm/codegen/src/org/jetbrains/kotlin/backend/jvm/codegen/LineNumberMapper.kt:markLineNumber
+    pub fn line_mark(&mut self, line: u32) {
+        let reset = self.line_reset_at == Some(self.lines.len());
+        if reset || self.lines.last().is_none_or(|&(_, last)| last != line) {
+            self.line_forced(line);
+        }
+    }
+
     pub fn line_count(&self) -> usize {
         self.lines.len()
     }
@@ -599,9 +613,8 @@ impl<'a> Code<'a> {
 
     /// A line entry for a statement that follows a `Unit` statement, even on the same line.
     fn statement_line(&mut self, line: u32) {
-        let label = self.here();
         let mapped = self.map_line(line);
-        self.lines.push((label, mapped));
+        self.line_mark(mapped);
     }
 
     pub fn op(&mut self, opcode: i32) {
@@ -703,6 +716,25 @@ impl<'a> Code<'a> {
     }
 
     /// Removes the cast that ends the code so far, if there is one, and says whether it did.
+    /// Drops the cast of an erased call result (`invoke` of a function value, `Object` returned)
+    /// whose value is discarded: kotlinc casts a call's value only where it is used.
+    pub fn drop_discarded_result_cast(&mut self) {
+        let mut real = self
+            .insns
+            .iter()
+            .enumerate()
+            .rev()
+            .filter(|(_, insn)| !matches!(insn, Insn::Label(_)));
+        let (Some((_, Insn::Type(op::CHECKCAST, _))), Some((_, Insn::Method(_, _, _, called, _)))) =
+            (real.next(), real.next())
+        else {
+            return;
+        };
+        if called.ends_with(")Ljava/lang/Object;") {
+            self.drop_checkcast();
+        }
+    }
+
     pub fn drop_checkcast(&mut self) -> bool {
         // The cast is the last instruction, with only labels after it.
         let Some(at) = self
@@ -1844,7 +1876,10 @@ fn expression_inner<'a>(
             ..
         } => {
             if dispatch.is_none() && is_println(function) {
-                return println(code, facades, args, *line);
+                // `println` is an inline function: kotlinc forgets its last line after it.
+                let pushed = println(code, facades, args, *line);
+                code.line_reset_at = Some(code.line_count());
+                return pushed;
             }
             if dispatch.is_none() && function.flags.inline && function.flags.body_class.is_some() {
                 return crate::library::expand(
@@ -4753,6 +4788,23 @@ pub fn push_argument<'a>(
         other => other,
     };
     let mut pushed = expression(code, facades, value)?;
+    // A `Unit` call (a `void` method) passed as a value pushes the `Unit` object, as kotlinc
+    // materializes it (`gen(foo(s))`).
+    if pushed == "V"
+        && !is_nothing(&value.ty())
+        && function.params.get(index).is_some_and(|parameter| {
+            matches!(parameter.ty, Type::Param { .. })
+                || descriptor(&parameter.ty).is_ok_and(|d| d.starts_with('L'))
+        })
+    {
+        code.insn(Insn::Field(
+            op::GETSTATIC,
+            "kotlin/Unit".to_owned(),
+            "INSTANCE".to_owned(),
+            "Lkotlin/Unit;".to_owned(),
+        ));
+        pushed = "Lkotlin/Unit;".to_owned();
+    }
     // A value class passed for a type parameter (`listOf(Name("a"))`) is boxed (`box-impl`).
     if let Some(parameter) = function.params.get(index)
         && matches!(parameter.ty, Type::Param { .. })
@@ -8611,6 +8663,9 @@ fn statement_after<'a>(
             code.statement_call = false;
             code.elvis_statement = false;
             let pushed = pushed?;
+            if matches!(expr, Expr::Call { function, .. } if !function.flags.inline) {
+                code.drop_discarded_result_cast();
+            }
             discard(code, &pushed);
             // A call of a function that returns `Nothing` is followed by kotlinc's exception for a
             // value that cannot come back, which ends the path.

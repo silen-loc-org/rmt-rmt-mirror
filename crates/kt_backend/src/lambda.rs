@@ -340,7 +340,7 @@ pub(crate) fn lower_body<'a>(
             ..
         } if return_descriptor == UNIT => {
             block_statements(code, facades, statements)?;
-            code.line_forced(*end_line);
+            code.line_mark(*end_line);
             code.insn(Insn::Field(
                 op::GETSTATIC,
                 "kotlin/Unit".to_owned(),

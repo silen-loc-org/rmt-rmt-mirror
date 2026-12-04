@@ -343,6 +343,8 @@ fn expand_with<'a>(
     } else if nested && (ends_with_lambda || ends_with_inline) {
         code.op(op::NOP);
     }
+    // Kotlin: compiler/ir/backend.jvm/codegen/src/org/jetbrains/kotlin/backend/jvm/codegen/LineNumberMapper.kt:markLineNumberAfterInlineIfNeeded
+    code.line_reset_at = Some(code.line_count());
     let frame = code
         .frames
         .pop()

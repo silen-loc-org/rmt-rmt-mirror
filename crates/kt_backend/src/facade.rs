@@ -2075,7 +2075,9 @@ pub fn lower_function<'a>(
                 if dropped_branch {
                     code.line(*end_line);
                 } else {
-                    code.line_again(*end_line);
+                    // Kotlin: compiler/ir/backend.jvm/codegen/src/org/jetbrains/kotlin/backend/jvm/codegen/ExpressionCodegen.kt:setExtraLineNumberForVoidReturningFunction
+                    let mapped = code.map_line(*end_line);
+                    code.line_mark(mapped);
                 }
                 code.op(op::RETURN);
             }
