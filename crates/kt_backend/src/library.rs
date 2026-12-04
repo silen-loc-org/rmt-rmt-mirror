@@ -2189,8 +2189,10 @@ pub fn expand<'a>(
                     Expr::Call { function, .. }
                         if pushed == OBJECT
                             // A body with a local of its own for the parameter stores the erased
-                            // value as it is; its uses cast it (`fold(next(request)) { }`).
+                            // value as it is; its uses cast it (`fold(next(request)) { }`), as an
+                            // `@InlineOnly` body that loads it twice does (`next(r).apply { }`).
                             && library.inline_only
+                            && loads.get(&slot_of[index]).copied().unwrap_or(0) <= 1
                             && matches!(function.return_type, Type::Param { .. })
                             && matches!(value.ty(), Type::Class { .. })
                             && code::descriptor(&value.ty())
@@ -2205,7 +2207,8 @@ pub fn expand<'a>(
                     }
                     // A function value's `invoke` casts its own result, which a body with a local of
                     // its own stores erased all the same.
-                    _ if !library.inline_only
+                    _ if (!library.inline_only
+                        || loads.get(&slot_of[index]).copied().unwrap_or(0) > 1)
                         && pushed.starts_with('L')
                         && pushed != OBJECT
                         && code::is_function_invoke(value)
@@ -2949,7 +2952,6 @@ pub fn expand<'a>(
                     // A value read from a local of the body (`fold`'s accumulator) is erased: the
                     // call's use casts it, as kotlinc's cast elimination keeps that cast.
                     code.expansion_erased_value = *opcode == op::ARETURN
-                        && !library.inline_only
                         && matches!(
                             insns[..index].iter().rev().find(|insn| !matches!(insn, Insn::Label(_))),
                             Some(Insn::Var(op::ALOAD, slot)) if erased_slots.contains(&(*slot as u32))

@@ -1853,7 +1853,11 @@ fn expression_value<'a>(
         }
         // An inlined library call with a lambda leaves the value of the lambda, which has the call's
         // type. Otherwise the library's own erased value is cast to the call's type.
-        if function.flags.inline && function.flags.body_class.is_some() && is_reference(&wanted) {
+        if function.flags.inline
+            && function.flags.body_class.is_some()
+            && is_reference(&wanted)
+            && wanted != OBJECT_DESCRIPTOR
+        {
             let Expr::Call { args, .. } = expr else {
                 unreachable!("matched as a call above");
             };
