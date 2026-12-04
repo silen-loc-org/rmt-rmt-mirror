@@ -6435,7 +6435,8 @@ fn new_instance<'a>(
         }
         // The constructor call marks its line after its arguments, at the first store (kotlinc's mark
         // is deduplicated, and reset by an expansion among the arguments).
-        if call_line != 0 {
+        // A call with defaults writes no mark here (kotlinc's `LensFailure(.., cause = e)` has none).
+        if call_line != 0 && mask == 0 {
             // The line an argument's expansion wrote after it marks nothing: the call's is next.
             if code.line_after_expansion
                 && let Some(last) = code.last_line()
