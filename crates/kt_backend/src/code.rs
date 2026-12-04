@@ -724,6 +724,14 @@ impl<'a> Code<'a> {
             let label = self.here();
             self.lines.push((label, line));
         }
+        // A `goto` marks no line: the line an expansion wrote right before it (a `when` branch's
+        // value) is kotlinc's next mark, which comes after the jump.
+        if matches!(insn, Insn::Jump(op::GOTO, _))
+            && self.line_after_expansion
+            && let Some(last) = self.last_line()
+        {
+            self.drop_line_at_end(last);
+        }
         if let Some(nop_idx) = self.trailing_inline_only_nop.take()
             && matches!(insn, Insn::Jump(op::GOTO, _))
             && matches!(self.insns.get(nop_idx), Some(Insn::Op(op::NOP)))
@@ -6122,6 +6130,18 @@ fn eliminate_dead_code(
     (insns, lines, handlers)
 }
 
+/// The call's line that a branch value's expansion (of a function with a body of its own) wrote at
+/// its end marks nothing before the branch's `goto`: kotlinc's next mark is after the jump.
+fn drop_branch_call_line(code: &mut Code<'_>, value: &Expr<'_>) {
+    if let Expr::Call { function, line, .. } = value
+        && function.flags.inline
+        && function.flags.body_class.is_some()
+    {
+        let mapped = code.map_line(*line);
+        code.drop_line_at_end(mapped);
+    }
+}
+
 /// Whether an expression has an inline call with a lambda argument in it (not inside a lambda).
 fn has_inline_lambda_call(expr: &Expr<'_>) -> bool {
     let arg_has = |args: &[Argument<'_>]| {
@@ -6357,6 +6377,14 @@ fn new_instance<'a>(
         // The arguments are on the stack, then stored top first, each in the next temporary.
         let mut descriptors = Vec::with_capacity(args.len());
         for (index, argument) in args.iter().enumerate() {
+            // An argument on another line marks it where it starts; the constructor's line written at the
+            // same place (where kotlinc's moved `new` was) stays.
+            if let Argument::Value(value) = argument {
+                let start = expr_start_line(value);
+                if start != 0 && start != call_line {
+                    code.line_keeping(start);
+                }
+            }
             // An `@InlineOnly` expansion keeps its slots while the arguments are made (kotlinc's temporary
             // of the argument takes the slot after them).
             code.inline_only_argument = true;
@@ -6370,6 +6398,12 @@ fn new_instance<'a>(
         // The constructor call marks its line after its arguments, at the first store (kotlinc's mark
         // is deduplicated, and reset by an expansion among the arguments).
         if call_line != 0 {
+            // The line an argument's expansion wrote after it marks nothing: the call's is next.
+            if code.line_after_expansion
+                && let Some(last) = code.last_line()
+            {
+                code.drop_line_at_end(last);
+            }
             let mapped = code.map_line(call_line);
             code.line_mark(mapped);
         }
@@ -7860,6 +7894,7 @@ fn conditional_when<'a>(
         when_branch(code, facades, &branch.body, result)?;
         let falls_into_end = else_index.is_none() && Some(index) == last_check && !exhaustive;
         if !ends_with_return(&branch.body) && !falls_into_end {
+            drop_branch_call_line(code, &branch.body);
             code.insn(Insn::Jump(op::GOTO, end));
         }
         code.mark(next);
@@ -8270,6 +8305,7 @@ fn instance_when<'a>(
         when_branch(code, facades, &branch.body, result)?;
         let falls_into_end = else_index.is_none() && Some(index) == last_check && !exhaustive;
         if !ends_with_return(&branch.body) && !falls_into_end {
+            drop_branch_call_line(code, &branch.body);
             code.insn(Insn::Jump(op::GOTO, end));
         }
         code.mark(next);

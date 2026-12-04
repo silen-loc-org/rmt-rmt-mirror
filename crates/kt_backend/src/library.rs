@@ -4422,6 +4422,17 @@ fn inline_lambda_body<'a>(
         if boxes && box_in_scope {
             lambda::box_value(code, &result);
         }
+        // The library's cast of the `invoke` result (`checkcast Iterable` of `flatMap`'s transform) is
+        // in the lambda's scope, before the library marks its line again (derived from kotlinc output:
+        // the lambda's locals of `flatMap { it.split(..) }` end after the cast).
+        if consumed == 0
+            && !inline_only
+            && result.starts_with(['L', '['])
+            && let Some(cast @ Insn::Type(op::CHECKCAST, _)) = following.first()
+        {
+            code.insn(cast.clone());
+            consumed = 1;
+        }
         // When an `@InlineOnly` lambda's value ends with a multi-line braced `if`/`when`/`try`,
         // kotlinc emits a `nop` on that expression's closing `}` line inside the lambda's scope.
         // The lambda's return is on the line where its value ends, written again after an inline
@@ -4455,6 +4466,11 @@ fn inline_lambda_body<'a>(
                 raw_line(code, end_line);
                 code.optional_nop();
             }
+        } else if let Some(end_line) = lambda_closing_brace_line(lambda) {
+            // A value that is a multi-line braced `when`/`if`/`try` ends on its closing `}` line, with
+            // a `nop`, in a body with locals of its own too (`flatMap { when (h) { .. } }`).
+            code.line(end_line);
+            code.op(op::NOP);
         } else if let Some(end_line) = lambda_inline_call_value_end(lambda) {
             // A lambda of a function with a body of its own whose value is an inline call without
             // lambdas (`map { it.trim() }`) returns on the value's last line: the expansion reset
@@ -4466,17 +4482,6 @@ fn inline_lambda_body<'a>(
                 raw_line(code, end_line);
                 code.optional_nop();
             }
-        }
-        // The library's cast of the `invoke` result (`checkcast Iterable` of `flatMap`'s transform) is
-        // in the lambda's scope, before the library marks its line again (derived from kotlinc output:
-        // the lambda's locals of `flatMap { it.split(..) }` end after the cast).
-        if consumed == 0
-            && !inline_only
-            && result.starts_with(['L', '['])
-            && let Some(cast @ Insn::Type(op::CHECKCAST, _)) = following.first()
-        {
-            code.insn(cast.clone());
-            consumed = 1;
         }
         let body_end = code.here();
         code.close_lambda_scope(scope, body_end, parameter_start);
