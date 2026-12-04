@@ -1957,6 +1957,13 @@ pub fn lower_function<'a>(
         .clone()
         .unwrap_or_else(|| symbol.name.clone());
     code.function_descriptor = descriptor.clone();
+    code.returns_non_null = matches!(
+        symbol.return_type,
+        kt_front::types::Type::Class {
+            nullable: false,
+            ..
+        }
+    );
     if let Origin::Source { file } = &symbol.origin {
         code.file = *file;
     }

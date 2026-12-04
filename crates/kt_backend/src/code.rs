@@ -152,6 +152,9 @@ pub struct Code<'a> {
     /// The descriptor of the method being lowered, which a callable reference names as its
     /// enclosing method.
     pub function_descriptor: String,
+    /// Whether the function being lowered returns a non-null class type: a platform value it returns
+    /// with `return` is checked (`return sb.toString()`).
+    pub(crate) returns_non_null: bool,
     /// The file that the method is in, and the inline function being expanded (empty outside of one),
     /// with the first line of its body and the first virtual line that the body's lines map to.
     pub file: usize,
@@ -3332,6 +3335,24 @@ fn expression_inner<'a>(
                     // The value of an `@InlineOnly` call is returned without the `nop` that ends its expansion.
                     if code.expansion_inline_only && matches!(value.as_ref(), Expr::Call { .. }) {
                         code.drop_last_nop();
+                    }
+                    // A platform value returned for a non-null type is checked, as an expression
+                    // body's is.
+                    if code.returns_non_null
+                        && !code.is_lambda
+                        && code.frames.is_empty()
+                        && (descriptor.starts_with('L') || descriptor.starts_with('['))
+                        && let Some(text) = platform_text(value)
+                    {
+                        code.op(op::DUP);
+                        code.insn(Insn::Ldc(Constant::String(text)));
+                        code.insn(Insn::Method(
+                            op::INVOKESTATIC,
+                            "kotlin/jvm/internal/Intrinsics".to_owned(),
+                            "checkNotNullExpressionValue".to_owned(),
+                            "(Ljava/lang/Object;Ljava/lang/String;)V".to_owned(),
+                            false,
+                        ));
                     }
                     // The `return` marks its line at the return instruction, which a value on
                     // other lines (`a\n.b()`) has left.
