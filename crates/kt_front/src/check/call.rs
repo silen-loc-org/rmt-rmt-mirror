@@ -2036,9 +2036,33 @@ impl<'s, 'a> Checker<'s, 'a> {
         for (param, mapped) in params.iter().zip(&mapping) {
             call_args.push(match mapped {
                 Mapped::Single(index) => {
-                    let value = checked[*index]
+                    let mut value = checked[*index]
                         .take()
                         .unwrap_or_else(|| Checker::error_expr(line));
+                    // A lambda given for a parameter of a SAM interface (Java's `Supplier`, a `fun
+                    // interface`) is converted to it: the lambda is the interface's method.
+                    if let Expr::Lambda(lambda) = &value
+                        && lambda.sam.is_none()
+                        && param.vararg_element.is_none()
+                    {
+                        let target = inference.apply(&param.ty);
+                        if let Some(method) = self.sam_method(&target)?
+                            && let Some(id) = target.class_id().cloned()
+                        {
+                            let mut converted = (**lambda).clone();
+                            converted.sam = Some((id, method));
+                            if let Some(function) = self.sam_function_type(&target)? {
+                                converted.ty = function;
+                            }
+                            value = Expr::TypeOp {
+                                operator: crate::fir::TypeOperator::SmartCast,
+                                operand: Box::new(Expr::Lambda(Rc::new(converted))),
+                                target: target.clone(),
+                                ty: target,
+                                line,
+                            };
+                        }
+                    }
                     if param.vararg_element.is_some() {
                         Argument::Vararg(
                             vec![(args[*index].spread, value)],
