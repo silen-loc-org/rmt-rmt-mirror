@@ -2063,6 +2063,10 @@ pub fn expand<'a>(
     // A value for a type parameter is stored with its own type, which the lambdas of the expansion
     // read without a cast.
     let mut source_of: HashMap<u32, String> = HashMap::new();
+    // The library locals that hold an element of an array whose class is known (`aload a; iload i;
+    // aaload; astore e` of `fold` over a `vararg`): the element's class, which a lambda parameter
+    // given that local needs no cast to. Only casts read it; the receiver is not read in place.
+    let mut element_of: HashMap<u32, String> = HashMap::new();
     // A receiver that is already on the stack (of a safe call), and that the body reads first and
     // only once, stays there: its load in the body is left out, as kotlinc does.
     let mut skip_loads: HashSet<u32> = HashSet::new();
@@ -2690,9 +2694,18 @@ pub fn expand<'a>(
                     param_sources: (0..arguments)
                         .map(
                             |offset| match insns.get((index + offset).wrapping_sub(arguments)) {
-                                Some(Insn::Var(op::ALOAD, slot)) => {
-                                    source_of.get(&(*slot as u32)).cloned()
-                                }
+                                Some(Insn::Var(op::ALOAD, slot)) => source_of
+                                    .get(&(*slot as u32))
+                                    .or_else(|| {
+                                        // A parameter of a type parameter's type (a reified `T` of
+                                        // `enumValues<T>()`) is cast all the same.
+                                        let typed = lambda::function_types(&lambda.ty)
+                                            .ok()
+                                            .and_then(|(params, _)| params.get(offset).cloned())
+                                            .is_some_and(|ty| !matches!(ty, Type::Param { .. }));
+                                        typed.then(|| element_of.get(&(*slot as u32))).flatten()
+                                    })
+                                    .cloned(),
                                 _ => None,
                             },
                         )
@@ -2862,6 +2875,28 @@ pub fn expand<'a>(
             Insn::Var(opcode, slot) => {
                 // A library local stored from another local keeps that local's source (`acc = initial`).
                 if *opcode == op::ASTORE {
+                    let element = match index.checked_sub(3).and_then(|i| insns.get(i..index)) {
+                        Some(
+                            [
+                                Insn::Var(op::ALOAD, array),
+                                Insn::Var(op::ILOAD, _),
+                                Insn::Op(op::AALOAD),
+                            ],
+                        ) => source_of
+                            .get(&(*array as u32))
+                            .and_then(|source| source.strip_prefix('['))
+                            .filter(|element| element.starts_with(['L', '[']))
+                            .map(str::to_owned),
+                        _ => None,
+                    };
+                    match element {
+                        Some(element) => {
+                            element_of.insert(*slot as u32, element);
+                        }
+                        None => {
+                            element_of.remove(&(*slot as u32));
+                        }
+                    }
                     let copied = match index.checked_sub(1).and_then(|i| insns.get(i)) {
                         Some(Insn::Var(op::ALOAD, from)) => source_of.get(&(*from as u32)).cloned(),
                         _ => None,
