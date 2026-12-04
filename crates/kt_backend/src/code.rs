@@ -6349,6 +6349,12 @@ fn new_instance<'a>(
             pushed?;
             descriptors.push(parameter_descriptor(&constructor.params[index])?);
         }
+        // The constructor call marks its line after its arguments, at the first store (kotlinc's mark
+        // is deduplicated, and reset by an expansion among the arguments).
+        if call_line != 0 {
+            let mapped = code.map_line(call_line);
+            code.line_mark(mapped);
+        }
         // Their slots come after every other local of the method (`Code::finish`).
         let mut temporaries = vec![(0u16, String::new()); descriptors.len()];
         let mut offset = 0u16;

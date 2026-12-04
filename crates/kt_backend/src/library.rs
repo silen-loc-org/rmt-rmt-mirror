@@ -4110,8 +4110,8 @@ fn inline_lambda_body<'a>(
     if alias.is_none() {
         // The values are on the stack in order, so the last parameter is the top of the stack.
         for (index, descriptor) in descriptors.iter().enumerate().rev() {
-            // A primitive parameter arrives boxed, and is unboxed into its slot.
-            if !descriptor.starts_with('L') {
+            // A primitive parameter arrives boxed, and is unboxed into its slot (an array is a reference).
+            if !descriptor.starts_with(['L', '[']) {
                 crate::lambda::unbox_result(code, descriptor)?;
                 if unused[index] {
                     code.op(if matches!(descriptor.as_str(), "J" | "D") {
@@ -4138,10 +4138,13 @@ fn inline_lambda_body<'a>(
                 || hints_param_sources.get(index).and_then(|s| s.as_deref())
                     == Some(descriptor.as_str());
             if descriptor != OBJECT && !known {
-                code.insn(Insn::Type(
-                    op::CHECKCAST,
-                    descriptor[1..descriptor.len() - 1].to_owned(),
-                ));
+                // An array is cast by its descriptor, a class by its name.
+                let class = if descriptor.starts_with('[') {
+                    descriptor.clone()
+                } else {
+                    descriptor[1..descriptor.len() - 1].to_owned()
+                };
+                code.insn(Insn::Type(op::CHECKCAST, class));
             }
             code.store(descriptor, parameter_slots[index]);
         }
