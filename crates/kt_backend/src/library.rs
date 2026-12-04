@@ -2211,9 +2211,11 @@ pub fn expand<'a>(
             // starts with one too, as kotlinc marks the boundary.
             // An `@InlineOnly` body has no locals for its parameters, so it keeps no `nop`
             // (`RedundantNopsCleanupMethodTransformer`).
+            // The cleanup drops it when another argument follows before the body's locals start
+            // (`map { }.fold(this) { }`).
             if index == 0 && receiver_is_inline_call && !library.inline_only {
                 code.line(call_line);
-                code.op(op::NOP);
+                code.optional_nop();
             }
         }
         if let Passed::Vararg(elements) = parameter {
