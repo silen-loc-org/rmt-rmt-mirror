@@ -254,6 +254,32 @@ fn discard<'a>(code: &mut Code<'a>, descriptor: &str) {
     }
 }
 
+/// A platform value returned by a lambda of a non-null result is checked, as a function's is
+/// (`{ n -> Pattern.quote(n) }` of a `(String) -> String`).
+fn checked_platform_return<'a>(
+    code: &mut Code<'a>,
+    value: &Expr<'a>,
+    pushed: &str,
+    return_descriptor: &str,
+) {
+    if code.lambda_returns_non_null
+        && return_descriptor.starts_with('L')
+        && return_descriptor != OBJECT
+        && (pushed.starts_with('L') || pushed.starts_with('['))
+        && let Some(text) = code::platform_text(value)
+    {
+        code.op(op::DUP);
+        code.insn(Insn::Ldc(Constant::String(text)));
+        code.insn(Insn::Method(
+            op::INVOKESTATIC,
+            "kotlin/jvm/internal/Intrinsics".to_owned(),
+            "checkNotNullExpressionValue".to_owned(),
+            "(Ljava/lang/Object;Ljava/lang/String;)V".to_owned(),
+            false,
+        ));
+    }
+}
+
 /// The body of a lambda method: its statements, or its expression, then the return. A `Unit`
 /// lambda returns the `Unit` object at the lambda's line.
 /// The `invoke` of a reference class whose body is the call its lambda makes: the parameters of the
@@ -375,6 +401,7 @@ pub(crate) fn lower_body<'a>(
             if pushed == "V" {
                 return Ok(());
             }
+            checked_platform_return(code, value, &pushed, return_descriptor);
             checkcast_result(code, &pushed, return_descriptor)?;
             let lines_before = code.line_count();
             let last_before = code.last_line();
@@ -394,6 +421,7 @@ pub(crate) fn lower_body<'a>(
         expression_body => {
             code.line(expression_body.line());
             let pushed = expression(code, facades, expression_body)?;
+            checked_platform_return(code, expression_body, &pushed, return_descriptor);
             if return_descriptor == "V" {
                 discard(code, &pushed);
                 code.line_forced(line);
@@ -691,6 +719,13 @@ pub fn lambda<'a>(
     // kotlinc generates the lambda's method after the class's other methods: its inlined lines
     // are numbered when the class's methods are in order.
     let lines = facades.begin_lambda_lines(code.file);
+    body.lambda_returns_non_null = matches!(
+        ret,
+        Type::Class {
+            nullable: false,
+            ..
+        }
+    );
     let lowered = lower_body(
         &mut body,
         facades,

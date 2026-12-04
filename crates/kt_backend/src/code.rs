@@ -155,6 +155,8 @@ pub struct Code<'a> {
     /// Whether the function being lowered returns a non-null class type: a platform value it returns
     /// with `return` is checked (`return sb.toString()`).
     pub(crate) returns_non_null: bool,
+    /// Whether the lambda being lowered has a non-null class result.
+    pub(crate) lambda_returns_non_null: bool,
     /// The file that the method is in, and the inline function being expanded (empty outside of one),
     /// with the first line of its body and the first virtual line that the body's lines map to.
     pub file: usize,
