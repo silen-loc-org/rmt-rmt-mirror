@@ -1303,6 +1303,7 @@ impl<'a> Code<'a> {
         // The spill sites are instruction indices, so the `nop`s go after they are rewritten.
         let insns = remove_box_unbox(insns);
         let insns = remove_null_casts(insns);
+        let insns = simplify_known_safe_call_patterns(insns, &self.lines, &self.handlers);
         let lines = drop_duplicate_lines(&insns, self.lines);
         let insns = remove_redundant_nops(insns, &lines, &locals, &self.handlers);
         CodeNode {
@@ -5560,6 +5561,236 @@ fn remove_box_unbox(insns: Vec<Insn>) -> Vec<Insn> {
         }
         out.push(insns[index].clone());
         index += 1;
+    }
+    out
+}
+
+/// kotlinc's rewrite of a value loaded for a null check and loaded again right after it: `aload v;
+/// ifnonnull L; .. L: aload v` keeps the value on the stack (`aload v; dup; ifnonnull L; pop; ..
+/// L:`), with a `swap` when one load (`aload x`, or a one-slot `getstatic`) comes first; `aload v;
+/// ifnull L; aload v` likewise, with the `pop` at `L` when every jump to `L` is such a check.
+/// Applies to any local (`if (v == null) a else f(v)` of a parameter), not only temporaries.
+// Kotlin: compiler/backend/src/org/jetbrains/kotlin/codegen/optimization/temporaryVals/TemporaryVariablesEliminationTransformer.kt:simplifyKnownSafeCallPatterns
+fn simplify_known_safe_call_patterns(
+    insns: Vec<Insn>,
+    lines: &[(usize, u32)],
+    handlers: &[TryCatchNode],
+) -> Vec<Insn> {
+    let line_labels: HashSet<usize> = lines.iter().map(|(label, _)| *label).collect();
+    let mut position: HashMap<usize, usize> = HashMap::new();
+    for (index, insn) in insns.iter().enumerate() {
+        if let Insn::Label(label) = insn {
+            position.insert(*label, index);
+        }
+    }
+    // The next instruction after `index` that is not a label, unless a label in between has a line
+    // (in kotlinc's list a line number node sits there, and the pattern does not match).
+    let next_real = |index: usize| -> Option<usize> {
+        let mut at = index + 1;
+        while let Some(insn) = insns.get(at) {
+            match insn {
+                Insn::Label(label) if line_labels.contains(label) => return None,
+                Insn::Label(_) => at += 1,
+                _ => return Some(at),
+            }
+        }
+        None
+    };
+    // The labels at the position of `label` (only labels between them).
+    let group = |label: usize| -> Vec<usize> {
+        let Some(&at) = position.get(&label) else {
+            return Vec::new();
+        };
+        let mut start = at;
+        while start > 0 && matches!(insns[start - 1], Insn::Label(_)) {
+            start -= 1;
+        }
+        let mut end = at;
+        while matches!(insns.get(end + 1), Some(Insn::Label(_))) {
+            end += 1;
+        }
+        insns[start..=end]
+            .iter()
+            .filter_map(|insn| match insn {
+                Insn::Label(label) => Some(*label),
+                _ => None,
+            })
+            .collect()
+    };
+    // The jumps into a position, and whether the code before it falls through into it.
+    let predecessors = |labels: &[usize]| -> (Vec<usize>, bool) {
+        let mut jumps = Vec::new();
+        let mut other = false;
+        for (index, insn) in insns.iter().enumerate() {
+            match insn {
+                Insn::Jump(_, target) if labels.contains(target) => jumps.push(index),
+                Insn::TableSwitch {
+                    default,
+                    labels: targets,
+                    ..
+                }
+                | Insn::LookupSwitch {
+                    default,
+                    labels: targets,
+                    ..
+                } if labels.contains(default) || targets.iter().any(|t| labels.contains(t)) => {
+                    other = true;
+                }
+                _ => {}
+            }
+        }
+        if handlers.iter().any(|h| labels.contains(&h.handler)) {
+            other = true;
+        }
+        let first = labels
+            .first()
+            .and_then(|label| position.get(label))
+            .copied()
+            .unwrap_or(0);
+        let falls = insns[..first]
+            .iter()
+            .rev()
+            .find(|insn| !matches!(insn, Insn::Label(_)))
+            .is_some_and(|insn| {
+                !matches!(
+                    insn,
+                    Insn::Jump(op::GOTO, _)
+                        | Insn::Op(op::IRETURN..=op::RETURN | op::ATHROW)
+                        | Insn::TableSwitch { .. }
+                        | Insn::LookupSwitch { .. }
+                )
+            });
+        (jumps, other || falls)
+    };
+    let is_aload = |index: usize, slot: i32| matches!(insns.get(index), Some(Insn::Var(op::ALOAD, s)) if *s == slot);
+    let one_slot_static = |index: usize| matches!(insns.get(index), Some(Insn::Field(op::GETSTATIC, _, _, desc)) if desc != "J" && desc != "D");
+    let mut removed: HashSet<usize> = HashSet::new();
+    let mut before: HashMap<usize, Vec<Insn>> = HashMap::new();
+    let mut after: HashMap<usize, Vec<Insn>> = HashMap::new();
+    let mut done_labels: HashSet<usize> = HashSet::new();
+    for index in 0..insns.len() {
+        let Insn::Var(op::ALOAD, slot) = insns[index] else {
+            continue;
+        };
+        if removed.contains(&index) {
+            continue;
+        }
+        let Some(jump) = next_real(index) else {
+            continue;
+        };
+        match insns[jump] {
+            Insn::Jump(op::IFNONNULL, target) => {
+                if before.contains_key(&jump) {
+                    continue;
+                }
+                let labels = group(target);
+                let (jumps, other) = predecessors(&labels);
+                if other || jumps != [jump] {
+                    continue;
+                }
+                // The instruction right after the target label (no line number in between).
+                let Some(&at) = position.get(&target) else {
+                    continue;
+                };
+                if line_labels.contains(&target) {
+                    continue;
+                }
+                let Some(first) = next_real(at) else { continue };
+                if is_aload(first, slot) {
+                    before.entry(jump).or_default().push(Insn::Op(op::DUP));
+                    after.entry(jump).or_default().push(Insn::Op(op::POP));
+                    removed.insert(first);
+                } else if matches!(insns[first], Insn::Var(op::ALOAD, _)) || one_slot_static(first)
+                {
+                    let Some(second) = next_real(first) else {
+                        continue;
+                    };
+                    if !is_aload(second, slot) {
+                        continue;
+                    }
+                    before.entry(jump).or_default().push(Insn::Op(op::DUP));
+                    after.entry(jump).or_default().push(Insn::Op(op::POP));
+                    after.entry(first).or_default().push(Insn::Op(op::SWAP));
+                    removed.insert(second);
+                }
+            }
+            Insn::Jump(op::IFNULL, target) => {
+                if done_labels.contains(&target) {
+                    continue;
+                }
+                let labels = group(target);
+                let (jumps, other) = predecessors(&labels);
+                if other || jumps.is_empty() {
+                    continue;
+                }
+                // Each jump is `aload v; ifnull L` followed by a load of `v` (after one other load).
+                let mut parts: Vec<(usize, Option<usize>, usize)> = Vec::new();
+                for &part in &jumps {
+                    let Insn::Jump(op::IFNULL, _) = insns[part] else {
+                        break;
+                    };
+                    let Some(load) = insns[..part]
+                        .iter()
+                        .rposition(|insn| !matches!(insn, Insn::Label(_)))
+                    else {
+                        break;
+                    };
+                    let Insn::Var(op::ALOAD, v) = insns[load] else {
+                        break;
+                    };
+                    if next_real(load) != Some(part) {
+                        break;
+                    }
+                    let Some(first) = next_real(part) else { break };
+                    if is_aload(first, v) {
+                        parts.push((part, None, first));
+                    } else if matches!(insns[first], Insn::Var(op::ALOAD, _))
+                        || one_slot_static(first)
+                    {
+                        let Some(second) = next_real(first) else {
+                            break;
+                        };
+                        if !is_aload(second, v) {
+                            break;
+                        }
+                        parts.push((part, Some(first), second));
+                    } else {
+                        break;
+                    }
+                }
+                if parts.len() != jumps.len() {
+                    continue;
+                }
+                for (part, swap_after, load) in parts {
+                    before.entry(part).or_default().push(Insn::Op(op::DUP));
+                    removed.insert(load);
+                    if let Some(first) = swap_after {
+                        after.entry(first).or_default().push(Insn::Op(op::SWAP));
+                    }
+                }
+                let Some(&at) = position.get(&target) else {
+                    continue;
+                };
+                after.entry(at).or_default().push(Insn::Op(op::POP));
+                done_labels.insert(target);
+            }
+            _ => {}
+        }
+    }
+    if removed.is_empty() && before.is_empty() {
+        return insns;
+    }
+    let mut out = Vec::with_capacity(insns.len() + 4);
+    for (index, insn) in insns.into_iter().enumerate() {
+        if let Some(inserted) = before.remove(&index) {
+            out.extend(inserted);
+        }
+        if !removed.contains(&index) {
+            out.push(insn);
+        }
+        if let Some(inserted) = after.remove(&index) {
+            out.extend(inserted);
+        }
     }
     out
 }
