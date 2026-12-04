@@ -4,6 +4,11 @@ rmt is a Rust port of the Kotlin/JVM compiler, modeled on
 [pingdotgg/ts-rust](https://github.com/pingdotgg/ts-rust). The goal and the ordered steps are in
 `docs/ROADMAP.md`. Read it first, then this file.
 
+## Always use the caveman skill
+
+- Every agent session on rmt uses the `caveman` skill. Load it at the start of the session, before
+  any other work, and keep to it for the whole session.
+
 ## Work until the roadmap is done
 
 - An agent that works on rmt keeps going until every row of the roadmap table is done, including
