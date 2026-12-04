@@ -1997,8 +1997,11 @@ pub fn expand<'a>(
         pushed_receiver = Some(pushed);
         // A receiver that is an inline call is stored first: the call's line is on the `nop` that
         // starts the body (below).
+        // A receiver of a function with a body of its own keeps its store (its parameter has a local),
+        // so the line follows the store (`filterNotNull()\n.flatMap { }`).
         if deferred_call_line
             && !receiver_is_inline_call
+            && library.inline_only
             && loads.get(&slot_of[0]).copied().unwrap_or(0) <= 1
         {
             code.line(call_line);
@@ -3441,6 +3444,41 @@ fn lambda_inline_value_end(lambda: &Lambda<'_>) -> Option<u32> {
     }
 }
 
+/// The last line of a lambda's value that is a call of an inline function without lambda
+/// arguments (`it.trim()`).
+fn lambda_inline_call_value_end(lambda: &Lambda<'_>) -> Option<u32> {
+    // A callable reference inlined as a lambda has no lines.
+    if lambda.from_reference {
+        return None;
+    }
+    let last = match &*lambda.body {
+        Expr::Block { statements, .. } => match statements.last() {
+            Some(Statement::Expr(expr)) => expr,
+            _ => return None,
+        },
+        other => other,
+    };
+    match last {
+        Expr::Call {
+            function,
+            args,
+            line,
+            end_line,
+            ..
+        } if function.flags.inline
+            && !args.iter().any(|argument| {
+                matches!(
+                    argument,
+                    Argument::Value(Expr::Lambda(_) | Expr::CallableReference { .. })
+                )
+            }) =>
+        {
+            Some(if *end_line != 0 { *end_line } else { *line })
+        }
+        _ => None,
+    }
+}
+
 /// The last line of a lambda's value that is a call of a function that is not inline (or a
 /// constructor call) spanning lines (`let { xs.joinToString(\n ..) }`).
 fn lambda_call_value_end(lambda: &Lambda<'_>) -> Option<u32> {
@@ -4052,7 +4090,7 @@ fn inline_lambda_body<'a>(
     } else {
         // A reference of another type (a generic getter's `Object`) is cast to the result.
         crate::lambda::checkcast_result(code, &pushed, &result)?;
-        let consumed = match unboxing(&result, following) {
+        let mut consumed = match unboxing(&result, following) {
             Some(()) => 2,
             None => 0,
         };
@@ -4095,6 +4133,28 @@ fn inline_lambda_body<'a>(
                 raw_line(code, end_line);
                 code.optional_nop();
             }
+        } else if let Some(end_line) = lambda_inline_call_value_end(lambda) {
+            // A lambda of a function with a body of its own whose value is an inline call without
+            // lambdas (`map { it.trim() }`) returns on the value's last line: the expansion reset
+            // kotlinc's last line, so the return marks it again, on a `nop` (`processReturns`).
+            if !code.ends_with_nop()
+                && (code.line_reset_at == Some(code.line_count())
+                    || code.last_line() != Some(end_line))
+            {
+                raw_line(code, end_line);
+                code.optional_nop();
+            }
+        }
+        // The library's cast of the `invoke` result (`checkcast Iterable` of `flatMap`'s transform) is
+        // in the lambda's scope, before the library marks its line again (derived from kotlinc output:
+        // the lambda's locals of `flatMap { it.split(..) }` end after the cast).
+        if consumed == 0
+            && !inline_only
+            && result.starts_with(['L', '['])
+            && let Some(cast @ Insn::Type(op::CHECKCAST, _)) = following.first()
+        {
+            code.insn(cast.clone());
+            consumed = 1;
         }
         let body_end = code.here();
         code.close_lambda_scope(scope, body_end, parameter_start);

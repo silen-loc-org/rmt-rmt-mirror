@@ -611,6 +611,17 @@ impl<'a> Code<'a> {
     }
 
     /// A line entry at the current place, even when the line is the last one's.
+    /// Whether the last instruction is a `nop` (an expansion's end).
+    pub fn ends_with_nop(&self) -> bool {
+        matches!(
+            self.insns
+                .iter()
+                .rev()
+                .find(|insn| !matches!(insn, Insn::Label(_))),
+            Some(Insn::Op(op::NOP | OPTIONAL_NOP))
+        )
+    }
+
     /// The line of the last line entry.
     pub fn last_line(&self) -> Option<u32> {
         self.lines.last().map(|&(_, line)| line)
