@@ -1872,9 +1872,16 @@ pub fn expand<'a>(
     // A pure constant or a (non-inline) call receiver of a 1-arg `@InlineOnly` function (`"...".toRegex()`,
     // `greet().uppercase()`) loaded once in the body is pushed in-place at its `aload` instead of being stored in a
     // temporary local.
+    // So is any argument without inline calls (`error("..$x..")`: kotlinc evaluates the template after
+    // the body's `new; dup`, as `canInlineArgumentsInPlace` allows instructions before the load).
+    // Kotlin: compiler/backend/src/org/jetbrains/kotlin/codegen/inline/inlineArgumentsInPlace.kt:canInlineArgumentsInPlace
     let mut const_receiver: Option<&Expr<'a>> = if library.inline_only
         && passed.len() == 1
-        && let Passed::Value(Expr::Const { .. }) = &passed[0]
+        && let Passed::Value(value) = &passed[0]
+        && (matches!(value, Expr::Const { .. })
+            || movable_argument(facades, value) == Some(false)
+                && !matches!(value, Expr::GetLocal { id, .. } if *id == code::STACKED)
+                && code.at_elvis_null_branch())
         && receiver.is_none()
         && !stored.contains(&slot_of[0])
         && loads.get(&slot_of[0]) == Some(&1)
@@ -2016,6 +2023,19 @@ pub fn expand<'a>(
         || const_receiver.is_some())
         && code.take_line_at_end(call_line))
     .then_some(call_line);
+    // A receiver-less argument moved into the body on the call's line leaves kotlinc's line entry of
+    // the call behind its label, which the argument's move puts after it: the entry has offset 0
+    // (derived from kotlinc output: `s ?: error("..$n..")` has `line 3: 6`, `line 3: 0`).
+    // Kotlin: compiler/backend/src/org/jetbrains/kotlin/codegen/inline/InplaceArgumentsMethodTransformer.kt:transformCall
+    if receiver.is_none()
+        && !code.in_reference
+        && code.at_local_elvis_null_branch()
+        && let Some(argument) = const_receiver
+        && (argument.line() == call_line || argument.line() == 0)
+    {
+        let mapped = code.map_line(call_line);
+        code.line_at_method_start(mapped);
+    }
     // The body's line (the call's) is before the arguments, which kotlinc moves into the body. An
     // argument with an inline call in it leaves a `nop` on the line where it was.
     if in_place && code.in_reference {
@@ -3049,6 +3069,14 @@ pub fn expand<'a>(
                     let pushed = expression(code, facades, expr)?;
                     if let Some(receiver_type) = &function.receiver {
                         code::check_platform_receiver(code, expr, &pushed, receiver_type);
+                    }
+                    // A primitive given for a reference parameter (`error(n)` of an `Int`) is boxed.
+                    if !pushed.starts_with(['L', '['])
+                        && descriptors
+                            .first()
+                            .is_some_and(|d| d.starts_with(['L', '[']))
+                    {
+                        crate::lambda::box_value(code, &pushed);
                     }
                 } else if *opcode == op::ALOAD && swap_second && *slot as u32 == slot_of[1] {
                     swap_second = false;

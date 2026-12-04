@@ -625,6 +625,46 @@ impl<'a> Code<'a> {
         )
     }
 
+    /// Whether the code ends with an elvis's null branch start (`ifnonnull L; pop`).
+    pub fn at_elvis_null_branch(&self) -> bool {
+        let mut real = self
+            .insns
+            .iter()
+            .rev()
+            .filter(|insn| !matches!(insn, Insn::Label(_)));
+        matches!(
+            (real.next(), real.next()),
+            (Some(Insn::Op(op::POP)), Some(Insn::Jump(op::IFNONNULL, _)))
+        )
+    }
+
+    /// Whether the code ends with the null branch of an elvis over a local (`aload; dup; ifnonnull L;
+    /// pop`).
+    pub fn at_local_elvis_null_branch(&self) -> bool {
+        let mut real = self
+            .insns
+            .iter()
+            .rev()
+            .filter(|insn| !matches!(insn, Insn::Label(_)));
+        matches!(
+            (real.next(), real.next(), real.next(), real.next()),
+            (
+                Some(Insn::Op(op::POP)),
+                Some(Insn::Jump(op::IFNONNULL, _)),
+                Some(Insn::Op(op::DUP)),
+                Some(Insn::Var(op::ALOAD, _))
+            )
+        )
+    }
+
+    /// A line entry at the method's first label (offset 0), in table order after the entries so far.
+    pub fn line_at_method_start(&mut self, line: u32) {
+        if let Some(Insn::Label(first)) = self.insns.first() {
+            let first = *first;
+            self.lines.push((first, line));
+        }
+    }
+
     /// The line of the last line entry.
     pub fn last_line(&self) -> Option<u32> {
         self.lines.last().map(|&(_, line)| line)
@@ -6514,6 +6554,15 @@ fn call_static_extension<'a>(
             "(Ljava/lang/Object;Ljava/lang/String;)V".to_owned(),
             false,
         ));
+        // kotlinc casts the platform value to its non-null type, a cast its redundant-cast
+        // elimination drops except in a method with a reified marker, which it does not optimize.
+        // Kotlin: compiler/backend/src/org/jetbrains/kotlin/codegen/optimization/RedundantCheckCastElimination.kt:transform
+        if code.reified_marker && pushed.starts_with('L') && pushed != OBJECT_DESCRIPTOR {
+            code.insn(Insn::Type(
+                op::CHECKCAST,
+                pushed[1..pushed.len() - 1].to_owned(),
+            ));
+        }
     }
     if pushed != wanted {
         checkcast_parameter(code, receiver, &pushed, receiver_type)?;
