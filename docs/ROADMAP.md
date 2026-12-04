@@ -20,7 +20,7 @@ kotlinc (`javap -v -p`) is written down as the next thing to learn.
 An agent works on this roadmap until every row is done, not until one step is done. After a step is
 committed, the next open row is the next piece of work. The roadmap is finished when the table has
 no open rows and step 16 is done. The agent stops early only for a blocker that the user must
-decide or that cannot be worked around, as described in `AGENTS.md`.
+decide or that cannot be worked around, as described in `CLAUDE.md`.
 
 ## Steps
 

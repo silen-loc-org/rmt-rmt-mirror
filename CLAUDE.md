@@ -1,6 +1,58 @@
 # rmt instructions for Claude
 
-Read `AGENTS.md` and `docs/ROADMAP.md` first; they hold the working rules and the plan.
+rmt is a Rust port of the Kotlin/JVM compiler, modeled on
+[pingdotgg/ts-rust](https://github.com/pingdotgg/ts-rust). The goal and the ordered steps are in
+`docs/ROADMAP.md`. Read it first, then this file.
+
+## Always use the caveman skill
+
+- Every agent session on rmt uses the `caveman` skill. Load it at the start of the session, before
+  any other work, and keep to it for the whole session.
+
+## Work until the roadmap is done
+
+- An agent that works on rmt keeps going until every row of the roadmap table is done, including
+  step 16. Finishing one step or sub-step is not a stopping point: after its commit, the agent
+  takes the next open row in order and continues.
+- Stop only for a blocker: a decision that only the user can make (ask it with the question tool),
+  or a missing resource that cannot be worked around (a tool that is not installed, a source that
+  is not available at the pinned commit, no network). Explain the blocker and what was tried.
+- Narrow steps are allowed, but what they leave out becomes new rows in the roadmap, so
+  "done" still means the whole table is done.
+- Progress reports are measured (fixture counts, probe results), and they are given in the
+  course of the work. They do not end the turn.
+
+## Source of truth
+
+- `UPSTREAM.json` pins the upstream revision: JetBrains/kotlin tag `v2.4.21`, commit
+  `9180ce6a7a7d3627f88b424717583f28ddca052d`, and the kotlinc 2.4.21 oracle. Port only that revision.
+- The oracle is `kotlinc` 2.4.21 from mise. Byte equality with its output is the bar, including
+  constant-pool order, `StackMapTable`, `LocalVariableTable`, `LineNumberTable`, `kotlin.Metadata`
+  and `.kotlin_module`.
+- Upstream sources for a rule are fetched at the pinned commit. Cite the path and line in code
+  comments (`// Kotlin: <path>:<function>`). Guessing a rule is not allowed; if the source is not
+  available, derive the rule from kotlinc output and say so in the comment.
+
+## Procedure for each change
+
+1. Write the fixture: `tests/fixtures/<name>/main.kt` (or `tests/pending/<name>/` while it is not
+   yet passing, so it does not break the protected set).
+2. Generate the baseline with the pinned kotlinc, from the project directory (mise must resolve
+   the tool):
+   `kotlinc tests/fixtures/<name>/main.kt -d tests/fixtures/<name>/expected`
+   Never edit `expected/` by hand.
+3. Build: `mise run build`. Run `target/release/rmt tests/fixtures/<name>/main.kt -d /tmp/x`.
+4. Compare file by file with `cmp`. For a difference, diff `javap -c -p -v` output of both sides;
+   the diff shows the missing instruction, attribute or constant-pool entry.
+5. Hill-climb: change one thing, keep it only if the corpus moves forward.
+6. `mise run fmt`, then `mise run ci` (fmt check, clippy with `-D warnings`, nextest) and
+   `mise run corpus-fast` (every fixture compiled with rmt in parallel and compared with its
+   committed `expected/`, in about a second) must both pass. On a project step, also
+   `mise run project-fast` (2 s; it writes `target/project/http4k-core/identical.txt`, and `comm`
+   with the list from before the change shows any class the change lost).
+7. Update the status row in `docs/ROADMAP.md`, commit on the working branch, then fast-forward
+   `main` (the main checkout is `/home/silen/rmt`, which is a worktree-shared repo).
+8. Push only when asked.
 
 ## Always use the fast checks
 
@@ -10,3 +62,56 @@ Read `AGENTS.md` and `docs/ROADMAP.md` first; they hold the working rules and th
   tests/projects/http4k-core` (`mise run project-fast`). kotlinc's output is cached, so only rmt runs.
 - Do not run the slow gates (`mise run corpus`, the full `mise run project`) unless the user asks.
   Run kotlinc only to create the baseline of a new fixture, once.
+
+## Things learned from kotlinc output (do not rediscover them)
+
+- Constant pool order follows ASM: an entry is created when it is first requested, and a request
+  creates the entries it depends on first (class before its name, Methodref after its class and
+  name-and-type). Attribute names are created at serialization time, in this order per method:
+  `Code`, `StackMapTable`, `LineNumberTable`, `LocalVariableTable`,
+  `RuntimeInvisibleParameterAnnotations`. Class-level: `SourceFile`, `RuntimeVisibleAnnotations`.
+- Local variable names are added to the pool when the method is finished, in table order
+  (closed scopes first in close order, then parameters).
+- Method-level annotations and parameter annotations are created at the start of the method.
+- `StackMapTable`: a frame is the locals definitely assigned on every path (definite assignment),
+  with a stack. Frames are `same`, `same_locals_1_stack_item`, `append`, `chop` or `full`, chosen
+  by comparing with the previous frame. Loop heads always get a frame. A frame's class entries are
+  created when the method finishes.
+- `if (a op b)` jumps on the negated comparison. `iinc` for `x = x + c` and `x = x - c` with a
+  small constant. `iconst_m1..5`, then `bipush`, `sipush`, `ldc`.
+- `println(v)`: a parameter or local is loaded after `System.out`; any other value is computed
+  first, then `System.out`, then `swap`. An `Int` value that is not a parameter goes through a
+  temporary local.
+- String templates: a single `$name` is `String.valueOf`; otherwise a `StringBuilder`, with a
+  one-character literal appended as `char`, a longer literal as `String`, `Int` values as `int`.
+- Non-null `String` parameters get `Intrinsics.checkNotNullParameter` and `@NotNull`. Nullable
+  ones get `@Nullable` and no check. A `String` return gets a method-level `@NotNull`.
+- `?:` is `dup; ifnonnull; pop; <right>`. `!!` is `dup; Intrinsics.checkNotNull`.
+- `when` over a class value with `is` branches: the subject is copied to a temporary only with two or
+  more checks (one check reads it directly), and the temporary's slot is free after the `when`. Each
+  branch's line is set at its `instanceof`, then `ifeq` to the next check and `goto end` unless the
+  branch returns. Without `else`, the last failed check falls to `new NoWhenBranchMatchedException`,
+  `dup`, `<init>`, `athrow` on the `when` line. The checks read the temporary. A member call on a
+  smart-cast parameter loads the parameter and `checkcast`s it to the subclass first; passing it on
+  as its declared type needs no cast.
+- `val t = p` copies a class-typed parameter: kotlinc keeps the local and does not fold the `when`
+  over it. A local built by a constructor call is folded (kotlinc rejects `is` checks on it that can
+  never match), so rmt refuses it.
+- A subclass value passed for a superclass parameter is `checkcast` to the parameter's class, as
+  `String` for `CharSequence` is. A value of the same class gets no cast. Class-typed parameters get
+  `checkNotNullParameter` and `@NotNull` as `String` parameters do.
+- Int expressions made of literals are folded at compile time with JVM wrapping, so `1 + 2 * 3` is
+  `bipush 7`; a division by zero is not folded.
+- A module name other than `main` is written into the metadata of every class and file facade as field
+  101 (a string index, last in the message). `main`, given or not, writes nothing.
+- Metadata is protobuf: messages are written in field-number order, not call order. Strings are
+  numbered in first-use order, predefined class names (`kotlin/Unit`, `kotlin/Int`, ...) are stored
+  as predefined indices, and nullable types carry the nullable flag before the class name.
+- A class's `kotlin.Metadata` has `k=1`, `Class` with `fq_name`, `supertype`, `constructor` (with
+  the `<init>` JVM signature), and `function` messages with value parameters.
+
+## Working style
+
+- One writer per file. Keep the change set to one step of the roadmap.
+- Failing fixtures live in `tests/pending/`, not `tests/fixtures/`.
+- Report measured outcomes (fixtures byte-identical, tests passing) rather than expectations.
