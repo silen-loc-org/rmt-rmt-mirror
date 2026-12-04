@@ -2083,8 +2083,15 @@ pub fn lower_function<'a>(
             }
         }
         Some(expression) => {
-            code.line(expression.line());
+            // A class reference marks no line: the body's line is the return's (`= T::class`).
+            let marks = !matches!(expression, Expr::ClassLiteral { .. });
+            if marks {
+                code.line(expression.line());
+            }
             let pushed = code::expression(&mut code, facades, expression)?;
+            if !marks {
+                code.line(expression.line());
+            }
             // A platform value checked at the return has no closing line after its check, as
             // kotlinc writes it (`Throwable.asString` of `BiDiMappingKt`).
             let mut platform_checked = false;
