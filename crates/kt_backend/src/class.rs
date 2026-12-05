@@ -5655,6 +5655,7 @@ fn anonymous_class<'a>(
         }
         None => checked.property_owner.as_ref().map(|owner| {
             let owner_name = owner.internal_name();
+            let is_companion = facades.companion_of(&owner_name).is_some();
             // A companion property of a non-interface class is initialized in the outer class's
             // `<clinit>`; a companion property of an interface stays in the companion's `<clinit>`.
             let enclosing = match facades.companion_of(&owner_name) {
@@ -5667,7 +5668,13 @@ fn anonymous_class<'a>(
                 .captures
                 .iter()
                 .any(|(capture, _)| matches!(capture, kt_front::fir::Capture::Local { .. }));
-            let method = captures_parameter
+            // An instance property's initializer runs in the constructor, which encloses an object that
+            // it makes, with or without a captured parameter (`Spec.<init>` for `open val multi = object`,
+            // `Spec$hidden$1` for `private val hidden`, `anonapprox15r35ay`).
+            // Kotlin: compiler/ir/backend.jvm/src/org/jetbrains/kotlin/backend/jvm/codegen/ClassCodegen.kt:generateInnerAndOuterClasses
+            let instance_property =
+                !captures_parameter && !is_companion && !code::is_object_class(&enclosing);
+            let method = (captures_parameter || instance_property)
                 .then(|| facades.primary_constructor(&enclosing))
                 .flatten()
                 .map(|descriptor| ("<init>".to_owned(), descriptor.to_owned()));
