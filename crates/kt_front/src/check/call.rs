@@ -1970,7 +1970,9 @@ impl<'s, 'a> Checker<'s, 'a> {
                     }
                     _ => None,
                 });
+            self.lambda_callee = Some(name.to_owned());
             let lambda_expr = self.lambda(lambda, Some(&target), label);
+            self.lambda_callee = None;
             self.lambda_result_bound = None;
             let lambda_expr = lambda_expr?;
             // A lambda whose body is `Nothing` returns `Nothing`, which its type does not say until the result

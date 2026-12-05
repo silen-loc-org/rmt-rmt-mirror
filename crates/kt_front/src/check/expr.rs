@@ -2861,9 +2861,16 @@ impl<'s, 'a> Checker<'s, 'a> {
     ) -> Result<Expr<'a>, String> {
         let hidden = self.hide_constructor_parameters();
         let bound = self.lambda_result_bound.take();
+        let callee = self.lambda_callee.take();
         let result = self.lambda_body(lambda, expected, label, bound);
         self.restore_scopes(hidden);
-        result
+        let mut result = result?;
+        if let Expr::Lambda(value) = &mut result
+            && let Some(value) = Rc::get_mut(value)
+        {
+            value.receiver_name = callee;
+        }
+        Ok(result)
     }
 
     /// Removes the constructor parameters of a property initializer from the scopes, so that a
@@ -3088,6 +3095,7 @@ impl<'s, 'a> Checker<'s, 'a> {
             local_number: 0,
             lambda_ordinal: None,
             local_path: String::new(),
+            receiver_name: None,
         };
         value.captures = Captures::of_lambda(&self.locals, &value, &self.local_captures);
         Ok(Expr::Lambda(Rc::new(value)))
@@ -3129,6 +3137,7 @@ impl<'s, 'a> Checker<'s, 'a> {
             local_number: 0,
             lambda_ordinal: None,
             local_path: String::new(),
+            receiver_name: None,
         };
         value.captures = Captures::of_lambda(&self.locals, &value, &self.local_captures);
         Ok(Expr::Lambda(Rc::new(value)))

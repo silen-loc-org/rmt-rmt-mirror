@@ -178,6 +178,9 @@ pub struct Lambda<'a> {
     /// the lambda (`g` in `MainKt$f$g$1` for `val g = { ... }`, `1` for a lambda in the body of
     /// lambda `$1`), joined with `$`; empty when the lambda is directly in its scope.
     pub local_path: String,
+    /// The function that the lambda is an argument of, which names its receiver parameter (`$this$apply`);
+    /// `None` for a lambda that is not an argument of a call (`<this>`).
+    pub receiver_name: Option<String>,
 }
 
 #[derive(Clone)]

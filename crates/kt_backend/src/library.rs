@@ -1408,6 +1408,7 @@ pub(crate) fn reference_lambda<'a>(
         local_number: 0,
         lambda_ordinal: None,
         local_path: String::new(),
+        receiver_name: None,
     })
 }
 
@@ -1465,6 +1466,7 @@ pub(crate) fn property_lambda<'a>(
         local_number: 0,
         lambda_ordinal: None,
         local_path: String::new(),
+        receiver_name: None,
     })
 }
 

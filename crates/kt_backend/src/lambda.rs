@@ -659,11 +659,18 @@ pub fn lambda<'a>(
     // the lambda is that parameter.
     let declared = if let Some(receiver) = &lambda.receiver {
         let descriptor = code::descriptor(receiver)?;
-        let slot = body.anonymous_parameter("<this>", &descriptor, start);
+        // A lambda that is an argument of a call names its receiver after the call (`$this$apply`, kotlinc's
+        // inline `apply` and a user function alike); any other lambda's receiver is `<this>`.
+        // Kotlin: compiler/ir/backend.jvm/codegen/src/org/jetbrains/kotlin/backend/jvm/codegen/ExpressionCodegen.kt:visitFunctionReference
+        let receiver_name = lambda
+            .receiver_name
+            .as_ref()
+            .map_or_else(|| "<this>".to_owned(), |name| format!("$this${name}"));
+        let slot = body.anonymous_parameter(&receiver_name, &descriptor, start);
         body.receiver = Some(slot);
         if descriptor.starts_with('L') && !code::is_nullable(receiver) {
             body.insn(Insn::Var(op::ALOAD, i32::from(slot)));
-            body.insn(Insn::Ldc(Constant::String("<this>".to_owned())));
+            body.insn(Insn::Ldc(Constant::String(receiver_name.clone())));
             body.insn(Insn::Method(
                 op::INVOKESTATIC,
                 "kotlin/jvm/internal/Intrinsics".to_owned(),

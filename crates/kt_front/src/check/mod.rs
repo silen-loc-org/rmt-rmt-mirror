@@ -247,6 +247,8 @@ pub struct Checker<'s, 'a> {
     /// The upper bound of the result variable of the lambda being checked, which its body is
     /// checked against (see `Checker::lambda`).
     pub lambda_result_bound: Option<Type>,
+    /// The function whose argument the next lambda is (`Lambda::receiver_name`), taken by `lambda`.
+    pub lambda_callee: Option<String>,
     /// Calls whose type variables were fixed without constraints: (callee address, line).
     pub unconstrained: std::collections::HashSet<(usize, u32)>,
     /// How deep inference of implicit types has nested, to stop cycles.
@@ -437,6 +439,7 @@ impl<'s, 'a> Checker<'s, 'a> {
             lambda_keys: Vec::new(),
             lambda_mismatch: false,
             lambda_result_bound: None,
+            lambda_callee: None,
             unconstrained: std::collections::HashSet::new(),
             depth: 0,
         }
