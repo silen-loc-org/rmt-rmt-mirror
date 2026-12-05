@@ -1750,6 +1750,41 @@ pub fn expand<'a>(
         slot_of.push(next_parameter);
         next_parameter += Kind::width(descriptor);
     }
+    // A lambda the body only passes on as a value (`transform` of `String.replace(regex, transform)`, given to
+    // `Regex.replace`) is an object made before the expansion, stored like any other argument: the body does
+    // not call it. The body calls a lambda when its parameter is loaded and the next call is `invoke`.
+    // Kotlin: compiler/backend/src/org/jetbrains/kotlin/codegen/inline/MethodInliner.kt:doInline
+    // A parameter passed on to an instance method (`Regex.replace`) is materialized; one passed to a static
+    // call (`compareByDescending`, an inlined library function) keeps its inlined form.
+    let calls_parameter = |slot: u32| -> bool {
+        let insns = &library.code.insns;
+        insns.iter().enumerate().any(|(index, insn)| {
+            matches!(insn, Insn::Var(op::ALOAD, loaded) if *loaded as u32 == slot)
+                && insns[index + 1..]
+                    .iter()
+                    .find(|next| matches!(next, Insn::Method(..) | Insn::InvokeDynamic(..)))
+                    .is_some_and(|next| match next {
+                        Insn::Method(op::INVOKEINTERFACE, owner, name, _, _) => {
+                            name == "invoke" && owner.starts_with("kotlin/jvm/functions/Function")
+                        }
+                        Insn::Method(op::INVOKESTATIC, ..) => true,
+                        _ => false,
+                    })
+        })
+    };
+    let receiver_offset = usize::from(receiver.is_some());
+    for (index, parameter) in passed.iter_mut().enumerate() {
+        let Passed::Lambda(_) = parameter else {
+            continue;
+        };
+        let slot = slot_of[index];
+        if index < receiver_offset || calls_parameter(slot) {
+            continue;
+        }
+        if let Some(Argument::Value(value)) = args.get(index - receiver_offset) {
+            *parameter = Passed::Value(value);
+        }
+    }
     let mut defaults: HashMap<usize, Vec<Insn>> = HashMap::new();
     if passed
         .iter()
