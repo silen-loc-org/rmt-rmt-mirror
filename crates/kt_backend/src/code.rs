@@ -8207,6 +8207,15 @@ fn when_expression<'a>(
     let (slot, descriptor) = match &**value {
         _ if this_slot.is_some() => this_slot.clone().expect("the subject is a this in a slot"),
         Expr::GetLocal { id, .. } if code.slots.contains_key(id) => code.slot_of(*id),
+        // An unnamed `Int` subject that is an expression stays on the stack: no branch can read it, so kotlinc
+        // switches on the value without a temporary (`when (size) { 0 -> .. }`).
+        other
+            if named_subject.is_none()
+                && crate::code::descriptor(&other.ty()).is_ok_and(|d| d == "I") =>
+        {
+            let descriptor = expression(code, facades, other)?;
+            (u16::MAX, descriptor)
+        }
         other => {
             let descriptor = expression(code, facades, other)?;
             let slot = code.temporary(&descriptor);
@@ -8292,8 +8301,12 @@ fn int_when<'a>(
     let last_reachable = reachable.iter().rposition(|&reached| reached);
     let exit_is_next = |index: usize| else_index.is_none() && Some(index) == last_reachable;
 
+    // A subject left on the stack (`slot` is `u16::MAX`) is not loaded.
+    let stacked = slot == u16::MAX;
     if cases.len() > 1 {
-        code.load("I", slot);
+        if !stacked {
+            code.load("I", slot);
+        }
         let mut sorted: Vec<(i32, usize)> = cases
             .iter()
             .map(|&(value, index)| (value, labels[index]))
@@ -8347,7 +8360,9 @@ fn int_when<'a>(
         }
         code.mark(end);
     } else if let Some(&(value, index)) = cases.first() {
-        code.load("I", slot);
+        if !stacked {
+            code.load("I", slot);
+        }
         if !matches!(branches[index].body, Expr::Block { .. }) {
             code.line(branches[index].line);
         }
