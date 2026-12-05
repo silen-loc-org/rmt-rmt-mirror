@@ -2124,6 +2124,7 @@ fn expand_call<'a>(
     // the call behind its label, which the argument's move puts after it: the entry has offset 0
     // (derived from kotlinc output: `s ?: error("..$n..")` has `line 3: 6`, `line 3: 0`).
     // Kotlin: compiler/backend/src/org/jetbrains/kotlin/codegen/inline/InplaceArgumentsMethodTransformer.kt:transformCall
+    let mut moved_template_line = None;
     if receiver.is_none()
         && !code.in_reference
         // An elvis over a local, or over a call with a template message (`s ?: error("..$n..")`; a constant
@@ -2135,7 +2136,17 @@ fn expand_call<'a>(
         && (argument.line() == call_line || argument.line() == 0)
     {
         let mapped = code.map_line(call_line);
-        code.line_at_method_start(mapped);
+        // The moved template of an elvis over a call keeps its own entry, at its `new StringBuilder`
+        // after the body's `new; dup` (derived from kotlinc output: `getResourceAsStream(..) ?:
+        // error("..$n..")` has `line 6: 43`).
+        if code.at_elvis_null_branch()
+            && !code.at_local_elvis_null_branch()
+            && matches!(argument, Expr::Template { .. })
+        {
+            moved_template_line = Some(mapped);
+        } else {
+            code.line_at_method_start(mapped);
+        }
     }
     // The body's line (the call's) is before the arguments, which kotlinc moves into the body. An
     // argument with an inline call in it leaves a `nop` on the line where it was.
@@ -3340,6 +3351,11 @@ fn expand_call<'a>(
                 {
                     if let Some(line) = alias_line.take() {
                         code.line(line);
+                    }
+                    // The offset-0 entry of the call follows it in the table.
+                    if let Some(line) = moved_template_line.take() {
+                        code.line_forced(line);
+                        code.line_at_method_start(line);
                     }
                     let mut pushed = expression(code, facades, expr)?;
                     // The receiver of a `Collection` parameter is cast to it, as the receiver is pushed (`isNotEmpty`).
