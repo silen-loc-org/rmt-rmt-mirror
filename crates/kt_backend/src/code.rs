@@ -308,6 +308,8 @@ pub struct Code<'a> {
     pub(crate) no_return_line: bool,
     /// Whether the inline call being lowered is the value of a local's assignment (`set_local`).
     pub(crate) stored_expansion: bool,
+    /// Set by `if_value` for a branch that is a block: the block's locals end where its value is computed.
+    pub(crate) branch_block: bool,
     /// Set by `library::expand` for the value of one of its parameters, which `expression` takes.
     pub(crate) direct_inline_value: bool,
     /// Set by `library::expand` for a value argument of an `@InlineOnly` call, which an expansion takes.
@@ -2827,9 +2829,18 @@ fn expression_inner<'a>(
             let Some((Statement::Expr(value), rest)) = statements.split_last() else {
                 return Err("a block without a value is not lowered yet".to_owned());
             };
+            // The locals of an `if` branch's block end where its value is computed, before the branch's end
+            // (kotlinc's scope of a `val` in an `if` branch: the instruction before the merge's return).
+            let scoped = std::mem::take(&mut code.branch_block);
+            let scope = code.open_scope();
             block_statements(code, facades, rest)?;
             code.line(value.line());
-            expression(code, facades, value)
+            let pushed = expression(code, facades, value)?;
+            if scoped {
+                let end = code.here();
+                code.close_scope(scope, end);
+            }
+            Ok(pushed)
         }
         Expr::Try {
             body,
@@ -8645,7 +8656,10 @@ fn if_value<'a>(
     if !matches!(then, Expr::Block { .. }) {
         code.line(then.line());
     }
-    let pushed = expression(code, facades, then)?;
+    code.branch_block = matches!(then, Expr::Block { .. });
+    let pushed = expression(code, facades, then);
+    code.branch_block = false;
+    let pushed = pushed?;
     check_branch(&pushed, result)?;
     cast_generic_branch(code, then, &pushed, result);
     let end = code.new_label();
@@ -8656,7 +8670,10 @@ fn if_value<'a>(
     if !matches!(otherwise, Expr::Block { .. }) {
         code.line(otherwise.line());
     }
-    let pushed = expression(code, facades, otherwise)?;
+    code.branch_block = matches!(otherwise, Expr::Block { .. });
+    let pushed = expression(code, facades, otherwise);
+    code.branch_block = false;
+    let pushed = pushed?;
     check_branch(&pushed, result)?;
     cast_generic_branch(code, otherwise, &pushed, result);
     code.mark(end);
