@@ -365,7 +365,8 @@ pub fn class<'a>(
             field_descriptor: delegate_field.clone().or_else(|| {
                 (has_field
                     && (code::scoped_type_parameter(&property.ty, &class_scope).is_some()
-                        || nullable_primitive(&property.ty)))
+                        || nullable_primitive(&property.ty)
+                        || anonymous_class_type(&property.ty)))
                 .then(|| descriptor.clone())
             }),
             // A `var` sets the `IS_VAR` flag. A `val` with a literal initializer sets `HAS_CONSTANT`,
@@ -7135,4 +7136,9 @@ fn delegated_member_signature(
         flags: DEFAULT_FLAGS | OPEN_MODALITY | DELEGATION_MEMBER,
         annotations: Vec::new(),
     })
+}
+
+/// Whether a type is an anonymous object's class (`Spec$hidden$1`), which the field's descriptor names.
+fn anonymous_class_type(ty: &Type) -> bool {
+    matches!(ty, Type::Class { id, .. } if id.relative.rsplit('$').next().is_some_and(|last| last.chars().all(|c| c.is_ascii_digit())) && id.relative.contains('$'))
 }
