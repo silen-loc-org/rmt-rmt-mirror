@@ -1291,6 +1291,22 @@ impl<'a> Code<'a> {
         slot
     }
 
+    /// The slot of a value spilled under an inlined lambda: a slot that an earlier lambda's spill keeps
+    /// (`reserve_spilled`) is taken again, which other temporaries skip (derived from kotlinc output:
+    /// `run { map { }.map { } }` spills both maps' destinations in slot 11, while `filterNot`'s
+    /// marker after a `map` skips the kept slot, `letmarker15g6dw`).
+    pub fn spill_temporary(&mut self, descriptor: &str) -> u16 {
+        let slot = self.next_slot;
+        let width = width(descriptor);
+        if (slot..slot + width)
+            .all(|taken| self.reserved.contains(&taken) && !self.holes.contains(&taken))
+        {
+            self.next_slot += width;
+            return slot;
+        }
+        self.temporary(descriptor)
+    }
+
     pub fn set_loop(&mut self, key: u32, continue_label: usize, break_label: usize) {
         self.loops.insert(key, (continue_label, break_label));
     }

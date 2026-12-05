@@ -4362,11 +4362,11 @@ fn inline_lambda_body<'a>(
         }
     } else if marker_first {
         for (index, kind) in below.iter().enumerate() {
-            slots[index] = code.temporary(kind.descriptor());
+            slots[index] = code.spill_temporary(kind.descriptor());
         }
     } else {
         for (index, kind) in below.iter().enumerate().rev() {
-            slots[index] = code.temporary(kind.descriptor());
+            slots[index] = code.spill_temporary(kind.descriptor());
         }
     }
     // The values from the bottom of the stack up; they are stored top first, and reloaded bottom first.
