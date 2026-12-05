@@ -11456,6 +11456,7 @@ fn safe_access<'a>(
     receiver: &Expr<'a>,
     smart: Option<Type>,
     fallback: Option<&Expr<'a>>,
+    access_line: u32,
     access: impl FnOnce(Expr<'a>) -> Expr<'a>,
 ) -> Result<String, String> {
     // The safe access is a block whose temporary holds the receiver: its declaration marks the
@@ -11468,7 +11469,38 @@ fn safe_access<'a>(
     // The left side of an elvis statement is discarded, and its right side runs on the null path.
     let discarding = std::mem::take(&mut code.safe_discard) && fallback.is_some();
     let receiver_start = expr_start_line(receiver);
-    if receiver_start != 0 {
+    // A safe access on a line of its own (`r.header("h")\n?.let { }`): the line entries between the
+    // receiver's temporary's store and its loads keep kotlinc from folding the temporary into `dup`s
+    // (`TemporaryVariablesEliminationTransformer`), so the receiver is stored, tested and read again
+    // on their lines, and the null path pushes `null` itself (derived from kotlinc output).
+    // The receiver's line: its own (a call's name), else where it starts.
+    let receiver_line = if receiver.line() != 0 {
+        receiver.line()
+    } else {
+        receiver_start
+    };
+    let multiline = chain_null.is_none()
+        && !discarding
+        && access_line != 0
+        && receiver_line != 0
+        && access_line != receiver_line
+        && !code.in_reference
+        && code.frames.is_empty();
+    let local_receiver = multiline && matches!(receiver, Expr::GetLocal { .. });
+    // With an elvis, its value is stored in a temporary of its own too, tested and read again.
+    let elvis_temporary = multiline && !local_receiver && fallback.is_some();
+    if multiline && !local_receiver && fallback.is_none() {
+        // The access's line, then the receiver's, both at the receiver's first instruction.
+        let access_mapped = code.map_line(access_line);
+        let start_mapped = code.map_line(receiver_start);
+        if code.line_is_at_end() && code.last_line() == Some(start_mapped) {
+            code.lines.pop();
+        }
+        code.raw_line(access_mapped);
+        code.raw_line(start_mapped);
+    } else if multiline && local_receiver {
+        code.line(access_line);
+    } else if receiver_start != 0 {
         code.line(receiver_start);
     }
     let null = chain_null.unwrap_or_else(|| code.new_label());
@@ -11494,18 +11526,36 @@ fn safe_access<'a>(
     // Kotlin: compiler/ir/backend.jvm/lower/src/org/jetbrains/kotlin/backend/jvm/lower/JvmSafeCallChainFoldingLowering.kt
     let temporary_receiver = chain_null.is_none()
         && !discarding
-        && fallback.is_none()
-        && matches!(link, Expr::Call { function, .. } if function.flags.inline);
+        && ((fallback.is_none()
+            && matches!(link, Expr::Call { function, .. } if function.flags.inline))
+            || (multiline && !local_receiver));
     let temporary_slot = temporary_receiver.then(|| code.temporary("Ljava/lang/Object;"));
+    let elvis_slot = elvis_temporary.then(|| code.temporary("Ljava/lang/Object;"));
     let receiver_descriptor = expression(code, facades, receiver);
     code.chain_null = None;
     let mut receiver_descriptor = receiver_descriptor?;
     let end = code.new_label();
     if let Some(slot) = temporary_slot {
         code.store(&receiver_descriptor, slot);
+        if multiline {
+            code.line(access_line);
+        }
         code.load(&receiver_descriptor, slot);
         code.insn(Insn::Jump(op::IFNULL, null));
+        if multiline {
+            code.line(receiver_line);
+        }
         code.load(&receiver_descriptor, slot);
+        // The access marks its own line at its first instruction.
+        if multiline {
+            code.line(access_line);
+        }
+    } else if local_receiver {
+        // A local is tested and read again, on the access's and the receiver's lines.
+        code.insn(Insn::Jump(op::IFNULL, null));
+        code.line(receiver_line);
+        expression(code, facades, receiver)?;
+        code.line(access_line);
     } else {
         code.op(op::DUP);
         code.insn(Insn::Jump(op::IFNULL, null));
@@ -11606,13 +11656,40 @@ fn safe_access<'a>(
         if let Some(line) = inline_call_line {
             code.raw_line(line);
         }
-        if temporary_slot.is_none() {
+        if temporary_slot.is_none() && !local_receiver {
             code.op(op::POP);
         }
         code.op(op::ACONST_NULL);
         code.mark(end);
         return Ok(result);
     };
+    if let Some(slot) = elvis_slot {
+        // The elvis's temporary is declared on the line where the elvis starts, after the access's
+        // line written again; its test jumps to the right side, as the receiver's does.
+        let result = crate::lambda::box_value(code, &result);
+        let access_mapped = code.map_line(access_line);
+        let start_mapped = code.map_line(receiver_start);
+        if !code.line_is_at_end() {
+            code.raw_line(access_mapped);
+        }
+        code.raw_line(start_mapped);
+        code.line_after_expansion = false;
+        code.store(&result, slot);
+        code.load(&result, slot);
+        code.insn(Insn::Jump(op::IFNULL, null));
+        code.load(&result, slot);
+        code.insn(Insn::Jump(op::GOTO, end));
+        code.mark(null);
+        if fallback.line() != 0 {
+            code.line(fallback.line());
+        }
+        let right = expression(code, facades, fallback)?;
+        if !right.starts_with('L') && !right.starts_with('[') && !is_nothing(&fallback.ty()) {
+            return Err("the sides of an elvis have different types".to_owned());
+        }
+        code.mark(end);
+        return Ok(result);
+    }
     if let Some(line) = inline_call_line {
         code.raw_line(line);
     }
@@ -11659,7 +11736,7 @@ fn safe_property_with<'a>(
     line: u32,
     fallback: Option<&Expr<'a>>,
 ) -> Result<String, String> {
-    safe_access(code, facades, receiver, None, fallback, |stacked| {
+    safe_access(code, facades, receiver, None, fallback, line, |stacked| {
         Expr::GetProperty {
             property: property.clone(),
             dispatch: Some(Box::new(stacked)),
@@ -11717,7 +11794,7 @@ fn safe_call_with<'a>(
     } else {
         smart
     };
-    safe_access(code, facades, receiver, smart, fallback, |stacked| {
+    safe_access(code, facades, receiver, smart, fallback, *line, |stacked| {
         let stacked = Box::new(stacked);
         let (dispatch, extension) = if on_dispatch {
             (Some(stacked), None)
