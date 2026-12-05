@@ -3564,6 +3564,7 @@ fn companion_statics<'a>(
     let mut accessors = Vec::new();
     let mut code = Code::default();
     code.owner = name.clone();
+    code.naming_owner = Some(companion_name.clone());
     let start = code.new_label();
     code.mark(start);
     facades.request_member(&companion_name, crate::access::Synthetic::CompanionMarker);
@@ -3637,7 +3638,9 @@ fn companion_statics<'a>(
                 &mut code.function_name,
                 format!("{}_delegate", property.name),
             );
+            let class_scope = code.class_scope.replace(property.name.clone());
             let pushed = code::expression(&mut code, facades, delegate);
+            code.class_scope = class_scope;
             code.function_name = function;
             let pushed = pushed?;
             if pushed != LAZY {

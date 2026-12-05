@@ -242,10 +242,11 @@ pub(crate) fn invented_name(
         .class_scope
         .clone()
         .unwrap_or_else(|| code.function_name.clone());
+    let owner = code.naming_owner.as_ref().unwrap_or(&code.owner);
     let name = if path.is_empty() {
-        format!("{}${scope}${number}", code.owner)
+        format!("{owner}${scope}${number}")
     } else {
-        format!("{}${scope}${path}${number}", code.owner)
+        format!("{owner}${scope}${path}${number}")
     };
     let enclosing = match &code.scope_enclosing {
         Some(enclosing) => enclosing.clone(),

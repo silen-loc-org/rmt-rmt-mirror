@@ -221,6 +221,10 @@ pub struct Code<'a> {
     /// property of a delegate (`X` in `MainKt$X$2`, not `X_delegate`), or the function around a
     /// lambda's body (`f` in `MainKt$f$1$1`, not `f$lambda$0`).
     pub class_scope: Option<String>,
+    /// The class that the names of the code's classes and markers are made from when it is not the
+    /// owner: a companion's delegate is lowered in the outer class's `<clinit>`, but kotlinc names its
+    /// inline markers after the companion (`$i$a$-filterNot-Status$Companion$withConstructors$2$1`).
+    pub naming_owner: Option<String>,
     /// The enclosing method (name and descriptor) of the classes of the code when it is not the
     /// method itself: `None` inside for a top-level property's initializer (the class alone), the
     /// function around a lambda's body.
