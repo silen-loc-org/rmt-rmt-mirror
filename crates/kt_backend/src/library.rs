@@ -1841,9 +1841,17 @@ pub fn expand<'a>(
     let has_defaults = passed
         .iter()
         .any(|parameter| matches!(parameter, Passed::Default(_)));
+    // A local receiver is copied, not aliased, when a later argument is an expression that is not a local or a
+    // constant (`e.lowercase(ROOT)`: kotlinc stores `e` into the expansion's `$this` temp first).
+    let copied_receiver = passed.len() > 1
+        && passed.iter().skip(1).any(|parameter| {
+            matches!(parameter, Passed::Value(value)
+                if !matches!(value, Expr::GetLocal { .. } | Expr::Const { .. }))
+        });
     for (index, parameter) in passed.iter().enumerate() {
         if let Passed::Value(Expr::GetLocal { id, .. }) = parameter
             && !has_defaults
+            && !(index == 0 && copied_receiver)
             && !stored.contains(&slot_of[index])
             && loads.contains_key(&slot_of[index])
             && matches!(types[index], Type::Class { .. })
