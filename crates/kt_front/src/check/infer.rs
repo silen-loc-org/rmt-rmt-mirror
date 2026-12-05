@@ -324,7 +324,37 @@ impl<'s, 'a> Inference<'s, 'a> {
         let result = if let Some(first) = equal.first() {
             first.clone()
         } else if !lower.is_empty() {
-            self.session.common_supertype(&lower)?
+            let common = self.session.common_supertype(&lower)?;
+            // The common supertype of the lower bounds may be a class that no upper bound allows (`String`
+            // and `StringBuilder` have `Comparable<*>` and `CharSequence` in common, and an expected
+            // `List<CharSequence>` is the upper bound): an upper bound that every lower bound fits is the
+            // result then.
+            let mut fitting = None;
+            if !upper.is_empty() {
+                let mut is_upper = false;
+                for bound in &upper {
+                    if self.session.is_subtype(&common, bound)? {
+                        is_upper = true;
+                        break;
+                    }
+                }
+                if !is_upper {
+                    for bound in &upper {
+                        let mut all = true;
+                        for low in &lower {
+                            if !self.session.is_subtype(low, bound)? {
+                                all = false;
+                                break;
+                            }
+                        }
+                        if all {
+                            fitting = Some(bound.clone());
+                            break;
+                        }
+                    }
+                }
+            }
+            fitting.unwrap_or(common)
         } else if let Some(first) = upper
             .iter()
             .find(|ty| !ty.is_class(&crate::types::kotlin("Any")))
