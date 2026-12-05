@@ -1762,12 +1762,19 @@ pub fn expand<'a>(
             matches!(insn, Insn::Var(op::ALOAD, loaded) if *loaded as u32 == slot)
                 && insns[index + 1..]
                     .iter()
-                    .find(|next| matches!(next, Insn::Method(..) | Insn::InvokeDynamic(..)))
+                    // A parameter's null check (`Intrinsics.checkNotNullParameter`) is not its use.
+                    .find(|next| match next {
+                        Insn::Method(_, owner, ..) => owner != "kotlin/jvm/internal/Intrinsics",
+                        Insn::InvokeDynamic(..) => true,
+                        _ => false,
+                    })
                     .is_some_and(|next| match next {
                         Insn::Method(op::INVOKEINTERFACE, owner, name, _, _) => {
                             name == "invoke" && owner.starts_with("kotlin/jvm/functions/Function")
                         }
                         Insn::Method(op::INVOKESTATIC, ..) => true,
+                        // A constructor taking it (`compareByDescending$1(selector)`) keeps it inlined too.
+                        Insn::Method(op::INVOKESPECIAL, _, name, _, _) => name == "<init>",
                         _ => false,
                     })
         })
