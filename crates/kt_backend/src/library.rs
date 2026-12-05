@@ -2642,6 +2642,45 @@ fn expand_call<'a>(
     if spill_top_level {
         code.spill_depth += spill_width;
     }
+    // In a member of an anonymous object, a lambda's captured local that the object holds in a field
+    // is a bound value of the lambda: kotlinc reads the field into a temporary after the arguments,
+    // before the body's locals, and the lambda reads the temporary.
+    // Kotlin: compiler/ir/backend.jvm/codegen/src/org/jetbrains/kotlin/backend/jvm/codegen/IrInlineCodegen.kt:genValueAndPut
+    let mut bound_values: Vec<LocalId> = Vec::new();
+    if !code.in_reference
+        && let (Some(this_class), Some(this_slot)) = (code.this_class.clone(), code.this_slot)
+    {
+        for parameter in &passed {
+            let Passed::Lambda(lambda) = parameter else {
+                continue;
+            };
+            for capture in &lambda.captures {
+                let kt_front::fir::Capture::Local { id, .. } = capture else {
+                    continue;
+                };
+                if code.slots.contains_key(id) || bound_values.contains(id) {
+                    continue;
+                }
+                let Some((field, descriptor)) = code.captured_fields.get(id).cloned() else {
+                    continue;
+                };
+                let width = Kind::width(&descriptor);
+                let slot = new_slot_base(next_parameter);
+                code.reserve(width);
+                spill_shift.set(spill_shift.get() + width);
+                code.load(&format!("L{this_class};"), this_slot);
+                code.insn(Insn::Field(
+                    op::GETFIELD,
+                    this_class.clone(),
+                    field,
+                    descriptor.clone(),
+                ));
+                code.store(&descriptor, slot);
+                code.slots.insert(*id, (slot, descriptor));
+                bound_values.push(*id);
+            }
+        }
+    }
     // The inlined body starts with a `nop`, which kotlinc keeps when it is the only instruction
     // between a line number (the call's, written after the arguments) and the start of the
     // parameters' locals (`$this$map$iv`), so that the line keeps an instruction.
@@ -3620,6 +3659,9 @@ fn expand_call<'a>(
         } else {
             saved_slots
         });
+    }
+    for id in bound_values {
+        code.slots.remove(&id);
     }
     code.expansion_inline_only = library.inline_only && !value_nop;
     code.last_expansion_jumps = has_jumps;
