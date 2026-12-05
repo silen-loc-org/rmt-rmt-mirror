@@ -2082,6 +2082,13 @@ pub fn expand<'a>(
         }))
         // An expansion that is an argument moved in place keeps the line its call wrote before it.
         && !in_place_argument
+        // A call receiver on an earlier line keeps the call's line at the expansion's start: kotlinc
+        // writes the call's line at its `new` and the receiver's own line at its first load
+        // (`s.replace(\n..\n).toRegex()`, pending repro `toregexline15g6ew`).
+        && !(library.inline_only
+            && const_receiver.is_some_and(|expr| {
+                matches!(expr, Expr::Call { .. }) && expr.line() != 0 && expr.line() < call_line
+            }))
         && code.take_line_at_end(call_line))
     .then_some(call_line);
     // A receiver-less argument moved into the body on the call's line leaves kotlinc's line entry of
@@ -2709,6 +2716,17 @@ pub fn expand<'a>(
     // Whether the `nop` that a lambda's call value ends the expansion with was written, which an
     // `@InlineOnly` expansion's return does not drop.
     let mut value_nop = false;
+    // A call on a receiver of an earlier line starts its body with the call's line again, even when
+    // the statement already has it (`}).toRegex()` after a `replace(..)` over lines 7-14: kotlinc
+    // writes `14: 9` and `14: 10`, at the body's `new`).
+    if library.inline_only
+        && !code.in_reference
+        && const_receiver.as_ref().is_some_and(|expr| {
+            matches!(expr, Expr::Call { .. }) && expr.line() != 0 && expr.line() < call_line
+        })
+    {
+        code.line_again(call_line);
+    }
     let mut index = 0;
     while index < insns.len() {
         // kotlinc drops the `InlineMarker.finallyStart(1)` and `finallyEnd(1)` calls of a body's

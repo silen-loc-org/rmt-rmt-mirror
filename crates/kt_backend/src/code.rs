@@ -6979,7 +6979,13 @@ fn call_static_extension<'a>(
         } if descriptor(&operand.ty()).ok().as_deref() == Some(wanted.as_str()) => operand.as_ref(),
         other => other,
     };
-    if call_line != 0 && receiver.line() != 0 && receiver.line() != call_line {
+    // A receiver on the call's line is marked too when the last entry is another line (an inline
+    // call's line written at its start): kotlinc's marks dedupe against the last line only.
+    if call_line != 0
+        && receiver.line() != 0
+        && (receiver.line() != call_line
+            || code.last_line() != Some(code.map_line(receiver.line())))
+    {
         code.line(receiver.line());
     }
     code.call_nesting += 1;
