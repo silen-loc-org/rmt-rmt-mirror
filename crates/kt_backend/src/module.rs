@@ -158,7 +158,8 @@ pub struct Module<'a> {
     /// The declared variance of each library class that is named, read once.
     library_variance: RefCell<HashMap<String, ClassVariance>>,
     /// The members that other classes use of each owner's private members, in the order requested.
-    members: RefCell<Vec<(String, crate::access::Synthetic)>>,
+    /// Each with the smallest source line it was requested at.
+    members: RefCell<Vec<(String, crate::access::Synthetic, u32)>>,
     /// The line where the declaration of each class of the module starts, by internal name.
     class_lines: HashMap<String, u32>,
     /// The facade and the method name of each local function that is lowered, by the checker's key.
@@ -1310,23 +1311,36 @@ impl<'a> Module<'a> {
 
     /// Records that a class uses a private member of `owner`, which the owner holds as `member`.
     pub fn request_member(&self, owner: &str, member: crate::access::Synthetic) {
+        self.request_member_at(owner, member, u32::MAX);
+    }
+
+    /// Records a use at source line `line` (`u32::MAX` when unknown).
+    pub fn request_member_at(&self, owner: &str, member: crate::access::Synthetic, line: u32) {
         let mut members = self.members.borrow_mut();
-        if !members
-            .iter()
-            .any(|(name, existing)| name == owner && *existing == member)
+        match members
+            .iter_mut()
+            .find(|(name, existing, _)| name == owner && *existing == member)
         {
-            members.push((owner.to_owned(), member));
+            Some((_, _, first)) => *first = (*first).min(line),
+            None => members.push((owner.to_owned(), member, line)),
         }
     }
 
-    /// The members that other classes use of `owner`'s private members, in the order requested.
+    /// The members that other classes use of `owner`'s private members, in the order requested. A
+    /// file facade's are in the order of their first use in the source: kotlinc lowers a file in
+    /// source order, while rmt compiles its classes first (derived from kotlinc output, `CookieKt`).
     pub fn members_of(&self, owner: &str) -> Vec<crate::access::Synthetic> {
-        self.members
+        let mut members: Vec<(crate::access::Synthetic, u32)> = self
+            .members
             .borrow()
             .iter()
-            .filter(|(name, _)| name == owner)
-            .map(|(_, member)| member.clone())
-            .collect()
+            .filter(|(name, _, _)| name == owner)
+            .map(|(_, member, line)| (member.clone(), *line))
+            .collect();
+        if self.facades.iter().any(|facade| facade == owner) {
+            members.sort_by_key(|(_, line)| *line);
+        }
+        members.into_iter().map(|(member, _)| member).collect()
     }
 
     /// The outer class and the field that holds the instance, when the class is a companion object.

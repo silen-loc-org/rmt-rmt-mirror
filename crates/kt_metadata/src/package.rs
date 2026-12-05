@@ -675,6 +675,8 @@ pub struct PackagePropertySignature {
     pub getter_flags: i32,
     /// Whether the property is delegated (`IS_DELEGATED`): its field is `<name>$delegate`, a `Lazy`.
     pub delegated: bool,
+    /// A platform type (`DateTimeFormatter!`), written whole in place of `ty`.
+    pub flexible: Option<TypeArgRef>,
 }
 
 /// The `Type` message of an alias's expansion: its class and type arguments.
@@ -775,7 +777,10 @@ fn facade_property_message(
     message.int32(FIELD_PROPERTY_NAME, strings.string_index(&property.name));
     message.message(
         FIELD_PROPERTY_RETURN_TYPE,
-        value_type_message(strings, &property.ty),
+        match &property.flexible {
+            Some(flexible) => argument_type_message(strings, flexible, false),
+            None => value_type_message(strings, &property.ty),
+        },
     );
     if let Some(receiver) = &property.receiver {
         message.message(

@@ -4518,12 +4518,13 @@ fn package_property<'a>(
     {
         // A private top-level property read from another class of its file goes through the
         // facade's static accessor (`CookieKt.access$getRFC822$p()`).
-        facades.request_member(
+        facades.request_member_at(
             &facade,
             crate::access::Synthetic::StaticField {
                 field: symbol.name.clone(),
                 descriptor: descriptor.clone(),
             },
+            code.last_line().unwrap_or(u32::MAX),
         );
         code.insn(Insn::Method(
             op::INVOKESTATIC,
@@ -5026,12 +5027,13 @@ fn get_property<'a>(
     let private_companion_outer =
         companion_outer.filter(|_| symbol.visibility == kt_front::symbols::Visibility::Private);
     if let Some(outer) = private_companion_outer {
-        facades.request_member(
+        facades.request_member_at(
             &outer,
             crate::access::Synthetic::CompanionField {
                 field: symbol.name.clone(),
                 descriptor: descriptor.clone(),
             },
+            code.last_line().unwrap_or(u32::MAX),
         );
         code.insn(Insn::Method(
             op::INVOKESTATIC,
@@ -5080,12 +5082,13 @@ fn get_property<'a>(
     } else if private_field {
         // A private field read from another class goes through the owner's static accessor.
         expression(code, facades, receiver)?;
-        facades.request_member(
+        facades.request_member_at(
             &owner,
             crate::access::Synthetic::Field {
                 field: symbol.name.clone(),
                 descriptor: descriptor.clone(),
             },
+            code.last_line().unwrap_or(u32::MAX),
         );
         code.insn(Insn::Method(
             op::INVOKESTATIC,
@@ -6644,7 +6647,7 @@ fn new_instance<'a>(
     // (`MimeTypes(standardTypes.map + overrides)`: the constructor, then `access$getMap$p`).
     // Kotlin: compiler/ir/backend.jvm/lower/src/org/jetbrains/kotlin/backend/jvm/lower/SyntheticAccessorLowering.kt:visitFunctionAccess
     if private_access {
-        facades.request_member(
+        facades.request_member_at(
             &owner,
             crate::access::Synthetic::Constructor {
                 descriptor: format!("{parameters}V"),
@@ -6654,6 +6657,7 @@ fn new_instance<'a>(
                     .map(|param| param.name.clone())
                     .collect(),
             },
+            code.last_line().unwrap_or(u32::MAX),
         );
     }
     // A constructor whose argument is an inline call's value takes its arguments first, into
@@ -6924,13 +6928,14 @@ fn call_member<'a>(
                 names.push("$receiver".to_owned());
             }
             names.extend(function.params.iter().map(|p| p.name.clone()));
-            facades.request_member(
+            facades.request_member_at(
                 &declaring.internal_name(),
                 crate::access::Synthetic::Call {
                     name: name.clone(),
                     descriptor: descriptor.clone(),
                     names,
                 },
+                code.last_line().unwrap_or(u32::MAX),
             );
             name = crate::access::call_accessor(&name);
             descriptor = format!("(L{};{}", declaring.internal_name(), &descriptor[1..]);
@@ -7075,13 +7080,14 @@ fn call_member_extension<'a>(
             names.push("$receiver".to_owned());
         }
         names.extend(function.params.iter().map(|p| p.name.clone()));
-        facades.request_member(
+        facades.request_member_at(
             &declaring_name,
             crate::access::Synthetic::Call {
                 name: name.clone(),
                 descriptor: descriptor.clone(),
                 names,
             },
+            code.last_line().unwrap_or(u32::MAX),
         );
         name = crate::access::call_accessor(&name);
         descriptor = format!("(L{declaring_name};{}", &descriptor[1..]);
@@ -7291,13 +7297,14 @@ fn call_static_extension<'a>(
         {
             let mut names = vec!["$receiver".to_owned()];
             names.extend(function.params.iter().map(|p| p.name.clone()));
-            facades.request_member(
+            facades.request_member_at(
                 owner,
                 crate::access::Synthetic::StaticCall {
                     name: target_name.clone(),
                     descriptor: descriptor.clone(),
                     names,
                 },
+                code.last_line().unwrap_or(u32::MAX),
             );
             target_name = crate::access::call_accessor(&target_name);
         }
@@ -7537,13 +7544,14 @@ fn call_source_function<'a>(
         let mut target_name = method_name(function);
         if function.visibility == kt_front::symbols::Visibility::Private && code.owner != *facade {
             let names = function.params.iter().map(|p| p.name.clone()).collect();
-            facades.request_member(
+            facades.request_member_at(
                 facade,
                 crate::access::Synthetic::StaticCall {
                     name: target_name.clone(),
                     descriptor: descriptor.clone(),
                     names,
                 },
+                code.last_line().unwrap_or(u32::MAX),
             );
             target_name = crate::access::call_accessor(&target_name);
         }

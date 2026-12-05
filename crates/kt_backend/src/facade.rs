@@ -357,6 +357,7 @@ pub fn class<'a>(
             let private = property.symbol.visibility == Visibility::Private;
             let is_const = code::is_const_property(&property.symbol);
             Ok(kt_metadata::PackagePropertySignature {
+                flexible: code::flexible_type_ref(&[], &[], &property.symbol.ty)?,
                 name: property.symbol.name.clone(),
                 ty: kt_metadata::ValueParameter {
                     noinline: false,
