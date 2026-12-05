@@ -940,7 +940,7 @@ pub fn class<'a>(
     let bridges_end = methods.len();
     if object {
         let (initializer, lambdas) =
-            object_initializer(&name, facades, &checked.property_initializers)?;
+            object_initializer(&name, class_file, facades, &checked.property_initializers)?;
         methods.extend(lambdas);
         methods.push(initializer);
     }
@@ -1350,11 +1350,14 @@ pub fn class<'a>(
 /// `static { INSTANCE = new C(); }`: the static initializer of an `object`, with no line numbers.
 fn object_initializer<'a>(
     class: &str,
+    file: usize,
     facades: &Module<'a>,
     initializers: &[kt_front::check::CheckedProperty<'a>],
 ) -> Result<(MethodNode, Vec<MethodNode>), String> {
     let mut code = Code::default();
     code.owner = class.to_owned();
+    // The initializers' inlined lines are mapped in the source map of the class's file.
+    code.file = file;
     let start = code.new_label();
     code.mark(start);
     code.insn(Insn::Type(op::NEW, class.to_owned()));
@@ -3014,6 +3017,10 @@ fn enum_class<'a>(
     methods.push(enum_build_values(&name, entries, &array));
     let (initializer, lambdas) = enum_initializer(
         &name,
+        match symbol.origin {
+            Origin::Source { file } => file,
+            _ => 0,
+        },
         checked.entry_line,
         &checked.entry_lines,
         entries,
@@ -3385,6 +3392,7 @@ fn enum_build_values(class: &str, entries: &[String], array: &str) -> MethodNode
 #[allow(clippy::too_many_arguments)]
 fn enum_initializer(
     class: &str,
+    file: usize,
     line: u32,
     entry_lines: &[u32],
     entries: &[String],
@@ -3396,6 +3404,8 @@ fn enum_initializer(
 ) -> Result<(MethodNode, Vec<MethodNode>), String> {
     let mut code = Code::default();
     code.owner = class.to_owned();
+    // The entries' inlined lines are mapped in the source map of the class's file.
+    code.file = file;
     let start = code.new_label();
     code.mark(start);
     code.line(line);
