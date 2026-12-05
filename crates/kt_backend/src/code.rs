@@ -1957,7 +1957,8 @@ fn expression_value<'a>(
     // A local of a platform type of a primitive wrapper (`AtomicReference<Boolean>.get()`) is
     // stored as the wrapper, checked to it, and unboxed at each use (`booleanValue`), as kotlinc has it.
     // Kotlin: compiler/ir/backend.jvm/codegen/src/org/jetbrains/kotlin/backend/jvm/codegen/ExpressionCodegen.kt:visitVariable
-    if let Expr::GetLocal { .. } = expr
+    if let Expr::GetLocal { id, .. } = expr
+        && matches!(code.types.get(id), Some(Type::Flexible(..)))
         && let Ok(wanted) = descriptor(&expr.ty())
         && !wanted.starts_with('L')
         && pushed == crate::lambda::boxed(&wanted)

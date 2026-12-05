@@ -2944,9 +2944,18 @@ fn expand_call<'a>(
             };
             // The receiver (or single parameter of `let`) is read in place from the library's
             // parameter slot when the library does not read it again after `invoke`.
+            // A primitive parameter (`Long` of `Long?.let`) is not read in place: the library's slot holds
+            // the boxed value, which is unboxed into the parameter's own slot (kotlinc's `checkcast Number;
+            // longValue; lstore`).
+            let primitive_parameter = lambda::function_types(&lambda.ty)
+                .ok()
+                .and_then(|(params, _)| params.first().cloned())
+                .and_then(|ty| code::descriptor(&ty).ok())
+                .is_some_and(|d| !d.starts_with(['L', '[']));
             let alias = match insns.get(index.wrapping_sub(1)) {
                 Some(Insn::Var(op::ALOAD, slot))
                     if (lambda.receiver.is_some() || lambda.parameters.len() == 1)
+                        && !primitive_parameter
                         && source.is_some()
                         && !insns[index + 1..]
                             .iter()
