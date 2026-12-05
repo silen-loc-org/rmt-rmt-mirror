@@ -310,6 +310,10 @@ pub struct Code<'a> {
     pub(crate) no_return_line: bool,
     /// Whether the inline call being lowered is the value of a local's assignment (`set_local`).
     pub(crate) stored_expansion: bool,
+    /// Whether the value being lowered is a Java generic call stored in a local of a platform type
+    /// of a primitive wrapper (`val already = ref.get()` with `AtomicReference<Boolean>`): the local
+    /// keeps the wrapper, and the value is not unboxed (`expression_value` takes it).
+    pub(crate) boxed_store: bool,
     /// Set by `if_value` for a branch that is a block: the block's locals end where its value is computed.
     pub(crate) branch_block: bool,
     /// Set by `library::expand` for the value of one of its parameters, which `expression` takes.
@@ -1914,6 +1918,7 @@ fn expression_value<'a>(
             function.name
         ));
     }
+    let boxed_store = std::mem::take(&mut code.boxed_store);
     code.call_result = match expr {
         Expr::Call { .. } => descriptor(&expr.ty()).ok(),
         _ => None,
@@ -1944,6 +1949,38 @@ fn expression_value<'a>(
         && crate::lambda::boxed(&wanted) == pushed
     {
         pushed = unbox_wrapper(code, &wanted);
+    }
+    // A local of a platform type of a primitive wrapper (`AtomicReference<Boolean>.get()`) is
+    // stored as the wrapper, checked to it, and unboxed at each use (`booleanValue`), as kotlinc has it.
+    // Kotlin: compiler/ir/backend.jvm/codegen/src/org/jetbrains/kotlin/backend/jvm/codegen/ExpressionCodegen.kt:visitVariable
+    if let Expr::GetLocal { .. } = expr
+        && let Ok(wanted) = descriptor(&expr.ty())
+        && !wanted.starts_with('L')
+        && pushed == crate::lambda::boxed(&wanted)
+        && pushed.starts_with('L')
+    {
+        let length = code.insns.len();
+        unbox_wrapper(code, &wanted);
+        // The local already holds the wrapper: no cast.
+        code.insns.remove(length);
+        pushed = wanted;
+    }
+    if let Expr::Call { function, .. } = expr
+        && (matches!(function.return_type, Type::Param { .. })
+            || descriptor(&function.return_type).is_ok_and(|erased| erased == OBJECT_DESCRIPTOR))
+        && pushed == OBJECT_DESCRIPTOR
+        && boxed_store
+        && matches!(function.origin, Origin::Java)
+        && let Ok(wanted) = descriptor(&expr.ty())
+        && !wanted.starts_with('L')
+        && crate::lambda::boxed(&wanted) != wanted
+    {
+        let boxed = crate::lambda::boxed(&wanted);
+        code.insn(Insn::Type(
+            op::CHECKCAST,
+            boxed[1..boxed.len() - 1].to_owned(),
+        ));
+        return Ok(boxed);
     }
     if let Expr::Call { function, .. } = expr
         && (matches!(function.return_type, Type::Param { .. })
@@ -9752,12 +9789,18 @@ fn statement_after<'a>(
                     // marks with its line again after the expansion's return (`library::expand`).
                     code.stored_expansion =
                         matches!(value, Expr::Call { function, .. } if function.flags.inline);
+                    code.boxed_store = matches!(value, Expr::Call { function, .. }
+                        if !function.flags.inline
+                            && matches!(function.origin, Origin::Java)
+                            && matches!(code.types.get(id), Some(Type::Flexible(lower, _))
+                                if descriptor(lower).is_ok_and(|d| crate::lambda::boxed(&d) != d)));
                     let pushed = if array_call {
                         expression_value(code, facades, value)
                     } else {
                         expression(code, facades, value)
                     };
                     code.stored_expansion = false;
+                    code.boxed_store = false;
                     pushed?
                 }
             };
