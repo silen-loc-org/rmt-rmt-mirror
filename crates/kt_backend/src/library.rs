@@ -3262,6 +3262,17 @@ pub fn expand<'a>(
                         code.line(line);
                     }
                     let mut pushed = expression(code, facades, expr)?;
+                    // The receiver of a `Collection` parameter is cast to it, as the receiver is pushed (`isNotEmpty`).
+                    if pushed.starts_with('L')
+                        && library.inline_only
+                        && descriptors
+                            .first()
+                            .is_some_and(|d| d == "Ljava/util/Collection;")
+                        && pushed != "Ljava/util/Collection;"
+                    {
+                        code.insn(Insn::Type(op::CHECKCAST, "java/util/Collection".to_owned()));
+                        pushed = "Ljava/util/Collection;".to_owned();
+                    }
                     // An erased generic result (`l.first()`) is cast to its type first, as kotlinc
                     // materializes the call at its type.
                     if pushed == OBJECT
