@@ -389,6 +389,9 @@ pub struct Code<'a> {
     /// In a member of an anonymous object, the `this$0` field that holds the enclosing class's
     /// `this`: the enclosing class, the field's name and its descriptor.
     pub(crate) outer_field: Option<(String, String, String)>,
+    /// Whether `this` is the enclosing class's, taken by a lambda that is a method of an anonymous
+    /// object: its properties are read through their getters.
+    pub(crate) foreign_this: bool,
     /// In a member of an anonymous object, the captured locals, read from its fields: the field's
     /// name and descriptor.
     pub(crate) captured_fields: HashMap<LocalId, (String, String)>,
@@ -5255,7 +5258,10 @@ fn get_property<'a>(
         && symbol.modality != kt_front::symbols::Modality::Open
         && facades.companion_of(&owner).is_none()
         && matches!(receiver, Expr::This { .. })
-        && code.this_class.as_deref() == Some(owner.as_str());
+        && code.this_class.as_deref() == Some(owner.as_str())
+        // A lambda of an anonymous object that took the enclosing class's `this` is a method of the
+        // object: it calls the getter.
+        && !code.foreign_this;
     // A final property of the class read through any other value of the class is read from its field
     // too, as kotlinc does inside the class (except companion properties, which live on the outer class).
     let through_value = has_field
@@ -5265,6 +5271,7 @@ fn get_property<'a>(
         && symbol.modality == kt_front::symbols::Modality::Final
         && facades.companion_of(&owner).is_none()
         // A lambda's method of the class (static, without `this`) reads the field too.
+        && !code.foreign_this
         && (code.this_class.as_deref() == Some(owner.as_str())
             || code.this_class.is_none() && code.owner == owner)
         && matches!(&receiver.ty(), Type::Class { id, .. } if id.internal_name() == owner);

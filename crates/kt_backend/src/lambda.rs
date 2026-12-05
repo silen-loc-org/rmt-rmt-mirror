@@ -612,10 +612,15 @@ pub fn lambda<'a>(
     {
         return crate::reference::nothing_lambda_class(code, facades, lambda, number, ordinal);
     }
+    let outer_this = outer_this_capture(code, lambda);
     let mut captured_descriptors = Vec::new();
     for capture in &lambda.captures {
         captured_descriptors.push(match capture {
             Capture::Local { id, .. } => code::local_descriptor(code, *id)?,
+            Capture::This if outer_this.is_some() => outer_this
+                .as_ref()
+                .map(|(_, _, d)| d.clone())
+                .unwrap_or_default(),
             Capture::This => match &code.this_class {
                 Some(class) => format!("L{class};"),
                 None => return Err("a lambda captures `this` in a static method".to_owned()),
@@ -646,6 +651,11 @@ pub fn lambda<'a>(
             Capture::This => {
                 let slot = body.anonymous_parameter("this$0", descriptor, start);
                 body.this_slot = Some(slot);
+                if let Some((outer, _, _)) = &outer_this {
+                    body.this_class = Some(outer.clone());
+                    body.outer_field = None;
+                    body.foreign_this = true;
+                }
             }
             Capture::Receiver { key, .. } => {
                 let name = receiver_capture_name(code, *key)?;
@@ -785,6 +795,16 @@ pub fn lambda<'a>(
             }
             Capture::This => {
                 load_current_this(code)?;
+                if let Some((_, field, descriptor)) = &outer_this
+                    && let Some(class) = code.this_class.clone()
+                {
+                    code.insn(Insn::Field(
+                        op::GETFIELD,
+                        class,
+                        field.clone(),
+                        descriptor.clone(),
+                    ));
+                }
             }
             Capture::Receiver { key, ty } => {
                 load_receiver(code, *key, ty)?;
@@ -975,4 +995,20 @@ pub fn invoke<'a>(
         other => code::descriptor(other)?,
     };
     unbox_result(code, &result)
+}
+
+/// In a member of an anonymous object, a lambda that uses only the enclosing class's `this` captures
+/// the value of the object's `this$0` field, not the object (derived from kotlinc output:
+/// `LensSpec$multi$1.required$lambda$3` takes a `LensSpec`): the enclosing class, the field and
+/// its descriptor.
+fn outer_this_capture(code: &Code<'_>, lambda: &Lambda<'_>) -> Option<(String, String, String)> {
+    let (outer, field, descriptor) = code.outer_field.clone()?;
+    let own = code.this_class.as_deref()?;
+    (!lambda.this_classes.is_empty()
+        && lambda.this_classes.iter().all(|class| {
+            class
+                .as_ref()
+                .is_some_and(|class| class.internal_name() == outer && class.internal_name() != own)
+        }))
+    .then_some((outer, field, descriptor))
 }

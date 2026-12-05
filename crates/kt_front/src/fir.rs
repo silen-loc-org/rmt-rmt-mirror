@@ -163,6 +163,9 @@ pub struct Lambda<'a> {
     pub body: Box<Expr<'a>>,
     pub line: u32,
     pub captures: Vec<Capture>,
+    /// The classes whose `this` the body uses, in the order met (`None` for a use through a closure
+    /// whose class is not known: a local function's or an anonymous object's).
+    pub this_classes: Vec<Option<ClassId>>,
     /// Whether the lambda stands for a reference to a function (`f::g`), which has no lines of its own.
     pub from_reference: bool,
     /// The abstract method of the functional interface that the lambda is converted to, when it is

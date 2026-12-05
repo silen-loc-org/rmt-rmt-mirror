@@ -3090,6 +3090,7 @@ impl<'s, 'a> Checker<'s, 'a> {
             body: Box::new(body),
             line: lambda.line,
             captures: Vec::new(),
+            this_classes: Vec::new(),
             from_reference: false,
             sam,
             local_number: 0,
@@ -3097,7 +3098,8 @@ impl<'s, 'a> Checker<'s, 'a> {
             local_path: String::new(),
             receiver_name: None,
         };
-        value.captures = Captures::of_lambda(&self.locals, &value, &self.local_captures);
+        (value.captures, value.this_classes) =
+            Captures::of_lambda(&self.locals, &value, &self.local_captures);
         Ok(Expr::Lambda(Rc::new(value)))
     }
 
@@ -3132,6 +3134,7 @@ impl<'s, 'a> Checker<'s, 'a> {
             ),
             line: function.line,
             captures: Vec::new(),
+            this_classes: Vec::new(),
             from_reference: false,
             sam: None,
             local_number: 0,
@@ -3139,7 +3142,8 @@ impl<'s, 'a> Checker<'s, 'a> {
             local_path: String::new(),
             receiver_name: None,
         };
-        value.captures = Captures::of_lambda(&self.locals, &value, &self.local_captures);
+        (value.captures, value.this_classes) =
+            Captures::of_lambda(&self.locals, &value, &self.local_captures);
         Ok(Expr::Lambda(Rc::new(value)))
     }
 

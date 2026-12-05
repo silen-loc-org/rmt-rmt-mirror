@@ -20,6 +20,8 @@ pub struct Captures<'l> {
     declared: HashSet<LocalId>,
     declared_receivers: HashSet<u32>,
     uses: Vec<Capture>,
+    /// The classes whose `this` the body uses (`None` through a closure of unknown class).
+    this_classes: Vec<Option<ClassId>>,
     /// The closures this one includes, in the order they are met: their values follow the values
     /// this body uses itself.
     nested: Vec<Vec<Capture>>,
@@ -34,19 +36,21 @@ impl<'l> Captures<'l> {
         locals: &'l [Local],
         lambda: &Lambda<'_>,
         callees: &'l HashMap<u32, Vec<Capture>>,
-    ) -> Vec<Capture> {
+    ) -> (Vec<Capture>, Vec<Option<ClassId>>) {
         let mut captures = Captures {
             locals,
             own: None,
             declared: HashSet::new(),
             declared_receivers: HashSet::from([lambda.key]),
             uses: Vec::new(),
+            this_classes: Vec::new(),
             nested: Vec::new(),
             callees,
         };
         captures.declared.extend(lambda.parameters.iter().copied());
         captures.expr(&lambda.body);
-        captures.finish()
+        let this_classes = std::mem::take(&mut captures.this_classes);
+        (captures.finish(), this_classes)
     }
 
     /// The captures of an anonymous object with the class `own`, from the bodies of its members.
@@ -68,6 +72,7 @@ impl<'l> Captures<'l> {
             declared: HashSet::new(),
             declared_receivers: receivers.iter().copied().collect(),
             uses: Vec::new(),
+            this_classes: Vec::new(),
             nested: Vec::new(),
             callees,
         };
@@ -81,6 +86,7 @@ impl<'l> Captures<'l> {
                     declared: HashSet::new(),
                     declared_receivers: receivers.iter().copied().collect(),
                     uses: Vec::new(),
+                    this_classes: Vec::new(),
                     nested: Vec::new(),
                     callees,
                 };
@@ -106,6 +112,7 @@ impl<'l> Captures<'l> {
             declared: HashSet::new(),
             declared_receivers: receiver.into_iter().collect(),
             uses: Vec::new(),
+            this_classes: Vec::new(),
             nested: Vec::new(),
             callees,
         };
@@ -149,7 +156,12 @@ impl<'l> Captures<'l> {
         match capture {
             Capture::Local { id, .. } => self.local(*id),
             Capture::Receiver { key, ty } => self.receiver(*key, ty),
-            Capture::This => self.this_use(),
+            Capture::This => {
+                if !self.this_classes.contains(&None) {
+                    self.this_classes.push(None);
+                }
+                self.this_use();
+            }
         }
     }
 
@@ -161,6 +173,7 @@ impl<'l> Captures<'l> {
             declared: HashSet::new(),
             declared_receivers: HashSet::new(),
             uses: Vec::new(),
+            this_classes: Vec::new(),
             nested: Vec::new(),
             callees: self.callees,
         }
@@ -185,6 +198,9 @@ impl<'l> Captures<'l> {
 
     fn this(&mut self, class: &ClassId) {
         if self.own.as_ref() != Some(class) {
+            if !self.this_classes.iter().any(|c| c.as_ref() == Some(class)) {
+                self.this_classes.push(Some(class.clone()));
+            }
             self.this_use();
         }
     }
@@ -409,6 +425,11 @@ impl<'l> Captures<'l> {
                 inner.declare_all(&lambda.parameters);
                 inner.declared_receivers.insert(lambda.key);
                 inner.expr(&lambda.body);
+                for class in std::mem::take(&mut inner.this_classes) {
+                    if !self.this_classes.contains(&class) {
+                        self.this_classes.push(class);
+                    }
+                }
                 let inner = inner.finish();
                 self.nested.push(inner);
             }
