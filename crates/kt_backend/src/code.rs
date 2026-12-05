@@ -2034,6 +2034,15 @@ fn expression_inner<'a>(
     expr: &Expr<'a>,
 ) -> Result<String, String> {
     match expr {
+        // `x in lo..hi` on `Int`s is a value that kotlinc materializes.
+        Expr::Call {
+            function,
+            dispatch: Some(range),
+            args,
+            ..
+        } if int_range_contains(&function.name, range, args).is_some() => {
+            condition_value(code, facades, expr)
+        }
         Expr::Const { value, .. } => constant(code, value),
         Expr::GetLocal { id, .. } => load_local(code, *id),
         Expr::Call {
@@ -8971,6 +8980,18 @@ fn condition_value<'a>(
     expr: &Expr<'a>,
 ) -> Result<String, String> {
     use kt_front::fir::EqualityOperator as Eq;
+    if let Expr::Call {
+        function,
+        dispatch: Some(range),
+        args,
+        ..
+    } = expr
+        && int_range_contains(function.name.as_ref(), range, args).is_some()
+    {
+        let (value, low, high) =
+            int_range_contains(function.name.as_ref(), range, args).expect("checked by the guard");
+        return int_range_value(code, facades, value, low, high);
+    }
     // A `double` or `float` `==` is itself the value: the boolean that the compare makes, as kotlinc
     // has it (the `if` and the `!=` jump on that boolean instead).
     if let Expr::Equality {
@@ -9049,6 +9070,97 @@ pub(crate) fn ends_with_return<'a>(expr: &Expr<'a>) -> bool {
 /// Jumps to `label` when the condition is `when_true`, and falls through otherwise. Comparisons of
 /// `Int` and `Boolean` values are one `if_icmp`; `&&` and `||` jump as kotlinc does.
 /// The bounds of an `Int` range literal `lo..hi`, when the range is one.
+/// The value and bounds of `x in lo..hi` on `Int`s (`contains` of a `rangeTo` of `Int`s with one `Int` argument).
+fn int_range_contains<'r, 'a>(
+    name: &str,
+    range: &'r Expr<'a>,
+    args: &'r [Argument<'a>],
+) -> Option<(&'r Expr<'a>, &'r Expr<'a>, &'r Expr<'a>)> {
+    if name != "contains" {
+        return None;
+    }
+    let [Argument::Value(value)] = args else {
+        return None;
+    };
+    let (low, high) = int_range_bounds(range)?;
+    Some((value, low, high))
+}
+
+/// The `Int` constant of an expression.
+fn int_constant(expr: &Expr<'_>) -> Option<i32> {
+    match expr {
+        Expr::Const {
+            value: kt_front::fir::Constant::Int(value),
+            ..
+        } => Some(*value),
+        _ => None,
+    }
+}
+
+/// `x in lo..hi` on `Int`s as a value, as kotlinc makes it: `lo` is above `x` (`if_icmpgt`) or `x` is
+/// above `hi` (`if_icmpgt`, or `x >= hi + 1` for a constant `hi`) gives `0`, else `1`.
+// Kotlin: compiler/ir/backend.jvm/lower/src/org/jetbrains/kotlin/backend/jvm/lower/RangeContainsLowering.kt (derived from kotlinc output: `h`, `m`, `n`)
+fn int_range_value<'a>(
+    code: &mut Code<'a>,
+    facades: &Module<'a>,
+    value: &Expr<'a>,
+    low: &Expr<'a>,
+    high: &Expr<'a>,
+) -> Result<String, String> {
+    // A value that is not a local is computed once, into a temporary read by both comparisons.
+    let temporary = if matches!(value, Expr::GetLocal { .. }) {
+        None
+    } else {
+        let pushed = expression(code, facades, value)?;
+        if pushed != "I" {
+            return Err(
+                "a range check of a value that is not an Int is not lowered yet".to_owned(),
+            );
+        }
+        let slot = code.temporary("I");
+        code.store("I", slot);
+        Some(slot)
+    };
+    let push_value = |code: &mut Code<'a>| -> Result<(), String> {
+        match temporary {
+            Some(slot) => {
+                code.load("I", slot);
+                Ok(())
+            }
+            None => expression(code, facades, value).map(|_| ()),
+        }
+    };
+    let below = code.new_label();
+    let above = code.new_label();
+    let end = code.new_label();
+    expression(code, facades, low)?;
+    push_value(code)?;
+    code.insn(Insn::Jump(op::IF_ICMPGT, below));
+    push_value(code)?;
+    match int_constant(high) {
+        Some(bound) if bound < i32::MAX && bound + 1 == 0 => {
+            code.insn(Insn::Jump(op::IFGE, above));
+        }
+        Some(bound) if bound < i32::MAX => {
+            code.push_int(bound + 1);
+            code.insn(Insn::Jump(op::IF_ICMPGE, above));
+        }
+        _ => {
+            expression(code, facades, high)?;
+            code.insn(Insn::Jump(op::IF_ICMPGT, above));
+        }
+    }
+    code.push_int(1);
+    code.insn(Insn::Jump(op::GOTO, end));
+    code.mark(above);
+    code.push_int(0);
+    code.insn(Insn::Jump(op::GOTO, end));
+    code.mark(below);
+    code.push_int(0);
+    code.mark(end);
+    Ok("Z".to_owned())
+}
+
 fn int_range_bounds<'r, 'a>(range: &'r Expr<'a>) -> Option<(&'r Expr<'a>, &'r Expr<'a>)> {
     match range {
         Expr::Call {
@@ -9078,39 +9190,18 @@ fn jump<'a>(
 ) -> Result<(), String> {
     use kt_front::fir::{ComparisonOperator as Cmp, EqualityOperator as Eq};
     match condition {
-        // `x in lo..hi` on `Int`s is two comparisons, as kotlinc makes them, not a range.
+        // `x in lo..hi` on `Int`s is a value that kotlinc materializes, then tests with `ifeq`/`ifne`.
         Expr::Call {
             function,
             dispatch: Some(range),
             args,
             ..
-        } if function.name == "contains"
-            && matches!(args.as_slice(), [Argument::Value(_)])
-            && int_range_bounds(range).is_some() =>
-        {
-            let [Argument::Value(value)] = args.as_slice() else {
-                unreachable!("checked by the guard")
-            };
-            let (low, high) = int_range_bounds(range).expect("checked by the guard");
-            let pushed = expression(code, facades, value)?;
-            if pushed != "I" {
-                return Err(
-                    "a range check of a value that is not an Int is not lowered yet".to_owned(),
-                );
-            }
-            let slot = code.temporary("I");
-            code.store("I", slot);
-            let outside = if when_true { code.new_label() } else { label };
-            code.load("I", slot);
-            expression(code, facades, low)?;
-            code.insn(Insn::Jump(op::IF_ICMPLT, outside));
-            code.load("I", slot);
-            expression(code, facades, high)?;
-            code.insn(Insn::Jump(op::IF_ICMPGT, outside));
-            if when_true {
-                code.insn(Insn::Jump(op::GOTO, label));
-                code.mark(outside);
-            }
+        } if int_range_contains(function.name.as_ref(), range, args).is_some() => {
+            condition_value(code, facades, condition)?;
+            code.insn(Insn::Jump(
+                if when_true { op::IFNE } else { op::IFEQ },
+                label,
+            ));
             Ok(())
         }
         Expr::Comparison {
