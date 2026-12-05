@@ -9853,6 +9853,11 @@ fn reference_equality<'a>(
     if is_null(right) || is_null(left) {
         let value = if is_null(right) { left } else { right };
         expression(code, facades, value)?;
+        // A generic call's value is tested as `Any?`: kotlinc does not cast it to the call's type
+        // (`xs.find { .. } != null`, derived from kotlinc output), as for `is`.
+        if matches!(value, Expr::Call { .. }) {
+            code.drop_checkcast();
+        }
         code.insn(Insn::Jump(
             if jump_when_equal {
                 op::IFNULL
