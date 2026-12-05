@@ -2393,6 +2393,30 @@ pub fn expand<'a>(
             code::vararg_array(code, facades, function, elements, None)?;
             last_parameter_store = Some(code.insn_count());
             source_of.insert(slot_of[index], descriptors[index].clone());
+            // An element that is an inlined expansion (`"%02x".format(s[0].code)`, `Char.code`) leaves the
+            // call's line before the array is stored: kotlinc writes the line again (derived from kotlinc output).
+            if library.inline_only
+                && !code.in_reference
+                && call_line != 0
+                && elements.iter().any(|(_, element)| {
+                    matches!(element, Expr::Call { function, .. } if function.flags.inline)
+                        || matches!(element, Expr::GetProperty {
+                            property: kt_front::fir::PropertyTarget::Property(property),
+                            extension: Some(receiver),
+                            ..
+                        } if property.name == "code" && code::descriptor(&receiver.ty()).is_ok_and(|d| d == "C"))
+                })
+            {
+                // The line is written before the array's final load, as kotlinc writes it.
+                let last = match code.insns().last() {
+                    Some(Insn::Var(op::ALOAD, _)) => code.pop_insn(),
+                    _ => None,
+                };
+                code.line_again(call_line);
+                if let Some(insn) = last {
+                    code.insn(insn);
+                }
+            }
             code.store(&descriptors[index], new_slot(slot_of[index]));
             parameters_end = parameters_end.max(
                 new_slot(slot_of[index])
