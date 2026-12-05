@@ -355,6 +355,11 @@ pub struct Code<'a> {
     /// Instruction index of a trailing `@InlineOnly` expansion `nop`, elided if immediately
     /// followed by `goto` (moving its line number onto the `goto`, matching kotlinc).
     pub trailing_inline_only_nop: Option<usize>,
+    /// Whether the last inlined `@InlineOnly` lambda's value was an inline call, so that its
+    /// `return` marked its line again (on a `nop`).
+    pub lambda_return_line: bool,
+    /// Whether that `nop` is the lambda's own, in its scope, so the expansion adds none after it.
+    pub lambda_value_nop: bool,
     /// Whether the last inline expansion has a jump, which kotlinc writes its own line for.
     pub last_expansion_jumps: bool,
     /// Whether the code is the body of a lambda, whose lambdas are named after it (`main$lambda$0$0`).
@@ -11534,6 +11539,17 @@ fn safe_access<'a>(
     };
     let Some(fallback) = fallback else {
         let result = crate::lambda::box_value(code, &result);
+        // The inline call's line is written again after its expansion, at the jump over the null
+        // path, even when it is the last line (`this?.let { it.trim() }`; derived from kotlinc output).
+        // Kotlin: compiler/ir/backend.jvm/codegen/src/org/jetbrains/kotlin/backend/jvm/codegen/ExpressionCodegen.kt:markLineNumberAfterInlineIfNeeded
+        if let Some(line) = inline_call_line
+            && !code.line_is_at_end()
+            && std::mem::take(&mut code.lambda_return_line)
+            && code.ends_with_nop()
+        {
+            code.line_after_expansion = false;
+            code.line_again(line);
+        }
         code.insn(Insn::Jump(op::GOTO, end));
         code.mark(null);
         if let Some(line) = inline_call_line {

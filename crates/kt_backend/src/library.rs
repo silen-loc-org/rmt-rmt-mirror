@@ -3260,11 +3260,15 @@ fn expand_call<'a>(
                                 && !dead_after_lambda))
                             && !(library.inline_only && has_jumps)
                         {
-                            raw_line(code, call_line);
-                            let nop_idx = code.insn_count();
-                            code.op(op::NOP);
-                            if library.inline_only {
-                                code.trailing_inline_only_nop = Some(nop_idx);
+                            // A lambda whose `return` marked its line has its `nop` already.
+                            if !(library.inline_only && std::mem::take(&mut code.lambda_value_nop))
+                            {
+                                raw_line(code, call_line);
+                                let nop_idx = code.insn_count();
+                                code.op(op::NOP);
+                                if library.inline_only {
+                                    code.trailing_inline_only_nop = Some(nop_idx);
+                                }
                             }
                             value_nop = true;
                         } else if library.inline_only
@@ -3932,10 +3936,13 @@ fn lambda_inline_value_end(lambda: &Lambda<'_>) -> Option<u32> {
         other => other,
     };
     match last {
+        // A safe call (`x?.let { }`) writes its line again at its jump over the null path, so the
+        // lambda's return has no line of its own (derived from kotlinc output).
         Expr::Call {
             function,
             args,
             line,
+            safe: false,
             ..
         } if function.flags.inline => match args.last() {
             Some(Argument::Value(Expr::Lambda(inner))) => match &*inner.body {
@@ -4792,6 +4799,8 @@ fn inline_lambda_body<'a>(
         // call (whose expansion leaves no last line), and becomes a `nop` that the cleanup keeps
         // when nothing else is on that line (`MethodInliner.processReturns`).
         // Kotlin: compiler/backend/src/org/jetbrains/kotlin/codegen/inline/MethodInliner.kt:processReturns
+        code.lambda_return_line = false;
+        code.lambda_value_nop = false;
         if inline_only {
             if let Some(end_line) = lambda_closing_brace_line(lambda) {
                 code.line(end_line);
@@ -4811,6 +4820,20 @@ fn inline_lambda_body<'a>(
                 }
                 raw_line(code, end_line);
                 code.optional_nop();
+                code.lambda_return_line = true;
+            } else if let Some(end_line) = lambda_inline_call_value_end(lambda)
+                && !code.ends_with_nop()
+                && (code.line_reset_at == Some(code.line_count()) || code.line_is_at_end())
+            {
+                // A value that is an inline call without lambdas (`it.trim()`) left no last line:
+                // the lambda's `return` marks its line again, on a `nop` in the lambda's scope
+                // (derived from kotlinc output); a cast result has its line written already.
+                if !code.line_is_at_end() {
+                    raw_line(code, end_line);
+                }
+                code.optional_nop();
+                code.lambda_return_line = true;
+                code.lambda_value_nop = true;
             } else if let Some(end_line) = lambda_call_value_end(lambda)
                 && code.last_line() != Some(end_line)
             {
