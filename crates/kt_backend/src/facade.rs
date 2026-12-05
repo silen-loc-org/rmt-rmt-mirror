@@ -2440,6 +2440,7 @@ pub fn lower_function<'a>(
                 .transpose()?,
         },
         return_extension: symbol.return_type.is_extension_function(),
+        return_flexible: code::flexible_type_ref(&fields.type_params, &scope, &symbol.return_type)?,
         jvm_descriptor: (has_vararg
             || erases_type_parameter(symbol, &scope)
             || value_mangled

@@ -1917,7 +1917,12 @@ impl<'s, 'a> Checker<'s, 'a> {
                 let mut checked = self.expr(value, expected.as_ref())?;
                 self.assign_numbers_expr(&mut checked);
                 let ty = if implicit {
-                    self.approximate_anonymous(checked.ty(), symbol.visibility)?
+                    self.approximate_anonymous(
+                        checked.ty(),
+                        symbol.visibility,
+                        &checked,
+                        symbol.flags.is_override,
+                    )?
                 } else {
                     symbol.return_type.clone()
                 };
@@ -1988,7 +1993,12 @@ impl<'s, 'a> Checker<'s, 'a> {
             self.assign_property_numbers(symbol, &mut checked, false);
             self.targets.pop();
             if !declared {
-                ty = self.approximate_anonymous(checked.ty(), symbol.visibility)?;
+                ty = self.approximate_anonymous(
+                    checked.ty(),
+                    symbol.visibility,
+                    &checked,
+                    declaration.modifiers.has("override"),
+                )?;
             }
             self.last_initializer = Some(checked);
         }
@@ -2091,7 +2101,13 @@ impl<'s, 'a> Checker<'s, 'a> {
         &self,
         ty: Type,
         visibility: crate::symbols::Visibility,
+        value: &Expr<'a>,
+        overrides: bool,
     ) -> Result<Type, String> {
+        // A Java `toString()` result is enhanced not-null whatever the visibility.
+        if ends_in_java_to_string(value) {
+            return Ok(approximate_flexible(ty));
+        }
         if visibility == crate::symbols::Visibility::Private {
             return Ok(ty);
         }
@@ -2105,7 +2121,8 @@ impl<'s, 'a> Checker<'s, 'a> {
             crate::symbols::Visibility::Public
                 | crate::symbols::Visibility::Protected
                 | crate::symbols::Visibility::Internal
-        ) {
+        ) && overrides
+        {
             approximate_flexible(ty)
         } else {
             ty
@@ -2317,6 +2334,34 @@ fn capture_key(capture: &Capture) -> (u8, u32) {
         Capture::Local { id, .. } => (0, *id),
         Capture::Receiver { key, .. } => (1, *key),
         Capture::This => (2, 0),
+    }
+}
+
+/// Whether a value is the result of a Java `toString()` (directly, as a block's last value, or as the
+/// result of an inline call's lambda): kotlinc types it `String`, enhanced not-null, since the Java
+/// method overrides `kotlin.Any.toString(): String`; any other Java result keeps its platform type in
+/// a public declaration (`val u = String.valueOf(1)` is `String!`, `ThreadLocal.withInitial { .. }` is
+/// `ThreadLocal<String!>!`: derived from kotlinc output, probe `p2`).
+fn ends_in_java_to_string(value: &Expr<'_>) -> bool {
+    match value {
+        Expr::Call { function, args, .. } => {
+            if function.name == "toString"
+                && function.params.is_empty()
+                && matches!(function.origin, crate::symbols::Origin::Java)
+            {
+                return true;
+            }
+            function.flags.inline
+                && args.iter().any(|argument| {
+                    matches!(argument, crate::fir::Argument::Value(Expr::Lambda(lambda))
+                        if ends_in_java_to_string(&lambda.body))
+                })
+        }
+        Expr::Block { statements, .. } => matches!(
+            statements.last(),
+            Some(crate::fir::Statement::Expr(last)) if ends_in_java_to_string(last)
+        ),
+        _ => false,
     }
 }
 

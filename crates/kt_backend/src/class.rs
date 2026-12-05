@@ -423,6 +423,7 @@ pub fn class<'a>(
             nullable: code::is_marked_nullable(&property.ty),
             alias: code::type_alias_ref(&class_scope, &class_scope, &property.ty)?,
             extension: property.ty.is_extension_function(),
+            flexible: code::flexible_type_ref(&class_scope, &class_scope, &property.ty)?,
             backing_field_annotations: Vec::new(),
             jvm_flags: 0,
             getter_name: if private || is_const {
@@ -2530,6 +2531,7 @@ fn interface_class<'a>(
             nullable: code::is_marked_nullable(&property.ty),
             alias: code::type_alias_ref(&class_scope, &class_scope, &property.ty)?,
             extension: property.ty.is_extension_function(),
+            flexible: None,
             backing_field_annotations: Vec::new(),
             jvm_flags: 0,
             getter_name: code::getter_name(&property.name),
@@ -2986,6 +2988,7 @@ fn enum_class<'a>(
             nullable: code::is_marked_nullable(&property.ty),
             alias: code::type_alias_ref(&[], &[], &property.ty)?,
             extension: property.ty.is_extension_function(),
+            flexible: None,
             backing_field_annotations: Vec::new(),
             jvm_flags: 0,
             getter_name: if private_prop {
@@ -4127,6 +4130,7 @@ fn companion_class<'a>(
                         nullable: false,
                         alias: code::type_alias_ref(&[], &[], &property.ty)?,
                         extension: property.ty.is_extension_function(),
+                        flexible: None,
                         backing_field_annotations: Vec::new(),
                         jvm_flags: 0,
                         getter_name: String::new(),
@@ -4177,6 +4181,7 @@ fn companion_class<'a>(
                         nullable: false,
                         alias: code::type_alias_ref(&[], &[], &property.ty)?,
                         extension: property.ty.is_extension_function(),
+                        flexible: None,
                         backing_field_annotations: Vec::new(),
                         jvm_flags: 0,
                         getter_name: getter,
@@ -4280,6 +4285,7 @@ fn companion_class<'a>(
                     nullable: code::is_marked_nullable(&property.ty),
                     alias: code::type_alias_ref(&[], &[], &property.ty)?,
                     extension: property.ty.is_extension_function(),
+                    flexible: None,
                     backing_field_annotations: if jvm_field {
                         vec![kt_metadata::MetaAnnotation {
                             class: "kotlin/jvm/JvmField".to_owned(),
@@ -5426,6 +5432,7 @@ fn anonymous_class<'a>(
             nullable: code::is_marked_nullable(&property.ty),
             alias: code::type_alias_ref(&[], &[], &property.ty)?,
             extension: property.ty.is_extension_function(),
+            flexible: None,
             backing_field_annotations: Vec::new(),
             jvm_flags: 0,
             getter_name: if private {
@@ -6717,6 +6724,7 @@ fn delegated_function_invoke(
         return_arguments: code::type_argument_refs(class_scope, class_scope, ret)?,
         return_alias: code::type_alias_ref(class_scope, class_scope, ret)?,
         return_extension: ret.is_extension_function(),
+        return_flexible: None,
         jvm_descriptor: erases_param.then_some(descriptor),
         jvm_name: None,
         version_requirement: false,
@@ -7150,6 +7158,7 @@ fn delegated_member_signature(
         return_arguments: code::type_argument_refs(class_scope, class_scope, ret)?,
         return_alias: code::type_alias_ref(class_scope, class_scope, ret)?,
         return_extension: ret.is_extension_function(),
+        return_flexible: None,
         jvm_descriptor: None,
         jvm_name: None,
         version_requirement: false,

@@ -139,6 +139,9 @@ pub struct PropertySignature {
     pub extension: bool,
     /// Backing-field annotations, such as `kotlin/jvm/JvmField` (field 34).
     pub backing_field_annotations: Vec<MetaAnnotation>,
+    /// A platform type (`ThreadLocal<MessageDigest!>!`), written whole in place of the class, its
+    /// nullability and its arguments: the lower bound, the upper bound, then the capabilities.
+    pub flexible: Option<TypeArgRef>,
     /// JVM property flags (field 101), such as `1` (`IS_MOVED_FROM_INTERFACE_COMPANION`).
     pub jvm_flags: i32,
     pub getter_name: String,
@@ -159,6 +162,11 @@ fn property_message(strings: &mut StringTable, property: &PropertySignature) -> 
     let mut message = Message::new();
     message.int32(FIELD_PROPERTY_NAME, strings.string_index(&property.name));
     let return_type = match &property.type_parameter {
+        _ if property.flexible.is_some() => crate::package::argument_type_message(
+            strings,
+            property.flexible.as_ref().expect("checked"),
+            false,
+        ),
         Some(reference) => {
             let mut ty = Message::new();
             if property.nullable {

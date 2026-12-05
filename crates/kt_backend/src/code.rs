@@ -10903,6 +10903,19 @@ pub fn type_argument_refs(
     type_args_refs(class_scope, scope, args)
 }
 
+/// A platform type of a declaration (`ThreadLocal<MessageDigest!>!`) as the metadata writes it whole,
+/// or `None` for any other type.
+pub fn flexible_type_ref(
+    class_scope: &[(TypeParamId, String)],
+    scope: &[(TypeParamId, String)],
+    ty: &Type,
+) -> Result<Option<kt_metadata::TypeArgRef>, String> {
+    match ty {
+        Type::Flexible(..) => plain_type_arg_ref(class_scope, scope, ty).map(Some),
+        _ => Ok(None),
+    }
+}
+
 /// The metadata reference of one type argument's type, without its projection. A platform type
 /// (`Event!`) keeps both bounds (`TypeArgRef::Flexible`).
 fn plain_type_arg_ref(

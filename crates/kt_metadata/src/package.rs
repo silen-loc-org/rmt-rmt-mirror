@@ -187,7 +187,7 @@ fn type_argument_message_in(
 }
 
 /// The `Type` message of a type argument that is not projected.
-fn argument_type_message(
+pub(crate) fn argument_type_message(
     strings: &mut StringTable,
     plain: &TypeArgRef,
     underlying: bool,
@@ -453,6 +453,9 @@ pub struct FunctionSignature {
     pub return_alias: Option<AliasRef>,
     /// Whether the return type is an extension function type (`@ExtensionFunctionType`).
     pub return_extension: bool,
+    /// A platform return type (`ThreadLocal<String!>!`), written whole in place of the class, its
+    /// nullability and its arguments.
+    pub return_flexible: Option<TypeArgRef>,
     /// The JVM descriptor of a generic function, which the metadata states because it cannot be
     /// derived from the types.
     pub jvm_descriptor: Option<String>,
@@ -566,6 +569,9 @@ pub(crate) fn return_type_message(
     function: &FunctionSignature,
 ) -> Message {
     let mut return_type = Message::new();
+    if let Some(flexible) = &function.return_flexible {
+        return argument_type_message(strings, flexible, false);
+    }
     match &function.return_type_parameter {
         Some(parameter) => {
             if function.return_nullable {
@@ -1083,6 +1089,7 @@ mod tests {
             return_type_parameter: None,
             return_alias: None,
             return_extension: false,
+            return_flexible: None,
             jvm_descriptor: None,
             version_requirement: false,
             flags: DEFAULT_FLAGS,
