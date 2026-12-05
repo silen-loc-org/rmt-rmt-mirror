@@ -1992,6 +1992,58 @@ fn expression_value<'a>(
         && is_value_class_type(&receiver.ty())
         && matches!((&function.owner, receiver.ty()), (Owner::Class(class), Type::Class { id, .. }) if class == &id)
     {
+        // An inline member of a library value class (`Result.getOrNull()`) is expanded from the
+        // class's static `-impl` method, which takes the underlying value as its first parameter.
+        if function.flags.inline
+            && function.flags.body_class.is_none()
+            && let (Owner::Class(class), Expr::Call { line, .. }) = (&function.owner, expr)
+            && facades.inline(function).is_none()
+        {
+            let mut flags = function.flags.clone();
+            flags.body_class = Some(class.internal_name());
+            let member = FunctionSymbol {
+                name: function.name.clone(),
+                owner: function.owner.clone(),
+                type_params: function.type_params.clone(),
+                receiver: Some(receiver.ty()),
+                params: function.params.clone(),
+                return_type: function.return_type.clone(),
+                visibility: function.visibility,
+                modality: function.modality,
+                flags,
+                jvm_name: Some(format!("{}-impl", function.name)),
+                jvm_descriptor: None,
+                origin: function.origin,
+                declaration: function.declaration,
+                contract: Rc::clone(&function.contract),
+            };
+            let receiver_descriptor = descriptor(&receiver.ty())?;
+            let mut parameters = String::new();
+            for parameter in &function.params {
+                parameters.push_str(&parameter_descriptor(parameter)?);
+            }
+            let returned = return_descriptor(&function.return_type)?;
+            let impl_descriptor = format!("({receiver_descriptor}{parameters}){returned}");
+            if facades
+                .library_method(
+                    &class.internal_name(),
+                    &format!("{}-impl", function.name),
+                    &impl_descriptor,
+                )
+                .is_ok()
+            {
+                code.call_result = descriptor(&expr.ty()).ok();
+                return crate::library::expand(
+                    code,
+                    facades,
+                    &member,
+                    &[],
+                    Some(receiver),
+                    args,
+                    *line,
+                );
+            }
+        }
         return call_value_member(code, facades, receiver, function, args);
     }
     if let Expr::Call {
@@ -3523,6 +3575,42 @@ fn expression_inner<'a>(
                 false,
             ));
             Ok(descriptor)
+        }
+        // A property of a value class with no field of its own (`Result.isFailure`) is read with
+        // the class's static getter, which takes the underlying value, as kotlinc calls it
+        // (`Result.isFailure-impl(Ljava/lang/Object;)Z`).
+        Expr::GetProperty {
+            property: kt_front::fir::PropertyTarget::Property(property),
+            dispatch: Some(receiver),
+            line,
+            ..
+        } if is_value_class_type(&receiver.ty())
+            && property.constructor_parameter.is_none()
+            && property.field_jvm.is_none()
+            && matches!(property.origin, Origin::Kotlin)
+            && let Owner::Class(class) = &property.owner =>
+        {
+            let underlying = value_class_underlying(class)
+                .ok_or_else(|| format!("{}: the underlying type is unknown", property.name))?;
+            expression(code, facades, receiver)?;
+            let name = property
+                .getter_jvm
+                .as_ref()
+                .and_then(|(name, _)| name.clone())
+                .unwrap_or_else(|| getter_name(&property.name));
+            let name = if name.ends_with("-impl") { name } else { format!("{name}-impl") };
+            let returned = descriptor(&property.ty)?;
+            // The getter is a call, marked on its line (again after an inline expansion).
+            let mapped = code.map_line(*line);
+            code.line_mark(mapped);
+            code.insn(Insn::Method(
+                op::INVOKESTATIC,
+                class.internal_name(),
+                name,
+                format!("({underlying}){returned}"),
+                false,
+            ));
+            Ok(returned)
         }
         Expr::GetProperty {
             dispatch: Some(receiver),

@@ -504,6 +504,7 @@ pub fn inlined_class<'a>(
                                 fake_line: None,
                                 inline_only: false,
                                 extension: false,
+                                body_start: false,
                             },
                         )?;
                         below_count += 1;
@@ -3032,9 +3033,21 @@ fn expand_call<'a>(
                 .and_then(|(params, _)| params.first().cloned())
                 .and_then(|ty| code::descriptor(&ty).ok())
                 .is_some_and(|d| !d.starts_with(['L', '[']));
+            // An `invoke` inside a `try` of the body (`T.runCatching`) gets its value copied to the
+            // lambda's own slot, not read in place (derived from kotlinc output).
+            let label_at = |label: usize| {
+                insns
+                    .iter()
+                    .position(|insn| matches!(insn, Insn::Label(l) if *l == label))
+            };
+            let in_try = library.code.handlers.iter().any(|handler| {
+                matches!((label_at(handler.start), label_at(handler.end)),
+                    (Some(start), Some(end)) if start < index && index < end)
+            });
             let alias = match insns.get(index.wrapping_sub(1)) {
                 Some(Insn::Var(op::ALOAD, slot))
                     if (lambda.receiver.is_some() || lambda.parameters.len() == 1)
+                        && !in_try
                         && !primitive_parameter
                         && source.is_some()
                         && !insns[index + 1..]
@@ -3125,6 +3138,11 @@ fn expand_call<'a>(
                     fake_line: (library.inline_only && same_line_lambda)
                         .then(|| fake_line(facades, code.file, call_line)),
                     inline_only: library.inline_only,
+                    // The library runs nothing before the `invoke` but loads (`run`, not the `nop`
+                    // and `Result.Companion` of `runCatching`'s `try`).
+                    body_start: !insns[..index]
+                        .iter()
+                        .any(|insn| matches!(insn, Insn::Op(op::NOP) | Insn::Field(..))),
                 },
             )?;
             let consumed = consumed_lambda;
@@ -3288,6 +3306,10 @@ fn expand_call<'a>(
                     code.insn(Insn::Jump(op::GOTO, end));
                 }
             }
+            // A `nop` of the body goes when kotlinc's cleanup finds it redundant in the caller
+            // (`getOrNull`'s first `nop`, whose line is the call's in an `@InlineOnly` body).
+            // Kotlin: compiler/backend/src/org/jetbrains/kotlin/codegen/optimization/RedundantNopsCleanupMethodTransformer.kt:transform
+            Insn::Op(op::NOP) if library.inline_only && !code.in_reference => code.optional_nop(),
             Insn::Op(opcode) => code.op(*opcode),
             Insn::Var(opcode, slot) => {
                 // A library local stored from another local keeps that local's source (`acc = initial`).
@@ -4239,6 +4261,8 @@ struct LambdaHints<'h> {
     inline_only: bool,
     /// Whether the called library function is an extension (it has a receiver).
     extension: bool,
+    /// Whether the library's `invoke` is the first thing its body runs (only loads before it).
+    body_start: bool,
 }
 
 /// Inlines a lambda literal whose parameter is on the stack: its parameter is stored in a slot, and
@@ -4284,6 +4308,7 @@ fn inline_lambda_body<'a>(
         fake_line,
         inline_only,
         extension,
+        body_start,
     } = hints;
     let (parameters, return_type) = lambda::function_types(&lambda.ty)?;
     // The one value of a lambda with a receiver is its receiver, which the body reads as `this`;
@@ -4466,8 +4491,10 @@ fn inline_lambda_body<'a>(
     }
     // A zero-parameter `@InlineOnly` body with no receiver (`run { }`) starts with a `nop` on the call's
     // line, before its own line (kotlinc writes `nop` at offset 0 then the body's line at offset 1).
-    // Derived from kotlinc output (`probe3`: `b1`, `b2`, and `Mem(run { })`; `also`/`let` have none).
+    // Derived from kotlinc output (`probe3`: `b1`, `b2`, and `Mem(run { })`; `also`/`let` have none;
+    // `runCatching { }`, whose `try` runs `Result.Companion` before the `invoke`, has none either).
     if inline_only
+        && body_start
         && lambda_parameters.is_empty()
         && !receiver
         && !extension
