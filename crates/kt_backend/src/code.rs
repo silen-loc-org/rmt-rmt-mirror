@@ -6411,8 +6411,12 @@ fn new_instance<'a>(
         .rfind(')')
         .expect("a descriptor has a closing parenthesis")
         + 1];
-    let private_access = constructor.visibility == kt_front::symbols::Visibility::Private
-        && code.this_class.as_deref() != Some(owner.as_str());
+    // A static method of the class (a companion property's lambda, lowered in the class) calls its own
+    // private constructor directly, with no accessor (derived from kotlinc output: `MimeTypes`'s
+    // `standardTypes` lambda calls `<init>(Map)`).
+    let same_class = code.this_class.as_deref() == Some(owner.as_str()) || code.owner == owner;
+    let private_access =
+        constructor.visibility == kt_front::symbols::Visibility::Private && !same_class;
     // The accessor of a private constructor is requested before the arguments are lowered, as
     // kotlinc's `SyntheticAccessorLowering` creates it before it visits the call's arguments
     // (`MimeTypes(standardTypes.map + overrides)`: the constructor, then `access$getMap$p`).
