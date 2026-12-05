@@ -7607,6 +7607,13 @@ pub fn closing_line_of<'a>(code: &mut Code<'a>, value: &Expr<'a>) {
         // `a ?: when (..) { .. }`: the join of the elvis is the closing brace of the `when`
         // (`isSameOrigin$effectivePort`'s `areturn` in `local15r35c`).
         code.line(*end_line);
+    } else if let Expr::Elvis { right, .. } = inner
+        && let Expr::Call { line, end_line, .. } = right.as_ref()
+        && *end_line != 0
+        && *end_line != *line
+    {
+        // `a ?: error(\n"..")`: the join is the call's last line (`errorinplace15g6dj`, measured).
+        code.line(*end_line);
     } else if let Expr::Lambda(lambda) = inner
         && let Expr::Block { end_line, .. } = &*lambda.body
     {
