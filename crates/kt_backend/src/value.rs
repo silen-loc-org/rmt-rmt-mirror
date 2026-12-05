@@ -666,6 +666,7 @@ pub fn value_class<'a>(
         &[],
         None,
         &[],
+        0,
         Some(&constructor),
         &[],
         std::slice::from_ref(&property_signature),

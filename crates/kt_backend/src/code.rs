@@ -2489,8 +2489,41 @@ fn expression_inner<'a>(
             // `x as T` checks a non-null `T` with `Intrinsics.checkNotNull`, then casts.
             let pushed = expression(code, facades, operand)?;
             let wanted = descriptor(target)?;
-            // An unchecked cast to a type parameter is only the cast to its erasure, as kotlinc has it.
+            // A local or parameter of a non-null type is cast without the null check (kotlinc,
+            // measured: `(s as Shape.Circle)` on a `Shape` parameter); a call's value keeps it even
+            // when its type is not nullable (`thisRef.of(..) as BiDiBox<..>`, fixture `enum15g9b`).
+            let operand_nullable = !matches!(operand.as_ref(), Expr::GetLocal { .. } | Expr::This { .. })
+                || matches!(operand.ty(), Type::Flexible(..))
+                || is_nullable(&operand.ty());
+            // An unchecked cast to a type parameter is only the cast to its erasure, with the null check
+            // when the parameter's bound is not nullable (`invoke`'s `lensSet(..) as R` for `R : IN : Any`;
+            // derived from kotlinc output: the message names the parameter and the function).
             if let Type::Param { .. } = target {
+                if !is_nullable(target) && operand_nullable {
+                    // A local is loaded again after the check, where a call's value is duplicated.
+                    let reload = match (operand.as_ref(), code.insns().last()) {
+                        (Expr::GetLocal { .. }, Some(Insn::Var(op::ALOAD, slot))) => Some(*slot),
+                        _ => None,
+                    };
+                    if reload.is_none() {
+                        code.op(op::DUP);
+                    }
+                    code.insn(Insn::Ldc(Constant::String(format!(
+                        "null cannot be cast to non-null type {}.{}",
+                        kotlin_name(target, code, facades)?,
+                        code.function_name
+                    ))));
+                    code.insn(Insn::Method(
+                        op::INVOKESTATIC,
+                        "kotlin/jvm/internal/Intrinsics".to_owned(),
+                        "checkNotNull".to_owned(),
+                        "(Ljava/lang/Object;Ljava/lang/String;)V".to_owned(),
+                        false,
+                    ));
+                    if let Some(slot) = reload {
+                        code.insn(Insn::Var(op::ALOAD, slot));
+                    }
+                }
                 if pushed != wanted && wanted.starts_with('L') {
                     code.insn(Insn::Type(
                         op::CHECKCAST,
@@ -2505,12 +2538,6 @@ fn expression_inner<'a>(
             if !wanted.starts_with('L') {
                 return Err("a cast to a primitive type is not lowered yet".to_owned());
             }
-            // A local or parameter of a non-null type is cast without the null check (kotlinc,
-            // measured: `(s as Shape.Circle)` on a `Shape` parameter); a call's value keeps it even
-            // when its type is not nullable (`thisRef.of(..) as BiDiBox<..>`, fixture `enum15g9b`).
-            let operand_nullable = !matches!(operand.as_ref(), Expr::GetLocal { .. } | Expr::This { .. })
-                || matches!(operand.ty(), Type::Flexible(..))
-                || is_nullable(&operand.ty());
             if !is_nullable(target) && operand_nullable {
                 code.op(op::DUP);
                 code.insn(Insn::Ldc(Constant::String(format!(

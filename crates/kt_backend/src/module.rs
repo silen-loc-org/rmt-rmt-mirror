@@ -120,6 +120,8 @@ pub struct Module<'a> {
     library_interfaces: RefCell<HashMap<String, bool>>,
     /// The default methods (with a body) of each interface of the module: name and descriptor.
     interface_defaults: HashMap<String, Vec<DefaultMethod<'a>>>,
+    /// The methods (name and descriptor) each source class declares or inherits from interface defaults.
+    class_members: HashMap<String, std::collections::HashSet<(String, String)>>,
     /// The internal names of the anonymous objects of the module.
     anonymous: std::collections::HashSet<String>,
     /// The synthetic classes of the callable references lowered so far, written with their file.
@@ -329,6 +331,41 @@ impl<'a> Module<'a> {
             })
             .collect();
         let interface_defaults = close_interface_defaults(check, interface_defaults);
+        // The methods each source class declares, or inherits from the defaults of its interfaces: a
+        // class whose superclass has one does not bridge it again (derived from kotlinc output:
+        // `BiDiLens` inherits `extract` and `get` from `Lens`, which bridges them from its interface).
+        let class_members: HashMap<String, std::collections::HashSet<(String, String)>> = check
+            .classes
+            .iter()
+            .flatten()
+            .filter(|class| class.symbol.kind != ClassKind::Interface)
+            .map(|class| {
+                let own = class
+                    .functions
+                    .iter()
+                    .filter(|function| function.symbol.modality != Modality::Abstract)
+                    .filter_map(|function| {
+                        Some((
+                            function.symbol.name.clone(),
+                            crate::code::function_descriptor(&function.symbol).ok()?,
+                        ))
+                    });
+                let inherited = class
+                    .symbol
+                    .supertypes
+                    .iter()
+                    .filter_map(|supertype| match supertype {
+                        Type::Class { id, .. } => Some(id.internal_name()),
+                        _ => None,
+                    })
+                    .flat_map(|name| interface_defaults.get(&name).cloned().unwrap_or_default())
+                    .map(|(method, descriptor, _, _)| (method, descriptor));
+                (
+                    class.symbol.id.internal_name(),
+                    own.chain(inherited).collect(),
+                )
+            })
+            .collect();
         let mut inline = HashMap::new();
         let members = check
             .classes
@@ -465,6 +502,7 @@ impl<'a> Module<'a> {
             interfaces,
             library_interfaces: RefCell::new(HashMap::new()),
             interface_defaults,
+            class_members,
             anonymous,
             synthetic: RefCell::new(Vec::new()),
             outers: RefCell::new(HashMap::new()),
@@ -807,6 +845,13 @@ impl<'a> Module<'a> {
     }
 
     /// The default methods of an interface of the module: name and descriptor.
+    /// Whether a source superclass declares or inherits the method, so a subclass does not bridge it.
+    pub fn superclass_implements(&self, class: &str, method: &str, descriptor: &str) -> bool {
+        self.class_members
+            .get(class)
+            .is_some_and(|members| members.contains(&(method.to_owned(), descriptor.to_owned())))
+    }
+
     pub fn interface_defaults(&self, internal: &str) -> Vec<DefaultMethod<'a>> {
         self.interface_defaults
             .get(internal)

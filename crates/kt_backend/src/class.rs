@@ -1042,6 +1042,7 @@ pub fn class<'a>(
                         == Some(descriptor.as_str())
             });
             if !own
+                && !facades.superclass_implements(&super_name, &method, &descriptor)
                 && !bridged
                     .iter()
                     .any(|(m, d)| *m == method && *d == descriptor)
@@ -1070,8 +1071,22 @@ pub fn class<'a>(
                 bridge.signature =
                     inherited_bridge_signature(&default_symbol, &class_scope, &subst, facades)?;
                 let ret_ty = kt_front::session::substitute(&default_symbol.return_type, &subst);
-                bridge.invisible_annotations =
-                    nullability(&ret_ty).map(annotation).into_iter().collect();
+                // A type parameter returned (`fun <R : OUT> set(..): R` with `OUT` the class's `IN : Any`) is
+                // `NotNull` when its bound, substituted, is not nullable (derived from kotlinc output).
+                let ret_annotation = match &ret_ty {
+                    kt_front::types::Type::Param {
+                        id,
+                        nullable: false,
+                        ..
+                    } => facades
+                        .type_param_bounds(*id)
+                        .first()
+                        .map(|bound| kt_front::session::substitute(bound, &subst))
+                        .and_then(|bound| nullability(&bound))
+                        .filter(|text| *text == NOT_NULL),
+                    _ => nullability(&ret_ty),
+                };
+                bridge.invisible_annotations = ret_annotation.map(annotation).into_iter().collect();
                 let param_anns: Vec<Vec<kt_asm::tree::AnnotationNode>> = default_symbol
                     .params
                     .iter()
@@ -1118,6 +1133,15 @@ pub fn class<'a>(
         .map(crate::facade::deprecation_of);
     let class_meta_annotations: Vec<kt_metadata::MetaAnnotation> =
         class_deprecation.iter().map(|d| d.meta.clone()).collect();
+    // The interfaces declared before the superclass are written first (the supertypes keep their
+    // declaration order in the metadata).
+    let interfaces_before_superclass = superclass_type.map_or(0, |superclass| {
+        symbol
+            .supertypes
+            .iter()
+            .take_while(|supertype| !std::ptr::eq(*supertype, superclass))
+            .count()
+    });
     let (d1, d2) = encode_class(
         &name,
         class_flags,
@@ -1125,6 +1149,7 @@ pub fn class<'a>(
         &superclass_arguments,
         superclass_alias.as_ref(),
         &interface_metadata,
+        interfaces_before_superclass,
         Some(&ConstructorSignature {
             jvm_name: None,
             parameters: value_parameters,
@@ -2512,6 +2537,7 @@ fn interface_class<'a>(
         &[],
         None,
         &interface_metadata,
+        0,
         None,
         &[],
         &property_signatures,
@@ -2956,6 +2982,7 @@ fn enum_class<'a>(
         std::slice::from_ref(&enum_super_arg),
         None,
         &[],
+        0,
         Some(&ConstructorSignature {
             jvm_name: None,
             parameters: enum_ctor_params,
@@ -4304,6 +4331,7 @@ fn companion_class<'a>(
         &[],
         None,
         &[],
+        0,
         Some(&ConstructorSignature {
             jvm_name: None,
             parameters: Vec::new(),
@@ -4658,10 +4686,9 @@ fn substituted_default_signature(
         {
             let bound = kt_front::session::substitute(first_bound, subst);
             let desc = code::descriptor(&bound)?;
-            let checked = !nullable
-                && desc.starts_with('L')
-                && desc != OBJECT_DESCRIPTOR
-                && !code::is_nullable(&bound);
+            // A non-null bound is checked even when it erases to `Object` (`<T : Any>`, or the `IN : Any` of
+            // a generic interface: kotlinc checks `target` of `set` in `$DefaultImpls`).
+            let checked = !nullable && desc.starts_with('L') && !code::is_nullable(&bound);
             return Ok((desc, checked));
         }
         let desc = code::descriptor(&sub)?;
@@ -5577,6 +5604,7 @@ fn anonymous_class<'a>(
         &superclass_arguments,
         superclass_alias.as_ref(),
         &interface_metadata,
+        0,
         None,
         &[],
         &property_signatures,

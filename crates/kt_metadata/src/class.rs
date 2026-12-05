@@ -337,6 +337,9 @@ pub fn encode_class(
     superclass_arguments: &[TypeArgRef],
     superclass_alias: Option<&AliasRef>,
     interfaces: &[(String, Vec<TypeArgRef>, Option<AliasRef>)],
+    // How many of the interfaces are declared before the superclass: the supertypes are written in
+    // declaration order (`class A : I1, Base(), I2` lists `I1`, `Base`, `I2`).
+    interfaces_before_superclass: usize,
     constructor: Option<&ConstructorSignature>,
     secondary_constructors: &[ConstructorSignature],
     properties: &[PropertySignature],
@@ -384,6 +387,30 @@ pub fn encode_class(
         class.message(FIELD_CLASS_TYPE_PARAMETER, parameter);
     }
     // A class with interfaces and no superclass has no `Any` supertype: kotlinc lists the interfaces.
+    let (interfaces_first, interfaces_after) =
+        interfaces.split_at(interfaces_before_superclass.min(interfaces.len()));
+    let push_interface =
+        |class: &mut Message,
+         strings: &mut StringTable,
+         (interface, arguments, alias): &(String, Vec<TypeArgRef>, Option<AliasRef>)| {
+            let mut supertype = Message::new();
+            let interface_index = strings.class_name_index(interface);
+            for argument in arguments {
+                let type_argument = type_argument_message(strings, argument);
+                supertype.message(FIELD_TYPE_ARGUMENT, type_argument);
+            }
+            supertype.int32(FIELD_TYPE_CLASS_NAME, interface_index);
+            if let Some(alias) = alias {
+                supertype.message(
+                    FIELD_TYPE_ABBREVIATED_TYPE,
+                    abbreviated_type(strings, alias),
+                );
+            }
+            class.message(FIELD_CLASS_SUPERTYPE, supertype);
+        };
+    for interface in interfaces_first {
+        push_interface(&mut class, &mut strings, interface);
+    }
     if superclass != "kotlin/Any" || interfaces.is_empty() {
         let mut supertype = Message::new();
         let superclass_index = strings.class_name_index(superclass);
@@ -400,21 +427,8 @@ pub fn encode_class(
         }
         class.message(FIELD_CLASS_SUPERTYPE, supertype);
     }
-    for (interface, arguments, alias) in interfaces {
-        let mut supertype = Message::new();
-        let interface_index = strings.class_name_index(interface);
-        for argument in arguments {
-            let type_argument = type_argument_message(&mut strings, argument);
-            supertype.message(FIELD_TYPE_ARGUMENT, type_argument);
-        }
-        supertype.int32(FIELD_TYPE_CLASS_NAME, interface_index);
-        if let Some(alias) = alias {
-            supertype.message(
-                FIELD_TYPE_ABBREVIATED_TYPE,
-                abbreviated_type(&mut strings, alias),
-            );
-        }
-        class.message(FIELD_CLASS_SUPERTYPE, supertype);
+    for interface in interfaces_after {
+        push_interface(&mut class, &mut strings, interface);
     }
 
     let primary_message =
