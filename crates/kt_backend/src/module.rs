@@ -275,7 +275,7 @@ impl<'a> Module<'a> {
             })
             .collect();
         crate::code::set_object_classes(singletons);
-        let interfaces = check
+        let interfaces: std::collections::HashSet<String> = check
             .classes
             .iter()
             .flatten()
@@ -366,6 +366,46 @@ impl<'a> Module<'a> {
                 )
             })
             .collect();
+        // A class also has what its source superclass has, through any chain of them (`BiDiPathLens` :
+        // `PathLens` : `Lens`, which bridges `extract` and `get` from its interface).
+        let superclasses: HashMap<String, String> = check
+            .classes
+            .iter()
+            .flatten()
+            .filter(|class| class.symbol.kind != ClassKind::Interface)
+            .filter_map(|class| {
+                class
+                    .symbol
+                    .supertypes
+                    .iter()
+                    .find_map(|supertype| match supertype {
+                        Type::Class { id, .. }
+                            if id.internal_name() != "kotlin/Any"
+                                && !interfaces.contains(&id.internal_name()) =>
+                        {
+                            Some((class.symbol.id.internal_name(), id.internal_name()))
+                        }
+                        _ => None,
+                    })
+            })
+            .collect();
+        let mut class_members = class_members;
+        loop {
+            let mut changed = false;
+            for (class, superclass) in &superclasses {
+                let inherited: Vec<(String, String)> = class_members
+                    .get(superclass)
+                    .map(|members| members.iter().cloned().collect())
+                    .unwrap_or_default();
+                let members = class_members.entry(class.clone()).or_default();
+                for member in inherited {
+                    changed |= members.insert(member);
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
         let mut inline = HashMap::new();
         let members = check
             .classes
