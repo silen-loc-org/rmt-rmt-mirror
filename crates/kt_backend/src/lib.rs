@@ -149,6 +149,7 @@ pub fn compile<'a>(
             if let Some(enclosing) = &checked.enclosing {
                 shared.record_enclosing_function(class.name.clone(), enclosing);
             }
+            shared.record_creation(&class.name);
             for entry in &mut class.inner_classes {
                 if let Some(full) = nested.iter().find(|full| full.name == entry.name) {
                     *entry = full.clone();

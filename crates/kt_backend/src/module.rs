@@ -1266,6 +1266,14 @@ impl<'a> Module<'a> {
         }
     }
 
+    /// Registers a class in the creation order when it is not a synthetic class yet (an anonymous
+    /// object is made by its own checked class, in the order the checker met it).
+    pub fn record_creation(&self, name: &str) {
+        let mut creations = self.creations.borrow_mut();
+        let next = creations.len();
+        creations.entry(name.to_owned()).or_insert(next);
+    }
+
     /// The position of a synthetic class in the order the lowering made it, or `usize::MAX` when it is
     /// not a synthetic class. Classes of one enclosing function are generated in that order
     /// (`ctor15r35ag`, `zed`/`ab` references in one method).
