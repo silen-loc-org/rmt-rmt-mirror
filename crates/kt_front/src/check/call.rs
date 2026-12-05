@@ -455,12 +455,16 @@ impl<'s, 'a> Checker<'s, 'a> {
                         && let Some(symbol) = self.session.class(&class)?
                     {
                         // The class's own type parameters, which the call infers (`BD<I, O>`).
+                        // A Java class's type arguments are platform types (see `platform_param`).
+                        let java = matches!(symbol.origin, Origin::Java);
                         let class_type = Type::class(
                             class.clone(),
                             symbol
                                 .type_params
                                 .iter()
-                                .map(|p| TypeArg::Type(Variance::Invariant, Type::param(*p)))
+                                .map(|p| {
+                                    TypeArg::Type(Variance::Invariant, platform_param(*p, java))
+                                })
                                 .collect(),
                         );
                         level.extend(symbol.constructors.iter().map(|c| Candidate {
@@ -755,9 +759,20 @@ impl<'s, 'a> Checker<'s, 'a> {
         // A constructor called through a typealias with the same arguments (`ArrayList<String>()`, where
         // `typealias ArrayList<E> = java.util.ArrayList<E>`) has the alias's type abbreviated, as kotlinc
         // keeps it for the inferred type of the call.
+        // A Java class's constructed type has platform type arguments (see `platform_param`). A
+        // typealias's constructor keeps the alias's written arguments (`ArrayList<String>()`).
+        let java = matches!(class.origin, Origin::Java) && alias_sam.is_none();
+        let platform_type = Type::class(
+            id.clone(),
+            class
+                .type_params
+                .iter()
+                .map(|p| TypeArg::Type(Variance::Invariant, platform_param(*p, java)))
+                .collect(),
+        );
         let constructed = match &alias_sam {
             Some((params, expanded)) => abbreviated_constructed(&class_type, params, expanded),
-            None => class_type.clone(),
+            None => platform_type,
         };
         Ok(class
             .constructors
@@ -1145,6 +1160,9 @@ impl<'s, 'a> Checker<'s, 'a> {
         let args = self.pre_arguments(arguments, trailing)?;
         let mut applicable = Vec::new();
         let id = class_type.class_id().cloned();
+        let java = constructors
+            .iter()
+            .any(|constructor| matches!(constructor.origin, Origin::Java));
         let generic = match &id {
             Some(id) => Type::class(
                 id.clone(),
@@ -1153,7 +1171,7 @@ impl<'s, 'a> Checker<'s, 'a> {
                     .map(|c| {
                         c.type_params
                             .iter()
-                            .map(|p| TypeArg::Type(Variance::Invariant, Type::param(*p)))
+                            .map(|p| TypeArg::Type(Variance::Invariant, platform_param(*p, java)))
                             .collect()
                     })
                     .unwrap_or_default(),
@@ -1318,6 +1336,10 @@ impl<'s, 'a> Checker<'s, 'a> {
                 })
                 .collect();
             return_type = match &candidate.constructor_class {
+                // Written type arguments (`CopyOnWriteArrayList<String>()`) are not platform types.
+                Some(class_type) if !explicit_type_args.is_empty() => {
+                    substitute(&without_platform_args(class_type), &map)
+                }
                 Some(class_type) => substitute(class_type, &map),
                 None => substitute(&function.return_type, &map),
             };
@@ -2602,4 +2624,44 @@ fn abbreviated_constructed(class_type: &Type, params: &[TypeParamId], expanded: 
         }));
     }
     constructed
+}
+
+/// A class's type parameter as a constructor's type argument. A Java class's argument is a platform
+/// type (`AtomicReference<V>` is read as `AtomicReference<V!>`), so `AtomicReference(false)` is
+/// `AtomicReference<Boolean!>`, as kotlinc has it (the metadata writes it with `PlatformType`).
+fn platform_param(id: TypeParamId, java: bool) -> Type {
+    let param = Type::param(id);
+    if java {
+        Type::Flexible(Box::new(param.clone()), Box::new(param.with_nullable(true)))
+    } else {
+        param
+    }
+}
+
+/// A class type whose arguments are not platform types (a flexible argument is its lower bound).
+fn without_platform_args(ty: &Type) -> Type {
+    match ty {
+        Type::Class {
+            id,
+            args,
+            nullable,
+            extension,
+            meta,
+        } => Type::Class {
+            id: id.clone(),
+            args: args
+                .iter()
+                .map(|arg| match arg {
+                    TypeArg::Type(variance, Type::Flexible(lower, _)) => {
+                        TypeArg::Type(*variance, lower.as_ref().clone())
+                    }
+                    other => other.clone(),
+                })
+                .collect(),
+            nullable: *nullable,
+            extension: *extension,
+            meta: meta.clone(),
+        },
+        other => other.clone(),
+    }
 }
