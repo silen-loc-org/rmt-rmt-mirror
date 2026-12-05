@@ -6065,6 +6065,14 @@ fn simplify_known_safe_call_patterns(
                     if next_real(load) != Some(part) {
                         break;
                     }
+                    // A value stored just before its load is a temporary that kotlinc keeps (a safe call on an
+                    // inline call's value: `astore t; aload t; ifnull; aload t`), not a copy to `dup`.
+                    if matches!(
+                        insns[..load].iter().rposition(|insn| !matches!(insn, Insn::Label(_))),
+                        Some(before) if matches!(insns[before], Insn::Var(op::ASTORE, s) if s == v)
+                    ) {
+                        break;
+                    }
                     let Some(first) = next_real(part) else { break };
                     if is_aload(first, v) {
                         parts.push((part, None, first));
@@ -11026,12 +11034,28 @@ fn safe_access<'a>(
     ) {
         code.chain_null = Some(null);
     }
+    // The receiver of a safe call on an inline call's value (`fold { }?.joinToString()`) is stored in a
+    // temporary, allocated before the receiver's expansion, that is tested and read again; the null path
+    // then pushes `null` itself (kotlinc's `astore; aload; ifnull; aload; ..; aconst_null`).
+    // Kotlin: compiler/ir/backend.jvm/lower/src/org/jetbrains/kotlin/backend/jvm/lower/JvmSafeCallChainFoldingLowering.kt
+    let temporary_receiver = chain_null.is_none()
+        && !discarding
+        && fallback.is_none()
+        && matches!(link, Expr::Call { function, .. } if function.flags.inline);
+    let temporary_slot = temporary_receiver.then(|| code.temporary("Ljava/lang/Object;"));
     let receiver_descriptor = expression(code, facades, receiver);
     code.chain_null = None;
     let mut receiver_descriptor = receiver_descriptor?;
-    code.op(op::DUP);
     let end = code.new_label();
-    code.insn(Insn::Jump(op::IFNULL, null));
+    if let Some(slot) = temporary_slot {
+        code.store(&receiver_descriptor, slot);
+        code.load(&receiver_descriptor, slot);
+        code.insn(Insn::Jump(op::IFNULL, null));
+        code.load(&receiver_descriptor, slot);
+    } else {
+        code.op(op::DUP);
+        code.insn(Insn::Jump(op::IFNULL, null));
+    }
     // A smart cast of the receiver to a primitive (`Long?` to `Long`) is unboxed once it is not null.
     let ty = smart.clone().unwrap_or_else(|| receiver.ty());
     if let Some(target) = &smart
@@ -11117,7 +11141,9 @@ fn safe_access<'a>(
         if let Some(line) = inline_call_line {
             code.raw_line(line);
         }
-        code.op(op::POP);
+        if temporary_slot.is_none() {
+            code.op(op::POP);
+        }
         code.op(op::ACONST_NULL);
         code.mark(end);
         return Ok(result);
