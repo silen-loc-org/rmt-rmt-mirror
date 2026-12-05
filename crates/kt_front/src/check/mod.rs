@@ -147,6 +147,10 @@ pub struct CheckedClass<'a> {
     pub constructor_end_line: u32,
     /// The `@Deprecated` annotation on the class, if any.
     pub deprecated: Result<Option<crate::deprecation::Deprecated>, String>,
+    /// The internal names of the class's argument-less annotations with `BINARY` retention, in
+    /// source order (`kotlin/ExposedCopyVisibility`): kotlinc writes them to the class's
+    /// `RuntimeInvisibleAnnotations` and to its metadata.
+    pub binary_annotations: Vec<String>,
     /// The line of the first enum entry (the class's line for a class without entries), which an
     /// enum's static initializer is at.
     pub entry_line: u32,
@@ -944,6 +948,7 @@ impl<'s, 'a> Checker<'s, 'a> {
                 .as_ref()
                 .map_or(declaration.line, |primary| primary.line),
             deprecated: crate::deprecation::deprecated(&declaration.modifiers),
+            binary_annotations: binary_class_annotations(&declaration.modifiers),
             enclosing: None,
             super_call,
             delegates,
@@ -1410,6 +1415,7 @@ impl<'s, 'a> Checker<'s, 'a> {
             constructor_line: line,
             constructor_end_line: line,
             deprecated: Ok(None),
+            binary_annotations: Vec::new(),
             enclosing: self.enclosing.clone(),
             super_call,
             delegates,
@@ -2325,4 +2331,20 @@ fn approximate_flexible(ty: Type) -> Type {
         Type::Flexible(lower, _) => *lower,
         other => other,
     }
+}
+
+/// The class annotations without arguments whose retention is `BINARY`, as internal names. Only the
+/// standard library's `ExposedCopyVisibility` is known; its retention is `BINARY`.
+// Kotlin: libraries/stdlib/src/kotlin/annotations/ExposedCopyVisibility.kt (`@Retention(BINARY)`),
+// derived from kotlinc output too (http4k `UriTemplate`: `RuntimeInvisibleAnnotations`).
+fn binary_class_annotations(modifiers: &kt_parse::ast::Modifiers) -> Vec<String> {
+    modifiers
+        .annotations
+        .iter()
+        .filter(|annotation| annotation.arguments.is_empty() && annotation.target.is_none())
+        .filter_map(|annotation| match annotation.simple_name() {
+            Some("ExposedCopyVisibility") => Some("kotlin/ExposedCopyVisibility".to_owned()),
+            _ => None,
+        })
+        .collect()
 }

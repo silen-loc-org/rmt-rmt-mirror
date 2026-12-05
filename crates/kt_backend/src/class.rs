@@ -1132,8 +1132,19 @@ pub fn class<'a>(
         .deprecated
         .clone()?
         .map(crate::facade::deprecation_of);
-    let class_meta_annotations: Vec<kt_metadata::MetaAnnotation> =
-        class_deprecation.iter().map(|d| d.meta.clone()).collect();
+    let class_meta_annotations: Vec<kt_metadata::MetaAnnotation> = class_deprecation
+        .iter()
+        .map(|d| d.meta.clone())
+        .chain(
+            checked
+                .binary_annotations
+                .iter()
+                .map(|class| kt_metadata::MetaAnnotation {
+                    class: class.clone(),
+                    arguments: Vec::new(),
+                }),
+        )
+        .collect();
     // The interfaces declared before the superclass are written first (the supertypes keep their
     // declaration order in the metadata).
     let interfaces_before_superclass = superclass_type.map_or(0, |superclass| {
@@ -1222,7 +1233,11 @@ pub fn class<'a>(
         header_outer: None,
         inner_classes,
         visible_annotations,
-        invisible_annotations: Vec::new(),
+        invisible_annotations: checked
+            .binary_annotations
+            .iter()
+            .map(|class| annotation(&format!("L{class};")))
+            .collect(),
         fields,
         methods,
     })
@@ -1560,6 +1575,7 @@ fn initialize_properties<'a>(
         }
         let descriptor = code::descriptor(&initialized.symbol.ty)?;
         code.line(initializer.line());
+        code.field_store_line = code::is_inline_call(initializer);
         if !statics {
             code.insn(Insn::Var(op::ALOAD, 0));
         }
@@ -3707,6 +3723,7 @@ fn companion_statics<'a>(
             ));
         }
         code.line(initializer.line());
+        code.field_store_line = code::is_inline_call(initializer);
         code.reference_scope = Some(companion_name.clone());
         let function = std::mem::replace(&mut code.function_name, property.name.clone());
         let pushed = code::expression(&mut code, facades, initializer);

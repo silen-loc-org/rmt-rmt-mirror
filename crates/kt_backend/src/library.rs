@@ -1634,6 +1634,7 @@ fn expand_call<'a>(
     // An expansion of a library function is nested in the expansion of the caller's inline function too.
     code.expansions += 1;
     let defer_call_line = std::mem::take(&mut code.defer_call_line);
+    let field_store_line = std::mem::take(&mut code.field_store_line);
     // An expansion that is an argument evaluated in place: the call that it is an argument of has
     // marked its line already, before its arguments, so the return of this one has no line.
     let in_place_argument = std::mem::take(&mut code.in_place_argument);
@@ -2111,6 +2112,8 @@ fn expand_call<'a>(
         }))
         // An expansion that is an argument moved in place keeps the line its call wrote before it.
         && !in_place_argument
+        // A field initializer's line stays at the expansion's start (`code.field_store_line`).
+        && !field_store_line
         // A call receiver on an earlier line keeps the call's line at the expansion's start: kotlinc
         // writes the call's line at its `new` and the receiver's own line at its first load
         // (`s.replace(\n..\n).toRegex()`, pending repro `toregexline15g6ew`).

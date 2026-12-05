@@ -252,6 +252,11 @@ pub struct Code<'a> {
     /// Whether the inline call being lowered is the receiver of another inline call, whose line is
     /// written after the boundary `nop` of that call instead of at its own end.
     pub defer_call_line: bool,
+    /// Whether the line just written is a field initializer's (`val T = "z+".toRegex()` in a
+    /// `<clinit>`): kotlinc marks it for the field store, so an inline expansion of the initializer
+    /// keeps it at its first instruction (`new`) instead of moving it to an in-place receiver's `ldc`
+    /// (derived from kotlinc output: `line 5: 0` at `new` in `<clinit>`, `line 2: 4` at `ldc` for a local).
+    pub field_store_line: bool,
     /// Whether an inline lambda of a `Unit` body ended with its `nop` on the call's line, whose own end
     /// `nop` the expansion writes on the next library line.
     pub unit_nop_pending: bool,
@@ -2974,6 +2979,12 @@ fn expression_inner<'a>(
             safe: false,
             ..
         } if matches!(function.owner, Owner::Class(_)) => {
+            // kotlinc marks a call's start line before its receivers.
+            // Kotlin: compiler/ir/backend.jvm/codegen/src/org/jetbrains/kotlin/backend/jvm/codegen/ExpressionCodegen.kt:visitFunctionAccess
+            let start = expr_start_line(expr);
+            if start != 0 {
+                code.line(start);
+            }
             call_member_extension(code, facades, dispatch, extension, function, args)
         }
         Expr::Call { safe: true, .. } => safe_call_with(code, facades, expr, None),
@@ -11567,4 +11578,10 @@ fn lambda_class_name(method: &str) -> String {
         }
     }
     name.join("$")
+}
+
+/// Whether the expression is a call of an inline library function (expanded by `library::expand`).
+pub(crate) fn is_inline_call(expr: &Expr<'_>) -> bool {
+    matches!(expr, Expr::Call { function, safe: false, .. }
+        if function.flags.inline && function.flags.body_class.is_some())
 }

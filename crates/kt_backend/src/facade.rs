@@ -784,6 +784,7 @@ fn property_initializer<'a>(
             continue;
         }
         code.line(initializer.line());
+        code.field_store_line = code::is_inline_call(initializer);
         let descriptor = code::descriptor(&property.symbol.ty)?;
         let saved = code.save_slots();
         code.set_names(&property.locals);
