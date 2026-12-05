@@ -2729,6 +2729,20 @@ fn expression_inner<'a>(
             // when the parameter's bound is not nullable (`invoke`'s `lensSet(..) as R` for `R : IN : Any`;
             // derived from kotlinc output: the message names the parameter and the function).
             if let Type::Param { .. } = target {
+                // A generic call's value (`setLens(value, target)` of a function type) is cast to the
+                // parameter's erasure only, after the null check: its own cast goes (derived from
+                // kotlinc output).
+                let mut pushed = pushed;
+                let length = code.insns.len();
+                if length >= 2
+                    && matches!(&code.insns[length - 1], Insn::Type(op::CHECKCAST, _))
+                    && matches!(&code.insns[length - 2], Insn::Method(_, _, _, called, _)
+                        if called.ends_with(")Ljava/lang/Object;"))
+                    && matches!(operand.as_ref(), Expr::Call { .. })
+                {
+                    code.insns.pop();
+                    pushed = OBJECT_DESCRIPTOR.to_owned();
+                }
                 if !is_nullable(target) && operand_nullable {
                     // A local is loaded again after the check, where a call's value is duplicated.
                     let reload = match (operand.as_ref(), code.insns().last()) {
@@ -8892,7 +8906,12 @@ fn kotlin_name(ty: &Type, code: &Code<'_>, facades: &Module<'_>) -> Result<Strin
             let name = facades
                 .type_param_name(*id)
                 .unwrap_or_else(|| "T".to_owned());
-            let owner = code.owner.replace(['/', '$'], ".");
+            // A class of the root package is `<root>.C`, as kotlinc names it (`T of <root>.AKt.f`).
+            let owner = if code.owner.is_empty() || code.owner.contains('/') {
+                code.owner.replace(['/', '$'], ".")
+            } else {
+                format!("<root>.{}", code.owner.replace('$', "."))
+            };
             let mut text = if owner.is_empty() {
                 name
             } else {

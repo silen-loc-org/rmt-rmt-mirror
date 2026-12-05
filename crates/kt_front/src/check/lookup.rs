@@ -479,13 +479,32 @@ fn signature_key(
     let mut key = function.name.clone();
     for param in &function.params {
         key.push('|');
-        key.push_str(&erased_name(session, &substitute(&param.ty, map)));
+        key.push_str(&erased_name_in(session, &substitute(&param.ty, map), map));
     }
     if let Some(receiver) = &function.receiver {
         key.push('^');
-        key.push_str(&erased_name(session, &substitute(receiver, map)));
+        key.push_str(&erased_name_in(session, &substitute(receiver, map), map));
     }
     key
+}
+
+/// The erasure of a type under a supertype's substitution: a function's own type parameter
+/// erases to its bound substituted too (`<R : OUT>` of `Injector<Msg, ..>` is `Msg`).
+fn erased_name_in(session: &Session<'_>, ty: &Type, map: &HashMap<TypeParamId, TypeArg>) -> String {
+    match ty {
+        Type::Param { id, .. } if !map.is_empty() => match session.type_param(*id).bounds.first() {
+            Some(bound) => {
+                let substituted = substitute(bound, map);
+                if &substituted == ty {
+                    erased_name(session, ty)
+                } else {
+                    erased_name_in(session, &substituted, map)
+                }
+            }
+            None => "java/lang/Object".to_owned(),
+        },
+        _ => erased_name(session, ty),
+    }
 }
 
 fn erased_name(session: &Session<'_>, ty: &Type) -> String {

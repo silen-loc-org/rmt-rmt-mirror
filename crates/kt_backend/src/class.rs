@@ -783,7 +783,16 @@ pub fn class<'a>(
             "({}){OBJECT_DESCRIPTOR}",
             OBJECT_DESCRIPTOR.repeat(parameters.len())
         );
-        if erased != descriptor {
+        // An `invoke` that overrides an interface's own `invoke` (`LensExtractor.invoke(target)`)
+        // is bridged as that override, with its parameter names and `throws`
+        // (`override_bridges`), not as the function type's (derived from kotlinc output).
+        let interface_override = checked.overrides.iter().any(|(own, overridden)| {
+            own.name == "invoke"
+                && code::function_descriptor(overridden).ok().as_deref() == Some(erased.as_str())
+                && !matches!(&overridden.owner, Owner::Class(owner)
+                    if owner.package == "kotlin" && owner.relative.starts_with("Function"))
+        });
+        if erased != descriptor && !interface_override {
             invoke_bridge = Some(function_bridge(
                 &name,
                 checked.line,
@@ -922,9 +931,11 @@ pub fn class<'a>(
     }
     // The generic `invoke` bridge of declared overrides precedes `override_bridges` (so `override_bridges`
     // does not duplicate it); delegated `invoke` bridges follow `override_bridges` (`compareTo`, then `invoke`).
+    let bridges_start = methods.len();
     methods.extend(invoke_bridge);
     override_bridges(checked, &name, &mut methods, false)?;
     methods.extend(delegated_bridges);
+    let bridges_end = methods.len();
     if object {
         let (initializer, lambdas) =
             object_initializer(&name, facades, &checked.property_initializers)?;
@@ -1027,6 +1038,8 @@ pub fn class<'a>(
         }
     }
     let mut bridged: Vec<(String, String)> = Vec::new();
+    let mut forwarder_bridges: Vec<MethodNode> = Vec::new();
+    let forwarders_start = methods.len();
     for interface in &interfaces {
         for (method, descriptor, parameters, default_symbol) in
             facades.interface_defaults(interface)
@@ -1050,26 +1063,91 @@ pub fn class<'a>(
                     .any(|(m, d)| *m == method && *d == descriptor)
             {
                 bridged.push((method.clone(), descriptor.clone()));
-                let mut bridge = inherited_default_bridge(
-                    &name,
-                    interface,
-                    &method,
-                    &descriptor,
-                    &parameters,
-                    checked.line,
-                );
-                bridge.exceptions = default_symbol
-                    .flags
-                    .throws
-                    .iter()
-                    .map(|id| code::jvm_name(&id.internal_name()))
-                    .collect();
                 let subst = match &default_symbol.owner {
                     Owner::Class(declaring) => {
                         facades.supertype_substitution(&name, &declaring.internal_name())
                     }
                     _ => std::collections::HashMap::new(),
                 };
+                // The forwarder takes the erasure of the substituted signature (`extract(Msg)` of
+                // `Extractor<Msg, FINAL>`), and a synthetic bridge answers to the interface's
+                // erasure; kotlinc makes the forwarder a fake override with the class's types.
+                // Kotlin: compiler/ir/backend.jvm/lower/src/org/jetbrains/kotlin/backend/jvm/lower/BridgeLowering.kt:lower
+                let substituted = substituted_default_signature(&default_symbol, &subst, facades)
+                    .ok()
+                    .map(|(params, ret, _)| {
+                        let joined: String = params.iter().map(|(_, d, _)| d.as_str()).collect();
+                        (format!("({joined}){ret}"), params)
+                    })
+                    .filter(|(own, _)| *own != descriptor);
+                let exceptions: Vec<String> = default_symbol
+                    .flags
+                    .throws
+                    .iter()
+                    .map(|id| code::jvm_name(&id.internal_name()))
+                    .collect();
+                let mut bridge = match &substituted {
+                    Some((own, params)) => {
+                        let mut forwarder = inherited_default_bridge(
+                            &name,
+                            interface,
+                            &method,
+                            own,
+                            &parameters
+                                .iter()
+                                .zip(params)
+                                .map(|((n, _, c), (_, d, _))| (n.clone(), d.clone(), *c))
+                                .collect::<Vec<_>>(),
+                            checked.line,
+                        );
+                        // The call is to the interface's method, with its own erasure, and its
+                        // value is cast to the substituted result (`R : OUT` as `Msg`).
+                        let own_result = result_of(own).to_owned();
+                        let cast =
+                            own_result != result_of(&descriptor) && own_result.starts_with('L');
+                        if let Some(code) = forwarder.code.as_mut()
+                            && let Some(at) = code.insns.iter().position(|insn| {
+                                matches!(insn, Insn::Method(op::INVOKESPECIAL, ..))
+                            })
+                        {
+                            if let Insn::Method(_, _, _, called, _) = &mut code.insns[at] {
+                                *called = descriptor.clone();
+                            }
+                            if cast {
+                                code.insns.insert(
+                                    at + 1,
+                                    Insn::Type(
+                                        op::CHECKCAST,
+                                        own_result[1..own_result.len() - 1].to_owned(),
+                                    ),
+                                );
+                            }
+                        }
+                        let names: Vec<String> =
+                            parameters.iter().map(|(n, _, _)| n.clone()).collect();
+                        let mut synthetic = override_bridge(
+                            &name,
+                            checked.line,
+                            &method,
+                            &descriptor,
+                            own,
+                            &names,
+                            false,
+                        )?;
+                        synthetic.exceptions = exceptions.clone();
+                        forwarder_bridges.push(synthetic);
+                        forwarder
+                    }
+                    None => inherited_default_bridge(
+                        &name,
+                        interface,
+                        &method,
+                        &descriptor,
+                        &parameters,
+                        checked.line,
+                    ),
+                };
+                bridge.exceptions = exceptions;
                 bridge.signature =
                     inherited_bridge_signature(&default_symbol, &class_scope, &subst, facades)?;
                 let ret_ty = kt_front::session::substitute(&default_symbol.return_type, &subst);
@@ -1122,6 +1200,14 @@ pub fn class<'a>(
                 methods.push(bridge);
             }
         }
+    }
+    // The bridges come after the forwarders of the interfaces' default methods, the bridges of
+    // the class's own members first (kotlinc's `BridgeLowering` runs after the forwarders are made).
+    if !forwarder_bridges.is_empty() {
+        let own: Vec<MethodNode> = methods.drain(bridges_start..bridges_end).collect();
+        let _ = forwarders_start;
+        methods.extend(own);
+        methods.extend(forwarder_bridges);
     }
     property_override_bridges(checked, &name, &mut methods)?;
     let secondary_signatures = checked
@@ -6332,7 +6418,7 @@ fn override_bridges(
         }
         let param_names: Vec<String> = own.params.iter().map(|p| p.name.clone()).collect();
         // The bridge is on the line where the class starts, its first annotation's.
-        methods.push(override_bridge(
+        let mut bridge = override_bridge(
             name,
             checked.start_line,
             &method,
@@ -6340,7 +6426,15 @@ fn override_bridges(
             &target,
             &param_names,
             interface,
-        )?);
+        )?;
+        // It declares the overridden member's `@Throws` (derived from kotlinc output).
+        bridge.exceptions = overridden
+            .flags
+            .throws
+            .iter()
+            .map(|id| code::jvm_name(&id.internal_name()))
+            .collect();
+        methods.push(bridge);
     }
     Ok(())
 }
