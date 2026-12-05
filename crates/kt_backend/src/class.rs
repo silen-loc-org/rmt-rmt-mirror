@@ -1452,6 +1452,24 @@ fn initialize_properties_and_inits<'a>(
     Ok(())
 }
 
+/// A constant that is the JVM default of its field's type: zero of a number, `false`, `null`, or the
+/// zero char (a field starts with it, so kotlinc stores none).
+fn is_default_constant(value: &kt_front::fir::Constant) -> bool {
+    use kt_front::fir::Constant;
+    match value {
+        Constant::Int(v) => *v == 0,
+        Constant::Long(v) => *v == 0,
+        Constant::Short(v) => *v == 0,
+        Constant::Byte(v) => *v == 0,
+        Constant::Double(v) => v.to_bits() == 0,
+        Constant::Float(v) => v.to_bits() == 0,
+        Constant::Char(v) => *v == 0,
+        Constant::Boolean(v) => !*v,
+        Constant::Null => true,
+        Constant::String(_) => false,
+    }
+}
+
 fn initialize_properties<'a>(
     code: &mut Code<'a>,
     class: &str,
@@ -1505,18 +1523,13 @@ fn initialize_properties<'a>(
         let Some(initializer) = &initialized.initializer else {
             continue;
         };
-        // A `var` with a default constant as its initializer is not stored, as kotlinc does not store it.
-        if initialized.symbol.is_var
-            && matches!(
-                initializer,
-                Expr::Const {
-                    value: kt_front::fir::Constant::Int(0)
-                        | kt_front::fir::Constant::Boolean(false)
-                        | kt_front::fir::Constant::Null,
-                    ..
-                }
-            )
-        {
+        // A property whose initializer is the JVM default of its type (`0`, `0L`, `0.0`, `false`, `null`,
+        // a `'\u0000'` char) is not stored, for a `var` or a `val` alike, as kotlinc does not store it
+        // (derived from kotlinc output: `private var count = 0L` and `val f = 0` have no `putfield`).
+        if matches!(
+            initializer,
+            Expr::Const { value, .. } if is_default_constant(value)
+        ) {
             continue;
         }
         let descriptor = code::descriptor(&initialized.symbol.ty)?;
