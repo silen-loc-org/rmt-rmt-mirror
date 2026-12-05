@@ -172,6 +172,8 @@ pub struct Code<'a> {
     pub callee_file: usize,
     /// How many expansions the code has made, which tells whether an expansion has a nested one.
     pub expansions: usize,
+    /// How many library expansions are open around the code.
+    pub library_depth: usize,
     /// The slot and descriptor of the receiver that the inline function's `this` reads, when it is a
     /// member expanded on a receiver (`$this$enum`).
     pub inline_this: Option<(u16, String)>,
@@ -340,6 +342,8 @@ pub struct Code<'a> {
     /// The first slot that is free: locals and temporaries are allocated from it, and a scope frees
     /// the slots of its locals when it ends.
     next_slot: u16,
+    /// The slots that a spill of an inlined lambda keeps occupied (see `reserve_spilled`).
+    pub(crate) reserved: Vec<u16>,
     /// Variables whose scope has ended, in the order their scopes ended (the table's order).
     closed: Vec<LocalVariableNode>,
     /// Variables whose scope is open, in declaration order.
@@ -970,6 +974,14 @@ impl<'a> Code<'a> {
         }
     }
 
+    /// Reserves the slots of a value that an inlined lambda spilled (the receiver under a `map` lambda
+    /// inside a `let`). It stays occupied after the lambda and its expansion end: the locals that come
+    /// later take the free slots below it, and skip it (`temporary`). Derived from kotlinc output
+    /// (`letmarker15g6dw`: slot 12 kept, the next lambda's marker is 13).
+    pub fn reserve_spilled(&mut self, slot: u16, width: u16) {
+        self.reserved.extend(slot..slot + width);
+    }
+
     /// Closes a scope at `label`: its variables end there, and its slots are free again.
     pub fn close_scope(&mut self, scope: Scope, label: usize) {
         for mut node in self.open.split_off(scope.open) {
@@ -1192,6 +1204,9 @@ impl<'a> Code<'a> {
 
     /// Allocates a temporary of the given descriptor; it is freed by the enclosing scope.
     pub fn temporary(&mut self, descriptor: &str) -> u16 {
+        while self.reserved.contains(&self.next_slot) {
+            self.next_slot += 1;
+        }
         let slot = self.next_slot;
         self.next_slot += width(descriptor);
         slot

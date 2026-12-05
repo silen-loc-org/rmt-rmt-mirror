@@ -1608,6 +1608,24 @@ pub fn expand<'a>(
     args: &[Argument<'a>],
     call_line: u32,
 ) -> Result<String, String> {
+    // Whether a library expansion is open around this one: the lambdas inside it reserve their spills.
+    code.library_depth += 1;
+    let expanded = expand_call(
+        code, facades, function, type_args, receiver, args, call_line,
+    );
+    code.library_depth -= 1;
+    expanded
+}
+
+fn expand_call<'a>(
+    code: &mut Code<'a>,
+    facades: &Module<'a>,
+    function: &FunctionSymbol<'a>,
+    type_args: &[Type],
+    receiver: Option<&Expr<'a>>,
+    args: &[Argument<'a>],
+    call_line: u32,
+) -> Result<String, String> {
     let expected = code.call_result.take();
     let call_discarded = std::mem::take(&mut code.call_discarded);
     // An expansion of a library function is nested in the expansion of the caller's inline function too.
@@ -4167,6 +4185,8 @@ fn inline_lambda_body<'a>(
     let unit = result == "V"
         || matches!(&return_type, Type::Class { id, .. } if id.internal_name() == "kotlin/Unit");
     let scope = code.open_scope();
+    // The slots that the spills of a nested inlined lambda keep end with the outermost inlined lambda.
+    let reserved_before = code.reserved.len();
     // The arguments are on the stack in order, so the last one is stored first and takes the lower slot
     // (`fold { acc, s -> }`: `s` is slot 7, `acc` slot 8, as kotlinc numbers them).
     // An unused parameter (`_`) is popped, with no slot nor local (derived from kotlinc output:
@@ -4493,6 +4513,11 @@ fn inline_lambda_body<'a>(
         if !discarded_unit {
             let body_end = code.here();
             code.close_lambda_scope(scope, body_end, parameter_start);
+            if !top_level && code.library_depth > 0 {
+                for (slot, kind) in &spills {
+                    code.reserve_spilled(*slot, if kind.wide() { 2 } else { 1 });
+                }
+            }
         }
         // Over one spilled value, the `Unit` value is pushed after its reload (a constant needs no
         // temporary nor `swap`).
@@ -4523,6 +4548,9 @@ fn inline_lambda_body<'a>(
             if let Some(line) = call_line {
                 raw_line(code, line);
             }
+        }
+        if top_level {
+            code.reserved.truncate(reserved_before);
         }
         if returns {
             if let Some(line) = invoke_line {
@@ -4614,6 +4642,11 @@ fn inline_lambda_body<'a>(
         }
         let body_end = code.here();
         code.close_lambda_scope(scope, body_end, parameter_start);
+        if !top_level && code.library_depth > 0 {
+            for (slot, kind) in &spills {
+                code.reserve_spilled(*slot, if kind.wide() { 2 } else { 1 });
+            }
+        }
         if boxes && !box_in_scope {
             lambda::box_value(code, &result);
         }
