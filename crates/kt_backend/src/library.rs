@@ -2230,6 +2230,9 @@ fn expand_call<'a>(
         code.reserve(1);
     }
     let base = code.reserve(block);
+    // The width of the values spilled under a call inside an inlined lambda, which take the slots
+    // right after the arguments: the body's own locals follow them.
+    let spill_shift = std::cell::Cell::new(0u32);
     let new_slot_base = |old: u32| -> u16 {
         let lambdas_below = lambda_slots.keys().filter(|slot| **slot < old).count() as u32;
         let remapped_below: u32 = remapped
@@ -2237,7 +2240,12 @@ fn expand_call<'a>(
             .filter(|(slot, _)| **slot < old)
             .map(|(_, width)| *width)
             .sum();
-        (base + old - lambdas_below - remapped_below) as u16
+        let shift = if old >= next_parameter {
+            spill_shift.get()
+        } else {
+            0
+        };
+        (base + old - lambdas_below - remapped_below + shift) as u16
     };
     let new_slot = |old: u32| -> u16 {
         aliases
@@ -2587,14 +2595,29 @@ fn expand_call<'a>(
         && let Some(stack) = caller_stack(code)
     {
         let mut offset = code.spill_depth;
+        // Inside an inlined lambda, the spilled values take the slots after the arguments, and the
+        // body's locals come after them (derived from kotlinc output: `run { act(flatMap { }) }`
+        // spills `act` in the slot after `$this$flatMap$iv`, before `$i$f$flatMap`).
+        let mut nested = new_slot_base(next_parameter);
         for kind in stack {
+            let width: u16 = if kind.wide() { 2 } else { 1 };
             let slot = if spill_top_level {
                 offset
             } else {
-                code.temporary(kind.descriptor())
+                code.reserve(width as u32);
+                nested += width;
+                nested - width
             };
-            offset += if kind.wide() { 2 } else { 1 };
+            offset += width;
             stack_spills.push((slot, kind));
+        }
+        if !spill_top_level {
+            spill_shift.set(
+                stack_spills
+                    .iter()
+                    .map(|(_, kind)| if kind.wide() { 2 } else { 1 })
+                    .sum(),
+            );
         }
         for (slot, kind) in stack_spills.iter().rev() {
             if spill_top_level {
