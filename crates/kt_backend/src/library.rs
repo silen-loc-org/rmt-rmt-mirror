@@ -2048,7 +2048,11 @@ pub fn expand<'a>(
     // Kotlin: compiler/backend/src/org/jetbrains/kotlin/codegen/inline/InplaceArgumentsMethodTransformer.kt:transformCall
     if receiver.is_none()
         && !code.in_reference
-        && code.at_local_elvis_null_branch()
+        // An elvis over a local, or over a call with a template message (`s ?: error("..$n..")`; a constant
+        // message over a call has none).
+        && (code.at_local_elvis_null_branch()
+            || code.at_elvis_null_branch()
+                && matches!(const_receiver, Some(Expr::Template { .. })))
         && let Some(argument) = const_receiver
         && (argument.line() == call_line || argument.line() == 0)
     {
@@ -2064,7 +2068,11 @@ pub fn expand<'a>(
         }
     }
     if in_place && !code.in_reference {
-        alias_line = None;
+        // The call's line that the alias took from the end is written back: an in-place argument's
+        // expansion keeps it (`s ?: error(..)`, the right side's line before the body).
+        if alias_line.take().is_some() {
+            code.line(call_line);
+        }
         if passed.iter().any(|parameter| {
             matches!(parameter, Passed::Value(value) if movable_argument(facades, value) == Some(true))
         }) {

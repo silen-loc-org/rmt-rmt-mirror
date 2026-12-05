@@ -652,6 +652,23 @@ impl<'a> Code<'a> {
         )
     }
 
+    /// Whether the code ends with the null branch of an elvis over any value (`dup; ifnonnull L; pop`).
+    pub fn at_elvis_null_branch(&self) -> bool {
+        let mut real = self
+            .insns
+            .iter()
+            .rev()
+            .filter(|insn| !matches!(insn, Insn::Label(_)));
+        matches!(
+            (real.next(), real.next(), real.next()),
+            (
+                Some(Insn::Op(op::POP)),
+                Some(Insn::Jump(op::IFNONNULL, _)),
+                Some(Insn::Op(op::DUP))
+            )
+        )
+    }
+
     /// A line entry at the method's first label (offset 0), in table order after the entries so far.
     pub fn line_at_method_start(&mut self, line: u32) {
         if let Some(Insn::Label(first)) = self.insns.first() {
