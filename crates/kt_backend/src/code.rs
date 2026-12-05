@@ -2567,6 +2567,30 @@ fn expression_inner<'a>(
             ..
         } => if_value(code, facades, condition, then, otherwise, &descriptor(ty)?),
         Expr::Lambda(lambda) => crate::lambda::lambda(code, facades, lambda),
+        // An enum value is compared by reference, as kotlinc compares it (`it.method == this`).
+        Expr::Equality {
+            operator: kt_front::fir::EqualityOperator::Equals,
+            left,
+            right,
+            ..
+        } if !is_null_constant(left)
+            && !is_null_constant(right)
+            && [left, right].iter().any(|value| {
+                matches!(value.ty(), Type::Class { id, .. } if facades.is_enum(&id.internal_name()))
+            }) =>
+        {
+            expression(code, facades, left)?;
+            expression(code, facades, right)?;
+            let different = code.new_label();
+            let end = code.new_label();
+            code.insn(Insn::Jump(op::IF_ACMPNE, different));
+            code.push_int(1);
+            code.insn(Insn::Jump(op::GOTO, end));
+            code.mark(different);
+            code.push_int(0);
+            code.mark(end);
+            Ok("Z".to_owned())
+        }
         Expr::Equality {
             operator: kt_front::fir::EqualityOperator::Equals,
             left,
