@@ -1270,7 +1270,12 @@ pub fn class<'a>(
             flags: match (private_constructor, object, sealed) {
                 (true, true, _) | (true, false, false) => PRIVATE_VISIBILITY,
                 (true, false, true) => PROTECTED_VISIBILITY,
-                (false, _, _) => DEFAULT_FLAGS,
+                // An internal constructor has visibility 0 (`Flags.VISIBILITY`), which is written.
+                (false, _, _) => match symbol.constructors.first().map(|c| c.visibility) {
+                    Some(Visibility::Internal) => INTERNAL_VISIBILITY,
+                    Some(Visibility::Protected) => PROTECTED_VISIBILITY,
+                    _ => DEFAULT_FLAGS,
+                },
             },
         }),
         &secondary_signatures,
@@ -3685,6 +3690,10 @@ fn companion_statics<'a>(
     code.owner = name.clone();
     code.naming_owner = Some(companion_name.clone());
     code.static_initializer = true;
+    // The initializers' inlined lines are mapped in the source map of the outer class's file.
+    if let Origin::Source { file } = outer.symbol.origin {
+        code.file = file;
+    }
     let start = code.new_label();
     code.mark(start);
     facades.request_member(&companion_name, crate::access::Synthetic::CompanionMarker);
@@ -6342,10 +6351,14 @@ fn secondary_signature<'a>(
             + match symbol.visibility {
                 Visibility::Private => PRIVATE_VISIBILITY,
                 Visibility::Protected => PROTECTED_VISIBILITY,
+                Visibility::Internal => INTERNAL_VISIBILITY,
                 _ => DEFAULT_FLAGS,
             },
     })
 }
+
+/// The visibility of an internal declaration in the metadata flags: 0.
+const INTERNAL_VISIBILITY: i32 = 0;
 
 /// The body of a value class companion's getter: the value of the outer class's static field, read
 /// through its `access$getX$cp` accessor.
