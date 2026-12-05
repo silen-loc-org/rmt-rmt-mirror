@@ -41,15 +41,21 @@ rmt is a Rust port of the Kotlin/JVM compiler, modeled on
    the tool):
    `kotlinc tests/fixtures/<name>/main.kt -d tests/fixtures/<name>/expected`
    Never edit `expected/` by hand.
-3. Build: `mise run build`. Run `target/release/rmt tests/fixtures/<name>/main.kt -d /tmp/x`.
-4. Compare file by file with `cmp`. For a difference, diff `javap -c -p -v` output of both sides;
-   the diff shows the missing instruction, attribute or constant-pool entry.
-5. Hill-climb: change one thing, keep it only if the corpus moves forward.
-6. `mise run fmt`, then `mise run ci` (fmt check, clippy with `-D warnings`, nextest) and
-   `mise run corpus-fast` (every fixture compiled with rmt in parallel and compared with its
-   committed `expected/`, in about a second) must both pass. On a project step, also
-   `mise run project-fast` (2 s; it writes `target/project/http4k-core/identical.txt`, and `comm`
-   with the list from before the change shows any class the change lost).
+3. Build: `mise run build` (incremental release build, about 4 s after a one-line change). Run
+   rmt through mise so it finds the JDK and the stdlib:
+   `mise exec -- target/release/rmt tests/fixtures/<name>/main.kt -d /tmp/x`. A bare run from a
+   shell where mise is not activated fails every file with `unresolved call` (no `JAVA_HOME`);
+   the scripts load the mise environment themselves.
+4. Compare file by file with `cmp`. For a difference, `scripts/class-diff.sh <kotlinc-dir>
+   <rmt-dir> <Class.class>` diffs the `javap -c -p -v` output of both sides; the diff shows the
+   missing instruction, attribute or constant-pool entry.
+5. Hill-climb: change one thing, keep it only if the corpus moves forward. Use
+   `scripts/corpus-fast.sh tests/fixtures/<a> tests/fixtures/<b>` to recheck a few fixtures.
+6. `mise run fmt`, then `mise run gate`: fmt check, clippy with `-D warnings`, nextest (release
+   profile, shares the build), `corpus-fast` and `project-fast`, in parallel, about 13 s after an
+   edit. All must pass. `project-fast` writes `target/project/http4k-core/identical.txt`, keeps the
+   previous run's list as `identical.prev.txt`, and prints the classes gained and `LOST since last
+   run`, so no manual `comm` is needed.
 7. Update the status row in `docs/ROADMAP.md`, commit on the working branch, then fast-forward
    `main` (the main checkout is `/home/silen/rmt`, which is a worktree-shared repo).
 8. Push only when asked.
@@ -57,9 +63,12 @@ rmt is a Rust port of the Kotlin/JVM compiler, modeled on
 ## Always use the fast checks
 
 - Check the corpus with the fast path only: `scripts/corpus-fast.sh` (`mise run corpus-fast`). It
-  compares rmt's output with the committed kotlinc baselines in `expected/` and takes seconds.
+  compares rmt's output with the committed kotlinc baselines in `expected/` and takes about 5 s.
 - Measure the project with the fast path only: `FAST=1 scripts/project-status.sh
-  tests/projects/http4k-core` (`mise run project-fast`). kotlinc's output is cached, so only rmt runs.
+  tests/projects/http4k-core` (`mise run project-fast`, about 1.2 s). kotlinc's output is cached,
+  so only rmt runs.
+- `mise run gate` runs every check a commit needs in one command; prefer it to running `ci`,
+  `corpus-fast` and `project-fast` one by one.
 - Do not run the slow gates (`mise run corpus`, the full `mise run project`) unless the user asks.
   Run kotlinc only to create the baseline of a new fixture, once.
 

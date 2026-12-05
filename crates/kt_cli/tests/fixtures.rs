@@ -3,7 +3,9 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus};
 
 /// Compiles every fixture under `tests/fixtures/<name>/main.kt` with `rmt` and compares the output
-/// bytes with the kotlinc 2.4.21 output stored in `tests/fixtures/<name>/expected`.
+/// bytes with the kotlinc 2.4.21 output stored in `tests/fixtures/<name>/expected`. (A second test,
+/// `fixture_count`, compiled every fixture again only to print a count and require `hello`; this
+/// test already requires every fixture, and the two together doubled the suite's time.)
 #[test]
 fn fixtures_match_kotlinc_output_byte_for_byte() {
     for (fixture, output) in compile_all("bytes") {
@@ -23,36 +25,6 @@ fn fixtures_match_kotlinc_output_byte_for_byte() {
             );
         }
     }
-}
-
-/// Counts the fixtures whose every output file (class files and the module file) is byte-identical
-/// to kotlinc's. The count is printed; `hello` must match.
-#[test]
-fn fixture_count() {
-    let mut identical = Vec::new();
-    let mut total = 0;
-    for (fixture, (output, status)) in compile_all("count") {
-        total += 1;
-        let name = fixture_name(&fixture);
-        if !status.success() {
-            continue;
-        }
-        let expected = files_under(&fixture.join("expected"));
-        let same = !expected.is_empty()
-            && expected.into_iter().all(|file| {
-                let relative = file.strip_prefix(fixture.join("expected")).unwrap();
-                fs::read(output.join(relative))
-                    .is_ok_and(|actual| actual == fs::read(file).unwrap())
-            });
-        if same {
-            identical.push(name);
-        }
-    }
-    println!("fixtures {}/{total}: {identical:?}", identical.len());
-    assert!(
-        identical.iter().any(|name| name == "hello"),
-        "hello must be byte-identical"
-    );
 }
 
 /// Compiles every fixture, on as many threads as there are cores, and returns each fixture with its

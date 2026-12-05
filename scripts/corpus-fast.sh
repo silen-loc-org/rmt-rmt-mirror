@@ -6,6 +6,7 @@
 #
 # usage: scripts/corpus-fast.sh [fixture-dir...]
 set -uo pipefail
+source "$(dirname "$0")/env.sh"
 
 rmt=${RMT:-$PWD/target/release/rmt}
 work=${WORK:-$PWD/target/corpus-fast}

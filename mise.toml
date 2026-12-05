@@ -22,8 +22,8 @@ description = "Build rmt in release mode"
 run = "cargo build --workspace --release"
 
 [tasks.test]
-description = "Run all Rust tests"
-run = "cargo nextest run --workspace"
+description = "Run all Rust tests (release profile: shares the build with target/release/rmt, and the fixture tests run 6x faster than unoptimized)"
+run = "cargo nextest run --workspace --cargo-profile release"
 
 [tasks.fmt]
 description = "Format Rust sources"
@@ -71,6 +71,10 @@ run = "scripts/project-status.sh tests/projects/http4k-core"
 [tasks.ci]
 description = "Formatting, lint and tests"
 depends = ["fmt-check", "lint", "test"]
+
+[tasks.gate]
+description = "Everything a commit needs, in one command: fmt check, clippy, tests, corpus-fast, project-fast"
+depends = ["fmt-check", "lint", "test", "corpus-fast", "project-fast"]
 
 [tasks.ref-versions]
 description = "Print the reference JVM toolchain (kotlinc, javac, gradle)"

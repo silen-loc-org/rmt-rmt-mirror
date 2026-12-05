@@ -7,6 +7,7 @@
 #
 # usage: scripts/project-status.sh [project-dir] [work-dir]
 set -euo pipefail
+source "$(dirname "$0")/env.sh"
 
 project=${1:-tests/projects/http4k-core}
 work=${2:-target/project/$(basename "$project")}
@@ -32,7 +33,16 @@ if [[ -f "$project/classpath" ]]; then
 fi
 
 mkdir -p "$work"
-key=$( { cat "${sources[@]}" "${classpath_files[@]}"; echo "${module_args[*]}"; kotlinc -version 2>&1; } | sha256sum | cut -d' ' -f1)
+# The kotlinc version comes from the `build.txt` of its install (`kotlinc -version` starts a JVM and
+# took 1.1 s of a 3 s fast run).
+kotlinc_bin=$(command -v kotlinc)
+kotlinc_build="$(dirname "$kotlinc_bin")/../build.txt"
+if [[ -f $kotlinc_build ]]; then
+  kotlinc_version=$(cat "$kotlinc_build")
+else
+  kotlinc_version=$(kotlinc -version 2>&1)
+fi
+key=$( { cat "${sources[@]}" "${classpath_files[@]}"; echo "${module_args[*]}"; echo "$kotlinc_version"; } | sha256sum | cut -d' ' -f1)
 if [[ ! -f "$work/kotlinc.key" || "$(cat "$work/kotlinc.key")" != "$key" ]]; then
   rm -rf "$work/kotlinc"
   mkdir -p "$work/kotlinc"
@@ -73,18 +83,17 @@ else
   compiled=no
 fi
 
-total=0
-identical=0
-# The identical classes, one per line, so that two runs can be compared (`comm` of two copies
-# shows a class that a change lost).
-: > "$work/identical.txt"
-while IFS= read -r class; do
-  total=$((total + 1))
-  if cmp -s "$work/kotlinc/$class" "$work/rmt/$class"; then
-    identical=$((identical + 1))
-    echo "$class" >> "$work/identical.txt"
-  fi
-done < <(cd "$work/kotlinc" && find . -name '*.class' | sort)
+# The identical classes, one per line, so that two runs can be compared. The previous run's list is
+# kept as `identical.prev.txt`, and the classes gained and lost against it are printed. One
+# `diff -rqs` instead of a `cmp` per class (528 processes, 0.6 s).
+if [[ -f "$work/identical.txt" ]]; then
+  mv "$work/identical.txt" "$work/identical.prev.txt"
+fi
+total=$(cd "$work/kotlinc" && find . -name '*.class' | wc -l | tr -d ' ')
+(cd "$work" && diff -rqs kotlinc rmt 2> /dev/null || true) \
+  | sed -n 's|^Files kotlinc/\(.*\.class\) and rmt/.* are identical$|./\1|p' \
+  | LC_ALL=C sort > "$work/identical.txt"
+identical=$(wc -l < "$work/identical.txt" | tr -d ' ')
 
 if diff -r "$work/kotlinc" "$work/rmt" > /dev/null 2>&1; then
   module=yes
@@ -101,4 +110,16 @@ echo "symbols:  $symbol_problems problems ($(grep '^symbols:' "$symbols_log" | s
 fi
 echo "compile:  $compiled$([[ $compiled == no ]] && echo " ($(head -n 1 "$compile_log"))")"
 echo "classes:  $identical/$total"
+if [[ -f "$work/identical.prev.txt" ]]; then
+  gained=$(LC_ALL=C comm -13 "$work/identical.prev.txt" "$work/identical.txt")
+  lost=$(LC_ALL=C comm -23 "$work/identical.prev.txt" "$work/identical.txt")
+  if [[ -n $gained ]]; then
+    echo "gained since last run:"
+    sed 's/^/  + /' <<< "$gained"
+  fi
+  if [[ -n $lost ]]; then
+    echo "LOST since last run:"
+    sed 's/^/  - /' <<< "$lost"
+  fi
+fi
 echo "module identical: $module"

@@ -9,3 +9,9 @@ publish = false
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
+
+# Incremental release builds: the edit loop rebuilds `target/release/rmt` after every change, and
+# incremental compilation halves that (7.2 s to 3.9 s for a one-line change in `kt_backend`). The
+# output of rmt does not depend on how rmt itself was compiled.
+[profile.release]
+incremental = true

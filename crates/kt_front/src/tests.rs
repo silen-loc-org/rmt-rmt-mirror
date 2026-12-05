@@ -334,44 +334,62 @@ fn kotlin_only_fixtures_check_without_errors() {
     let mut dirs: Vec<PathBuf> = std::fs::read_dir(&root)
         .expect("fixtures")
         .map(|entry| entry.expect("entry").path())
+        .filter(|dir| {
+            !std::fs::read_dir(dir).expect("fixture").any(|entry| {
+                entry
+                    .expect("entry")
+                    .path()
+                    .extension()
+                    .is_some_and(|e| e == "java")
+            })
+        })
         .collect();
     dirs.sort();
-    let Some(shared) = classpath_with(&[]) else {
+    if classpath_with(&[]).is_none() {
         eprintln!("skipped: no standard library or JDK found");
         return;
-    };
-    let repository = root.join("../..");
-    let mut failures = Vec::new();
-    let mut checked = 0;
-    for dir in dirs {
-        let has_java = std::fs::read_dir(&dir).expect("fixture").any(|entry| {
-            entry
-                .expect("entry")
-                .path()
-                .extension()
-                .is_some_and(|e| e == "java")
-        });
-        if has_java {
-            continue;
-        }
-        let mut paths = Vec::new();
-        kotlin_sources(&dir, &mut paths);
-        // A fixture's `classpath` file names jars relative to the repository root.
-        let errors = match std::fs::read_to_string(dir.join("classpath")) {
-            Ok(list) => {
-                let jars: Vec<PathBuf> = list
-                    .lines()
-                    .filter(|line| !line.trim().is_empty())
-                    .map(|line| repository.join(line.trim()))
-                    .collect();
-                let own = classpath_with(&jars).expect("found above");
-                check_sources(&paths, &own)
-            }
-            Err(_) => check_sources(&paths, &shared),
-        };
-        checked += 1;
-        failures.extend(errors);
     }
+    let repository = root.join("../..");
+    // The fixtures are checked on as many threads as there are cores (the classpath is not `Send`,
+    // so each thread opens its own); one thread took 7.7 s, the longest test of the suite.
+    let threads = std::thread::available_parallelism().map_or(4, |n| n.get());
+    let chunk = dirs.len().div_ceil(threads).max(1);
+    let failures: Vec<String> = std::thread::scope(|scope| {
+        let handles: Vec<_> = dirs
+            .chunks(chunk)
+            .map(|part| {
+                let repository = &repository;
+                scope.spawn(move || {
+                    let shared = classpath_with(&[]).expect("found above");
+                    let mut failures = Vec::new();
+                    for dir in part {
+                        let mut paths = Vec::new();
+                        kotlin_sources(dir, &mut paths);
+                        // A fixture's `classpath` file names jars relative to the repository root.
+                        let errors = match std::fs::read_to_string(dir.join("classpath")) {
+                            Ok(list) => {
+                                let jars: Vec<PathBuf> = list
+                                    .lines()
+                                    .filter(|line| !line.trim().is_empty())
+                                    .map(|line| repository.join(line.trim()))
+                                    .collect();
+                                let own = classpath_with(&jars).expect("found above");
+                                check_sources(&paths, &own)
+                            }
+                            Err(_) => check_sources(&paths, &shared),
+                        };
+                        failures.extend(errors);
+                    }
+                    failures
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .flat_map(|handle| handle.join().expect("a check thread panicked"))
+            .collect()
+    });
+    let checked = dirs.len();
     assert!(checked >= 80, "{checked} fixtures");
     assert!(failures.is_empty(), "{failures:#?}");
 }
