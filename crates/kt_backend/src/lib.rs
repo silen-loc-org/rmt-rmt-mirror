@@ -146,6 +146,9 @@ pub fn compile<'a>(
                     .or_else(|| method.as_ref().map(|(m, _)| m.clone()));
                 shared.record_outer(class.name.clone(), owner.clone(), kotlin_method);
             }
+            if let Some(enclosing) = &checked.enclosing {
+                shared.record_enclosing_function(class.name.clone(), enclosing);
+            }
             for entry in &mut class.inner_classes {
                 if let Some(full) = nested.iter().find(|full| full.name == entry.name) {
                     *entry = full.clone();
@@ -624,9 +627,18 @@ fn sort_inner_classes(class: &mut kt_asm::tree::ClassNode, shared: &module::Modu
         .outer
         .as_ref()
         .map(|(owner, method)| (owner.clone(), method.as_ref().map(|(m, _)| m.clone())));
-    class
-        .inner_classes
-        .sort_by_key(|entry| inner_class_sort_key(entry, &class.name, self_outer.as_ref(), shared));
+    // Anonymous classes of the same enclosing name keep the order in which kotlinc generated their
+    // functions (an inline overload expanded by an earlier file is generated first).
+    class.inner_classes.sort_by_key(|entry| {
+        (
+            inner_class_sort_key(entry, &class.name, self_outer.as_ref(), shared),
+            if entry.inner.is_some() {
+                usize::MAX
+            } else {
+                shared.generation_rank(&entry.name)
+            },
+        )
+    });
 }
 
 fn owner_fq_sort_key(owner: &str, shared: &module::Module<'_>) -> String {

@@ -13,8 +13,8 @@ mode=${4:-code}
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 
-javap -c -p -v "$oracle/$class" > "$work/k.txt" 2>&1
-javap -c -p -v "$rmt_dir/$class" > "$work/r.txt" 2>&1
+javap -c -p -v "$oracle/$class" > "$work/k.txt" 2>&1 || true
+javap -c -p -v "$rmt_dir/$class" > "$work/r.txt" 2>&1 || true
 for side in k r; do
   if [[ $mode == cp ]]; then
     grep -E '^ +#[0-9]+ = ' "$work/$side.txt" | sed -E 's/ *\/\/.*//; s/^ +#[0-9]+ = //' > "$work/$side.norm"

@@ -129,6 +129,13 @@ pub struct Module<'a> {
     /// The enclosing `(owner, method)` of each anonymous or synthetic class, for `InnerClasses`
     /// sorting (`ClassCodegen.kt:generateInnerAndOuterClasses`).
     outers: RefCell<HashMap<String, (String, Option<String>)>>,
+    /// The functions in the order kotlinc first generates their method nodes: a function is
+    /// generated when its own turn comes, or earlier when an inline call expands it first.
+    generated: RefCell<Vec<usize>>,
+    /// The enclosing function declaration of each anonymous class, by its internal name.
+    enclosing_functions: RefCell<HashMap<String, usize>>,
+    /// The function whose method is being lowered, which encloses the synthetic classes made now.
+    current_function: Cell<Option<usize>>,
     /// The `when` mappings of each owner class, which become its `$WhenMappings` class.
     enum_mappings: RefCell<Vec<crate::enum_when::OwnerMappings>>,
     /// How many references each enclosing method has, by its class and name.
@@ -546,6 +553,9 @@ impl<'a> Module<'a> {
             anonymous,
             synthetic: RefCell::new(Vec::new()),
             outers: RefCell::new(HashMap::new()),
+            generated: RefCell::new(Vec::new()),
+            enclosing_functions: RefCell::new(HashMap::new()),
+            current_function: Cell::new(None),
             enum_mappings: RefCell::new(Vec::new()),
             references: RefCell::new(HashMap::new()),
             inline_references: RefCell::new(HashMap::new()),
@@ -1195,6 +1205,12 @@ impl<'a> Module<'a> {
     }
 
     pub fn add_synthetic(&self, class: kt_asm::tree::ClassNode) {
+        if let Some(function) = self.current_function.get() {
+            self.enclosing_functions
+                .borrow_mut()
+                .entry(class.name.clone())
+                .or_insert(function);
+        }
         if let Some((owner, method)) = &class.outer {
             self.record_outer(
                 class.name.clone(),
@@ -1208,6 +1224,51 @@ impl<'a> Module<'a> {
     /// Records the enclosing class and optional method of an anonymous or synthetic class.
     pub fn record_outer(&self, name: String, owner: String, method: Option<String>) {
         self.outers.borrow_mut().insert(name, (owner, method));
+    }
+
+    /// Notes that kotlinc generates the method node of a function now, unless it did before: at
+    /// the function's own turn, or at an inline call that expands it before that turn (kotlinc
+    /// generates an inline function's node on demand for the inliner, so the classes its body
+    /// refers to are registered in the owner's `InnerClasses` at that point).
+    ///
+    /// // Kotlin: compiler/ir/backend.jvm/codegen/src/org/jetbrains/kotlin/backend/jvm/codegen/ClassCodegen.kt:generateMethodNode
+    pub fn note_generated(&self, symbol: &FunctionSymbol<'_>) {
+        let Some(key) = key(symbol) else {
+            return;
+        };
+        let mut generated = self.generated.borrow_mut();
+        if !generated.contains(&key) {
+            generated.push(key);
+        }
+    }
+
+    /// Makes `symbol` the function being lowered until the guard is dropped.
+    pub fn enter_function(&self, symbol: &FunctionSymbol<'_>) -> FunctionGuard<'_> {
+        let saved = self.current_function.replace(key(symbol));
+        FunctionGuard {
+            cell: &self.current_function,
+            saved,
+        }
+    }
+
+    /// Records the function that encloses an anonymous class.
+    pub fn record_enclosing_function(&self, name: String, symbol: &FunctionSymbol<'_>) {
+        if let Some(key) = key(symbol) {
+            self.enclosing_functions.borrow_mut().insert(name, key);
+        }
+    }
+
+    /// The position of an anonymous class's enclosing function in kotlinc's generation order, or
+    /// `usize::MAX` when it is not known.
+    pub fn generation_rank(&self, name: &str) -> usize {
+        let Some(key) = self.enclosing_functions.borrow().get(name).copied() else {
+            return usize::MAX;
+        };
+        self.generated
+            .borrow()
+            .iter()
+            .position(|generated| *generated == key)
+            .unwrap_or(usize::MAX)
     }
 
     /// The recorded enclosing class and optional method of an anonymous or synthetic class.
@@ -1533,6 +1594,18 @@ fn close_one<'a>(
     }
     visiting.pop();
     closed.insert(name.to_owned(), defaults);
+}
+
+/// Restores the function being lowered when its method is done (`Module::enter_function`).
+pub struct FunctionGuard<'m> {
+    cell: &'m Cell<Option<usize>>,
+    saved: Option<usize>,
+}
+
+impl Drop for FunctionGuard<'_> {
+    fn drop(&mut self) {
+        self.cell.set(self.saved);
+    }
 }
 
 /// The key of a function's declaration: the address of its declaration in the module's syntax.

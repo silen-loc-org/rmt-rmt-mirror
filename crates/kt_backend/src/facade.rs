@@ -1839,6 +1839,8 @@ pub fn lower_function<'a>(
     fields: &Fields,
 ) -> Result<(MethodNode, Vec<MethodNode>, FunctionSignature), String> {
     let symbol = &function.symbol;
+    facades.note_generated(symbol);
+    let _function = facades.enter_function(symbol);
     let deprecation = deprecation(symbol)?;
     let names = type_parameter_names(symbol)?;
     let mut scope = fields.type_params.clone();

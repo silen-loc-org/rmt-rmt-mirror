@@ -68,6 +68,7 @@ fn expand_with<'a>(
     let body = facades
         .inline(callee)
         .ok_or_else(|| format!("{}: not an inline function", callee.name))?;
+    facades.note_generated(callee);
     // A receiver is evaluated first, into a temporary: a member's `this` reads it, and an extension's receiver
     // is read through its key, as kotlinc has them.
     // The expansion's slots, the receiver's and the arguments' included, are free again once it ends.
