@@ -7715,7 +7715,12 @@ pub fn closing_line_of<'a>(code: &mut Code<'a>, value: &Expr<'a>) {
         } else {
             code.line(*end_line);
         }
-    } else if let Expr::Call { function, args, .. } = inner
+    } else if let Expr::Call {
+        function,
+        args,
+        safe: false,
+        ..
+    } = inner
         && function.flags.inline
         && function.flags.body_class.is_some()
         && let Some(Argument::Value(Expr::CallableReference { line, .. })) = args.last()
@@ -11306,6 +11311,13 @@ fn safe_call_with<'a>(
     // The explicit receiver of `?.` is the extension receiver when there is one: a member extension
     // of an implicit dispatch receiver (a companion) is called on it.
     let on_dispatch = dispatch.is_some() && extension.is_none();
+    // An inline `let` reads its receiver as the lambda's parameter: a primitive smart cast is unboxed there,
+    // not before the null test (kotlinc's `dup; ifnull; checkcast Number; longValue; lstore`).
+    let smart = if function.flags.inline && function.name == "let" {
+        None
+    } else {
+        smart
+    };
     safe_access(code, facades, receiver, smart, fallback, |stacked| {
         let stacked = Box::new(stacked);
         let (dispatch, extension) = if on_dispatch {

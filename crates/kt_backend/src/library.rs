@@ -2181,11 +2181,22 @@ fn expand_call<'a>(
         .iter()
         .filter(|parameter| matches!(parameter, Passed::Vararg(_)))
         .count() as u32;
+    // An inline `let` on a primitive value: its receiver goes straight into the lambda's parameter, so the
+    // library's receiver slot is not taken (kotlinc stores `dup; ifnull; checkcast Number; longValue; lstore`).
+    let primitive_let_receiver = function.name == "let"
+        && receiver.is_some()
+        && matches!(passed.last(), Some(Passed::Lambda(lambda))
+            if lambda::function_types(&lambda.ty)
+                .ok()
+                .and_then(|(params, _)| params.first().cloned())
+                .and_then(|ty| code::descriptor(&ty).ok())
+                .is_some_and(|d| !d.starts_with(['L', '['])));
     let block = local_count(&library.code)
         .max(next_parameter)
         .saturating_sub(
             lambda_slots.len() as u32
                 + skipped_slots
+                + u32::from(primitive_let_receiver)
                 + remapped.values().sum::<u32>()
                 + vararg_width,
         );
