@@ -1659,6 +1659,12 @@ impl<'s, 'a> Checker<'s, 'a> {
             }
         }
         if !all {
+            // Two SAM conversions of a lambda whose parameter types are unrelated (`submit(Runnable)` and
+            // `submit(Callable<T>)`): the one that is not generic wins, as kotlinc picks `submit(Runnable)`
+            // for a lambda that returns `Unit` (`submitovl15g6by`).
+            if a.sam_conversions > 0 && a_types_generic(a) != a_types_generic(b) {
+                return Ok(!a_types_generic(a));
+            }
             return Ok(false);
         }
         if strict {
@@ -2664,4 +2670,9 @@ fn without_platform_args(ty: &Type) -> Type {
         },
         other => other.clone(),
     }
+}
+
+/// Whether a candidate is generic (its function has type parameters).
+fn a_types_generic(candidate: &Applicable<'_, '_>) -> bool {
+    !candidate.candidate.function.type_params.is_empty()
 }
