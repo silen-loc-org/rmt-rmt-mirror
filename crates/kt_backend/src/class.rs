@@ -6450,7 +6450,7 @@ fn descriptor_parameters(descriptor: &str) -> Vec<String> {
 fn invoke_overrides_function_type(
     symbol: &kt_front::symbols::ClassSymbol<'_>,
     function: &kt_front::check::CheckedFunction<'_>,
-    _facades: &Module<'_>,
+    facades: &Module<'_>,
 ) -> bool {
     let direct = symbol.supertypes.iter().find_map(|ty| match ty {
         Type::Class { args, .. } if crate::lambda::is_function_type(ty) => Some(args.clone()),
@@ -6465,7 +6465,27 @@ fn invoke_overrides_function_type(
             };
             code::parameter_descriptor(param).ok() == code::descriptor(&arg_ty).ok()
         }),
-        None => true,
+        // Through a superclass with type arguments (`PathLens<FINAL> : Lens<Request, FINAL>`), the function type's
+        // parameter is the superclass's first type argument: an overload with another type is no override.
+        None => {
+            let inherited = symbol.supertypes.iter().find_map(|ty| match ty {
+                Type::Class { args, id, .. }
+                    if !facades.is_interface(&id.internal_name()) && !args.is_empty() =>
+                {
+                    Some(args.clone())
+                }
+                _ => None,
+            });
+            match (inherited, params.first()) {
+                (Some(args), Some(param)) => match args.first() {
+                    Some(kt_front::types::TypeArg::Type(_, ty)) => {
+                        code::parameter_descriptor(param).ok() == code::descriptor(ty).ok()
+                    }
+                    _ => true,
+                },
+                _ => true,
+            }
+        }
     }
 }
 
