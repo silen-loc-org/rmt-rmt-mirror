@@ -1994,7 +1994,17 @@ fn companion_delegated_getter(
     getter: &str,
     descriptor: &str,
     public: bool,
+    facades: &Module<'_>,
 ) -> MethodNode {
+    // The outer class's accessor of its delegate field is requested here, when the getter is lowered, so it
+    // follows the members the companion asked for before (kotlinc's `SyntheticAccessorLowering`).
+    facades.request_member(
+        outer,
+        crate::access::Synthetic::CompanionField {
+            field: format!("{}$delegate", property.name),
+            descriptor: LAZY.to_owned(),
+        },
+    );
     let mut code = Code::default();
     let start = code.new_label();
     code.mark(start);
@@ -3618,28 +3628,6 @@ fn companion_statics<'a>(
                 visible_annotations: Vec::new(),
                 invisible_annotations: vec![annotation(NOT_NULL)],
             });
-            let mut accessor = Code::default();
-            let accessor_start = accessor.new_label();
-            accessor.mark(accessor_start);
-            accessor.line(outer.start_line);
-            accessor.insn(Insn::Field(
-                op::GETSTATIC,
-                name.clone(),
-                field.clone(),
-                LAZY.to_owned(),
-            ));
-            accessor.return_value(LAZY);
-            let accessor_end = accessor.new_label();
-            accessor.mark(accessor_end);
-            accessors.push(method(
-                op::ACC_PUBLIC | op::ACC_FINAL | op::ACC_STATIC | op::ACC_SYNTHETIC,
-                &format!("access$get{}$delegate$cp", capitalize_name(&property.name)),
-                format!("(){LAZY}"),
-                accessor,
-                accessor_end,
-                Vec::new(),
-                Vec::new(),
-            ));
             // The delegate is made by a lambda of the outer class, in its static initializer.
             code.line(initialized.line);
             code.set_names(&initialized.locals);
@@ -4060,244 +4048,266 @@ fn companion_class<'a>(
     let mut const_fields = Vec::new();
     let mut property_signatures = Vec::new();
     let mut member_methods: Vec<(u32, Vec<MethodNode>)> = Vec::new();
-    for property in &symbol.properties {
-        if code::is_const_property(property) {
-            let line = property
-                .declaration
-                .map_or(checked.line, |declaration| declaration.line);
-            if interface_outer
-                && property.visibility != Visibility::Private
-                && let Some(constant) = facades.const_value(&name, &property.name)
-            {
-                let descriptor = code::descriptor(&property.ty)?;
-                const_fields.push(FieldNode {
-                    access: op::ACC_PUBLIC | op::ACC_STATIC | op::ACC_FINAL,
-                    name: property.name.clone(),
-                    descriptor,
-                    signature: None,
-                    constant: Some(constant),
-                    visible_annotations: Vec::new(),
-                    invisible_annotations: nullability(&property.ty)
-                        .map(annotation)
-                        .into_iter()
-                        .collect(),
-                });
-            }
-            property_signatures.push(PropertySignature {
-                declared: line,
-                has_field: true,
-                field_name: None,
-                getter_flags: 0,
-                arguments: Vec::new(),
-                type_parameter: None,
-                field_descriptor: None,
-                flags: (visibility_bits(property.visibility) << 1)
-                    | 512
-                    | (1 << 11)
-                    | HAS_CONSTANT_BIT,
-                name: property.name.clone(),
-                class_name: code::metadata_class(&property.ty)?,
-                nullable: false,
-                alias: code::type_alias_ref(&[], &[], &property.ty)?,
-                extension: property.ty.is_extension_function(),
-                backing_field_annotations: Vec::new(),
-                jvm_flags: 0,
-                getter_name: String::new(),
-                getter_descriptor: String::new(),
-                setter_name: String::new(),
-                setter_descriptor: String::new(),
-            });
-            continue;
-        }
-        if let Some(delegate) = delegate_of(checked, &property.name) {
-            delegate_descriptor(&property.name, delegate)?;
-            let getter = crate::mangle::getter_name(&property.name, &property.ty);
-            let descriptor = code::descriptor(&property.ty)?;
-            let line = property
-                .declaration
-                .map_or(checked.line, |declaration| declaration.line);
-            let public = property.visibility != Visibility::Private;
-            let mut getter_method = companion_delegated_getter(
-                &name,
-                &outer,
-                line,
-                property,
-                &getter,
-                &descriptor,
-                public,
-            );
-            getter_method.signature = generic_property_signature(&property.ty, &[], facades)?
-                .map(|signature| format!("(){signature}"));
-            member_methods.push((line, vec![getter_method]));
-            property_signatures.push(PropertySignature {
-                declared: line,
-                has_field: true,
-                field_name: Some(format!("{}$delegate", property.name)),
-                arguments: code::type_argument_refs(&[], &[], &property.ty)?,
-                type_parameter: None,
-                field_descriptor: Some(LAZY.to_owned()),
-                getter_flags: 0x40 | (visibility_bits(property.visibility) << 1),
-                // A delegated property (`isDelegated`), private or public.
-                flags: if property.visibility == Visibility::Private {
-                    514
-                } else {
-                    518
-                } | (1 << 15),
-                name: property.name.clone(),
-                class_name: code::metadata_class(&property.ty)?,
-                nullable: false,
-                alias: code::type_alias_ref(&[], &[], &property.ty)?,
-                extension: property.ty.is_extension_function(),
-                backing_field_annotations: Vec::new(),
-                jvm_flags: 0,
-                getter_name: getter,
-                getter_descriptor: format!("(){descriptor}"),
-                setter_name: String::new(),
-                setter_descriptor: String::new(),
-            });
-            continue;
-        }
-        let descriptor = code::descriptor(&property.ty)?;
-        let jvm_field = code::is_jvm_field(property);
-        let private = property.visibility == Visibility::Private;
-        let internal = property.visibility == Visibility::Internal;
-        let mut getter = crate::mangle::getter_name(&property.name, &property.ty);
-        if internal {
-            getter = format!("{getter}${}", facades.module_suffix());
-        }
-        let line = checked
-            .property_initializers
-            .iter()
-            .find(|initialized| initialized.symbol.name == property.name)
-            .map_or(checked.line, |initialized| initialized.line);
-        if interface_outer && !jvm_field {
-            const_fields.push(FieldNode {
-                access: op::ACC_PRIVATE | op::ACC_STATIC | op::ACC_FINAL,
-                name: property.name.clone(),
-                descriptor: descriptor.clone(),
-                signature: generic_property_signature(&property.ty, &[], facades)?,
-                constant: None::<Constant>,
-                visible_annotations: Vec::new(),
-                invisible_annotations: nullability(&property.ty)
-                    .map(annotation)
-                    .into_iter()
-                    .collect(),
-            });
-        }
-        if !private && !jvm_field {
-            let mut code = if interface_outer {
-                let mut code = Code::default();
-                let start = code.new_label();
-                code.mark(start);
-                code.this_local(&name, start);
-                code.line(line);
-                code.insn(Insn::Field(
-                    op::GETSTATIC,
-                    name.clone(),
-                    property.name.clone(),
-                    descriptor.clone(),
-                ));
-                code.return_value(&descriptor);
-                code
-            } else {
-                value_getter_code(&name, &outer, &property.name, &descriptor, line)
-            };
-            let end = code.new_label();
-            code.mark(end);
-            let mut getter_method = data::method(
-                op::ACC_PUBLIC | op::ACC_FINAL,
-                &getter,
-                format!("(){descriptor}"),
-                code,
-                end,
-                nullability(&property.ty)
-                    .map(annotation)
-                    .into_iter()
-                    .collect(),
-                Vec::new(),
-            );
-            getter_method.signature = generic_property_signature(&property.ty, &[], facades)?
-                .map(|signature| format!("(){signature}"));
-            member_methods.push((line, vec![getter_method]));
-        }
-        let has_const_init = has_constant_initializer(checked, &property.name);
-        property_signatures.push(PropertySignature {
-            declared: property
-                .declaration
-                .map_or(0, |declaration| declaration.line),
-            has_field: true,
-            field_name: None,
-            getter_flags: if jvm_field { DEFAULT_FLAGS } else { 0 },
-            arguments: code::type_argument_refs(&[], &[], &property.ty)?,
-            type_parameter: None,
-            // The field's descriptor is written when the value class erases to another type.
-            field_descriptor: crate::mangle::is_value(&property.ty).then(|| descriptor.clone()),
-            // A `@JvmField` with a constant initializer (`"empty"`) also has `HAS_CONSTANT`.
-            flags: if jvm_field {
-                519 | if has_const_init { HAS_CONSTANT_BIT } else { 0 }
-            } else if private {
-                514 | if has_const_init { HAS_CONSTANT_BIT } else { 0 }
-            } else if internal {
-                512 | if has_const_init { HAS_CONSTANT_BIT } else { 0 }
-            } else if has_const_init {
-                518 | HAS_CONSTANT_BIT
-            } else {
-                0
-            },
-            name: property.name.clone(),
-            class_name: code::metadata_class(&property.ty)?,
-            nullable: code::is_marked_nullable(&property.ty),
-            alias: code::type_alias_ref(&[], &[], &property.ty)?,
-            extension: property.ty.is_extension_function(),
-            backing_field_annotations: if jvm_field {
-                vec![kt_metadata::MetaAnnotation {
-                    class: "kotlin/jvm/JvmField".to_owned(),
-                    arguments: Vec::new(),
-                }]
-            } else {
-                Vec::new()
-            },
-            jvm_flags: if jvm_field && interface_outer { 1 } else { 0 },
-            getter_name: if private || jvm_field {
-                String::new()
-            } else {
-                getter
-            },
-            getter_descriptor: if private || jvm_field {
-                String::new()
-            } else {
-                format!("(){descriptor}")
-            },
-            setter_name: String::new(),
-            setter_descriptor: String::new(),
-        });
-    }
     let mut signatures = Vec::new();
     let mut lambdas = Vec::new();
     let mut overloads = Vec::new();
-    for function in &checked.functions {
-        let line = function
-            .symbol
-            .declaration
-            .map_or(checked.line, |declaration| declaration.line);
-        let (method, produced, signature) =
-            lower_function(function, facades, Some(&name), &Fields::default())?;
-        overloads.extend(crate::facade::overload_methods(
-            function,
-            facades,
-            Some(&name),
-            &name,
-            &method,
-        )?);
-        let mut group = vec![method];
-        lambdas.extend(produced);
-        group.extend(crate::facade::default_method(
-            function,
-            facades,
-            Some(&name),
-        )?);
-        member_methods.push((line, group));
-        signatures.push(signature);
+    let properties_first = {
+        let first_property = symbol
+            .properties
+            .iter()
+            .filter_map(|property| property.declaration.map(|d| d.line))
+            .min();
+        let first_function = checked
+            .functions
+            .iter()
+            .filter_map(|function| function.symbol.declaration.map(|d| d.line))
+            .min();
+        matches!((first_property, first_function), (Some(p), Some(f)) if p < f)
+    };
+    for pass in 0..2 {
+        if (pass == 0) == properties_first {
+            for property in &symbol.properties {
+                if code::is_const_property(property) {
+                    let line = property
+                        .declaration
+                        .map_or(checked.line, |declaration| declaration.line);
+                    if interface_outer
+                        && property.visibility != Visibility::Private
+                        && let Some(constant) = facades.const_value(&name, &property.name)
+                    {
+                        let descriptor = code::descriptor(&property.ty)?;
+                        const_fields.push(FieldNode {
+                            access: op::ACC_PUBLIC | op::ACC_STATIC | op::ACC_FINAL,
+                            name: property.name.clone(),
+                            descriptor,
+                            signature: None,
+                            constant: Some(constant),
+                            visible_annotations: Vec::new(),
+                            invisible_annotations: nullability(&property.ty)
+                                .map(annotation)
+                                .into_iter()
+                                .collect(),
+                        });
+                    }
+                    property_signatures.push(PropertySignature {
+                        declared: line,
+                        has_field: true,
+                        field_name: None,
+                        getter_flags: 0,
+                        arguments: Vec::new(),
+                        type_parameter: None,
+                        field_descriptor: None,
+                        flags: (visibility_bits(property.visibility) << 1)
+                            | 512
+                            | (1 << 11)
+                            | HAS_CONSTANT_BIT,
+                        name: property.name.clone(),
+                        class_name: code::metadata_class(&property.ty)?,
+                        nullable: false,
+                        alias: code::type_alias_ref(&[], &[], &property.ty)?,
+                        extension: property.ty.is_extension_function(),
+                        backing_field_annotations: Vec::new(),
+                        jvm_flags: 0,
+                        getter_name: String::new(),
+                        getter_descriptor: String::new(),
+                        setter_name: String::new(),
+                        setter_descriptor: String::new(),
+                    });
+                    continue;
+                }
+                if let Some(delegate) = delegate_of(checked, &property.name) {
+                    delegate_descriptor(&property.name, delegate)?;
+                    let getter = crate::mangle::getter_name(&property.name, &property.ty);
+                    let descriptor = code::descriptor(&property.ty)?;
+                    let line = property
+                        .declaration
+                        .map_or(checked.line, |declaration| declaration.line);
+                    let public = property.visibility != Visibility::Private;
+                    let mut getter_method = companion_delegated_getter(
+                        &name,
+                        &outer,
+                        line,
+                        property,
+                        &getter,
+                        &descriptor,
+                        public,
+                        facades,
+                    );
+                    getter_method.signature =
+                        generic_property_signature(&property.ty, &[], facades)?
+                            .map(|signature| format!("(){signature}"));
+                    member_methods.push((line, vec![getter_method]));
+                    property_signatures.push(PropertySignature {
+                        declared: line,
+                        has_field: true,
+                        field_name: Some(format!("{}$delegate", property.name)),
+                        arguments: code::type_argument_refs(&[], &[], &property.ty)?,
+                        type_parameter: None,
+                        field_descriptor: Some(LAZY.to_owned()),
+                        getter_flags: 0x40 | (visibility_bits(property.visibility) << 1),
+                        // A delegated property (`isDelegated`), private or public.
+                        flags: if property.visibility == Visibility::Private {
+                            514
+                        } else {
+                            518
+                        } | (1 << 15),
+                        name: property.name.clone(),
+                        class_name: code::metadata_class(&property.ty)?,
+                        nullable: false,
+                        alias: code::type_alias_ref(&[], &[], &property.ty)?,
+                        extension: property.ty.is_extension_function(),
+                        backing_field_annotations: Vec::new(),
+                        jvm_flags: 0,
+                        getter_name: getter,
+                        getter_descriptor: format!("(){descriptor}"),
+                        setter_name: String::new(),
+                        setter_descriptor: String::new(),
+                    });
+                    continue;
+                }
+                let descriptor = code::descriptor(&property.ty)?;
+                let jvm_field = code::is_jvm_field(property);
+                let private = property.visibility == Visibility::Private;
+                let internal = property.visibility == Visibility::Internal;
+                let mut getter = crate::mangle::getter_name(&property.name, &property.ty);
+                if internal {
+                    getter = format!("{getter}${}", facades.module_suffix());
+                }
+                let line = checked
+                    .property_initializers
+                    .iter()
+                    .find(|initialized| initialized.symbol.name == property.name)
+                    .map_or(checked.line, |initialized| initialized.line);
+                if interface_outer && !jvm_field {
+                    const_fields.push(FieldNode {
+                        access: op::ACC_PRIVATE | op::ACC_STATIC | op::ACC_FINAL,
+                        name: property.name.clone(),
+                        descriptor: descriptor.clone(),
+                        signature: generic_property_signature(&property.ty, &[], facades)?,
+                        constant: None::<Constant>,
+                        visible_annotations: Vec::new(),
+                        invisible_annotations: nullability(&property.ty)
+                            .map(annotation)
+                            .into_iter()
+                            .collect(),
+                    });
+                }
+                if !private && !jvm_field {
+                    let mut code = if interface_outer {
+                        let mut code = Code::default();
+                        let start = code.new_label();
+                        code.mark(start);
+                        code.this_local(&name, start);
+                        code.line(line);
+                        code.insn(Insn::Field(
+                            op::GETSTATIC,
+                            name.clone(),
+                            property.name.clone(),
+                            descriptor.clone(),
+                        ));
+                        code.return_value(&descriptor);
+                        code
+                    } else {
+                        value_getter_code(&name, &outer, &property.name, &descriptor, line)
+                    };
+                    let end = code.new_label();
+                    code.mark(end);
+                    let mut getter_method = data::method(
+                        op::ACC_PUBLIC | op::ACC_FINAL,
+                        &getter,
+                        format!("(){descriptor}"),
+                        code,
+                        end,
+                        nullability(&property.ty)
+                            .map(annotation)
+                            .into_iter()
+                            .collect(),
+                        Vec::new(),
+                    );
+                    getter_method.signature =
+                        generic_property_signature(&property.ty, &[], facades)?
+                            .map(|signature| format!("(){signature}"));
+                    member_methods.push((line, vec![getter_method]));
+                }
+                let has_const_init = has_constant_initializer(checked, &property.name);
+                property_signatures.push(PropertySignature {
+                    declared: property
+                        .declaration
+                        .map_or(0, |declaration| declaration.line),
+                    has_field: true,
+                    field_name: None,
+                    getter_flags: if jvm_field { DEFAULT_FLAGS } else { 0 },
+                    arguments: code::type_argument_refs(&[], &[], &property.ty)?,
+                    type_parameter: None,
+                    // The field's descriptor is written when the value class erases to another type.
+                    field_descriptor: crate::mangle::is_value(&property.ty)
+                        .then(|| descriptor.clone()),
+                    // A `@JvmField` with a constant initializer (`"empty"`) also has `HAS_CONSTANT`.
+                    flags: if jvm_field {
+                        519 | if has_const_init { HAS_CONSTANT_BIT } else { 0 }
+                    } else if private {
+                        514 | if has_const_init { HAS_CONSTANT_BIT } else { 0 }
+                    } else if internal {
+                        512 | if has_const_init { HAS_CONSTANT_BIT } else { 0 }
+                    } else if has_const_init {
+                        518 | HAS_CONSTANT_BIT
+                    } else {
+                        0
+                    },
+                    name: property.name.clone(),
+                    class_name: code::metadata_class(&property.ty)?,
+                    nullable: code::is_marked_nullable(&property.ty),
+                    alias: code::type_alias_ref(&[], &[], &property.ty)?,
+                    extension: property.ty.is_extension_function(),
+                    backing_field_annotations: if jvm_field {
+                        vec![kt_metadata::MetaAnnotation {
+                            class: "kotlin/jvm/JvmField".to_owned(),
+                            arguments: Vec::new(),
+                        }]
+                    } else {
+                        Vec::new()
+                    },
+                    jvm_flags: if jvm_field && interface_outer { 1 } else { 0 },
+                    getter_name: if private || jvm_field {
+                        String::new()
+                    } else {
+                        getter
+                    },
+                    getter_descriptor: if private || jvm_field {
+                        String::new()
+                    } else {
+                        format!("(){descriptor}")
+                    },
+                    setter_name: String::new(),
+                    setter_descriptor: String::new(),
+                });
+            }
+        } else {
+            for function in &checked.functions {
+                let line = function
+                    .symbol
+                    .declaration
+                    .map_or(checked.line, |declaration| declaration.line);
+                let (method, produced, signature) =
+                    lower_function(function, facades, Some(&name), &Fields::default())?;
+                overloads.extend(crate::facade::overload_methods(
+                    function,
+                    facades,
+                    Some(&name),
+                    &name,
+                    &method,
+                )?);
+                let mut group = vec![method];
+                lambdas.extend(produced);
+                group.extend(crate::facade::default_method(
+                    function,
+                    facades,
+                    Some(&name),
+                )?);
+                member_methods.push((line, group));
+                signatures.push(signature);
+            }
+        }
     }
     member_methods.sort_by_key(|(line, _)| *line);
     methods.extend(member_methods.into_iter().flat_map(|(_, group)| group));
