@@ -858,16 +858,16 @@ impl<'a> Code<'a> {
             self.line_after_expansion = true;
             return;
         }
-        // A call after an inline expansion marks its line again (kotlinc's last line is unknown
+        // A call after an inline expansion (its end `nop` or an `@InlineOnly` trailing `nop`) marks its line again (kotlinc's last line is unknown
         // after an expansion), so that a `nop` before it keeps its own line.
         // Kotlin: compiler/ir/backend.jvm/codegen/src/org/jetbrains/kotlin/backend/jvm/codegen/LineNumberMapper.kt:markLineNumberAfterInlineIfNeeded
         if matches!(insn, Insn::Method(..))
-            && let Some(nop) = self.expansion_end_nop
-            && self
+            && let last_real = self
                 .insns
                 .iter()
                 .rposition(|insn| !matches!(insn, Insn::Label(_)))
-                == Some(nop)
+            && (last_real.is_some() && last_real == self.expansion_end_nop
+                || last_real.is_some() && last_real == self.trailing_inline_only_nop)
             && let Some(&(_, line)) = self.lines.last()
         {
             let label = self.here();
