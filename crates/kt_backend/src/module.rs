@@ -158,8 +158,9 @@ pub struct Module<'a> {
     /// The declared variance of each library class that is named, read once.
     library_variance: RefCell<HashMap<String, ClassVariance>>,
     /// The members that other classes use of each owner's private members, in the order requested.
-    /// Each with the smallest source line it was requested at.
-    members: RefCell<Vec<(String, crate::access::Synthetic, u32)>>,
+    /// Each with the smallest source line it was requested at, and whether only a static initializer
+    /// requested it.
+    members: RefCell<Vec<(String, crate::access::Synthetic, u32, bool)>>,
     /// The line where the declaration of each class of the module starts, by internal name.
     class_lines: HashMap<String, u32>,
     /// The facade and the method name of each local function that is lowered, by the checker's key.
@@ -1311,36 +1312,52 @@ impl<'a> Module<'a> {
 
     /// Records that a class uses a private member of `owner`, which the owner holds as `member`.
     pub fn request_member(&self, owner: &str, member: crate::access::Synthetic) {
-        self.request_member_at(owner, member, u32::MAX);
+        let late = matches!(member, crate::access::Synthetic::CompanionMarker);
+        self.request_member_at(owner, member, u32::MAX, late);
     }
 
-    /// Records a use at source line `line` (`u32::MAX` when unknown).
-    pub fn request_member_at(&self, owner: &str, member: crate::access::Synthetic, line: u32) {
+    /// Records a use at source line `line` (`u32::MAX` when unknown); `late` for a use in a class's
+    /// static initializer (`<clinit>`).
+    pub fn request_member_at(
+        &self,
+        owner: &str,
+        member: crate::access::Synthetic,
+        line: u32,
+        late: bool,
+    ) {
         let mut members = self.members.borrow_mut();
         match members
             .iter_mut()
-            .find(|(name, existing, _)| name == owner && *existing == member)
+            .find(|(name, existing, _, _)| name == owner && *existing == member)
         {
-            Some((_, _, first)) => *first = (*first).min(line),
-            None => members.push((owner.to_owned(), member, line)),
+            Some((_, _, first, only_late)) => {
+                *first = (*first).min(line);
+                *only_late &= late;
+            }
+            None => members.push((owner.to_owned(), member, line, late)),
         }
     }
 
     /// The members that other classes use of `owner`'s private members, in the order requested. A
     /// file facade's are in the order of their first use in the source: kotlinc lowers a file in
     /// source order, while rmt compiles its classes first (derived from kotlinc output, `CookieKt`).
+    /// The requests of static initializers come last: kotlinc visits a class's `<clinit>` (which
+    /// makes the companion) after its other methods (a `by lazy` lambda's `standardTypes_delegate$lambda$0`):
+    /// `access$loadStandard`, then `<init>(DefaultConstructorMarker)` (derived from kotlinc output,
+    /// `MimeTypes$Companion`; in `ZipkinTraces$Companion` both come from `<clinit>`, in order).
     pub fn members_of(&self, owner: &str) -> Vec<crate::access::Synthetic> {
-        let mut members: Vec<(crate::access::Synthetic, u32)> = self
+        let mut members: Vec<(crate::access::Synthetic, u32, bool)> = self
             .members
             .borrow()
             .iter()
-            .filter(|(name, _, _)| name == owner)
-            .map(|(_, member, line)| (member.clone(), *line))
+            .filter(|(name, _, _, _)| name == owner)
+            .map(|(_, member, line, late)| (member.clone(), *line, *late))
             .collect();
         if self.facades.iter().any(|facade| facade == owner) {
-            members.sort_by_key(|(_, line)| *line);
+            members.sort_by_key(|(_, line, _)| *line);
         }
-        members.into_iter().map(|(member, _)| member).collect()
+        members.sort_by_key(|(_, _, late)| *late);
+        members.into_iter().map(|(member, _, _)| member).collect()
     }
 
     /// The outer class and the field that holds the instance, when the class is a companion object.

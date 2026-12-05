@@ -257,6 +257,9 @@ pub struct Code<'a> {
     /// keeps it at its first instruction (`new`) instead of moving it to an in-place receiver's `ldc`
     /// (derived from kotlinc output: `line 5: 0` at `new` in `<clinit>`, `line 2: 4` at `ldc` for a local).
     pub field_store_line: bool,
+    /// Whether the code is a class's static initializer (`<clinit>`), whose requests of other
+    /// classes' private members come after those of the class's other methods.
+    pub static_initializer: bool,
     /// Whether an inline lambda of a `Unit` body ended with its `nop` on the call's line, whose own end
     /// `nop` the expansion writes on the next library line.
     pub unit_nop_pending: bool,
@@ -4525,6 +4528,7 @@ fn package_property<'a>(
                 descriptor: descriptor.clone(),
             },
             code.last_line().unwrap_or(u32::MAX),
+            code.static_initializer,
         );
         code.insn(Insn::Method(
             op::INVOKESTATIC,
@@ -5034,6 +5038,7 @@ fn get_property<'a>(
                 descriptor: descriptor.clone(),
             },
             code.last_line().unwrap_or(u32::MAX),
+            code.static_initializer,
         );
         code.insn(Insn::Method(
             op::INVOKESTATIC,
@@ -5089,6 +5094,7 @@ fn get_property<'a>(
                 descriptor: descriptor.clone(),
             },
             code.last_line().unwrap_or(u32::MAX),
+            code.static_initializer,
         );
         code.insn(Insn::Method(
             op::INVOKESTATIC,
@@ -6659,6 +6665,7 @@ fn new_instance<'a>(
                     .collect(),
             },
             code.last_line().unwrap_or(u32::MAX),
+            code.static_initializer,
         );
     }
     // A constructor whose argument is an inline call's value takes its arguments first, into
@@ -6937,6 +6944,7 @@ fn call_member<'a>(
                     names,
                 },
                 code.last_line().unwrap_or(u32::MAX),
+                code.static_initializer,
             );
             name = crate::access::call_accessor(&name);
             descriptor = format!("(L{};{}", declaring.internal_name(), &descriptor[1..]);
@@ -7089,6 +7097,7 @@ fn call_member_extension<'a>(
                 names,
             },
             code.last_line().unwrap_or(u32::MAX),
+            code.static_initializer,
         );
         name = crate::access::call_accessor(&name);
         descriptor = format!("(L{declaring_name};{}", &descriptor[1..]);
@@ -7306,6 +7315,7 @@ fn call_static_extension<'a>(
                     names,
                 },
                 code.last_line().unwrap_or(u32::MAX),
+                code.static_initializer,
             );
             target_name = crate::access::call_accessor(&target_name);
         }
@@ -7553,6 +7563,7 @@ fn call_source_function<'a>(
                     names,
                 },
                 code.last_line().unwrap_or(u32::MAX),
+                code.static_initializer,
             );
             target_name = crate::access::call_accessor(&target_name);
         }

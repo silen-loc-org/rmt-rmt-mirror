@@ -1408,13 +1408,15 @@ fn reference_class<'a>(
                 names.push("$receiver".to_owned());
             }
             names.extend(function.params.iter().map(|p| p.name.clone()));
-            facades.request_member(
+            facades.request_member_at(
                 class.owner,
                 crate::access::Synthetic::Call {
                     name: jvm_name.clone(),
                     descriptor: descriptor.to_owned(),
                     names,
                 },
+                u32::MAX,
+                false,
             );
             let accessor_descriptor = format!("(L{};{}", class.owner, &descriptor[1..]);
             invoke.insn(Insn::Method(

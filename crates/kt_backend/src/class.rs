@@ -2016,12 +2016,14 @@ fn companion_delegated_getter(
 ) -> MethodNode {
     // The outer class's accessor of its delegate field is requested here, when the getter is lowered, so it
     // follows the members the companion asked for before (kotlinc's `SyntheticAccessorLowering`).
-    facades.request_member(
+    facades.request_member_at(
         outer,
         crate::access::Synthetic::CompanionField {
             field: format!("{}$delegate", property.name),
             descriptor: LAZY.to_owned(),
         },
+        line,
+        false,
     );
     let mut code = Code::default();
     let start = code.new_label();
@@ -3584,6 +3586,7 @@ fn companion_statics<'a>(
     let mut code = Code::default();
     code.owner = name.clone();
     code.naming_owner = Some(companion_name.clone());
+    code.static_initializer = true;
     let start = code.new_label();
     code.mark(start);
     facades.request_member(&companion_name, crate::access::Synthetic::CompanionMarker);
