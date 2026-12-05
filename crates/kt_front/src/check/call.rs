@@ -752,6 +752,13 @@ impl<'s, 'a> Checker<'s, 'a> {
                     && (scope.relative == id.relative
                         || scope.relative.starts_with(&format!("{}$", id.relative))))
         });
+        // A constructor called through a typealias with the same arguments (`ArrayList<String>()`, where
+        // `typealias ArrayList<E> = java.util.ArrayList<E>`) has the alias's type abbreviated, as kotlinc
+        // keeps it for the inferred type of the call.
+        let constructed = match &alias_sam {
+            Some((params, expanded)) => abbreviated_constructed(&class_type, params, expanded),
+            None => class_type.clone(),
+        };
         Ok(class
             .constructors
             .iter()
@@ -764,7 +771,7 @@ impl<'s, 'a> Checker<'s, 'a> {
                 substitution: HashMap::new(),
                 dispatch: None,
                 extension: None,
-                constructor_class: Some(class_type.clone()),
+                constructor_class: Some(constructed.clone()),
                 sam: None,
                 invoke: false,
             })
@@ -2574,4 +2581,25 @@ fn value_ast<'a>(value: &PreValue<'a>) -> &'a ast::Expr {
         PreValue::Integer(value) | PreValue::Generic(value, _) | PreValue::Deferred(value) => value,
         PreValue::Lambda(..) | PreValue::Checked(_) => unreachable!("not a re-checked argument"),
     }
+}
+
+/// The class type of a constructor called through a typealias, abbreviated with the alias, when the
+/// alias's expansion passes its own parameters in order (`typealias ArrayList<E> = java.util.ArrayList<E>`).
+fn abbreviated_constructed(class_type: &Type, params: &[TypeParamId], expanded: &Type) -> Type {
+    let identity = expanded.args().len() == params.len()
+        && expanded.args().iter().zip(params).all(|(arg, param)| {
+            matches!(arg, TypeArg::Type(Variance::Invariant, ty) if *ty == Type::param(*param))
+        });
+    let (Some(abbrev), true) = (expanded.abbreviated(), identity) else {
+        return class_type.clone();
+    };
+    let mut constructed = class_type.clone();
+    if let Type::Class { meta, .. } = &mut constructed {
+        meta.set_abbreviated(Some(crate::types::TypeAbbrev {
+            id: abbrev.id.clone(),
+            args: class_type.args().to_vec(),
+            nullable: false,
+        }));
+    }
+    constructed
 }
