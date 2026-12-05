@@ -661,6 +661,29 @@ impl<'a> Code<'a> {
         )
     }
 
+    /// Drops the `nop` that ends the last `@InlineOnly` expansion (its optional end `nop`, or the `nop`
+    /// of its value) when nothing but labels follows it; its line entry stays, for the next instruction.
+    pub fn drop_expansion_end_nop(&mut self) {
+        for nop in [self.expansion_end_nop, self.trailing_inline_only_nop]
+            .into_iter()
+            .flatten()
+        {
+            if matches!(self.insns.get(nop), Some(Insn::Op(op::NOP | OPTIONAL_NOP)))
+                && self.insns[nop + 1..]
+                    .iter()
+                    .all(|insn| matches!(insn, Insn::Label(_)))
+            {
+                let label = self.new_label();
+                self.insns[nop] = Insn::Label(label);
+                self.expansion_end_nop = None;
+                self.trailing_inline_only_nop = None;
+                // The line stays on the next instruction (the cast), not after it.
+                self.line_after_expansion = false;
+                return;
+            }
+        }
+    }
+
     /// Whether the code ends with the null branch of an elvis over a local (`aload; dup; ifnonnull L;
     /// pop`).
     pub fn at_local_elvis_null_branch(&self) -> bool {

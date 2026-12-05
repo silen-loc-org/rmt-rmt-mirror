@@ -3938,6 +3938,37 @@ fn lambda_inline_call_value_end(lambda: &Lambda<'_>) -> Option<u32> {
     }
 }
 
+/// The last line of a lambda's value that is a call of an inline function with a lambda argument
+/// (`x.split(",").filter { }`, `run { }`).
+fn lambda_inline_value_end_with_lambdas(lambda: &Lambda<'_>) -> Option<u32> {
+    if lambda.from_reference {
+        return None;
+    }
+    let last = match &*lambda.body {
+        Expr::Block { statements, .. } => match statements.last() {
+            Some(Statement::Expr(expr)) => expr,
+            _ => return None,
+        },
+        other => other,
+    };
+    match last {
+        Expr::Call {
+            function,
+            args,
+            line,
+            end_line,
+            ..
+        } if function.flags.inline
+            && args
+                .iter()
+                .any(|argument| matches!(argument, Argument::Value(Expr::Lambda(_)))) =>
+        {
+            Some(if *end_line != 0 { *end_line } else { *line })
+        }
+        _ => None,
+    }
+}
+
 /// The last line of a lambda's value that is a call of a function that is not inline (or a
 /// constructor call) spanning lines (`let { xs.joinToString(\n ..) }`).
 fn lambda_call_value_end(lambda: &Lambda<'_>) -> Option<u32> {
@@ -4691,13 +4722,19 @@ fn inline_lambda_body<'a>(
         // The library's cast of the `invoke` result (`checkcast Iterable` of `flatMap`'s transform) is
         // in the lambda's scope, before the library marks its line again (derived from kotlinc output:
         // the lambda's locals of `flatMap { it.split(..) }` end after the cast).
+        let mut cast_in_scope = false;
         if consumed == 0
             && !inline_only
             && result.starts_with(['L', '['])
             && let Some(cast @ Insn::Type(op::CHECKCAST, _)) = following.first()
         {
+            // An `@InlineOnly` expansion's optional end `nop` right before the cast is dropped: its
+            // line goes to the cast, as kotlinc's locals of the expansion end before that line
+            // (derived from kotlinc output: `.run { .. map { } }` as a `flatMap` lambda's value).
+            code.drop_expansion_end_nop();
             code.insn(cast.clone());
             consumed = 1;
+            cast_in_scope = true;
         }
         // When an `@InlineOnly` lambda's value ends with a multi-line braced `if`/`when`/`try`,
         // kotlinc emits a `nop` on that expression's closing `}` line inside the lambda's scope.
@@ -4742,6 +4779,15 @@ fn inline_lambda_body<'a>(
         {
             // A value that is a call spanning lines returns on its last line, in a function's body too
             // (`fold { r, n -> r.f(\n n,\n g\n) }`), on a `nop`.
+            raw_line(code, end_line);
+            code.optional_nop();
+        } else if cast_in_scope
+            && let Some(end_line) = lambda_inline_value_end_with_lambdas(lambda)
+            && (code.line_reset_at == Some(code.line_count()) || code.last_line() != Some(end_line))
+        {
+            // A value that is an inline call with lambdas (`flatMap { x.split(..).filter { } }`)
+            // returns on its last line after the library's cast of the result, on a `nop`: the
+            // expansion's own `nop` is before the cast (derived from kotlinc output).
             raw_line(code, end_line);
             code.optional_nop();
         } else if let Some(end_line) = lambda_inline_call_value_end(lambda) {
