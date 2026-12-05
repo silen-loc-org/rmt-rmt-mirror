@@ -344,6 +344,8 @@ pub struct Code<'a> {
     next_slot: u16,
     /// The slots that a spill of an inlined lambda keeps occupied (see `reserve_spilled`).
     pub(crate) reserved: Vec<u16>,
+    /// The slots of locals that a freed temporary lies below (see `hole_local`).
+    pub(crate) holes: Vec<u16>,
     /// Variables whose scope has ended, in the order their scopes ended (the table's order).
     closed: Vec<LocalVariableNode>,
     /// Variables whose scope is open, in declaration order.
@@ -890,7 +892,7 @@ impl<'a> Code<'a> {
     /// A parameter that no body refers to by its id (a constructor parameter): its slot is the next
     /// free one, and it is listed in the table.
     pub fn anonymous_parameter(&mut self, name: &str, descriptor: &str, start: usize) -> u16 {
-        let slot = self.next_slot;
+        let slot = self.skip_holes();
         self.parameters.push(LocalVariableNode {
             name: name.to_owned(),
             descriptor: descriptor.to_owned(),
@@ -911,14 +913,14 @@ impl<'a> Code<'a> {
     /// Allocates a parameter slot without adding a `LocalVariableTable` entry (for unused `_`
     /// lambda parameters).
     pub fn unnamed_parameter(&mut self, id: LocalId, descriptor: &str) {
-        let slot = self.next_slot;
+        let slot = self.skip_holes();
         self.slots.insert(id, (slot, descriptor.to_owned()));
         self.next_slot += width(descriptor);
     }
 
     /// Declares a local whose value is in its slot, from `start` (after its store). Returns the slot.
     pub fn declare(&mut self, id: LocalId, descriptor: &str, start: usize, parameter: bool) -> u16 {
-        let slot = self.next_slot;
+        let slot = self.skip_holes();
         self.slots.insert(id, (slot, descriptor.to_owned()));
         let node = LocalVariableNode {
             name: match self.names.get(&id).map(String::as_str) {
@@ -963,7 +965,11 @@ impl<'a> Code<'a> {
 
     /// The slot that the next local or temporary gets.
     pub fn next_slot(&self) -> u16 {
-        self.next_slot
+        let mut slot = self.next_slot;
+        while self.reserved.contains(&slot) || self.holes.contains(&slot) {
+            slot += 1;
+        }
+        slot
     }
 
     /// Opens a scope: its locals end where it is closed, and its slots are freed then.
@@ -982,10 +988,27 @@ impl<'a> Code<'a> {
         self.reserved.extend(slot..slot + width);
     }
 
+    /// Advances the first free slot past the reserved ones, and returns it.
+    pub fn skip_holes(&mut self) -> u16 {
+        while self.reserved.contains(&self.next_slot) || self.holes.contains(&self.next_slot) {
+            self.next_slot += 1;
+        }
+        self.next_slot
+    }
+
+    /// Keeps the slot of a local occupied after the slots of its value's temporaries are freed: the
+    /// temporaries below it (the `vararg` array of a `split("/", limit = 2)` local initializer) are
+    /// freed, and the local's slot is skipped by the locals that follow until its scope ends.
+    /// Derived from kotlinc output (`InspectionKt`: `parts` is slot 12, the array slot 11 is reused).
+    pub fn hole_local(&mut self, slot: u16) {
+        self.holes.push(slot);
+    }
+
     /// Closes a scope at `label`: its variables end there, and its slots are free again.
     pub fn close_scope(&mut self, scope: Scope, label: usize) {
         for mut node in self.open.split_off(scope.open) {
             node.end = label;
+            self.holes.retain(|slot| *slot != node.index as u16);
             self.closed.push(node);
         }
         self.next_slot = scope.slot;
@@ -1002,6 +1025,7 @@ impl<'a> Code<'a> {
         ordered.append(&mut params);
         for mut node in ordered {
             node.end = label;
+            self.holes.retain(|slot| *slot != node.index as u16);
             self.closed.push(node);
         }
         self.next_slot = scope.slot;
@@ -1014,7 +1038,7 @@ impl<'a> Code<'a> {
     }
 
     pub fn save_slots(&self) -> u16 {
-        self.next_slot
+        self.next_slot()
     }
 
     pub fn free_temporaries(&mut self, saved: u16) {
@@ -1139,7 +1163,7 @@ impl<'a> Code<'a> {
         descriptor: &str,
         start: usize,
     ) -> u16 {
-        let slot = self.next_slot;
+        let slot = self.skip_holes();
         self.slots.insert(id, (slot, descriptor.to_owned()));
         self.parameters.push(LocalVariableNode {
             name,
@@ -1168,7 +1192,7 @@ impl<'a> Code<'a> {
 
     /// Reserves `count` slots after the slots in use, and returns the first of them.
     pub fn reserve(&mut self, count: u32) -> u32 {
-        let base = u32::from(self.next_slot);
+        let base = u32::from(self.skip_holes());
         self.next_slot += count as u16;
         base
     }
@@ -1204,10 +1228,7 @@ impl<'a> Code<'a> {
 
     /// Allocates a temporary of the given descriptor; it is freed by the enclosing scope.
     pub fn temporary(&mut self, descriptor: &str) -> u16 {
-        while self.reserved.contains(&self.next_slot) {
-            self.next_slot += 1;
-        }
-        let slot = self.next_slot;
+        let slot = self.skip_holes();
         self.next_slot += width(descriptor);
         slot
     }
@@ -9649,7 +9670,16 @@ fn statement_after<'a>(
             code.reference_reflect = reflect_value;
             // A `try` takes its temporary after the local's slot, as kotlinc allocates it. So does an
             // inline call, whose body's locals come after the local.
+            // A `$default` call with a `vararg` (`split("/", limit = 2)`) keeps its array's slot below its
+            // local: the array comes first, the local after it, and the array's slot is freed after the
+            // store (`hole_local`). Derived from kotlinc output (`InspectionKt`).
+            let array_call = matches!(value, Expr::Call { function, args, .. }
+                if !function.flags.inline
+                    && args.iter().any(|argument| matches!(argument, Argument::Vararg(..)))
+                    && args.iter().any(|argument| matches!(argument, Argument::Default)));
+            let array_start = code.save_slots();
             let reserved = match value {
+                _ if array_call => None,
                 Expr::Try { ty, .. } => Some(code.temporary(&descriptor(ty)?)),
                 Expr::Call { function, ty, .. } if function.flags.inline => {
                     Some(code.temporary(&descriptor(ty)?))
@@ -9701,7 +9731,11 @@ fn statement_after<'a>(
                     // marks with its line again after the expansion's return (`library::expand`).
                     code.stored_expansion =
                         matches!(value, Expr::Call { function, .. } if function.flags.inline);
-                    let pushed = expression(code, facades, value);
+                    let pushed = if array_call {
+                        expression_value(code, facades, value)
+                    } else {
+                        expression(code, facades, value)
+                    };
                     code.stored_expansion = false;
                     pushed?
                 }
@@ -9780,10 +9814,14 @@ fn statement_after<'a>(
                     code.declare_at(*id, &descriptor, slot, start);
                 }
                 None => {
-                    let slot = code.next_slot();
+                    let slot = code.skip_holes();
                     code.store(&descriptor, slot);
                     let start = code.here();
                     code.declare(*id, &descriptor, start, false);
+                    if array_call {
+                        code.hole_local(slot);
+                        code.free_temporaries(array_start);
+                    }
                 }
             }
             Ok(())
