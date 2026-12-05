@@ -605,6 +605,39 @@ impl<'a> Code<'a> {
     }
 
     /// Whether the last line entry is at the end of the code: no instruction follows its label.
+    /// Whether a jump other than the last `ifnonnull` (an elvis's own) targets a label that is not
+    /// placed yet: the code is inside a branch of an `if` or a `when`.
+    pub fn inside_open_branch(&self) -> bool {
+        let placed: HashSet<usize> = self
+            .insns
+            .iter()
+            .filter_map(|insn| match insn {
+                Insn::Label(label) => Some(*label),
+                _ => None,
+            })
+            .collect();
+        let own = self
+            .insns
+            .iter()
+            .rposition(|insn| matches!(insn, Insn::Jump(op::IFNONNULL, _)));
+        self.insns.iter().enumerate().any(|(index, insn)| {
+            Some(index) != own
+                && match insn {
+                    Insn::Jump(_, target) => !placed.contains(target),
+                    Insn::TableSwitch {
+                        default, labels, ..
+                    }
+                    | Insn::LookupSwitch {
+                        default, labels, ..
+                    } => {
+                        !placed.contains(default)
+                            || labels.iter().any(|label| !placed.contains(label))
+                    }
+                    _ => false,
+                }
+        })
+    }
+
     pub fn line_is_at_end(&self) -> bool {
         let Some(&(label, _)) = self.lines.last() else {
             return false;
@@ -3762,6 +3795,24 @@ fn expression_inner<'a>(
                             "(Ljava/lang/Object;Ljava/lang/String;)V".to_owned(),
                             false,
                         ));
+                    }
+                    // An erased generic call's value (`lens(v, t)` of `<R : OUT>`) is cast to the
+                    // function's result, as the call's value is coerced (derived from kotlinc output).
+                    let wanted_result = code
+                        .function_descriptor
+                        .rfind(')')
+                        .map(|close| code.function_descriptor[close + 1..].to_owned());
+                    if descriptor == OBJECT_DESCRIPTOR
+                        && !code.is_lambda
+                        && code.frames.is_empty()
+                        && matches!(value.as_ref(), Expr::Call { function, .. }
+                            if matches!(function.return_type, Type::Param { .. }))
+                        && let Some(wanted) = wanted_result
+                        && wanted.starts_with('L')
+                        && wanted != descriptor
+                    {
+                        code.insn(Insn::Type(op::CHECKCAST, wanted[1..wanted.len() - 1].to_owned()));
+                        descriptor = wanted;
                     }
                     // The `return` marks its line at the return instruction, which a value on
                     // other lines (`a\n.b()`) has left.

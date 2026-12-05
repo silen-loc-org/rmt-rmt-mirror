@@ -2139,7 +2139,10 @@ fn expand_call<'a>(
         // message over a call has none).
         && (code.at_local_elvis_null_branch()
             || code.at_elvis_null_branch()
-                && matches!(const_receiver, Some(Expr::Template { .. })))
+                && matches!(const_receiver, Some(Expr::Template { .. } | Expr::Const { .. })))
+        // Inside a branch of an `if` or a `when`, the entry is not left behind (derived from
+        // kotlinc output: `if (b) { val x = s ?: error("c") }` has none).
+        && !code.inside_open_branch()
         && let Some(argument) = const_receiver
         && (argument.line() == call_line || argument.line() == 0)
     {

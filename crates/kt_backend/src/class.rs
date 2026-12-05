@@ -907,6 +907,7 @@ pub fn class<'a>(
             }
         }
     }
+    let mut zero_arg_at: Option<usize> = None;
     // When every primary constructor parameter has a default value, kotlinc emits a zero-arg
     // constructor after the class's member functions and data-class members (before lambda helpers).
     if !private_constructor
@@ -914,6 +915,7 @@ pub fn class<'a>(
         && checked.constructor_defaults.len() == parameters.len()
         && checked.constructor_defaults.iter().all(Option::is_some)
     {
+        zero_arg_at = Some(methods.len());
         methods.push(zero_arg_default_constructor(&name, &parameters)?);
     }
     methods.extend(lambdas);
@@ -1098,7 +1100,7 @@ pub fn class<'a>(
                                 .zip(params)
                                 .map(|((n, _, c), (_, d, _))| (n.clone(), d.clone(), *c))
                                 .collect::<Vec<_>>(),
-                            checked.line,
+                            checked.start_line,
                         );
                         // The call is to the interface's method, with its own erasure, and its
                         // value is cast to the substituted result (`R : OUT` as `Msg`).
@@ -1127,7 +1129,7 @@ pub fn class<'a>(
                             parameters.iter().map(|(n, _, _)| n.clone()).collect();
                         let mut synthetic = override_bridge(
                             &name,
-                            checked.line,
+                            checked.start_line,
                             &method,
                             &descriptor,
                             own,
@@ -1144,7 +1146,7 @@ pub fn class<'a>(
                         &method,
                         &descriptor,
                         &parameters,
-                        checked.line,
+                        checked.start_line,
                     ),
                 };
                 bridge.exceptions = exceptions;
@@ -1203,9 +1205,19 @@ pub fn class<'a>(
     }
     // The bridges come after the forwarders of the interfaces' default methods, the bridges of
     // the class's own members first (kotlinc's `BridgeLowering` runs after the forwarders are made).
-    if !forwarder_bridges.is_empty() {
-        let own: Vec<MethodNode> = methods.drain(bridges_start..bridges_end).collect();
-        let _ = forwarders_start;
+    // The zero-argument constructor comes after the forwarders too (derived from kotlinc output:
+    // `RequestContexts()` after `restrictFrom`).
+    let forwarders = methods.len() > forwarders_start;
+    if !forwarder_bridges.is_empty() || forwarders {
+        let own: Vec<MethodNode> = if forwarder_bridges.is_empty() {
+            Vec::new()
+        } else {
+            methods.drain(bridges_start..bridges_end).collect()
+        };
+        if forwarders && let Some(at) = zero_arg_at {
+            let constructor = methods.remove(at);
+            methods.push(constructor);
+        }
         methods.extend(own);
         methods.extend(forwarder_bridges);
     }
