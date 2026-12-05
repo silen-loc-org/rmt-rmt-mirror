@@ -6630,7 +6630,8 @@ fn new_instance<'a>(
         ));
         return Ok(underlying);
     }
-    let owner = class.internal_name();
+    // `Any()` makes a `java/lang/Object`.
+    let owner = jvm_name(&class.internal_name());
     let descriptor = function_descriptor(constructor)?;
     let parameters = &descriptor[..descriptor
         .rfind(')')
@@ -11085,6 +11086,14 @@ fn to_string_receiver<'b, 'a>(expr: &'b Expr<'a>) -> Option<&'b Expr<'a>> {
         return None;
     };
     if function.name != "toString" || !args.is_empty() || !function.params.is_empty() {
+        return None;
+    }
+    // A `toString()` declared by a Java class is not `Any.toString` nor an override with overridden
+    // symbols in the IR, so it stays a call (`formatter.toString() + s`).
+    // Kotlin: compiler/ir/backend.common/src/org/jetbrains/kotlin/backend/common/lower/FlattenStringConcatenationLowering.kt:isToString
+    if matches!(function.origin, kt_front::symbols::Origin::Java)
+        && matches!(&function.owner, Owner::Class(class) if class.internal_name() != "java/lang/Object")
+    {
         return None;
     }
     match (dispatch.as_deref(), extension.as_deref(), &function.owner) {
