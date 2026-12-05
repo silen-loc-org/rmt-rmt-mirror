@@ -2985,7 +2985,7 @@ fn expression_inner<'a>(
             if start != 0 {
                 code.line(start);
             }
-            call_member_extension(code, facades, dispatch, extension, function, args)
+            call_member_extension(code, facades, dispatch, extension, function, args, expr.line())
         }
         Expr::Call { safe: true, .. } => safe_call_with(code, facades, expr, None),
         Expr::Block { statements, .. } => {
@@ -7042,6 +7042,7 @@ fn call_member_extension<'a>(
     extension: &Expr<'a>,
     function: &FunctionSymbol<'a>,
     args: &[Argument<'a>],
+    call_line: u32,
 ) -> Result<String, String> {
     let Owner::Class(declaring) = &function.owner else {
         return Err(format!(
@@ -7062,7 +7063,7 @@ fn call_member_extension<'a>(
     if pushed != descriptor(receiver_type)? {
         checkcast_parameter(code, extension, &pushed, receiver_type)?;
     }
-    let mask = arguments(code, facades, function, args)?;
+    let mask = arguments_with_lines(code, facades, function, args, call_line, true, true)?;
     no_defaults(mask, &function.name)?;
     let mut descriptor = function_descriptor(function)?;
     let private = function.visibility == kt_front::symbols::Visibility::Private;
