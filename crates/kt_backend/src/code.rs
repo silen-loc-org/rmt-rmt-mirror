@@ -2917,11 +2917,50 @@ fn expression_inner<'a>(
                 && descriptor == OBJECT_DESCRIPTOR
                 && let Some(id) = erased_class(&left.ty())
             {
-                let target = jvm_name(&id.internal_name());
+                // A nullable primitive of a generic result is cast to its wrapper (`Map<String, Int>.get` is
+                // `Integer`, not `kotlin/Int`).
+                let target = match id.internal_name().as_str() {
+                    "kotlin/Int" => "java/lang/Integer".to_owned(),
+                    "kotlin/Long" => "java/lang/Long".to_owned(),
+                    "kotlin/Double" => "java/lang/Double".to_owned(),
+                    "kotlin/Float" => "java/lang/Float".to_owned(),
+                    "kotlin/Short" => "java/lang/Short".to_owned(),
+                    "kotlin/Byte" => "java/lang/Byte".to_owned(),
+                    "kotlin/Char" => "java/lang/Character".to_owned(),
+                    "kotlin/Boolean" => "java/lang/Boolean".to_owned(),
+                    other => jvm_name(other),
+                };
                 if target != "java/lang/Object" {
                     code.insn(Insn::Type(op::CHECKCAST, target.clone()));
                     descriptor = format!("L{target};");
                 }
+            }
+            // A primitive elvis over an erased `Object` (`m[k] ?: 0` on a `Map<String, Int>`): the left value
+            // is cast to the wrapper of the elvis's primitive type, as its type is (derived from kotlinc output).
+            // The nullable `Int?` of a generic result is `kotlin/Int` in the descriptor of the call.
+            let kotlin_class = |wanted: &str| {
+                let name = match wanted {
+                    "I" => "Int",
+                    "J" => "Long",
+                    "D" => "Double",
+                    "F" => "Float",
+                    "B" => "Byte",
+                    "S" => "Short",
+                    "Z" => "Boolean",
+                    "C" => "Char",
+                    _ => "",
+                };
+                format!("Lkotlin/{name};")
+            };
+            if let Ok(wanted) = self::descriptor(&expr.ty())
+                && (descriptor == OBJECT_DESCRIPTOR || descriptor == kotlin_class(&wanted))
+                && !wanted.starts_with('L')
+                && wanted != "V"
+                && self::descriptor(&right.ty()).is_ok_and(|right| right == wanted)
+            {
+                let wrapper = crate::lambda::boxed(&wanted);
+                code.insn(Insn::Type(op::CHECKCAST, wrapper[1..wrapper.len() - 1].to_owned()));
+                descriptor = wrapper;
             }
             // A primitive elvis over a wrapper (`(length ?: 0L).toInt()` with `length: Long?`): the
             // left value is unboxed where it is not null, and the right primitive is computed where it
