@@ -2100,7 +2100,8 @@ pub fn lower_function<'a>(
             if marks {
                 code.line(expression.line());
             }
-            let pushed = code::expression(&mut code, facades, expression)?;
+            let pushed =
+                code::expression_returning(&mut code, facades, expression, return_descriptor)?;
             if !marks {
                 code.line(expression.line());
             }

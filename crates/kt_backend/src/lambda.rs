@@ -400,7 +400,8 @@ pub(crate) fn lower_body<'a>(
             };
             block_statements(code, facades, rest)?;
             code.line(value.line());
-            let pushed = expression(code, facades, value)?;
+            let pushed =
+                crate::code::expression_returning(code, facades, value, return_descriptor)?;
             // A value that is `Nothing` (a labeled return, a throw) has returned already.
             if pushed == "V" {
                 return Ok(());
@@ -424,7 +425,12 @@ pub(crate) fn lower_body<'a>(
         }
         expression_body => {
             code.line(expression_body.line());
-            let pushed = expression(code, facades, expression_body)?;
+            let pushed = crate::code::expression_returning(
+                code,
+                facades,
+                expression_body,
+                return_descriptor,
+            )?;
             checked_platform_return(code, expression_body, &pushed, return_descriptor);
             if return_descriptor == "V" {
                 discard(code, &pushed);

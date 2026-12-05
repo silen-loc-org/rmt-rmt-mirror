@@ -8519,6 +8519,35 @@ fn instance_check<'r, 'a>(
 
 /// `if (condition) then else otherwise` as a value: each branch leaves its value on the stack, and
 /// the `then` branch jumps to the end unless it does not complete (a `Nothing` branch).
+/// A value returned for a declared class that is a supertype of the `if`'s own class (`String` for a
+/// `CharSequence` return): the `if` takes the declared class as its result, so each branch is cast
+/// to it before the merge, as kotlinc casts them (derived from kotlinc output: `if (c) s else f(s)`
+/// returned as `CharSequence` has `checkcast CharSequence` at the end of both branches).
+pub fn expression_returning<'a>(
+    code: &mut Code<'a>,
+    facades: &Module<'a>,
+    expr: &Expr<'a>,
+    wanted: &str,
+) -> Result<String, String> {
+    if let Expr::If {
+        condition,
+        then,
+        otherwise: Some(otherwise),
+        ty,
+        ..
+    } = expr
+        && !is_unit(ty)
+        && wanted.starts_with('L')
+        && wanted != OBJECT_DESCRIPTOR
+        && let Ok(own) = descriptor(ty)
+        && own.starts_with('L')
+        && own != wanted
+    {
+        return if_value(code, facades, condition, then, otherwise, wanted);
+    }
+    expression(code, facades, expr)
+}
+
 fn if_value<'a>(
     code: &mut Code<'a>,
     facades: &Module<'a>,
