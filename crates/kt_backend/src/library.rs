@@ -503,6 +503,7 @@ pub fn inlined_class<'a>(
                                 call_line: None,
                                 fake_line: None,
                                 inline_only: false,
+                                extension: false,
                             },
                         )?;
                         below_count += 1;
@@ -3041,6 +3042,7 @@ fn expand_call<'a>(
                     box_in_scope: false,
                     call_line: Some(call_line),
                     invoke_line: last_virt,
+                    extension: function.receiver.is_some(),
                     fake_line: (library.inline_only && same_line_lambda)
                         .then(|| fake_line(facades, code.file, call_line)),
                     inline_only: library.inline_only,
@@ -4120,6 +4122,8 @@ struct LambdaHints<'h> {
     fake_line: Option<u32>,
     /// Whether the enclosing library function is `@InlineOnly`.
     inline_only: bool,
+    /// Whether the called library function is an extension (it has a receiver).
+    extension: bool,
 }
 
 /// Inlines a lambda literal whose parameter is on the stack: its parameter is stored in a slot, and
@@ -4164,6 +4168,7 @@ fn inline_lambda_body<'a>(
         call_line,
         fake_line,
         inline_only,
+        extension,
     } = hints;
     let (parameters, return_type) = lambda::function_types(&lambda.ty)?;
     // The one value of a lambda with a receiver is its receiver, which the body reads as `this`;
@@ -4343,6 +4348,22 @@ fn inline_lambda_body<'a>(
         } else {
             code.store(kind.descriptor(), *slot);
         }
+    }
+    // A zero-parameter `@InlineOnly` body with no receiver (`run { }`) starts with a `nop` on the call's
+    // line, before its own line (kotlinc writes `nop` at offset 0 then the body's line at offset 1).
+    // Derived from kotlinc output (`probe3`: `b1`, `b2`, and `Mem(run { })`; `also`/`let` have none).
+    if inline_only
+        && lambda_parameters.is_empty()
+        && !receiver
+        && !extension
+        && below.is_empty()
+        && spills.is_empty()
+        && alias.is_none()
+    {
+        if let Some(line) = call_line {
+            raw_line(code, line);
+        }
+        code.op(op::NOP);
     }
     let parameter_start = code.here();
     if spills.is_empty()
