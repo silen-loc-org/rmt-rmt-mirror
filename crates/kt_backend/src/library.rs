@@ -2130,6 +2130,10 @@ fn expand_call<'a>(
     let mut moved_template_line = None;
     if receiver.is_none()
         && !code.in_reference
+        // Inside an expansion of a source inline function the entry is at the expansion's start,
+        // which already has the call's line, so kotlinc's inliner has none (`loadMetaResource`
+        // expanded in `MimeTypes$Companion.loadStandard`; derived from kotlinc output).
+        && code.callee.is_empty()
         // An elvis over a local, or over a call with a template message (`s ?: error("..$n..")`; a constant
         // message over a call has none).
         && (code.at_local_elvis_null_branch()
@@ -2479,6 +2483,18 @@ fn expand_call<'a>(
             if index == 0 && receiver_is_inline_call && !library.inline_only {
                 code.line(call_line);
                 code.optional_nop();
+            }
+            // A source inline function's expansion as the receiver of an `@InlineOnly` body without
+            // lambdas left the call's line to this body (`code.defer_call_line`): it follows the
+            // receiver's store (`loadMetaResource<T>(..).reader()`; derived from kotlinc output).
+            if index == 0
+                && receiver_is_inline_call
+                && library.inline_only
+                && lambda_slots.is_empty()
+                && matches!(parameter, Passed::Value(Expr::Call { function, .. })
+                    if matches!(function.origin, kt_front::symbols::Origin::Source { .. }))
+            {
+                code.line(call_line);
             }
         }
         if let Passed::Vararg(elements) = parameter {

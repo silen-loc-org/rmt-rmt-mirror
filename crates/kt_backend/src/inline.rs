@@ -69,6 +69,10 @@ fn expand_with<'a>(
         .inline(callee)
         .ok_or_else(|| format!("{}: not an inline function", callee.name))?;
     facades.note_generated(callee);
+    // The receiver of an `@InlineOnly` library call writes no call line at its end: kotlinc writes
+    // it after the library body stores the receiver (`loadMetaResource<T>(..).reader()`: the line is
+    // at the `getstatic Charsets.UTF_8` after `astore_1`; derived from kotlinc output).
+    let defer_call_line = std::mem::take(&mut code.defer_call_line);
     // A receiver is evaluated first, into a temporary: a member's `this` reads it, and an extension's receiver
     // is read through its key, as kotlinc has them.
     // The expansion's slots, the receiver's and the arguments' included, are free again once it ends.
@@ -370,7 +374,7 @@ fn expand_with<'a>(
     code.params = frame.params;
     code.reified = outer_reified;
     code.reference_ordinal = outer_ordinal;
-    if !with_lambda {
+    if !with_lambda && !defer_call_line {
         code.line_again(call_line);
     }
     let end = code.here();
