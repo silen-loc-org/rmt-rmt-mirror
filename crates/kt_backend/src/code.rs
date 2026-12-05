@@ -6590,6 +6590,14 @@ fn call_member<'a>(
         }
         other => other,
     };
+    // An implicit `this` receiver has no line of its own: the call's line is written before its load
+    // (`rep(t, { }, { })` in an initializer, `line 9` at the `aload_0`; derived from kotlinc output).
+    let implicit_receiver = call_line != 0
+        && (receiver.line() == 0 || receiver.line() == call_line)
+        && matches!(receiver, Expr::This { .. });
+    if implicit_receiver {
+        code.line(call_line);
+    }
     let pushed = expression(code, facades, receiver)?;
     // If a generic call receiver erased to a supertype (`HttpMessage`) of the target receiver
     // class (`Request`), cast it before evaluating arguments and invoking the member.
@@ -6614,7 +6622,7 @@ fn call_member<'a>(
             code.insn(Insn::Type(op::CHECKCAST, declaring_name));
         }
     }
-    if call_line != 0 && call_line != receiver.line() {
+    if call_line != 0 && call_line != receiver.line() && !implicit_receiver {
         code.line(call_line);
     }
     let mask = arguments_with_lines(code, facades, function, args, call_line, true, true)?;
