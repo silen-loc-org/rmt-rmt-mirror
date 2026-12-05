@@ -367,6 +367,8 @@ pub struct Code<'a> {
     /// The first slot that is free: locals and temporaries are allocated from it, and a scope frees
     /// the slots of its locals when it ends.
     next_slot: u16,
+    /// The end of the parameters' slots, which are used whether or not the body reads them.
+    parameter_end: u16,
     /// The slots that a spill of an inlined lambda keeps occupied (see `reserve_spilled`).
     pub(crate) reserved: Vec<u16>,
     /// The slots of locals that a freed temporary lies below (see `hole_local`).
@@ -1004,6 +1006,7 @@ impl<'a> Code<'a> {
             index: 0,
         });
         self.next_slot = 1;
+        self.parameter_end = self.parameter_end.max(1);
         self.this_class = Some(class.to_owned());
         self.this_slot = Some(0);
     }
@@ -1021,6 +1024,7 @@ impl<'a> Code<'a> {
             index: i32::from(slot),
         });
         self.next_slot += width(descriptor);
+        self.parameter_end = self.parameter_end.max(self.next_slot);
         slot
     }
 
@@ -1035,6 +1039,7 @@ impl<'a> Code<'a> {
         let slot = self.skip_holes();
         self.slots.insert(id, (slot, descriptor.to_owned()));
         self.next_slot += width(descriptor);
+        self.parameter_end = self.parameter_end.max(self.next_slot);
     }
 
     /// Declares a local whose value is in its slot, from `start` (after its store). Returns the slot.
@@ -1055,6 +1060,7 @@ impl<'a> Code<'a> {
             index: i32::from(slot),
         };
         if parameter {
+            self.parameter_end = self.parameter_end.max(slot + width(descriptor));
             // A destructured lambda parameter (`<destruct>`) is not in the table.
             if node.name.starts_with('<') && node.name != "<unused var>" {
                 self.next_slot += width(descriptor);
@@ -1572,6 +1578,7 @@ impl<'a> Code<'a> {
         let insns = remove_box_unbox(insns);
         let insns = remove_null_casts(insns);
         let insns = simplify_known_safe_call_patterns(insns, &self.lines, &self.handlers);
+        let (insns, locals) = remove_unused_local_variables(insns, locals, self.parameter_end);
         let (insns, lines, handlers) = eliminate_dead_code(insns, self.lines, self.handlers);
         let insns = remove_redundant_gotos(insns, &lines);
         let (insns, lines, handlers) = eliminate_dead_code(insns, lines, handlers);
@@ -1620,6 +1627,65 @@ impl<'a> Code<'a> {
             _ => op::ARETURN,
         });
     }
+}
+
+/// The slots that no instruction and no table entry uses are left out, and the slots above them
+/// move down (a temporary whose store and load were folded leaves its slot unused). The parameters'
+/// slots are always used.
+// Kotlin: compiler/backend/src/org/jetbrains/kotlin/codegen/optimization/common/Util.kt:removeUnusedLocalVariables
+fn remove_unused_local_variables(
+    mut insns: Vec<Insn>,
+    mut locals: Vec<LocalVariableNode>,
+    parameter_end: u16,
+) -> (Vec<Insn>, Vec<LocalVariableNode>) {
+    let mut used = vec![true; usize::from(parameter_end)];
+    let mut mark = |slot: usize, wide: bool| {
+        let end = slot + 1 + usize::from(wide);
+        if used.len() < end {
+            used.resize(end, false);
+        }
+        used[slot] = true;
+        if wide {
+            used[slot + 1] = true;
+        }
+    };
+    for insn in &insns {
+        match insn {
+            Insn::Var(opcode, slot) => mark(
+                *slot as usize,
+                matches!(*opcode, op::LLOAD | op::DLOAD | op::LSTORE | op::DSTORE),
+            ),
+            Insn::Iinc(slot, _) => mark(*slot as usize, false),
+            _ => {}
+        }
+    }
+    for local in &locals {
+        mark(
+            local.index as usize,
+            matches!(local.descriptor.as_str(), "J" | "D"),
+        );
+    }
+    if used.iter().all(|used| *used) {
+        return (insns, locals);
+    }
+    let mut remapping = Vec::with_capacity(used.len());
+    let mut next = 0;
+    for used in &used {
+        remapping.push(next);
+        if *used {
+            next += 1;
+        }
+    }
+    for insn in &mut insns {
+        match insn {
+            Insn::Var(_, slot) | Insn::Iinc(slot, _) => *slot = remapping[*slot as usize],
+            _ => {}
+        }
+    }
+    for local in &mut locals {
+        local.index = remapping[local.index as usize];
+    }
+    (insns, locals)
 }
 
 /// The state that a scope restores when it closes.

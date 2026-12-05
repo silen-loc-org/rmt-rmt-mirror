@@ -2082,7 +2082,9 @@ fn expand_call<'a>(
                 if function.flags.inline && is_inline_only(facades, function));
         code.no_return_line = inline_only_receiver;
         code.direct_inline_value = true;
-        code.inline_only_argument = library.inline_only && !receiver_like_argument(receiver);
+        code.inline_only_argument = library.inline_only
+            && !receiver_like_argument(receiver)
+            && feeds_lambda(&library.code, slot_of[0]);
         let pushed = expression(code, facades, value);
         code.no_return_line = false;
         code.defer_call_line = false;
@@ -2311,8 +2313,9 @@ fn expand_call<'a>(
                     }
                     code.in_place_argument = in_place;
                     code.direct_inline_value = true;
-                    code.inline_only_argument =
-                        library.inline_only && !receiver_like_argument(receiver);
+                    code.inline_only_argument = library.inline_only
+                        && !receiver_like_argument(receiver)
+                        && feeds_lambda(&library.code, slot_of[index]);
                     let pushed = expression(code, facades, value);
                     code.in_place_argument = false;
                     let pushed = pushed?;
@@ -3165,10 +3168,17 @@ fn expand_call<'a>(
                         .then(|| fake_line(facades, code.file, call_line)),
                     inline_only: library.inline_only,
                     // The library runs nothing before the `invoke` but loads (`run`, not the `nop`
-                    // and `Result.Companion` of `runCatching`'s `try`).
-                    body_start: !insns[..index]
-                        .iter()
-                        .any(|insn| matches!(insn, Insn::Op(op::NOP) | Insn::Field(..))),
+                    // and `Result.Companion` of `runCatching`'s `try`, nor `require`'s test).
+                    body_start: !insns[..index].iter().any(|insn| {
+                        matches!(
+                            insn,
+                            Insn::Op(op::NOP)
+                                | Insn::Field(..)
+                                | Insn::Jump(..)
+                                | Insn::TableSwitch { .. }
+                                | Insn::LookupSwitch { .. }
+                        )
+                    }),
                 },
             )?;
             let consumed = consumed_lambda;
@@ -3694,6 +3704,18 @@ fn reload_spills(code: &mut Code<'_>, spills: &[(u16, Kind)], result: &str, top_
 }
 
 /// Whether the value being evaluated is an extension receiver (`x.apply { }`), not a value argument.
+/// Whether the body passes the parameter in this slot straight to a lambda (`with`'s receiver), so
+/// the lambda's parameter takes the slot of the parameter's temporary. A parameter the body reads
+/// itself (`require`'s `value`) keeps its temporary: kotlinc stores it in the first slot after the
+/// argument's expansion, whose slots are free again (derived from kotlinc output).
+fn feeds_lambda(code: &CodeNode, slot: u32) -> bool {
+    code.insns.windows(2).any(|pair| {
+        matches!(&pair[0], Insn::Var(op::ALOAD, s) if *s as u32 == slot)
+            && matches!(&pair[1], Insn::Method(op::INVOKEINTERFACE, owner, name, _, _)
+                if owner.starts_with("kotlin/jvm/functions/Function") && name == "invoke")
+    })
+}
+
 fn receiver_like_argument(receiver: Option<&Expr<'_>>) -> bool {
     receiver.is_some()
 }
