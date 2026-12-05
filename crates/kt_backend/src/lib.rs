@@ -637,6 +637,7 @@ fn sort_inner_classes(class: &mut kt_asm::tree::ClassNode, shared: &module::Modu
             } else {
                 shared.generation_rank(&entry.name)
             },
+            shared.creation_rank(&entry.name),
         )
     });
 }
@@ -675,7 +676,13 @@ fn inner_class_sort_key(
         let method_name = method.as_deref().unwrap_or("<clinit>");
         format!("{owner_fq}.{method_name}.<no name provided>")
     } else if let Some((prefix, _)) = entry.name.rsplit_once('$') {
-        format!("{}.<no name provided>", prefix.replace(['/', '$'], "."))
+        // A reference class is named after the variable it is bound to (`MainKt$main$id$1`): its key is
+        // its method's, so that the classes of one method keep their generation order.
+        let method = match prefix.rsplit_once('$') {
+            Some((method, _)) if method.contains('$') => method,
+            _ => prefix,
+        };
+        format!("{}.<no name provided>", method.replace(['/', '$'], "."))
     } else {
         entry.name.replace(['/', '$'], ".")
     }

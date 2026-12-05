@@ -126,6 +126,8 @@ pub struct Module<'a> {
     anonymous: std::collections::HashSet<String>,
     /// The synthetic classes of the callable references lowered so far, written with their file.
     synthetic: RefCell<Vec<kt_asm::tree::ClassNode>>,
+    /// The order in which the synthetic classes were added, by name.
+    creations: RefCell<HashMap<String, usize>>,
     /// The enclosing `(owner, method)` of each anonymous or synthetic class, for `InnerClasses`
     /// sorting (`ClassCodegen.kt:generateInnerAndOuterClasses`).
     outers: RefCell<HashMap<String, (String, Option<String>)>>,
@@ -552,6 +554,7 @@ impl<'a> Module<'a> {
             class_members,
             anonymous,
             synthetic: RefCell::new(Vec::new()),
+            creations: RefCell::new(HashMap::new()),
             outers: RefCell::new(HashMap::new()),
             generated: RefCell::new(Vec::new()),
             enclosing_functions: RefCell::new(HashMap::new()),
@@ -1218,6 +1221,11 @@ impl<'a> Module<'a> {
                 method.as_ref().map(|(m, _)| m.clone()),
             );
         }
+        {
+            let mut creations = self.creations.borrow_mut();
+            let next = creations.len();
+            creations.entry(class.name.clone()).or_insert(next);
+        }
         self.synthetic.borrow_mut().push(class);
     }
 
@@ -1256,6 +1264,17 @@ impl<'a> Module<'a> {
         if let Some(key) = key(symbol) {
             self.enclosing_functions.borrow_mut().insert(name, key);
         }
+    }
+
+    /// The position of a synthetic class in the order the lowering made it, or `usize::MAX` when it is
+    /// not a synthetic class. Classes of one enclosing function are generated in that order
+    /// (`ctor15r35ag`, `zed`/`ab` references in one method).
+    pub fn creation_rank(&self, name: &str) -> usize {
+        self.creations
+            .borrow()
+            .get(name)
+            .copied()
+            .unwrap_or(usize::MAX)
     }
 
     /// The position of an anonymous class's enclosing function in kotlinc's generation order, or
