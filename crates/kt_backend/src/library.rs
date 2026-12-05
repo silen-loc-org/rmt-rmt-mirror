@@ -2395,9 +2395,47 @@ fn expand_call<'a>(
             {
                 code.line(call_line);
             }
+            // An argument that is an `@InlineOnly` expansion ends with its line entry; kotlinc resets
+            // the last line after inlining and writes it again at the next expression's mark, past the
+            // store of the parameter's temporary, which has no mark of its own (derived from kotlinc
+            // output: `replaceFirst("^x".toRegex(), "")` has `line 4` at the `ldc ""`).
+            // Kotlin: compiler/ir/backend.jvm/codegen/src/org/jetbrains/kotlin/backend/jvm/codegen/ExpressionCodegen.kt:markLineNumberAfterInlineIfNeeded
+            let moved_line = if index > 0
+                && library.inline_only
+                && !code.in_reference
+                && matches!(value, Expr::Call { function, .. }
+                    if function.flags.inline && is_inline_only(facades, function))
+                && code.line_is_at_end()
+            {
+                let line = code.last_line();
+                if let Some(line) = line {
+                    code.drop_line_at_end(line);
+                }
+                line
+            } else {
+                None
+            };
+            // A receiver that is an `@InlineOnly` expansion feeding an `@InlineOnly` body: the line
+            // the expansion ended on (after its value's `checkcast`) is written at the next
+            // expression's mark, past the receiver's store and a constructor's `new; dup`
+            // (derived from kotlinc output: `a.replaceFirst(..).replaceFirst("x".toRegex(), "")`
+            // has the entry at the inlined `toRegex` receiver's `ldc`).
+            if index == 0
+                && library.inline_only
+                && lambda_slots.is_empty()
+                && !code.in_reference
+                && std::mem::take(&mut code.line_after_expansion)
+                && matches!(value, Expr::Call { function, .. }
+                    if function.flags.inline && is_inline_only(facades, function))
+            {
+                code.carry_line_at_end();
+            }
             last_parameter_store = Some(code.insn_count());
             last_store_is_receiver = index == 0;
             code.store(&stored, new_slot(slot_of[index]));
+            if let Some(line) = moved_line {
+                code.raw_line(line);
+            }
             parameters_end = parameters_end.max(
                 new_slot(slot_of[index])
                     + if matches!(stored.as_str(), "J" | "D") {

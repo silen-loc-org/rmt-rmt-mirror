@@ -272,6 +272,10 @@ pub struct Code<'a> {
     /// The number of line entries when the last inline expansion ended: kotlinc forgets its last
     /// line there, so the next mark of any line writes an entry.
     pub(crate) line_reset_at: Option<usize>,
+    /// A line entry taken off a store that has no mark of its own, with the number of entries then:
+    /// it is written at the next instruction of an expression (not a `new` or `dup`), unless
+    /// another entry was written first.
+    pub(crate) carried_line: Option<(u32, usize)>,
     /// The start line of the nearest call around the expression being lowered, which a lambda that
     /// is an `invokedynamic` takes as its own line; `None` in a declaration's body (a lambda's, an
     /// inline function's), where the lambda keeps its own line.
@@ -729,10 +733,48 @@ impl<'a> Code<'a> {
     pub fn op(&mut self, opcode: i32) {
         self.trailing_inline_only_nop = None;
         self.line_after_expansion = false;
+        if opcode != op::DUP {
+            self.write_carried_line();
+        }
         self.insns.push(Insn::Op(opcode));
     }
 
+    /// Writes the carried line entry (`carried_line`) at the current position.
+    fn write_carried_line(&mut self) {
+        if let Some((line, count)) = self.carried_line.take()
+            && count == self.lines.len()
+        {
+            let label = self.here();
+            self.lines.push((label, line));
+        }
+    }
+
+    /// Takes the line entry at the end of the code off, to be written at the next expression's
+    /// instruction (`carried_line`); whether there was one.
+    pub fn carry_line_at_end(&mut self) -> bool {
+        if !self.line_is_at_end() {
+            return false;
+        }
+        let Some((_, line)) = self.lines.pop() else {
+            return false;
+        };
+        self.carried_line = Some((line, self.lines.len()));
+        true
+    }
+
     pub fn insn(&mut self, insn: Insn) {
+        if !matches!(
+            insn,
+            Insn::Label(_) | Insn::Type(op::NEW, _) | Insn::Op(op::DUP)
+        ) && !matches!(
+            insn,
+            Insn::Var(
+                op::ASTORE | op::ISTORE | op::LSTORE | op::FSTORE | op::DSTORE,
+                _
+            )
+        ) {
+            self.write_carried_line();
+        }
         // kotlinc writes the line after an inline call when the next expression or the call
         // instruction marks it, after the value's coercion (derived from kotlinc output:
         // `xs.map { .. } + ys.map { .. }` has the line at `ys`'s load, after `checkcast`).
