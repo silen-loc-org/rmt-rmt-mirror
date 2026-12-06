@@ -2174,7 +2174,18 @@ pub fn lower_function<'a>(
                 code.return_value(return_descriptor);
             } else if pushed.starts_with('L') && return_descriptor.starts_with('L') {
                 // A value of a subclass or an implementation is cast to the declared return type.
+                let expanded = matches!(expression, Expr::Call { function, .. } if function.flags.inline)
+                    && code.line_reset_at == Some(code.line_count());
+                let casts = code.insn_count();
                 code::checkcast_parameter(&mut code, expression, &pushed, &symbol.return_type)?;
+                // After an inline call's expansion, whose value is cast, the return writes the
+                // call's line even when it repeats the last one (derived from kotlinc output:
+                // `RoutingHandler.match`, `= routes.minOf { .. }`).
+                if expanded && code.insn_count() != casts && expression.line() != 0 {
+                    let mapped = code.map_line(expression.line());
+                    code.line_mark(mapped);
+                    code.line_after_expansion = false;
+                }
                 code::closing_line_of(&mut code, expression);
                 code.return_value(return_descriptor);
             } else if !pushed.starts_with('L')

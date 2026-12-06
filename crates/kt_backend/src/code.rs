@@ -342,6 +342,8 @@ pub struct Code<'a> {
     /// The `vararg` array of the value being evaluated keeps its slot (the first argument of an
     /// `@InlineOnly` function).
     pub(crate) keep_vararg_array: bool,
+    /// The marker suffix of each lambda inlined so far, by the lambda's address.
+    pub(crate) lambda_markers: HashMap<usize, String>,
     /// Set by `library::expand` for a value argument of an `@InlineOnly` call, which an expansion takes.
     pub(crate) inline_only_argument: bool,
     /// How many calls' receivers and arguments enclose the expression being lowered.
@@ -10685,8 +10687,21 @@ fn statement_after<'a>(
                 Some(declared)
                     if pushed.starts_with('L') && descriptor(&declared)?.starts_with('L') =>
                 {
+                    // The erased value of an inline call is cast on the line that follows the
+                    // expansion, even when it repeats the last line, as kotlinc's last line is unknown
+                    // after inlining (derived from kotlinc output: `val best = routes.minOf { it }`).
+                    let wanted = descriptor(&declared)?;
+                    if pushed != wanted
+                        && matches!(value, Expr::Call { function, .. } if function.flags.inline)
+                        && code.line_reset_at == Some(code.line_count())
+                        && value.line() != 0
+                    {
+                        let mapped = code.map_line(value.line());
+                        code.line_mark(mapped);
+                        code.line_after_expansion = false;
+                    }
                     checkcast_parameter(code, value, &pushed, &declared)?;
-                    descriptor(&declared)?
+                    wanted
                 }
                 _ => pushed,
             };

@@ -1630,6 +1630,35 @@ fn erased_call_returned(insns: &[Insn]) -> bool {
     })
 }
 
+/// Whether the value that the instruction at `load` pushes is the receiver of a `FunctionN.invoke`
+/// that takes it off the stack, in the straight-line code after it (`minOf`'s
+/// `selector.invoke(iterator.next())`, whose argument is a call).
+fn invoked_from_stack(insns: &[Insn], load: usize) -> bool {
+    let mut stack = vec![Kind::A];
+    let mut at_label = HashMap::new();
+    let mut reachable = true;
+    for insn in &insns[load + 1..] {
+        match insn {
+            Insn::Label(_) => continue,
+            Insn::Jump(..) | Insn::TableSwitch { .. } | Insn::LookupSwitch { .. } => return false,
+            Insn::Method(opcode, owner, name, descriptor, _) => {
+                let (params, _) = signature(descriptor);
+                let taken = params.len() + usize::from(*opcode != op::INVOKESTATIC);
+                if taken >= stack.len() {
+                    return name == "invoke"
+                        && owner.starts_with("kotlin/jvm/functions/Function")
+                        && taken == stack.len();
+                }
+            }
+            _ => {}
+        }
+        if simulate(insn, &mut stack, &mut at_label, &mut reachable).is_err() || stack.is_empty() {
+            return false;
+        }
+    }
+    false
+}
+
 /// Whether an argument is a call through `$default` with a `vararg` array (`split(" ")`), whose array
 /// keeps its slot when it is the first argument of an `@InlineOnly` function.
 fn keeps_vararg_array(parameter: Option<&Passed<'_, '_>>) -> bool {
@@ -1955,23 +1984,25 @@ fn expand_call<'a>(
         let insns = &library.code.insns;
         insns.iter().enumerate().any(|(index, insn)| {
             matches!(insn, Insn::Var(op::ALOAD, loaded) if *loaded as u32 == slot)
-                && insns[index + 1..]
-                    .iter()
-                    // A parameter's null check (`Intrinsics.checkNotNullParameter`) is not its use.
-                    .find(|next| match next {
-                        Insn::Method(_, owner, ..) => owner != "kotlin/jvm/internal/Intrinsics",
-                        Insn::InvokeDynamic(..) => true,
-                        _ => false,
-                    })
-                    .is_some_and(|next| match next {
-                        Insn::Method(op::INVOKEINTERFACE, owner, name, _, _) => {
-                            name == "invoke" && owner.starts_with("kotlin/jvm/functions/Function")
-                        }
-                        Insn::Method(op::INVOKESTATIC, ..) => true,
-                        // A constructor taking it (`compareByDescending$1(selector)`) keeps it inlined too.
-                        Insn::Method(op::INVOKESPECIAL, _, name, _, _) => name == "<init>",
-                        _ => false,
-                    })
+                && (invoked_from_stack(insns, index)
+                    || insns[index + 1..]
+                        .iter()
+                        // A parameter's null check (`Intrinsics.checkNotNullParameter`) is not its use.
+                        .find(|next| match next {
+                            Insn::Method(_, owner, ..) => owner != "kotlin/jvm/internal/Intrinsics",
+                            Insn::InvokeDynamic(..) => true,
+                            _ => false,
+                        })
+                        .is_some_and(|next| match next {
+                            Insn::Method(op::INVOKEINTERFACE, owner, name, _, _) => {
+                                name == "invoke"
+                                    && owner.starts_with("kotlin/jvm/functions/Function")
+                            }
+                            Insn::Method(op::INVOKESTATIC, ..) => true,
+                            // A constructor taking it (`compareByDescending$1(selector)`) keeps it inlined too.
+                            Insn::Method(op::INVOKESPECIAL, _, name, _, _) => name == "<init>",
+                            _ => false,
+                        }))
         })
     };
     let receiver_offset = usize::from(receiver.is_some());
@@ -4960,7 +4991,16 @@ fn inline_lambda_body<'a>(
     code.push_int(0);
     code.store("I", marker_slot);
     let marker_start = code.here();
-    let (marker_suffix, _) = code.next_marker_for(lambda.local_number);
+    // A lambda that the body calls twice (`minOf`'s selector) keeps its marker's name in both copies.
+    let lambda_key = std::ptr::from_ref(lambda) as usize;
+    let marker_suffix = match code.lambda_markers.get(&lambda_key) {
+        Some(suffix) => suffix.clone(),
+        None => {
+            let (suffix, _) = code.next_marker_for(lambda.local_number);
+            code.lambda_markers.insert(lambda_key, suffix.clone());
+            suffix
+        }
+    };
     let marker = format!("$i$a$-{callee}-{marker_suffix}");
     // The marker's variable is declared first, so that it ends before the parameter, as kotlinc's
     // table lists them.

@@ -761,6 +761,13 @@ impl<'a> Module<'a> {
         &self.module_suffix
     }
 
+    /// The direct supertypes of a source class of the module.
+    pub fn direct_supertypes(&self, class: &str) -> Option<&[Type]> {
+        self.class_hierarchy
+            .get(class)
+            .map(|(_, supertypes)| supertypes.as_slice())
+    }
+
     /// Type-parameter substitution map from `target` (a superinterface/superclass) into `sub`'s
     /// type parameters, walking `class_hierarchy`.
     pub fn supertype_substitution(

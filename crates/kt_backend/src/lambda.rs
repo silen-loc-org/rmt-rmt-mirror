@@ -92,13 +92,49 @@ fn invoke_implementor<'a>(
     if moved && call_line != 0 {
         code.line(call_line);
     }
-    code.insn(Insn::Method(
-        op::INVOKEINTERFACE,
-        interface,
-        "invoke".to_owned(),
-        format!("({})Ljava/lang/Object;", OBJECT.repeat(args.len())),
-        true,
-    ));
+    // A source class that implements a function type by delegation (`(Request) -> R by handler`)
+    // is called through its own `invoke`, which the delegation declares with the erasure of the
+    // type's arguments (derived from kotlinc output: `RoutingHandler.invoke` calls
+    // `RoutingMatch.invoke(Request)Object`).
+    let own_invoke = receiver_class
+        .filter(|class| !facades.is_interface(class))
+        .and_then(|class| {
+            let supertypes = facades.direct_supertypes(class)?;
+            supertypes.iter().find_map(|supertype| {
+                let Type::Class { id, .. } = supertype else {
+                    return None;
+                };
+                if id.internal_name() != format!("kotlin/Function{}", args.len()) {
+                    return None;
+                }
+                let (params, ret) = function_types(supertype).ok()?;
+                let erased = |ty: &Type| match ty {
+                    Type::Param { .. } => Some(OBJECT.to_owned()),
+                    other => code::descriptor(other)
+                        .ok()
+                        .filter(|d| d.starts_with('L') || d.starts_with('[')),
+                };
+                let params: Option<String> = params.iter().map(erased).collect();
+                Some((class.to_owned(), format!("({}){}", params?, erased(&ret)?)))
+            })
+        });
+    if let Some((class, descriptor)) = own_invoke {
+        code.insn(Insn::Method(
+            op::INVOKEVIRTUAL,
+            class,
+            "invoke".to_owned(),
+            descriptor,
+            false,
+        ));
+    } else {
+        code.insn(Insn::Method(
+            op::INVOKEINTERFACE,
+            interface,
+            "invoke".to_owned(),
+            format!("({})Ljava/lang/Object;", OBJECT.repeat(args.len())),
+            true,
+        ));
+    }
     let wanted = match result {
         Type::Class { id, .. } if id.internal_name() == "kotlin/Unit" => {
             code.op(op::POP);
