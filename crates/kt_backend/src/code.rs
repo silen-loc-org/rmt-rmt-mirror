@@ -6207,8 +6207,10 @@ fn spread_array<'a>(
             expression(code, facades, value)?;
             expression(code, facades, value)?;
         } else {
+            // The local of the spread array is numbered before the value's own locals (derived from kotlinc
+            // output: `count(*list.map { }.toTypedArray())` keeps slot 1 for the array).
+            let slot = code.temporary(array);
             let pushed = expression(code, facades, value)?;
-            let slot = code.temporary(&pushed);
             code.store(&pushed, slot);
             code.load(&pushed, slot);
             code.load(&pushed, slot);
