@@ -2113,8 +2113,16 @@ fn expand_call<'a>(
             continue;
         };
         let inline_parameter = lambda::is_function_type(&declared.ty) && !declared.noinline;
+        // A value of a type parameter's type given to a function with a lambda (`with(receiver: T) { }`) is
+        // copied to the body's own local, not read from the caller's (derived from kotlinc output:
+        // `aload_1; astore_2`); `plusElement(element: T)` reads the caller's local.
+        let copied_for_lambda = matches!(declared.ty, Type::Param { .. })
+            && function
+                .params
+                .iter()
+                .any(|p| lambda::is_function_type(&p.ty));
         if let Passed::Value(Expr::GetLocal { id, .. }) = parameter
-            && (inline_parameter || library.inline_only)
+            && (inline_parameter || (library.inline_only && !copied_for_lambda))
             && !has_defaults
             && !aliases.contains_key(&slot_of[index])
             && !stored.contains(&slot_of[index])
