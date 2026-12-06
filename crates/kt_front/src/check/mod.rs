@@ -1907,10 +1907,15 @@ impl<'s, 'a> Checker<'s, 'a> {
             let key = self.key();
             return ClassId::new("<anonymous>", key.to_string());
         };
-        let prefix = format!("{package}/{outer}${name}");
+        let mut scope = format!("{outer}${name}");
+        for part in &self.name_path {
+            scope.push('$');
+            scope.push_str(part);
+        }
+        let prefix = format!("{package}/{scope}");
         let count = self.anonymous_count.entry(prefix).or_insert(0);
         *count += 1;
-        ClassId::new(package, format!("{outer}${name}${count}"))
+        ClassId::new(package, format!("{scope}${count}"))
     }
 
     // ---- functions and properties ----
