@@ -505,6 +505,7 @@ pub fn inlined_class<'a>(
                                 inline_only: false,
                                 extension: false,
                                 body_start: false,
+                                reused: Vec::new(),
                             },
                         )?;
                         below_count += 1;
@@ -2490,6 +2491,10 @@ fn expand_call<'a>(
     // The last inlined lambda's frame: its start, its width, the first key of its locals as a slot,
     // and the next new slot after it.
     let lambda_frame: std::cell::Cell<Option<(u16, u16, u16, u16)>> = std::cell::Cell::new(None);
+    // The key after the last inlined lambda's stored parameters: the inliner's next local, from which
+    // the next lambda's parameters are keyed (`valueParamShift = max(nextLocalIndex, markerShift)`).
+    // Kotlin: compiler/backend/src/org/jetbrains/kotlin/codegen/inline/MethodInliner.kt:doInline
+    let lambda_store_end: std::cell::Cell<Option<u16>> = std::cell::Cell::new(None);
     let marker_end: u32 = library
         .code
         .locals
@@ -3051,6 +3056,7 @@ fn expand_call<'a>(
                 || (local.index as u32) >= next_parameter && !drop_inline_only_locals
         })
         .collect();
+    let mut body_closed: Vec<LocalVariableNode> = Vec::new();
     let rewritten = copy_captured_lambdas(
         code,
         facades,
@@ -3311,7 +3317,7 @@ fn expand_call<'a>(
                 if locals[next].end == *label {
                     let local = locals.remove(next);
                     if !aliased.contains(&(local.index as u32)) {
-                        code.push_closed(inlined_local(
+                        body_closed.push(inlined_local(
                             local,
                             labels[local.start],
                             labels[*label],
@@ -3474,6 +3480,61 @@ fn expand_call<'a>(
             code.lambda_discarded = call_discarded;
             let lambda_insns_start = code.insn_count();
             let lambda_frame_start = frame_start.unwrap_or(reserved_next);
+            let marker_key = if marker_end > 0 {
+                new_slot_base(marker_end)
+            } else {
+                0
+            };
+            let parameter_widths: Vec<u16> = lambda::function_types(&lambda.ty)
+                .ok()
+                .map(|(params, _)| {
+                    params
+                        .iter()
+                        .map(|ty| match code::descriptor(ty).as_deref() {
+                            Ok("J" | "D") => 2,
+                            _ => 1,
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            // A later lambda of the body is keyed after the earlier one's parameters, so its
+            // parameters take the slots that the sorter gave those keys in the earlier lambda's
+            // frame (`groupBy(k, v)`: `v`'s parameter is in the slot of `k`'s marker).
+            let mut lambda_key = lambda_frame_start.max(marker_key);
+            let mut reused: Vec<Option<u16>> = Vec::new();
+            if let (Some((start1, width1, key1, _)), Some(store_end)) =
+                (lambda_frame.get(), lambda_store_end.get())
+                && frame_start.is_none()
+                && !library.inline_only
+            {
+                let identity_end = insns[..index]
+                    .iter()
+                    .filter_map(|insn| match insn {
+                        Insn::Var(opcode, slot) => Some((*opcode, *slot as u32)),
+                        Insn::Iinc(slot, _) => Some((op::ILOAD, *slot as u32)),
+                        _ => None,
+                    })
+                    .filter(|(_, slot)| !lambda_slots.contains_key(slot))
+                    .map(|(opcode, slot)| {
+                        let wide =
+                            matches!(opcode, op::LLOAD | op::DLOAD | op::LSTORE | op::DSTORE);
+                        new_slot_base(slot) + if wide { 2 } else { 1 }
+                    })
+                    .max()
+                    .unwrap_or(0);
+                lambda_key = identity_end.max(store_end).max(marker_key);
+                let mut key = lambda_key;
+                for width in &parameter_widths {
+                    reused.push(
+                        (key >= key1 && key + width <= key1 + width1)
+                            .then(|| start1 + (key - key1)),
+                    );
+                    key += width;
+                }
+                if reused.iter().all(Option::is_none) {
+                    reused.clear();
+                }
+            }
             let consumed_lambda = inline_lambda(
                 code,
                 facades,
@@ -3524,9 +3585,11 @@ fn expand_call<'a>(
                                 | Insn::LookupSwitch { .. }
                         )
                     }),
+                    reused,
                 },
             )?;
             let consumed = consumed_lambda;
+            lambda_store_end.set(Some(lambda_key + parameter_widths.iter().sum::<u16>()));
             let lambda_frame_end = code.insns()[lambda_insns_start..]
                 .iter()
                 .filter_map(|insn| match insn {
@@ -3545,11 +3608,7 @@ fn expand_call<'a>(
                 .filter(|end| *end > lambda_frame_start)
                 .max();
             if let Some(end) = lambda_frame_end {
-                let key = lambda_frame_start.max(if marker_end > 0 {
-                    new_slot_base(marker_end)
-                } else {
-                    0
-                });
+                let key = lambda_frame_start.max(marker_key);
                 lambda_frame.set(Some((
                     lambda_frame_start,
                     end - lambda_frame_start,
@@ -3932,6 +3991,12 @@ fn expand_call<'a>(
             }
         }
         index += 1;
+    }
+    // The body's own table entries follow those of the lambdas inlined into it: kotlinc's inliner
+    // writes a lambda's entries when the lambda is inlined, and the body's when the body ends.
+    // Kotlin: compiler/backend/src/org/jetbrains/kotlin/codegen/inline/MethodInliner.kt:doInline
+    for local in body_closed {
+        code.push_closed(local);
     }
     for local in locals {
         if !aliased.contains(&(local.index as u32)) {
@@ -4734,6 +4799,9 @@ struct LambdaHints<'h> {
     extension: bool,
     /// Whether the library's `invoke` is the first thing its body runs (only loads before it).
     body_start: bool,
+    /// For each parameter, a slot of an earlier lambda's frame that kotlinc's `LocalVariablesSorter`
+    /// maps its key to again, instead of a new slot.
+    reused: Vec<Option<u16>>,
 }
 
 /// Inlines a lambda literal whose parameter is on the stack: its parameter is stored in a slot, and
@@ -4784,6 +4852,7 @@ fn inline_lambda_body<'a>(
         inline_only,
         extension,
         body_start,
+        reused,
     } = hints;
     let (parameters, return_type) = lambda::function_types(&lambda.ty)?;
     // The one value of a lambda with a receiver is its receiver, which the body reads as `this`;
@@ -4840,6 +4909,8 @@ fn inline_lambda_body<'a>(
                 .map(|(index, descriptor)| {
                     if unused[index] {
                         u16::MAX
+                    } else if let Some(Some(slot)) = reused.get(index) {
+                        *slot
                     } else {
                         code.temporary(descriptor)
                     }
