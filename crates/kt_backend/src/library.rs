@@ -2955,11 +2955,17 @@ fn expand_call<'a>(
     };
     // A lambda that returns the function's result (`run`'s `block: T.() -> R`) gives the value, which has the
     // call's type already.
-    let lambda_returns_result = function.params.iter().any(|param| {
-        crate::lambda::is_function_type(&param.ty)
-            && crate::lambda::function_types(&param.ty)
-                .is_ok_and(|(_, ret)| ret == function.return_type)
+    // A body that also returns another value (`getOrPut` returns the map's value or the lambda's)
+    // merges an erased value, which kotlinc casts (derived from kotlinc output: `Node.at`).
+    let merges_values = library.code.insns.iter().any(|insn| {
+        matches!(insn, Insn::Jump(opcode, _) if matches!(*opcode, op::IFNULL | op::IFNONNULL))
     });
+    let lambda_returns_result = !merges_values
+        && function.params.iter().any(|param| {
+            crate::lambda::is_function_type(&param.ty)
+                && crate::lambda::function_types(&param.ty)
+                    .is_ok_and(|(_, ret)| ret == function.return_type)
+        });
     // A generic result of the body (`first` returns `T`) is cast to the call's class, which is the erasure of the
     // call's type, as kotlinc casts it.
     let result_cast: Option<String> = match (&receiver_cast, expected.as_deref()) {

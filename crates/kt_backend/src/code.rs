@@ -434,6 +434,9 @@ pub struct Code<'a> {
     /// How many references with a class the body being lowered has made, in order: the ordinal of the
     /// next one, which names it in the body of a public inline function (`Module::inline_reference`).
     pub(crate) reference_ordinal: u32,
+    /// Whether the safe access being lowered fuses with its elvis: its value is never null, so it
+    /// needs no temporary of its own (`IfNullExpressionsFusionLowering`).
+    pub(crate) safe_fused: bool,
 }
 
 /// The local that stands for a receiver already on the stack, in a safe call.
@@ -3188,6 +3191,31 @@ fn expression_inner<'a>(
             code.reference_number = None;
             code.reference_path.clear();
             res
+        }
+        // `b == true` of a `Boolean?` is the value of `Intrinsics.areEqual` with the boxed
+        // primitive, as kotlinc has it.
+        Expr::Equality {
+            operator: kt_front::fir::EqualityOperator::Equals,
+            left,
+            right,
+            ..
+        } if is_mixed_equality(left, right)
+            && !is_null_constant(left)
+            && !is_null_constant(right)
+            && [left, right]
+                .iter()
+                .any(|side| descriptor(&side.ty()).is_ok_and(|d| d == "Z")) =>
+        {
+            reference_operand(code, facades, left)?;
+            reference_operand(code, facades, right)?;
+            code.insn(Insn::Method(
+                op::INVOKESTATIC,
+                "kotlin/jvm/internal/Intrinsics".to_owned(),
+                "areEqual".to_owned(),
+                "(Ljava/lang/Object;Ljava/lang/Object;)Z".to_owned(),
+                false,
+            ));
+            Ok("Z".to_owned())
         }
         Expr::Comparison { .. } | Expr::Equality { .. } | Expr::And { .. } | Expr::Or { .. } => {
             condition_value(code, facades, expr)
@@ -11889,7 +11917,10 @@ fn safe_access<'a>(
         && code.frames.is_empty();
     let local_receiver = multiline && matches!(receiver, Expr::GetLocal { .. });
     // With an elvis, its value is stored in a temporary of its own too, tested and read again.
-    let elvis_temporary = multiline && !local_receiver && fallback.is_some();
+    // A value that is never null needs no temporary of the elvis.
+    // Kotlin: compiler/backend/src/org/jetbrains/kotlin/codegen/optimization/nullCheck/RedundantNullCheckMethodTransformer.kt
+    let fused = std::mem::take(&mut code.safe_fused);
+    let elvis_temporary = multiline && !local_receiver && fallback.is_some() && !fused;
     // The receiver is a link of a chain (`a()?.b\n?.let { }`), whose temporaries all stay.
     let chain_receiver = {
         let mut link = receiver;
@@ -12177,7 +12208,15 @@ fn safe_access<'a>(
     // another reference result is checked with `dup; ifnonnull end` before falling through to the
     // shared `pop` + fallback.
     // A `Unit` value (a `let` whose block returns `Unit`) is never tested: kotlinc takes it as it is.
-    let never_null = code.top_is_new_object() || is_unit(&plain.ty());
+    let mut never_null = code.top_is_new_object() || is_unit(&plain.ty());
+    // A primitive value of an elvis whose right side is a reference is boxed, and is not null.
+    if !result.starts_with('L')
+        && !result.starts_with('[')
+        && descriptor(&fallback.ty()).is_ok_and(|right| right.starts_with('L'))
+    {
+        result = crate::lambda::box_value(code, &result);
+        never_null = true;
+    }
     if (result.starts_with('L') || result.starts_with('[')) && !never_null {
         code.op(op::DUP);
         code.insn(Insn::Jump(op::IFNONNULL, end));
@@ -12185,11 +12224,22 @@ fn safe_access<'a>(
         code.insn(Insn::Jump(op::GOTO, end));
     }
     code.mark(null);
-    code.op(op::POP);
+    // A receiver held in a temporary left nothing on the stack for the null path.
+    if temporary_slot.is_none() && !local_receiver {
+        code.op(op::POP);
+    }
     if fallback.line() != 0 {
         code.line(fallback.line());
     }
-    let mut right = expression(code, facades, fallback)?;
+    // The elvis's temporary, which kotlinc's optimizations remove when the value is never null,
+    // keeps its slot while the right side runs (derived from kotlinc output: `LocalCookie`).
+    let elvis_saved = code.save_slots();
+    if fused {
+        code.temporary("Ljava/lang/Object;");
+    }
+    let right = expression(code, facades, fallback);
+    code.free_temporaries(elvis_saved);
+    let mut right = right?;
     // A primitive that is the wrapper of the left side's type is boxed to it.
     if !right.starts_with('L') && crate::lambda::boxed(&right) == result {
         right = crate::lambda::box_value(code, &right);
@@ -12273,6 +12323,32 @@ fn safe_call_with<'a>(
     } else {
         smart
     };
+    // The call on the receiver found not null has the function's own result type: a `let` whose
+    // block gives a `Boolean` gives it unboxed (derived from kotlinc output: `LocalCookie.isExpired`).
+    // With an elvis, the value is coerced to the elvis's type after the call (a primitive is boxed
+    // after the expansion); alone, the call's value is the nullable one (derived from kotlinc output).
+    let call_ty = if fallback.is_some()
+        && function.flags.inline
+        && function.type_params.len() == type_args.len()
+        && !is_marked_nullable(&function.return_type)
+    {
+        let map: HashMap<TypeParamId, TypeArg> = function
+            .type_params
+            .iter()
+            .zip(type_args)
+            .map(|(id, argument)| (*id, TypeArg::Type(Variance::Invariant, argument.clone())))
+            .collect();
+        let own = kt_front::session::substitute(&function.return_type, &map);
+        if is_nullable(&own) { ty.clone() } else { own }
+    } else {
+        ty.clone()
+    };
+    // A primitive value is boxed on the not-null path, which kotlinc then knows is not null
+    // (`RedundantNullCheckMethodTransformer`), so no temporary of the elvis stays.
+    code.safe_fused = fallback.is_some()
+        && !is_marked_nullable(&call_ty)
+        && descriptor(&call_ty)
+            .is_ok_and(|d| !d.starts_with('L') && !d.starts_with('[') && d != "V");
     safe_access(code, facades, receiver, smart, fallback, *line, |stacked| {
         let stacked = Box::new(stacked);
         let (dispatch, extension) = if on_dispatch {
@@ -12287,7 +12363,7 @@ fn safe_call_with<'a>(
             type_args: type_args.clone(),
             args: args.clone(),
             safe: false,
-            ty: ty.clone(),
+            ty: call_ty.clone(),
             line: *line,
             end_line: *line,
         }
