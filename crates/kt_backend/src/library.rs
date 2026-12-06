@@ -5327,9 +5327,7 @@ fn inline_lambda_body<'a>(
                 raw_line(code, line);
             }
             code.op(op::NOP);
-            if let Some(line) = call_line {
-                raw_line(code, line);
-            }
+            code.trailing_unit_line = call_line;
         }
         if top_level {
             code.reserved.truncate(reserved_before);

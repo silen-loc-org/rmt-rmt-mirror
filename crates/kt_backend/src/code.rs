@@ -266,6 +266,9 @@ pub struct Code<'a> {
     /// Whether an inline lambda of a `Unit` body ended with its `nop` on the call's line, whose own end
     /// `nop` the expansion writes on the next library line.
     pub unit_nop_pending: bool,
+    /// The call's line of a discarded `Unit` inline lambda, written again before a `goto` that follows it
+    /// (not before the method's return, which has its own line).
+    pub trailing_unit_line: Option<u32>,
     /// The highest slot of an inline lambda's marker in the method, so far.
     pub marker_max: u16,
     /// The loads and stores of the values under a top-level inline lambda, by their place in the code and
@@ -859,6 +862,11 @@ impl<'a> Code<'a> {
     }
 
     pub fn insn(&mut self, insn: Insn) {
+        if let Some(line) = self.trailing_unit_line.take()
+            && matches!(insn, Insn::Jump(op::GOTO, _))
+        {
+            self.raw_line(line);
+        }
         if let Insn::Method(op::INVOKESTATIC | op::INVOKEVIRTUAL, owner, name, _, _) = &insn
             && ((owner == "kotlin/jvm/internal/Intrinsics"
                 && name == "checkNotNullExpressionValue")
