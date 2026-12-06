@@ -2285,6 +2285,11 @@ pub fn lower_function<'a>(
     };
     let method = MethodNode {
         access: varargs
+            | if symbol.flags.synchronized {
+                op::ACC_SYNCHRONIZED
+            } else {
+                0
+            }
             | if deprecation.is_some() {
                 op::ACC_DEPRECATED
             } else {

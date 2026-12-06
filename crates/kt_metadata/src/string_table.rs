@@ -142,10 +142,16 @@ impl StringTable {
         // A local or anonymous class (its last name after `$` is a number) keeps its plain name; a
         // nested class is a descriptor that the class id operation reads.
         // A dotted name is an enum entry's subclass (`Op.PLUS`), written plain as kotlinc does.
-        let local = class_name.contains('.')
-            || class_name.rsplit('$').next().is_some_and(|last| {
-                class_name.contains('$') && last.starts_with(|c: char| c.is_ascii_digit())
-            });
+        let anonymous = class_name.rsplit('$').next().is_some_and(|last| {
+            class_name.contains('$') && last.starts_with(|c: char| c.is_ascii_digit())
+        });
+        let local = class_name.contains('.') || anonymous;
+        // An anonymous class's name is also listed as a local name when it is recorded.
+        // Kotlin: core/metadata.jvm/src/org/jetbrains/kotlin/metadata/jvm/serialization/JvmStringTable.kt:getQualifiedClassNameIndex
+        if anonymous {
+            self.local_names
+                .push(i32::try_from(self.strings.len()).expect("string table overflow"));
+        }
         let record = if local {
             self.push_string(class_name.to_owned());
             Record::default()

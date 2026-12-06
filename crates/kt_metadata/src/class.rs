@@ -558,7 +558,9 @@ pub fn encode_class(
     if local {
         // A local class (an anonymous object) names itself in the string table's local names.
         let name = strings.class_name_index(internal_name);
-        strings.local_names.push(name);
+        if !strings.local_names.contains(&name) {
+            strings.local_names.push(name);
+        }
     }
     let mut data = strings.serialize_records();
     data.extend(class.into_bytes());

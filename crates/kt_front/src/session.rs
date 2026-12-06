@@ -636,6 +636,7 @@ impl<'a> Session<'a> {
                 is_static: false,
                 jvm_static: false,
                 jvm_overloads: false,
+                synchronized: false,
                 is_override: m::function_flags::member_kind(flags) == 1,
                 body_class: None,
                 throws: Vec::new(),
@@ -1677,6 +1678,7 @@ impl<'a> Session<'a> {
                 modality: Modality::Final,
                 flags: FunctionFlags {
                     jvm_overloads: has_annotation(&primary.modifiers, "JvmOverloads"),
+                    synchronized: false,
                     ..FunctionFlags::default()
                 },
                 jvm_name: None,
@@ -1907,6 +1909,7 @@ impl<'a> Session<'a> {
                 is_static: false,
                 jvm_static: has_annotation(modifiers, "JvmStatic"),
                 jvm_overloads: has_annotation(modifiers, "JvmOverloads"),
+                synchronized: has_annotation(modifiers, "Synchronized"),
                 is_override: modifiers.has("override"),
                 body_class: None,
                 throws: self.throws_classes(modifiers, &context)?,

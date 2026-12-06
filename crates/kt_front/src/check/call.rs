@@ -2088,6 +2088,17 @@ impl<'s, 'a> Checker<'s, 'a> {
                         {
                             let mut converted = (**lambda).clone();
                             converted.sam = Some((id, method));
+                            // A JDK member of a class that Kotlin maps to a built-in collection
+                            // (`MutableSet.removeIf`) takes the lambda as a function value that is
+                            // then converted (derived from kotlinc output).
+                            converted.sam_via_function =
+                                matches!(candidate.function.origin, crate::symbols::Origin::Java)
+                                    && matches!(&candidate.function.owner,
+                                        crate::symbols::Owner::Class(class)
+                                            if matches!(class.internal_name().as_str(),
+                                                "java/util/Collection" | "java/util/List"
+                                                    | "java/util/Set" | "java/util/Map"
+                                                    | "java/lang/Iterable" | "java/util/Iterator"));
                             if let Some(function) = self.sam_function_type(&target)? {
                                 converted.ty = function;
                             }

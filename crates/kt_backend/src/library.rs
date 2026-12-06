@@ -1407,6 +1407,7 @@ pub(crate) fn reference_lambda<'a>(
         captures: Vec::new(),
         this_classes: Vec::new(),
         from_reference: true,
+        sam_via_function: false,
         sam: None,
         local_number: 0,
         lambda_ordinal: None,
@@ -1466,6 +1467,7 @@ pub(crate) fn property_lambda<'a>(
         captures: Vec::new(),
         this_classes: Vec::new(),
         from_reference: true,
+        sam_via_function: false,
         sam: None,
         local_number: 0,
         lambda_ordinal: None,
@@ -1533,9 +1535,11 @@ fn local_count(code: &CodeNode) -> u32 {
 }
 
 /// The name of a local of an inlined library method in the caller: a name of the method gets `$iv`,
-/// as kotlinc renames the locals it inlines; the markers `$i$...` keep their names.
+/// as kotlinc renames the locals it inlines; the inline function markers `$i$f$...` keep their names
+/// (a lambda's `$i$a$...` gets `$iv` too).
+// Kotlin: compiler/backend/src/org/jetbrains/kotlin/codegen/inline/MethodInliner.kt:visitLocalVariable
 fn inlined_name(name: &str, depth: usize) -> String {
-    if name.starts_with("$i$") {
+    if name.starts_with("$i$f$") {
         name.to_owned()
     } else {
         format!("{name}{}", "$iv".repeat(depth))
@@ -2257,11 +2261,66 @@ fn expand_call<'a>(
         };
         (base + old - lambdas_below - remapped_below + shift) as u16
     };
+    // A local of a (not `@InlineOnly`) body that it meets first after an inlined lambda: kotlinc's
+    // `LocalVariablesSorter` numbers the locals as it meets them, keyed by their index in the body,
+    // and the lambda's locals are keyed from `max(next local, marker shift)` (the index after the
+    // body's last `$i$f$`/`$i$a$` marker). A body local whose key is one of the lambda's shares its
+    // slot (`flatMap`'s `list`); another one takes the next new slot after the lambda's frame
+    // (`mapNotNull { m[it] }`: the `let`'s `it` follows the lambda's `it` and marker).
+    // Kotlin: compiler/backend/src/org/jetbrains/kotlin/codegen/inline/MethodInliner.kt:doInline
+    // Kotlin: compiler/backend/src/org/jetbrains/kotlin/codegen/inline/inlineCodegenUtils.kt:calcMarkerShift
+    let late_slots: std::cell::RefCell<HashMap<u32, u16>> = std::cell::RefCell::new(HashMap::new());
+    // The last inlined lambda's frame: its start, its width, the first key of its locals as a slot,
+    // and the next new slot after it.
+    let lambda_frame: std::cell::Cell<Option<(u16, u16, u16, u16)>> = std::cell::Cell::new(None);
+    let marker_end: u32 = library
+        .code
+        .locals
+        .iter()
+        .filter(|local| local.name.starts_with("$i$f$") || local.name.starts_with("$i$a$"))
+        .map(|local| local.index as u32 + 1)
+        .max()
+        .unwrap_or(0);
     let new_slot = |old: u32| -> u16 {
         aliases
             .get(&old)
             .copied()
+            .or_else(|| late_slots.borrow().get(&old).copied())
             .unwrap_or_else(|| new_slot_base(old))
+    };
+    let meet_late = |code: &mut Code<'_>, insns: &[Insn], index: usize, old: u32, wide: bool| {
+        let Some((start, width, key, next)) = lambda_frame.get() else {
+            return;
+        };
+        if library.inline_only
+            || old < next_parameter
+            || aliases.contains_key(&old)
+            || lambda_slots.contains_key(&old)
+            || late_slots.borrow().contains_key(&old)
+            || insns[..index]
+                .iter()
+                .any(|insn| matches!(insn, Insn::Var(_, s) | Insn::Iinc(s, _) if *s as u32 == old))
+        {
+            return;
+        }
+        let identity = new_slot_base(old);
+        if identity < start {
+            return;
+        }
+        let slot = if identity >= key && identity < key + width {
+            start + (identity - key)
+        } else {
+            let size = if wide { 2 } else { 1 };
+            lambda_frame.set(Some((start, width, key, next + size)));
+            next
+        };
+        if slot != identity {
+            late_slots.borrow_mut().insert(old, slot);
+        }
+        let end = slot + if wide { 2 } else { 1 };
+        if code.next_slot() < end {
+            code.set_next_slot(end);
+        }
     };
 
     // A value for a type parameter is stored with its own type, which the lambdas of the expansion
@@ -3174,6 +3233,8 @@ fn expand_call<'a>(
                 code.set_next_slot(start);
             }
             code.lambda_discarded = call_discarded;
+            let lambda_insns_start = code.insn_count();
+            let lambda_frame_start = frame_start.unwrap_or(reserved_next);
             let consumed_lambda = inline_lambda(
                 code,
                 facades,
@@ -3226,6 +3287,36 @@ fn expand_call<'a>(
                 },
             )?;
             let consumed = consumed_lambda;
+            let lambda_frame_end = code.insns()[lambda_insns_start..]
+                .iter()
+                .filter_map(|insn| match insn {
+                    Insn::Var(opcode, slot) => Some(
+                        *slot as u16
+                            + if matches!(*opcode, op::LLOAD | op::DLOAD | op::LSTORE | op::DSTORE)
+                            {
+                                2
+                            } else {
+                                1
+                            },
+                    ),
+                    Insn::Iinc(slot, _) => Some(*slot as u16 + 1),
+                    _ => None,
+                })
+                .filter(|end| *end > lambda_frame_start)
+                .max();
+            if let Some(end) = lambda_frame_end {
+                let key = lambda_frame_start.max(if marker_end > 0 {
+                    new_slot_base(marker_end)
+                } else {
+                    0
+                });
+                lambda_frame.set(Some((
+                    lambda_frame_start,
+                    end - lambda_frame_start,
+                    key,
+                    end,
+                )));
+            }
             // A discarded `Unit` lambda returned by its `invoke` leaves no value, and the expansion does not
             // either (`let { m[k] = v }` as a statement).
             if std::mem::take(&mut code.lambda_discarded) && is_unit_result(&lambda) && consumed > 0
@@ -3393,9 +3484,16 @@ fn expand_call<'a>(
             // A `nop` of the body goes when kotlinc's cleanup finds it redundant in the caller
             // (`getOrNull`'s first `nop`, whose line is the call's in an `@InlineOnly` body).
             // Kotlin: compiler/backend/src/org/jetbrains/kotlin/codegen/optimization/RedundantNopsCleanupMethodTransformer.kt:transform
-            Insn::Op(op::NOP) if library.inline_only && !code.in_reference => code.optional_nop(),
+            Insn::Op(op::NOP) if !code.in_reference => code.optional_nop(),
             Insn::Op(opcode) => code.op(*opcode),
             Insn::Var(opcode, slot) => {
+                meet_late(
+                    code,
+                    insns,
+                    index,
+                    *slot as u32,
+                    matches!(*opcode, op::LLOAD | op::DLOAD | op::LSTORE | op::DSTORE),
+                );
                 // A library local stored from another local keeps that local's source (`acc = initial`).
                 if *opcode == op::ASTORE {
                     let element = match index.checked_sub(3).and_then(|i| insns.get(i..index)) {
@@ -3552,6 +3650,7 @@ fn expand_call<'a>(
                 }
             }
             Insn::Iinc(slot, increment) => {
+                meet_late(code, insns, index, *slot as u32, false);
                 code.insn(Insn::Iinc(i32::from(new_slot(*slot as u32)), *increment))
             }
             Insn::Jump(opcode, label) => {

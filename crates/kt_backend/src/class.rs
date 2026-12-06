@@ -4385,9 +4385,12 @@ fn companion_class<'a>(
                     getter_flags: if jvm_field { DEFAULT_FLAGS } else { 0 },
                     arguments: code::type_argument_refs(&[], &[], &property.ty)?,
                     type_parameter: None,
-                    // The field's descriptor is written when the value class erases to another type.
-                    field_descriptor: crate::mangle::is_value(&property.ty)
-                        .then(|| descriptor.clone()),
+                    // The field's descriptor is written when the value class erases to another type,
+                    // or when the type is an anonymous class, whose class id does not map to it.
+                    // Kotlin: compiler/fir/fir2ir/jvm-backend/src/org/jetbrains/kotlin/fir/backend/jvm/FirJvmSerializerExtension.kt:requiresPropertySignature
+                    field_descriptor: (crate::mangle::is_value(&property.ty)
+                        || anonymous_class_type(&property.ty))
+                    .then(|| descriptor.clone()),
                     // A `@JvmField` with a constant initializer (`"empty"`) also has `HAS_CONSTANT`.
                     flags: if jvm_field {
                         519 | if has_const_init { HAS_CONSTANT_BIT } else { 0 }
@@ -5532,7 +5535,9 @@ fn anonymous_class<'a>(
             getter_flags: 0,
             arguments: code::type_argument_refs(&enclosing_scope, &[], &property.ty)?,
             type_parameter: code::type_parameter_reference(&enclosing_scope, &[], &property.ty),
-            field_descriptor: None,
+            // An anonymous class's type does not map back to its descriptor, which is written.
+            // Kotlin: compiler/fir/fir2ir/jvm-backend/src/org/jetbrains/kotlin/fir/backend/jvm/FirJvmSerializerExtension.kt:requiresPropertySignature
+            field_descriptor: anonymous_class_type(&property.ty).then(|| descriptor.clone()),
             flags: if private {
                 514
             } else if overriding {
@@ -5778,7 +5783,25 @@ fn anonymous_class<'a>(
         None,
         &[],
     );
+    // An object made by a property initializer of an anonymous object is enclosed by that object's
+    // constructor, whose descriptor is known once the object is lowered (an empty descriptor here,
+    // which the module fills in).
+    // Kotlin: compiler/ir/backend.jvm/codegen/src/org/jetbrains/kotlin/backend/jvm/codegen/ClassCodegen.kt:generateInnerAndOuterClasses
+    let anonymous_owner = checked
+        .property_owner
+        .as_ref()
+        .map(kt_front::names::ClassId::internal_name)
+        .filter(|owner| {
+            owner.contains('$')
+                && owner
+                    .rsplit('$')
+                    .next()
+                    .is_some_and(|last| last.chars().all(|c| c.is_ascii_digit()))
+        });
     let outer = match &checked.enclosing {
+        _ if let Some(owner) = anonymous_owner => {
+            Some((owner, Some(("<init>".to_owned(), String::new()))))
+        }
         Some(enclosing) => {
             let owner = match &enclosing.origin {
                 Origin::Source { file } if matches!(enclosing.owner, Owner::Package { .. }) => {

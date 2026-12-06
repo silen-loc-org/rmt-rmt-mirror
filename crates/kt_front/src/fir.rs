@@ -171,6 +171,10 @@ pub struct Lambda<'a> {
     /// The abstract method of the functional interface that the lambda is converted to, when it is
     /// not a function type (`Filter { ... }`).
     pub sam: Option<(ClassId, Rc<FunctionSymbol<'a>>)>,
+    /// The SAM conversion goes through a function value: the lambda is a `FunctionN`, which a
+    /// wrapper method adapts to the interface (a lambda given to a JDK member of a mapped collection
+    /// class, `keys.removeIf { }`).
+    pub sam_via_function: bool,
     /// Source-order 1-based local-class number within the enclosing function (`$1`, `$2`, ...),
     /// shared with anonymous objects and callable references (`0` when nested or outside a function).
     pub local_number: u32,

@@ -288,7 +288,25 @@ pub fn compile<'a>(
     }
     // The members that other classes use of a class's private members are added once every class
     // of the module is lowered, so that all the requests are known.
+    // An object made by a property initializer of an anonymous object names that object's
+    // constructor, known now that every class is lowered.
+    let constructors: std::collections::HashMap<String, String> = pending
+        .iter()
+        .filter_map(|(_, class)| {
+            let init = class
+                .methods
+                .iter()
+                .find(|method| method.name == "<init>")?;
+            Some((class.name.clone(), init.descriptor.clone()))
+        })
+        .collect();
     for (index, mut class) in pending {
+        if let Some((owner, Some((_, descriptor)))) = &mut class.outer
+            && descriptor.is_empty()
+            && let Some(init) = constructors.get(owner.as_str())
+        {
+            descriptor.clone_from(init);
+        }
         let members = shared.members_of(&class.name);
         if !members.is_empty() {
             let line = shared.class_line(&class.name);

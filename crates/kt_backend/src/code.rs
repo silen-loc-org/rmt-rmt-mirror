@@ -9454,7 +9454,7 @@ fn if_value<'a>(
     code.branch_block = matches!(then, Expr::Block { .. });
     let pushed = expression(code, facades, then);
     code.branch_block = false;
-    let pushed = pushed?;
+    let pushed = box_branch(code, pushed?, result);
     check_branch(&pushed, result)?;
     cast_generic_branch(code, then, &pushed, result);
     let end = code.new_label();
@@ -9468,7 +9468,7 @@ fn if_value<'a>(
     code.branch_block = matches!(otherwise, Expr::Block { .. });
     let pushed = expression(code, facades, otherwise);
     code.branch_block = false;
-    let pushed = pushed?;
+    let pushed = box_branch(code, pushed?, result);
     check_branch(&pushed, result)?;
     cast_generic_branch(code, otherwise, &pushed, result);
     code.mark(end);
@@ -9503,6 +9503,17 @@ fn cast_generic_branch(code: &mut Code<'_>, branch: &Expr<'_>, pushed: &str, res
             op::CHECKCAST,
             result[1..result.len() - 1].to_owned(),
         ));
+    }
+}
+
+/// A primitive branch of an `if` value of a reference type (`if (c) null else s.length` of `Int?`)
+/// is boxed, as kotlinc coerces each branch to the `if`'s type.
+// Kotlin: compiler/ir/backend.jvm/codegen/src/org/jetbrains/kotlin/backend/jvm/codegen/ExpressionCodegen.kt:visitWhen
+fn box_branch(code: &mut Code<'_>, pushed: String, result: &str) -> String {
+    if !pushed.starts_with(['L', '[']) && pushed != "V" && result.starts_with('L') {
+        crate::lambda::box_value(code, &pushed)
+    } else {
+        pushed
     }
 }
 

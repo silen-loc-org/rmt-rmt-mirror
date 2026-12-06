@@ -111,6 +111,8 @@ pub struct FunctionFlags {
     pub jvm_static: bool,
     /// `@JvmOverloads`: the JVM overloads that leave out the trailing defaulted parameters.
     pub jvm_overloads: bool,
+    /// `@Synchronized`: the JVM method is `synchronized`.
+    pub synchronized: bool,
     pub is_override: bool,
     /// `@Throws(...)`: exception classes declared on the JVM method's `Exceptions` attribute.
     pub throws: Vec<ClassId>,

@@ -524,6 +524,29 @@ pub fn lambda<'a>(
     if anchor != 0 {
         code.line(anchor);
     }
+    // A lambda given to a JDK member of a mapped collection class is a function value first, which
+    // a wrapper method then adapts to the interface (derived from kotlinc output: `keys.removeIf { }`
+    // has `remove$lambda$2` and `remove$lambda$3(Function1, Object)`).
+    if lambda.sam_via_function
+        && let Some((owner, sam)) = &lambda.sam
+    {
+        let mut plain = lambda.clone();
+        plain.sam = None;
+        plain.sam_via_function = false;
+        // The function value's parameters take the collection's element type, which is not
+        // nullable: the lambda checks them as a Kotlin lambda does (derived from kotlinc output:
+        // `remove$lambda$2` checks `it`).
+        if let Type::Class { args, .. } = &mut plain.ty {
+            let inputs = args.len().saturating_sub(1);
+            for argument in &mut args[..inputs] {
+                if let TypeArg::Type(_, ty @ (Type::Class { .. } | Type::Flexible(..))) = argument {
+                    *ty = ty.clone().with_nullable(false);
+                }
+            }
+        }
+        let function = self::lambda(code, facades, &plain)?;
+        return sam_wrapper(code, facades, owner, sam, &function, lambda.line);
+    }
     // Every lambda of a body takes the next ordinal of the body, as its class (if it is one) is named by it.
     let ordinal = std::mem::take(&mut code.reference_ordinal);
     code.reference_ordinal = ordinal + 1;
@@ -874,6 +897,120 @@ pub fn lambda<'a>(
             Constant::MethodType(erased),
             Constant::Handle(implementation),
             Constant::MethodType(instantiated),
+        ],
+    ));
+    Ok(interface)
+}
+
+/// The SAM conversion of a function value on the stack: a static method of the class takes the
+/// function (`$tmp0`) and the interface method's parameters (`p0`, ..), calls `invoke`, and returns
+/// its value as the interface method's result; an `invokedynamic` makes the interface value of it.
+// Kotlin: compiler/ir/backend.jvm/lower/src/org/jetbrains/kotlin/backend/jvm/lower/indy/LambdaMetafactoryArguments.kt
+fn sam_wrapper<'a>(
+    code: &mut Code<'a>,
+    facades: &Module<'a>,
+    owner: &kt_front::names::ClassId,
+    sam: &kt_front::symbols::FunctionSymbol<'a>,
+    function: &str,
+    line: u32,
+) -> Result<String, String> {
+    let ordinal = code.next_lambda_index(facades);
+    let name = if code.is_lambda {
+        format!("{}${ordinal}", code.function_name)
+    } else {
+        format!("{}$lambda${ordinal}", code.function_name)
+    };
+    let erased = code::function_descriptor(sam)?;
+    let close = erased.rfind(')').unwrap_or(0);
+    let erased_params = split_descriptor_params(&erased[1..close]);
+    let erased_ret = erased[close + 1..].to_owned();
+    let descriptor = format!("({function}{}){erased_ret}", erased_params.concat());
+    let mut body = code.lambda_child(&name);
+    let start = body.new_label();
+    body.mark(start);
+    let function_slot = body.anonymous_parameter("$tmp0", function, start);
+    let mut slots = Vec::new();
+    for (index, parameter) in erased_params.iter().enumerate() {
+        slots.push((
+            body.anonymous_parameter(&format!("p{index}"), parameter, start),
+            parameter.clone(),
+        ));
+    }
+    if line != 0 {
+        body.line(line);
+    }
+    body.insn(Insn::Var(op::ALOAD, i32::from(function_slot)));
+    for (slot, parameter) in &slots {
+        body.load(parameter, *slot);
+        if !parameter.starts_with(['L', '[']) {
+            box_value(&mut body, parameter);
+        }
+    }
+    let arity = erased_params.len();
+    body.insn(Insn::Method(
+        op::INVOKEINTERFACE,
+        function[1..function.len() - 1].to_owned(),
+        "invoke".to_owned(),
+        format!("({})Ljava/lang/Object;", OBJECT.repeat(arity)),
+        true,
+    ));
+    match erased_ret.as_str() {
+        "V" => {
+            body.op(op::POP);
+            body.op(op::RETURN);
+        }
+        ret if !ret.starts_with(['L', '[']) => {
+            unbox_result(&mut body, ret)?;
+            body.return_value(ret);
+        }
+        ret => {
+            if ret != OBJECT {
+                body.insn(Insn::Type(op::CHECKCAST, ret[1..ret.len() - 1].to_owned()));
+            }
+            body.return_value(ret);
+        }
+    }
+    let end = body.new_label();
+    body.mark(end);
+    code.lambdas.push(MethodNode {
+        access: if facades.is_interface(&code.owner) {
+            op::ACC_PRIVATE | op::ACC_STATIC
+        } else {
+            op::ACC_PRIVATE | op::ACC_STATIC | op::ACC_FINAL
+        },
+        name: name.clone(),
+        descriptor: descriptor.clone(),
+        signature: None,
+        exceptions: Vec::new(),
+        visible_annotations: Vec::new(),
+        invisible_annotations: Vec::new(),
+        visible_parameter_annotations: Vec::new(),
+        invisible_parameter_annotations: Vec::new(),
+        code: Some(body.finish(end)),
+    });
+    let interface = format!("L{};", code::jvm_name(&owner.internal_name()));
+    let implementation = Handle {
+        tag: op::H_INVOKESTATIC,
+        owner: code.owner.clone(),
+        name,
+        descriptor,
+        is_interface: facades.is_interface(&code.owner),
+    };
+    let bootstrap = Handle {
+        tag: op::H_INVOKESTATIC,
+        owner: "java/lang/invoke/LambdaMetafactory".to_owned(),
+        name: "metafactory".to_owned(),
+        descriptor: METAFACTORY.to_owned(),
+        is_interface: false,
+    };
+    code.insn(Insn::InvokeDynamic(
+        code::method_name(sam),
+        format!("({function}){interface}"),
+        bootstrap,
+        vec![
+            Constant::MethodType(erased.clone()),
+            Constant::Handle(implementation),
+            Constant::MethodType(erased),
         ],
     ));
     Ok(interface)
