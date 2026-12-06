@@ -1579,6 +1579,7 @@ impl<'a> Code<'a> {
         }
         // The spill sites are instruction indices, so the `nop`s go after they are rewritten.
         let insns = remove_box_unbox(insns);
+        let (insns, locals) = remove_boxed_locals(insns, locals, self.parameter_end);
         let insns = remove_null_casts(insns);
         let insns = simplify_known_safe_call_patterns(insns, &self.lines, &self.handlers);
         let (insns, locals) = remove_unused_local_variables(insns, locals, self.parameter_end);
@@ -6226,6 +6227,138 @@ fn remove_null_casts(insns: Vec<Insn>) -> Vec<Insn> {
         out.push(insn);
     }
     out
+}
+
+/// kotlinc's redundant boxing elimination of a boxed local: a primitive boxed and stored into a
+/// temporary (`Integer.valueOf; astore n`, the receiver of an inlined `also`) whose every load is
+/// unboxed at once (`aload n; checkcast Number; intValue`) or used as the primitive (`aload n;
+/// ireturn`) keeps the primitive in the local. A two-slot value takes one more slot: the locals
+/// after it move up by one.
+// Kotlin: compiler/backend/src/org/jetbrains/kotlin/codegen/optimization/boxing/RedundantBoxingMethodTransformer.kt:transform
+fn remove_boxed_locals(
+    mut insns: Vec<Insn>,
+    mut locals: Vec<LocalVariableNode>,
+    parameter_end: u16,
+) -> (Vec<Insn>, Vec<LocalVariableNode>) {
+    let unbox_name = |primitive: &str| match primitive {
+        "I" => Some(("intValue", op::ILOAD, op::ISTORE, op::IRETURN)),
+        "J" => Some(("longValue", op::LLOAD, op::LSTORE, op::LRETURN)),
+        "D" => Some(("doubleValue", op::DLOAD, op::DSTORE, op::DRETURN)),
+        "F" => Some(("floatValue", op::FLOAD, op::FSTORE, op::FRETURN)),
+        "C" | "Z" | "S" | "B" => Some(match primitive {
+            "C" => "charValue",
+            "Z" => "booleanValue",
+            "S" => "shortValue",
+            _ => "byteValue",
+        })
+        .map(|name| (name, op::ILOAD, op::ISTORE, op::IRETURN)),
+        _ => None,
+    };
+    let mut index = 0;
+    while index + 1 < insns.len() {
+        let Insn::Method(op::INVOKESTATIC, wrapper, name, descriptor, false) = &insns[index] else {
+            index += 1;
+            continue;
+        };
+        let Some(Insn::Var(op::ASTORE, slot)) = insns.get(index + 1) else {
+            index += 1;
+            continue;
+        };
+        let slot = *slot;
+        if name != "valueOf"
+            || descriptor.len() <= 3
+            || !descriptor[2..].starts_with(')')
+            || (slot as u16) < parameter_end
+            || locals.iter().any(|local| local.index == slot)
+        {
+            index += 1;
+            continue;
+        }
+        let primitive = descriptor[1..2].to_owned();
+        let wrapper = wrapper.clone();
+        let Some((unbox, load, store, ret)) = unbox_name(&primitive) else {
+            index += 1;
+            continue;
+        };
+        // Each load and how many instructions after it its unboxing takes.
+        let mut loads: Vec<(usize, Vec<usize>)> = Vec::new();
+        let mut ok = true;
+        for (at, insn) in insns.iter().enumerate() {
+            match insn {
+                Insn::Var(op::ASTORE, s) if *s == slot && at == index + 1 => {}
+                Insn::Var(op::ALOAD, s) if *s == slot => {
+                    let next = at + 1;
+                    match insns.get(next) {
+                        Some(Insn::Type(op::CHECKCAST, class))
+                            if (*class == wrapper || class == "java/lang/Number")
+                                && matches!(insns.get(next + 1), Some(Insn::Method(op::INVOKEVIRTUAL, owner, method, unboxed, _))
+                                    if (*owner == wrapper || owner == "java/lang/Number")
+                                        && method == unbox
+                                        && *unboxed == format!("(){primitive}")) =>
+                        {
+                            loads.push((at, vec![next, next + 1]));
+                        }
+                        Some(Insn::Method(op::INVOKEVIRTUAL, owner, method, unboxed, _))
+                            if (*owner == wrapper || owner == "java/lang/Number")
+                                && method == unbox
+                                && *unboxed == format!("(){primitive}") =>
+                        {
+                            loads.push((at, vec![next]));
+                        }
+                        _ => match insns[next..]
+                            .iter()
+                            .find(|insn| !matches!(insn, Insn::Label(_)))
+                        {
+                            Some(Insn::Op(code)) if *code == ret => loads.push((at, Vec::new())),
+                            Some(Insn::Var(code, _)) if *code == store => {
+                                loads.push((at, Vec::new()));
+                            }
+                            _ => ok = false,
+                        },
+                    }
+                }
+                Insn::Var(_, s) | Insn::Iinc(s, _) if *s == slot => ok = false,
+                _ => {}
+            }
+            if !ok {
+                break;
+            }
+        }
+        if !ok || loads.is_empty() {
+            index += 1;
+            continue;
+        }
+        let wide = matches!(primitive.as_str(), "J" | "D");
+        let mut remove: HashSet<usize> = HashSet::new();
+        remove.insert(index);
+        insns[index + 1] = Insn::Var(store, slot);
+        for (at, unboxing) in loads {
+            insns[at] = Insn::Var(load, slot);
+            remove.extend(unboxing);
+        }
+        if wide {
+            for (at, insn) in insns.iter_mut().enumerate() {
+                if at == index + 1 {
+                    continue;
+                }
+                match insn {
+                    Insn::Var(_, s) | Insn::Iinc(s, _) if *s > slot => *s += 1,
+                    _ => {}
+                }
+            }
+            for local in &mut locals {
+                if local.index > slot {
+                    local.index += 1;
+                }
+            }
+        }
+        let mut position = 0;
+        insns.retain(|_| {
+            position += 1;
+            !remove.contains(&(position - 1))
+        });
+    }
+    (insns, locals)
 }
 
 fn remove_box_unbox(insns: Vec<Insn>) -> Vec<Insn> {

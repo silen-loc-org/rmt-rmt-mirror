@@ -4751,11 +4751,20 @@ fn inline_lambda_body<'a>(
                     // A void call (`println(this)`) inside `@InlineOnly` `apply`/`also` emits one
                     // `nop` on the closing `}` (or call) line, with no follow-up `unit_nop_pending`.
                     // A `Unit` the library keeps (`use { it.mark(1) }` stores it) emits none.
+                    // kotlinc's mark is deduplicated: a body that ends on the closing line after a
+                    // plain call (`also { g(1) }`) emits no `nop`; an inline call (`println`) resets it.
+                    // Kotlin: compiler/ir/backend.jvm/codegen/src/org/jetbrains/kotlin/backend/jvm/codegen/LineNumberMapper.kt:markLineNumber
                     if matches!(following.first(), Some(Insn::Op(op::POP))) {
-                        if let Some(line) = lambda_end.or(call_line) {
-                            raw_line(code, line);
+                        let line = lambda_end.or(call_line);
+                        if line.is_none_or(|line| {
+                            code.line_reset_at == Some(code.line_count())
+                                || code.last_line() != Some(line)
+                        }) {
+                            if let Some(line) = line {
+                                raw_line(code, line);
+                            }
+                            code.op(op::NOP);
                         }
-                        code.op(op::NOP);
                     }
                 }
             }
