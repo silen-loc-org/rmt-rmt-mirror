@@ -1594,6 +1594,7 @@ impl<'a> Code<'a> {
         let (insns, locals) = remove_boxed_locals(insns, locals, self.parameter_end);
         let insns = remove_null_casts(insns);
         let insns = simplify_known_safe_call_patterns(insns, &self.lines, &self.handlers);
+        let insns = optimize_temporary_vals(insns, &locals, &self.handlers, self.parameter_end);
         let (insns, locals) = remove_unused_local_variables(insns, locals, self.parameter_end);
         let (insns, lines, handlers) = eliminate_dead_code(insns, self.lines, self.handlers);
         let insns = remove_redundant_gotos(insns, &lines);
@@ -1649,6 +1650,97 @@ impl<'a> Code<'a> {
 /// move down (a temporary whose store and load were folded leaves its slot unused). The parameters'
 /// slots are always used.
 // Kotlin: compiler/backend/src/org/jetbrains/kotlin/codegen/optimization/common/Util.kt:removeUnusedLocalVariables
+/// kotlinc's removal of a temporary stored and loaded once with nothing in between but line numbers,
+/// `nop`s and labels that no jump reaches (`astore t; aload t` of a safe call's receiver after the
+/// safe-call simplification): the value stays on the stack. Only a safe call's reference receiver
+/// with no local variable entry is handled.
+// Kotlin: compiler/backend/src/org/jetbrains/kotlin/codegen/optimization/temporaryVals/TemporaryVariablesEliminationTransformer.kt:optimizeTemporaryVals
+fn optimize_temporary_vals(
+    insns: Vec<Insn>,
+    locals: &[LocalVariableNode],
+    handlers: &[TryCatchNode],
+    parameter_end: u16,
+) -> Vec<Insn> {
+    let mut targets: HashSet<usize> = HashSet::new();
+    for insn in &insns {
+        match insn {
+            Insn::Jump(_, target) => {
+                targets.insert(*target);
+            }
+            Insn::TableSwitch {
+                default, labels, ..
+            }
+            | Insn::LookupSwitch {
+                default, labels, ..
+            } => {
+                targets.insert(*default);
+                targets.extend(labels.iter().copied());
+            }
+            _ => {}
+        }
+    }
+    for handler in handlers {
+        targets.insert(handler.handler);
+    }
+    let mut uses: HashMap<i32, Vec<usize>> = HashMap::new();
+    for (index, insn) in insns.iter().enumerate() {
+        match insn {
+            Insn::Var(opcode, slot) => {
+                uses.entry(*slot).or_default().push(index);
+                if matches!(*opcode, op::LLOAD | op::DLOAD | op::LSTORE | op::DSTORE) {
+                    uses.entry(*slot + 1).or_default().push(index);
+                }
+            }
+            Insn::Iinc(slot, _) => uses.entry(*slot).or_default().push(index),
+            _ => {}
+        }
+    }
+    let mut removed: HashSet<usize> = HashSet::new();
+    for (slot, at) in &uses {
+        if *slot < i32::from(parameter_end)
+            || at.len() != 2
+            || locals.iter().any(|local| local.index == *slot)
+        {
+            continue;
+        }
+        let (store, load) = (at[0], at[1]);
+        if !matches!(insns[store], Insn::Var(op::ASTORE, _))
+            || !matches!(insns[load], Insn::Var(op::ALOAD, _))
+        {
+            continue;
+        }
+        // Only a safe call's receiver, which the safe-call simplification left as `aload t; dup;
+        // ifnull` (an inlined parameter's store, `astore t; aload t` of `by lazy`'s `getValue`, is
+        // kept by kotlinc; derived from kotlinc output).
+        if !matches!(insns.get(load + 1), Some(Insn::Op(op::DUP)))
+            || !matches!(
+                insns.get(load + 2),
+                Some(Insn::Jump(op::IFNULL | op::IFNONNULL, _))
+            )
+        {
+            continue;
+        }
+        let clear = insns[store + 1..load].iter().all(|insn| match insn {
+            Insn::Label(label) => !targets.contains(label),
+            Insn::Op(op::NOP) => true,
+            _ => false,
+        });
+        if clear {
+            removed.insert(store);
+            removed.insert(load);
+        }
+    }
+    if removed.is_empty() {
+        return insns;
+    }
+    insns
+        .into_iter()
+        .enumerate()
+        .filter(|(index, _)| !removed.contains(index))
+        .map(|(_, insn)| insn)
+        .collect()
+}
+
 fn remove_unused_local_variables(
     mut insns: Vec<Insn>,
     mut locals: Vec<LocalVariableNode>,
@@ -6651,14 +6743,6 @@ fn simplify_known_safe_call_patterns(
                         break;
                     };
                     if next_real(load) != Some(part) {
-                        break;
-                    }
-                    // A value stored just before its load is a temporary that kotlinc keeps (a safe call on an
-                    // inline call's value: `astore t; aload t; ifnull; aload t`), not a copy to `dup`.
-                    if matches!(
-                        insns[..load].iter().rposition(|insn| !matches!(insn, Insn::Label(_))),
-                        Some(before) if matches!(insns[before], Insn::Var(op::ASTORE, s) if s == v)
-                    ) {
                         break;
                     }
                     let Some(first) = next_real(part) else { break };
@@ -11818,6 +11902,12 @@ fn safe_access<'a>(
     code.chain_null = None;
     let mut receiver_descriptor = receiver_descriptor?;
     let end = code.new_label();
+    let stacked = Expr::GetLocal {
+        id: STACKED,
+        ty: smart.clone().unwrap_or_else(|| receiver.ty()),
+        line: receiver.line(),
+    };
+    let plain = access(stacked);
     if let Some(slot) = temporary_slot {
         code.store(&receiver_descriptor, slot);
         if multiline {
@@ -11829,8 +11919,14 @@ fn safe_access<'a>(
             code.line(receiver_line);
         }
         code.load(&receiver_descriptor, slot);
-        // The access marks its own line at its first instruction.
-        if multiline {
+        // The access marks its own line at its first instruction; an extension call whose receiver
+        // is cast to its parameter's type marks it after the cast (`?.joinToString("/")` of a
+        // `List`; derived from kotlinc output).
+        let cast_extension_receiver = matches!(&plain, Expr::Call { function, extension: Some(_), .. }
+            if !function.flags.inline
+                && function.receiver.as_ref().and_then(|ty| descriptor(ty).ok())
+                    .is_some_and(|wanted| wanted.starts_with('L') && wanted != receiver_descriptor));
+        if multiline && !cast_extension_receiver {
             code.line(access_line);
         }
     } else if local_receiver {
@@ -11844,7 +11940,6 @@ fn safe_access<'a>(
         code.insn(Insn::Jump(op::IFNULL, null));
     }
     // A smart cast of the receiver to a primitive (`Long?` to `Long`) is unboxed once it is not null.
-    let ty = smart.clone().unwrap_or_else(|| receiver.ty());
     if let Some(target) = &smart
         && receiver_descriptor.starts_with('L')
         && let Ok(wanted) = descriptor(target)
@@ -11852,12 +11947,6 @@ fn safe_access<'a>(
     {
         receiver_descriptor = crate::lambda::unbox_result(code, &wanted)?;
     }
-    let stacked = Expr::GetLocal {
-        id: STACKED,
-        ty,
-        line: receiver.line(),
-    };
-    let plain = access(stacked);
     code.stacked = Some(receiver_descriptor);
     // An inline call that is a link of a chain keeps its parameters' slots while the chain goes on
     // (`header?.takeIf { }?.let(::Decision)`: the `let` takes the slots after `takeIf`'s).
