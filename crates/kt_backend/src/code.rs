@@ -3625,7 +3625,10 @@ fn expression_inner<'a>(
             Ok(descriptor)
         }
         Expr::AnonymousObject {
-            class, captures, ..
+            class,
+            captures,
+            super_params,
+            ..
         } => {
             let name = class.internal_name();
             code.insn(Insn::Type(op::NEW, name.clone()));
@@ -3637,6 +3640,10 @@ fn expression_inner<'a>(
                     Capture::This => load_current_this(code)?,
                     Capture::Receiver { key, ty } => load_receiver(code, *key, ty)?,
                 });
+            }
+            // The lifted superclass arguments were evaluated into their temporaries before `new`.
+            for (id, _) in super_params {
+                descriptors.push_str(&load_local(code, *id)?);
             }
             code.insn(Insn::Method(
                 op::INVOKESPECIAL,
@@ -4052,6 +4059,23 @@ fn expression_inner<'a>(
                     // Kotlin: compiler/ir/backend.jvm/codegen/src/org/jetbrains/kotlin/backend/jvm/codegen/ExpressionCodegen.kt:visitReturn
                     if *line != 0 {
                         code.line(*line);
+                    }
+                    // A value of a subclass or an implementation is cast to the declared result, as an
+                    // expression body's is (`return object : Base(..) {}`, `return sub` for `Base`);
+                    // a `null` is not (derived from kotlinc output).
+                    let declared = code
+                        .function_descriptor
+                        .rfind(')')
+                        .map(|close| code.function_descriptor[close + 1..].to_owned());
+                    if let Some(wanted) = &declared
+                        && descriptor.starts_with('L')
+                        && wanted.starts_with('L')
+                        && descriptor != *wanted
+                        && wanted != OBJECT_DESCRIPTOR
+                        && !matches!(value.as_ref(), Expr::Const { value: kt_front::fir::Constant::Null, .. })
+                    {
+                        code.insn(Insn::Type(op::CHECKCAST, wanted[1..wanted.len() - 1].to_owned()));
+                        descriptor = wanted.clone();
                     }
                     // A primitive returned from a function whose result is boxed (`Int?`) is boxed.
                     let wanted = code

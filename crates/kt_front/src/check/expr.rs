@@ -3186,15 +3186,128 @@ impl<'s, 'a> Checker<'s, 'a> {
             None => Box::leak(Box::new(empty)),
         };
         let end_line = body.end_line;
-        let (id, _, captures) =
-            self.check_anonymous_members(id, body, types, super_call, delegates, line)?;
-        Ok(Expr::AnonymousObject {
+        // kotlinc lifts the superclass call's non-trivial arguments out of the object (its
+        // `AnonymousObjectSuperConstructorLowering`): they are evaluated first, by the enclosing code.
+        let mut lifted = Vec::new();
+        let super_call = match super_call {
+            Some(call) => Some(self.lift_super_call(call, &mut lifted)?),
+            None => None,
+        };
+        let super_params: Vec<(LocalId, Type)> =
+            lifted.iter().map(|(id, ty, _)| (*id, ty.clone())).collect();
+        let (id, _, captures) = self.check_anonymous_members(
+            id,
+            body,
+            types,
+            super_call,
+            super_params.clone(),
+            delegates,
+            line,
+        )?;
+        let object = Expr::AnonymousObject {
             class: id.clone(),
             ty: Type::simple(id),
             line,
             end_line,
             captures,
+            super_params,
+        };
+        if lifted.is_empty() {
+            return Ok(object);
+        }
+        let ty = object.ty();
+        let mut statements: Vec<Statement<'a>> = lifted
+            .into_iter()
+            .map(|(id, _, value)| Statement::Local {
+                id,
+                value: Some(value),
+                line,
+            })
+            .collect();
+        statements.push(Statement::Expr(object));
+        Ok(Expr::Block {
+            statements,
+            ty,
+            line,
+            end_line,
         })
+    }
+
+    /// The superclass call of an anonymous object with its non-trivial arguments lifted: each is
+    /// declared as a temporary of the enclosing code (`lifted`, with its type and value) and read
+    /// by the call instead.
+    fn lift_super_call(
+        &mut self,
+        call: Expr<'a>,
+        lifted: &mut Vec<(LocalId, Type, Expr<'a>)>,
+    ) -> Result<Expr<'a>, String> {
+        let Expr::New {
+            constructor,
+            type_args,
+            args,
+            ty,
+            line,
+            end_line,
+        } = call
+        else {
+            return Ok(call);
+        };
+        let mut lifted_args = Vec::with_capacity(args.len());
+        for argument in args {
+            lifted_args.push(match argument {
+                Argument::Value(value) => Argument::Value(self.lift_super_value(value, lifted)),
+                Argument::Default => Argument::Default,
+                Argument::Vararg(..) => {
+                    return Err(
+                        "an anonymous object whose superclass call takes a vararg is not lowered yet"
+                            .to_owned(),
+                    );
+                }
+            });
+        }
+        Ok(Expr::New {
+            constructor,
+            type_args,
+            args: lifted_args,
+            ty,
+            line,
+            end_line,
+        })
+    }
+
+    /// One superclass call argument: a constant, a local, `this`, or a cast of one of those stays in
+    /// the call (a cast's operand is lifted when it is not one of those); any other value is lifted.
+    fn lift_super_value(
+        &mut self,
+        value: Expr<'a>,
+        lifted: &mut Vec<(LocalId, Type, Expr<'a>)>,
+    ) -> Expr<'a> {
+        match value {
+            Expr::Const { .. } | Expr::GetLocal { .. } | Expr::This { .. } => value,
+            Expr::TypeOp {
+                operator,
+                operand,
+                target,
+                ty,
+                line,
+            } => {
+                let operand = self.lift_super_value(*operand, lifted);
+                Expr::TypeOp {
+                    operator,
+                    operand: Box::new(operand),
+                    target,
+                    ty,
+                    line,
+                }
+            }
+            other => {
+                let ty = other.ty();
+                let line = other.line();
+                let id = self.declare_local("<super>", ty.clone(), LocalKind::Temporary, line);
+                lifted.push((id, ty.clone(), other));
+                Expr::GetLocal { id, ty, line }
+            }
+        }
     }
 
     /// Binds the type parameters of a declared receiver (`Collection<T>`) to the type that the receiver

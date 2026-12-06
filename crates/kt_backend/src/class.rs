@@ -5524,6 +5524,18 @@ fn anonymous_class<'a>(
             },
         });
     }
+    // The superclass call's lifted arguments come after the captured values, each read through its
+    // temporary's id (kotlinc's `$super_call_param$N` parameters).
+    for (index, (id, ty)) in checked.super_params.iter().enumerate() {
+        captured_values.push(AnonymousParameter {
+            field: None,
+            parameter: format!("$super_call_param${}", index + 1),
+            descriptor: code::descriptor(ty)?,
+            local: Some(*id),
+            generic: parameter_generic_signature(ty, facades)?,
+            receiver: None,
+        });
+    }
     // The body properties with an initializer are fields, set by the constructor after the superclass
     // call, as a named class's are. kotlinc lists declared property fields before synthetic captures.
     let mut property_fields = Vec::new();

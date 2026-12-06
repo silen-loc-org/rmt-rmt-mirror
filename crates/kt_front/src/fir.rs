@@ -405,6 +405,10 @@ pub enum Expr<'a> {
         /// The line of the closing `}` of the object's body.
         end_line: u32,
         captures: Vec<Capture>,
+        /// The superclass call arguments lifted out of the object (kotlinc's
+        /// `AnonymousObjectSuperConstructorLowering`): each is a temporary of the enclosing block,
+        /// passed to the constructor after the captured values, in order.
+        super_params: Vec<(LocalId, Type)>,
     },
     /// `x++`, `--x`: the variable or property, the `inc`/`dec` function, and whether it is a prefix.
     IncDec {

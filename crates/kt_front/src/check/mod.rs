@@ -168,6 +168,9 @@ pub struct CheckedClass<'a> {
     /// The captures that only the superclass call of an anonymous object takes: constructor
     /// parameters, which are not fields.
     pub super_captures: Vec<Capture>,
+    /// The superclass call arguments that kotlinc lifts to the call site (an anonymous object's):
+    /// the temporaries that the `super_call` reads, in order, after the captured values.
+    pub super_params: Vec<(LocalId, Type)>,
     pub functions: Vec<CheckedFunction<'a>>,
     /// The body properties of the class, in declaration order, with their initializers.
     pub property_initializers: Vec<CheckedProperty<'a>>,
@@ -187,6 +190,62 @@ pub struct CheckedClass<'a> {
     pub entry_calls: Vec<Option<Expr<'a>>>,
     /// The table of the locals that the entries' arguments declare (a lambda's `it`).
     pub entry_locals: Vec<Local>,
+}
+
+/// The superclass call of an anonymous object without its lifted arguments, which the enclosing code
+/// evaluates: their captures are not the object's, so the object's captures are computed without them.
+fn without_lifted<'a>(call: &Expr<'a>, lifted: &[(LocalId, Type)]) -> Expr<'a> {
+    fn value<'a>(expr: &Expr<'a>, lifted: &[(LocalId, Type)]) -> Expr<'a> {
+        match expr {
+            Expr::GetLocal { id, ty, line }
+                if lifted.iter().any(|(lifted_id, _)| lifted_id == id) =>
+            {
+                Expr::Const {
+                    value: fir::Constant::Int(0),
+                    ty: ty.clone(),
+                    line: *line,
+                }
+            }
+            Expr::TypeOp {
+                operator,
+                operand,
+                target,
+                ty,
+                line,
+            } => Expr::TypeOp {
+                operator: *operator,
+                operand: Box::new(value(operand, lifted)),
+                target: target.clone(),
+                ty: ty.clone(),
+                line: *line,
+            },
+            other => other.clone(),
+        }
+    }
+    match call {
+        Expr::New {
+            constructor,
+            type_args,
+            args,
+            ty,
+            line,
+            end_line,
+        } => Expr::New {
+            constructor: constructor.clone(),
+            type_args: type_args.clone(),
+            args: args
+                .iter()
+                .map(|argument| match argument {
+                    fir::Argument::Value(expr) => fir::Argument::Value(value(expr, lifted)),
+                    other => other.clone(),
+                })
+                .collect(),
+            ty: ty.clone(),
+            line: *line,
+            end_line: *end_line,
+        },
+        other => other.clone(),
+    }
 }
 
 /// The outer class of a companion object, which holds it in a field. `None` for other classes.
@@ -910,6 +969,7 @@ impl<'s, 'a> Checker<'s, 'a> {
                             vec![Type::simple(id.clone())],
                             None,
                             Vec::new(),
+                            Vec::new(),
                             entry.line,
                         )?
                         .1;
@@ -954,6 +1014,7 @@ impl<'s, 'a> Checker<'s, 'a> {
             delegates,
             super_locals,
             super_captures: Vec::new(),
+            super_params: Vec::new(),
             functions: checked_functions,
             captures: Vec::new(),
             constructor_defaults,
@@ -1171,12 +1232,14 @@ impl<'s, 'a> Checker<'s, 'a> {
 
     /// The anonymous class of an enum entry's body or an object expression: registered with its
     /// members, then its member bodies are checked with it as `this`.
+    #[allow(clippy::too_many_arguments)]
     pub fn check_anonymous_members(
         &mut self,
         id: ClassId,
         body: &'a ast::ClassBody,
         supertypes: Vec<Type>,
         super_call: Option<Expr<'a>>,
+        lifted: Vec<(LocalId, Type)>,
         delegates: Vec<CheckedDelegate<'a>>,
         line: u32,
     ) -> Result<(ClassId, usize, Vec<Capture>), String> {
@@ -1339,11 +1402,12 @@ impl<'s, 'a> Checker<'s, 'a> {
             &member_receivers,
             &self.local_captures,
         );
+        // The lifted arguments are not the object's: their captures belong to the enclosing code.
         let super_body = super_call.as_ref().map(|call| Body {
             locals: Vec::new(),
             parameters: Vec::new(),
             defaults: Vec::new(),
-            body: Some(call.clone()),
+            body: Some(without_lifted(call, &lifted)),
             receiver_key: None,
             return_key: None,
         });
@@ -1421,6 +1485,7 @@ impl<'s, 'a> Checker<'s, 'a> {
             delegates,
             super_locals: Vec::new(),
             super_captures: Vec::new(),
+            super_params: lifted,
             functions: checked_functions,
             captures: captures.clone(),
             constructor_defaults: Vec::new(),
