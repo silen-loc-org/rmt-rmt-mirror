@@ -396,7 +396,15 @@ pub(crate) fn lower_body<'a>(
             ..
         } if return_descriptor == "V" => {
             block_statements(code, facades, statements)?;
-            code.line_forced(*end_line);
+            // A closing line that is the line of the last statement has no entry of its own (`{ task.run() }`),
+            // unless that statement is an inline call, whose expansion leaves the return its own entry (`{ println(1) }`).
+            let ends_inline_call = matches!(
+                statements.last(),
+                Some(Statement::Expr(Expr::Call { function, .. })) if function.flags.inline
+            );
+            if ends_inline_call || code.last_line() != Some(*end_line) {
+                code.line_forced(*end_line);
+            }
             code.op(op::RETURN);
             Ok(())
         }
@@ -470,7 +478,9 @@ pub(crate) fn lower_body<'a>(
             checked_platform_return(code, expression_body, &pushed, return_descriptor);
             if return_descriptor == "V" {
                 discard(code, &pushed);
-                code.line_forced(line);
+                if expression_body.line() != line {
+                    code.line_forced(line);
+                }
                 code.op(op::RETURN);
             } else if return_descriptor == UNIT {
                 discard(code, &pushed);
