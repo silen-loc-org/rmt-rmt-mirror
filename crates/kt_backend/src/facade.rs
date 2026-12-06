@@ -2172,6 +2172,12 @@ pub fn lower_function<'a>(
                     code.drop_repeated_line(before);
                 }
                 code.return_value(return_descriptor);
+            } else if pushed.starts_with('[') && return_descriptor.starts_with('[') {
+                // An array of another element class is cast to the declared return array (`toTypedArray()`
+                // of a `List<String>` for `Array<String>`).
+                code.insn(Insn::Type(op::CHECKCAST, return_descriptor.to_owned()));
+                code::closing_line_of(&mut code, expression);
+                code.return_value(return_descriptor);
             } else if pushed.starts_with('L') && return_descriptor.starts_with('L') {
                 // A value of a subclass or an implementation is cast to the declared return type.
                 let expanded = matches!(expression, Expr::Call { function, .. } if function.flags.inline)
