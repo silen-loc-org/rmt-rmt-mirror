@@ -277,6 +277,8 @@ pub struct Code<'a> {
     /// Set when the last line entry is the line an inline call's expansion ends on: a `checkcast` of
     /// its value that follows is still on the expansion's last line, before the entry.
     pub(crate) line_after_expansion: bool,
+    /// The line written again after a merged primitive value of an inline call is unboxed.
+    pub(crate) unbox_line: Option<u32>,
     /// The number of line entries when the last inline expansion ended: kotlinc forgets its last
     /// line there, so the next mark of any line writes an entry.
     pub(crate) line_reset_at: Option<usize>,
@@ -2355,7 +2357,11 @@ fn expression_value<'a>(
     {
         let wanted = descriptor(&expr.ty())?;
         if matches!(wanted.as_str(), "I" | "Z" | "C" | "J" | "D" | "F") {
-            return crate::lambda::unbox_result(code, &wanted);
+            let unboxed = crate::lambda::unbox_result(code, &wanted);
+            if let Some(line) = code.unbox_line.take() {
+                code.line_again(line);
+            }
+            return unboxed;
         }
         // An inlined library call with a lambda leaves the value of the lambda, which has the call's
         // type. Otherwise the library's own erased value is cast to the call's type.
@@ -3492,12 +3498,14 @@ fn expression_inner<'a>(
             }
             // A primitive elvis over a wrapper (`(length ?: 0L).toInt()` with `length: Long?`): the
             // left value is unboxed where it is not null, and the right primitive is computed where it
-            // is (kotlinc 2.4.21, measured on `jvm15g9f`).
+            // is (kotlinc 2.4.21, measured on `jvm15g9f`). A right value that throws (`toIntOrNull() ?:
+            // throw ..`) takes the same shape (derived from kotlinc output, `ParserKt.parseStatus`).
             if let Ok(wanted) = self::descriptor(&expr.ty())
                 && !wanted.starts_with('L')
                 && wanted != "V"
                 && crate::lambda::boxed(&wanted) == descriptor
-                && self::descriptor(&right.ty()).is_ok_and(|right| right == wanted)
+                && (is_nothing(&right.ty())
+                    || self::descriptor(&right.ty()).is_ok_and(|right| right == wanted))
             {
                 let null = code.new_label();
                 let end = code.new_label();
@@ -4477,7 +4485,7 @@ pub fn push_constant(code: &mut Code<'_>, constant: &Constant, descriptor: &str)
     }
 }
 
-fn constant_int(expr: &Expr<'_>) -> Option<i32> {
+pub(crate) fn constant_int(expr: &Expr<'_>) -> Option<i32> {
     constant_int_in(expr, None)
 }
 
@@ -10536,8 +10544,11 @@ fn statement_after<'a>(
             // inline call, whose body's locals come after the local.
             // A `$default` call with a `vararg` (`split("/", limit = 2)`) keeps its array's slot below its
             // local: the array comes first, the local after it, and the array's slot is freed after the
-            // store (`hole_local`). Derived from kotlinc output (`InspectionKt`).
-            let array_call = matches!(value, Expr::Call { function, args, .. }
+            // store (`hole_local`), in an inlined lambda, whose locals kotlinc remaps. In a plain
+            // function body the local's slot comes first. Derived from kotlinc output (`InspectionKt`,
+            // `ParserKt.parseStatus`).
+            let array_call = !(code.marker_scope.is_empty() && code.lambda_scope.is_empty())
+                && matches!(value, Expr::Call { function, args, .. }
                 if !function.flags.inline
                     && args.iter().any(|argument| matches!(argument, Argument::Vararg(..)))
                     && args.iter().any(|argument| matches!(argument, Argument::Default)));

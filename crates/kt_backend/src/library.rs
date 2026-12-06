@@ -1606,6 +1606,160 @@ fn int_constant(insn: &Insn) -> Option<i32> {
     }
 }
 
+/// Whether a path of the body returns the value of a call erased to `Object` that is not a lambda's
+/// `invoke`, directly or through a `goto` to the return (`getOrElse`'s `get(index)`).
+fn erased_call_returned(insns: &[Insn]) -> bool {
+    let next_real = |from: usize| {
+        insns[from..]
+            .iter()
+            .find(|insn| !matches!(insn, Insn::Label(_)))
+    };
+    let returns = |from: usize| match next_real(from) {
+        Some(Insn::Op(op::ARETURN)) => true,
+        Some(Insn::Jump(op::GOTO, target)) => insns
+            .iter()
+            .position(|insn| matches!(insn, Insn::Label(label) if label == target))
+            .is_some_and(|at| matches!(next_real(at), Some(Insn::Op(op::ARETURN)))),
+        _ => false,
+    };
+    insns.iter().enumerate().any(|(index, insn)| {
+        matches!(insn, Insn::Method(_, owner, name, descriptor, _)
+            if descriptor.ends_with(")Ljava/lang/Object;")
+                && !(name == "invoke" && owner.starts_with("kotlin/jvm/functions/Function")))
+            && returns(index + 1)
+    })
+}
+
+/// Folds the int comparisons of an inline body whose operands are constants: an `Int` literal argument
+/// stored into a parameter's slot that the body never stores to again, or an int constant. The jump becomes
+/// a `goto` when the condition holds and is removed otherwise; the code left unreachable is removed, and a
+/// `goto` to the next label is dropped. kotlinc runs this pass on the method after inlining (an inlined
+/// `getOrElse(2) { .. }` loses its `index >= 0` check).
+// Kotlin: compiler/backend/src/org/jetbrains/kotlin/codegen/optimization/ConstantConditionEliminationMethodTransformer.kt:transform
+fn fold_constant_conditions(
+    insns: Vec<Insn>,
+    constants: &HashMap<u32, i32>,
+    handlers: &[kt_asm::tree::TryCatchNode],
+) -> Vec<Insn> {
+    if constants.is_empty() {
+        return insns;
+    }
+    let value = |insn: &Insn| match insn {
+        Insn::Var(op::ILOAD, slot) => constants.get(&(*slot as u32)).copied(),
+        other => int_constant(other),
+    };
+    let mut out: Vec<Insn> = Vec::with_capacity(insns.len());
+    let mut folded = false;
+    for insn in insns {
+        let fold = match &insn {
+            Insn::Jump(opcode, target) if (op::IF_ICMPEQ..=op::IF_ICMPLE).contains(opcode) => {
+                match out.len().checked_sub(2).map(|i| (&out[i], &out[i + 1])) {
+                    Some((a, b)) => match (value(a), value(b)) {
+                        (Some(a), Some(b)) => Some((
+                            2,
+                            match *opcode {
+                                op::IF_ICMPEQ => a == b,
+                                op::IF_ICMPNE => a != b,
+                                op::IF_ICMPLT => a < b,
+                                op::IF_ICMPGE => a >= b,
+                                op::IF_ICMPGT => a > b,
+                                _ => a <= b,
+                            },
+                            *target,
+                        )),
+                        _ => None,
+                    },
+                    None => None,
+                }
+            }
+            Insn::Jump(opcode, target) if (op::IFEQ..=op::IFLE).contains(opcode) => {
+                out.last().and_then(value).map(|a| {
+                    (
+                        1,
+                        match *opcode {
+                            op::IFEQ => a == 0,
+                            op::IFNE => a != 0,
+                            op::IFLT => a < 0,
+                            op::IFGE => a >= 0,
+                            op::IFGT => a > 0,
+                            _ => a <= 0,
+                        },
+                        *target,
+                    )
+                })
+            }
+            _ => None,
+        };
+        match fold {
+            Some((operands, holds, target)) => {
+                folded = true;
+                out.truncate(out.len() - operands);
+                if holds {
+                    out.push(Insn::Jump(op::GOTO, target));
+                }
+            }
+            None => out.push(insn),
+        }
+    }
+    if !folded {
+        return out;
+    }
+    // The code no jump reaches after a `goto`, a return or a throw.
+    let mut targets: HashSet<usize> = handlers.iter().map(|handler| handler.handler).collect();
+    for insn in &out {
+        match insn {
+            Insn::Jump(_, target) => {
+                targets.insert(*target);
+            }
+            Insn::TableSwitch {
+                default, labels, ..
+            }
+            | Insn::LookupSwitch {
+                default, labels, ..
+            } => {
+                targets.insert(*default);
+                targets.extend(labels.iter().copied());
+            }
+            _ => {}
+        }
+    }
+    let mut live: Vec<Insn> = Vec::with_capacity(out.len());
+    let mut reachable = true;
+    for insn in out {
+        match &insn {
+            Insn::Label(label) => {
+                if targets.contains(label) {
+                    reachable = true;
+                }
+                live.push(insn);
+            }
+            _ if !reachable => {}
+            Insn::Jump(op::GOTO, _)
+            | Insn::Op(op::IRETURN..=op::RETURN | op::ATHROW)
+            | Insn::TableSwitch { .. }
+            | Insn::LookupSwitch { .. } => {
+                reachable = false;
+                live.push(insn);
+            }
+            _ => live.push(insn),
+        }
+    }
+    // A `goto` to the label that follows it (through other labels).
+    let mut result: Vec<Insn> = Vec::with_capacity(live.len());
+    for (index, insn) in live.iter().enumerate() {
+        if let Insn::Jump(op::GOTO, target) = insn
+            && live[index + 1..]
+                .iter()
+                .take_while(|next| matches!(next, Insn::Label(_)))
+                .any(|next| matches!(next, Insn::Label(label) if label == target))
+        {
+            continue;
+        }
+        result.push(insn.clone());
+    }
+    result
+}
+
 /// Expands a call of an inline function of a library. The receiver (of an extension) and the value
 /// arguments are evaluated into the slots of the method's parameters, and the lambda literals are
 /// given to the body as the lambda parameters are called. Returns the descriptor of the result.
@@ -2869,6 +3023,21 @@ fn expand_call<'a>(
     } else {
         rewritten
     };
+    // The parameters given an `Int` literal that the body never stores to again hold constants.
+    let constants: HashMap<u32, i32> = passed
+        .iter()
+        .enumerate()
+        .filter_map(|(index, parameter)| match parameter {
+            Passed::Value(value)
+                if descriptors.get(index).is_some_and(|d| d == "I")
+                    && !stored.contains(&slot_of[index]) =>
+            {
+                crate::code::constant_int(value).map(|n| (slot_of[index], n))
+            }
+            _ => None,
+        })
+        .collect();
+    let rewritten = fold_constant_conditions(rewritten, &constants, &library.code.handlers);
     let insns = &rewritten;
     let last_real = insns
         .iter()
@@ -2956,10 +3125,11 @@ fn expand_call<'a>(
     // A lambda that returns the function's result (`run`'s `block: T.() -> R`) gives the value, which has the
     // call's type already.
     // A body that also returns another value (`getOrPut` returns the map's value or the lambda's)
-    // merges an erased value, which kotlinc casts (derived from kotlinc output: `Node.at`).
+    // merges an erased value, which kotlinc casts (derived from kotlinc output: `Node.at`). So does a
+    // body that returns an erased call's value on another path (`getOrElse` returns `get(index)`).
     let merges_values = library.code.insns.iter().any(|insn| {
         matches!(insn, Insn::Jump(opcode, _) if matches!(*opcode, op::IFNULL | op::IFNONNULL))
-    });
+    }) || erased_call_returned(&library.code.insns);
     let lambda_returns_result = !merges_values
         && function.params.iter().any(|param| {
             crate::lambda::is_function_type(&param.ty)
@@ -3269,7 +3439,8 @@ fn expand_call<'a>(
                             },
                         )
                         .collect(),
-                    expected: expected.as_deref(),
+                    // A body that merges the lambda's value with another (`getOrElse`) takes it boxed.
+                    expected: expected.as_deref().filter(|_| !merges_values),
                     alias,
                     box_in_scope: false,
                     call_line: Some(call_line),
@@ -3726,6 +3897,24 @@ fn expand_call<'a>(
     if line_after_reload {
         code.line_again(call_line);
     }
+    // A merged value (`getOrElse`'s `get(index)` or the lambda's) is cast after the line that
+    // follows the expansion, as kotlinc's coercion comes after `markLineNumberAfterInline`; the line
+    // is written again after the cast (or after the unboxing of a primitive, `unbox_line`).
+    // Kotlin: compiler/ir/backend.jvm/codegen/src/org/jetbrains/kotlin/backend/jvm/codegen/LineNumberMapper.kt:markLineNumberAfterInlineIfNeeded
+    let merged_primitive =
+        merges_values && result == OBJECT && expected.as_ref().is_some_and(|e| e.len() == 1);
+    if merges_values
+        && !defer_call_line
+        && !unit_expansion
+        && !code.in_reference
+        && (result_cast.is_some() || merged_primitive)
+        && receiver_cast.is_none()
+    {
+        code.line_again(call_line);
+        if merged_primitive {
+            code.unbox_line = Some(call_line);
+        }
+    }
     if let Some(expected) = receiver_cast.as_deref().or(result_cast.as_deref()) {
         code.insn(Insn::Type(
             op::CHECKCAST,
@@ -3746,6 +3935,8 @@ fn expand_call<'a>(
             || code.inside_condition
         {
             code.line_again(call_line);
+        } else if merged_primitive {
+            // Written before the value is unboxed (above), and again after it.
         } else {
             code.line(call_line);
             code.line_after_expansion = true;
@@ -3782,7 +3973,9 @@ fn expand_call<'a>(
     match (receiver_cast, result_cast, expected) {
         (Some(expected), _, _) => Ok(expected),
         (None, Some(expected), _) => Ok(expected),
-        (None, None, Some(expected)) if result == OBJECT && expected.len() == 1 => {
+        (None, None, Some(expected))
+            if result == OBJECT && expected.len() == 1 && !merges_values =>
+        {
             Ok(expected.to_owned())
         }
         // A function that returns its receiver (`also`) leaves the receiver on the stack, of the class it
@@ -3828,10 +4021,12 @@ fn reload_spills(code: &mut Code<'_>, spills: &[(u16, Kind)], result: &str, top_
         }
         return;
     }
-    let wide_result = matches!(result, "J" | "D");
+    // kotlinc's temporary-value elimination turns only `astore tmp; aload x; aload tmp` into
+    // `aload x; swap`: a reference under a reference result.
+    // Kotlin: compiler/backend/src/org/jetbrains/kotlin/codegen/optimization/temporaryVals/TemporaryVariablesEliminationTransformer.kt:optimizeTemporaryVals
     if let [(slot, kind)] = spills
-        && !kind.wide()
-        && !wide_result
+        && matches!(kind, Kind::A)
+        && matches!(result.as_bytes().first(), Some(b'L' | b'['))
     {
         load(code, kind.descriptor(), *slot);
         code.op(op::SWAP);
@@ -5085,7 +5280,10 @@ fn inline_lambda_body<'a>(
             result.clone()
         })
         .starts_with(['L', '[']);
-        if spills.len() >= 2 || (!spills.is_empty() && !result_reference) {
+        // A primitive spilled value (`iload x`) is no such pattern either (derived from kotlinc output,
+        // `ParserKt.parseStatus`: `astore 8; iload 7; aload 8`).
+        let spilled_reference = spills.iter().all(|(_, kind)| matches!(kind, Kind::A));
+        if spills.len() >= 2 || (!spills.is_empty() && (!result_reference || !spilled_reference)) {
             let descriptor = if boxes {
                 crate::lambda::boxed(&result)
             } else {
