@@ -336,6 +336,9 @@ pub struct Code<'a> {
     pub(crate) branch_block: bool,
     /// Set by `library::expand` for the value of one of its parameters, which `expression` takes.
     pub(crate) direct_inline_value: bool,
+    /// The `vararg` array of the value being evaluated keeps its slot (the first argument of an
+    /// `@InlineOnly` function).
+    pub(crate) keep_vararg_array: bool,
     /// Set by `library::expand` for a value argument of an `@InlineOnly` call, which an expansion takes.
     pub(crate) inline_only_argument: bool,
     /// How many calls' receivers and arguments enclose the expression being lowered.
@@ -2165,6 +2168,9 @@ pub fn expression<'a>(
     // takes the slot after it, `ServerFilters.ContentDispositionAttachment.filename`); as the value of
     // an inline call's parameter itself (`s.split(",").map { }`) it frees it.
     let direct_inline_value = std::mem::take(&mut code.direct_inline_value);
+    if std::mem::take(&mut code.keep_vararg_array) {
+        return expression_value(code, facades, expr);
+    }
     // A constructor's `vararg` array is a temporary of the call too (`Report(Failure(..))`).
     if let Expr::New { args, .. } = expr
         && args

@@ -1630,6 +1630,15 @@ fn erased_call_returned(insns: &[Insn]) -> bool {
     })
 }
 
+/// Whether an argument is a call through `$default` with a `vararg` array (`split(" ")`), whose array
+/// keeps its slot when it is the first argument of an `@InlineOnly` function.
+fn keeps_vararg_array(parameter: Option<&Passed<'_, '_>>) -> bool {
+    matches!(parameter, Some(Passed::Value(Expr::Call { function, args, .. }))
+        if !function.flags.inline
+            && args.iter().any(|argument| matches!(argument, Argument::Vararg(..)))
+            && args.iter().any(|argument| matches!(argument, Argument::Default)))
+}
+
 /// Folds the int comparisons of an inline body whose operands are constants: an `Int` literal argument
 /// stored into a parameter's slot that the body never stores to again, or an int constant. The jump becomes
 /// a `goto` when the condition holds and is removed otherwise; the code left unreachable is removed, and a
@@ -2213,7 +2222,11 @@ fn expand_call<'a>(
             // { .. })` puts `none`'s locals first).
             receiver.is_some()
                 || matches!(passed.first(), Some(Passed::Value(Expr::Call { function, .. }))
-                    if function.flags.inline && function.flags.body_class.is_some()),
+                    if function.flags.inline && function.flags.body_class.is_some())
+                // So is an `@InlineOnly` function's first argument with a `vararg` array
+                // (`with(line.split(" ")) { }`: the array keeps its slot below the parameter;
+                // derived from kotlinc output, `ParserKt.parseRequestLine`).
+                || library.inline_only && keeps_vararg_array(passed.first()),
         )
         && !aliases.contains_key(&slot_of[0])
         && !matches!(value, Expr::GetLocal { id, .. } if *id == code::STACKED)
@@ -2242,6 +2255,7 @@ fn expand_call<'a>(
                 if function.flags.inline && is_inline_only(facades, function));
         code.no_return_line = inline_only_receiver;
         code.direct_inline_value = true;
+        code.keep_vararg_array = library.inline_only && keeps_vararg_array(passed.first());
         code.inline_only_argument = library.inline_only
             && !receiver_like_argument(receiver)
             && feeds_lambda(&library.code, slot_of[0]);
