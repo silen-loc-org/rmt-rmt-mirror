@@ -2229,7 +2229,10 @@ fn expand_call<'a>(
     // An `@InlineOnly` body whose receiver is an inline call starts one slot after the first free
     // one (derived from kotlinc output: `xs.map { .. }.let { y -> .. }` stores `y` in slot 2 after
     // `xs` in slot 0).
-    if receiver_is_inline_call
+    // So does one at the end of a safe-call chain that starts with an inline call
+    // (`cookies().firstOrNull { }?.value\n?.let { }`; derived from kotlinc output).
+    let chain_from_inline = std::mem::take(&mut code.chain_from_inline);
+    if (receiver_is_inline_call || chain_from_inline)
         && library.inline_only
         && receiver.is_some()
         && !lambda_slots.is_empty()

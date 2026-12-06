@@ -425,6 +425,11 @@ pub struct Code<'a> {
     pub(crate) reified_marker: bool,
     /// The null exit of the safe-call chain whose next link is being lowered (`a?.b` of `a?.b?.c`).
     pub(crate) chain_null: Option<usize>,
+    /// The links of a safe-call chain keep their receivers in temporaries (`astore t; aload t;
+    /// ifnull; aload t`), as one link of the chain cannot be folded into `dup`s.
+    pub(crate) chain_temps: bool,
+    /// The safe-call chain whose last link is being lowered started with an inline call's value.
+    pub(crate) chain_from_inline: bool,
     pub(crate) reified_enum: bool,
     /// How many references with a class the body being lowered has made, in order: the ordinal of the
     /// next one, which names it in the body of a public inline function (`Module::inline_reference`).
@@ -11856,11 +11861,34 @@ fn safe_access<'a>(
     let local_receiver = multiline && matches!(receiver, Expr::GetLocal { .. });
     // With an elvis, its value is stored in a temporary of its own too, tested and read again.
     let elvis_temporary = multiline && !local_receiver && fallback.is_some();
+    // The receiver is a link of a chain (`a()?.b\n?.let { }`), whose temporaries all stay.
+    let chain_receiver = {
+        let mut link = receiver;
+        while let Expr::TypeOp {
+            operator: kt_front::fir::TypeOperator::SmartCast,
+            operand,
+            ..
+        } = link
+        {
+            link = operand;
+        }
+        matches!(
+            link,
+            Expr::Call { safe: true, .. } | Expr::GetProperty { safe: true, .. }
+        )
+    };
+    let multiline_chain = multiline && !local_receiver && fallback.is_none() && chain_receiver;
     if multiline && !local_receiver && fallback.is_none() {
-        // The access's line, then the receiver's, both at the receiver's first instruction.
+        // The access's line, then the receiver's, both at the receiver's first instruction. A
+        // chain keeps the line of its start before them (derived from kotlinc output).
         let access_mapped = code.map_line(access_line);
         let start_mapped = code.map_line(receiver_start);
-        if code.line_is_at_end() && code.last_line() == Some(start_mapped) {
+        if multiline_chain {
+            while code.line_is_at_end() {
+                code.lines.pop();
+            }
+            code.raw_line(start_mapped);
+        } else if code.line_is_at_end() && code.last_line() == Some(start_mapped) {
             code.lines.pop();
         }
         code.raw_line(access_mapped);
@@ -11881,10 +11909,11 @@ fn safe_access<'a>(
     {
         link = operand;
     }
-    if matches!(
+    let chained = matches!(
         link,
         Expr::Call { safe: true, .. } | Expr::GetProperty { safe: true, .. }
-    ) {
+    );
+    if chained {
         code.chain_null = Some(null);
     }
     // The receiver of a safe call on an inline call's value (`fold { }?.joinToString()`) is stored in a
@@ -11896,9 +11925,30 @@ fn safe_access<'a>(
         && ((fallback.is_none()
             && matches!(link, Expr::Call { function, .. } if function.flags.inline))
             || (multiline && !local_receiver));
-    let temporary_slot = temporary_receiver.then(|| code.temporary("Ljava/lang/Object;"));
+    // A chain whose last link keeps its temporary (a link on a line of its own) keeps every link's:
+    // kotlinc folds a chain's `aload; ifnull; aload` into `dup`s only when every link matches, and
+    // the line entries of that link keep it from matching. The folded chain's temporaries are taken
+    // in the order the links run (derived from kotlinc output: `cookie(..)?.value\n?.let { }`).
+    // Kotlin: compiler/backend/src/org/jetbrains/kotlin/codegen/optimization/temporaryVals/TemporaryVariablesEliminationTransformer.kt:isRewritableSafeCallPart
+    let inner_temp = chain_null.is_some() && code.chain_temps;
+    let outer_chain_temp = temporary_receiver && chained && multiline && !local_receiver;
+    // A link's temporary is taken before its receiver is computed, unless the receiver is a link
+    // itself, whose own temporary comes first.
+    let late_slot = chained && (inner_temp || outer_chain_temp);
+    let temporary_slot = ((temporary_receiver || inner_temp) && !late_slot)
+        .then(|| code.temporary("Ljava/lang/Object;"));
     let elvis_slot = elvis_temporary.then(|| code.temporary("Ljava/lang/Object;"));
+    let chain_temps = code.chain_temps;
+    if chained {
+        code.chain_temps = inner_temp || outer_chain_temp;
+    }
     let receiver_descriptor = expression(code, facades, receiver);
+    code.chain_temps = chain_temps;
+    if inner_temp && matches!(link, Expr::Call { function, .. } if function.flags.inline) {
+        code.chain_from_inline = true;
+    }
+    let temporary_slot =
+        temporary_slot.or_else(|| late_slot.then(|| code.temporary("Ljava/lang/Object;")));
     code.chain_null = None;
     let mut receiver_descriptor = receiver_descriptor?;
     let end = code.new_label();
@@ -11909,6 +11959,23 @@ fn safe_access<'a>(
     };
     let plain = access(stacked);
     if let Some(slot) = temporary_slot {
+        // The temporary's initializer marks its line before its value is coerced: a line written
+        // after an inline call's result cast (`firstOrNull { }` to `Cookie`) moves to the cast.
+        // Kotlin: compiler/ir/backend.jvm/codegen/src/org/jetbrains/kotlin/backend/jvm/codegen/ExpressionCodegen.kt:visitVariable
+        if inner_temp
+            && code.line_is_at_end()
+            && matches!(code.insns.last(), Some(Insn::Label(_)))
+            && let Some(cast) = code
+                .insns
+                .iter()
+                .rposition(|insn| !matches!(insn, Insn::Label(_)))
+            && matches!(code.insns[cast], Insn::Type(op::CHECKCAST, _))
+            && let Some((_, line)) = code.lines.pop()
+        {
+            let label = code.new_label();
+            code.insns.insert(cast, Insn::Label(label));
+            code.lines.push((label, line));
+        }
         code.store(&receiver_descriptor, slot);
         if multiline {
             code.line(access_line);
@@ -11956,6 +12023,9 @@ fn safe_access<'a>(
     // The value of an elvis statement's left call is discarded (kotlinc pushes nothing for it).
     code.statement_call = discarding && matches!(plain, Expr::Call { .. });
     let result = expression(code, facades, &plain);
+    if chain_null.is_none() {
+        code.chain_from_inline = false;
+    }
     code.statement_call = false;
     code.inline_only_argument = false;
     let mut result = result?;
@@ -12025,7 +12095,11 @@ fn safe_access<'a>(
         }
         code.insn(Insn::Jump(op::GOTO, end));
         code.mark(null);
-        if let Some(line) = inline_call_line {
+        // A chain's null path is on the line where the chain starts, and the join on the access's.
+        if multiline_chain {
+            let start = code.map_line(receiver_start);
+            code.raw_line(start);
+        } else if let Some(line) = inline_call_line {
             code.raw_line(line);
         }
         if temporary_slot.is_none() && !local_receiver {
@@ -12033,6 +12107,10 @@ fn safe_access<'a>(
         }
         code.op(op::ACONST_NULL);
         code.mark(end);
+        if multiline_chain {
+            let access = code.map_line(access_line);
+            code.raw_line(access);
+        }
         return Ok(result);
     };
     if let Some(slot) = elvis_slot {
