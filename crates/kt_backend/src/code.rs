@@ -257,6 +257,9 @@ pub struct Code<'a> {
     /// keeps it at its first instruction (`new`) instead of moving it to an in-place receiver's `ldc`
     /// (derived from kotlinc output: `line 5: 0` at `new` in `<clinit>`, `line 2: 4` at `ldc` for a local).
     pub field_store_line: bool,
+    /// The expansion is the inline receiver of a field initializer's inline call
+    /// (`library::expand_call`).
+    pub(crate) field_receiver_line: Option<u32>,
     /// Whether the code is a class's static initializer (`<clinit>`), whose requests of other
     /// classes' private members come after those of the class's other methods.
     pub static_initializer: bool,
@@ -6829,7 +6832,15 @@ fn simplify_known_safe_call_patterns(
                         after.entry(first).or_default().push(Insn::Op(op::SWAP));
                     }
                 }
-                let Some(&at) = position.get(&target) else {
+                // The `pop` goes after the labels at the target, so a line that starts there is the
+                // `pop`'s (derived from kotlinc output: `ServerFilters$ValidateRequestTracingHeaders`,
+                // `else -> next(..)` has its line at the `pop`).
+                let Some(at) = labels
+                    .iter()
+                    .filter_map(|label| position.get(label))
+                    .max()
+                    .copied()
+                else {
                     continue;
                 };
                 after.entry(at).or_default().push(Insn::Op(op::POP));

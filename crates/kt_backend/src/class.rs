@@ -1395,7 +1395,13 @@ fn object_initializer<'a>(
     ));
     // The properties are initialized after the instance is set, and their references are enclosed by the object.
     code.reference_scope = Some(class.to_owned());
-    initialize_properties(&mut code, class, facades, initializers, true)?;
+    // kotlinc generates an object's `<clinit>` after its other methods, lambda methods included, so its
+    // inlined lines come after theirs in the source map (derived from kotlinc output:
+    // `ServerFilters$ValidateRequestTracingHeaders`).
+    let lines = facades.begin_lambda_lines(file);
+    let initialized = initialize_properties(&mut code, class, facades, initializers, true);
+    facades.end_lambda_lines(file, lines, "<clinit>", "()V");
+    initialized?;
     code.op(op::RETURN);
     let end = code.new_label();
     code.mark(end);
@@ -1711,7 +1717,12 @@ fn initialize_properties<'a>(
         } else {
             code.enclosing_method.clone()
         };
+        // An inline call stored in a field is marked with its line again after the expansion's
+        // return, as one stored in a local is (`code.stored_expansion`).
+        code.stored_expansion =
+            matches!(initializer, Expr::Call { function, .. } if function.flags.inline);
         let pushed = code::expression(code, facades, initializer);
+        code.stored_expansion = false;
         code.function_name = function;
         code.enclosing_method = saved_enclosing;
         let mut pushed = pushed?;

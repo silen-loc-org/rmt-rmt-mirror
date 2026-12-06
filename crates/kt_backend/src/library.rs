@@ -1805,6 +1805,9 @@ fn expand_call<'a>(
     code.expansions += 1;
     let defer_call_line = std::mem::take(&mut code.defer_call_line);
     let field_store_line = std::mem::take(&mut code.field_store_line);
+    // The receiver expansion of a field initializer's inline call: the field's line stays at its
+    // start, and its own line goes to its receiver's load.
+    let field_receiver_line = std::mem::take(&mut code.field_receiver_line);
     // An expansion that is an argument evaluated in place: the call that it is an argument of has
     // marked its line already, before its arguments, so the return of this one has no line.
     let in_place_argument = std::mem::take(&mut code.in_place_argument);
@@ -2231,7 +2234,17 @@ fn expand_call<'a>(
         && !aliases.contains_key(&slot_of[0])
         && !matches!(value, Expr::GetLocal { id, .. } if *id == code::STACKED)
     {
-        if value.line() != 0 && value.line() != call_line && code.take_line_at_end(call_line) {
+        // A field initializer keeps its line at the start of the receiver's expansion, whose
+        // receiver load marks the receiver's line (`"..".toRegex()\n.let { }`, derived from
+        // kotlinc output: `ServerFilters$ValidateRequestTracingHeaders`).
+        let field_receiver = field_store_line
+            && matches!(value, Expr::Call { function, .. }
+                if function.flags.inline && is_inline_only(facades, function));
+        if field_receiver && value.line() != 0 && value.line() != call_line {
+            // The call's line follows the receiver's value, as below.
+            deferred_call_line = true;
+        } else if value.line() != 0 && value.line() != call_line && code.take_line_at_end(call_line)
+        {
             code.line(value.line());
             deferred_call_line = true;
         } else if !library.inline_only
@@ -2256,6 +2269,9 @@ fn expand_call<'a>(
         code.no_return_line = inline_only_receiver;
         code.direct_inline_value = true;
         code.keep_vararg_array = library.inline_only && keeps_vararg_array(passed.first());
+        // A field initializer's line stays at the start of the receiver's expansion too
+        // (`"..".toRegex()\n.let { }`: kotlinc marks the line at the `new`).
+        code.field_receiver_line = field_receiver.then_some(call_line);
         code.inline_only_argument = library.inline_only
             && !receiver_like_argument(receiver)
             && feeds_lambda(&library.code, slot_of[0]);
@@ -2279,7 +2295,8 @@ fn expand_call<'a>(
     }
     // The statement's line is at the start of the expansion; an aliased or inlined-constant receiver
     // takes it at its first load, as kotlinc puts the line on the argument's load/ldc.
-    let mut alias_line = ((slot_of
+    let mut alias_line = (field_receiver_line.is_none()
+        && (slot_of
         .first()
         .is_some_and(|slot| aliases.contains_key(slot))
         // A local given as the argument is reused rather than moved: the call's line stays at the
@@ -2299,7 +2316,8 @@ fn expand_call<'a>(
                 matches!(expr, Expr::Call { .. }) && expr.line() != 0 && expr.line() < call_line
             }))
         && code.take_line_at_end(call_line))
-    .then_some(call_line);
+    .then_some(call_line)
+    .or(field_receiver_line.map(|_| call_line));
     // A receiver-less argument moved into the body on the call's line leaves kotlinc's line entry of
     // the call behind its label, which the argument's move puts after it: the entry has offset 0
     // (derived from kotlinc output: `s ?: error("..$n..")` has `line 3: 6`, `line 3: 0`).
@@ -3651,7 +3669,7 @@ fn expand_call<'a>(
                     if !code.in_reference
                         && !defer_call_line
                         && !inline_value
-                        && !(value_nop && library.inline_only)
+                        && !(value_nop && library.inline_only && !stored_expansion)
                         && receiver_cast.is_none()
                         && result_cast.is_none()
                         && !(*opcode == op::RETURN && unit_expansion)
@@ -3663,7 +3681,8 @@ fn expand_call<'a>(
                         // After spilled values, the line follows their reload.
                         if in_place_argument || no_return_line {
                         } else if stack_spills.is_empty() {
-                            code.line_again(call_line);
+                            // A field initializer's receiver expansion ends on the outer call's line.
+                            code.line_again(field_receiver_line.unwrap_or(call_line));
                         } else {
                             line_after_reload = true;
                         }
@@ -4457,7 +4476,12 @@ fn lambda_ends_with_call(lambda: &Lambda<'_>) -> bool {
         },
         other => other,
     };
-    matches!(value, Expr::Call { .. } | Expr::New { .. })
+    // A lambda literal is an `invokedynamic` call too (derived from kotlinc output:
+    // `ServerFilters$ValidateRequestTracingHeaders`, `.let { { part -> .. } }`).
+    matches!(
+        value,
+        Expr::Call { .. } | Expr::New { .. } | Expr::Lambda { .. }
+    )
 }
 
 /// Whether a lambda's body throws, so that its value is never pushed.
