@@ -1564,11 +1564,25 @@ impl<'s, 'a> Checker<'s, 'a> {
         if self.lambda_depth > 0 || self.numbering_in_lambda > 0 {
             return None;
         }
-        let enclosing = self.enclosing.as_ref()?;
-        // Anonymous object methods share one per-class lambda counter handled in the backend.
-        if matches!(&enclosing.owner, Owner::Class(c) if c.relative.contains('$') && c.relative.chars().last().is_some_and(|ch| ch.is_ascii_digit()))
-        {
-            return None;
+        // A member property's initializer numbers its lambdas with the functions of the same name
+        // (`val Catch = Catch { }` takes `Catch$lambda$0` before `fun Catch`'s).
+        let anonymous = |c: &ClassId| {
+            c.relative.contains('$')
+                && c.relative
+                    .chars()
+                    .last()
+                    .is_some_and(|ch| ch.is_ascii_digit())
+        };
+        match (&self.property_scope, &self.enclosing) {
+            (Some((class, _)), _) if anonymous(class) => return None,
+            (Some(_), _) => {}
+            // Anonymous object methods share one per-class lambda counter handled in the backend.
+            (None, Some(enclosing)) => {
+                if matches!(&enclosing.owner, Owner::Class(c) if anonymous(c)) {
+                    return None;
+                }
+            }
+            (None, None) => return None,
         }
         let (package, outer, name) = self.scope_prefix()?;
         let prefix = format!("{package}/{outer}${name}");

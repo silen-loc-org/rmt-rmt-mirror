@@ -700,6 +700,8 @@ pub fn class<'a>(
     let mut signatures = Vec::new();
     let mut lambdas = constructor_lambdas;
     lambdas.extend(default_lambdas);
+    // The line of each function's lambdas, after the constructor's (line 0).
+    let mut lambda_lines = vec![0; lambdas.len()];
     // A class that implements a function type: its `invoke` overrides the generic `invoke`, so it
     // returns the boxed result, and the generic `invoke` is a bridge to it.
     let function_arity = symbol.supertypes.iter().find_map(|ty| match ty {
@@ -759,6 +761,7 @@ pub fn class<'a>(
             group.push(default_methods.remove(0));
             lambdas.extend(default_methods);
         }
+        lambda_lines.resize(lambdas.len(), line);
         groups.push((line, group));
         signatures.push(signature);
     }
@@ -918,6 +921,28 @@ pub fn class<'a>(
         zero_arg_at = Some(methods.len());
         methods.push(zero_arg_default_constructor(&name, &parameters)?);
     }
+    // An object's static initializer is lowered with its lambdas, which kotlinc writes in declaration
+    // order: before the lambdas of the functions declared after the first initialized property
+    // (derived from kotlinc output: `ServerFilters`).
+    let object_init = if object {
+        let (initializer, init_lambdas) =
+            object_initializer(&name, class_file, facades, &checked.property_initializers)?;
+        let first_property = checked
+            .property_initializers
+            .iter()
+            .filter(|property| property.initializer.is_some() || property.delegate.is_some())
+            .map(|property| property.line)
+            .min()
+            .unwrap_or(u32::MAX);
+        let at = lambda_lines
+            .iter()
+            .position(|line| *line > first_property)
+            .unwrap_or(lambdas.len());
+        lambdas.splice(at..at, init_lambdas);
+        Some(initializer)
+    } else {
+        None
+    };
     methods.extend(lambdas);
     if sealed {
         methods.push(sealed_marker_constructor(
@@ -938,10 +963,7 @@ pub fn class<'a>(
     override_bridges(checked, &name, &mut methods, false)?;
     methods.extend(delegated_bridges);
     let bridges_end = methods.len();
-    if object {
-        let (initializer, lambdas) =
-            object_initializer(&name, class_file, facades, &checked.property_initializers)?;
-        methods.extend(lambdas);
+    if let Some(initializer) = object_init {
         methods.push(initializer);
     }
     if let Some((companion_name, field)) = companion_field_init.first() {
