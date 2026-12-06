@@ -1788,6 +1788,21 @@ impl<'s, 'a> Checker<'s, 'a> {
                 }
             }
             crate::fir::Statement::Expr(e) => self.assign_numbers_expr(e),
+            // A local function's lambdas take their numbers from the enclosing function's counter,
+            // in source order (`invoke$g$lambda$1` after `invoke$lambda$0`); its classes are
+            // numbered on their own.
+            // Kotlin: compiler/ir/backend.common/src/org/jetbrains/kotlin/backend/common/lower/InventNamesForLocalClasses.kt:visitFunction
+            crate::fir::Statement::Function { function, body, .. } => {
+                if let Some(value) = &mut body.body {
+                    let scope = match &self.member_scope {
+                        Some(member) => format!("{member}${}", function.name),
+                        None => function.name.clone(),
+                    };
+                    let saved = self.member_scope.replace(scope);
+                    self.assign_numbers_expr(value);
+                    self.member_scope = saved;
+                }
+            }
             crate::fir::Statement::While {
                 condition, body, ..
             }

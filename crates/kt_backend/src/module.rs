@@ -165,6 +165,9 @@ pub struct Module<'a> {
     class_lines: HashMap<String, u32>,
     /// The facade and the method name of each local function that is lowered, by the checker's key.
     local_functions: RefCell<HashMap<u32, LocalFunction>>,
+    /// The lambdas of a function's local functions, which kotlinc writes after the lambdas of the
+    /// function's default values: held until the `$default` method is lowered.
+    trailing_lambdas: RefCell<HashMap<usize, Vec<kt_asm::tree::MethodNode>>>,
     /// The outer class and the field that holds the instance, of each companion object of the module.
     companions: HashMap<String, (String, String)>,
     /// Compile-time constant values of `const val` properties in the module, keyed by `(owner, name)`.
@@ -570,6 +573,7 @@ impl<'a> Module<'a> {
             library_variance: RefCell::new(HashMap::new()),
             members: RefCell::new(Vec::new()),
             local_functions: RefCell::new(HashMap::new()),
+            trailing_lambdas: RefCell::new(HashMap::new()),
             companions: check
                 .classes
                 .iter()
@@ -1366,6 +1370,19 @@ impl<'a> Module<'a> {
     }
 
     /// Records the owner and the method name of a local function, by the checker's key.
+    /// Holds the lambdas of a function's local functions until its `$default` method is lowered.
+    pub fn hold_trailing_lambdas(&self, key: usize, lambdas: Vec<kt_asm::tree::MethodNode>) {
+        self.trailing_lambdas.borrow_mut().insert(key, lambdas);
+    }
+
+    /// The lambdas held for a function by `hold_trailing_lambdas`.
+    pub fn take_trailing_lambdas(&self, key: usize) -> Vec<kt_asm::tree::MethodNode> {
+        self.trailing_lambdas
+            .borrow_mut()
+            .remove(&key)
+            .unwrap_or_default()
+    }
+
     pub fn register_local(&self, key: u32, owner: &str, name: &str, captures: Vec<Capture>) {
         self.local_functions
             .borrow_mut()

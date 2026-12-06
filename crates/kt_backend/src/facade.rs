@@ -1163,6 +1163,7 @@ pub fn default_method<'a>(
         code: Some(code.finish(end)),
     }];
     methods.extend(lambdas);
+    methods.extend(facades.take_trailing_lambdas(Rc::as_ptr(symbol) as usize));
     Ok(methods)
 }
 
@@ -1897,6 +1898,7 @@ pub fn lower_function<'a>(
     // class of a member, named after the function and its own name (`f$g`), lowered before the body,
     // which calls it.
     let mut local_methods = Vec::new();
+    let mut local_lambdas = Vec::new();
     if let Origin::Source { file } = &symbol.origin
         && let Some(Expr::Block { statements, .. }) = &function.body.body
     {
@@ -1942,8 +1944,9 @@ pub fn lower_function<'a>(
             };
             let (method, produced, _) = lower_function(&checked, facades, None, &fields)?;
             facades.register_local(key, &owner, &name, captures.clone());
+            // kotlinc writes the local functions before the body's lambdas, and their lambdas after.
             local_methods.push(method);
-            local_methods.extend(produced);
+            local_lambdas.extend(produced);
         }
     }
 
@@ -2194,8 +2197,17 @@ pub fn lower_function<'a>(
     }
     let end = code.new_label();
     code.mark(end);
-    let mut lambdas = std::mem::take(&mut code.lambdas);
-    lambdas.extend(local_methods);
+    let mut lambdas = local_methods;
+    lambdas.append(&mut code.lambdas);
+    // The lambdas of the local functions follow those of the default values, which the `$default`
+    // method writes after the body's (derived from kotlinc output: `FallbackCacheControl`).
+    if function.body.defaults.iter().any(Option::is_some)
+        && !instance.is_some_and(|class| facades.is_interface(class) || facades.is_anonymous(class))
+    {
+        facades.hold_trailing_lambdas(Rc::as_ptr(symbol) as usize, local_lambdas);
+    } else {
+        lambdas.extend(local_lambdas);
+    }
     let code_node = code.finish(end);
 
     // kotlinc writes no nullability annotations on the members of an anonymous object.

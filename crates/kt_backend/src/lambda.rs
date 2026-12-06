@@ -652,11 +652,25 @@ pub fn lambda<'a>(
         });
     }
     let mut body = code.lambda_child(&name);
-    body.invented = invented.as_ref().and_then(|(class, _)| {
-        class
-            .strip_prefix(&format!("{}$", code.owner))
-            .map(str::to_owned)
-    });
+    body.invented = invented
+        .as_ref()
+        .and_then(|(class, _)| {
+            class
+                .strip_prefix(&format!("{}$", code.owner))
+                .map(str::to_owned)
+        })
+        .or_else(|| {
+            // A lambda of a method's body is named by its local class number, which is not its
+            // ordinal plus one when a local function's lambdas share the ordinals
+            // (`invoke$decorate$1` for `invoke$decorate$lambda$1`).
+            // Kotlin: compiler/ir/backend.common/src/org/jetbrains/kotlin/backend/common/lower/InventNamesForLocalClasses.kt:visitFunctionExpression
+            (!code.is_lambda
+                && code.frames.is_empty()
+                && code.lambda_scope.is_empty()
+                && lambda.local_number != 0
+                && lambda.local_path.is_empty())
+            .then(|| format!("{}${}", code.function_name, lambda.local_number))
+        });
     let start = body.new_label();
     body.mark(start);
     for (capture, descriptor) in lambda.captures.iter().zip(&captured_descriptors) {
