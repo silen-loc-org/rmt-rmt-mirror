@@ -3465,9 +3465,16 @@ fn expand_call<'a>(
                 matches!((label_at(handler.start), label_at(handler.end)),
                     (Some(start), Some(end)) if start < index && index < end)
             });
+            // A destructured parameter (`(k, _) ->`) is copied to its own local, which its components read.
+            let destructured = lambda
+                .parameters
+                .first()
+                .and_then(|id| code.names.get(id))
+                .is_some_and(|name| name == "<destruct>");
             let alias = match insns.get(index.wrapping_sub(1)) {
                 Some(Insn::Var(op::ALOAD, slot))
                     if (lambda.receiver.is_some() || lambda.parameters.len() == 1)
+                        && !destructured
                         && !in_try
                         && !primitive_parameter
                         && source.is_some()
@@ -3870,6 +3877,11 @@ fn expand_call<'a>(
                     }
                     let copied = match index.checked_sub(1).and_then(|i| insns.get(i)) {
                         Some(Insn::Var(op::ALOAD, from)) => source_of.get(&(*from as u32)).cloned(),
+                        // A value cast to a class as it is stored (`next()` of a `Map.entries` iterator) has
+                        // that class as its source.
+                        Some(Insn::Type(op::CHECKCAST, class)) if !class.starts_with('[') => {
+                            Some(format!("L{class};"))
+                        }
                         _ => None,
                     };
                     match copied {
