@@ -3909,6 +3909,21 @@ fn expression_inner<'a>(
             dispatch: Some(receiver),
             ..
         } if is_value_class_type(&receiver.ty()) => expression(code, facades, receiver),
+        // `Colour.Red.name` of an enum entry is the entry's name as a constant (kotlinc, measured on `enumpub15r10a`).
+        Expr::GetProperty {
+            property: kt_front::fir::PropertyTarget::Property(symbol),
+            dispatch: Some(receiver),
+            ..
+        } if symbol.name == "name"
+            && matches!(symbol.origin, Origin::Builtin)
+            && matches!(&**receiver, Expr::EnumEntry { .. }) =>
+        {
+            let Expr::EnumEntry { name, .. } = &**receiver else {
+                unreachable!("the guard checked the receiver")
+            };
+            code.insn(Insn::Ldc(Constant::String(name.clone())));
+            Ok("Ljava/lang/String;".to_owned())
+        }
         Expr::GetProperty {
             property, dispatch, ..
         } => get_property(code, facades, property, dispatch.as_deref()),
