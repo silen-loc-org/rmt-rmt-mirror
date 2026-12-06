@@ -5445,7 +5445,8 @@ fn get_property<'a>(
         && !overriding
         && symbol.modality != kt_front::symbols::Modality::Open
         && facades.companion_of(&owner).is_none()
-        && matches!(receiver, Expr::This { .. })
+        // A lambda's receiver of the class's type is read through the lambda, not the method's `this`.
+        && matches!(receiver, Expr::This { target: kt_front::fir::ThisTarget::Class(_), .. })
         && code.this_class.as_deref() == Some(owner.as_str())
         // A lambda of an anonymous object that took the enclosing class's `this` is a method of the
         // object: it calls the getter.
