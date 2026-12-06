@@ -4380,9 +4380,13 @@ fn inline_lambda<'a>(
     // The lambda's body is lowered by a codegen of its own, outside the caller's condition.
     let inside_condition = std::mem::take(&mut code.inside_condition);
     let anchor = code.lambda_anchor.take();
+    // Its type operators are lowered with a builder of its own, which leaves the caller's position.
+    // Kotlin: compiler/ir/backend.common/src/org/jetbrains/kotlin/backend/common/lower/LowerUtils.kt:IrBuildingTransformer.visitFunction
+    let type_op_line = code.type_op_line;
     let consumed = inline_lambda_body(code, facades, lambda, callee, below, following, hints);
     code.inside_condition = inside_condition;
     code.lambda_anchor = anchor;
+    code.type_op_line = type_op_line;
     consumed
 }
 

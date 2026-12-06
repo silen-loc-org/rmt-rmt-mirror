@@ -392,6 +392,10 @@ pub struct Code<'a> {
     /// Whether `this` is the enclosing class's, taken by a lambda that is a method of an anonymous
     /// object: its properties are read through their getters.
     pub(crate) foreign_this: bool,
+    /// The line of the last type operator that kotlinc's `TypeOperatorLowering` lowered (a platform
+    /// value's not-null check, an `Any` member called on another type): its builder keeps that
+    /// position, which the not-null check of an enclosing value then takes.
+    pub(crate) type_op_line: Option<u32>,
     /// In a member of an anonymous object, the captured locals, read from its fields: the field's
     /// name and descriptor.
     pub(crate) captured_fields: HashMap<LocalId, (String, String)>,
@@ -837,6 +841,14 @@ impl<'a> Code<'a> {
     }
 
     pub fn insn(&mut self, insn: Insn) {
+        if let Insn::Method(op::INVOKESTATIC | op::INVOKEVIRTUAL, owner, name, _, _) = &insn
+            && ((owner == "kotlin/jvm/internal/Intrinsics"
+                && name == "checkNotNullExpressionValue")
+                || (owner == "java/lang/Object"
+                    && matches!(name.as_str(), "toString" | "hashCode" | "equals")))
+        {
+            self.type_op_line = self.last_line();
+        }
         if !matches!(
             insn,
             Insn::Label(_) | Insn::Type(op::NEW, _) | Insn::Op(op::DUP)
@@ -3843,7 +3855,18 @@ fn expression_inner<'a>(
             code.returns += 1;
             match value {
                 Some(value) => {
+                    // A platform value's not-null check holds the value in a temporary taken before the
+                    // value is computed (`irLetS`); the temporary is left out (`dup`) unless the check
+                    // has the line of a type operator inside the value, which marks it between the
+                    // store and the load.
+                    // Kotlin: compiler/ir/backend.jvm/lower/src/org/jetbrains/kotlin/backend/jvm/lower/TypeOperatorLowering.kt:visitTypeOperator
+                    let platform_check = code.returns_non_null
+                        && !code.is_lambda
+                        && code.frames.is_empty()
+                        && platform_text(value).is_some();
+                    let check = platform_check.then(|| PlatformCheck::begin(code));
                     let mut descriptor = expression(code, facades, value)?;
+                    let check = check.map(|check| check.end(code));
                     // The value of an `@InlineOnly` call is returned without the `nop` that ends its expansion.
                     if code.expansion_inline_only && matches!(value.as_ref(), Expr::Call { .. }) {
                         code.drop_last_nop();
@@ -3856,15 +3879,11 @@ fn expression_inner<'a>(
                         && (descriptor.starts_with('L') || descriptor.starts_with('['))
                         && let Some(text) = platform_text(value)
                     {
-                        code.op(op::DUP);
-                        code.insn(Insn::Ldc(Constant::String(text)));
-                        code.insn(Insn::Method(
-                            op::INVOKESTATIC,
-                            "kotlin/jvm/internal/Intrinsics".to_owned(),
-                            "checkNotNullExpressionValue".to_owned(),
-                            "(Ljava/lang/Object;Ljava/lang/String;)V".to_owned(),
-                            false,
-                        ));
+                        let return_line = code.last_line();
+                        let kept = check.is_some_and(|check| check.emit(code, text));
+                        if kept && let Some(line) = return_line {
+                            code.raw_line(line);
+                        }
                     }
                     // An erased generic call's value (`lens(v, t)` of `<R : OUT>`) is cast to the
                     // function's result, as the call's value is coerced (derived from kotlinc output).
@@ -6088,6 +6107,59 @@ fn is_empty_vararg_call<'a>(expr: &Expr<'a>) -> bool {
 
 /// The value that a call pushes for a parameter it leaves to its default: `0` for a primitive
 /// that is an `int` on the JVM, and `null` for a reference.
+/// A platform value's not-null check at a return: kotlinc's `irLetS` takes a temporary for the value
+/// before computing it, and `TypeOperatorLowering`'s builder keeps the position of the last type
+/// operator lowered inside the value, which the check and its temporary take. The temporary is left
+/// out (`dup`) unless that position is another line than the last one, which is then marked between
+/// the store and the load.
+// Kotlin: compiler/ir/backend.jvm/lower/src/org/jetbrains/kotlin/backend/jvm/lower/TypeOperatorLowering.kt:visitTypeOperator
+// Kotlin: compiler/backend/src/org/jetbrains/kotlin/codegen/optimization/temporaryVals/TemporaryVariablesEliminationTransformer.kt:transform
+pub(crate) struct PlatformCheck {
+    slot: u16,
+    outer: Option<u32>,
+    inner: Option<u32>,
+}
+
+impl PlatformCheck {
+    pub(crate) fn begin(code: &mut Code<'_>) -> Self {
+        PlatformCheck {
+            slot: code.temporary(OBJECT_DESCRIPTOR),
+            outer: code.type_op_line.take(),
+            inner: None,
+        }
+    }
+
+    /// Called once the value is computed: restores the enclosing type operator's line.
+    pub(crate) fn end(mut self, code: &mut Code<'_>) -> Self {
+        self.inner = std::mem::replace(&mut code.type_op_line, self.outer);
+        self
+    }
+
+    /// Writes the check of the value on the stack; returns whether the temporary was kept.
+    pub(crate) fn emit(&self, code: &mut Code<'_>, text: String) -> bool {
+        let kept = self.inner.filter(|line| code.last_line() != Some(*line));
+        if let Some(line) = kept {
+            code.insn(Insn::Var(op::ASTORE, i32::from(self.slot)));
+            code.raw_line(line);
+            code.insn(Insn::Var(op::ALOAD, i32::from(self.slot)));
+        } else {
+            code.op(op::DUP);
+        }
+        code.insn(Insn::Ldc(Constant::String(text)));
+        code.insn(Insn::Method(
+            op::INVOKESTATIC,
+            "kotlin/jvm/internal/Intrinsics".to_owned(),
+            "checkNotNullExpressionValue".to_owned(),
+            "(Ljava/lang/Object;Ljava/lang/String;)V".to_owned(),
+            false,
+        ));
+        if kept.is_some() {
+            code.insn(Insn::Var(op::ALOAD, i32::from(self.slot)));
+        }
+        kept.is_some()
+    }
+}
+
 const OBJECT_DESCRIPTOR: &str = "Ljava/lang/Object;";
 /// The marker that a synthetic constructor with defaults takes last.
 const MARKER_DESCRIPTOR: &str = "Lkotlin/jvm/internal/DefaultConstructorMarker;";

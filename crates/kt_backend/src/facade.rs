@@ -2104,8 +2104,14 @@ pub fn lower_function<'a>(
             if marks {
                 code.line(expression.line());
             }
+            let platform_check = return_descriptor != "V"
+                && !code::is_nothing(&expression.ty())
+                && !code::is_nullable(&symbol.return_type)
+                && code::platform_text(expression).is_some();
+            let check = platform_check.then(|| code::PlatformCheck::begin(&mut code));
             let pushed =
                 code::expression_returning(&mut code, facades, expression, return_descriptor)?;
+            let check = check.map(|check| check.end(&mut code));
             if !marks {
                 code.line(expression.line());
             }
@@ -2125,15 +2131,29 @@ pub fn lower_function<'a>(
                 if matches!(expression, Expr::Call { function, .. } if function.flags.inline) {
                     code.line_again(expression.line());
                 }
-                code.op(op::DUP);
-                code.insn(Insn::Ldc(Constant::String(text)));
-                code.insn(Insn::Method(
-                    op::INVOKESTATIC,
-                    "kotlin/jvm/internal/Intrinsics".to_owned(),
-                    "checkNotNullExpressionValue".to_owned(),
-                    "(Ljava/lang/Object;Ljava/lang/String;)V".to_owned(),
-                    false,
-                ));
+                match &check {
+                    Some(check) => {
+                        // A kept temporary leaves the inner line last: the return marks the value's
+                        // line again.
+                        let return_line = code.last_line();
+                        if check.emit(&mut code, text)
+                            && let Some(line) = return_line
+                        {
+                            code.raw_line(line);
+                        }
+                    }
+                    None => {
+                        code.op(op::DUP);
+                        code.insn(Insn::Ldc(Constant::String(text)));
+                        code.insn(Insn::Method(
+                            op::INVOKESTATIC,
+                            "kotlin/jvm/internal/Intrinsics".to_owned(),
+                            "checkNotNullExpressionValue".to_owned(),
+                            "(Ljava/lang/Object;Ljava/lang/String;)V".to_owned(),
+                            false,
+                        ));
+                    }
+                }
                 platform_checked = true;
             }
             if code::is_nothing(&expression.ty()) {
