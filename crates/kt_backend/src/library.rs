@@ -21,6 +21,8 @@ use crate::code::{self, Code, block_statements, checkcast_parameter, expression}
 use crate::lambda;
 use crate::module::{LineRun, Module};
 
+/// The source of a class `this` stored erased as an extension receiver of a type parameter.
+const ERASED_THIS: &str = "<erased this>";
 const OBJECT: &str = "Ljava/lang/Object;";
 const INTRINSICS: &str = "kotlin/jvm/internal/Intrinsics";
 
@@ -2632,6 +2634,22 @@ fn expand_call<'a>(
                 // The erased result of a generic call (`last()` is `Object`) is cast to the call's
                 // type first, as kotlinc materializes a call at its type.
                 let pushed = match value {
+                    // The class's `this` given for a type parameter is cast to its class where it is stored
+                    // (`with(this) { }`, derived from kotlinc output).
+                    Expr::This {
+                        target: kt_front::fir::ThisTarget::Class(_),
+                        ..
+                    } if pushed.starts_with('L')
+                        && pushed != OBJECT
+                        && erasure == OBJECT
+                        && function.receiver.is_none() =>
+                    {
+                        code.insn(Insn::Type(
+                            op::CHECKCAST,
+                            pushed[1..pushed.len() - 1].to_owned(),
+                        ));
+                        pushed
+                    }
                     Expr::Call { function, .. }
                         if pushed == OBJECT
                             // A body with a local of its own for the parameter stores the erased
@@ -2664,7 +2682,25 @@ fn expand_call<'a>(
                     }
                     _ => pushed,
                 };
-                source_of.insert(slot_of[index], pushed.clone());
+                // A class `this` given as an extension receiver of a type parameter is stored erased
+                // (`Object`); its lambda's receiver copy is cast to the class (derived from kotlinc output).
+                let stored_erased = function.receiver.is_some()
+                    && erasure == OBJECT
+                    && matches!(
+                        value,
+                        Expr::This {
+                            target: kt_front::fir::ThisTarget::Class(_),
+                            ..
+                        }
+                    );
+                source_of.insert(
+                    slot_of[index],
+                    if stored_erased {
+                        ERASED_THIS.to_owned()
+                    } else {
+                        pushed.clone()
+                    },
+                );
                 if pushed == OBJECT {
                     erased_slots.insert(slot_of[index]);
                 }
@@ -3170,7 +3206,7 @@ fn expand_call<'a>(
     let receiver_stored_as_expected = slot_of
         .first()
         .and_then(|slot| source_of.get(slot))
-        .is_none_or(|stored| Some(stored.as_str()) == expected.as_deref());
+        .is_none_or(|stored| stored == ERASED_THIS || Some(stored.as_str()) == expected.as_deref());
     let own_receiver_return = returns_own_receiver_type
         && receiver_stored_as_expected
         && returns_receiver(&library.code, slot_of.first().copied());
