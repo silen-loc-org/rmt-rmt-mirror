@@ -1104,7 +1104,7 @@ pub fn default_method<'a>(
         code.store(parameter_descriptor, *slot);
         code.mark(unchanged);
         if let Some(line) = decl_line {
-            code.line(line);
+            code.line_mark(line);
         }
     }
     if let Some(receiver) = receiver {
@@ -1266,7 +1266,7 @@ pub fn interface_default_method<'a>(
         code.store(parameter_descriptor, *slot);
         code.mark(unchanged);
         if let Some(line) = decl_line {
-            code.line(line);
+            code.line_mark(line);
         }
     }
     code.load(&format!("L{interface};"), receiver);

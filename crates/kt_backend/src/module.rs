@@ -1621,10 +1621,37 @@ fn close_interface_defaults<'a>(
     own: HashMap<String, Vec<DefaultMethod<'a>>>,
 ) -> HashMap<String, Vec<DefaultMethod<'a>>> {
     let mut supers: HashMap<String, Vec<String>> = HashMap::new();
+    // The names of each interface's functions in declaration order, abstract ones included.
+    let mut declared: HashMap<String, Vec<String>> = HashMap::new();
     for class in check.classes.iter().flatten() {
         if class.symbol.kind != ClassKind::Interface {
             continue;
         }
+        let mut lines: Vec<(u32, String)> = class
+            .symbol
+            .properties
+            .iter()
+            .map(|property| {
+                (
+                    property.declaration.map_or(0, |d| d.line),
+                    crate::code::getter_name(&property.name),
+                )
+            })
+            .chain(class.functions.iter().map(|function| {
+                (
+                    function.symbol.declaration.map_or(0, |d| d.line),
+                    crate::code::method_name(&function.symbol),
+                )
+            }))
+            .collect();
+        lines.sort_by_key(|(line, _)| *line);
+        let mut names: Vec<String> = Vec::new();
+        for (_, name) in lines {
+            if !names.contains(&name) {
+                names.push(name);
+            }
+        }
+        declared.insert(class.symbol.id.internal_name(), names);
         let names = class
             .symbol
             .supertypes
@@ -1644,7 +1671,44 @@ fn close_interface_defaults<'a>(
     for name in names {
         close_one(&name, &own, &supers, &mut closed, &mut Vec::new());
     }
+    // The defaults are in the order of their names in the interface's scope: its own declarations,
+    // abstract ones included, then its superinterfaces' (`header(String)` before `toMessage()` when
+    // the interface declares a `header` overload first), as FIR's member scope lists them by name.
+    // Derived from kotlinc output (`MemoryRequest`, `MemoryResponse`).
+    let mut orders: HashMap<String, Vec<String>> = HashMap::new();
+    for name in closed.keys() {
+        name_order(name, &declared, &supers, &mut orders, &mut Vec::new());
+    }
+    for (name, defaults) in &mut closed {
+        if let Some(order) = orders.get(name) {
+            defaults.sort_by_key(|d| order.iter().position(|n| *n == d.0).unwrap_or(usize::MAX));
+        }
+    }
     closed
+}
+
+fn name_order(
+    name: &str,
+    declared: &HashMap<String, Vec<String>>,
+    supers: &HashMap<String, Vec<String>>,
+    orders: &mut HashMap<String, Vec<String>>,
+    visiting: &mut Vec<String>,
+) {
+    if orders.contains_key(name) || visiting.iter().any(|v| v == name) {
+        return;
+    }
+    visiting.push(name.to_owned());
+    let mut order = declared.get(name).cloned().unwrap_or_default();
+    for sup in supers.get(name).cloned().unwrap_or_default() {
+        name_order(&sup, declared, supers, orders, visiting);
+        for method in orders.get(&sup).cloned().unwrap_or_default() {
+            if !order.contains(&method) {
+                order.push(method);
+            }
+        }
+    }
+    visiting.pop();
+    orders.insert(name.to_owned(), order);
 }
 
 fn close_one<'a>(

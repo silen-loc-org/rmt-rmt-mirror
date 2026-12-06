@@ -1231,11 +1231,7 @@ pub fn class<'a>(
     // `RequestContexts()` after `restrictFrom`).
     let forwarders = methods.len() > forwarders_start;
     if !forwarder_bridges.is_empty() || forwarders {
-        let own: Vec<MethodNode> = if forwarder_bridges.is_empty() {
-            Vec::new()
-        } else {
-            methods.drain(bridges_start..bridges_end).collect()
-        };
+        let own: Vec<MethodNode> = methods.drain(bridges_start..bridges_end).collect();
         if forwarders && let Some(at) = zero_arg_at {
             let constructor = methods.remove(at);
             methods.push(constructor);

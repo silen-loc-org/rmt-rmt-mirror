@@ -6272,6 +6272,16 @@ pub fn default_value<'a>(
     non_null: bool,
 ) -> Result<String, String> {
     let pushed = expression(code, facades, default)?;
+    // The store of a default value marks no line: the line an expansion wrote after it is kotlinc's
+    // next mark, which the `$default` method's call writes (derived from kotlinc output: `f$default`
+    // has its line at the call after `listOf()`'s store, a constructor's none).
+    // Kotlin: compiler/ir/backend.jvm/codegen/src/org/jetbrains/kotlin/backend/jvm/codegen/LineNumberMapper.kt:markLineNumberAfterInlineIfNeeded
+    if std::mem::take(&mut code.line_after_expansion)
+        && let Some(last) = code.last_line()
+    {
+        code.drop_line_at_end(last);
+        code.line_reset_at = Some(code.line_count());
+    }
     // A platform value (of a Java method or field) given to a non-null parameter is checked, as kotlinc
     // does, under the text of the call.
     if non_null
@@ -9843,6 +9853,14 @@ fn jump<'a>(
     when_true: bool,
 ) -> Result<(), String> {
     use kt_front::fir::{ComparisonOperator as Cmp, EqualityOperator as Eq};
+    // An equality or a comparison is a call in kotlinc's IR, which marks the line it starts on
+    // (`a &&\n status == other.status` marks the second line).
+    // Kotlin: compiler/ir/backend.jvm/codegen/src/org/jetbrains/kotlin/backend/jvm/codegen/ExpressionCodegen.kt:visitCall
+    if let Expr::Equality { left, .. } | Expr::Comparison { left, .. } = condition
+        && left.line() != 0
+    {
+        code.line(left.line());
+    }
     match condition {
         // `x in lo..hi` on `Int`s is a value that kotlinc materializes, then tests with `ifeq`/`ifne`.
         Expr::Call {
