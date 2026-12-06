@@ -904,7 +904,7 @@ impl<'a> Code<'a> {
         // A call after an inline expansion (its end `nop` or an `@InlineOnly` trailing `nop`) marks its line again (kotlinc's last line is unknown
         // after an expansion), so that a `nop` before it keeps its own line.
         // Kotlin: compiler/ir/backend.jvm/codegen/src/org/jetbrains/kotlin/backend/jvm/codegen/LineNumberMapper.kt:markLineNumberAfterInlineIfNeeded
-        if matches!(insn, Insn::Method(..))
+        if matches!(insn, Insn::Method(..) | Insn::Field(op::PUTSTATIC, ..))
             && let last_real = self
                 .insns
                 .iter()
