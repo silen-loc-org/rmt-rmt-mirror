@@ -5639,8 +5639,14 @@ fn anonymous_class<'a>(
     }
     property_fields.extend(field_nodes);
     let field_nodes = property_fields;
+    // A constructor of an object in a public inline function is public (kotlinc writes `public`, as `make$1` of an
+    // inline `make`); elsewhere it is package-private.
+    let public_inline = checked.enclosing.as_ref().is_some_and(|function| {
+        function.flags.inline && function.visibility == kt_front::symbols::Visibility::Public
+    });
     let (constructor, constructor_lambdas) = anonymous_constructor(
         &name,
+        public_inline,
         checked.line,
         &captured_values,
         &delegate_inits,
@@ -6245,6 +6251,7 @@ struct AnonymousParameter {
 #[allow(clippy::too_many_arguments)]
 fn anonymous_constructor<'a>(
     class: &str,
+    public_inline: bool,
     line: u32,
     captured: &[AnonymousParameter],
     delegate_inits: &[(String, String, &kt_front::check::CheckedDelegate<'a>)],
@@ -6342,7 +6349,7 @@ fn anonymous_constructor<'a>(
     let lambdas = std::mem::take(&mut code.lambdas);
     let descriptor: String = captured.iter().map(|p| p.descriptor.as_str()).collect();
     let constructor = MethodNode {
-        access: 0,
+        access: if public_inline { op::ACC_PUBLIC } else { 0 },
         name: "<init>".to_owned(),
         descriptor: format!("({descriptor})V"),
         signature,
