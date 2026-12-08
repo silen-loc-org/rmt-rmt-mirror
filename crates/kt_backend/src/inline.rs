@@ -144,8 +144,8 @@ fn expand_with<'a>(
             }
             Argument::Value(Expr::Lambda(lambda)) => {
                 // The lambda counter of the function numbers the inlined lambdas too, from one.
-                let (marker, _) = code.next_marker();
-                params.insert(*id, (marker, Rc::clone(lambda)));
+                let pending = code.pending_marker();
+                params.insert(*id, (pending, Rc::clone(lambda)));
                 let _ = code.next_lambda_index(facades);
             }
             // A local given for a function-typed parameter that is inlined (`match` passed on) is
@@ -583,7 +583,7 @@ fn inline_body<'a>(
 pub fn invoke_lambda<'a>(
     code: &mut Code<'a>,
     facades: &Module<'a>,
-    marker_suffix: String,
+    pending: crate::code::PendingMarker,
     lambda: &Lambda<'a>,
     args: &[Argument<'a>],
     invoke_line: u32,
@@ -594,6 +594,17 @@ pub fn invoke_lambda<'a>(
     }
     let call_virtual = code.map_line(invoke_line);
     let tail = std::mem::take(&mut code.lambda_tail);
+    // The marker is numbered before the arguments, which may call inline lambdas of their own. A lambda
+    // that the body calls twice keeps its marker's name in both copies, as the library path does.
+    let lambda_key = std::ptr::from_ref(lambda) as usize;
+    let marker_suffix = match code.lambda_markers.get(&lambda_key) {
+        Some(suffix) => suffix.clone(),
+        None => {
+            let (suffix, _) = code.number_marker(&pending);
+            code.lambda_markers.insert(lambda_key, suffix.clone());
+            suffix
+        }
+    };
     let marker = format!("$i$a$-{}-{marker_suffix}", code.callee);
     // The arguments are read in the inline function's frame, and stored in the lambda's parameters' slots
     // before the lambda's marker, as kotlinc stores them.
@@ -715,7 +726,9 @@ pub fn invoke_lambda<'a>(
         code.declare_at(*id, descriptor, *slot, parameter_start);
     }
     let outer_local = code.marker_local.take();
-    code.marker_scope.push(marker_suffix.clone());
+    // The lambda's body numbers its markers within the lambda's name without the `$iv` of its inlining.
+    code.marker_scope
+        .push(marker_suffix.trim_end_matches("$iv").to_owned());
     let (_, lambda_return) = crate::lambda::function_types(&lambda.ty)?;
     let unit = matches!(&lambda_return, kt_front::types::Type::Class { id, .. } if id.internal_name() == "kotlin/Unit");
     let value = if unit {

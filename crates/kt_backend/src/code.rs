@@ -35,7 +35,7 @@ pub struct Frame<'a> {
     pub(crate) inline_this: Option<(u16, String)>,
     pub(crate) line_map: Option<(u32, u32)>,
     pub(crate) body_lines: Option<BodyLines>,
-    pub(crate) params: HashMap<LocalId, (String, Rc<Lambda<'a>>)>,
+    pub(crate) params: HashMap<LocalId, (PendingMarker, Rc<Lambda<'a>>)>,
 }
 
 /// The virtual lines of an expansion of a user inline function. Its source lines take virtual lines as
@@ -206,6 +206,15 @@ pub struct Fields {
 /// The type parameters that a `Signature` names: each id with its declared name.
 pub type TypeScope = Vec<(TypeParamId, String)>;
 
+/// The base of an inline lambda's marker, and whether it takes its number from the method's counter,
+/// taken when the lambda is inlined (see `Code::number_marker`).
+#[derive(Clone, Debug)]
+pub struct PendingMarker {
+    pub base: String,
+    pub top: bool,
+    pub depth: usize,
+}
+
 /// The instructions of a method under construction.
 #[derive(Default)]
 pub struct Code<'a> {
@@ -268,7 +277,7 @@ pub struct Code<'a> {
     /// The virtual lines of the user inline function being expanded, when its body is lowered.
     pub body_lines: Option<BodyLines>,
     /// The lambdas that the parameters of the inline function being expanded stand for.
-    pub params: HashMap<LocalId, (String, Rc<Lambda<'a>>)>,
+    pub params: HashMap<LocalId, (PendingMarker, Rc<Lambda<'a>>)>,
     /// The type arguments of the inline function being expanded, by its type parameter, which a
     /// reified `T::class` takes.
     pub reified: Vec<(TypeParamId, Type)>,
@@ -1663,19 +1672,43 @@ impl<'a> Code<'a> {
     }
 
     pub fn next_marker(&mut self) -> (String, u32) {
-        let base = self.marker_base();
-        // In an expansion of an inline function, the markers are numbered within its base, with a `$iv` per depth.
-        let ivs = "$iv".repeat(self.frames.len());
-        if self.marker_scope.is_empty() && self.marker_local.is_none() && self.frames.is_empty() {
-            self.method_markers += 1;
+        let pending = self.pending_marker();
+        self.number_marker(&pending)
+    }
+
+    /// The base and depth of the marker of an inline lambda that is inlined now. `number_marker`
+    /// numbers it later, when the lambda is called in the body.
+    pub fn pending_marker(&self) -> PendingMarker {
+        PendingMarker {
+            base: self.marker_base(),
+            top: self.marker_scope.is_empty()
+                && self.marker_local.is_none()
+                && self.frames.is_empty(),
+            depth: self.frames.len(),
+        }
+    }
+
+    /// The number of a marker, taken when its lambda is called. kotlinc numbers the markers in the
+    /// order the lambdas are called in the body: `preferred`'s `forEach` marker `$1`, then `match`
+    /// `$2` and `by` `$3` (derived from kotlinc output: `accepting15s8b`).
+    pub fn number_marker(&mut self, pending: &PendingMarker) -> (String, u32) {
+        if pending.top {
+            // The method's counter and the counter of its base are one: a `forEach` marker opened in the
+            // body of an inline function named as the method takes the number before its lambda's.
+            let base_count = self.marker_counts.get(&pending.base).copied().unwrap_or(0);
+            self.method_markers = self.method_markers.max(base_count) + 1;
+            self.marker_counts
+                .insert(pending.base.clone(), self.method_markers);
             return (
-                format!("{base}${}", self.method_markers),
+                format!("{}${}", pending.base, self.method_markers),
                 self.method_markers,
             );
         }
-        let count = self.marker_counts.entry(base.clone()).or_insert(0);
+        // In an expansion of an inline function, the markers are numbered within its base, with a `$iv` per depth.
+        let ivs = "$iv".repeat(pending.depth);
+        let count = self.marker_counts.entry(pending.base.clone()).or_insert(0);
         *count += 1;
-        (format!("{base}${count}{ivs}"), *count)
+        (format!("{}${count}{ivs}", pending.base), *count)
     }
 
     pub fn lambda_child(&self, name: &str) -> Code<'a> {
@@ -2305,15 +2338,33 @@ fn renumber_lambda_bodies(
         if mapping.iter().all(|((old, _), new)| old == new) {
             continue;
         }
+        // Kotlin: compiler/backend/src/org/jetbrains/kotlin/codegen/inline/LocalVarRemapper.kt (derived from
+        // kotlinc output, letcap15s7f). A mapped slot used before the body is the outer code's. After it, only
+        // a read that no store in the body's end precedes reads a value from before the body: a store starts
+        // a new local there, as a later named local does.
+        let is_store = |opcode: i32| {
+            matches!(
+                opcode,
+                op::ISTORE | op::LSTORE | op::FSTORE | op::ASTORE | op::DSTORE
+            )
+        };
         let used_outside = insns.iter().enumerate().any(|(index, insn)| {
-            (index < from || index >= to)
-                && !spilled.contains(&index)
-                && match insn {
-                    Insn::Var(_, slot) | Insn::Iinc(slot, _) => {
-                        mapping.contains_key(&(*slot, 1)) || mapping.contains_key(&(*slot, 2))
-                    }
-                    _ => false,
-                }
+            if (from..to).contains(&index) || spilled.contains(&index) {
+                return false;
+            }
+            let (slot, read) = match insn {
+                Insn::Var(opcode, slot) => (*slot, !is_store(*opcode)),
+                Insn::Iinc(slot, _) => (*slot, true),
+                _ => return false,
+            };
+            if !(mapping.contains_key(&(slot, 1)) || mapping.contains_key(&(slot, 2))) {
+                return false;
+            }
+            index < from
+                || (read
+                    && !insns[to..index].iter().any(|other| {
+                        matches!(other, Insn::Var(opcode, s) if *s == slot && is_store(*opcode))
+                    }))
         });
         let label_inside = |insns: &[Insn], label: usize| {
             position(insns, label).is_some_and(|at| at >= from && at <= to)
@@ -2325,9 +2376,12 @@ fn renumber_lambda_bodies(
                 1
             }
         };
+        // An outer local counts only when it is live over the body (it starts before it and ends after its start).
         let local_outside = locals.iter().any(|local| {
             mapping.contains_key(&(local.index, local_size(local)))
                 && !label_inside(&insns, local.start)
+                && position(&insns, local.start).is_some_and(|at| at < from)
+                && position(&insns, local.end).is_none_or(|at| at > from)
         });
         if used_outside || local_outside {
             continue;

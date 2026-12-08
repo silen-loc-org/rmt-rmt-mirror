@@ -2893,6 +2893,24 @@ fn expand_call<'a>(
             }
         }
     }
+    // A `this` receiver that the body reads once, first, is stored and then dropped by kotlinc's temporary
+    // elimination (`find` on `Expr::This`, `compslot15s4`): the dropped argument takes no slot of the body
+    // either, so the body's locals after it start one slot lower. Derived from kotlinc output.
+    if library.inline_only
+        && !in_place
+        && !code.in_reference
+        && matches!(passed.first(), Some(Passed::Value(Expr::This { .. })))
+        && passed
+            .iter()
+            .skip(1)
+            .all(|parameter| matches!(parameter, Passed::Lambda(_)))
+        && !aliases.contains_key(&slot_of[0])
+        && !stored.contains(&slot_of[0])
+        && loads.get(&slot_of[0]) == Some(&1)
+        && first_load(&library.code) == Some(slot_of[0])
+    {
+        remapped.entry(slot_of[0]).or_insert(1);
+    }
     // A `vararg` parameter's array is made before the parameter's slot is taken (kotlinc stores it in the
     // first free slot, then the parameter), so the slot is not reserved for it.
     let vararg_width: u32 = passed
@@ -6194,7 +6212,8 @@ fn inline_lambda_body<'a>(
     }
     let outer_reference = std::mem::replace(&mut code.in_reference, lambda.from_reference);
     let outer_local = code.marker_local.take();
-    code.marker_scope.push(marker_suffix);
+    code.marker_scope
+        .push(marker_suffix.trim_end_matches("$iv").to_owned());
     code.lambda_scope.push((base, 0));
     // The receiver of a lambda is named after the inline function that takes it (`$this_run`).
     let outer_callee = receiver.then(|| std::mem::replace(&mut code.callee, callee.to_owned()));
