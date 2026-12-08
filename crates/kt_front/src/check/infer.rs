@@ -256,6 +256,15 @@ impl<'s, 'a> Inference<'s, 'a> {
         if matches!(left, Type::Error) || matches!(right, Type::Error) {
             return Ok(true);
         }
+        // A nullable variable (`T?`) is not an equality bound: `T? == X` is two subtype bounds, so a flexible
+        // `X` gives the variable its lower part, not the flexible type (`Locale!?` gives `Locale`). Kotlin:
+        // compiler/resolution.common/src/org/jetbrains/kotlin/resolve/calls/inference/components/ConstraintInjector.kt:addInitialEqualityConstraint
+        // (`!typeVariable.isRigidType() || typeVariable.isMarkedNullable()` goes through `addInitialEqualityConstraintThroughSubtyping`).
+        let nullable_variable = (self.is_variable(&right).is_some() && right.is_marked_nullable())
+            || (self.is_variable(&left).is_some() && left.is_marked_nullable());
+        if nullable_variable {
+            return Ok(self.add_subtype(&left, &right)? && self.add_subtype(&right, &left)?);
+        }
         if let Some(variable) = self.is_variable(&right) {
             let entry = self.variables.get_mut(&variable).expect("a variable");
             if !entry.equal.contains(&left) {

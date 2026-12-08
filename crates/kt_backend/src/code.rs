@@ -4519,7 +4519,22 @@ fn expression_inner<'a>(
             let discarding = std::mem::take(&mut code.elvis_statement);
             if let Expr::Call { safe: true, .. } = left.as_ref() {
                 code.safe_discard = discarding;
-                return safe_call_with(code, facades, left, Some(right));
+                // A safe call of an inline function with a function value (`x?.let(handler) ?: y`,
+                // not a lambda literal) is the left side of the elvis, a condition: its line is
+                // written at once after the expansion, before the cast (derived from kotlinc output,
+                // `handlelines15s7h`).
+                let value_argument = matches!(left.as_ref(), Expr::Call { function, args, .. }
+                    if function.flags.inline
+                        && function.name == "let"
+                        && args.first().is_some_and(|a| {
+                            matches!(a, Argument::Value(value) if !matches!(value, Expr::Lambda(_)))
+                        }));
+                let was_condition = code.inside_condition;
+                let inside_condition =
+                    std::mem::replace(&mut code.inside_condition, value_argument || was_condition);
+                let result = safe_call_with(code, facades, left, Some(right));
+                code.inside_condition = inside_condition;
+                return result;
             }
             if let Expr::GetProperty {
                 property,
@@ -15107,6 +15122,7 @@ fn safe_access_link<'a>(
         // The inline call's line is written again after its expansion, at the jump over the null
         // path, even when it is the last line (`this?.let { it.trim() }`; derived from kotlinc output).
         // Kotlin: compiler/ir/backend.jvm/codegen/src/org/jetbrains/kotlin/backend/jvm/codegen/ExpressionCodegen.kt:markLineNumberAfterInlineIfNeeded
+        let mut moved_mark = None;
         if let Some(line) = inline_call_line
             && !code.line_is_at_end()
             && std::mem::take(&mut code.lambda_return_line)
@@ -15114,9 +15130,21 @@ fn safe_access_link<'a>(
         {
             code.line_after_expansion = false;
             code.line_again(line);
+        } else if inline_call_line.is_none() && access_line != 0 && code.line_is_at_end() {
+            // The line an expansion wrote again after its value (a plain `@InlineOnly` call such as
+            // `?.trim()`) is written after the `goto` instead, where kotlinc's mark is the null path's
+            // `pop` (derived from kotlinc output: `h(x)?.trim() == "*"`).
+            let mapped = code.map_line(access_line);
+            if code.last_line() == Some(mapped) {
+                code.lines.pop();
+                moved_mark = Some(mapped);
+            }
         }
         code.insn(Insn::Jump(op::GOTO, end));
         code.mark(null);
+        if let Some(mapped) = moved_mark {
+            code.line_forced(mapped);
+        }
         // A chain's null path is on the first link's line (the folded `when`'s), and the join on
         // the access's.
         if multiline_chain {

@@ -5400,6 +5400,24 @@ struct LineMap {
     virt_of_line: HashMap<u32, u32>,
 }
 
+/// The closing brace of a `Unit` lambda whose body ends with a `try` statement (not a value).
+fn lambda_unit_try_end(lambda: &Lambda<'_>) -> Option<u32> {
+    if !is_unit_result(lambda) {
+        return None;
+    }
+    match &*lambda.body {
+        Expr::Block {
+            statements,
+            end_line,
+            ..
+        } if *end_line != 0 => match statements.last() {
+            Some(Statement::Expr(Expr::Try { .. })) => Some(*end_line),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 /// Whether a lambda's value is the result of a call or a constructor call.
 /// The closing `}` line of a multi-line braced `if`/`when`/`try` expression at the end of a
 /// lambda body (kotlinc emits an inner `nop` on this line inside the lambda's scope).
@@ -6415,7 +6433,10 @@ fn inline_lambda_body<'a>(
         // A discarded `Unit` returned straight after `invoke` leaves two `nop`s on the call's line
         // (the body's end and the return), as kotlinc writes them; its locals end after them.
         if discarded_unit {
-            if let Some(line) = call_line {
+            // A body that ends with a `try` statement ends on the lambda's closing `}` line, not the
+            // call's (`with(x) { try { .. } catch .. finally { .. } }`, derived from kotlinc output,
+            // `handlelines15s7h`).
+            if let Some(line) = lambda_unit_try_end(lambda).or(call_line) {
                 raw_line(code, line);
             }
             code.op(op::NOP);

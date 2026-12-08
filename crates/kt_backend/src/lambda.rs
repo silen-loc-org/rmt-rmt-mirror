@@ -465,10 +465,32 @@ pub(crate) fn lower_body<'a>(
                     "a lambda that returns a value needs a value as its last statement".to_owned(),
                 );
             };
-            block_statements(code, facades, rest)?;
+            // The components of a destructured parameter (`{ (a, b) -> .. }`) are the lambda's own
+            // statements; the body after them is a block of its own, whose locals end where its
+            // value is computed, before the cast and the return (derived from kotlinc output,
+            // `toHeader$lambda$0`: `token` and `params` end before the `checkcast`).
+            let parameters = rest
+                .iter()
+                .take_while(|statement| {
+                    matches!(
+                        statement,
+                        Statement::Destructuring {
+                            value: Expr::GetLocal { line: 0, .. },
+                            ..
+                        }
+                    )
+                })
+                .count();
+            block_statements(code, facades, &rest[..parameters])?;
+            let scope = (parameters > 0 && parameters < rest.len()).then(|| code.open_scope());
+            block_statements(code, facades, &rest[parameters..])?;
             code.line(value.line());
             let pushed =
                 crate::code::expression_returning(code, facades, value, return_descriptor)?;
+            if let Some(scope) = scope {
+                let end = code.here();
+                code.close_scope(scope, end);
+            }
             // A value that is `Nothing` (a labeled return, a throw) has returned already.
             if pushed == "V" {
                 return Ok(());
