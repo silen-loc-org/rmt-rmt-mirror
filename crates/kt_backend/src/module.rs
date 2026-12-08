@@ -343,7 +343,8 @@ impl<'a> Module<'a> {
                             .map(|declaration| declaration.line)
                             .or_else(|| {
                                 class.symbol.properties.iter().find_map(|p| {
-                                    (crate::code::getter_name(&p.name) == function.symbol.name)
+                                    (crate::mangle::getter_name(&p.name, &p.ty)
+                                        == function.symbol.name)
                                         .then(|| p.declaration.map_or(0, |d| d.line))
                                 })
                             })
@@ -1746,7 +1747,7 @@ fn close_interface_defaults<'a>(
             .map(|property| {
                 (
                     property.declaration.map_or(0, |d| d.line),
-                    crate::code::getter_name(&property.name),
+                    crate::mangle::getter_name(&property.name, &property.ty),
                 )
             })
             .chain(class.functions.iter().map(|function| {

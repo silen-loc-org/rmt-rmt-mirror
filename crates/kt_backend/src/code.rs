@@ -800,6 +800,18 @@ impl<'a> Code<'a> {
         &self.insns
     }
 
+    /// Replaces the instructions from `from` on with what `rewrite` returns for them; `None` keeps them.
+    pub(crate) fn rewrite_insns_from(
+        &mut self,
+        from: usize,
+        rewrite: impl FnOnce(&[Insn]) -> Option<Vec<Insn>>,
+    ) {
+        if let Some(insns) = rewrite(&self.insns[from..]) {
+            self.insns.truncate(from);
+            self.insns.extend(insns);
+        }
+    }
+
     /// Removes the last instruction.
     pub(crate) fn pop_insn(&mut self) -> Option<Insn> {
         self.insns.pop()
@@ -3752,6 +3764,22 @@ fn expression_inner<'a>(
                 return Ok(wanted);
             }
             if !wanted.starts_with('L') {
+                // A boxed value class (`Duration?`) smart cast to its non-null type is unboxed with the
+                // class's `unbox-impl`, not with its underlying wrapper (derived from kotlinc output:
+                // `req.maxAge?.let { age > it }` reads `Duration.unbox-impl()J`).
+                if let Type::Class { id, nullable: false, .. } = target
+                    && value_class_underlying(id).as_deref() == Some(wanted.as_str())
+                    && pushed == format!("L{};", id.internal_name())
+                {
+                    code.insn(Insn::Method(
+                        op::INVOKEVIRTUAL,
+                        id.internal_name(),
+                        "unbox-impl".to_owned(),
+                        format!("(){wanted}"),
+                        false,
+                    ));
+                    return Ok(wanted);
+                }
                 // A boxed value that is known to be non-null is unboxed to its primitive, by its
                 // wrapper's own accessor when it is that wrapper (`Long?` is `Long.longValue`).
                 if crate::lambda::boxed(&wanted) == pushed {
@@ -8881,13 +8909,17 @@ fn new_instance<'a>(
     // private constructor directly, with no accessor (derived from kotlinc output: `MimeTypes`'s
     // `standardTypes` lambda calls `<init>(Map)`).
     let same_class = code.this_class.as_deref() == Some(owner.as_str()) || code.owner == owner;
+    // A constructor with a value class parameter of a source class is private in the class file, and the class
+    // holds its synthetic constructor with the `DefaultConstructorMarker`, so it is called with no accessor.
+    let marked = matches!(constructor.origin, Origin::Source { .. })
+        && crate::mangle::constructor_marked(constructor.params.iter().map(|param| &param.ty));
     let private_access =
-        constructor.visibility == kt_front::symbols::Visibility::Private && !same_class;
+        (constructor.visibility == kt_front::symbols::Visibility::Private || marked) && !same_class;
     // The accessor of a private constructor is requested before the arguments are lowered, as
     // kotlinc's `SyntheticAccessorLowering` creates it before it visits the call's arguments
     // (`MimeTypes(standardTypes.map + overrides)`: the constructor, then `access$getMap$p`).
     // Kotlin: compiler/ir/backend.jvm/lower/src/org/jetbrains/kotlin/backend/jvm/lower/SyntheticAccessorLowering.kt:visitFunctionAccess
-    if private_access {
+    if private_access && !marked {
         facades.request_member_at(
             &owner,
             crate::access::Synthetic::Constructor {

@@ -126,6 +126,18 @@ pub fn is_value(ty: &Type) -> bool {
     matches!(ty, Type::Class { id, .. } if crate::code::value_class_underlying(id).is_some())
 }
 
+/// Whether a primary constructor is marked by a value class parameter. kotlinc makes such a constructor
+/// private and adds a synthetic public constructor that takes a `DefaultConstructorMarker` after the
+/// parameters (`Directives(Duration, DefaultConstructorMarker)`), which the other classes call with `null`.
+/// `kotlin.Result` is excluded, as kotlinc does (`getRequiresMangling`).
+/// Derived from kotlinc output (`Directives.class` of the fixture `elvis15r35g`).
+pub fn constructor_marked<'a>(parameters: impl IntoIterator<Item = &'a Type>) -> bool {
+    parameters.into_iter().any(|ty| match ty {
+        Type::Class { id, .. } => is_value(ty) && id.internal_name() != "kotlin/Result",
+        _ => false,
+    })
+}
+
 /// The mangling suffix of a function taking the parameters and returning the type, or `None` when
 /// neither a parameter nor the return type is a value class.
 pub fn suffix<'a>(

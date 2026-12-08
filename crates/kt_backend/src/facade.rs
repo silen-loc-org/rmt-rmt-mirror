@@ -410,8 +410,12 @@ pub fn class<'a>(
                     0
                 },
                 delegated: property.delegate.is_some(),
-                getter: (!private && !is_const)
-                    .then(|| (code::getter_name(&property.symbol.name), getter_descriptor)),
+                getter: (!private && !is_const).then(|| {
+                    (
+                        crate::mangle::getter_name(&property.symbol.name, &property.symbol.ty),
+                        getter_descriptor,
+                    )
+                }),
             })
         })
         .collect::<Result<Vec<_>, String>>()?;
@@ -506,7 +510,7 @@ fn delegated_property_getter<'a>(
     };
     Ok(MethodNode {
         access: op::ACC_PUBLIC | op::ACC_STATIC | op::ACC_FINAL,
-        name: code::getter_name(&property.symbol.name),
+        name: crate::mangle::getter_name(&property.symbol.name, &property.symbol.ty),
         descriptor: format!("({parameters}){descriptor}"),
         signature,
         exceptions: Vec::new(),
@@ -593,7 +597,7 @@ fn property_getter<'a>(
     facades: &Module<'a>,
 ) -> Result<(MethodNode, Vec<MethodNode>), String> {
     let mut code = Code::default();
-    let name = code::getter_name(&property.symbol.name);
+    let name = crate::mangle::getter_name(&property.symbol.name, &property.symbol.ty);
     let receiver_desc = property
         .symbol
         .receiver

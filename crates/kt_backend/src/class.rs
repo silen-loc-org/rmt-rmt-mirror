@@ -324,11 +324,11 @@ pub fn class<'a>(
         let getter = if internal {
             format!(
                 "{}${}",
-                crate::code::getter_name(&property.name),
+                crate::mangle::getter_name(&property.name, &property.ty),
                 facades.module_suffix()
             )
         } else {
-            crate::code::getter_name(&property.name)
+            crate::mangle::getter_name(&property.name, &property.ty)
         };
         let setter_mangled = if internal {
             format!(
@@ -550,6 +550,19 @@ pub fn class<'a>(
         Origin::Source { file } => file,
         _ => 0,
     };
+    // A primary constructor with a value class parameter is private, with a synthetic public constructor
+    // that takes a `DefaultConstructorMarker` (see `mangle::constructor_marked`).
+    let mangled_constructor = symbol.kind == ClassKind::Class
+        && crate::mangle::constructor_marked(parameters.iter().map(|parameter| &parameter.ty));
+    let metadata_constructor_descriptor = if mangled_constructor {
+        let close = constructor_descriptor.rfind(')').unwrap_or(0);
+        format!(
+            "{}Lkotlin/jvm/internal/DefaultConstructorMarker;)V",
+            &constructor_descriptor[..close]
+        )
+    } else {
+        constructor_descriptor.clone()
+    };
     let (mut constructor, constructor_lambdas) = constructor_method(
         &name,
         class_file,
@@ -564,7 +577,7 @@ pub fn class<'a>(
         constructor_initializers,
         &checked.init_blocks,
         facades,
-        private_constructor,
+        private_constructor || mangled_constructor,
     )?;
     if parameters
         .iter()
@@ -926,7 +939,7 @@ pub fn class<'a>(
         None
     };
     methods.extend(lambdas);
-    if sealed {
+    if sealed || mangled_constructor {
         methods.push(sealed_marker_constructor(
             &name,
             &parameters,
@@ -1116,7 +1129,7 @@ pub fn class<'a>(
         Some(&ConstructorSignature {
             jvm_name: None,
             parameters: value_parameters,
-            descriptor: constructor_descriptor,
+            descriptor: metadata_constructor_descriptor,
             // The metadata records a sealed class's private constructor as protected, and an
             // object's and other classes' as private.
             flags: match (private_constructor, object, sealed) {
@@ -2233,7 +2246,7 @@ pub(crate) fn interface_getters<'a>(checked: &CheckedClass<'a>) -> Vec<CheckedFu
                 .find(|initialized| initialized.symbol.name == property.name)
                 .and_then(|initialized| initialized.getter.clone());
             let symbol = FunctionSymbol {
-                name: code::getter_name(&property.name),
+                name: crate::mangle::getter_name(&property.name, &property.ty),
                 owner: property.owner.clone(),
                 type_params: Vec::new(),
                 receiver: None,
@@ -2366,7 +2379,7 @@ fn interface_class<'a>(
         let line = symbol
             .properties
             .iter()
-            .find(|p| code::getter_name(&p.name) == function.symbol.name)
+            .find(|p| crate::mangle::getter_name(&p.name, &p.ty) == function.symbol.name)
             .and_then(|p| p.declaration.map(|d| d.line))
             .unwrap_or(0);
         let (method, produced, _) = lower_function(function, facades, Some(&name), &class_fields)?;
@@ -2377,11 +2390,9 @@ fn interface_class<'a>(
         )?);
         // An abstract `var` has an abstract setter after its getter, its parameter annotated with
         // its nullability (derived from kotlinc output).
-        if let Some(property) = symbol
-            .properties
-            .iter()
-            .find(|p| code::getter_name(&p.name) == function.symbol.name && p.is_var)
-            && function.symbol.modality == Modality::Abstract
+        if let Some(property) = symbol.properties.iter().find(|p| {
+            crate::mangle::getter_name(&p.name, &p.ty) == function.symbol.name && p.is_var
+        }) && function.symbol.modality == Modality::Abstract
         {
             let descriptor = code::descriptor(&property.ty)?;
             let reference = descriptor.starts_with('L') || descriptor.starts_with('[');
@@ -2459,7 +2470,7 @@ fn interface_class<'a>(
             let line = symbol
                 .properties
                 .iter()
-                .find(|p| code::getter_name(&p.name) == f.symbol.name)
+                .find(|p| crate::mangle::getter_name(&p.name, &p.ty) == f.symbol.name)
                 .and_then(|p| p.declaration.map(|d| d.line))
                 .unwrap_or(0);
             (line, f)
@@ -2565,7 +2576,7 @@ fn interface_class<'a>(
             flexible: None,
             backing_field_annotations: Vec::new(),
             jvm_flags: 0,
-            getter_name: code::getter_name(&property.name),
+            getter_name: crate::mangle::getter_name(&property.name, &property.ty),
             getter_descriptor: format!("(){descriptor}"),
             setter_name: if abstract_var {
                 code::setter_name(&property.name)
@@ -2676,7 +2687,8 @@ fn interface_class<'a>(
     })
 }
 
-/// The synthetic constructor of a sealed class that its subclasses call:
+/// The synthetic constructor of a sealed class (or of a class with a value class parameter) that its
+/// subclasses (or callers) call:
 /// `Shape(params..., DefaultConstructorMarker $constructor_marker) { this(params...); }`.
 fn sealed_marker_constructor(
     class: &str,
@@ -2911,7 +2923,7 @@ fn enum_class<'a>(
             &name,
             checked.line,
             property,
-            &code::getter_name(&property.name),
+            &crate::mangle::getter_name(&property.name, &property.ty),
             &descriptor,
             None,
             facades,
@@ -3038,7 +3050,7 @@ fn enum_class<'a>(
             getter_name: if private_prop {
                 String::new()
             } else {
-                code::getter_name(&property.name)
+                crate::mangle::getter_name(&property.name, &property.ty)
             },
             getter_descriptor: if private_prop {
                 String::new()
@@ -4505,7 +4517,7 @@ pub fn default_impls<'a>(
                 symbol
                     .properties
                     .iter()
-                    .find(|p| code::getter_name(&p.name) == f.symbol.name)
+                    .find(|p| crate::mangle::getter_name(&p.name, &p.ty) == f.symbol.name)
                     .and_then(|p| p.declaration.map(|d| d.line))
             })
             .unwrap_or(0)
@@ -4552,7 +4564,10 @@ pub fn default_impls<'a>(
                 symbol
                     .properties
                     .iter()
-                    .find(|property| code::getter_name(&property.name) == function.symbol.name)
+                    .find(|property| {
+                        crate::mangle::getter_name(&property.name, &property.ty)
+                            == function.symbol.name
+                    })
                     .map(|property| property.declaration.map_or(checked.line, |d| d.line))
             })
             .unwrap_or(checked.line);
@@ -5280,7 +5295,7 @@ fn inherited_default_forwarders<'a>(
                     && code::function_descriptor(&function.symbol).ok().as_deref()
                         == Some(descriptor.as_str())
             }) || checked.symbol.properties.iter().any(|property| {
-                code::getter_name(&property.name) == method
+                crate::mangle::getter_name(&property.name, &property.ty) == method
                     && code::descriptor(&property.ty)
                         .ok()
                         .map(|d| format!("(){d}"))
@@ -5745,7 +5760,7 @@ fn anonymous_class<'a>(
             getter_name: if private {
                 String::new()
             } else {
-                code::getter_name(&property.name)
+                crate::mangle::getter_name(&property.name, &property.ty)
             },
             getter_descriptor: if private {
                 String::new()
@@ -5812,7 +5827,7 @@ fn anonymous_class<'a>(
         }
         let property = &initialized.symbol;
         let descriptor = code::descriptor(&property.ty)?;
-        let getter = code::getter_name(&property.name);
+        let getter = crate::mangle::getter_name(&property.name, &property.ty);
         let line = property.declaration.map_or(initialized.line, |d| d.line);
         let mut method = getter_method(&name, line, property, &getter, &descriptor, None, facades)?;
         method.invisible_annotations.clear();
@@ -7050,7 +7065,7 @@ fn java_collection_bridges(
                     let signature = generic_property_signature(&ty, class_scope, facades)?
                         .map(|signature| format!("(){signature}"));
                     (
-                        code::getter_name(&property.name),
+                        crate::mangle::getter_name(&property.name, &property.ty),
                         descriptor,
                         signature,
                         Vec::new(),
@@ -8103,7 +8118,7 @@ fn delegation_members(
                 let ty = &kt_front::session::substitute(&property.ty, substitution);
                 let descriptor = code::descriptor(ty)?;
                 let called = code::descriptor(&property.ty)?;
-                let getter = code::getter_name(&property.name);
+                let getter = crate::mangle::getter_name(&property.name, &property.ty);
                 let setter = code::setter_name(&property.name);
                 let mut accessor = delegated_accessor(
                     class,
