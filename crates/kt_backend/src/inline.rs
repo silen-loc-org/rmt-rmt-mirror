@@ -653,9 +653,10 @@ pub fn invoke_lambda<'a>(
     code.swap_with_caller();
     // The lambda's body is a declaration of its own: no call is around its lambdas.
     let anchor = code.lambda_anchor.take();
-    // The values under the lambda's call are spilled, the top first, while its body runs. A top-level lambda's
-    // spill slots are numbered after the method's markers (`Code::finish`).
-    let top_level = code.marker_scope.is_empty();
+    // The values under the lambda's call are spilled, the top first, while its body runs. Their slots are
+    // offsets that `Code::finish` numbers after the method's locals, as kotlinc's `FixStackMethodTransformer`
+    // does, so the spill takes no slot while the body's locals are numbered.
+    // Kotlin: compiler/backend/src/org/jetbrains/kotlin/codegen/optimization/fixStack/FixStackMethodTransformer.kt:transform
     let below = code.operands.clone();
     // The marker's slot comes before the spill slots, which are numbered from the bottom of the stack up
     // and stored from the top (derived from kotlinc output: `whensubj15s1`: marker 23, `match` 24, `r` 25).
@@ -667,24 +668,17 @@ pub fn invoke_lambda<'a>(
             1
         }
     };
-    // A top-level lambda's spill slots are offsets, numbered from the bottom of the stack up.
-    let slots: Vec<u16> = if top_level {
-        let mut offset = 0u16;
-        below
-            .iter()
-            .map(|descriptor| {
-                let slot = offset;
-                offset += width(descriptor);
-                slot
-            })
-            .collect()
-    } else {
-        below
-            .iter()
-            .map(|descriptor| code.temporary(descriptor))
-            .collect()
-    };
-    let offset: u16 = below.iter().map(width).sum();
+    // The spill slots are offsets, numbered from the bottom of the stack up.
+    let mut offset = 0u16;
+    let slots: Vec<u16> = below
+        .iter()
+        .map(|descriptor| {
+            let slot = offset;
+            offset += width(descriptor);
+            slot
+        })
+        .collect();
+    let spill_width = offset;
     // Stored from the top of the stack down.
     let spills: Vec<(u16, String)> = slots
         .into_iter()
@@ -693,13 +687,9 @@ pub fn invoke_lambda<'a>(
         .map(|(slot, descriptor)| (slot, descriptor.clone()))
         .collect();
     for (slot, descriptor) in &spills {
-        if top_level {
-            let index = code.insn_count();
-            code.store(descriptor, 0);
-            code.spill_sites.push((index, *slot));
-        } else {
-            code.store(descriptor, *slot);
-        }
+        let index = code.insn_count();
+        code.store(descriptor, 0);
+        code.spill_sites.push((index, *slot));
     }
     let parameter_start = code.here();
     code.note_marker(slot);
@@ -750,44 +740,35 @@ pub fn invoke_lambda<'a>(
         if spills.is_empty() && !tail {
             code.line_forced(call_virtual);
         }
-        if !spills.is_empty() {
-            let width = offset;
-            let result_slot = if top_level {
-                let index = code.insn_count();
-                code.store(&value, 0);
-                code.spill_sites.push((index, width));
-                width
-            } else {
-                let end = spills
-                    .iter()
-                    .map(|(slot, descriptor)| {
-                        slot + if matches!(descriptor.as_str(), "J" | "D") {
-                            2
-                        } else {
-                            1
-                        }
-                    })
-                    .max()
-                    .unwrap_or(0);
-                code.store(&value, end);
-                end
-            };
+        // One spilled reference under a reference result: the value is reloaded under the result with a
+        // `swap`, and no temporary holds the result (kotlinc's `restoreStackWithReturnValue`, as
+        // `library::reload_spills` does).
+        let swap_back = spills.len() == 1
+            && value.starts_with(['L', '['])
+            && spills[0].1.starts_with(['L', '[']);
+        if swap_back {
+            let (slot, descriptor) = &spills[0];
+            let index = code.insn_count();
+            code.load(descriptor, 0);
+            code.spill_sites.push((index, *slot));
+            code.op(op::SWAP);
+            if !tail {
+                code.line_forced(call_virtual);
+            }
+        } else if !spills.is_empty() {
+            // The result is kept in the slot after the spilled values while they are reloaded.
+            let result_slot = spill_width;
+            let index = code.insn_count();
+            code.store(&value, 0);
+            code.spill_sites.push((index, result_slot));
             for (slot, descriptor) in spills.iter().rev() {
-                if top_level {
-                    let index = code.insn_count();
-                    code.load(descriptor, 0);
-                    code.spill_sites.push((index, *slot));
-                } else {
-                    code.load(descriptor, *slot);
-                }
-            }
-            if top_level {
                 let index = code.insn_count();
-                code.load(&value, 0);
-                code.spill_sites.push((index, result_slot));
-            } else {
-                code.load(&value, result_slot);
+                code.load(descriptor, 0);
+                code.spill_sites.push((index, *slot));
             }
+            let index = code.insn_count();
+            code.load(&value, 0);
+            code.spill_sites.push((index, result_slot));
             if !tail {
                 code.line_forced(call_virtual);
             }

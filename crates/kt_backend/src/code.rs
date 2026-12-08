@@ -2186,7 +2186,8 @@ impl<'a> Code<'a> {
             }
         }
         let line_labels: HashSet<usize> = self.lines.iter().map(|&(label, _)| label).collect();
-        let (insns, locals) = renumber_lambda_bodies(insns, locals, &regions, &line_labels);
+        let (insns, locals) =
+            renumber_lambda_bodies(insns, locals, &regions, &line_labels, &spill_indices);
         // The spill sites are instruction indices, so the `nop`s go after they are rewritten.
         let insns = remove_box_unbox(insns);
         let (insns, locals) = remove_boxed_locals(insns, locals, self.parameter_end);
@@ -2269,6 +2270,7 @@ fn renumber_lambda_bodies(
     mut locals: Vec<LocalVariableNode>,
     regions: &[(usize, usize, u16)],
     line_labels: &HashSet<usize>,
+    spilled: &HashSet<usize>,
 ) -> (Vec<Insn>, Vec<LocalVariableNode>) {
     let position = |insns: &[Insn], label: usize| {
         insns
@@ -2285,7 +2287,11 @@ fn renumber_lambda_bodies(
         // the body uses first for an `int` and later for a `long` gets two new slots.
         let mut mapping: HashMap<(i32, i32), i32> = HashMap::new();
         let mut next = base;
-        for insn in &insns[from..to] {
+        for (index, insn) in insns.iter().enumerate().take(to).skip(from) {
+            // A spilled value is numbered by `Code::finish`, not by the body's sorter.
+            if spilled.contains(&index) {
+                continue;
+            }
             let (slot, size) = match insn {
                 Insn::Var(opcode, slot) => (*slot, if wide(*opcode) { 2 } else { 1 }),
                 Insn::Iinc(slot, _) => (*slot, 1),
@@ -2301,6 +2307,7 @@ fn renumber_lambda_bodies(
         }
         let used_outside = insns.iter().enumerate().any(|(index, insn)| {
             (index < from || index >= to)
+                && !spilled.contains(&index)
                 && match insn {
                     Insn::Var(_, slot) | Insn::Iinc(slot, _) => {
                         mapping.contains_key(&(*slot, 1)) || mapping.contains_key(&(*slot, 2))
@@ -2325,7 +2332,10 @@ fn renumber_lambda_bodies(
         if used_outside || local_outside {
             continue;
         }
-        for insn in &mut insns[from..to] {
+        for (index, insn) in insns.iter_mut().enumerate().take(to).skip(from) {
+            if spilled.contains(&index) {
+                continue;
+            }
             match insn {
                 Insn::Var(opcode, slot) => {
                     let size = if wide(*opcode) { 2 } else { 1 };
@@ -14673,12 +14683,15 @@ fn safe_access_link<'a>(
     }
     // The receiver of a safe call on an inline call's value (`fold { }?.joinToString()`) is stored in a
     // temporary, allocated before the receiver's expansion, that is tested and read again; the null path
-    // then pushes `null` itself (kotlinc's `astore; aload; ifnull; aload; ..; aconst_null`).
+    // then pushes `null` itself (kotlinc's `astore; aload; ifnull; aload; ..; aconst_null`). An `@InlineOnly`
+    // value (`takeIf`, `let`) is not stored: kotlinc tests it with `dup; ifnull` (measured on fixture
+    // `unitlet15s8a`, `e1`, `e6`; derived from kotlinc output).
     // Kotlin: compiler/ir/backend.jvm/lower/src/org/jetbrains/kotlin/backend/jvm/lower/JvmSafeCallChainFoldingLowering.kt
     let temporary_receiver = chain_null.is_none()
         && !discarding
         && ((fallback.is_none()
-            && matches!(link, Expr::Call { function, .. } if function.flags.inline))
+            && matches!(link, Expr::Call { function, .. }
+                if function.flags.inline && !crate::library::is_inline_only(facades, function)))
             || (multiline && !local_receiver));
     // A chain whose last link keeps its temporary (a link on a line of its own) keeps every link's:
     // kotlinc folds a chain's `aload; ifnull; aload` into `dup`s only when every link matches, and

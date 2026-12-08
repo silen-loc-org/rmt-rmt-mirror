@@ -5537,11 +5537,35 @@ fn lambda_call_value_end(lambda: &Lambda<'_>) -> Option<u32> {
             Some(code::expr_last_line(last))
         }
         Expr::New { line, end_line, .. } if *end_line != 0 && end_line != line => Some(*end_line),
+        // A SAM constructor (`Callable { .. }`), possibly upcast to the lambda's return type, is an
+        // `invokedynamic` that ends where its body's closing brace is, on a `nop` (derived from kotlinc
+        // output, `inv15s1a6`: `map { Callable { .. } }`).
+        Expr::Lambda(_) | Expr::TypeOp { .. } if sam_constructor_end(last).is_some() => {
+            sam_constructor_end(last)
+        }
         // A comparison ends where its right operand ends (derived from kotlinc output, `letelvis15s4`).
         Expr::Comparison { left, right, .. } => {
             let last = code::expr_last_line(right);
             (last > code::expr_start_line(left)).then_some(last)
         }
+        _ => None,
+    }
+}
+
+/// The closing-brace line of a SAM constructor's lambda (`Callable { .. }`), seen through an upcast
+/// of the value; `None` for any other value.
+fn sam_constructor_end(value: &Expr<'_>) -> Option<u32> {
+    let inner = match value {
+        Expr::TypeOp { operand, .. } => operand.as_ref(),
+        other => other,
+    };
+    match inner {
+        Expr::Lambda(lambda) if lambda.sam.is_some() => match &*lambda.body {
+            Expr::Block { line, end_line, .. } if *end_line != 0 && end_line != line => {
+                Some(*end_line)
+            }
+            _ => None,
+        },
         _ => None,
     }
 }
