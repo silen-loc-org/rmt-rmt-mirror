@@ -2493,6 +2493,30 @@ fn expand_call<'a>(
             }
         }
     }
+    // A class `this` argument read once in the body is read from the `this` slot, with no copy, as a
+    // local is (derived from kotlinc output: `synchronized(this) { .. }` in an object's method is
+    // `aload_0; astore_3; aload_3; monitorenter`, not a copy of `this` into the body's first slot).
+    for (index, parameter) in passed.iter().enumerate() {
+        if let Passed::Value(Expr::This {
+            target: kt_front::fir::ThisTarget::Class(_),
+            ..
+        }) = parameter
+            && !has_defaults
+            && !(index == 0 && copied_receiver)
+            && !stored.contains(&slot_of[index])
+            && loads.get(&slot_of[index]) == Some(&1)
+            && first_load(&library.code) == Some(slot_of[index])
+            && !code.is_lambda
+            && let Some(this_slot) = code.this_slot
+            // A supertype parameter (`lock: Any`) takes `this` as it is: an upcast needs no cast.
+            && descriptors[index].starts_with('L')
+            && !descriptors[index].starts_with('[')
+            && !crate::code::is_value_class_type(&types[index])
+            && code.this_class.is_some()
+        {
+            aliases.insert(slot_of[index], this_slot);
+        }
+    }
     // An inline (function-typed) parameter, or a parameter of an `@InlineOnly` function other than its
     // receiver, whose argument is a local of the caller reads that local: kotlinc passes the local
     // itself, with no copy and no entry in the table (`b.map(nextFn)` reads `nextFn`).
@@ -4575,8 +4599,15 @@ fn expand_call<'a>(
                     );
                 // A value of any type that is the value of a statement is not loaded either, and the
                 // expansion leaves no value (`use { it.read() }` as a statement, `Int` result).
+                // A wide primitive result is loaded even then: kotlinc pops it after the expansion (`lload`, `goto`,
+                // `pop2`, derived from kotlinc output: `use { it.available().toLong() }` as a statement).
+                let wide_result = matches!(
+                    retyped.get(&(*slot as u32)).map(String::as_str),
+                    Some("J" | "D")
+                );
                 let discarded_result = (op::ILOAD..=op::ALOAD).contains(opcode)
                     && !unit_expansion
+                    && !wide_result
                     && call_discarded
                     && !code.in_reference
                     && matches!(
@@ -4657,6 +4688,9 @@ fn expand_call<'a>(
                         && let Some(prim) = primitive_result.take()
                     {
                         opcode = primitive_var_opcode(&prim, false).unwrap_or(opcode);
+                        if matches!(prim.as_str(), "J" | "D") {
+                            code.wide_boxes.push(new_slot(*slot as u32));
+                        }
                         retyped.insert(*slot as u32, prim);
                     } else if opcode == op::ASTORE {
                         retyped.remove(&(*slot as u32));
@@ -5012,7 +5046,7 @@ fn reload_spills(code: &mut Code<'_>, spills: &[(u16, Kind)], result: &str, top_
     let result_slot = if top_level {
         after
     } else {
-        code.temporary(descriptor)
+        code.result_temporary(descriptor)
     };
     store(code, descriptor, result_slot);
     for (slot, kind) in spills {
@@ -5832,7 +5866,7 @@ fn inline_lambda_body<'a>(
     let marker_first = top_level || below.is_empty() || !in_user_lambda;
     let mut marker_slot = 0;
     if marker_first {
-        marker_slot = code.temporary("I");
+        marker_slot = code.marker_temporary();
         code.note_marker(marker_slot);
     }
     // The slot of each value under the lambda, from the bottom of the stack up: a top-level lambda's
@@ -5857,7 +5891,7 @@ fn inline_lambda_body<'a>(
     // The values from the bottom of the stack up; they are stored top first, and reloaded bottom first.
     let spills: Vec<(u16, Kind)> = slots.into_iter().zip(below.iter().copied()).collect();
     if !marker_first {
-        marker_slot = code.temporary("I");
+        marker_slot = code.marker_temporary();
         code.note_marker(marker_slot);
     }
     if alias.is_none() {

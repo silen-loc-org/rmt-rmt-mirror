@@ -9,6 +9,7 @@ pub mod fir;
 pub mod java;
 pub mod module;
 pub mod names;
+pub mod predefined;
 pub mod relations;
 pub mod report;
 pub mod resolve;

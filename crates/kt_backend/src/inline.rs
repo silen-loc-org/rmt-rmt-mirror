@@ -659,7 +659,7 @@ pub fn invoke_lambda<'a>(
         }
     }
     let parameter_start = code.here();
-    let slot = code.temporary("I");
+    let slot = code.marker_temporary();
     code.note_marker(slot);
     code.push_int(0);
     code.store("I", slot);

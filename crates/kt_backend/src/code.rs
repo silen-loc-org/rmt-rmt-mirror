@@ -366,6 +366,8 @@ pub struct Code<'a> {
     pub trailing_unit_line: Option<u32>,
     /// The highest slot of an inline lambda's marker in the method, so far.
     pub marker_max: u16,
+    /// The highest slot of a value (not an inline marker) in the method, so far.
+    pub frame_high: u16,
     /// The loads and stores of the values under a top-level inline lambda, by their place in the code and
     /// their offset from the first spill slot, which the method sets once all its markers are known.
     pub spill_sites: Vec<(usize, u16)>,
@@ -449,6 +451,10 @@ pub struct Code<'a> {
     pub(crate) lambda_parameters_end: u16,
     /// Whether the value of the inlined lambda being expanded is discarded.
     pub(crate) lambda_discarded: bool,
+    /// The slots that a wide (`J`/`D`) primitive result of an inlined library body is stored in. kotlinc
+    /// stores such a result boxed, and its boxing is removed afterwards, which widens the slot: every
+    /// slot above it moves up by one (see `widen_wide_boxes`).
+    pub(crate) wide_boxes: Vec<u16>,
     /// Whether the next inline expansion keeps all its slots (an argument made before a constructor).
     pub(crate) keep_expansion_slots: bool,
     /// Whether the expansion being lowered is the receiver of an `@InlineOnly` body with a lambda,
@@ -1723,6 +1729,26 @@ impl<'a> Code<'a> {
     pub fn temporary(&mut self, descriptor: &str) -> u16 {
         let slot = self.skip_holes();
         self.next_slot += width(descriptor);
+        self.frame_high = self.frame_high.max(slot + width(descriptor) - 1);
+        slot
+    }
+
+    /// The slot of an inline marker: a temporary that does not count in `frame_high`.
+    pub fn marker_temporary(&mut self) -> u16 {
+        let slot = self.skip_holes();
+        self.next_slot += 1;
+        slot
+    }
+
+    /// The slot of an inline call's result temporary in an inlined lambda: the highest slot of a value
+    /// used so far in the method, when that is above the first free slot. Derived from kotlinc output
+    /// (`spillslot15s2`/`spillgrow15s2a`: `map` result in slot 20 after `mapTo`'s spill in slot 20, where
+    /// the lambda's parameter in slot 19 is free; `ServerFilters$Cors`: result 22 after the spill in 22).
+    pub fn result_temporary(&mut self, descriptor: &str) -> u16 {
+        let slot = self.skip_holes().max(self.frame_high);
+        let size = width(descriptor);
+        self.next_slot = slot + size;
+        self.frame_high = self.frame_high.max(slot + size - 1);
         slot
     }
 
@@ -2030,7 +2056,13 @@ impl<'a> Code<'a> {
         // the method, and after every other local, as kotlinc's `FixStackMethodTransformer` numbers
         // them from the method's `maxLocals`.
         // Kotlin: compiler/backend/src/org/jetbrains/kotlin/codegen/optimization/fixStack/FixStackMethodTransformer.kt:transform
-        let mut insns = self.insns;
+        let shift = wide_box_shift(&self.wide_boxes);
+        let (mut insns, locals) = widen_wide_boxes(self.insns, locals, &shift);
+        let regions: Vec<(usize, usize, u16)> = self
+            .renumber_regions
+            .iter()
+            .map(|&(start, end, base)| (start, end, shift(i32::from(base)) as u16))
+            .collect();
         let spill_indices: std::collections::HashSet<usize> = self
             .spill_sites
             .iter()
@@ -2079,8 +2111,7 @@ impl<'a> Code<'a> {
             }
         }
         let line_labels: HashSet<usize> = self.lines.iter().map(|&(label, _)| label).collect();
-        let (insns, locals) =
-            renumber_lambda_bodies(insns, locals, &self.renumber_regions, &line_labels);
+        let (insns, locals) = renumber_lambda_bodies(insns, locals, &regions, &line_labels);
         // The spill sites are instruction indices, so the `nop`s go after they are rewritten.
         let insns = remove_box_unbox(insns);
         let (insns, locals) = remove_boxed_locals(insns, locals, self.parameter_end);
@@ -7392,14 +7423,36 @@ pub(crate) fn platform_text(value: &Expr<'_>) -> Option<String> {
     if is_java_to_string(value) {
         return Some("toString(...)".to_owned());
     }
-    // `Optional.of` is enhanced to a non-platform `Optional<T>` (predefinedEnhancementInfo.kt), but
-    // kotlinc still checks its result under the call's text.
+    // A JDK member whose result the table enhances (`Optional.of`, `Optional.get`) is enhanced to a
+    // non-platform type (predefinedEnhancementInfo.kt), but kotlinc still checks its result under
+    // the call's text (derived from kotlinc output: `of(...)`, `get(...)`).
     if let Expr::Call { function, .. } = value
         && matches!(function.origin, Origin::Java)
-        && matches!(&function.owner, Owner::Class(class) if class.internal_name() == "java/util/Optional")
-        && function.name == "of"
+        && let Owner::Class(class) = &function.owner
+        && let Some(descriptor) = function.jvm_descriptor.as_deref()
+        && kt_front::predefined::lookup(&class.internal_name(), &function.name, descriptor)
+            .is_some_and(|entry| entry.ret.is_some())
+        && !is_nullable(&value.ty())
     {
-        return Some("of(...)".to_owned());
+        return Some(format!("{}(...)", function.name));
+    }
+    // `getOrDefault` on a Java map class (`HashMap`) is the Java default method of the mapped `Map`
+    // (`@PlatformDependent`), a platform result; on a Kotlin `Map` receiver it is the built-in
+    // non-platform member. Checked under the call's text (derived from kotlinc output).
+    // Kotlin: compiler/fir/fir-jvm/src/org/jetbrains/kotlin/fir/scopes/jvm/FirJvmDelegatedMembersFilter.kt:shouldNotGenerateDelegatedMember
+    if let Expr::Call {
+        function,
+        dispatch: Some(receiver),
+        ..
+    } = value
+        && matches!(function.origin, Origin::Builtin)
+        && function.name == "getOrDefault"
+        && matches!(&function.owner, Owner::Class(class) if class.internal_name() == "kotlin/collections/Map")
+        && receiver_class(receiver)
+            .is_some_and(|class| !class.internal_name().starts_with("kotlin/"))
+        && !is_nullable(&value.ty())
+    {
+        return Some("getOrDefault(...)".to_owned());
     }
     if !matches!(value.ty(), Type::Flexible(..)) {
         return None;
@@ -7932,6 +7985,49 @@ fn remove_null_casts(insns: Vec<Insn>) -> Vec<Insn> {
 /// ireturn`) keeps the primitive in the local. A two-slot value takes one more slot: the locals
 /// after it move up by one.
 // Kotlin: compiler/backend/src/org/jetbrains/kotlin/codegen/optimization/boxing/RedundantBoxingMethodTransformer.kt:transform
+/// Moves the slots above each wide (`J`/`D`) result slot up by one. kotlinc stores the primitive result
+/// of an inlined generic body boxed in a one-slot local, and `RedundantBoxingMethodTransformer` unboxes
+/// it to a wide local: `buildVariablesRemapping` adds the width to every index above the box's
+/// variable, across the whole method, so the locals allocated before the expansion move too (`forEach`
+/// before a `use { ..toLong() }` gets a hole). Measured on kotlinc output: `use { it.available().toLong() }`
+/// keeps `$i$a` and the handler's temporary one slot higher. The instructions, the table and the lambda regions'
+/// bases (`renumber_lambda_bodies`) are renumbered in the same space.
+// Kotlin: compiler/backend/src/org/jetbrains/kotlin/codegen/optimization/boxing/RedundantBoxingMethodTransformer.kt:buildVariablesRemapping
+fn wide_box_shift(boxes: &[u16]) -> impl Fn(i32) -> i32 {
+    let mut boxes = boxes.to_vec();
+    boxes.sort_unstable();
+    boxes.dedup();
+    move |slot: i32| {
+        slot + boxes
+            .iter()
+            .filter(|&&box_slot| i32::from(box_slot) < slot)
+            .count() as i32
+    }
+}
+
+fn widen_wide_boxes(
+    insns: Vec<Insn>,
+    locals: Vec<LocalVariableNode>,
+    shift: &impl Fn(i32) -> i32,
+) -> (Vec<Insn>, Vec<LocalVariableNode>) {
+    let insns = insns
+        .into_iter()
+        .map(|insn| match insn {
+            Insn::Var(opcode, slot) => Insn::Var(opcode, shift(slot)),
+            Insn::Iinc(slot, increment) => Insn::Iinc(shift(slot), increment),
+            other => other,
+        })
+        .collect();
+    let locals = locals
+        .into_iter()
+        .map(|mut local| {
+            local.index = shift(local.index);
+            local
+        })
+        .collect();
+    (insns, locals)
+}
+
 fn remove_boxed_locals(
     mut insns: Vec<Insn>,
     mut locals: Vec<LocalVariableNode>,
@@ -10241,9 +10337,26 @@ fn try_expression<'a>(
     // A body without locals of its own takes the temporary first: kotlinc's slot of an inline
     // call's dropped receiver temporary (`next(it).let { }`), which rmt does not take, is the
     // temporary's.
+    // An `also` (or `apply`) as the body (`try { f().also(g) } catch ..`) keeps its receiver in a temporary,
+    // which is the value: the expansion's locals end before the value's temporary is taken, and the
+    // temporary takes the value's slot (derived from kotlinc output: `CredentialsProviderKt$Refreshing$2.refresh`,
+    // `astore 6` at the receiver and again at the try's value). A `let` drops its receiver, so it keeps the
+    // temporary first (`spillorder15g6bn`).
+    fn ends_with_inline_call(body: &Expr) -> bool {
+        match body {
+            Expr::Call { function, .. } => {
+                function.flags.inline && matches!(function.name.as_str(), "also" | "apply")
+            }
+            Expr::Block { statements, .. } => {
+                matches!(statements.last(), Some(Statement::Expr(value)) if ends_with_inline_call(value))
+            }
+            _ => false,
+        }
+    }
     let block_body = result != "V"
-        && matches!(body, Expr::Block { statements, .. }
-            if statements.iter().any(|statement| matches!(statement, Statement::Local { .. })));
+        && (matches!(body, Expr::Block { statements, .. }
+            if statements.iter().any(|statement| matches!(statement, Statement::Local { .. })))
+            || ends_with_inline_call(body));
     let mut value_slot = (result != "V" && !block_body).then(|| code.temporary(result));
     let in_body = !catches.is_empty() && finally.is_none();
     if in_body {

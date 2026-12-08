@@ -20,6 +20,7 @@ use crate::java::{
 };
 use crate::module::{SourceModule, class_name};
 use crate::names::ClassId;
+use crate::predefined;
 use crate::resolve::{Classifier, Resolver};
 use crate::symbols::*;
 use crate::types::{Type, TypeArg, TypeParamId, Variance, collections, java_to_kotlin, kotlin};
@@ -1387,13 +1388,17 @@ impl<'a> Session<'a> {
             };
             let mut method_scope = scope.clone();
             let method_params = self.java_type_params(&parsed.type_params, &mut method_scope);
+            let entry = predefined::lookup(&class.name, &method.name, &method.descriptor);
             let params: Vec<ValueParam> = parsed
                 .params
                 .iter()
                 .enumerate()
                 .map(|(index, ty)| ValueParam {
                     name: format!("p{index}"),
-                    ty: self.java_type(ty, &method_scope),
+                    ty: predefined::enhance_param(
+                        self.java_type(ty, &method_scope),
+                        entry.and_then(|entry| entry.parameters.get(index).copied()),
+                    ),
                     vararg_element: None,
                     has_default: false,
                     crossinline: false,
@@ -1407,11 +1412,9 @@ impl<'a> Session<'a> {
                 type_params: method_params,
                 receiver: None,
                 params,
-                return_type: predefined_result(
-                    &class.name,
-                    &method.name,
-                    method.access & ACC_STATIC != 0,
+                return_type: predefined::enhance_result(
                     self.java_type(&parsed.result, &method_scope),
+                    entry.and_then(|entry| entry.ret),
                 ),
                 visibility: visibility(method.access),
                 modality: if method.access & ACC_ABSTRACT != 0 {
@@ -2453,47 +2456,6 @@ fn mark_supertype_aliases(ty: Type) -> Type {
 }
 
 /// The class a declaration name refers to: `Companion` for an unnamed companion object.
-/// The JDK members whose result is enhanced to a non-platform type (`Optional.of("x")` is
-/// `Optional<String>`, not `Optional<String!>!`).
-// Kotlin: core/compiler.common.jvm/src/org/jetbrains/kotlin/load/java/typeEnhancement/predefinedEnhancementInfo.kt
-// (java.util.Optional: of(Object NN) -> Optional NP/NN); the arguments of the result lose their
-// flexibility, the result is not platform.
-fn predefined_result(owner: &str, name: &str, is_static: bool, result: Type) -> Type {
-    if owner != "java/util/Optional" || name != "of" || !is_static {
-        return result;
-    }
-    match result {
-        Type::Flexible(lower, _) => match *lower {
-            Type::Class {
-                id,
-                args,
-                nullable,
-                extension,
-                mut meta,
-            } => {
-                meta.set_enhanced(true);
-                Type::Class {
-                    id,
-                    args: args
-                        .into_iter()
-                        .map(|arg| match arg {
-                            TypeArg::Type(variance, Type::Flexible(arg, _)) => {
-                                TypeArg::Type(variance, *arg)
-                            }
-                            other => other,
-                        })
-                        .collect(),
-                    nullable,
-                    extension,
-                    meta,
-                }
-            }
-            other => other,
-        },
-        other => other,
-    }
-}
-
 pub fn declared_class_name(declaration: &ClassDeclaration) -> &str {
     class_name(declaration)
 }
