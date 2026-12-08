@@ -351,6 +351,9 @@ fn expand_with<'a>(
                 .with_committed(facades.ranges(code.file), code.outer_ranges_start)
         })),
         params: std::mem::replace(&mut code.params, params),
+        // Rule derived from kotlinc output (no upstream source cited): `AcceptingKt$preferred$1$1$iv`
+        // inside `val selected = when ..` keeps the inline function's name, not `selected`.
+        marker_local: code.marker_local.take(),
     });
     code.set_names(&body.locals);
     let value_names: Vec<String> = values.iter().map(|(_, _, _, name)| name.clone()).collect();
@@ -477,6 +480,7 @@ fn expand_with<'a>(
     code.callee_descriptor = frame.callee_descriptor;
     code.callee_owner = frame.callee_owner;
     code.callee_file = frame.callee_file;
+    code.marker_local = frame.marker_local;
     code.inline_this = frame.inline_this;
     code.line_map = frame.line_map;
     if let Some(body) = std::mem::replace(&mut code.body_lines, frame.body_lines) {

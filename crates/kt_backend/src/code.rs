@@ -36,6 +36,9 @@ pub struct Frame<'a> {
     pub(crate) line_map: Option<(u32, u32)>,
     pub(crate) body_lines: Option<BodyLines>,
     pub(crate) params: HashMap<LocalId, (PendingMarker, Rc<Lambda<'a>>)>,
+    /// The local of the call-site value that the expansion was inlined into. The markers of the
+    /// inline function's own body are named after the function, not after that local.
+    pub(crate) marker_local: Option<String>,
 }
 
 /// The virtual lines of an expansion of a user inline function. Its source lines take virtual lines as
