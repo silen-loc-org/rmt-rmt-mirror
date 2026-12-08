@@ -2067,7 +2067,10 @@ impl<'s, 'a> Checker<'s, 'a> {
             }
         }
         let fell_back = inference.fell_back();
-        let return_type = inference.apply(&return_type);
+        let return_type = self
+            .session
+            .mark_definitely_not_null(&return_type, &|id| inference.fixed_type(id));
+        let return_type = crate::session::Session::flatten_flexible(inference.apply(&return_type));
         let type_args: Vec<Type> = type_args.iter().map(|t| inference.apply(t)).collect();
         let mut call_args = Vec::with_capacity(params.len());
         for (param, mapped) in params.iter().zip(&mapping) {

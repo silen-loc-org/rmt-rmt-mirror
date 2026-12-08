@@ -3131,8 +3131,7 @@ impl<'s, 'a> Checker<'s, 'a> {
             } else {
                 types.push(Type::unit());
             }
-            let inferred = self.session.common_supertype(&types)?;
-            // A lambda whose result is a subtype of its expected result has that result, as kotlinc types it.
+            let inferred = self.session.common_supertype(&types)?; // A lambda whose result is a subtype of its expected result has that result, as kotlinc types it.
             match &expected_result {
                 Some(expected)
                     if !matches!(expected, Type::Param { .. } | Type::Error)

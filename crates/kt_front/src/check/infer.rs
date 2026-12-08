@@ -84,6 +84,11 @@ impl<'s, 'a> Inference<'s, 'a> {
         }
     }
 
+    /// The type a variable is fixed to, if it is fixed.
+    pub fn fixed_type(&self, id: TypeParamId) -> Option<Type> {
+        self.variables.get(&id).and_then(|v| v.fixed.clone())
+    }
+
     /// Whether the type mentions a variable that is not fixed yet.
     pub fn mentions_unfixed(&self, ty: &Type) -> bool {
         match ty {
@@ -170,6 +175,13 @@ impl<'s, 'a> Inference<'s, 'a> {
             return Ok(true);
         }
         match (&sub, &sup) {
+            // A flexible value bounds a variable that is the lower part of a flexible type
+            // (`Callable { it.call() }` gives `V!` the flexible `T!`): the variable keeps the flexibility.
+            (Type::Flexible(..), Type::Flexible(sup_lower, _))
+                if self.is_variable(sup_lower).is_some() =>
+            {
+                return self.add_subtype(&sub, &sup_lower.clone());
+            }
             (Type::Flexible(lower, _), _) => return self.add_subtype(&lower.clone(), &sup),
             (_, Type::Flexible(_, upper)) => return self.add_subtype(&sub, &upper.clone()),
             _ => {}

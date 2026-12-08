@@ -125,26 +125,80 @@ impl<'a> Session<'a> {
         Ref::map(self.params.borrow(), |params| &params[id.0 as usize])
     }
 
-    /// Marks the lower bound of each platform type that is a nullable-bounded type parameter as
-    /// definitely not null (`T!` becomes `FLEX[T & Any .. T?]`), in the type and its arguments.
-    /// Derived from kotlinc 2.4.21 output (`invokeAny(tasks.map { Callable { it.call() } })`, `invokeAll`
-    /// of a function whose result is inferred); the upstream rule was not followed.
-    pub fn mark_definitely_not_null(&self, ty: &Type) -> Type {
+    /// A flexible type whose lower bound is itself flexible (`FLEX[FLEX[T .. T?] .. T?]`, a
+    /// substituted platform type) is the flexible type `FLEX[T .. T?]`, at every depth: kotlinc writes
+    /// one flexible type there, so the flags of its lower bound (`T & Any`) are written on it.
+    /// Derived from kotlinc 2.4.21 output (`ThreadLocal.withInitial { MessageDigest.getInstance(..) }`,
+    /// `invokeAny` of an object's overrides).
+    pub fn flatten_flexible(ty: Type) -> Type {
+        match ty {
+            Type::Flexible(lower, upper) => match *lower {
+                Type::Flexible(inner, _) => Type::Flexible(
+                    Box::new(Self::flatten_flexible(*inner)),
+                    Box::new(Self::flatten_flexible(*upper)),
+                ),
+                other => Type::Flexible(
+                    Box::new(Self::flatten_flexible(other)),
+                    Box::new(Self::flatten_flexible(*upper)),
+                ),
+            },
+            Type::Class {
+                id,
+                args,
+                nullable,
+                extension,
+                meta,
+            } => Type::Class {
+                id,
+                args: args
+                    .into_iter()
+                    .map(|arg| match arg {
+                        TypeArg::Type(variance, inner) => {
+                            TypeArg::Type(variance, Self::flatten_flexible(inner))
+                        }
+                        other => other,
+                    })
+                    .collect(),
+                nullable,
+                extension,
+                meta,
+            },
+            other => other,
+        }
+    }
+
+    /// Marks a flexible position of a generic Java member's result as definitely not null: the
+    /// lower bound of `FLEX[V .. V?]` whose type variable `V` is fixed to a flexible `T!` that admits
+    /// null becomes `T & Any`. `fixed` gives a variable's fixed type. `invokeAll(tasks.map { Callable
+    /// { it.call() } })` fixes `V` to `T!` (the lambda's result stays flexible); `submit(Callable<T>)`
+    /// fixes it to `T`, which is not marked. Derived from kotlinc 2.4.21 output (`invokeAll`,
+    /// `invokeAny` of an object's overrides); the upstream rule was not followed.
+    pub fn mark_definitely_not_null(
+        &self,
+        ty: &Type,
+        fixed: &dyn Fn(TypeParamId) -> Option<Type>,
+    ) -> Type {
         match ty {
             Type::Flexible(lower, upper) => {
-                let mut lower = self.mark_definitely_not_null(lower);
+                let mut lower = self.mark_definitely_not_null(lower, fixed);
                 if let Type::Param {
                     id,
                     nullable: false,
                     meta,
                 } = &mut lower
-                    && self.type_param_admits_null(*id)
+                    && let Some(Type::Flexible(fixed_lower, _)) = fixed(*id)
+                    && let Type::Param {
+                        id: arg,
+                        nullable: false,
+                        ..
+                    } = fixed_lower.as_ref()
+                    && self.type_param_admits_null(*arg)
                 {
                     meta.set_definitely_not_null();
                 }
                 Type::Flexible(
                     Box::new(lower),
-                    Box::new(self.mark_definitely_not_null(upper)),
+                    Box::new(self.mark_definitely_not_null(upper, fixed)),
                 )
             }
             Type::Class {
@@ -159,7 +213,7 @@ impl<'a> Session<'a> {
                     .iter()
                     .map(|arg| match arg {
                         TypeArg::Type(variance, inner) => {
-                            TypeArg::Type(*variance, self.mark_definitely_not_null(inner))
+                            TypeArg::Type(*variance, self.mark_definitely_not_null(inner, fixed))
                         }
                         other => other.clone(),
                     })
@@ -173,7 +227,7 @@ impl<'a> Session<'a> {
     }
 
     /// Whether a type parameter admits `null`: its bounds are all nullable (none is `Any`).
-    fn type_param_admits_null(&self, id: TypeParamId) -> bool {
+    pub(crate) fn type_param_admits_null(&self, id: TypeParamId) -> bool {
         self.type_param(id).bounds.iter().all(|bound| {
             matches!(
                 bound,
@@ -2328,6 +2382,22 @@ pub fn substitute(ty: &Type, map: &HashMap<TypeParamId, TypeArg>) -> Type {
                 } else {
                     arg.clone()
                 };
+                // A marked position (`mark_definitely_not_null`) keeps its lower bound definitely
+                // not null when a flexible argument is substituted into it.
+                if meta.is_definitely_not_null() {
+                    let lower = match &mut replaced {
+                        Type::Flexible(lower, _) => lower.as_mut(),
+                        other => other,
+                    };
+                    if let Type::Param {
+                        nullable: false,
+                        meta: lower_meta,
+                        ..
+                    } = lower
+                    {
+                        lower_meta.set_definitely_not_null();
+                    }
+                }
                 if let Some(name) = meta.parameter_name()
                     && replaced.parameter_name().is_none()
                 {

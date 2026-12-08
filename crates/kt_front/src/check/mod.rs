@@ -2041,16 +2041,8 @@ impl<'s, 'a> Checker<'s, 'a> {
                     } else {
                         symbol.visibility
                     };
-                    // An override's inferred type keeps no such marker (kotlinc marks `invokeAll` and
-                    // `invokeAny` of an anonymous object's overrides, but not `submit`: the rule is not
-                    // derived yet, see docs/ROADMAP.md 15s1a6).
-                    let inferred = if symbol.flags.is_override {
-                        checked.ty()
-                    } else {
-                        self.session.mark_definitely_not_null(&checked.ty())
-                    };
                     self.approximate_anonymous(
-                        inferred,
+                        crate::session::Session::flatten_flexible(checked.ty()),
                         visibility,
                         &checked,
                         symbol.flags.is_override,
