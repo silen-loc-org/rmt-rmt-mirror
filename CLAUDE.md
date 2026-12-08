@@ -12,8 +12,8 @@ rmt is a Rust port of the Kotlin/JVM compiler, modeled on
 ## Work until the roadmap is done
 
 - An agent that works on rmt keeps going until every row of the roadmap table is done, including
-  step 16. Finishing one step or sub-step is not a stopping point: after its commit, the agent
-  takes the next open row in order and continues.
+  step 16. Finishing one round is not a stopping point: after its commit lands, the lead starts
+  the next round of sub-agents on the next open rows.
 - Stop only for a blocker: a decision that only the user can make (ask it with the question tool),
   or a missing resource that cannot be worked around (a tool that is not installed, a source that
   is not available at the pinned commit, no network). Explain the blocker and what was tried.
@@ -57,10 +57,9 @@ rmt is a Rust port of the Kotlin/JVM compiler, modeled on
    must pass. `project-fast` writes `target/project/http4k-core/identical.txt`, keeps the
    previous run's list as `identical.prev.txt`, and prints the classes gained and `LOST since last
    run`, so no manual `comm` is needed.
-7. Update the status row in `docs/ROADMAP.md`, commit on the working branch, then land it with
-   `scripts/land.sh`: under a lock shared by all worktrees it rebases the branch onto `main`,
-   runs the gate on the result, and fast-forwards `main` (in whichever worktree has it checked
-   out). Do not fast-forward `main` by hand while other agents may be landing.
+7. Update the status row in `docs/ROADMAP.md` and commit on the working branch. A sub-agent stops
+   here; the lead combines the round's branches into one commit and lands it with
+   `scripts/land.sh` (see "Split the work across agents, end in one commit").
 8. Push only when asked.
 
 ## Always use the fast checks
@@ -76,30 +75,43 @@ rmt is a Rust port of the Kotlin/JVM compiler, modeled on
 - Do not run the slow gates (`mise run corpus`, the full `mise run project`) unless the user asks.
   Run kotlinc only to create the baseline of a new fixture, once.
 
-## Several agents at once
+## Split the work across agents, end in one commit
 
-Open rows are mostly independent (one pending fixture each), so several agents can work on them
-at once, each in its own git worktree on its own branch:
+Work on rmt starts split up: the agent that starts a session is the lead, and it does not take
+rows one by one itself. Each round:
 
-- Claim the row before starting: `scripts/claim.sh <row>`; it fails if another worktree holds it.
-  `scripts/claim.sh --open` lists the open rows nobody holds, `--list` the claims, `--release
-  <row>` gives one back (when the row is done, or left with findings for later). Claims live in
-  the git common directory; a claim whose worktree was removed is free again.
-- Prefer rows in different areas (a `when` row and a metadata row rather than two inliner rows):
-  `code.rs` and `class.rs` are large and most rows touch them; git merges different functions of
-  one file cleanly, but two changes to the same function conflict.
-- Land with `scripts/land.sh` only, never by fast-forwarding `main` by hand: it serializes the
-  agents, and the gate runs on the rebased branch, so a change that passes alone but breaks
-  with another agent's change never reaches `main`. On a rebase conflict, it aborts and leaves
-  the branch as it was; rebase by hand and land again. A `docs/ROADMAP.md` conflict is two
-  agents editing neighbouring rows: keep both rows.
+1. Pick three or four open rows in different areas (`scripts/claim.sh --open`; a `when` row and
+   a metadata row rather than two inliner rows: `code.rs` and `class.rs` are large and most rows
+   touch them, and two changes to the same function conflict). Claim each:
+   `scripts/claim.sh <row>`.
+2. Start one sub-agent per row, all at once, each in its own git worktree (the Agent tool with
+   `isolation: "worktree"`, or the host's delegate tool with a worktree). Its brief: the row, its
+   fixture, this file. A sub-agent loads the caveman skill, follows steps 1 to 6 of the procedure
+   in its worktree, updates its roadmap row, commits on its branch, and reports the branch, the
+   measured outcome (fixtures, gate) and the row's new status. It does not land and does not
+   touch `main`. A row it cannot finish ends as findings (`Still open`), as rows do today.
+3. When all sub-agents are back, the lead combines their branches into one commit on its own
+   branch: `git merge --no-edit <branch>` for each (a `docs/ROADMAP.md` conflict is two
+   neighbouring rows: keep both), `mise run gate` on the result, then `git reset --soft main`
+   and one `git commit` whose message lists each row with its measured outcome. A branch that
+   breaks the gate together with the others is left out (`git reset --hard` and merge the rest
+   again), and its row stays open with what was found.
+4. Land the commit with `scripts/land.sh` (rebase onto `main`, gate, fast-forward `main`, under a
+   lock shared by all worktrees; never fast-forward `main` by hand). Release the claims
+   (`scripts/claim.sh --release <row>`), remove the sub-agents' worktrees, and start the next
+   round.
+
+Notes:
+
+- Claims live in the git common directory, so every worktree sees them; a claim whose worktree
+  was removed is free again. `--list` shows the claims.
 - A new worktree needs `mise trust` once and a cold `mise run build` (about 11 s); the kotlinc
   cache of `project-fast` is already shared.
 - A gate uses all 10 cores, so gates that run at the same moment share them: measured after an
   edit, one gate takes 5.4 s, two at once 10.2 s each, three at once 15.3 s each. Most of an
-  agent's time is reading and thinking, so gates rarely overlap; three or four agents are a good
-  number. In the inner loop, recheck only the fixtures at hand (`scripts/corpus-fast.sh
-  tests/fixtures/<a>`) and keep the full gate for the commit.
+  agent's time is reading and thinking, so gates rarely overlap; three or four sub-agents are a
+  good number. In the inner loop, a sub-agent rechecks only its fixtures
+  (`scripts/corpus-fast.sh tests/fixtures/<a>`) and keeps the full gate for its commit.
 
 ## Things learned from kotlinc output (do not rediscover them)
 
@@ -150,6 +162,7 @@ at once, each in its own git worktree on its own branch:
 
 ## Working style
 
-- One writer per file within a worktree. Keep the change set to one step of the roadmap.
+- One writer per file within a worktree. One row per sub-agent; the lead's commit combines the
+  rows of one round.
 - Failing fixtures live in `tests/pending/`, not `tests/fixtures/`.
 - Report measured outcomes (fixtures byte-identical, tests passing) rather than expectations.

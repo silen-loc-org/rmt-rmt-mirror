@@ -17,9 +17,11 @@ Hill climbing: each step is one change at a time. A change is kept only if it mo
 forward and does not break an earlier fixture. A failing attempt is reverted, and the diff against
 kotlinc (`javap -v -p`) is written down as the next thing to learn.
 
-An agent works on this roadmap until every row is done, not until one step is done. After a step is
-committed, the next open row is the next piece of work. The roadmap is finished when the table has
-no open rows and step 16 is done. The agent stops early only for a blocker that the user must
+An agent works on this roadmap until every row is done, not until one step is done. The work is
+split: each round, the lead agent gives three or four open rows to sub-agents in their own
+worktrees and combines their results into one commit (`CLAUDE.md`, "Split the work across agents,
+end in one commit"); after it lands, the next round takes the next open rows. The roadmap is
+finished when the table has no open rows and step 16 is done. The agent stops early only for a blocker that the user must
 decide or that cannot be worked around, as described in `CLAUDE.md`.
 
 ## Steps
