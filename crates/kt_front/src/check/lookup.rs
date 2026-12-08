@@ -276,6 +276,13 @@ pub fn member_functions<'a>(
                         }
                         let mut flags = nearest.flags.clone();
                         flags.default_return_type = Some(function.return_type.clone());
+                        flags.body_owner = Some(
+                            nearest
+                                .flags
+                                .body_owner
+                                .clone()
+                                .unwrap_or_else(|| nearest.owner.clone()),
+                        );
                         found[index].symbol = Rc::new(FunctionSymbol {
                             contract: Rc::clone(&nearest.contract),
                             name: nearest.name.clone(),

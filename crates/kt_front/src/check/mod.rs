@@ -2305,7 +2305,15 @@ impl<'s, 'a> Checker<'s, 'a> {
             return Ok(Type::Error);
         }
         self.session.set_inferred_type(key, Type::Error);
-        let mut checker = self.checker_for(&symbol.owner, symbol.origin)?;
+        // The body is checked in the overriding function's own class, not in the supertype that
+        // declares inherited defaults (`symbol.owner`), whose `this` would lose the subclass's
+        // overloads: `BiDiLensSpec.defaulted(..) = defaulted(..)` must infer `BiDiLens`.
+        let owner = symbol
+            .flags
+            .body_owner
+            .clone()
+            .unwrap_or_else(|| symbol.owner.clone());
+        let mut checker = self.checker_for(&owner, symbol.origin)?;
         checker.depth = self.depth + 1;
         if let Some(scope) = self.local_owner_scope(symbol) {
             checker.scopes = scope;

@@ -1138,6 +1138,9 @@ pub fn invoke<'a>(
         code.line(receiver.line());
     }
     let mut receiver_descriptor = expression(code, facades, receiver)?;
+    // The receiver stays on the stack while the arguments are lowered: an inline call among them spills it.
+    let operands_before = code.operands.len();
+    code.operands.push(receiver_descriptor.clone());
     // A property of a function type is cast to its interface before it is invoked, as kotlinc casts it.
     if matches!(receiver, Expr::GetProperty { .. })
         && receiver_descriptor.starts_with('L')
@@ -1169,7 +1172,13 @@ pub fn invoke<'a>(
                 moved = true;
             }
         }
-        let mut pushed = expression(code, facades, value)?;
+        let mut pushed = match expression(code, facades, value) {
+            Ok(pushed) => pushed,
+            Err(error) => {
+                code.operands.truncate(operands_before);
+                return Err(error);
+            }
+        };
         // The boxed result of another function value's call is passed in its box: kotlinc does not
         // unbox it to box it again (`b(a("12"))` with `a: (String) -> Int`; derived from kotlinc
         // output).
@@ -1192,8 +1201,10 @@ pub fn invoke<'a>(
                 function.name
             ));
         }
-        box_value(code, &pushed);
+        let boxed = box_value(code, &pushed);
+        code.operands.push(boxed);
     }
+    code.operands.truncate(operands_before);
     if moved && call_line != 0 {
         code.line(call_line);
     }

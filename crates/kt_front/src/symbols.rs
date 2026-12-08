@@ -120,6 +120,10 @@ pub struct FunctionFlags {
     /// type (`LensBuilder.required(): Lens` vs `BiDiLensBuilder.required(): BiDiLens`), holds the
     /// supertype's return type used by the `$default` method's JVM descriptor.
     pub default_return_type: Option<Type>,
+    /// When an overriding method inherits defaults, its `owner` is the supertype that declares
+    /// the defaults (their `$default` method). This holds the overriding method's own owner, the
+    /// class whose body it is inferred and checked in (`this` is that class).
+    pub body_owner: Option<Owner>,
 }
 
 /// What a function's call tells about its arguments when it returns (a Kotlin contract).
