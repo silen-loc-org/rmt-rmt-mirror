@@ -10537,9 +10537,8 @@ fn try_expression<'a>(
     // The body's locals end where its value is computed, and the value's temporary is taken after
     // them, in the first free slot (a local of the body's slot).
     // Kotlin: compiler/ir/backend.jvm/codegen/src/org/jetbrains/kotlin/backend/jvm/codegen/ExpressionCodegen.kt:visitTryWithInfo
-    // A body without locals of its own takes the temporary first: kotlinc's slot of an inline
-    // call's dropped receiver temporary (`next(it).let { }`), which rmt does not take, is the
-    // temporary's.
+    // The value's temporary is taken after the body's value is generated (see below), except for an
+    // inline call as the body, which takes it first.
     // An `also` (or `apply`) as the body (`try { f().also(g) } catch ..`) keeps its receiver in a temporary,
     // which is the value: the expansion's locals end before the value's temporary is taken, and the
     // temporary takes the value's slot (derived from kotlinc output: `CredentialsProviderKt$Refreshing$2.refresh`,
@@ -10560,7 +10559,20 @@ fn try_expression<'a>(
         && (matches!(body, Expr::Block { statements, .. }
             if statements.iter().any(|statement| matches!(statement, Statement::Local { .. })))
             || ends_with_inline_call(body));
-    let mut value_slot = (result != "V" && !block_body).then(|| code.temporary(result));
+    // An inline call as the body (`next(it).let { }`) takes its temporary first: its dropped receiver
+    // temporary is the one kotlinc keeps for the value (`spillorder15g6bn`).
+    fn ends_with_any_inline(body: &Expr) -> bool {
+        match body {
+            Expr::Call { function, .. } => function.flags.inline,
+            Expr::Block { statements, .. } => {
+                matches!(statements.last(), Some(Statement::Expr(value)) if ends_with_any_inline(value))
+            }
+            _ => false,
+        }
+    }
+    let inline_body = ends_with_any_inline(body);
+    let mut value_slot =
+        (result != "V" && !block_body && inline_body).then(|| code.temporary(result));
     let in_body = !catches.is_empty() && finally.is_none();
     if in_body {
         code.try_bodies += 1;
@@ -10575,7 +10587,12 @@ fn try_expression<'a>(
         code.try_bodies -= 1;
     }
     let value = value?;
-    if block_body {
+    // The value's temporary is allocated once the body's value is generated, not before it
+    // (Kotlin: compiler/ir/backend.jvm/codegen/src/org/jetbrains/kotlin/backend/jvm/codegen/ExpressionCodegen.kt:visitTryWithInfo,
+    // `aTry.tryResult.accept(this, data)`, then `frameMap.enterTemp(tryAsmType)`). The body's own
+    // temporaries are freed by then, so a `replaceFirstChar` receiver in the body keeps its slot
+    // (derived from kotlinc output, `tryslot15s4j`: `parseSameSite` receiver in slot 2, value after).
+    if result != "V" && value_slot.is_none() {
         value_slot = Some(code.temporary(result));
     }
     store_value(code, body, &value, result, value_slot)?;

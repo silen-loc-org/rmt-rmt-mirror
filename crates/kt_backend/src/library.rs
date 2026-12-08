@@ -5502,12 +5502,9 @@ fn lambda_inline_call_value_end(lambda: &Lambda<'_>) -> Option<u32> {
             end_line,
             ..
         } if function.flags.inline
-            && !args.iter().any(|argument| {
-                matches!(
-                    argument,
-                    Argument::Value(Expr::Lambda(_) | Expr::CallableReference { .. })
-                )
-            }) =>
+            && !args
+                .iter()
+                .any(|argument| matches!(argument, Argument::Value(Expr::Lambda(_)))) =>
         {
             Some(if *end_line != 0 { *end_line } else { *line })
         }
@@ -5536,9 +5533,12 @@ fn lambda_inline_value_end_with_lambdas(lambda: &Lambda<'_>) -> Option<u32> {
             end_line,
             ..
         } if function.flags.inline
-            && args
-                .iter()
-                .any(|argument| matches!(argument, Argument::Value(Expr::Lambda(_)))) =>
+            && args.iter().any(|argument| {
+                matches!(
+                    argument,
+                    Argument::Value(Expr::Lambda(_) | Expr::CallableReference { .. })
+                )
+            }) =>
         {
             Some(if *end_line != 0 { *end_line } else { *line })
         }
