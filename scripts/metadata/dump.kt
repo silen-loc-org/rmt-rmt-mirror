@@ -18,13 +18,19 @@ fun KmType.show(): String {
     }
     if (arguments.isNotEmpty()) sb.append("<").append(arguments.joinToString(",") { a -> a.type?.show() ?: "*" }).append(">")
     if (isNullable) sb.append("?")
+    if (isDefinitelyNonNull) sb.append(" & Any")
     return sb.toString()
+}
+
+fun KmFunction.line(): String {
+    val req = versionRequirements.joinToString("") { " [requires ${it.kind} ${it.version}]" }
+    return "  fun $name(${valueParameters.joinToString(", ") { it.type.show() }}) : ${returnType.show()}$req"
 }
 
 fun main(args: Array<String>) {
     val loader = URLClassLoader(arrayOf(File(args[0]).toURI().toURL()), Thread.currentThread().contextClassLoader)
     for (name in args.drop(1)) {
-        val cls = loader.loadClass(name)
+        val cls = loader.loadClass(name.replace('/', '.'))
         val annotation = cls.getAnnotation(Metadata::class.java) ?: cls.annotations.firstOrNull { it.annotationClass.qualifiedName == "kotlin.Metadata" }
         println("== $name")
         if (annotation == null) { println("  (no metadata)"); continue }
@@ -33,12 +39,13 @@ fun main(args: Array<String>) {
             is KotlinClassMetadata.Class -> {
                 val k = md.kmClass
                 println("class ${k.name}")
-                for (f in k.functions) println("  fun ${f.name} : ${f.returnType.show()}")
+                for (f in k.functions) println(f.line())
                 for (p in k.properties) println("  val ${p.name} : ${p.returnType.show()}")
+                for (r in k.versionRequirements) println("  class requires ${r.kind} ${r.version}")
             }
             is KotlinClassMetadata.FileFacade -> {
                 val k = md.kmPackage
-                for (f in k.functions) println("  fun ${f.name} : ${f.returnType.show()}")
+                for (f in k.functions) println(f.line())
                 for (p in k.properties) println("  val ${p.name} : ${p.returnType.show()}")
             }
             else -> println("  other: ${md::class.simpleName}")
