@@ -2245,37 +2245,39 @@ impl<'a> Code<'a> {
         // the method, and after every other local, as kotlinc's `FixStackMethodTransformer` numbers
         // them from the method's `maxLocals`.
         // Kotlin: compiler/backend/src/org/jetbrains/kotlin/codegen/optimization/fixStack/FixStackMethodTransformer.kt:transform
-        let shift = wide_box_shift(&self.wide_boxes);
-        let (mut insns, locals) = widen_wide_boxes(self.insns, locals, &shift);
-        let regions: Vec<(usize, usize, u16)> = self
-            .renumber_regions
-            .iter()
-            .map(|&(start, end, base)| (start, end, shift(i32::from(base)) as u16))
-            .collect();
+        // The inlined lambda bodies are renumbered first, as kotlinc's inliner does when it copies
+        // them (`LocalVariablesSorter`); the widened boxes shift every slot above them afterwards,
+        // in the whole method (`RedundantBoxingMethodTransformer.buildVariablesRemapping`), so a body
+        // before the box keeps the hole the shift makes.
+        // Kotlin: compiler/backend/src/org/jetbrains/kotlin/codegen/optimization/boxing/RedundantBoxingMethodTransformer.kt:buildVariablesRemapping
         let spill_indices: std::collections::HashSet<usize> = self
             .spill_sites
             .iter()
             .chain(&self.late_sites)
             .map(|(index, _)| *index)
             .collect();
-        let max_locals = insns
+        let shift = wide_box_shift(&self.wide_boxes);
+        // kotlinc's `maxLocals` counts the inlined frames as they were before the lambda bodies were
+        // renumbered.
+        let max_locals = self
+            .insns
             .iter()
             .enumerate()
             .filter(|(index, _)| !spill_indices.contains(index))
             .filter_map(|(_, insn)| match insn {
                 Insn::Var(opcode, slot) => Some(
-                    *slot as u16
+                    shift(*slot) as u16
                         + if matches!(*opcode, op::LLOAD | op::DLOAD | op::LSTORE | op::DSTORE) {
                             2
                         } else {
                             1
                         },
                 ),
-                Insn::Iinc(slot, _) => Some(*slot as u16 + 1),
+                Insn::Iinc(slot, _) => Some(shift(*slot) as u16 + 1),
                 _ => None,
             })
             .chain(locals.iter().map(|local| {
-                local.index as u16
+                shift(local.index) as u16
                     + if matches!(local.descriptor.as_str(), "J" | "D") {
                         2
                     } else {
@@ -2284,9 +2286,23 @@ impl<'a> Code<'a> {
             }))
             .max()
             .unwrap_or(0);
+        let line_labels: HashSet<usize> = self.lines.iter().map(|&(label, _)| label).collect();
+        let (insns, locals, remap) = renumber_lambda_bodies(
+            self.insns,
+            locals,
+            &self.renumber_regions,
+            &line_labels,
+            &spill_indices,
+        );
+        let mut spill_sites = self.spill_sites;
+        let mut late_sites = self.late_sites;
+        for site in spill_sites.iter_mut().chain(late_sites.iter_mut()) {
+            site.0 = remap.get(site.0).copied().unwrap_or(site.0);
+        }
+        let (mut insns, locals) = widen_wide_boxes(insns, locals, &shift);
         let spill_base = (self.marker_max + 1).max(max_locals);
         let mut spill_end = spill_base;
-        for (index, offset) in &self.spill_sites {
+        for (index, offset) in &spill_sites {
             if let Insn::Var(opcode, slot) = &mut insns[*index] {
                 *slot = i32::from(spill_base + offset);
                 let wide = matches!(*opcode, op::LLOAD | op::DLOAD | op::LSTORE | op::DSTORE);
@@ -2294,14 +2310,11 @@ impl<'a> Code<'a> {
             }
         }
         // Kotlin: compiler/backend/src/org/jetbrains/kotlin/codegen/optimization/fixStack/UninitializedStoresProcessor.kt:run
-        for (index, offset) in &self.late_sites {
+        for (index, offset) in &late_sites {
             if let Insn::Var(_, slot) = &mut insns[*index] {
                 *slot = i32::from(spill_end + offset);
             }
         }
-        let line_labels: HashSet<usize> = self.lines.iter().map(|&(label, _)| label).collect();
-        let (insns, locals) =
-            renumber_lambda_bodies(insns, locals, &regions, &line_labels, &spill_indices);
         // The spill sites are instruction indices, so the `nop`s go after they are rewritten.
         let insns = remove_box_unbox(insns);
         let (insns, locals) = remove_boxed_locals(insns, locals, self.parameter_end);
@@ -2385,7 +2398,7 @@ fn renumber_lambda_bodies(
     regions: &[(usize, usize, u16)],
     line_labels: &HashSet<usize>,
     spilled: &HashSet<usize>,
-) -> (Vec<Insn>, Vec<LocalVariableNode>) {
+) -> (Vec<Insn>, Vec<LocalVariableNode>, Vec<usize>) {
     let position = |insns: &[Insn], label: usize| {
         insns
             .iter()
@@ -2509,8 +2522,17 @@ fn renumber_lambda_bodies(
                     .any(|insn| matches!(insn, Insn::Jump(_, target) if target == end))
         })
         .collect();
+    // The old index of each kept instruction, for the spill sites recorded by index.
+    let mut remap = Vec::with_capacity(insns.len());
+    let mut kept = 0;
+    for insn in &insns {
+        remap.push(kept);
+        if !matches!(insn, Insn::Label(label) if ends.contains(label)) {
+            kept += 1;
+        }
+    }
     insns.retain(|insn| !matches!(insn, Insn::Label(label) if ends.contains(label)));
-    (insns, locals)
+    (insns, locals, remap)
 }
 
 /// The slots that no instruction and no table entry uses are left out, and the slots above them
