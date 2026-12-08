@@ -928,6 +928,39 @@ impl<'a> Code<'a> {
         }
     }
 
+    /// Moves the instruction indices that `finish` reads (spill and late sites, the trailing nops) after
+    /// instructions were removed from `from..` (`removed[i]` is for instruction `from + i`): an index
+    /// past a removed instruction moves down by the number removed before it.
+    pub(crate) fn shift_sites_after_removal(&mut self, from: usize, removed: &[bool]) {
+        let mut kept_before = Vec::with_capacity(removed.len() + 1);
+        let mut kept = 0usize;
+        for gone in removed {
+            kept_before.push(kept);
+            if !gone {
+                kept += 1;
+            }
+        }
+        let gone_total = removed.len() - kept;
+        let shift = |index: usize| {
+            if index < from {
+                index
+            } else if index - from < removed.len() {
+                from + kept_before[index - from]
+            } else {
+                index - gone_total
+            }
+        };
+        for site in self
+            .spill_sites
+            .iter_mut()
+            .chain(self.late_sites.iter_mut())
+        {
+            site.0 = shift(site.0);
+        }
+        self.expansion_end_nop = self.expansion_end_nop.map(shift);
+        self.trailing_inline_only_nop = self.trailing_inline_only_nop.map(shift);
+    }
+
     /// Removes the last instruction.
     pub(crate) fn pop_insn(&mut self) -> Option<Insn> {
         self.insns.pop()

@@ -1768,12 +1768,13 @@ fn eliminate_body_temporaries(insns: Vec<Insn>) -> Vec<Insn> {
     out
 }
 
-/// The result of a scan for boxed `Int` locals: the instructions that the rewrite removes, and the number of
-/// boxes among them.
+/// The result of a scan for boxed `Int` values: the instructions that the rewrite removes or replaces, the
+/// number of boxes among them, and the locals that hold a boxed value in some store.
 struct BoxScan {
     removed: Vec<bool>,
+    replaced: Vec<Option<Insn>>,
     boxes: usize,
-    grew: bool,
+    unboxed: HashSet<i32>,
 }
 
 /// Pops `count` operand-stack entries of an instruction that reads them as plain values; a boxed entry
@@ -1788,14 +1789,18 @@ fn take_plain(stack: &mut Vec<bool>, count: usize) -> Option<()> {
 }
 
 /// One scan over an expansion's instructions. A stack entry is `true` when it holds a boxed `Int`, which
-/// the rewrite turns into an `int`. A local in `candidates` holds boxed values, and an `Object` store into
-/// a new local of a boxed value makes that local a candidate too.
-fn scan_boxes(insns: &[Insn], candidates: &mut HashSet<i32>) -> Option<BoxScan> {
+/// the rewrite turns into an `int`. The state is per store, not per slot: a load reads the kind of the
+/// last store to its slot before it (a slot may hold an `Object` for one value and a boxed `Int` for the
+/// next, as kotlinc reuses slots). `seeds` are slots that hold a boxed `Int` from the start.
+fn scan_boxes(insns: &[Insn], seeds: &[u32]) -> Option<BoxScan> {
     let mut scan = BoxScan {
         removed: vec![false; insns.len()],
+        replaced: vec![None; insns.len()],
         boxes: 0,
-        grew: false,
+        unboxed: HashSet::new(),
     };
+    // The slots whose last store was a boxed `Int`.
+    let mut boxed: HashSet<i32> = seeds.iter().map(|slot| *slot as i32).collect();
     let mut stack: Vec<bool> = Vec::new();
     let mut index = 0;
     while index < insns.len() {
@@ -1842,17 +1847,23 @@ fn scan_boxes(insns: &[Insn], candidates: &mut HashSet<i32>) -> Option<BoxScan> 
             },
             Insn::Var(opcode, slot) => match *opcode {
                 op::ILOAD..=op::DLOAD => stack.push(false),
-                op::ALOAD => stack.push(candidates.contains(slot)),
+                op::ALOAD => {
+                    let is_boxed = boxed.contains(slot);
+                    if is_boxed {
+                        scan.replaced[index] = Some(Insn::Var(op::ILOAD, *slot));
+                        scan.unboxed.insert(*slot);
+                    }
+                    stack.push(is_boxed);
+                }
                 op::ISTORE..=op::ASTORE => {
                     let value = stack.pop().unwrap_or(false);
                     if *opcode == op::ASTORE {
-                        if candidates.contains(slot) {
-                            if !value {
-                                return None;
-                            }
-                        } else if value {
-                            candidates.insert(*slot);
-                            scan.grew = true;
+                        if value {
+                            boxed.insert(*slot);
+                            scan.replaced[index] = Some(Insn::Var(op::ISTORE, *slot));
+                            scan.unboxed.insert(*slot);
+                        } else {
+                            boxed.remove(slot);
                         }
                     } else if value {
                         return None;
@@ -1861,7 +1872,7 @@ fn scan_boxes(insns: &[Insn], candidates: &mut HashSet<i32>) -> Option<BoxScan> 
                 _ => return None,
             },
             Insn::Iinc(slot, _) => {
-                if candidates.contains(slot) {
+                if boxed.contains(slot) {
                     return None;
                 }
             }
@@ -1869,23 +1880,30 @@ fn scan_boxes(insns: &[Insn], candidates: &mut HashSet<i32>) -> Option<BoxScan> 
                 op::NEW => stack.push(false),
                 op::CHECKCAST => {
                     if stack.last().copied().unwrap_or(false) {
-                        // The unboxing of a boxed `Int` (`checkcast Number; intValue`): both go.
                         let next = insns.get(index + 1);
+                        // The unboxing of a boxed `Int` (`checkcast Number; intValue`): both go.
                         let is_unbox = descriptor == "java/lang/Number"
                             && matches!(next, Some(Insn::Method(op::INVOKEVIRTUAL, owner, name, desc, _))
                                 if owner == "java/lang/Number" && name == "intValue" && desc == "()I");
-                        if !is_unbox {
+                        if is_unbox {
+                            scan.removed[index] = true;
+                            scan.removed[index + 1] = true;
+                            stack.pop();
+                            stack.push(false);
+                            index += 2;
+                            continue;
+                        }
+                        // A `Comparable` cast of a box (the erased type of `maxByOrNull`'s locals) is a
+                        // no-op on the box: it goes, and the value stays boxed.
+                        if descriptor == "java/lang/Comparable" {
+                            scan.removed[index] = true;
+                        } else {
                             return None;
                         }
-                        scan.removed[index] = true;
-                        scan.removed[index + 1] = true;
-                        stack.pop();
+                    } else {
+                        take_plain(&mut stack, 1)?;
                         stack.push(false);
-                        index += 2;
-                        continue;
                     }
-                    take_plain(&mut stack, 1)?;
-                    stack.push(false);
                 }
                 op::ANEWARRAY | op::INSTANCEOF => {
                     take_plain(&mut stack, 1)?;
@@ -1920,6 +1938,35 @@ fn scan_boxes(insns: &[Insn], candidates: &mut HashSet<i32>) -> Option<BoxScan> 
                     stack.push(true);
                     scan.removed[index] = true;
                     scan.boxes += 1;
+                } else if *opcode == op::INVOKEINTERFACE
+                    && owner == "java/lang/Comparable"
+                    && name == "compareTo"
+                    && descriptor == "(Ljava/lang/Object;)I"
+                    && let Some(Insn::Jump(jump, target)) = insns.get(index + 1)
+                    && (op::IFEQ..=op::IFLE).contains(jump)
+                    && stack.len() >= 2
+                    && stack[stack.len() - 2..].iter().all(|boxed| *boxed)
+                {
+                    // `a.compareTo(b)` of two boxed `Int`s followed by `if<cond>` is `if_icmp<cond>` on the
+                    // two `int`s (kotlinc's `RedundantBoxingMethodTransformer` compares them directly).
+                    stack.truncate(stack.len() - 2);
+                    scan.removed[index] = true;
+                    scan.replaced[index + 1] = Some(Insn::Jump(
+                        match *jump {
+                            op::IFEQ => op::IF_ICMPEQ,
+                            op::IFNE => op::IF_ICMPNE,
+                            op::IFLT => op::IF_ICMPLT,
+                            op::IFGE => op::IF_ICMPGE,
+                            op::IFGT => op::IF_ICMPGT,
+                            _ => op::IF_ICMPLE,
+                        },
+                        *target,
+                    ));
+                    if stack.iter().any(|boxed| *boxed) {
+                        return None;
+                    }
+                    index += 2;
+                    continue;
                 } else {
                     take_plain(&mut stack, args.len() + receiver)?;
                     if result.is_some() {
@@ -1960,20 +2007,18 @@ fn scan_boxes(insns: &[Insn], candidates: &mut HashSet<i32>) -> Option<BoxScan> 
 
 /// Removes the boxing of a primitive `Int` that an expansion stores into an erased (`Object`) local, as
 /// kotlinc's `RedundantBoxingMethodTransformer` does: the box goes, the local holds the `int`, its copies
-/// read it as an `int`, and its unboxing uses (`checkcast Number; intValue`) go. `seeds` are the locals the
-/// caller stored a boxed `Int` into. The rewrite is all or nothing: a boxed value used any other way, or
-/// a boxed value left on the stack at the end, leaves the instructions as they are.
+/// read it as an `int`, its unboxing uses (`checkcast Number; intValue`) go, and `compareTo` of two boxes
+/// becomes an integer comparison. The decision is made per store (see `scan_boxes`). `seeds` are the
+/// locals the caller stored a boxed `Int` into. The rewrite is all or nothing: a boxed value used any other
+/// way, or a boxed value left on the stack at the end, leaves the instructions as they are.
 // Kotlin: compiler/backend/src/org/jetbrains/kotlin/codegen/optimization/boxing/RedundantBoxingMethodTransformer.kt:transform
 // (derived from kotlinc output: the box of `fold(0)`'s initial value is removed, the accumulator's copy and
 // the lambda's unboxing read the `int`; the pinned sources are not fetched here)
-fn unbox_erased_locals(insns: &[Insn], seeds: &[u32]) -> Option<(Vec<Insn>, HashSet<i32>)> {
-    let mut candidates: HashSet<i32> = seeds.iter().map(|slot| *slot as i32).collect();
-    let scan = loop {
-        let scan = scan_boxes(insns, &mut candidates)?;
-        if !scan.grew {
-            break scan;
-        }
-    };
+fn unbox_erased_locals(
+    insns: &[Insn],
+    seeds: &[u32],
+) -> Option<(Vec<Insn>, HashSet<i32>, Vec<bool>)> {
+    let scan = scan_boxes(insns, seeds)?;
     if scan.boxes == 0 {
         return None;
     }
@@ -1982,15 +2027,12 @@ fn unbox_erased_locals(insns: &[Insn], seeds: &[u32]) -> Option<(Vec<Insn>, Hash
         if scan.removed[index] {
             continue;
         }
-        out.push(match insn {
-            Insn::Var(op::ALOAD, slot) if candidates.contains(slot) => Insn::Var(op::ILOAD, *slot),
-            Insn::Var(op::ASTORE, slot) if candidates.contains(slot) => {
-                Insn::Var(op::ISTORE, *slot)
-            }
-            other => other.clone(),
+        out.push(match &scan.replaced[index] {
+            Some(replacement) => replacement.clone(),
+            None => insn.clone(),
         });
     }
-    Some((out, candidates))
+    Some((out, scan.unboxed, scan.removed))
 }
 
 /// Folds the int comparisons of an inline body whose operands are constants: an `Int` literal argument
@@ -4893,19 +4935,26 @@ fn expand_call<'a>(
         }
         index += 1;
     }
-    if !boxed_slots.is_empty() {
+    {
+        let mut removed_flags: Option<Vec<bool>> = None;
         code.rewrite_insns_from(emit_start, |emitted| {
-            let (rewritten, slots) = unbox_erased_locals(emitted, &boxed_slots)?;
+            let (rewritten, slots, removed) = unbox_erased_locals(emitted, &boxed_slots)?;
             unboxed_slots.extend(slots);
+            removed_flags = Some(removed);
             Some(rewritten)
         });
+        if let Some(removed) = removed_flags {
+            code.shift_sites_after_removal(emit_start, &removed);
+        }
     }
     // The body's own table entries follow those of the lambdas inlined into it: kotlinc's inliner
     // writes a lambda's entries when the lambda is inlined, and the body's when the body ends.
     // Kotlin: compiler/backend/src/org/jetbrains/kotlin/codegen/inline/MethodInliner.kt:doInline
     // A local that the unboxing made an `int` is described as one.
     let unboxed_local = |mut node: LocalVariableNode| {
-        if unboxed_slots.contains(&node.index) && node.descriptor == OBJECT {
+        if unboxed_slots.contains(&node.index)
+            && (node.descriptor == OBJECT || node.descriptor == "Ljava/lang/Comparable;")
+        {
             node.descriptor = "I".to_owned();
         }
         node
@@ -5595,6 +5644,12 @@ fn lambda_call_value_end(lambda: &Lambda<'_>) -> Option<u32> {
         }
         // A comparison ends where its right operand ends (derived from kotlinc output, `letelvis15s4`).
         Expr::Comparison { left, right, .. } => {
+            let last = code::expr_last_line(right);
+            (last > code::expr_start_line(left)).then_some(last)
+        }
+        // An equality ends where its right operand ends, as a comparison does (derived from kotlinc
+        // output, `allnop15s8a`: `all { name -> name == other\n.trim() }` has its `nop` on the `.trim()` line).
+        Expr::Equality { left, right, .. } => {
             let last = code::expr_last_line(right);
             (last > code::expr_start_line(left)).then_some(last)
         }
@@ -6573,7 +6628,9 @@ fn inline_lambda_body<'a>(
             code.optional_nop();
         } else if let Some(end_line) = lambda_inline_value_end_with_lambdas(lambda)
             && (cast_in_scope || !matches!(following.first(), Some(Insn::Op(op::POP))))
-            && (code.line_reset_at == Some(code.line_count()) || code.last_line() != Some(end_line))
+            && (code.line_reset_at == Some(code.line_count())
+                || code.last_line() != Some(end_line)
+                || code.line_is_at_end())
         {
             // A value that is an inline call with lambdas (`flatMap { x.split(..).filter { } }`)
             // returns on its last line after the library's cast of the result, on a `nop`: the
@@ -6597,7 +6654,8 @@ fn inline_lambda_body<'a>(
             // kotlinc's last line, so the return marks it again, on a `nop` (`processReturns`).
             if !code.ends_with_nop()
                 && (code.line_reset_at == Some(code.line_count())
-                    || code.last_line() != Some(end_line))
+                    || code.last_line() != Some(end_line)
+                    || code.line_is_at_end())
             {
                 raw_line(code, end_line);
                 code.optional_nop();
