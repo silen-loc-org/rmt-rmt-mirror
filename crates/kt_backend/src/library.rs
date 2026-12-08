@@ -1967,6 +1967,9 @@ fn expand_call<'a>(
         .clone()
         .ok_or_else(|| format!("{}: a library function without its class", function.name))?;
     let mut passed: Vec<Passed<'_, 'a>> = Vec::new();
+    // A bound reference whose receiver is a field (`stored::set`): the receiver is evaluated once, into a
+    // temporary, when the lambda is inlined, and the lambda's receiver is that temporary.
+    let mut bound_receivers: Vec<(LocalId, Expr<'a>)> = Vec::new();
     let mut descriptors: Vec<String> = Vec::new();
     let mut types: Vec<Type> = Vec::new();
     if let Some(receiver) = receiver {
@@ -2048,6 +2051,38 @@ fn expand_call<'a>(
                 && !function.flags.is_static =>
             {
                 let lambda = reference_lambda(function, false, Some(receiver), ty, *line)?;
+                for (index, id) in lambda.parameters.iter().enumerate() {
+                    code.names.insert(*id, format!("p{index}"));
+                }
+                Passed::Lambda(Rc::new(lambda))
+            }
+            // A member bound to a field (`stored::set`, a property of `this`) is inlined the same way, its
+            // receiver spilled into a temporary when the lambda is inlined (`bound_receivers`).
+            Expr::CallableReference {
+                target: CallableTarget::Function(function),
+                bound: Some(receiver),
+                ty,
+                line,
+                ..
+            } if matches!(
+                receiver.as_ref(),
+                Expr::GetProperty {
+                    safe: false,
+                    extension: None,
+                    ..
+                }
+            ) && matches!(function.owner, Owner::Class(_))
+                && function.receiver.is_none()
+                && !function.flags.is_static =>
+            {
+                let id = reference_local_id();
+                let local = Expr::GetLocal {
+                    id,
+                    ty: receiver.ty(),
+                    line: *line,
+                };
+                let lambda = reference_lambda(function, false, Some(&local), ty, *line)?;
+                bound_receivers.push((id, receiver.as_ref().clone()));
                 for (index, id) in lambda.parameters.iter().enumerate() {
                     code.names.insert(*id, format!("p{index}"));
                 }
@@ -3268,6 +3303,19 @@ fn expand_call<'a>(
     let mut bound_values: Vec<LocalId> = Vec::new();
     // The slot after the bound values, where an inlined lambda's frame starts at the earliest.
     let mut bound_end: u16 = 0;
+    // A bound reference's receiver field is read into a temporary first (`aload_0; getfield; astore`), before
+    // the lambda's parameters are copied. Kotlin: compiler/ir/backend.jvm/codegen/src/org/jetbrains/kotlin/backend/jvm/codegen/IrInlineCodegen.kt:genValueAndPut
+    for (id, receiver) in &bound_receivers {
+        let descriptor = crate::code::expression(code, facades, receiver)?;
+        let width = Kind::width(&descriptor);
+        let slot = new_slot_base(next_parameter);
+        code.reserve(width);
+        spill_shift.set(spill_shift.get() + width);
+        code.store(&descriptor, slot);
+        code.slots.insert(*id, (slot, descriptor));
+        bound_values.push(*id);
+        bound_end = bound_end.max(slot + width as u16);
+    }
     if !code.in_reference
         && let (Some(this_class), Some(this_slot)) = (code.this_class.clone(), code.this_slot)
     {
