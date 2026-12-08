@@ -2909,15 +2909,26 @@ fn expand_call<'a>(
                 .and_then(|(params, _)| params.first().cloned())
                 .and_then(|ty| code::descriptor(&ty).ok())
                 .is_some_and(|d| d == "J" || d == "D"));
-    let block = (local_count(&library.code) + u32::from(wide_let_receiver))
-        .max(next_parameter)
-        .saturating_sub(
-            lambda_slots.len() as u32
-                + skipped_slots
-                + u32::from(primitive_let_receiver && in_place)
-                + remapped.values().sum::<u32>()
-                + vararg_width,
-        );
+    // A safe-call `let` on a primitive whose receiver link reads a local (`header?.toLongOrNull()?.let
+    // { length = it }`) has its value on the stack, which kotlinc unboxes straight into the parameter
+    // (`dup; ifnull; checkcast Number; longValue; lstore`): the let's frame takes no slots before the
+    // parameter. Derived from kotlinc output (`letlongslot15s7`: `it` in slot 5, the marker in 7).
+    let stacked_primitive_let = primitive_let_receiver
+        && matches!(receiver, Some(Expr::GetLocal { id, .. }) if *id == crate::code::STACKED);
+    let block = if stacked_primitive_let && crate::code::STACKED_LOCAL_LINK.with(|flag| flag.get())
+    {
+        0
+    } else {
+        (local_count(&library.code) + u32::from(wide_let_receiver))
+            .max(next_parameter)
+            .saturating_sub(
+                lambda_slots.len() as u32
+                    + skipped_slots
+                    + u32::from(primitive_let_receiver && in_place)
+                    + remapped.values().sum::<u32>()
+                    + vararg_width,
+            )
+    };
     // An `@InlineOnly` body whose receiver is an inline call starts one slot after the first free
     // one (derived from kotlinc output: `xs.map { .. }.let { y -> .. }` stores `y` in slot 2 after
     // `xs` in slot 0).

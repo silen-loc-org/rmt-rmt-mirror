@@ -610,6 +610,12 @@ pub struct Code<'a> {
 /// The local that stands for a receiver already on the stack, in a safe call.
 pub(crate) const STACKED: LocalId = LocalId::MAX;
 
+thread_local! {
+    /// Set while the access of a safe-call link whose receiver link reads a local (`header?.toLongOrNull()`
+    /// in `header?.toLongOrNull()?.let { }`) is lowered; read by `expand_call` for the `let`'s frame.
+    pub(crate) static STACKED_LOCAL_LINK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 impl<'a> Code<'a> {
     /// The inline function whose expansion the code is in first, with its class and descriptor: kotlinc
     /// inlines the bytecode of that function, so a class that its body refers to is copied under its name.
@@ -9482,9 +9488,34 @@ fn call_member_extension<'a>(
             function.name
         ));
     };
+    // A stacked receiver that is a load of a temporary (`aload_2` of a link, stored and tested) is
+    // read after the dispatch receiver, as kotlinc's call does (`aload_0; aload_2; invokespecial`),
+    // so the load moves past the dispatch instead of a `swap` (derived from kotlinc output,
+    // `objext15s5e`).
+    let moved_load = if matches!(extension, Expr::GetLocal { id, .. } if *id == STACKED) {
+        code.insns
+            .iter()
+            .rposition(|insn| !matches!(insn, Insn::Label(_)))
+            .and_then(|at| match code.insns[at] {
+                Insn::Var(opcode, slot) if (op::ILOAD..=op::ALOAD).contains(&opcode) => {
+                    Some((at, opcode, slot))
+                }
+                _ => None,
+            })
+    } else {
+        None
+    };
+    // The labels after the load (its call line) stay after it.
+    let labels_after = moved_load.map(|(at, _, _)| {
+        code.insns.remove(at);
+        code.insns.split_off(at)
+    });
     expression(code, facades, dispatch)?;
-    // A stacked receiver of a safe call is under the dispatch receiver that was just pushed.
-    if matches!(extension, Expr::GetLocal { id, .. } if *id == STACKED) {
+    if let Some((_, opcode, slot)) = moved_load {
+        code.insn(Insn::Var(opcode, slot));
+        code.insns.extend(labels_after.unwrap_or_default());
+    } else if matches!(extension, Expr::GetLocal { id, .. } if *id == STACKED) {
+        // A stacked receiver of a safe call is under the dispatch receiver that was just pushed.
         code.op(op::SWAP);
     }
     let receiver_type = function
@@ -14772,7 +14803,26 @@ fn safe_access_link<'a>(
     // The value of an elvis statement's left call is discarded (kotlinc pushes nothing for it).
     code.statement_call = discarding && matches!(plain, Expr::Call { .. });
     let closed_before = code.closed.len();
+    // The receiver link reads a local directly (`header?.toLongOrNull()`), not a call's value.
+    // Derived from kotlinc output (`letlongslot15s7`: `header` is a parameter; `request.header(..)?.toLongOrNull()`
+    // keeps its frame (`URLConnectionHttpClient.invoke`), see `expand_call`).
+    let local_link = {
+        let mut inner = receiver;
+        while let Expr::TypeOp {
+            operator: kt_front::fir::TypeOperator::SmartCast,
+            operand,
+            ..
+        } = inner
+        {
+            inner = operand;
+        }
+        chained
+            && matches!(inner, Expr::Call { dispatch, extension, .. }
+                if [dispatch, extension].iter().any(|r| matches!(r.as_deref(), Some(Expr::GetLocal { .. }))))
+    };
+    let outer_local_link = STACKED_LOCAL_LINK.with(|flag| flag.replace(local_link));
     let result = expression(code, facades, &plain);
+    STACKED_LOCAL_LINK.with(|flag| flag.set(outer_local_link));
     // The first slot of the access's inlined lambda frame (the `let`'s parameter), if it has one.
     let lambda_frame_start = code.closed[closed_before.min(code.closed.len())..]
         .iter()
