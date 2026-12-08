@@ -1725,6 +1725,49 @@ fn keeps_vararg_array(parameter: Option<&Passed<'_, '_>>) -> bool {
             && args.iter().any(|argument| matches!(argument, Argument::Default)))
 }
 
+/// Removes the store and load of an inline body's temporary local: a `store s` followed at once by
+/// `load s`, where `s` is written and read nowhere else in the body (`++count` in `count`'s body is
+/// `iinc; iload; istore t; iload t; ifge`). The value stays on the stack, and no label or line
+/// lies between the two instructions, so the pair is a no-op to remove.
+// Kotlin: compiler/backend/src/org/jetbrains/kotlin/codegen/optimization/temporaryVals/TemporaryVariablesEliminationTransformer.kt:optimizeTemporaryVals
+fn eliminate_body_temporaries(insns: Vec<Insn>) -> Vec<Insn> {
+    let mut writes: HashMap<i32, u32> = HashMap::new();
+    let mut reads: HashMap<i32, u32> = HashMap::new();
+    for insn in &insns {
+        match insn {
+            Insn::Var(opcode, slot) if (op::ISTORE..=op::ASTORE).contains(opcode) => {
+                *writes.entry(*slot).or_default() += 1;
+            }
+            Insn::Var(opcode, slot) if (op::ILOAD..=op::ALOAD).contains(opcode) => {
+                *reads.entry(*slot).or_default() += 1;
+            }
+            Insn::Iinc(slot, _) => {
+                *writes.entry(*slot).or_default() += 2;
+                *reads.entry(*slot).or_default() += 2;
+            }
+            _ => {}
+        }
+    }
+    let temporary = |slot: i32| writes.get(&slot) == Some(&1) && reads.get(&slot) == Some(&1);
+    let mut out: Vec<Insn> = Vec::with_capacity(insns.len());
+    let mut index = 0;
+    while index < insns.len() {
+        if let (Insn::Var(store, slot), Some(Insn::Var(load, next))) =
+            (&insns[index], insns.get(index + 1))
+            && (op::ISTORE..=op::ASTORE).contains(store)
+            && *load == *store - (op::ISTORE - op::ILOAD)
+            && slot == next
+            && temporary(*slot)
+        {
+            index += 2;
+            continue;
+        }
+        out.push(insns[index].clone());
+        index += 1;
+    }
+    out
+}
+
 /// Folds the int comparisons of an inline body whose operands are constants: an `Int` literal argument
 /// stored into a parameter's slot that the body never stores to again, or an int constant. The jump becomes
 /// a `goto` when the condition holds and is removed otherwise; the code left unreachable is removed, and a
@@ -3399,6 +3442,7 @@ fn expand_call<'a>(
             _ => None,
         })
         .collect();
+    let rewritten = eliminate_body_temporaries(rewritten);
     let rewritten = fold_constant_conditions(rewritten, &constants, &library.code.handlers);
     let insns = &rewritten;
     let last_real = insns

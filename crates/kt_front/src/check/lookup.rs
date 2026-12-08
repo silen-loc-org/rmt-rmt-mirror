@@ -994,6 +994,141 @@ fn iterator_stubs<'a>(
     Ok(out)
 }
 
+/// Whether a parameter of a Java member is `int` (a `kotlin/Int` that is not nullable).
+fn is_int_param(parameter: &crate::symbols::ValueParam) -> bool {
+    matches!(&parameter.ty, Type::Class { id, nullable: false, .. } if id.internal_name() == "kotlin/Int")
+}
+
+/// The Java member of a `MutableList` function: `removeAt(index)` is `remove(int)`, and
+/// `remove(element)` is `remove(Object)`, the other overload of the same name.
+fn java_list_stub<'a>(
+    java: &ClassSymbol<'a>,
+    function: &Rc<FunctionSymbol<'a>>,
+) -> Option<Rc<FunctionSymbol<'a>>> {
+    let at_index = function.name == "removeAt";
+    let java_name = if at_index {
+        "remove"
+    } else {
+        function.name.as_str()
+    };
+    let java_function = java.functions.iter().find(|f| {
+        f.name == java_name
+            && f.params.len() == function.params.len()
+            && !f.flags.is_static
+            && (f.params.len() != 1 || is_int_param(&f.params[0]) == at_index)
+    })?;
+    let mut params = java_function.params.clone();
+    for (param, kotlin) in params.iter_mut().zip(&function.params) {
+        param.name.clone_from(&kotlin.name);
+    }
+    Some(Rc::new(FunctionSymbol {
+        name: function.name.clone(),
+        owner: java_function.owner.clone(),
+        type_params: java_function.type_params.clone(),
+        receiver: None,
+        params,
+        return_type: java_function.return_type.clone(),
+        visibility: java_function.visibility,
+        modality: java_function.modality,
+        flags: java_function.flags.clone(),
+        jvm_name: java_function.jvm_name.clone(),
+        jvm_descriptor: java_function.jvm_descriptor.clone(),
+        origin: java_function.origin,
+        declaration: java_function.declaration,
+        contract: Rc::clone(&java_function.contract),
+    }))
+}
+
+/// The stubs of a `List` implementation without `MutableList`, in kotlinc's order (taken from its
+/// output): `add`, `add(index, element)`, `remove(element)`, `addAll` x2, `removeAll`, `retainAll`,
+/// `clear`, `set`, `removeAt`, then the Java-only members of `MUTABLE_METHOD_SIGNATURES`.
+// Kotlin: compiler/ir/backend.jvm/src/org/jetbrains/kotlin/backend/jvm/caches/CollectionStubComputer.kt:computeStubsForCollectionClasses
+fn list_stubs<'a>(
+    session: &Session<'a>,
+    args: &[TypeArg],
+) -> Result<Vec<CollectionStub<'a>>, String> {
+    let mutable_id = crate::session::class_id_of_internal_name("kotlin/collections/MutableList");
+    let collection_id =
+        crate::session::class_id_of_internal_name("kotlin/collections/MutableCollection");
+    let java_id = crate::session::class_id_of_internal_name("java/util/List");
+    let (Some(mutable_list), Some(mutable_collection), Some(java_list)) = (
+        session.class(&mutable_id)?,
+        session.class(&collection_id)?,
+        session.class(&java_id)?,
+    ) else {
+        return Ok(Vec::new());
+    };
+    let java: Substitution = java_list
+        .type_params
+        .iter()
+        .copied()
+        .zip(args.iter().cloned())
+        .collect();
+    let mut out: Vec<CollectionStub<'a>> = Vec::new();
+    for (name, arity) in [
+        ("add", 1),
+        ("add", 2),
+        ("remove", 1),
+        ("addAll", 1),
+        ("addAll", 2),
+        ("removeAll", 1),
+        ("retainAll", 1),
+        ("clear", 0),
+        ("set", 2),
+        ("removeAt", 1),
+    ] {
+        let found = mutable_list
+            .functions
+            .iter()
+            .chain(mutable_collection.functions.iter())
+            .find(|f| f.name == name && f.params.len() == arity && !f.flags.is_static);
+        if let Some(function) = found.and_then(|f| java_list_stub(&java_list, f)) {
+            out.push(CollectionStub {
+                symbol: function,
+                substitution: java.clone(),
+            });
+        }
+    }
+    push_mutable_only_stubs(&java_list, "java/util/List", &java, &mut out);
+    // `toArray` is not a throwing stub: it returns the collection's array (`CollectionToArray`).
+    for arity in [1, 0] {
+        if let Some(function) = java_list
+            .functions
+            .iter()
+            .find(|f| f.name == "toArray" && f.params.len() == arity && !f.flags.is_static)
+        {
+            out.push(CollectionStub {
+                symbol: Rc::clone(function),
+                substitution: java.clone(),
+            });
+        }
+    }
+    Ok(out)
+}
+
+/// The Java members that only the mutable Kotlin class shows (`MUTABLE_METHOD_SIGNATURES`) and that
+/// no stub declared yet, in the class file's order.
+fn push_mutable_only_stubs<'a>(
+    java_class: &ClassSymbol<'a>,
+    class_name: &str,
+    java: &Substitution,
+    out: &mut Vec<CollectionStub<'a>>,
+) {
+    for function in &java_class.functions {
+        let descriptor = function.jvm_descriptor.as_deref().unwrap_or_default();
+        let mutable_only = super::mapped::is_mutable_only(class_name, &function.name, descriptor);
+        let declared = out.iter().any(|stub| {
+            stub.symbol.name == function.name && stub.symbol.params.len() == function.params.len()
+        });
+        if mutable_only && !declared && !function.flags.is_static {
+            out.push(CollectionStub {
+                symbol: Rc::clone(function),
+                substitution: java.clone(),
+            });
+        }
+    }
+}
+
 /// The stubs of the mutable members of the read-only collection interfaces that a class implements
 /// without their mutable counterparts, in kotlinc's order: the functions declared in the mutable
 /// Kotlin interface, then the members of the Java interface that only the mutable one shows
@@ -1017,6 +1152,8 @@ pub fn collection_stubs<'a>(
     let mut mutable = false;
     let mut iterator_args = None;
     let mut mutable_iterator = false;
+    let mut list_args = None;
+    let mut mutable_list = false;
     for supertype in &class.supertypes {
         for (id, substitution) in hierarchy(session, supertype)? {
             match id.internal_name().as_str() {
@@ -1040,12 +1177,25 @@ pub fn collection_stubs<'a>(
                     }
                 }
                 "kotlin/collections/MutableMap" => mutable = true,
+                "kotlin/collections/List" => {
+                    if let Some(list) = session.class(&id)? {
+                        list_args = list
+                            .type_params
+                            .iter()
+                            .map(|p| substitution.get(p).cloned())
+                            .collect::<Option<Vec<TypeArg>>>();
+                    }
+                }
+                "kotlin/collections/MutableList" => mutable_list = true,
                 _ => {}
             }
         }
     }
     if let (Some(args), false) = (iterator_args, mutable_iterator) {
         return iterator_stubs(session, &args);
+    }
+    if let (Some(args), false) = (list_args, mutable_list) {
+        return list_stubs(session, &args);
     }
     let (Some(args), false) = (map_args, mutable) else {
         return Ok(Vec::new());
@@ -1085,21 +1235,7 @@ pub fn collection_stubs<'a>(
             });
         }
     }
-    for function in &java_map.functions {
-        let descriptor = function.jvm_descriptor.as_deref().unwrap_or_default();
-        let mutable_only =
-            super::mapped::is_visible("java/util/Map", &function.name, descriptor, true)
-                && !super::mapped::is_visible("java/util/Map", &function.name, descriptor, false);
-        let declared = out.iter().any(|stub| {
-            stub.symbol.name == function.name && stub.symbol.params.len() == function.params.len()
-        });
-        if mutable_only && !declared && !function.flags.is_static {
-            out.push(CollectionStub {
-                symbol: Rc::clone(function),
-                substitution: java.clone(),
-            });
-        }
-    }
+    push_mutable_only_stubs(&java_map, "java/util/Map", &java, &mut out);
     Ok(out)
 }
 

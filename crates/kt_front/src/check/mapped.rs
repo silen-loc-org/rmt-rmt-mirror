@@ -91,6 +91,12 @@ fn mapped_supers(class: &str) -> &'static [&'static str] {
 
 /// Whether a member `name` + `descriptor` declared in the mapped Java class `class` can be called
 /// on the Kotlin class it maps to; `mutable` is whether that Kotlin class is a mutable collection.
+/// Whether `name` + `descriptor` of the mapped Java class `class` is in `MUTABLE_METHOD_SIGNATURES`,
+/// visible or not on the read-only Kotlin class (`List.sort` is not in `VISIBLE_METHOD_SIGNATURES`).
+pub fn is_mutable_only(class: &str, name: &str, descriptor: &str) -> bool {
+    MUTABLE.contains(&format!("{class}.{name}{descriptor}").as_str())
+}
+
 pub fn is_visible(class: &str, name: &str, descriptor: &str, mutable: bool) -> bool {
     let own = format!("{class}.{name}{descriptor}");
     if MUTABLE.contains(&own.as_str()) != mutable {

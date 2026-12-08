@@ -6818,12 +6818,18 @@ fn special_generic_default(function: &FunctionSymbol<'_>) -> Option<i32> {
     let Owner::Class(owner) = &function.owner else {
         return None;
     };
-    if owner.internal_name() != "kotlin/collections/Map" || function.params.len() != 1 {
+    if function.params.len() != 1 {
         return None;
     }
-    match function.name.as_str() {
-        "containsKey" | "containsValue" => Some(op::ICONST_0),
-        "get" => Some(op::ACONST_NULL),
+    let owner = owner.internal_name();
+    match (owner.as_str(), function.name.as_str()) {
+        ("kotlin/collections/Map", "containsKey" | "containsValue") => Some(op::ICONST_0),
+        ("kotlin/collections/Map", "get") => Some(op::ACONST_NULL),
+        // `contains` of `Collection` answers `false`, `indexOf` and `lastIndexOf` of `List` `-1`.
+        ("kotlin/collections/Collection" | "kotlin/collections/List", "contains") => {
+            Some(op::ICONST_0)
+        }
+        ("kotlin/collections/List", "indexOf" | "lastIndexOf") => Some(op::ICONST_M1),
         _ => None,
     }
 }
@@ -6836,10 +6842,16 @@ fn special_property_method(
     let Owner::Class(owner) = &property.owner else {
         return None;
     };
-    if owner.internal_name() != "kotlin/collections/Map" {
-        return None;
+    let owner = owner.internal_name();
+    match (owner.as_str(), property.name.as_str()) {
+        ("kotlin/collections/Collection" | "kotlin/collections/List", "size") => Some("size"),
+        ("kotlin/collections/Map", _) => map_property_method(&property.name),
+        _ => None,
     }
-    match property.name.as_str() {
+}
+
+fn map_property_method(name: &str) -> Option<&'static str> {
+    match name {
         "size" => Some("size"),
         "keys" => Some("keySet"),
         "values" => Some("values"),
@@ -7180,6 +7192,13 @@ fn collection_stub_members(
         if declared {
             continue;
         }
+        if symbol.name == "toArray" {
+            let mut method = to_array_stub(class, &name, &descriptor, &stub_names(&symbol));
+            method.signature =
+                member_generic_signature(&symbol, &descriptor, class_scope, facades)?;
+            bridges.push(method);
+            continue;
+        }
         let erased = match &stub.symbol.jvm_descriptor {
             Some(descriptor) => descriptor.clone(),
             None => code::function_descriptor(&stub.symbol)?,
@@ -7190,7 +7209,10 @@ fn collection_stub_members(
             member_generic_signature(&symbol, &descriptor, class_scope, facades)?;
         stubs.push(stub_method);
         if erased != descriptor {
-            bridges.push(if symbol.name == "remove" {
+            // `removeAt`'s erased bridge comes right after its stub (kotlinc's order), the others
+            // after the bridges of the delegated members.
+            let at_stub = symbol.name == "removeAt";
+            let bridge = if symbol.name == "remove" {
                 override_bridge(
                     class,
                     line,
@@ -7208,10 +7230,86 @@ fn collection_stub_members(
                     &param_names,
                     op::ACC_BRIDGE | op::ACC_SYNTHETIC,
                 )
-            });
+            };
+            if at_stub {
+                stubs.push(bridge);
+            } else {
+                bridges.push(bridge);
+            }
         }
     }
     Ok((stubs, bridges))
+}
+
+/// The parameter names of a stub, `array` for the one of `toArray(array)`.
+fn stub_names(symbol: &FunctionSymbol<'_>) -> Vec<String> {
+    symbol
+        .params
+        .iter()
+        .map(|p| {
+            if symbol.params.len() == 1 {
+                "array".to_owned()
+            } else {
+                p.name.clone()
+            }
+        })
+        .collect()
+}
+
+/// `toArray(array)` or `toArray()` of a read-only collection stub: `Intrinsics.checkNotNullParameter`
+/// of `array`, then `CollectionToArray.toArray` of `this` as a `Collection`.
+// Kotlin: compiler/ir/backend.jvm/lower/src/org/jetbrains/kotlin/backend/jvm/lower/CollectionStubMethodLowering.kt:createStubMethod
+// (`toArray` is not thrown: the body is `kotlin/jvm/internal/CollectionToArray`, derived from kotlinc output)
+fn to_array_stub(class: &str, name: &str, descriptor: &str, param_names: &[String]) -> MethodNode {
+    let mut code = Code::default();
+    let start = code.new_label();
+    code.mark(start);
+    code.this_local(class, start);
+    let parameters = descriptor_parameters(descriptor);
+    let mut slots = Vec::new();
+    for (index, parameter) in parameters.iter().enumerate() {
+        let fallback = format!("p{index}");
+        let local_name = param_names.get(index).unwrap_or(&fallback);
+        slots.push(code.anonymous_parameter(local_name, parameter, start));
+    }
+    for (slot, local_name) in slots.iter().zip(param_names) {
+        code.insn(Insn::Var(op::ALOAD, i32::from(*slot)));
+        code.insn(Insn::Ldc(Constant::String(local_name.clone())));
+        code.insn(Insn::Method(
+            op::INVOKESTATIC,
+            "kotlin/jvm/internal/Intrinsics".to_owned(),
+            "checkNotNullParameter".to_owned(),
+            "(Ljava/lang/Object;Ljava/lang/String;)V".to_owned(),
+            false,
+        ));
+    }
+    code.insn(Insn::Var(op::ALOAD, 0));
+    code.insn(Insn::Type(op::CHECKCAST, "java/util/Collection".to_owned()));
+    let mut called = "(Ljava/util/Collection;".to_owned();
+    for (slot, parameter) in slots.iter().zip(&parameters) {
+        code.insn(Insn::Var(op::ALOAD, i32::from(*slot)));
+        called.push_str(parameter);
+    }
+    called.push_str(")[Ljava/lang/Object;");
+    code.insn(Insn::Method(
+        op::INVOKESTATIC,
+        "kotlin/jvm/internal/CollectionToArray".to_owned(),
+        "toArray".to_owned(),
+        called,
+        false,
+    ));
+    code.return_value("[Ljava/lang/Object;");
+    let end = code.new_label();
+    code.mark(end);
+    method(
+        op::ACC_PUBLIC,
+        name,
+        descriptor.to_owned(),
+        code,
+        end,
+        Vec::new(),
+        Vec::new(),
+    )
 }
 
 /// A public method that throws `UnsupportedOperationException("Operation is not supported for
@@ -7912,7 +8010,7 @@ fn delegation_members(
                 if declared {
                     continue;
                 }
-                out.methods.push(delegated_member(
+                let mut method = delegated_member(
                     &member_name,
                     &descriptor,
                     &called,
@@ -7923,7 +8021,19 @@ fn delegation_members(
                     symbol,
                     class_scope,
                     facades,
-                )?);
+                )?;
+                // `containsAll(Collection<*>)`: kotlinc's generic signature of the delegated member
+                // is the star projection, not the substituted `Collection<String>`.
+                // Kotlin: derived from kotlinc output (the Java `containsAll(Collection<?>)`).
+                if member_name == "containsAll" {
+                    method.signature = member_generic_signature(
+                        &star_collection_parameter(symbol),
+                        &descriptor,
+                        class_scope,
+                        facades,
+                    )?;
+                }
+                out.methods.push(method);
                 out.functions
                     .push(delegated_member_signature(symbol, class_scope, facades)?);
                 // A delegated function that overrides one of another erasure gets its bridge, as a
@@ -8323,6 +8433,35 @@ fn delegated_member(
 
 /// The generic `Signature` of a member that the class writes for a supertype's function (a
 /// delegated member, a collection stub), when its types need one.
+/// `symbol` with its parameters typed as `Collection<*>` where they are `Collection<T>`.
+fn star_collection_parameter<'a>(
+    symbol: &std::rc::Rc<FunctionSymbol<'a>>,
+) -> std::rc::Rc<FunctionSymbol<'a>> {
+    let mut params = symbol.params.clone();
+    for param in &mut params {
+        if let Type::Class { id, .. } = &param.ty {
+            let id = id.clone();
+            param.ty = Type::class(id, vec![kt_front::types::TypeArg::Star]);
+        }
+    }
+    std::rc::Rc::new(FunctionSymbol {
+        name: symbol.name.clone(),
+        owner: symbol.owner.clone(),
+        type_params: symbol.type_params.clone(),
+        receiver: symbol.receiver.clone(),
+        params,
+        return_type: symbol.return_type.clone(),
+        visibility: symbol.visibility,
+        modality: symbol.modality,
+        flags: symbol.flags.clone(),
+        jvm_name: symbol.jvm_name.clone(),
+        jvm_descriptor: symbol.jvm_descriptor.clone(),
+        origin: symbol.origin,
+        declaration: symbol.declaration,
+        contract: std::rc::Rc::clone(&symbol.contract),
+    })
+}
+
 fn member_generic_signature(
     member: &kt_front::symbols::FunctionSymbol<'_>,
     descriptor: &str,

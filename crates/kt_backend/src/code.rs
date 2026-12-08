@@ -13911,6 +13911,9 @@ pub fn jvm_name(internal: &str) -> String {
         "kotlin/collections/Iterator" | "kotlin/collections/MutableIterator" => {
             "java/util/Iterator"
         }
+        "kotlin/collections/ListIterator" | "kotlin/collections/MutableListIterator" => {
+            "java/util/ListIterator"
+        }
         other => other,
     }
     .to_owned()
