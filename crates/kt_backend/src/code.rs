@@ -7526,7 +7526,27 @@ pub(crate) fn vararg_array<'a>(
         if elem_line != 0 {
             code.line(elem_line);
         }
-        let pushed = expression(code, facades, value)?;
+        let mut pushed = expression(code, facades, value)?;
+        // A call result of a function value that is stored as a reference (`listOf(a("1"))` with
+        // `a: (String) -> Int`) stays the `Integer` that `invoke` returned: the unboxing that the
+        // call's value took is removed, not undone by a second boxing.
+        // Rule derived from kotlinc 2.4.21 output (`listOf(a("1"), a("22"))`), upstream path not checked.
+        if element_descriptor.starts_with('L')
+            && matches!(pushed.as_str(), "I" | "Z" | "C" | "J" | "D" | "F")
+            && matches!(value, Expr::Call { function, .. }
+                if matches!(function.return_type, Type::Param { .. })
+                    || descriptor(&function.return_type).is_ok_and(|erased| erased == OBJECT_DESCRIPTOR))
+            && code.insns.len() >= 2
+            && matches!(
+                &code.insns[code.insns.len() - 2],
+                Insn::Type(op::CHECKCAST, _)
+            )
+            && matches!(&code.insns[code.insns.len() - 1], Insn::Method(op::INVOKEVIRTUAL, _, _, unboxed, _)
+                if *unboxed == format!("(){pushed}"))
+        {
+            code.insns.truncate(code.insns.len() - 2);
+            pushed = OBJECT_DESCRIPTOR.to_owned();
+        }
         // The store of an element marks no line, so the line an inline call's expansion repeats at its
         // end is not written (`listOfNotNull(.., x.takeIf { })`).
         if matches!(value, Expr::Call { function, .. } if function.flags.inline)
@@ -9096,7 +9116,16 @@ fn call_member<'a>(
     if implicit_receiver {
         code.line(call_line);
     }
-    let pushed = expression(code, facades, receiver)?;
+    // A receiver that is a constructor call or a call is evaluated under this call's line for the
+    // bridge line of an inline lambda class in its arguments (`Spec(.., { }, { })` then `.required(..)`
+    // on a later line: the bridge is at `.required`; derived from kotlinc output).
+    let saved_receiver_line = code.current_call_line;
+    if call_line != 0 && matches!(receiver, Expr::Call { .. } | Expr::New { .. }) {
+        code.current_call_line = Some(call_line);
+    }
+    let pushed = expression(code, facades, receiver);
+    code.current_call_line = saved_receiver_line;
+    let pushed = pushed?;
     // If a generic call receiver erased to a supertype (`HttpMessage`) of the target receiver
     // class (`Request`), cast it before evaluating arguments and invoking the member.
     // So is a built-in property read through a Java override of its getter
