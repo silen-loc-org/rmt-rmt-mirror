@@ -742,7 +742,16 @@ pub fn invoke_lambda<'a>(
     };
     code.marker_scope.pop();
     code.marker_local = outer_local;
-    let value = value?;
+    let mut value = value?;
+    // A lambda whose Kotlin return type is primitive (`{ it.second }` with `Int`) unboxes its value inside
+    // its own body: kotlinc's `it` local covers the unboxing (`getSecond; checkcast Number; intValue`), so
+    // the scope ends after it. Derived from kotlinc output (fixture lamunbox15s1f); no upstream line cited.
+    if !unit && value == "Ljava/lang/Object;" {
+        let wanted = code::descriptor(&lambda_return)?;
+        if matches!(wanted.as_str(), "I" | "Z" | "C" | "J" | "D" | "F") {
+            value = crate::lambda::unbox_result(code, &wanted)?;
+        }
+    }
     if receiver {
         code.inline_receivers.remove(&lambda.key);
     }
