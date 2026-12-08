@@ -7310,6 +7310,9 @@ pub(crate) fn check_platform_local(code: &mut Code<'_>, value: &Expr<'_>, receiv
 /// A call of a Java class's `toString()`: a non-null `String`, as it overrides `Any.toString()`, which
 /// kotlinc checks where it is stored or returned (`val text = StringWriter().toString()`), though not
 /// where it is passed on.
+// A `toString` on a nullable receiver (`d: Duration?`, `d.toString()`) is `Any?.toString()`, which is
+// `String.valueOf(Object)` with no `checkNotNullExpressionValue` (derived from kotlinc output, fixture
+// nulltostring15s8e); only a non-null Java receiver's platform `toString()` gets the check.
 pub(crate) fn is_java_to_string(value: &Expr<'_>) -> bool {
     matches!(value, Expr::Call {
         function,
@@ -7320,7 +7323,8 @@ pub(crate) fn is_java_to_string(value: &Expr<'_>) -> bool {
         && function.name == "toString"
         && function.params.is_empty()
         && !function.flags.is_static
-        && !matches!(receiver.as_ref(), Expr::Super { .. }))
+        && !matches!(receiver.as_ref(), Expr::Super { .. })
+        && !receiver.ty().is_marked_nullable())
 }
 
 /// A built-in collection property read on a Java class that overrides its getter with a narrower

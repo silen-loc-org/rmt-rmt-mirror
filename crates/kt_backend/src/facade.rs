@@ -173,7 +173,10 @@ pub fn class<'a>(
     let mut methods = Vec::new();
     // The getters and functions are emitted in the order of their declarations, as kotlinc emits them.
     let mut members: Vec<(u32, Vec<MethodNode>)> = Vec::new();
-    let mut lambdas = Vec::new();
+    // The lambdas, by the declaration they come from: kotlinc lowers the declarations in source
+    // order, so a property's initializer lambda sits among the functions' (`first$lambda$0`,
+    // `handler$lambda$0`, `second$lambda$0`).
+    let mut lambda_groups: Vec<(u32, Vec<MethodNode>)> = Vec::new();
     for property in properties {
         let descriptor = code::descriptor(&property.symbol.ty)?;
         let line = property
@@ -256,7 +259,7 @@ pub fn class<'a>(
         }
         if property.symbol.visibility != Visibility::Private || computed {
             let (getter, getter_lambdas) = property_getter(facade, property, &descriptor, facades)?;
-            lambdas.extend(getter_lambdas);
+            lambda_groups.push((line, getter_lambdas));
             let mut group = vec![getter];
             if property.symbol.is_var {
                 group.push(property_setter(facade, property, &descriptor));
@@ -276,18 +279,34 @@ pub fn class<'a>(
             .map_or(0, |declaration| declaration.line);
         overloads.extend(overload_methods(function, facades, None, facade, &method)?);
         let mut group = vec![method];
-        lambdas.extend(produced);
+        let mut function_lambdas = produced;
         // The lambdas of the default values follow the facade's functions, as the body's do.
         let mut defaults = default_method_with(function, facades, None, group.first())?;
         if !defaults.is_empty() {
             group.push(defaults.remove(0));
-            lambdas.extend(defaults);
+            function_lambdas.extend(defaults);
         }
+        lambda_groups.push((line, function_lambdas));
         members.push((line, group));
         signatures.push(signature);
     }
     members.sort_by_key(|(line, _)| *line);
     methods.extend(members.into_iter().flat_map(|(_, group)| group));
+    // The static initializer is the last method; its lambdas are among the others, by declaration line.
+    let mut initializer = None;
+    if properties.iter().any(|property| {
+        (!code::is_const_property(&property.symbol) && property.initializer.is_some())
+            || property.delegate.is_some()
+    }) {
+        let (method, groups) = property_initializer(facade, properties, facades)?;
+        lambda_groups.extend(groups);
+        initializer = Some(method);
+    }
+    lambda_groups.sort_by_key(|(line, _)| *line);
+    let lambdas: Vec<MethodNode> = lambda_groups
+        .into_iter()
+        .flat_map(|(_, group)| group)
+        .collect();
     // The local functions of all the functions come before all the lambdas: kotlinc lifts the local
     // functions of the whole file first (`f$g` of a later function before an earlier one's
     // `h$lambda$0`; derived from kotlinc output, `UriKt`).
@@ -310,18 +329,8 @@ pub fn class<'a>(
     {
         methods.push(entry_point(facade));
     }
-    // The lambdas of the static initializer come before the functions' lambdas, as kotlinc orders them.
-    if properties.iter().any(|property| {
-        (!code::is_const_property(&property.symbol) && property.initializer.is_some())
-            || property.delegate.is_some()
-    }) {
-        let (initializer, initializer_lambdas) = property_initializer(facade, properties, facades)?;
-        methods.extend(initializer_lambdas);
-        methods.extend(lambdas);
-        methods.push(initializer);
-    } else {
-        methods.extend(lambdas);
-    }
+    methods.extend(lambdas);
+    methods.extend(initializer);
     let property_signatures = properties
         .iter()
         .map(|property| {
@@ -723,14 +732,20 @@ fn generic_property_signature(
     }
 }
 
+/// Lambda methods of a declaration, by the declaration's line.
+type LambdaGroups = Vec<(u32, Vec<MethodNode>)>;
+
 /// The static initializer of the file facade: each property's initializer, in declaration order,
 /// stored in its field.
 fn property_initializer<'a>(
     facade: &str,
     properties: &[CheckedProperty<'a>],
     facades: &Module<'a>,
-) -> Result<(MethodNode, Vec<MethodNode>), String> {
+) -> Result<(MethodNode, LambdaGroups), String> {
     let mut code = Code::default();
+    // The lambdas of each property, by the property's line.
+    let mut groups: Vec<(u32, Vec<MethodNode>)> = Vec::new();
+    let mut group_line = 0;
     code.owner = facade.to_owned();
     code.function_descriptor = "()V".to_owned();
     let start = code.new_label();
@@ -745,6 +760,13 @@ fn property_initializer<'a>(
         code.file = file;
     }
     for property in properties {
+        if !code.lambdas.is_empty() {
+            groups.push((group_line, std::mem::take(&mut code.lambdas)));
+        }
+        group_line = property
+            .symbol
+            .declaration
+            .map_or(0, |declaration| declaration.line);
         if code::is_const_property(&property.symbol) {
             continue;
         }
@@ -839,7 +861,9 @@ fn property_initializer<'a>(
     code.op(op::RETURN);
     let end = code.new_label();
     code.mark(end);
-    let lambdas = std::mem::take(&mut code.lambdas);
+    if !code.lambdas.is_empty() {
+        groups.push((group_line, std::mem::take(&mut code.lambdas)));
+    }
     Ok((
         MethodNode {
             access: op::ACC_STATIC,
@@ -853,7 +877,7 @@ fn property_initializer<'a>(
             invisible_parameter_annotations: Vec::new(),
             code: Some(code.finish(end)),
         },
-        lambdas,
+        groups,
     ))
 }
 
