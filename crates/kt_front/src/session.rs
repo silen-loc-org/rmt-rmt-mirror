@@ -1406,7 +1406,12 @@ impl<'a> Session<'a> {
                 type_params: method_params,
                 receiver: None,
                 params,
-                return_type: self.java_type(&parsed.result, &method_scope),
+                return_type: predefined_result(
+                    &class.name,
+                    &method.name,
+                    method.access & ACC_STATIC != 0,
+                    self.java_type(&parsed.result, &method_scope),
+                ),
                 visibility: visibility(method.access),
                 modality: if method.access & ACC_ABSTRACT != 0 {
                     Modality::Abstract
@@ -2446,6 +2451,47 @@ fn mark_supertype_aliases(ty: Type) -> Type {
 }
 
 /// The class a declaration name refers to: `Companion` for an unnamed companion object.
+/// The JDK members whose result is enhanced to a non-platform type (`Optional.of("x")` is
+/// `Optional<String>`, not `Optional<String!>!`).
+// Kotlin: core/compiler.common.jvm/src/org/jetbrains/kotlin/load/java/typeEnhancement/predefinedEnhancementInfo.kt
+// (java.util.Optional: of(Object NN) -> Optional NP/NN); the arguments of the result lose their
+// flexibility, the result is not platform.
+fn predefined_result(owner: &str, name: &str, is_static: bool, result: Type) -> Type {
+    if owner != "java/util/Optional" || name != "of" || !is_static {
+        return result;
+    }
+    match result {
+        Type::Flexible(lower, _) => match *lower {
+            Type::Class {
+                id,
+                args,
+                nullable,
+                extension,
+                mut meta,
+            } => {
+                meta.set_enhanced(true);
+                Type::Class {
+                    id,
+                    args: args
+                        .into_iter()
+                        .map(|arg| match arg {
+                            TypeArg::Type(variance, Type::Flexible(arg, _)) => {
+                                TypeArg::Type(variance, *arg)
+                            }
+                            other => other,
+                        })
+                        .collect(),
+                    nullable,
+                    extension,
+                    meta,
+                }
+            }
+            other => other,
+        },
+        other => other,
+    }
+}
+
 pub fn declared_class_name(declaration: &ClassDeclaration) -> &str {
     class_name(declaration)
 }

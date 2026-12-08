@@ -148,6 +148,33 @@ pub(crate) fn parameter_name_annotation(strings: &mut StringTable, name: &str) -
     annotation
 }
 
+pub(crate) fn enhanced_nullability_annotation(strings: &mut StringTable) -> Message {
+    let mut annotation = Message::new();
+    annotation.int32(
+        FIELD_ANNOTATION_ID,
+        strings.class_name_index("kotlin/jvm/internal/EnhancedNullability"),
+    );
+    annotation
+}
+
+/// The `TypeArgument` of an enhanced result's argument: its type carries `EnhancedNullability`.
+pub(crate) fn enhanced_type_argument_message(
+    strings: &mut StringTable,
+    argument: &TypeArgRef,
+) -> Message {
+    if matches!(argument, TypeArgRef::Star | TypeArgRef::Projected { .. }) {
+        return type_argument_message(strings, argument);
+    }
+    let mut type_argument = Message::new();
+    let mut argument_type = argument_type_message(strings, argument, false);
+    argument_type.message(
+        FIELD_TYPE_ANNOTATION,
+        enhanced_nullability_annotation(strings),
+    );
+    type_argument.message(FIELD_ARGUMENT_TYPE, argument_type);
+    type_argument
+}
+
 pub(crate) fn extension_function_annotation(strings: &mut StringTable) -> Message {
     let mut annotation = Message::new();
     annotation.int32(

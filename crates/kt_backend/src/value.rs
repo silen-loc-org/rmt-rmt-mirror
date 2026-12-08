@@ -600,8 +600,10 @@ pub fn value_class<'a>(
         descriptor: format!("({STRING}){STRING}"),
         jvm_name: Some("constructor-impl".to_owned()),
         flags: DEFAULT_FLAGS,
+        annotations: Vec::new(),
     };
     let property_signature = PropertySignature {
+        enhanced: false,
         declared: 0,
         has_field: true,
         field_name: None,

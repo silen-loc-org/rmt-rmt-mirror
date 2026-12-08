@@ -26,6 +26,7 @@ const FIELD_CLASS_FUNCTION: u32 = 9;
 const FIELD_CLASS_PROPERTY: u32 = 10;
 const FIELD_CONSTRUCTOR_FLAGS: u32 = 1;
 const FIELD_CONSTRUCTOR_VALUE_PARAMETER: u32 = 2;
+const FIELD_CONSTRUCTOR_ANNOTATION: u32 = 3;
 const FIELD_CLASS_SEALED_SUBCLASS: u32 = 16;
 const FIELD_CLASS_ENUM_ENTRY: u32 = 13;
 const FIELD_CLASS_JVM_FLAGS: u32 = 104;
@@ -106,11 +107,16 @@ pub struct ConstructorSignature {
     pub jvm_name: Option<String>,
     /// The flags of the constructor: its visibility. kotlinc leaves out the default.
     pub flags: i32,
+    /// The annotations on the constructor, such as `kotlin/jvm/JvmOverloads`, written only when
+    /// they are not empty (with the `hasAnnotations` flag bit).
+    pub annotations: Vec<MetaAnnotation>,
 }
 
 /// A property with a backing field and a getter, as the metadata describes it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PropertySignature {
+    /// The type is a JDK member's enhanced result: its type arguments carry `EnhancedNullability`.
+    pub enhanced: bool,
     /// The source line of the property's declaration, which orders its strings among the members
     /// (0 for a constructor property, which comes first).
     pub declared: u32,
@@ -182,7 +188,14 @@ fn property_message(strings: &mut StringTable, property: &PropertySignature) -> 
             }
             let class_name = strings.class_name_index(&property.class_name);
             for argument in &property.arguments {
-                let type_argument = type_argument_message(strings, argument);
+                // Kotlin: core/metadata.jvm (JvmSerializerExtension): an enhanced result's type
+                // arguments carry `EnhancedNullability` (derived from kotlinc output: the outer
+                // `Optional` has none, its `String` argument has the annotation).
+                let type_argument = if property.enhanced {
+                    crate::package::enhanced_type_argument_message(strings, argument)
+                } else {
+                    type_argument_message(strings, argument)
+                };
                 ty.message(FIELD_TYPE_ARGUMENT, type_argument);
             }
             ty.int32(FIELD_TYPE_CLASS_NAME, class_name);
@@ -256,8 +269,14 @@ fn property_message(strings: &mut StringTable, property: &PropertySignature) -> 
 /// The `Constructor` message of a constructor, numbering its strings.
 fn constructor_message(strings: &mut StringTable, constructor: &ConstructorSignature) -> Message {
     let mut message = Message::new();
-    if constructor.flags != DEFAULT_FLAGS {
-        message.int32(FIELD_CONSTRUCTOR_FLAGS, constructor.flags);
+    // The flag `hasAnnotations` (bit 0) is set when the constructor has annotations.
+    let flags = if constructor.annotations.is_empty() {
+        constructor.flags
+    } else {
+        constructor.flags | 1
+    };
+    if flags != DEFAULT_FLAGS {
+        message.int32(FIELD_CONSTRUCTOR_FLAGS, flags);
     }
     for parameter in &constructor.parameters {
         let value = value_parameter(strings, parameter);
@@ -265,6 +284,11 @@ fn constructor_message(strings: &mut StringTable, constructor: &ConstructorSigna
     }
     let name = constructor.jvm_name.as_deref().unwrap_or("<init>");
     let signature = method_signature(strings, name, &constructor.descriptor);
+    // The annotations are numbered after the signature, as kotlinc requests them.
+    for annotation in &constructor.annotations {
+        let value = annotation_message(strings, annotation);
+        message.message(FIELD_CONSTRUCTOR_ANNOTATION, value);
+    }
     message.message(FIELD_CONSTRUCTOR_SIGNATURE, signature);
     message
 }

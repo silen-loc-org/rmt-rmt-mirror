@@ -524,6 +524,10 @@ fn referenced_nested(
                 owners.extend(signature_classes(signature));
             }
         }
+        // A nested supertype is listed too (`E : Map.Entry` lists `java/util/Map$Entry`), as
+        // kotlinc's class file does (derived from kotlinc output).
+        owners.extend(class.interfaces.iter().cloned());
+        owners.extend(class.super_name.iter().cloned());
     }
     for method in class.methods.iter().filter(|method| match scan {
         Scan::Initializer => method.name == "<clinit>",

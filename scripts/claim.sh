@@ -35,7 +35,7 @@ case ${1:-} in
     # Rows whose status cell starts with neither `done` nor `split` (a split row's sub-rows are the
     # work), minus the claimed ones.
     grep '^| [0-9]' "$root/docs/ROADMAP.md" \
-      | awk -F'|' '{ sub(/\|[ \t]*$/, ""); n = split($0, cell, "|"); status = cell[n]; gsub(/^ +/, "", status); if (status !~ /^(done|split)/) { row = cell[2]; gsub(/ /, "", row); print row "\t" substr(status, 1, 60) } }' \
+      | awk -F'|' '{ gsub(/\\\|/, "/"); sub(/\|[ \t]*$/, ""); n = split($0, cell, "|"); status = cell[n]; gsub(/^ +/, "", status); if (status !~ /^(done|split)/) { row = cell[2]; gsub(/ /, "", row); print row "\t" substr(status, 1, 60) } }' \
       | while IFS=$'\t' read -r row status; do
         if [[ -d $claims/$row ]] && ! stale "$row"; then continue; fi
         printf '%-10s %s\n' "$row" "$status"

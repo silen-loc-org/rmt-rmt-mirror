@@ -36,6 +36,8 @@ struct TypeMetaInner {
     /// `FirJvmSignatureSerializer.mapTypeDefault` emits `methodSignature` when inferred as a
     /// function's return type.
     unexpanded_alias: bool,
+    /// A JDK member's enhanced result (`Optional.of`): kotlinc writes `EnhancedNullability` on it.
+    enhanced: bool,
 }
 
 /// Non-semantic metadata carried by a `Type` for Kotlin metadata emission (`abbreviated_type`
@@ -71,6 +73,23 @@ impl TypeMeta {
             .and_then(|inner| inner.parameter_name.as_deref())
     }
 
+    pub fn is_enhanced(&self) -> bool {
+        self.0.as_ref().is_some_and(|inner| inner.enhanced)
+    }
+
+    pub fn set_enhanced(&mut self, value: bool) {
+        if value {
+            self.0
+                .get_or_insert_with(|| Box::new(TypeMetaInner::default()))
+                .enhanced = true;
+        } else if let Some(inner) = self.0.as_mut() {
+            inner.enhanced = false;
+            if inner.abbreviated.is_none() && inner.parameter_name.is_none() {
+                self.0 = None;
+            }
+        }
+    }
+
     pub fn is_unexpanded_alias(&self) -> bool {
         self.0.as_ref().is_some_and(|inner| inner.unexpanded_alias)
     }
@@ -82,7 +101,7 @@ impl TypeMeta {
                 .unexpanded_alias = true;
         } else if let Some(inner) = self.0.as_mut() {
             inner.unexpanded_alias = false;
-            if inner.abbreviated.is_none() && inner.parameter_name.is_none() {
+            if inner.abbreviated.is_none() && inner.parameter_name.is_none() && !inner.enhanced {
                 self.0 = None;
             }
         }
@@ -95,7 +114,7 @@ impl TypeMeta {
                 .abbreviated = Some(abbrev);
         } else if let Some(inner) = self.0.as_mut() {
             inner.abbreviated = None;
-            if inner.parameter_name.is_none() {
+            if inner.parameter_name.is_none() && !inner.enhanced {
                 self.0 = None;
             }
         }
@@ -108,7 +127,7 @@ impl TypeMeta {
                 .parameter_name = Some(name);
         } else if let Some(inner) = self.0.as_mut() {
             inner.parameter_name = None;
-            if inner.abbreviated.is_none() {
+            if inner.abbreviated.is_none() && !inner.enhanced {
                 self.0 = None;
             }
         }
@@ -286,6 +305,11 @@ impl Type {
             Type::Flexible(lower, _) => lower.is_extension_function(),
             _ => false,
         }
+    }
+
+    /// Whether the type is a JDK member's enhanced result (`Optional.of`).
+    pub fn is_enhanced(&self) -> bool {
+        matches!(self, Type::Class { meta, .. } if meta.is_enhanced())
     }
 
     pub fn is_unexpanded_alias(&self) -> bool {

@@ -83,6 +83,25 @@ fn is_mutable_collection(classes: &[(ClassId, Substitution)]) -> bool {
 
 /// The classes of a type and its supertypes, nearest first, each with its substitution.
 pub fn hierarchy(session: &Session<'_>, ty: &Type) -> Result<Vec<(ClassId, Substitution)>, String> {
+    hierarchy_of(session, ty, true)
+}
+
+/// `hierarchy` as Kotlin declares it: the Java classes that a Kotlin class maps to or lists as a
+/// supertype (`java/util/ListIterator` of `kotlin/collections/ListIterator`) are listed but not
+/// walked, so the mutable Kotlin class that a Java supertype maps to (`MutableIterator`) is not a
+/// supertype of a read-only class (kotlinc: `ListIterator` is not a `MutableIterator`).
+pub fn kotlin_hierarchy(
+    session: &Session<'_>,
+    ty: &Type,
+) -> Result<Vec<(ClassId, Substitution)>, String> {
+    hierarchy_of(session, ty, false)
+}
+
+fn hierarchy_of(
+    session: &Session<'_>,
+    ty: &Type,
+    java_view: bool,
+) -> Result<Vec<(ClassId, Substitution)>, String> {
     let mut out = Vec::new();
     let mut seen = HashSet::new();
     let mut queue = std::collections::VecDeque::new();
@@ -106,13 +125,16 @@ pub fn hierarchy(session: &Session<'_>, ty: &Type) -> Result<Vec<(ClassId, Subst
                     .copied()
                     .zip(args.iter().cloned())
                     .collect();
-                for supertype in &class.supertypes {
-                    queue.push_back(substitute(supertype, &map));
+                let java_class = id.internal_name().starts_with("java/");
+                if java_view || !java_class {
+                    for supertype in &class.supertypes {
+                        queue.push_back(substitute(supertype, &map));
+                    }
                 }
                 out.push((id.clone(), map));
                 // A Kotlin class mapped to a Java class also shows the Java class's members
                 // (JvmMappedScope): `Throwable.getLocalizedMessage()`, `String.codePoints()`.
-                if let Some(java) = crate::types::kotlin_to_java(id) {
+                if let Some(java) = crate::types::kotlin_to_java(id).filter(|_| java_view) {
                     let java_id = crate::session::class_id_of_internal_name(java);
                     queue.push_back(Type::class(java_id, args.clone()));
                 }
@@ -994,6 +1016,22 @@ fn iterator_stubs<'a>(
     Ok(out)
 }
 
+/// The stubs of a `ListIterator` implementation without `MutableListIterator`, after the
+/// `MutableIterator` stub (`remove()`), in kotlinc's order: `set`, `add`.
+// Kotlin: compiler/ir/backend.jvm/src/org/jetbrains/kotlin/backend/jvm/caches/CollectionStubComputer.kt:computeStubsForCollectionClasses
+fn list_iterator_stubs<'a>(
+    session: &Session<'a>,
+    args: &[TypeArg],
+) -> Result<Vec<CollectionStub<'a>>, String> {
+    collection_member_stubs(
+        session,
+        args,
+        "java/util/ListIterator",
+        &["kotlin/collections/MutableListIterator"],
+        &[("set", 1), ("add", 1)],
+    )
+}
+
 /// Whether a parameter of a Java member is `int` (a `kotlin/Int` that is not nullable).
 fn is_int_param(parameter: &crate::symbols::ValueParam) -> bool {
     matches!(&parameter.ty, Type::Class { id, nullable: false, .. } if id.internal_name() == "kotlin/Int")
@@ -1047,52 +1085,127 @@ fn list_stubs<'a>(
     session: &Session<'a>,
     args: &[TypeArg],
 ) -> Result<Vec<CollectionStub<'a>>, String> {
-    let mutable_id = crate::session::class_id_of_internal_name("kotlin/collections/MutableList");
-    let collection_id =
-        crate::session::class_id_of_internal_name("kotlin/collections/MutableCollection");
-    let java_id = crate::session::class_id_of_internal_name("java/util/List");
-    let (Some(mutable_list), Some(mutable_collection), Some(java_list)) = (
-        session.class(&mutable_id)?,
-        session.class(&collection_id)?,
-        session.class(&java_id)?,
-    ) else {
+    collection_member_stubs(
+        session,
+        args,
+        "java/util/List",
+        &[
+            "kotlin/collections/MutableList",
+            "kotlin/collections/MutableCollection",
+        ],
+        &[
+            ("add", 1),
+            ("add", 2),
+            ("remove", 1),
+            ("addAll", 1),
+            ("addAll", 2),
+            ("removeAll", 1),
+            ("retainAll", 1),
+            ("clear", 0),
+            ("set", 2),
+            ("removeAt", 1),
+        ],
+    )
+}
+
+/// The stubs of a `Set` implementation without `MutableSet`, in kotlinc's order (taken from its
+/// output): `add`, `remove(element)`, `addAll`, `removeAll`, `retainAll`, `clear`.
+// Kotlin: compiler/ir/backend.jvm/src/org/jetbrains/kotlin/backend/jvm/caches/CollectionStubComputer.kt:computeStubsForCollectionClasses
+fn set_stubs<'a>(
+    session: &Session<'a>,
+    args: &[TypeArg],
+) -> Result<Vec<CollectionStub<'a>>, String> {
+    collection_member_stubs(
+        session,
+        args,
+        "java/util/Set",
+        &[
+            "kotlin/collections/MutableSet",
+            "kotlin/collections/MutableCollection",
+        ],
+        &[
+            ("add", 1),
+            ("remove", 1),
+            ("addAll", 1),
+            ("removeAll", 1),
+            ("retainAll", 1),
+            ("clear", 0),
+        ],
+    )
+}
+
+/// The stubs of a `Collection` implementation without `MutableCollection`, in kotlinc's order (taken
+/// from its output): `add`, `remove(element)`, `addAll`, `removeAll`, `retainAll`, `clear`, then
+/// `removeIf` (a Java-only member of `MUTABLE_METHOD_SIGNATURES`).
+// Kotlin: compiler/ir/backend.jvm/src/org/jetbrains/kotlin/backend/jvm/caches/CollectionStubComputer.kt:computeStubsForCollectionClasses
+fn collection_stubs_of<'a>(
+    session: &Session<'a>,
+    args: &[TypeArg],
+) -> Result<Vec<CollectionStub<'a>>, String> {
+    collection_member_stubs(
+        session,
+        args,
+        "java/util/Collection",
+        &["kotlin/collections/MutableCollection"],
+        &[
+            ("add", 1),
+            ("remove", 1),
+            ("addAll", 1),
+            ("removeAll", 1),
+            ("retainAll", 1),
+            ("clear", 0),
+        ],
+    )
+}
+
+/// The stubs of a read-only collection class without its mutable counterpart: the mutable Kotlin
+/// functions of `members` (name, arity), searched in `mutable_ids` in order, typed by the Java
+/// interface `java_name`; then the Java-only members of `MUTABLE_METHOD_SIGNATURES`; then
+/// `toArray`, which is not a throwing stub (`CollectionToArray`).
+fn collection_member_stubs<'a>(
+    session: &Session<'a>,
+    args: &[TypeArg],
+    java_name: &str,
+    mutable_ids: &[&str],
+    members: &[(&str, usize)],
+) -> Result<Vec<CollectionStub<'a>>, String> {
+    let java_id = crate::session::class_id_of_internal_name(java_name);
+    let Some(java_class) = session.class(&java_id)? else {
         return Ok(Vec::new());
     };
-    let java: Substitution = java_list
+    let mut mutable_classes = Vec::new();
+    for id in mutable_ids {
+        let id = crate::session::class_id_of_internal_name(id);
+        let Some(class) = session.class(&id)? else {
+            return Ok(Vec::new());
+        };
+        mutable_classes.push(class);
+    }
+    let java: Substitution = java_class
         .type_params
         .iter()
         .copied()
         .zip(args.iter().cloned())
         .collect();
     let mut out: Vec<CollectionStub<'a>> = Vec::new();
-    for (name, arity) in [
-        ("add", 1),
-        ("add", 2),
-        ("remove", 1),
-        ("addAll", 1),
-        ("addAll", 2),
-        ("removeAll", 1),
-        ("retainAll", 1),
-        ("clear", 0),
-        ("set", 2),
-        ("removeAt", 1),
-    ] {
-        let found = mutable_list
-            .functions
-            .iter()
-            .chain(mutable_collection.functions.iter())
-            .find(|f| f.name == name && f.params.len() == arity && !f.flags.is_static);
-        if let Some(function) = found.and_then(|f| java_list_stub(&java_list, f)) {
+    for (name, arity) in members {
+        let found = mutable_classes.iter().find_map(|class| {
+            class
+                .functions
+                .iter()
+                .find(|f| f.name == *name && f.params.len() == *arity && !f.flags.is_static)
+        });
+        if let Some(function) = found.and_then(|f| java_list_stub(&java_class, f)) {
             out.push(CollectionStub {
                 symbol: function,
                 substitution: java.clone(),
             });
         }
     }
-    push_mutable_only_stubs(&java_list, "java/util/List", &java, &mut out);
+    push_mutable_only_stubs(&java_class, java_name, &java, &mut out);
     // `toArray` is not a throwing stub: it returns the collection's array (`CollectionToArray`).
     for arity in [1, 0] {
-        if let Some(function) = java_list
+        if let Some(function) = java_class
             .functions
             .iter()
             .find(|f| f.name == "toArray" && f.params.len() == arity && !f.flags.is_static)
@@ -1152,11 +1265,29 @@ pub fn collection_stubs<'a>(
     let mut mutable = false;
     let mut iterator_args = None;
     let mut mutable_iterator = false;
+    let mut list_iterator_args = None;
+    let mut mutable_list_iterator = false;
     let mut list_args = None;
     let mut mutable_list = false;
+    let mut set_args = None;
+    let mut mutable_set = false;
+    let mut collection_args = None;
+    let mut mutable_collection = false;
+    let mut entry_args = None;
+    let mut mutable_entry = false;
     for supertype in &class.supertypes {
-        for (id, substitution) in hierarchy(session, supertype)? {
+        for (id, substitution) in kotlin_hierarchy(session, supertype)? {
             match id.internal_name().as_str() {
+                "kotlin/collections/ListIterator" => {
+                    if let Some(list_iterator) = session.class(&id)? {
+                        list_iterator_args = list_iterator
+                            .type_params
+                            .iter()
+                            .map(|p| substitution.get(p).cloned())
+                            .collect::<Option<Vec<TypeArg>>>();
+                    }
+                }
+                "kotlin/collections/MutableListIterator" => mutable_list_iterator = true,
                 "kotlin/collections/Iterator" => {
                     if let Some(iterator) = session.class(&id)? {
                         iterator_args = iterator
@@ -1177,6 +1308,16 @@ pub fn collection_stubs<'a>(
                     }
                 }
                 "kotlin/collections/MutableMap" => mutable = true,
+                "kotlin/collections/Map$Entry" => {
+                    if let Some(entry) = session.class(&id)? {
+                        entry_args = entry
+                            .type_params
+                            .iter()
+                            .map(|p| substitution.get(p).cloned())
+                            .collect::<Option<Vec<TypeArg>>>();
+                    }
+                }
+                "kotlin/collections/MutableMap$MutableEntry" => mutable_entry = true,
                 "kotlin/collections/List" => {
                     if let Some(list) = session.class(&id)? {
                         list_args = list
@@ -1187,15 +1328,54 @@ pub fn collection_stubs<'a>(
                     }
                 }
                 "kotlin/collections/MutableList" => mutable_list = true,
+                "kotlin/collections/Set" => {
+                    if let Some(set) = session.class(&id)? {
+                        set_args = set
+                            .type_params
+                            .iter()
+                            .map(|p| substitution.get(p).cloned())
+                            .collect::<Option<Vec<TypeArg>>>();
+                    }
+                }
+                "kotlin/collections/MutableSet" => mutable_set = true,
+                "kotlin/collections/Collection" => {
+                    if let Some(collection) = session.class(&id)? {
+                        collection_args = collection
+                            .type_params
+                            .iter()
+                            .map(|p| substitution.get(p).cloned())
+                            .collect::<Option<Vec<TypeArg>>>();
+                    }
+                }
+                "kotlin/collections/MutableCollection" => mutable_collection = true,
                 _ => {}
             }
         }
     }
     if let (Some(args), false) = (iterator_args, mutable_iterator) {
-        return iterator_stubs(session, &args);
+        let mut out = iterator_stubs(session, &args)?;
+        if let (Some(args), false) = (list_iterator_args, mutable_list_iterator) {
+            out.extend(list_iterator_stubs(session, &args)?);
+        }
+        return Ok(out);
     }
     if let (Some(args), false) = (list_args, mutable_list) {
         return list_stubs(session, &args);
+    }
+    if let (Some(args), false) = (set_args, mutable_set) {
+        return set_stubs(session, &args);
+    }
+    if let (Some(args), false) = (collection_args, mutable_collection) {
+        return collection_stubs_of(session, &args);
+    }
+    if let (Some(args), false) = (entry_args, mutable_entry) {
+        return collection_member_stubs(
+            session,
+            &args,
+            "java/util/Map$Entry",
+            &["kotlin/collections/MutableMap$MutableEntry"],
+            &[("setValue", 1)],
+        );
     }
     let (Some(args), false) = (map_args, mutable) else {
         return Ok(Vec::new());

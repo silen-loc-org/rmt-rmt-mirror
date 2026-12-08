@@ -4396,9 +4396,21 @@ fn expand_call<'a>(
                                 && !dead_after_lambda))
                             && !(library.inline_only && has_jumps)
                         {
-                            // A lambda whose `return` marked its line has its `nop` already.
-                            if !(library.inline_only && std::mem::take(&mut code.lambda_value_nop))
-                            {
+                            // A lambda whose `return` marked its line has its `nop` already, unless
+                            // that `nop` ends an inlined call that is the body's value, outside a branch
+                            // (`?.let { x.inlineCall() }` has none): kotlinc keeps the lambda's own
+                            // `nop` after it, on a line of its own.
+                            // Derived from kotlinc output: `letrc15g6gm`, `inl15r25`.
+                            let marked =
+                                library.inline_only && std::mem::take(&mut code.lambda_value_nop);
+                            let ends_in_nop = matches!(
+                                code.insns()
+                                    .iter()
+                                    .rev()
+                                    .find(|insn| !matches!(insn, Insn::Label(_))),
+                                Some(Insn::Op(op::NOP | code::OPTIONAL_NOP))
+                            );
+                            if !(marked && !(ends_in_nop && !code.inside_open_branch())) {
                                 // A body with a line of its own at its `return` keeps it on the
                                 // `nop` (`getOrPut`'s `line 461`, derived from kotlinc output).
                                 if library.inline_only || last_virt.is_none() {

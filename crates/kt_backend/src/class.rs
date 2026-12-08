@@ -418,6 +418,7 @@ pub fn class<'a>(
                     0
                 }
             },
+            enhanced: property.ty.is_enhanced(),
             name: property.name.clone(),
             class_name: code::metadata_class(&property.ty)?,
             nullable: code::is_marked_nullable(&property.ty),
@@ -896,7 +897,6 @@ pub fn class<'a>(
     let (stubs, stub_bridges) =
         collection_stub_members(&name, checked.start_line, checked, &class_scope, facades)?;
     methods.extend(stubs);
-    delegated_bridges.extend(stub_bridges);
     delegated_bridges.extend(java_collection_bridges(
         &name,
         superclass.as_deref().unwrap_or("java/lang/Object"),
@@ -958,21 +958,6 @@ pub fn class<'a>(
     override_bridges(checked, &name, &mut methods, false)?;
     methods.extend(delegated_bridges);
     let bridges_end = methods.len();
-    if let Some(initializer) = object_init {
-        methods.push(initializer);
-    }
-    if let Some((companion_name, field)) = companion_field_init.first() {
-        match companion {
-            Some(companion_checked) => {
-                let (statics, accessors, initializer) =
-                    companion_statics(checked, companion_checked, facades)?;
-                fields.extend(statics);
-                methods.extend(accessors);
-                methods.push(initializer);
-            }
-            None => methods.push(companion_initializer(&name, companion_name, field, facades)),
-        }
-    }
 
     let value_parameters = parameters
         .iter()
@@ -1087,6 +1072,27 @@ pub fn class<'a>(
         methods.extend(forwarder_bridges);
     }
     property_override_bridges(checked, &name, &mut methods)?;
+    // The erased bridges of the stubs come after the property getters' bridges (`getKey()Object`
+    // of `Map.Entry`, then `setValue(Object)`), as BridgeLowering visits the declarations in order.
+    // Kotlin: compiler/ir/backend.jvm/lower/src/org/jetbrains/kotlin/backend/jvm/lower/BridgeLowering.kt:lower
+    methods.extend(stub_bridges);
+    // The initializers come after the stub bridges (`<clinit>` of a companion class after the
+    // `Map` stubs of `WwwAuthenticate`), derived from kotlinc output.
+    if let Some(initializer) = object_init {
+        methods.push(initializer);
+    }
+    if let Some((companion_name, field)) = companion_field_init.first() {
+        match companion {
+            Some(companion_checked) => {
+                let (statics, accessors, initializer) =
+                    companion_statics(checked, companion_checked, facades)?;
+                fields.extend(statics);
+                methods.extend(accessors);
+                methods.push(initializer);
+            }
+            None => methods.push(companion_initializer(&name, companion_name, field, facades)),
+        }
+    }
     let secondary_signatures = checked
         .secondary
         .iter()
@@ -1141,6 +1147,16 @@ pub fn class<'a>(
                     Some(Visibility::Protected) => PROTECTED_VISIBILITY,
                     _ => DEFAULT_FLAGS,
                 },
+            },
+            // A primary constructor with `@JvmOverloads` records the annotation in the metadata.
+            annotations: if symbol
+                .constructors
+                .first()
+                .is_some_and(|c| c.flags.jvm_overloads)
+            {
+                vec![kt_metadata::MetaAnnotation::new("kotlin/jvm/JvmOverloads")]
+            } else {
+                Vec::new()
             },
         }),
         &secondary_signatures,
@@ -2568,6 +2584,7 @@ fn interface_class<'a>(
                 } else {
                     0
                 },
+            enhanced: property.ty.is_enhanced(),
             name: property.name.clone(),
             class_name: code::metadata_class(&property.ty)?,
             nullable: code::is_marked_nullable(&property.ty),
@@ -3039,6 +3056,7 @@ fn enum_class<'a>(
             type_parameter: None,
             field_descriptor: None,
             flags: if private_prop { 514 } else { 0 },
+            enhanced: property.ty.is_enhanced(),
             name: property.name.clone(),
             class_name: code::metadata_class(&property.ty)?,
             nullable: code::is_marked_nullable(&property.ty),
@@ -3074,6 +3092,7 @@ fn enum_class<'a>(
             parameters: enum_ctor_params,
             descriptor: enum_constructor_descriptor.clone(),
             flags: PRIVATE_VISIBILITY,
+            annotations: Vec::new(),
         }),
         &[],
         &enum_property_signatures,
@@ -4189,6 +4208,7 @@ fn companion_class<'a>(
                         });
                     }
                     property_signatures.push(PropertySignature {
+                        enhanced: false,
                         declared: line,
                         has_field: true,
                         field_name: None,
@@ -4238,6 +4258,7 @@ fn companion_class<'a>(
                             .map(|signature| format!("(){signature}"));
                     member_methods.push((line, vec![getter_method]));
                     property_signatures.push(PropertySignature {
+                        enhanced: false,
                         declared: line,
                         has_field: true,
                         field_name: Some(format!("{}$delegate", property.name)),
@@ -4332,6 +4353,7 @@ fn companion_class<'a>(
                 }
                 let has_const_init = has_constant_initializer(checked, &property.name);
                 property_signatures.push(PropertySignature {
+                    enhanced: false,
                     declared: property
                         .declaration
                         .map_or(0, |declaration| declaration.line),
@@ -4452,6 +4474,7 @@ fn companion_class<'a>(
             parameters: Vec::new(),
             descriptor: "()V".to_owned(),
             flags: PRIVATE_VISIBILITY,
+            annotations: Vec::new(),
         }),
         &[],
         &property_signatures,
@@ -5748,6 +5771,7 @@ fn anonymous_class<'a>(
             } else {
                 0
             },
+            enhanced: property.ty.is_enhanced(),
             name: property.name.clone(),
             class_name: code::metadata_class(&property.ty)?,
             nullable: code::is_marked_nullable(&property.ty),
@@ -6580,6 +6604,7 @@ fn secondary_signature<'a>(
                 Visibility::Internal => INTERNAL_VISIBILITY,
                 _ => DEFAULT_FLAGS,
             },
+        annotations: Vec::new(),
     })
 }
 
@@ -6841,9 +6866,10 @@ fn special_generic_default(function: &FunctionSymbol<'_>) -> Option<i32> {
         ("kotlin/collections/Map", "containsKey" | "containsValue") => Some(op::ICONST_0),
         ("kotlin/collections/Map", "get") => Some(op::ACONST_NULL),
         // `contains` of `Collection` answers `false`, `indexOf` and `lastIndexOf` of `List` `-1`.
-        ("kotlin/collections/Collection" | "kotlin/collections/List", "contains") => {
-            Some(op::ICONST_0)
-        }
+        (
+            "kotlin/collections/Collection" | "kotlin/collections/List" | "kotlin/collections/Set",
+            "contains",
+        ) => Some(op::ICONST_0),
         ("kotlin/collections/List", "indexOf" | "lastIndexOf") => Some(op::ICONST_M1),
         _ => None,
     }
@@ -6859,7 +6885,10 @@ fn special_property_method(
     };
     let owner = owner.internal_name();
     match (owner.as_str(), property.name.as_str()) {
-        ("kotlin/collections/Collection" | "kotlin/collections/List", "size") => Some("size"),
+        (
+            "kotlin/collections/Collection" | "kotlin/collections/List" | "kotlin/collections/Set",
+            "size",
+        ) => Some("size"),
         ("kotlin/collections/Map", _) => map_property_method(&property.name),
         _ => None,
     }
@@ -8201,6 +8230,7 @@ fn delegation_members(
                     }
                 }
                 out.properties.push(PropertySignature {
+                    enhanced: false,
                     declared: u32::MAX,
                     has_field: false,
                     field_name: None,

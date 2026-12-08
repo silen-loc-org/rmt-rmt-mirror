@@ -7392,6 +7392,15 @@ pub(crate) fn platform_text(value: &Expr<'_>) -> Option<String> {
     if is_java_to_string(value) {
         return Some("toString(...)".to_owned());
     }
+    // `Optional.of` is enhanced to a non-platform `Optional<T>` (predefinedEnhancementInfo.kt), but
+    // kotlinc still checks its result under the call's text.
+    if let Expr::Call { function, .. } = value
+        && matches!(function.origin, Origin::Java)
+        && matches!(&function.owner, Owner::Class(class) if class.internal_name() == "java/util/Optional")
+        && function.name == "of"
+    {
+        return Some("of(...)".to_owned());
+    }
     if !matches!(value.ty(), Type::Flexible(..)) {
         return None;
     }
