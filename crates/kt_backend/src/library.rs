@@ -3401,9 +3401,10 @@ fn expand_call<'a>(
             // the last line after inlining and writes it again at the next expression's mark, past the
             // store of the parameter's temporary, which has no mark of its own (derived from kotlinc
             // output: `replaceFirst("^x".toRegex(), "")` has `line 4` at the `ldc ""`).
+            // The same holds for a source inline body (`xs.fold(listOf()) { }`: the `nop` after the stored
+            // `listOf()` carries the call's line, derived from kotlinc output).
             // Kotlin: compiler/ir/backend.jvm/codegen/src/org/jetbrains/kotlin/backend/jvm/codegen/ExpressionCodegen.kt:markLineNumberAfterInlineIfNeeded
             let moved_line = if index > 0
-                && library.inline_only
                 && !code.in_reference
                 && matches!(value, Expr::Call { function, .. }
                     if function.flags.inline && is_inline_only(facades, function))
@@ -5337,8 +5338,11 @@ fn caller_stack(code: &Code<'_>) -> Option<Vec<Kind>> {
     let mut reachable = true;
     for insn in code.insns() {
         if let Insn::Label(label) = insn {
-            if !reachable {
-                stack = at_label.get(label).cloned().unwrap_or_default();
+            // A label that no jump before it reaches stays dead code (after a `goto`): only a
+            // recorded jump revives the code after it (derived from kotlinc output, `pvd15s5d`: a
+            // dead label after the `goto` of an inlined `mapNotNull` body reset the stack).
+            if !reachable && let Some(recorded) = at_label.get(label).cloned() {
+                stack = recorded;
                 fresh = fresh_at
                     .get(label)
                     .cloned()
@@ -5631,6 +5635,15 @@ fn lambda_call_value_end(lambda: &Lambda<'_>) -> Option<u32> {
         Expr::Call { function, line, .. }
             if !function.flags.inline
                 && function.flags.operator
+                && code::expr_last_line(last) > *line =>
+        {
+            Some(code::expr_last_line(last))
+        }
+        // An infix call (`it.first() to it.map {\n..\n}`) ends where its last operand ends, as an
+        // operator call does (derived from kotlinc output, `pvd15s5d`: the `nop` is on the `}` line).
+        Expr::Call { function, line, .. }
+            if !function.flags.inline
+                && function.flags.infix
                 && code::expr_last_line(last) > *line =>
         {
             Some(code::expr_last_line(last))
