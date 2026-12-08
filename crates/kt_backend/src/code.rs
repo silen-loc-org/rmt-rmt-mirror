@@ -553,6 +553,9 @@ pub struct Code<'a> {
     pub(crate) receiver_name: Option<String>,
     /// In a member of an anonymous object, the extension receivers it reads from fields, by key.
     pub(crate) receiver_fields: HashMap<u32, (String, String)>,
+    /// The captured extension receivers of an anonymous object's member that an inlined lambda reads, by key,
+    /// hoisted into a local of the expansion (`aload_0; getfield $this_wrap; astore_3`) with the slot and descriptor.
+    pub(crate) receiver_hoists: HashMap<u32, (u16, String)>,
     /// The extension receivers of the lambdas being inlined, by the lambda's key, with the slot that
     /// holds each one in the expansion.
     pub(crate) inline_receivers: HashMap<u32, (u16, String)>,
@@ -1056,6 +1059,42 @@ impl<'a> Code<'a> {
         self.insns[null_value] = Insn::Op(op::NOP);
         self.insns.remove(unit);
         true
+    }
+
+    /// Takes the labels at the end of the code off, to be written back with `restore_end_labels`, so that
+    /// an instruction written between them and the end is before them.
+    pub fn take_end_labels(&mut self) -> Vec<Insn> {
+        let mut labels = Vec::new();
+        while let Some(Insn::Label(label)) = self.insns.last() {
+            labels.push(Insn::Label(*label));
+            self.insns.pop();
+        }
+        labels.reverse();
+        labels
+    }
+
+    /// Takes the last line entry off when its label is one of `labels` (a line that starts at the end, which
+    /// the instructions written next come before).
+    pub fn take_line_at_labels(&mut self, labels: &[Insn]) -> Option<(usize, u32)> {
+        let &(label, _) = self.lines.last()?;
+        if labels
+            .iter()
+            .any(|insn| matches!(insn, Insn::Label(l) if *l == label))
+        {
+            self.lines.pop()
+        } else {
+            None
+        }
+    }
+
+    pub fn restore_line_entry(&mut self, entry: Option<(usize, u32)>) {
+        if let Some(entry) = entry {
+            self.lines.push(entry);
+        }
+    }
+
+    pub fn restore_end_labels(&mut self, labels: Vec<Insn>) {
+        self.insns.extend(labels);
     }
 
     pub fn drop_last_unit_push(&mut self) -> bool {
@@ -14242,6 +14281,10 @@ fn to_string_receiver<'b, 'a>(expr: &'b Expr<'a>) -> Option<&'b Expr<'a>> {
 pub fn load_receiver<'a>(code: &mut Code<'a>, key: u32, ty: &Type) -> Result<String, String> {
     let descriptor = descriptor(ty)?;
     if let Some((slot, slot_descriptor)) = code.inline_receivers.get(&key).cloned() {
+        code.load(&slot_descriptor, slot);
+        return Ok(slot_descriptor);
+    }
+    if let Some((slot, slot_descriptor)) = code.receiver_hoists.get(&key).cloned() {
         code.load(&slot_descriptor, slot);
         return Ok(slot_descriptor);
     }

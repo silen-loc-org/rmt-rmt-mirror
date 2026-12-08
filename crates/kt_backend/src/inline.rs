@@ -601,13 +601,36 @@ pub fn invoke_lambda<'a>(
     let scope = code.open_scope();
     if lambda.receiver.is_none() {
         let (parameter_types, _) = crate::lambda::function_types(&lambda.ty)?;
-        for (index, (argument, id)) in args.iter().zip(&lambda.parameters).enumerate() {
+        // Every argument is evaluated onto the operand stack first, and stays there while the later
+        // arguments are lowered: an inline call among them spills the earlier ones (as `lambda::invoke`
+        // does for a function value's arguments). They are stored into the parameters' slots afterwards,
+        // the last argument first (derived from kotlinc output: `match(qr.range, by(o))` keeps `qr.range`
+        // on the stack while `by` runs, then stores `o` before `r`).
+        let operands_before = code.operands.len();
+        let mut evaluated: Vec<(usize, String)> = Vec::new();
+        for (index, argument) in args.iter().enumerate().take(lambda.parameters.len()) {
             let Argument::Value(value) = argument else {
+                code.operands.truncate(operands_before);
                 return Err(
                     "a default or vararg argument of a lambda is not lowered yet".to_owned(),
                 );
             };
-            let mut descriptor = expression(code, facades, value)?;
+            let descriptor = match expression(code, facades, value) {
+                Ok(descriptor) => descriptor,
+                Err(error) => {
+                    code.operands.truncate(operands_before);
+                    return Err(error);
+                }
+            };
+            code.operands.push(descriptor.clone());
+            evaluated.push((index, descriptor));
+        }
+        code.operands.truncate(operands_before);
+        let slots: Vec<u16> = evaluated
+            .iter()
+            .map(|(_, descriptor)| code.temporary(descriptor))
+            .collect();
+        for ((index, mut descriptor), slot) in evaluated.into_iter().zip(slots).rev() {
             // A generic argument is cast to the lambda's parameter type when it is stored, as kotlinc casts it.
             if descriptor == "Ljava/lang/Object;"
                 && let Some(wanted) = parameter_types.get(index)
@@ -621,11 +644,11 @@ pub fn invoke_lambda<'a>(
                 ));
                 descriptor = wanted;
             }
-            let slot = code.temporary(&descriptor);
             code.store(&descriptor, slot);
             let start = code.here();
-            stored_arguments.push((*id, descriptor, slot, start));
+            stored_arguments.push((lambda.parameters[index], descriptor, slot, start));
         }
+        stored_arguments.reverse();
     }
     code.swap_with_caller();
     // The lambda's body is a declaration of its own: no call is around its lambdas.

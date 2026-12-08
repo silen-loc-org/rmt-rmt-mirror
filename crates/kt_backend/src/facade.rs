@@ -2403,8 +2403,27 @@ pub fn lower_function<'a>(
             }
             if code::is_nothing(&expression.ty()) {
             } else if return_descriptor == "V" {
-                code::closing_line_of(&mut code, expression);
-                code.op(op::RETURN);
+                // A void body whose value is an inline call's `Unit` (`= with(s) { call() }`): the `Unit` push
+                // goes, and two `nop`s stay, the first on the closing line of the call, the second on its
+                // own line, then the `return` on the closing line (derived from kotlinc output).
+                // Kotlin: compiler/backend/src/org/jetbrains/kotlin/codegen/optimization/PopBackwardPropagationTransformer.kt:transform
+                if (pushed == "Lkotlin/Unit;" || pushed == "V")
+                    && matches!(expression, Expr::Call { function, .. } if function.flags.inline)
+                    && code.drop_last_unit_push()
+                {
+                    let labels = code.take_end_labels();
+                    let pending = code.take_line_at_labels(&labels);
+                    code::closing_line_of(&mut code, expression);
+                    code.op(op::NOP);
+                    code.restore_end_labels(labels);
+                    code.restore_line_entry(pending);
+                    code.op(op::NOP);
+                    code::closing_line_of(&mut code, expression);
+                    code.op(op::RETURN);
+                } else {
+                    code::closing_line_of(&mut code, expression);
+                    code.op(op::RETURN);
+                }
             } else if pushed == return_descriptor {
                 // After a platform check, the closing line is written only when it is another line
                 // than the check's (`Sha.hmac`'s `run { }` ends on its own line).

@@ -2170,6 +2170,13 @@ fn expand_call<'a>(
     // The instructions of this expansion start here: an `Int` boxed into an erased local of the body is
     // unboxed when the body is written (`unbox_erased_locals`).
     let emit_start = code.insn_count();
+    // The expansion is the not-null branch of a safe access (`dup; ifnull`) in the last few instructions.
+    let after_null_test = code.insns()[..emit_start]
+        .iter()
+        .rev()
+        .filter(|insn| !matches!(insn, Insn::Label(_)))
+        .take(4)
+        .any(|insn| matches!(insn, Insn::Jump(op::IFNULL, _)));
     let mut boxed_slots: Vec<u32> = Vec::new();
     // The locals of the expansion that hold an `int` after the unboxing, which their table entries describe.
     let mut unboxed_slots: HashSet<i32> = HashSet::new();
@@ -3619,6 +3626,35 @@ fn expand_call<'a>(
                 continue;
             };
             for capture in &lambda.captures {
+                // A captured extension receiver of the anonymous object (`this@wrap` read in the body) is
+                // hoisted from its field as a captured local is (derived from kotlinc output).
+                if let kt_front::fir::Capture::Receiver { key, .. } = capture {
+                    if code.inline_receivers.contains_key(key)
+                        || code.receiver_hoists.contains_key(key)
+                        || code.receiver_key == Some(*key)
+                    {
+                        continue;
+                    }
+                    let Some((field, field_descriptor)) = code.receiver_fields.get(key).cloned()
+                    else {
+                        continue;
+                    };
+                    let width = Kind::width(&field_descriptor);
+                    let slot = new_slot_base(next_parameter);
+                    code.reserve(width);
+                    spill_shift.set(spill_shift.get() + width);
+                    code.load(&format!("L{this_class};"), this_slot);
+                    code.insn(Insn::Field(
+                        op::GETFIELD,
+                        this_class.clone(),
+                        field,
+                        field_descriptor.clone(),
+                    ));
+                    code.store(&field_descriptor, slot);
+                    code.receiver_hoists.insert(*key, (slot, field_descriptor));
+                    bound_end = bound_end.max(slot + width as u16);
+                    continue;
+                }
                 let kt_front::fir::Capture::Local { id, .. } = capture else {
                     continue;
                 };
@@ -4147,11 +4183,27 @@ fn expand_call<'a>(
                 .first()
                 .and_then(|id| code.names.get(id))
                 .is_some_and(|name| name == "<destruct>");
+            // A lambda whose body reads a captured value hoists it into a local (`captured_fields`), and
+            // kotlinc then copies the receiver into the lambda's own local after the hoists instead of
+            // reading the receiver's slot (derived from kotlinc output: `with(storage) { target.execute { } }`
+            // in an anonymous object is `aload_2; astore 4` after the hoist of `$target`).
+            let hoists_captured = !code.in_reference
+                && code.this_class.is_some()
+                && lambda.captures.iter().any(|capture| match capture {
+                    kt_front::fir::Capture::Local { id, .. } => {
+                        code.captured_fields.contains_key(id)
+                    }
+                    kt_front::fir::Capture::Receiver { key, .. } => {
+                        code.receiver_fields.contains_key(key)
+                    }
+                    _ => false,
+                });
             let alias = match insns.get(index.wrapping_sub(1)) {
                 Some(Insn::Var(op::ALOAD, slot))
                     if (lambda.receiver.is_some() || lambda.parameters.len() == 1)
                         && !destructured
                         && !in_try
+                        && !hoists_captured
                         // A primitive receiver stored unboxed (`x.let { }` on an `Int`) is the
                         // lambda's parameter as it is.
                         && (!primitive_parameter
@@ -4550,6 +4602,7 @@ fn expand_call<'a>(
                             && library.inline_only
                             && lambda_slots.is_empty())
                         && !(line_after_lambda_written && !stored_expansion)
+                        && !(value_nop && stored_expansion && after_null_test)
                     {
                         // After spilled values, the line follows their reload.
                         // So has a body whose call's line is before its moved receiver
