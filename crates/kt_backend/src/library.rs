@@ -3609,6 +3609,8 @@ fn expand_call<'a>(
         bound_values.push(*id);
         bound_end = bound_end.max(slot + width as u16);
     }
+    // The captured hoists are written here; a line entry at their start moves past them.
+    let hoist_from = code.insns().len();
     if !code.in_reference
         && let (Some(this_class), Some(this_slot)) = (code.this_class.clone(), code.this_slot)
     {
@@ -3644,6 +3646,7 @@ fn expand_call<'a>(
             }
         }
     }
+    let hoist_to = code.insns().len();
     // The inlined body starts with a `nop`, which kotlinc keeps when it is the only instruction
     // between a line number (the call's, written after the arguments) and the start of the
     // parameters' locals (`$this$map$iv`), so that the line keeps an instruction.
@@ -3660,6 +3663,10 @@ fn expand_call<'a>(
     {
         code.op(op::NOP);
     }
+    // kotlinc writes no line entry at a captured field's hoist: a line that starts at the hoist's first
+    // instruction is written at the first instruction after the hoist.
+    // Kotlin: compiler/ir/backend.jvm/codegen/src/org/jetbrains/kotlin/backend/jvm/codegen/IrInlineCodegen.kt:genValueAndPut
+    code.move_lines_past(hoist_from, hoist_to);
     // kotlinc maps the body's lines as it copies them, so the lines after a lambda's `invoke` come after
     // the lines that the lambda's body maps (`fold { x?.let { } }`: `15555,2:472`, `1:474`,
     // `15557:475`). The lines up to the first lambda are mapped now, the others after each lambda.

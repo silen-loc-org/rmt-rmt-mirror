@@ -789,6 +789,33 @@ impl<'a> Code<'a> {
         self.line_again(line);
     }
 
+    /// Moves the line entries at instruction index `from` past the instructions `from..to` written since, so
+    /// a line that starts at a hoist (a field read into a local) starts at the hoist's end instead.
+    pub fn move_lines_past(&mut self, from: usize, to: usize) {
+        if to == from || to > self.insns.len() {
+            return;
+        }
+        let labels: Vec<usize> = self.insns[..from]
+            .iter()
+            .rev()
+            .take_while(|insn| matches!(insn, Insn::Label(_)))
+            .filter_map(|insn| match insn {
+                Insn::Label(label) => Some(*label),
+                _ => None,
+            })
+            .collect();
+        if !self.lines.iter().any(|(label, _)| labels.contains(label)) {
+            return;
+        }
+        let end = self.new_label();
+        self.insns.insert(to, Insn::Label(end));
+        for entry in self.lines.iter_mut() {
+            if labels.contains(&entry.0) {
+                entry.0 = end;
+            }
+        }
+    }
+
     /// Drops the line entry of `line` that is at the end of the code, so the next instruction gets the line
     /// instead (a value that is stored first, as kotlinc does).
     pub fn drop_line_at_end(&mut self, line: u32) {
@@ -9583,6 +9610,15 @@ fn call_member_extension<'a>(
         };
         (opcode, jvm_name(&owner.internal_name()), interface)
     };
+    // A safe access's stacked receiver: the call's line is written at the invoke, after the start
+    // line of the chain that the dispatch wrote (`line_at` drops an entry at the same position
+    // when the start line differs). Derived from kotlinc output (`memberextline15s5e`: `line 6` at
+    // `invokespecial`, after `line 3` at the dispatch).
+    // Kotlin: compiler/ir/backend.jvm/codegen/src/org/jetbrains/kotlin/backend/jvm/codegen/ExpressionCodegen.kt:visitFunctionAccess
+    if matches!(extension, Expr::GetLocal { id, .. } if *id == STACKED) && call_line != 0 {
+        let mapped = code.map_line(call_line);
+        code.line_mark(mapped);
+    }
     code.insn(Insn::Method(
         opcode,
         owner_name,
