@@ -449,6 +449,9 @@ pub struct Code<'a> {
     pub(crate) initializer_value: bool,
     /// Whether the next call is the value of a statement (set by the statement, taken by the call).
     pub(crate) statement_call: bool,
+    /// Whether the call being lowered is a branch's value of an `if` statement that is a wide inline result
+    /// (`use { it.available().toLong() }`): kotlinc boxes it and stores the box, with nothing loaded.
+    pub(crate) boxed_branch: bool,
     /// Whether the expression lowered next is an elvis that is a statement (its value is discarded).
     pub(crate) elvis_statement: bool,
     /// Whether the safe access lowered next is the left side of an elvis statement.
@@ -751,6 +754,42 @@ impl<'a> Code<'a> {
 
     /// A line entry written even when it repeats the line before it: the implicit return of a lambda
     /// has one of its own.
+    /// Boxes the wide result of an inlined lambda on the stack (`Long.valueOf`). The box goes before the
+    /// line the lambda's end wrote (its label is among the labels at the end), so that line follows the
+    /// box, at the store (kotlinc's `astore`); the scopes that end there end before the box.
+    pub(crate) fn box_wide_result(&mut self, primitive: &str) {
+        // The lambda's return may be boxed already (a nullable expected type, `boxes` in `expand`).
+        let already_boxed = self
+            .insns
+            .iter()
+            .rev()
+            .find(|insn| !matches!(insn, Insn::Label(_)));
+        if matches!(already_boxed, Some(Insn::Method(op::INVOKESTATIC, owner, name, _, _)) if owner == "java/lang/Long" && name == "valueOf")
+        {
+            return;
+        }
+        let boxed = crate::lambda::boxed(primitive);
+        let insn = Insn::Method(
+            op::INVOKESTATIC,
+            boxed[1..boxed.len() - 1].to_owned(),
+            "valueOf".to_owned(),
+            format!("({primitive}){boxed}"),
+            false,
+        );
+        let line = self.lines.last().map(|&(label, _)| label);
+        let at = self
+            .insns
+            .iter()
+            .rposition(|insn| matches!(insn, Insn::Label(found) if Some(*found) == line))
+            .filter(|&at| {
+                self.insns[at..]
+                    .iter()
+                    .all(|insn| matches!(insn, Insn::Label(_)))
+            })
+            .unwrap_or(self.insns.len());
+        self.insns.insert(at, insn);
+    }
+
     pub fn line_forced(&mut self, line: u32) {
         let label = self.here();
         self.lines.push((label, line));
@@ -4635,7 +4674,9 @@ fn expression_inner<'a>(
             }
             // A generic call on the LHS (`labels[key] ?: "UNMAPPED"`) erased to `Object` is cast
             // to its class before `dup; ifnonnull`, so the merge stack frame carries that class.
-            if matches!(left.as_ref(), Expr::Call { .. })
+            // A generic property on the LHS (`p.second ?: ""` on `Pair<String, String?>`, `getSecond` erased
+            // to `Object`) is cast the same way (derived from kotlinc output, `forelvis15s7k`).
+            if matches!(left.as_ref(), Expr::Call { .. } | Expr::GetProperty { safe: false, .. })
                 && descriptor == OBJECT_DESCRIPTOR
                 && let Some(id) = erased_class(&left.ty())
             {
@@ -5352,6 +5393,18 @@ fn expression_inner<'a>(
                         if kept && let Some(line) = return_line {
                             code.raw_line(line);
                         }
+                    }
+                    // A platform local returned for a non-null type is checked with `checkNotNull`
+                    // before its load, as a platform local given to a non-null parameter is
+                    // (`val base = if (..) Duration.ZERO else ..; return base`, derived from kotlinc output).
+                    if code.returns_non_null
+                        && !code.is_lambda
+                        && code.frames.is_empty()
+                        && matches!(value.as_ref(), Expr::GetLocal { .. })
+                        && matches!(value.ty(), Type::Flexible(..))
+                        && descriptor.starts_with('L')
+                    {
+                        check_platform_slot(code);
                     }
                     // An erased generic call's value (`lens(v, t)` of `<R : OUT>`) is cast to the
                     // function's result, as the call's value is coerced (derived from kotlinc output).
@@ -7330,7 +7383,16 @@ pub fn push_argument<'a>(
         && pushed.starts_with('L')
         && !matches!(&parameter.ty, Type::Class { id, .. } if value_class_underlying(id).is_some())
     {
-        pushed = crate::lambda::unbox_result(code, &wanted)?;
+        // A value that is its wrapper already (`Long?` smart cast to `Long`) is unboxed by the
+        // wrapper's own accessor, with no cast (`Long.longValue`), as kotlinc does.
+        if crate::lambda::boxed(&wanted) == pushed {
+            let length = code.insns.len();
+            unbox_wrapper(code, &wanted);
+            code.insns.remove(length);
+            pushed = wanted;
+        } else {
+            pushed = crate::lambda::unbox_result(code, &wanted)?;
+        }
     }
     // A value class passed as its underlying value (a boxed one is unboxed first).
     if let Some(parameter) = function.params.get(index)
@@ -7567,6 +7629,11 @@ pub(crate) fn check_platform_local(code: &mut Code<'_>, value: &Expr<'_>, receiv
     if is_nullable(receiver_type) || !matches!(value.ty(), Type::Flexible(..)) {
         return;
     }
+    check_platform_slot(code);
+}
+
+/// Checks the local just loaded (`aload`) with `Intrinsics.checkNotNull`, once per slot.
+fn check_platform_slot(code: &mut Code<'_>) {
     let Some(&Insn::Var(op::ALOAD, slot)) = code.insns.last() else {
         return;
     };
@@ -8594,7 +8661,13 @@ fn simplify_known_safe_call_patterns(
                         break;
                     }
                     let Some(first) = next_real(part) else { break };
-                    if is_aload(first, v) {
+                    // derived from kotlinc output: a reload that is returned (`if (v != null) return v`) keeps its load.
+                    if is_aload(first, v)
+                        && !matches!(
+                            next_real(first).and_then(|n| insns.get(n)),
+                            Some(Insn::Op(op::ARETURN))
+                        )
+                    {
                         parts.push((part, None, first));
                     } else if matches!(insns[first], Insn::Var(op::ALOAD, _))
                         || one_slot_static(first)
@@ -12290,13 +12363,29 @@ fn branch<'a>(code: &mut Code<'a>, facades: &Module<'a>, expr: &Expr<'a>) -> Res
     match expr {
         Expr::Block { statements, .. } => {
             let scope = code.open_scope();
-            block_statements(code, facades, statements)?;
+            // The last statement of a branch is its value: a wide inline result is boxed there.
+            match statements.split_last() {
+                Some((last @ Statement::Expr(value), rest)) if is_wide_inline_call(value) => {
+                    block_statements(code, facades, rest)?;
+                    code.boxed_branch = true;
+                    let lowered = statement(code, facades, last);
+                    code.boxed_branch = false;
+                    lowered?;
+                }
+                _ => block_statements(code, facades, statements)?,
+            }
             let end = code.here();
             code.close_scope(scope, end);
             Ok(())
         }
         other => {
-            let pushed = expression(code, facades, other)?;
+            let boxed = is_wide_inline_call(other);
+            code.statement_call = boxed;
+            code.boxed_branch = boxed;
+            let pushed = expression(code, facades, other);
+            code.statement_call = false;
+            code.boxed_branch = false;
+            let pushed = pushed?;
             discard(code, &pushed);
             if matches!(other, Expr::Call { .. }) && is_nothing(&other.ty()) {
                 nothing_value_exception(code);
@@ -12304,6 +12393,14 @@ fn branch<'a>(code: &mut Code<'a>, facades: &Module<'a>, expr: &Expr<'a>) -> Res
             Ok(())
         }
     }
+}
+
+/// An inline call whose `Long` or `Double` value is a branch's value: kotlinc boxes it, as the
+/// branch's type is a reference (`ifuse15s7i`: `use { it.available().toLong() }` in an `else`).
+// Kotlin: compiler/ir/backend.jvm/codegen/src/org/jetbrains/kotlin/backend/jvm/codegen/ExpressionCodegen.kt:visitWhen
+fn is_wide_inline_call(expr: &Expr<'_>) -> bool {
+    matches!(expr, Expr::Call { function, .. } if function.flags.inline)
+        && matches!(descriptor(&expr.ty()).as_deref(), Ok("J" | "D"))
 }
 
 /// Drops a value that nothing uses: `pop`, or `pop2` for a long or double.
@@ -13110,9 +13207,13 @@ fn statement_after<'a>(
             let saved = code.save_slots();
             // The value of a call that is a statement is discarded, which its expansion does not load.
             code.statement_call = matches!(expr, Expr::Call { .. });
+            // A safe inline call is nullable, so a wide value of its lambda is boxed (`body?.use { it.copyTo(o) }`).
+            code.boxed_branch |=
+                matches!(expr, Expr::Call { safe: true, function, .. } if function.flags.inline);
             code.elvis_statement = matches!(expr, Expr::Elvis { .. });
             let pushed = expression(code, facades, expr);
             code.statement_call = false;
+            code.boxed_branch = false;
             code.elvis_statement = false;
             let pushed = pushed?;
             if matches!(expr, Expr::Call { function, .. } if !function.flags.inline) {

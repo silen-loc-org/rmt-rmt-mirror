@@ -2165,6 +2165,7 @@ fn expand_call<'a>(
     let erased_argument = std::mem::take(&mut code.erased_inline_argument);
     let erased_result = std::mem::take(&mut code.erased_result);
     let call_discarded = std::mem::take(&mut code.call_discarded);
+    let boxed_branch = std::mem::take(&mut code.boxed_branch);
     // An expansion of a library function is nested in the expansion of the caller's inline function too.
     code.expansions += 1;
     // The instructions of this expansion start here: an `Int` boxed into an erased local of the body is
@@ -3995,6 +3996,7 @@ fn expand_call<'a>(
         .map(str::to_owned);
     let erased_line = generic_result && erased_result;
     let mut value_dropped = false;
+    let mut boxed_result_slot: Option<u32> = None;
     let mut line_after_reload = false;
     let mut pending_nop = false;
     // Whether the `nop` that a lambda's call value ends the expansion with was written, which an
@@ -4732,9 +4734,13 @@ fn expand_call<'a>(
                 if discarded_result {
                     value_dropped = true;
                 }
+                // The boxed result of a branch's inline call is stored and not loaded (`boxed_result_slot`).
+                let boxed_result_loaded =
+                    *opcode == op::ALOAD && boxed_result_slot == Some(*slot as u32);
                 if ((op::ILOAD..=op::ALOAD).contains(opcode) && skip_loads.remove(&(*slot as u32)))
                     || unit_result_dropped
                     || discarded_result
+                    || boxed_result_loaded
                 {
                 } else if *opcode == op::ALOAD
                     && *slot as u32 == slot_of[0]
@@ -4798,6 +4804,14 @@ fn expand_call<'a>(
                     // A lambda's primitive result is stored as its primitive, and loaded so.
                     let mut opcode = *opcode;
                     if opcode == op::ASTORE
+                        && boxed_branch
+                        && let Some(prim) =
+                            primitive_result.take_if(|prim| matches!(prim.as_str(), "J" | "D"))
+                    {
+                        code.box_wide_result(&prim);
+                        boxed_result_slot = Some(*slot as u32);
+                        value_dropped = true;
+                    } else if opcode == op::ASTORE
                         && let Some(prim) = primitive_result.take()
                     {
                         opcode = primitive_var_opcode(&prim, false).unwrap_or(opcode);
