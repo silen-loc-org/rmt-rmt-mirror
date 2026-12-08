@@ -119,6 +119,8 @@ pub enum TypeArgRef {
     },
     /// A star projection (`Class<*>`): a projection with no type.
     Star,
+    /// A type that carries `EnhancedNullability` (an inferred argument taken from a Java `toString()`).
+    Enhanced { argument: Box<TypeArgRef> },
     /// A platform type (`Event!`): the lower bound's type, with the upper bound and the
     /// `kotlin.jvm.PlatformType` capabilities.
     Flexible {
@@ -223,6 +225,13 @@ pub(crate) fn argument_type_message(
     match plain {
         // The lower bound's type, then the upper bound's, then the capabilities' string, as kotlinc
         // numbers them (`FirElementSerializer.typeProto` of a flexible type).
+        TypeArgRef::Enhanced { argument } => {
+            argument_type = argument_type_message(strings, argument, underlying);
+            argument_type.message(
+                FIELD_TYPE_ANNOTATION,
+                enhanced_nullability_annotation(strings),
+            );
+        }
         TypeArgRef::Flexible { lower, upper } => {
             argument_type = argument_type_message(strings, lower, underlying);
             let upper = argument_type_message(strings, upper, underlying);

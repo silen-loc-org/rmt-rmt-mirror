@@ -13,6 +13,7 @@ mod lambda;
 mod library;
 mod mangle;
 mod module;
+mod redundant_cast;
 mod reference;
 mod value;
 

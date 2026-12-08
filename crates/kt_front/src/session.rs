@@ -1405,6 +1405,31 @@ impl<'a> Session<'a> {
                     noinline: false,
                 })
                 .collect();
+            // A Java `toString()` is a platform `String` whose lower bound is enhanced, and an inferred
+            // type argument taken from it keeps `EnhancedNullability` (the expression keeps its platform
+            // type, so kotlinc checks it). Derived from kotlinc 2.4.21 output, not from the
+            // upstream source (probe: `BiDi({ BigDecimal.ONE }, BigDecimal::toString)` is
+            // `BiDi<String@EnhancedNullability, BigDecimal>`; `Int::toString` and `Any::toString` are not).
+            // `Object.toString` is `kotlin.Any.toString`, not enhanced (`Uri::toString`, `Int::toString`).
+            let return_type = if method.name == "toString"
+                && method.descriptor == "()Ljava/lang/String;"
+                && method.access & ACC_STATIC == 0
+                && class.name != "java/lang/Object"
+            {
+                let mut lower = Type::simple(kotlin("String")).with_nullable(false);
+                if let Type::Class { meta, .. } = &mut lower {
+                    meta.set_enhanced(true);
+                }
+                Type::Flexible(
+                    Box::new(lower),
+                    Box::new(Type::simple(kotlin("String")).with_nullable(true)),
+                )
+            } else {
+                predefined::enhance_result(
+                    self.java_type(&parsed.result, &method_scope),
+                    entry.and_then(|entry| entry.ret),
+                )
+            };
             let symbol = FunctionSymbol {
                 contract: Default::default(),
                 name: method.name.clone(),
@@ -1412,10 +1437,7 @@ impl<'a> Session<'a> {
                 type_params: method_params,
                 receiver: None,
                 params,
-                return_type: predefined::enhance_result(
-                    self.java_type(&parsed.result, &method_scope),
-                    entry.and_then(|entry| entry.ret),
-                ),
+                return_type,
                 visibility: visibility(method.access),
                 modality: if method.access & ACC_ABSTRACT != 0 {
                     Modality::Abstract

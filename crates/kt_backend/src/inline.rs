@@ -634,21 +634,41 @@ pub fn invoke_lambda<'a>(
     // spill slots are numbered after the method's markers (`Code::finish`).
     let top_level = code.marker_scope.is_empty();
     let below = code.operands.clone();
-    let mut spills: Vec<(u16, String)> = Vec::new();
-    let mut offset = 0u16;
-    for descriptor in below.iter().rev() {
-        let slot = if top_level {
-            offset
-        } else {
-            code.temporary(descriptor)
-        };
-        offset += if matches!(descriptor.as_str(), "J" | "D") {
-            2
+    // The marker's slot comes before the spill slots, which are numbered from the bottom of the stack up
+    // and stored from the top (derived from kotlinc output: `whensubj15s1`: marker 23, `match` 24, `r` 25).
+    let slot = code.marker_temporary();
+    let width = |descriptor: &String| {
+        if matches!(descriptor.as_str(), "J" | "D") {
+            2u16
         } else {
             1
-        };
-        spills.push((slot, descriptor.clone()));
-    }
+        }
+    };
+    // A top-level lambda's spill slots are offsets, numbered from the bottom of the stack up.
+    let slots: Vec<u16> = if top_level {
+        let mut offset = 0u16;
+        below
+            .iter()
+            .map(|descriptor| {
+                let slot = offset;
+                offset += width(descriptor);
+                slot
+            })
+            .collect()
+    } else {
+        below
+            .iter()
+            .map(|descriptor| code.temporary(descriptor))
+            .collect()
+    };
+    let offset: u16 = below.iter().map(width).sum();
+    // Stored from the top of the stack down.
+    let spills: Vec<(u16, String)> = slots
+        .into_iter()
+        .zip(below.iter())
+        .rev()
+        .map(|(slot, descriptor)| (slot, descriptor.clone()))
+        .collect();
     for (slot, descriptor) in &spills {
         if top_level {
             let index = code.insn_count();
@@ -659,7 +679,6 @@ pub fn invoke_lambda<'a>(
         }
     }
     let parameter_start = code.here();
-    let slot = code.marker_temporary();
     code.note_marker(slot);
     code.push_int(0);
     code.store("I", slot);

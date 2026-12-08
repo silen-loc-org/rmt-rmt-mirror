@@ -8357,7 +8357,9 @@ fn insert_non_declared_function(signatures: &mut Vec<FunctionSignature>, sig: Fu
                 nullable,
                 ..
             } => tag("", *nullable, Some(reference), &[]),
-            TypeArgRef::Projected { argument, .. } => arg_type_key(argument),
+            TypeArgRef::Projected { argument, .. } | TypeArgRef::Enhanced { argument } => {
+                arg_type_key(argument)
+            }
             TypeArgRef::Star => TypeKey::Tag(String::new(), false, 0, Vec::new()),
             TypeArgRef::Flexible { lower, upper } => {
                 TypeKey::Flexible(Box::new(arg_type_key(lower)), Box::new(arg_type_key(upper)))

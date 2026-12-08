@@ -416,6 +416,9 @@ pub struct Code<'a> {
     /// The safe access that this expansion is marked the call's line before its receiver's load:
     /// a body that stores the receiver has the line after the store (`?.takeIf { }`).
     pub(crate) stacked_call_line: bool,
+    /// The inline call being lowered is a link of a safe-call chain whose receiver copy (`$this$takeIf`)
+    /// keeps its slot until the chain ends (`library::expand_call`).
+    pub(crate) keep_receiver_copy: bool,
     /// Whether the call being lowered is a condition that is jumped on (`library::expand`).
     pub(crate) in_condition: bool,
     /// Whether that condition is a `while` loop's, which kotlinc does not generate as a `when`
@@ -2133,6 +2136,18 @@ impl<'a> Code<'a> {
         let lines = drop_duplicate_lines(&insns, lines);
         let insns = remove_redundant_nops(insns, &lines, &locals, &handlers);
         let insns = negate_jumps_over_gotos(insns);
+        // kotlinc's redundant-cast elimination runs last, and not in a method with a reified marker.
+        let insns = if self.reified_marker {
+            insns
+        } else {
+            crate::redundant_cast::remove_redundant_checkcasts(
+                insns,
+                &locals,
+                &handlers,
+                &lines,
+                self.parameter_end,
+            )
+        };
         CodeNode {
             label_count: self.label_count,
             insns,
@@ -14039,7 +14054,23 @@ pub fn type_args_refs(
     args.iter()
         .map(|argument| match argument {
             TypeArg::Type(use_site, argument) => {
-                let plain = plain_type_arg_ref(class_scope, scope, argument)?;
+                // A platform type whose lower bound is enhanced (a Java `toString()`) is written as
+                // that enhanced type, not as the platform type (derived from kotlinc output).
+                let enhanced = match argument {
+                    Type::Flexible(lower, _) => lower.is_enhanced(),
+                    other => other.is_enhanced(),
+                };
+                let mut plain = match argument {
+                    Type::Flexible(lower, _) if enhanced => {
+                        plain_type_arg_ref(class_scope, scope, lower)?
+                    }
+                    _ => plain_type_arg_ref(class_scope, scope, argument)?,
+                };
+                if enhanced {
+                    plain = kt_metadata::TypeArgRef::Enhanced {
+                        argument: Box::new(plain),
+                    };
+                }
                 Ok(match use_site {
                     Variance::Invariant => plain,
                     Variance::In => kt_metadata::TypeArgRef::Projected {
@@ -14821,7 +14852,16 @@ fn safe_access_link<'a>(
                 if [dispatch, extension].iter().any(|r| matches!(r.as_deref(), Some(Expr::GetLocal { .. }))))
     };
     let outer_local_link = STACKED_LOCAL_LINK.with(|flag| flag.replace(local_link));
+    // A `takeIf` link of a chain keeps the copy of its receiver in its slot after the call, as kotlinc
+    // does (derived from kotlinc output: `?.takeIf { }?.let { }` has `$this$takeIf` in slot 6 while the
+    // `let`'s `it` takes slot 7, `trimchain15s5d`).
+    code.keep_receiver_copy = chained
+        && matches!(&plain, Expr::Call { function, args, .. }
+            if function.flags.inline
+                && function.name == "takeIf"
+                && args.iter().any(|a| matches!(a, Argument::Value(Expr::Lambda(_)))));
     let result = expression(code, facades, &plain);
+    code.keep_receiver_copy = false;
     STACKED_LOCAL_LINK.with(|flag| flag.set(outer_local_link));
     // The first slot of the access's inlined lambda frame (the `let`'s parameter), if it has one.
     let lambda_frame_start = code.closed[closed_before.min(code.closed.len())..]
@@ -15007,6 +15047,15 @@ fn safe_access_link<'a>(
     // Nor is a local known not to be null (`out?.let { t } ?: ""` with a checked `t: String`).
     let mut never_null =
         code.top_is_new_object() || is_unit(&plain.ty()) || code.top_is_non_null_local();
+    // A wrapper result with a primitive right side (`s?.toDoubleOrNull() ?: 1.0`) is unboxed where it is
+    // not null, and the elvis is primitive: `dup; ifnull null; doubleValue; goto end` (derived from
+    // kotlinc output, `Header.findQValue`).
+    let unboxed = descriptor(&fallback.ty()).ok().filter(|wanted| {
+        !wanted.starts_with('L')
+            && wanted != "V"
+            && !is_nothing(&fallback.ty())
+            && crate::lambda::boxed(wanted) == result
+    });
     // A primitive value of an elvis whose right side is a reference is boxed, and is not null.
     let mut boxed_primitive = false;
     if !result.starts_with('L')
@@ -15023,7 +15072,30 @@ fn safe_access_link<'a>(
         never_null = true;
         boxed_primitive = true;
     }
-    if (result.starts_with('L') || result.starts_with('[')) && !never_null {
+    if let Some(wanted) = unboxed {
+        let method = match wanted.as_str() {
+            "I" => "intValue",
+            "B" => "byteValue",
+            "S" => "shortValue",
+            "Z" => "booleanValue",
+            "C" => "charValue",
+            "J" => "longValue",
+            "D" => "doubleValue",
+            _ => "floatValue",
+        };
+        let wrapper = crate::lambda::boxed(&wanted);
+        code.op(op::DUP);
+        code.insn(Insn::Jump(op::IFNULL, null));
+        code.insn(Insn::Method(
+            op::INVOKEVIRTUAL,
+            wrapper[1..wrapper.len() - 1].to_owned(),
+            method.to_owned(),
+            format!("(){wanted}"),
+            false,
+        ));
+        code.insn(Insn::Jump(op::GOTO, end));
+        result = wanted;
+    } else if (result.starts_with('L') || result.starts_with('[')) && !never_null {
         code.op(op::DUP);
         code.insn(Insn::Jump(op::IFNONNULL, end));
     } else {

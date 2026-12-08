@@ -2566,6 +2566,9 @@ fn expand_call<'a>(
     // chain of other inline calls the next one reuses them (`xs.map { }.map { }`).
     let keep_parameter_slots = std::mem::take(&mut code.inline_only_argument);
     let keep_all_slots = std::mem::take(&mut code.keep_expansion_slots);
+    let keep_receiver_copy = std::mem::take(&mut code.keep_receiver_copy);
+    // The receiver's slot, which the chain's link keeps below it (`keep_receiver_copy`).
+    let mut receiver_copy_end: Option<u16> = None;
     let mut parameters_end = saved_slots;
     // `enumValues<T>()` is kotlinc's intrinsic (`Owner.values()`), which has no expansion boundary.
     let receiver_is_inline_call = match passed.first() {
@@ -3375,12 +3378,33 @@ fn expand_call<'a>(
             if stacked_line {
                 code.pop_line();
             }
+            // An `@InlineOnly` body with a lambda, given a receiver that is an `@InlineOnly` expansion on its own
+            // line: kotlinc marks the receiver's line again at its store, after the expansion reset the line
+            // (`?.takeIf { }` of `value.trim()`, `objext15s5e`). Derived from kotlinc output.
+            if index == 0
+                && library.inline_only
+                && !lambda_slots.is_empty()
+                && !code.in_reference
+                && matches!(value, Expr::Call { function, extension, .. }
+                    if function.flags.inline
+                        && is_inline_only(facades, function)
+                        // A constant receiver is pushed in place (`"..".toRegex().let { }`), no mark.
+                        && !matches!(extension.as_deref(), Some(Expr::Const { .. })))
+                && value.line() != 0
+                && value.line() != call_line
+            {
+                let mapped = code.map_line(value.line());
+                code.line_forced(mapped);
+            }
             code.store(&stored, new_slot(slot_of[index]));
             if stacked_line {
                 code.line(call_line);
             }
             if let Some(line) = moved_line {
                 code.raw_line(line);
+            }
+            if index == 0 && keep_receiver_copy && receiver.is_some() {
+                receiver_copy_end = Some(new_slot(slot_of[index]));
             }
             parameters_end = parameters_end.max(
                 new_slot(slot_of[index])
@@ -4959,7 +4983,9 @@ fn expand_call<'a>(
         code.eliminate_temporary(store, !(receiver_inline_call && last_store_is_receiver));
     }
     if !keep_all_slots {
-        code.free_temporaries(if keep_parameter_slots {
+        code.free_temporaries(if let Some(end) = receiver_copy_end {
+            end
+        } else if keep_parameter_slots {
             parameters_end
         } else {
             saved_slots

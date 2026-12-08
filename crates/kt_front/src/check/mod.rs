@@ -2230,7 +2230,13 @@ impl<'s, 'a> Checker<'s, 'a> {
     ) -> Result<Type, String> {
         // A Java `toString()` result is enhanced not-null whatever the visibility.
         if ends_in_java_to_string(value) {
-            return Ok(approximate_flexible(ty));
+            // The declared type is a plain `String`: the enhancement of the Java `toString()` does not
+            // reach a type argument inferred from this declaration (`Uri::toString`, derived from kotlinc).
+            let mut ty = approximate_flexible(ty);
+            if let Type::Class { meta, .. } = &mut ty {
+                meta.set_enhanced(false);
+            }
+            return Ok(ty);
         }
         if visibility == crate::symbols::Visibility::Private {
             return Ok(ty);
