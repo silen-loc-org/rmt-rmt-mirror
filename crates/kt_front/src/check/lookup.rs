@@ -925,6 +925,75 @@ pub struct CollectionStub<'a> {
     pub substitution: Substitution,
 }
 
+/// The Java member of a Kotlin mutable collection function, with the Kotlin parameter names: the
+/// stub takes the Java member's types (`putAll(Map<? extends K, ? extends V>)` in its `Signature`,
+/// derived from kotlinc output).
+fn java_typed_stub<'a>(
+    java: &ClassSymbol<'a>,
+    function: &Rc<FunctionSymbol<'a>>,
+) -> Option<Rc<FunctionSymbol<'a>>> {
+    let java_function = java.functions.iter().find(|f| {
+        f.name == function.name && f.params.len() == function.params.len() && !f.flags.is_static
+    })?;
+    let mut params = java_function.params.clone();
+    for (param, kotlin) in params.iter_mut().zip(&function.params) {
+        param.name.clone_from(&kotlin.name);
+    }
+    Some(Rc::new(FunctionSymbol {
+        name: java_function.name.clone(),
+        owner: java_function.owner.clone(),
+        type_params: java_function.type_params.clone(),
+        receiver: None,
+        params,
+        return_type: java_function.return_type.clone(),
+        visibility: java_function.visibility,
+        modality: java_function.modality,
+        flags: java_function.flags.clone(),
+        jvm_name: java_function.jvm_name.clone(),
+        jvm_descriptor: java_function.jvm_descriptor.clone(),
+        origin: java_function.origin,
+        declaration: java_function.declaration,
+        contract: Rc::clone(&java_function.contract),
+    }))
+}
+
+/// The stubs of an `Iterator` implementation without `MutableIterator`: `MutableIterator.remove()`,
+/// typed by `java.util.Iterator.remove()`.
+// Kotlin: compiler/ir/backend.jvm/src/org/jetbrains/kotlin/backend/jvm/caches/CollectionStubComputer.kt:computeStubsForCollectionClasses
+fn iterator_stubs<'a>(
+    session: &Session<'a>,
+    args: &[TypeArg],
+) -> Result<Vec<CollectionStub<'a>>, String> {
+    let mutable_id =
+        crate::session::class_id_of_internal_name("kotlin/collections/MutableIterator");
+    let java_id = crate::session::class_id_of_internal_name("java/util/Iterator");
+    let (Some(mutable_iterator), Some(java_iterator)) =
+        (session.class(&mutable_id)?, session.class(&java_id)?)
+    else {
+        return Ok(Vec::new());
+    };
+    let java = java_iterator
+        .type_params
+        .iter()
+        .copied()
+        .zip(args.iter().cloned())
+        .collect::<Substitution>();
+    let mut out = Vec::new();
+    for function in mutable_iterator
+        .functions
+        .iter()
+        .filter(|f| f.name == "remove" && f.params.is_empty() && !f.flags.is_static)
+    {
+        if let Some(symbol) = java_typed_stub(&java_iterator, function) {
+            out.push(CollectionStub {
+                symbol,
+                substitution: java.clone(),
+            });
+        }
+    }
+    Ok(out)
+}
+
 /// The stubs of the mutable members of the read-only collection interfaces that a class implements
 /// without their mutable counterparts, in kotlinc's order: the functions declared in the mutable
 /// Kotlin interface, then the members of the Java interface that only the mutable one shows
@@ -946,9 +1015,21 @@ pub fn collection_stubs<'a>(
     }
     let mut map_args = None;
     let mut mutable = false;
+    let mut iterator_args = None;
+    let mut mutable_iterator = false;
     for supertype in &class.supertypes {
         for (id, substitution) in hierarchy(session, supertype)? {
             match id.internal_name().as_str() {
+                "kotlin/collections/Iterator" => {
+                    if let Some(iterator) = session.class(&id)? {
+                        iterator_args = iterator
+                            .type_params
+                            .iter()
+                            .map(|p| substitution.get(p).cloned())
+                            .collect::<Option<Vec<TypeArg>>>();
+                    }
+                }
+                "kotlin/collections/MutableIterator" => mutable_iterator = true,
                 "kotlin/collections/Map" => {
                     if let Some(map) = session.class(&id)? {
                         map_args = map
@@ -962,6 +1043,9 @@ pub fn collection_stubs<'a>(
                 _ => {}
             }
         }
+    }
+    if let (Some(args), false) = (iterator_args, mutable_iterator) {
+        return iterator_stubs(session, &args);
     }
     let (Some(args), false) = (map_args, mutable) else {
         return Ok(Vec::new());
@@ -981,31 +1065,7 @@ pub fn collection_stubs<'a>(
     // A stub takes the types of the Java member that the Kotlin one maps to, with the Kotlin
     // parameter names: `putAll(from: Map<out K, V>)` is `putAll(Map<? extends K, ? extends V>)`
     // in its `Signature` (derived from kotlinc output).
-    let java_typed = |function: &Rc<FunctionSymbol<'a>>| -> Option<Rc<FunctionSymbol<'a>>> {
-        let java_function = java_map.functions.iter().find(|f| {
-            f.name == function.name && f.params.len() == function.params.len() && !f.flags.is_static
-        })?;
-        let mut params = java_function.params.clone();
-        for (param, kotlin) in params.iter_mut().zip(&function.params) {
-            param.name.clone_from(&kotlin.name);
-        }
-        Some(Rc::new(FunctionSymbol {
-            name: java_function.name.clone(),
-            owner: java_function.owner.clone(),
-            type_params: java_function.type_params.clone(),
-            receiver: None,
-            params,
-            return_type: java_function.return_type.clone(),
-            visibility: java_function.visibility,
-            modality: java_function.modality,
-            flags: java_function.flags.clone(),
-            jvm_name: java_function.jvm_name.clone(),
-            jvm_descriptor: java_function.jvm_descriptor.clone(),
-            origin: java_function.origin,
-            declaration: java_function.declaration,
-            contract: Rc::clone(&java_function.contract),
-        }))
-    };
+    let java_typed = |function: &Rc<FunctionSymbol<'a>>| java_typed_stub(&java_map, function);
     for (name, arity) in [
         ("put", 2),
         ("remove", 1),

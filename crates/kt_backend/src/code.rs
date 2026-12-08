@@ -14493,6 +14493,22 @@ fn safe_access_link<'a>(
             code.insns.insert(cast, Insn::Label(label));
             code.lines.push((label, line));
         }
+        // An elvis receiver's temporary is stored on the elvis's first line, before the access's line
+        // is written again for the test (derived from kotlinc output: `(a()\n?: b())?.c` stores the
+        // join value on line 8 and tests it on line 9).
+        let mut elvis_link = receiver;
+        while let Expr::TypeOp {
+            operator: kt_front::fir::TypeOperator::SmartCast,
+            operand,
+            ..
+        } = elvis_link
+        {
+            elvis_link = operand;
+        }
+        if marks && matches!(elvis_link, Expr::Elvis { .. }) && receiver_line != 0 {
+            let start = code.map_line(receiver_line);
+            code.raw_line(start);
+        }
         code.store(&receiver_descriptor, slot);
         if marks {
             code.line(access_line);
