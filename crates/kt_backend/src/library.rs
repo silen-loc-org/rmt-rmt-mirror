@@ -2246,7 +2246,7 @@ fn expand_call<'a>(
                 || crate::code::is_value_class_type(&types[index]))
             && first_load(&library.code) == Some(slot_of[index])
         {
-            if local_descriptor == descriptors[index] {
+            if local_descriptor == descriptors[index] && loads.get(&slot_of[index]) == Some(&1) {
                 aliases.insert(slot_of[index], local_slot);
             } else if local_descriptor.starts_with('L')
                 && descriptors[index].starts_with('L')
@@ -3992,7 +3992,8 @@ fn expand_call<'a>(
                 code,
                 facades,
                 &lambda,
-                &function.name,
+                // The marker takes the JVM name (`@JvmName("replaceFirstCharWithChar")`), as kotlinc does.
+                function.jvm_name.as_deref().unwrap_or(&function.name),
                 &below,
                 &insns[index + 1..],
                 LambdaHints {
@@ -6210,6 +6211,7 @@ fn unboxing(result: &str, following: &[Insn]) -> Option<()> {
         "J" => ("java/lang/Long", "longValue", "()J"),
         "D" => ("java/lang/Double", "doubleValue", "()D"),
         "F" => ("java/lang/Float", "floatValue", "()F"),
+        "C" => ("java/lang/Character", "charValue", "()C"),
         _ => return None,
     };
     match following {
