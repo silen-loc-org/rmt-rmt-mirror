@@ -831,7 +831,14 @@ impl<'s, 'a> Checker<'s, 'a> {
             && member.symbol.receiver.is_none()
         {
             let declared = self.property_type(&member.symbol)?;
-            let ty = substitute(&declared, &member.substitution);
+            let mut ty = substitute(&declared, &member.substitution);
+            if let Some(java) = lookup::java_override_of_builtin_property(
+                self.session,
+                &value.ty(),
+                &member.symbol,
+            )? {
+                ty = java;
+            }
             let read = Expr::GetProperty {
                 property: PropertyTarget::Property(member.symbol),
                 dispatch: Some(Box::new(value)),
@@ -991,6 +998,39 @@ impl<'s, 'a> Checker<'s, 'a> {
                 }
             }
             other => Ok(Qualifier::Value(self.expr(other, None)?)),
+        }
+    }
+
+    /// The expanded type of a simple name that is a typealias without type parameters.
+    fn alias_qualifier_type(&mut self, expr: &'a ast::Expr) -> Result<Option<Type>, String> {
+        let ast::Expr::Name { name, .. } = expr else {
+            return Ok(None);
+        };
+        if self.lookup_local(name).is_some()
+            || self
+                .scopes
+                .iter()
+                .any(|scope| scope.classes.contains_key(name))
+        {
+            return Ok(None);
+        }
+        let names: Vec<String> = self.context.params.iter().map(|(n, _)| n.clone()).collect();
+        let parts = [ast::TypePart {
+            name: name.to_owned(),
+            arguments: Vec::new(),
+        }];
+        let Some(Classifier::TypeAlias(package, alias)) = self.session.resolver.classifier_in(
+            &parts,
+            self.file,
+            &names,
+            &self.context.classes,
+        )?
+        else {
+            return Ok(None);
+        };
+        match self.session.typealias_sam_type(&package, &alias)? {
+            Some((params, expanded)) if params.is_empty() => Ok(Some(expanded)),
+            _ => Ok(None),
         }
     }
 
@@ -1937,10 +1977,13 @@ impl<'s, 'a> Checker<'s, 'a> {
 
     /// A branch of `if` or `when`: a block (whose last expression is the value) or an expression.
     fn branch(&mut self, body: &'a ast::Expr, expected: Option<&Type>) -> Result<Expr<'a>, String> {
-        match body {
+        self.branch_depth += 1;
+        let checked = match body {
             ast::Expr::Block(block) => self.block(block, expected, false),
             other => self.expr(other, expected),
-        }
+        };
+        self.branch_depth -= 1;
+        checked
     }
 
     fn when_expr(
@@ -1951,6 +1994,11 @@ impl<'s, 'a> Checker<'s, 'a> {
         line: u32,
         end_line: u32,
     ) -> Result<Expr<'a>, String> {
+        // A `when` inside a branch of an `if` or a `when` is typed by its branches alone: FIR
+        // completes it as part of the outer one, which casts the branch's value once (derived from
+        // kotlinc output: `if (c) { val y = ..; when { .. } } else ".."` returned as a
+        // `CharSequence` has one `checkcast` after the inner `when`, `UriKt.toPathSegmentEncoded`).
+        let nested = self.branch_depth > 0;
         self.scopes.push(LocalScope::default());
         let subject_checked = match subject {
             Some(ast::WhenSubject::Expression(value)) => {
@@ -2124,7 +2172,8 @@ impl<'s, 'a> Checker<'s, 'a> {
                     wanted @ Type::Class {
                         nullable: false, ..
                     },
-                ) if !wanted.is_class(&kotlin("Unit"))
+                ) if !nested
+                    && !wanted.is_class(&kotlin("Unit"))
                     && matches!(
                         common,
                         Type::Class {
@@ -3054,7 +3103,9 @@ impl<'s, 'a> Checker<'s, 'a> {
             returned: Vec::new(),
         });
         self.lambda_depth += 1;
+        let saved_branch_depth = std::mem::replace(&mut self.branch_depth, 0);
         let block_result = self.block(&lambda.body, expected_body.as_ref(), false);
+        self.branch_depth = saved_branch_depth;
         self.lambda_depth -= 1;
         let mut body = block_result?;
         if let Expr::Block { statements, .. } = &mut body {
@@ -3130,7 +3181,9 @@ impl<'s, 'a> Checker<'s, 'a> {
             Origin::Source { file: self.file },
         )?);
         self.lambda_depth += 1;
+        let saved_branch_depth = std::mem::replace(&mut self.branch_depth, 0);
         let checked_local = self.check_local_function(&symbol);
+        self.branch_depth = saved_branch_depth;
         self.lambda_depth -= 1;
         let (body, ty, _) = checked_local?;
         let params: Vec<Type> = symbol.params.iter().map(|p| p.ty.clone()).collect();
@@ -3438,6 +3491,13 @@ impl<'s, 'a> Checker<'s, 'a> {
                         ),
                         None => Type::simple(id.clone()),
                     };
+                    // A typealias without parameters of a generic class (`typealias P = Pair<String,
+                    // String?>`) gives its arguments: `P::first` is a `KProperty1<P, String>`.
+                    // Kotlin: compiler/fir/fir2ir (the reference's LHS is the expanded alias type).
+                    let ty = match self.alias_qualifier_type(receiver)? {
+                        Some(expanded) if expanded.class_id() == Some(&id) => expanded,
+                        _ => ty,
+                    };
                     if object {
                         // A reference through an `object` (or a companion) is bound to that object.
                         let object_type = Type::simple(id.clone());
@@ -3540,7 +3600,10 @@ impl<'s, 'a> Checker<'s, 'a> {
                     .into_iter()
                     .next()
             {
-                let property_type = self.property_type(&member.symbol)?;
+                // The property's type as the receiver's arguments give it (`Pair<String, ..>::first`
+                // is a `String`).
+                let property_type =
+                    substitute(&self.property_type(&member.symbol)?, &member.substitution);
                 let ty = Type::class(
                     ClassId::new(
                         "kotlin.reflect",

@@ -55,6 +55,12 @@ fn invoke_implementor<'a>(
         Some(class) if facades.is_interface(class) && !class.starts_with("kotlin/reflect/") => {
             class.to_owned()
         }
+        // A property reference typed `KProperty1` is called through its own `invoke`, which the
+        // interface declares (unlike the synthetic `KFunctionN`). Derived from kotlinc output
+        // (fixture `propref15r19c`: `KProperty1.invoke`, `KMutableProperty1.invoke`).
+        Some(class @ ("kotlin/reflect/KProperty1" | "kotlin/reflect/KMutableProperty1")) => {
+            class.to_owned()
+        }
         _ => format!("kotlin/jvm/functions/Function{}", args.len()),
     };
     // A property read, or a local initialized by a callable reference (typed `KFunction`), is cast to the
@@ -97,7 +103,7 @@ fn invoke_implementor<'a>(
     // type's arguments (derived from kotlinc output: `RoutingHandler.invoke` calls
     // `RoutingMatch.invoke(Request)Object`).
     let own_invoke = receiver_class
-        .filter(|class| !facades.is_interface(class))
+        .filter(|class| !facades.is_interface(class) && facades.declares_invoke(class))
         .and_then(|class| {
             let supertypes = facades.direct_supertypes(class)?;
             supertypes.iter().find_map(|supertype| {
@@ -118,12 +124,29 @@ fn invoke_implementor<'a>(
                 Some((class.to_owned(), format!("({}){}", params?, erased(&ret)?)))
             })
         });
+    // A source class that only inherits the function type's `invoke` (`sealed class BodyMode :
+    // (InputStream) -> Body`, whose subclasses override it) is called through that inherited
+    // method, by its erased signature, on the class itself (derived from kotlinc output:
+    // `URLConnectionHttpClient` calls `BodyMode.invoke(Object)Object`).
+    let inherited_invoke = receiver_class.filter(|class| {
+        own_invoke.is_none()
+            && !facades.is_interface(class)
+            && facades.function_arity(class) == Some(args.len())
+    });
     if let Some((class, descriptor)) = own_invoke {
         code.insn(Insn::Method(
             op::INVOKEVIRTUAL,
             class,
             "invoke".to_owned(),
             descriptor,
+            false,
+        ));
+    } else if let Some(class) = inherited_invoke {
+        code.insn(Insn::Method(
+            op::INVOKEVIRTUAL,
+            class.to_owned(),
+            "invoke".to_owned(),
+            format!("({})Ljava/lang/Object;", OBJECT.repeat(args.len())),
             false,
         ));
     } else {
@@ -579,17 +602,7 @@ pub fn lambda<'a>(
         let mut plain = lambda.clone();
         plain.sam = None;
         plain.sam_via_function = false;
-        // The function value's parameters take the collection's element type, which is not
-        // nullable: the lambda checks them as a Kotlin lambda does (derived from kotlinc output:
-        // `remove$lambda$2` checks `it`).
-        if let Type::Class { args, .. } = &mut plain.ty {
-            let inputs = args.len().saturating_sub(1);
-            for argument in &mut args[..inputs] {
-                if let TypeArg::Type(_, ty @ (Type::Class { .. } | Type::Flexible(..))) = argument {
-                    *ty = ty.clone().with_nullable(false);
-                }
-            }
-        }
+        // The function value's parameter types are the front end's (`check/call.rs`, the SAM conversion of an argument).
         let function = self::lambda(code, facades, &plain)?;
         return sam_wrapper(code, facades, owner, sam, &function, lambda.line);
     }
@@ -836,6 +849,7 @@ pub fn lambda<'a>(
             ..
         }
     );
+    let in_lambda = facades.enter_lambda_method(true);
     let lowered = lower_body(
         &mut body,
         facades,
@@ -843,6 +857,7 @@ pub fn lambda<'a>(
         &return_descriptor,
         lambda.line,
     );
+    facades.enter_lambda_method(in_lambda);
     let method_descriptor = format!(
         "({}{}){return_descriptor}",
         captured_descriptors.concat(),
@@ -1154,10 +1169,20 @@ pub fn invoke<'a>(
                 moved = true;
             }
         }
-        let pushed = expression(code, facades, value)?;
+        let mut pushed = expression(code, facades, value)?;
+        // The boxed result of another function value's call is passed in its box: kotlinc does not
+        // unbox it to box it again (`b(a("12"))` with `a: (String) -> Int`; derived from kotlinc
+        // output).
+        let kept_boxed =
+            code::is_function_invoke(value) && !pushed.starts_with(['L', '[']) && code.drop_unbox();
+        if kept_boxed {
+            pushed = OBJECT.to_owned();
+        }
         // A reference is passed as it is: the function type's invoke takes an `Object`, so a generic result is not
         // cast to the parameter's type, as kotlinc does not.
-        if pushed.starts_with('L') && code::descriptor(parameter)?.starts_with('L') {
+        if kept_boxed {
+            // Passed in its box.
+        } else if pushed.starts_with('L') && code::descriptor(parameter)?.starts_with('L') {
             if code::is_function_invoke(value) {
                 code.drop_checkcast();
             }

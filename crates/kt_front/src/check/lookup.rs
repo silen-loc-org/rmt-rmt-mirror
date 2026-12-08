@@ -323,6 +323,61 @@ pub fn member_properties<'a>(
     Ok(found)
 }
 
+/// The type of a built-in collection property (`Map.keys`) read on a Java class that overrides its
+/// getter (`keySet()`) with a narrower return type: the property is the synthetic one of the Java
+/// override, typed as the Java method returns (`ConcurrentHashMap.keys` is a `KeySetView`).
+// Kotlin: compiler/fir/fir-jvm/src/org/jetbrains/kotlin/fir/java/scopes/JavaClassUseSiteMemberScope.kt:findGetterOverride
+// Kotlin: compiler/fir/fir-jvm/src/org/jetbrains/kotlin/fir/java/scopes/JavaClassUseSiteMemberScope.kt:syntheticPropertyFromOverride
+pub fn java_override_of_builtin_property<'a>(
+    session: &Session<'a>,
+    ty: &Type,
+    property: &PropertySymbol<'a>,
+) -> Result<Option<Type>, String> {
+    let Owner::Class(owner) = &property.owner else {
+        return Ok(None);
+    };
+    if owner.package != "kotlin.collections"
+        || !matches!(owner.relative.as_str(), "Map" | "MutableMap")
+    {
+        return Ok(None);
+    }
+    let getter = match property.name.as_str() {
+        "keys" => "keySet",
+        "values" => "values",
+        "entries" => "entrySet",
+        _ => return Ok(None),
+    };
+    for (id, map) in hierarchy(session, ty)? {
+        let Some(class) = session.class(&id)? else {
+            continue;
+        };
+        if class.origin != Origin::Java || is_mapped_java(&class) {
+            continue;
+        }
+        let Some(function) = class
+            .functions
+            .iter()
+            .find(|f| f.name == getter && f.params.is_empty() && !f.flags.is_static)
+        else {
+            continue;
+        };
+        let returned = substitute(&function.return_type, &map);
+        let class_of = |ty: &Type| match ty {
+            Type::Flexible(lower, _) => match lower.as_ref() {
+                Type::Class { id, .. } => Some(id.clone()),
+                _ => None,
+            },
+            Type::Class { id, .. } => Some(id.clone()),
+            _ => None,
+        };
+        // The return type of the mapped Java method itself (`java.util.Set`) is the property's.
+        return Ok(class_of(&returned)
+            .filter(|id| id.package != "kotlin.collections")
+            .map(|_| returned));
+    }
+    Ok(None)
+}
+
 /// A Java getter that Kotlin sees as the property `name`: `getName()` or `isName()` (for
 /// `Boolean`), with its setter `setName(value)` if there is one.
 pub fn java_accessor<'a>(
@@ -642,46 +697,560 @@ pub fn imported_object_members<'a>(
     Ok(out)
 }
 
-/// The members that a class delegation (`: I by d`) forwards to its delegate: the functions of the
-/// interface and of its superinterfaces, the nearest declaration of each name, except the members of
-/// `Any` (`equals`, `hashCode`, `toString` are not delegated).
+/// A member that a class delegation (`: I by d`) forwards to its delegate.
+#[derive(Clone)]
+pub enum DelegatedMember<'a> {
+    /// A function, with the supertype functions it overrides (a bridge answers to the erasure of
+    /// each one that erases differently, `Message header(String, String)` of `Req header(..)`).
+    /// The substitution is that of the declaring interface as the delegated type sees it
+    /// (`T` of `Box<T>` is `String` in `: Box<String> by inner`).
+    Function {
+        symbol: Rc<FunctionSymbol<'a>>,
+        overridden: Vec<Rc<FunctionSymbol<'a>>>,
+        substitution: Substitution,
+    },
+    /// A property: its getter (and a `var`'s setter) forward to the delegate's.
+    Property {
+        symbol: Rc<PropertySymbol<'a>>,
+        substitution: Substitution,
+    },
+}
+
+impl<'a> DelegatedMember<'a> {
+    pub fn name(&self) -> &str {
+        match self {
+            DelegatedMember::Function { symbol, .. } => &symbol.name,
+            DelegatedMember::Property { symbol, .. } => &symbol.name,
+        }
+    }
+}
+
+/// An instance member of a class as kotlinc's IR lists it, with the substitution of its declaring
+/// class as seen from the class whose list it is in.
+#[derive(Clone)]
+enum IrMember<'a> {
+    Function(Rc<FunctionSymbol<'a>>),
+    Property(Rc<PropertySymbol<'a>>),
+}
+
+impl IrMember<'_> {
+    fn name(&self) -> &str {
+        match self {
+            IrMember::Function(function) => &function.name,
+            IrMember::Property(property) => &property.name,
+        }
+    }
+
+    /// The override-matching key: a function's name and erased parameters, a property's name (and
+    /// erased receiver), kept apart (`headers` the property and `headers(..)` the function).
+    fn key(&self, session: &Session<'_>, map: &Substitution) -> String {
+        match self {
+            IrMember::Function(function) => format!("f:{}", signature_key(session, function, map)),
+            IrMember::Property(property) => match &property.receiver {
+                Some(receiver) => format!(
+                    "p:{}^{}",
+                    property.name,
+                    erased_name_in(session, &substitute(receiver, map), map)
+                ),
+                None => format!("p:{}", property.name),
+            },
+        }
+    }
+}
+
+/// The instance members of a class in the order of kotlinc's IR declarations: the class's own
+/// members in declaration order, then the fake overrides of the members of its supertypes that it
+/// does not override, grouped by name in the order the names first appear in the supertypes'
+/// lists (each group in list order, one per signature).
+// Kotlin: compiler/ir/ir.tree/src/org/jetbrains/kotlin/ir/overrides/IrFakeOverrideBuilder.kt:buildFakeOverridesForClassImpl
+// (`allFromSuper.groupBy { it.override.name }`, `generateOverridesInFunctionGroup`: the fake
+// overrides of a group are appended to `current.declarations`). The order of a library class's
+// own members (functions, then properties) is not derived from kotlinc yet.
+fn ir_members<'a>(
+    session: &Session<'a>,
+    ty: &Type,
+    depth: usize,
+) -> Result<Vec<(IrMember<'a>, Substitution)>, String> {
+    let Type::Class { id, args, .. } = ty else {
+        return Ok(Vec::new());
+    };
+    if depth > 32
+        || matches!(
+            id.internal_name().as_str(),
+            "kotlin/Any" | "java/lang/Object"
+        )
+    {
+        return Ok(Vec::new());
+    }
+    let Some(class) = session.class(id)? else {
+        return Ok(Vec::new());
+    };
+    let map: Substitution = class
+        .type_params
+        .iter()
+        .copied()
+        .zip(args.iter().cloned())
+        .collect();
+    let visible =
+        |visibility: crate::symbols::Visibility| visibility != crate::symbols::Visibility::Private;
+    let mut own: Vec<(u32, IrMember<'a>)> = Vec::new();
+    for function in class
+        .functions
+        .iter()
+        .filter(|f| !f.flags.is_static && visible(f.visibility))
+    {
+        let line = function.declaration.map_or(0, |d| d.line);
+        own.push((line, IrMember::Function(Rc::clone(function))));
+    }
+    for property in class
+        .properties
+        .iter()
+        .filter(|p| !p.is_static && !p.java_field && visible(p.visibility))
+    {
+        let line = property
+            .declaration
+            .map(|d| d.line)
+            .or(property.constructor_parameter.map(|p| p.line))
+            .unwrap_or(0);
+        own.push((line, IrMember::Property(Rc::clone(property))));
+    }
+    if matches!(class.origin, Origin::Source { .. }) {
+        own.sort_by_key(|(line, _)| *line);
+    }
+    let own_keys: HashSet<String> = own
+        .iter()
+        .map(|(_, member)| member.key(session, &map))
+        .collect();
+    let mut from_super: Vec<(IrMember<'a>, Substitution)> = Vec::new();
+    for supertype in &class.supertypes {
+        from_super.extend(ir_members(
+            session,
+            &substitute(supertype, &map),
+            depth + 1,
+        )?);
+    }
+    let mut names: Vec<&str> = Vec::new();
+    for (member, _) in &from_super {
+        if !names.contains(&member.name()) {
+            names.push(member.name());
+        }
+    }
+    let mut overrides: Vec<(IrMember<'a>, Substitution)> = Vec::new();
+    let mut keys: HashSet<String> = HashSet::new();
+    for name in names {
+        for (member, member_map) in from_super.iter().filter(|(m, _)| m.name() == name) {
+            let key = member.key(session, member_map);
+            if own_keys.contains(&key) || !keys.insert(key) {
+                continue;
+            }
+            overrides.push((member.clone(), member_map.clone()));
+        }
+    }
+    let mut out: Vec<(IrMember<'a>, Substitution)> = own
+        .into_iter()
+        .map(|(_, member)| (member, map.clone()))
+        .collect();
+    out.extend(overrides);
+    Ok(out)
+}
+
+/// The members that a class delegation (`: I by d`) forwards to its delegate, in the order kotlinc
+/// writes them: the interface's members as its IR lists them (`ir_members`), grouped by name in
+/// the order the names first appear, except the members of `Any` (`equals`, `hashCode`,
+/// `toString` are not delegated). The class's own declarations are left out by the back end.
+// Kotlin: compiler/fir/entrypoint/src/org/jetbrains/kotlin/fir/backend/Fir2IrFakeOverrideStrategy.kt:convertFakeOverrideToDelegateIfNeeded
+// (a fake override of the delegating class that overrides a member of the delegated interface
+// becomes a delegated member, in fake-override order).
 pub fn delegable_members<'a>(
     session: &Session<'a>,
     ty: &Type,
-) -> Result<Vec<Rc<FunctionSymbol<'a>>>, String> {
-    let mut names: Vec<String> = Vec::new();
-    for (id, _) in hierarchy(session, ty)? {
-        if matches!(
-            id.internal_name().as_str(),
-            "kotlin/Any" | "java/lang/Object"
-        ) {
-            continue;
-        }
-        let Some(class) = session.class(&id)? else {
-            continue;
-        };
-        for function in &class.functions {
-            let any_member = matches!(
-                (function.name.as_str(), function.params.len()),
-                ("equals", 1) | ("hashCode", 0) | ("toString", 0)
-            );
-            if function.flags.is_static
-                || function.visibility == crate::symbols::Visibility::Private
-                || any_member
-                || names.contains(&function.name)
-            {
-                continue;
-            }
-            names.push(function.name.clone());
+) -> Result<Vec<DelegatedMember<'a>>, String> {
+    let members = ir_members(session, &ty.clone().with_nullable(false), 0)?;
+    let mut names: Vec<&str> = Vec::new();
+    for (member, _) in &members {
+        if !names.contains(&member.name()) {
+            names.push(member.name());
         }
     }
-    let mut out: Vec<Rc<FunctionSymbol<'a>>> = Vec::new();
+    let mut out = Vec::new();
     for name in names {
-        for member in member_functions(session, ty, &name)? {
-            if !out.iter().any(|known| Rc::ptr_eq(known, &member.symbol)) {
-                out.push(member.symbol);
+        for (member, substitution) in members.iter().filter(|(m, _)| m.name() == name) {
+            match member {
+                IrMember::Function(function) => {
+                    let any_member = matches!(
+                        (function.name.as_str(), function.params.len()),
+                        ("equals", 1) | ("hashCode", 0) | ("toString", 0)
+                    );
+                    // A Java default method is not delegated, nor a non-abstract member of a built-in
+                    // class (mapped to a Java default method, `@PlatformDependent`: `Map.getOrDefault`;
+                    // the annotation is not read, all such built-in members are taken to have it).
+                    // Kotlin: compiler/fir/fir-jvm/src/org/jetbrains/kotlin/fir/scopes/jvm/FirJvmDelegatedMembersFilter.kt:shouldNotGenerateDelegatedMember
+                    let java_default = matches!(function.origin, Origin::Java | Origin::Builtin)
+                        && function.modality != crate::symbols::Modality::Abstract;
+                    if any_member || java_default {
+                        continue;
+                    }
+                    let overridden = match &function.owner {
+                        Owner::Class(owner) => match session.class(owner)? {
+                            Some(owner) => overridden_functions(session, &owner, function)?,
+                            None => Vec::new(),
+                        },
+                        _ => Vec::new(),
+                    };
+                    out.push(DelegatedMember::Function {
+                        symbol: Rc::clone(function),
+                        overridden,
+                        substitution: substitution.clone(),
+                    });
+                }
+                IrMember::Property(property) => {
+                    out.push(DelegatedMember::Property {
+                        symbol: Rc::clone(property),
+                        substitution: substitution.clone(),
+                    });
+                }
             }
         }
+    }
+    Ok(out)
+}
+
+/// A member of a mutable collection interface that a class implementing only the read-only one
+/// gets as a stub throwing `UnsupportedOperationException`, with the substitution of its declaring
+/// class as the class sees it (`K`, `V` of `MutableMap` and of `java.util.Map` are the arguments of
+/// `Map<String, String>`).
+#[derive(Clone)]
+pub struct CollectionStub<'a> {
+    pub symbol: Rc<FunctionSymbol<'a>>,
+    pub substitution: Substitution,
+}
+
+/// The stubs of the mutable members of the read-only collection interfaces that a class implements
+/// without their mutable counterparts, in kotlinc's order: the functions declared in the mutable
+/// Kotlin interface, then the members of the Java interface that only the mutable one shows
+/// (`replaceAll`, `putIfAbsent`, ..., `JvmBuiltInsSignatures.MUTABLE_METHOD_SIGNATURES`) in the
+/// class file's order. Only `Map` is handled yet.
+// Kotlin: compiler/ir/backend.jvm/src/org/jetbrains/kotlin/backend/jvm/caches/CollectionStubComputer.kt:computeStubsForCollectionClasses
+// (a pair applies when the class is a strict subtype of the read-only class and not a subtype of
+// the mutable one; `candidatesForStubs`: the mutable class's own functions and its abstract fake
+// overrides of no read-only member).
+// The order of `MutableMap`'s own functions (`put`, `remove`, `remove(key, value)`, `putAll`,
+// `clear`, as `Maps.kt` declares them) is not in the built-ins metadata; it is taken from kotlinc
+// output.
+pub fn collection_stubs<'a>(
+    session: &Session<'a>,
+    class: &ClassSymbol<'a>,
+) -> Result<Vec<CollectionStub<'a>>, String> {
+    if class.kind == ClassKind::Interface {
+        return Ok(Vec::new());
+    }
+    let mut map_args = None;
+    let mut mutable = false;
+    for supertype in &class.supertypes {
+        for (id, substitution) in hierarchy(session, supertype)? {
+            match id.internal_name().as_str() {
+                "kotlin/collections/Map" => {
+                    if let Some(map) = session.class(&id)? {
+                        map_args = map
+                            .type_params
+                            .iter()
+                            .map(|p| substitution.get(p).cloned())
+                            .collect::<Option<Vec<TypeArg>>>();
+                    }
+                }
+                "kotlin/collections/MutableMap" => mutable = true,
+                _ => {}
+            }
+        }
+    }
+    let (Some(args), false) = (map_args, mutable) else {
+        return Ok(Vec::new());
+    };
+    let mutable_id = crate::session::class_id_of_internal_name("kotlin/collections/MutableMap");
+    let java_id = crate::session::class_id_of_internal_name("java/util/Map");
+    let (Some(mutable_map), Some(java_map)) =
+        (session.class(&mutable_id)?, session.class(&java_id)?)
+    else {
+        return Ok(Vec::new());
+    };
+    let substitution_of = |params: &[TypeParamId]| -> Substitution {
+        params.iter().copied().zip(args.iter().cloned()).collect()
+    };
+    let mut out: Vec<CollectionStub<'a>> = Vec::new();
+    let java = substitution_of(&java_map.type_params);
+    // A stub takes the types of the Java member that the Kotlin one maps to, with the Kotlin
+    // parameter names: `putAll(from: Map<out K, V>)` is `putAll(Map<? extends K, ? extends V>)`
+    // in its `Signature` (derived from kotlinc output).
+    let java_typed = |function: &Rc<FunctionSymbol<'a>>| -> Option<Rc<FunctionSymbol<'a>>> {
+        let java_function = java_map.functions.iter().find(|f| {
+            f.name == function.name && f.params.len() == function.params.len() && !f.flags.is_static
+        })?;
+        let mut params = java_function.params.clone();
+        for (param, kotlin) in params.iter_mut().zip(&function.params) {
+            param.name.clone_from(&kotlin.name);
+        }
+        Some(Rc::new(FunctionSymbol {
+            name: java_function.name.clone(),
+            owner: java_function.owner.clone(),
+            type_params: java_function.type_params.clone(),
+            receiver: None,
+            params,
+            return_type: java_function.return_type.clone(),
+            visibility: java_function.visibility,
+            modality: java_function.modality,
+            flags: java_function.flags.clone(),
+            jvm_name: java_function.jvm_name.clone(),
+            jvm_descriptor: java_function.jvm_descriptor.clone(),
+            origin: java_function.origin,
+            declaration: java_function.declaration,
+            contract: Rc::clone(&java_function.contract),
+        }))
+    };
+    for (name, arity) in [
+        ("put", 2),
+        ("remove", 1),
+        ("remove", 2),
+        ("putAll", 1),
+        ("clear", 0),
+    ] {
+        if let Some(function) = mutable_map
+            .functions
+            .iter()
+            .find(|f| f.name == name && f.params.len() == arity && !f.flags.is_static)
+            .and_then(java_typed)
+        {
+            out.push(CollectionStub {
+                symbol: function,
+                substitution: java.clone(),
+            });
+        }
+    }
+    for function in &java_map.functions {
+        let descriptor = function.jvm_descriptor.as_deref().unwrap_or_default();
+        let mutable_only =
+            super::mapped::is_visible("java/util/Map", &function.name, descriptor, true)
+                && !super::mapped::is_visible("java/util/Map", &function.name, descriptor, false);
+        let declared = out.iter().any(|stub| {
+            stub.symbol.name == function.name && stub.symbol.params.len() == function.params.len()
+        });
+        if mutable_only && !declared && !function.flags.is_static {
+            out.push(CollectionStub {
+                symbol: Rc::clone(function),
+                substitution: java.clone(),
+            });
+        }
+    }
+    Ok(out)
+}
+
+/// A member of a built-in collection with a special JVM bridge (`Map.get(K)` is
+/// `get(Object)`, `Map.size` is `size()`) that a class inherits from a Java superclass without
+/// overriding it, with the Java method that implements it.
+#[derive(Clone)]
+pub struct JavaSpecialMember<'a> {
+    /// The built-in function (`Map.get`), or `None` for a property.
+    pub function: Option<Rc<FunctionSymbol<'a>>>,
+    /// The built-in property (`Map.size`), or `None` for a function.
+    pub property: Option<Rc<PropertySymbol<'a>>>,
+    /// The arguments of the built-in class as the class sees them (`K`, `V` of `Map`).
+    pub substitution: Substitution,
+    /// The Java method's name (`keySet` for `keys`) and erased descriptor.
+    pub java_name: String,
+    pub java_descriptor: String,
+}
+
+/// The members of `Map` with special bridges that a class extending a Java map class
+/// (`LinkedHashMap`) inherits, in kotlinc's fake-override order: grouped by name in the order the
+/// names first appear in the superclass's members (`ir_members`: the Java classes' methods in class
+/// file order, then the built-in interfaces' members). Only members whose Java implementation is
+/// open and not abstract, and that the class does not declare, are listed.
+// Kotlin: compiler/ir/backend.jvm/lower/src/org/jetbrains/kotlin/backend/jvm/lower/BridgeLowering.kt:createBridges
+// (a non-abstract, non-final fake override with a special bridge gets a bridge calling the
+// superclass's method with `invokespecial`) and compiler/ir/backend.common/src/org/jetbrains/kotlin/backend/common/lower/SpecialBridgeMethods.kt
+// (`specialMethodsWithDefaults`, `specialProperties`). Only `Map` is handled.
+pub fn java_collection_special_members<'a>(
+    session: &Session<'a>,
+    class: &ClassSymbol<'a>,
+) -> Result<Vec<JavaSpecialMember<'a>>, String> {
+    if class.kind == ClassKind::Interface {
+        return Ok(Vec::new());
+    }
+    let Some(superclass) = class.supertypes.iter().find(|supertype| {
+        let Type::Class { id, .. } = supertype else {
+            return false;
+        };
+        matches!(session.class(id), Ok(Some(c)) if c.kind == ClassKind::Class && c.origin == Origin::Java)
+    }) else {
+        return Ok(Vec::new());
+    };
+    let mut map_args = None;
+    let mut mutable = false;
+    for (id, substitution) in hierarchy(session, superclass)? {
+        match id.internal_name().as_str() {
+            "kotlin/collections/Map" => {
+                if let Some(map) = session.class(&id)? {
+                    map_args = map
+                        .type_params
+                        .iter()
+                        .map(|p| substitution.get(p).cloned())
+                        .collect::<Option<Vec<TypeArg>>>();
+                }
+            }
+            "kotlin/collections/MutableMap" => mutable = true,
+            _ => {}
+        }
+    }
+    let Some(args) = map_args else {
+        return Ok(Vec::new());
+    };
+    let map_id = crate::session::class_id_of_internal_name("kotlin/collections/Map");
+    let mutable_id = crate::session::class_id_of_internal_name("kotlin/collections/MutableMap");
+    let (Some(map), Some(mutable_map)) = (session.class(&map_id)?, session.class(&mutable_id)?)
+    else {
+        return Ok(Vec::new());
+    };
+    // (built-in class, name, arity or `None` for a property, Java name, Java descriptor)
+    const OBJECT: &str = "Ljava/lang/Object;";
+    let table: Vec<(&ClassSymbol<'a>, &str, Option<usize>, &str, String)> = vec![
+        (
+            &map,
+            "containsKey",
+            Some(1),
+            "containsKey",
+            format!("({OBJECT})Z"),
+        ),
+        (
+            &map,
+            "containsValue",
+            Some(1),
+            "containsValue",
+            format!("({OBJECT})Z"),
+        ),
+        (&map, "get", Some(1), "get", format!("({OBJECT}){OBJECT}")),
+        (
+            &map,
+            "getOrDefault",
+            Some(2),
+            "getOrDefault",
+            format!("({OBJECT}{OBJECT}){OBJECT}"),
+        ),
+        (
+            &mutable_map,
+            "remove",
+            Some(1),
+            "remove",
+            format!("({OBJECT}){OBJECT}"),
+        ),
+        (
+            &mutable_map,
+            "remove",
+            Some(2),
+            "remove",
+            format!("({OBJECT}{OBJECT})Z"),
+        ),
+        (&map, "size", None, "size", "()I".to_owned()),
+        (&map, "keys", None, "keySet", "()Ljava/util/Set;".to_owned()),
+        (
+            &map,
+            "values",
+            None,
+            "values",
+            "()Ljava/util/Collection;".to_owned(),
+        ),
+        (
+            &map,
+            "entries",
+            None,
+            "entrySet",
+            "()Ljava/util/Set;".to_owned(),
+        ),
+    ];
+    let members = ir_members(session, superclass, 0)?;
+    let position = |name: &str, arity: Option<usize>| {
+        members.iter().position(|(member, _)| match member {
+            IrMember::Function(f) => f.name == name && arity.is_none_or(|a| f.params.len() == a),
+            IrMember::Property(p) => p.name == name,
+        })
+    };
+    let mut order: Vec<(usize, usize, usize)> = Vec::new();
+    for (index, (_, name, arity, _, _)) in table.iter().enumerate() {
+        let (Some(first), Some(own)) = (position(name, None), position(name, *arity)) else {
+            continue;
+        };
+        order.push((first, own, index));
+    }
+    order.sort_unstable();
+    let mut out = Vec::new();
+    for (_, _, index) in order {
+        let (owner, name, arity, java_name, java_descriptor) = &table[index];
+        if !mutable && owner.id == mutable_id {
+            continue;
+        }
+        let declared = match arity {
+            Some(arity) => class
+                .functions
+                .iter()
+                .any(|f| f.name == *name && f.params.len() == *arity),
+            None => class.properties.iter().any(|p| p.name == *name),
+        };
+        if declared {
+            continue;
+        }
+        // The Java implementation: the first class up the superclass chain declaring the method.
+        let mut implementation = None;
+        let mut current = Some(superclass.clone());
+        while let Some(Type::Class { id, .. }) = current.take() {
+            let Some(java) = session.class(&id)? else {
+                break;
+            };
+            if java.origin != Origin::Java {
+                break;
+            }
+            if let Some(found) = java.functions.iter().find(|f| {
+                f.name == *java_name
+                    && !f.flags.is_static
+                    && f.jvm_descriptor.as_deref() == Some(java_descriptor.as_str())
+            }) {
+                implementation = Some(Rc::clone(found));
+                break;
+            }
+            current = java.supertypes.iter().find(|s| {
+                matches!(s, Type::Class { id, .. } if matches!(session.class(id), Ok(Some(c)) if c.kind == ClassKind::Class))
+            }).cloned();
+        }
+        let Some(implementation) = implementation else {
+            continue;
+        };
+        if implementation.modality != crate::symbols::Modality::Open {
+            continue;
+        }
+        let substitution: Substitution = owner
+            .type_params
+            .iter()
+            .copied()
+            .zip(args.iter().cloned())
+            .collect();
+        let (function, property) = match arity {
+            Some(arity) => match owner
+                .functions
+                .iter()
+                .find(|f| f.name == *name && f.params.len() == *arity && !f.flags.is_static)
+            {
+                Some(f) => (Some(Rc::clone(f)), None),
+                None => continue,
+            },
+            None => match owner.properties.iter().find(|p| p.name == *name) {
+                Some(p) => (None, Some(Rc::clone(p))),
+                None => continue,
+            },
+        };
+        out.push(JavaSpecialMember {
+            function,
+            property,
+            substitution,
+            java_name: (*java_name).to_owned(),
+            java_descriptor: java_descriptor.clone(),
+        });
     }
     Ok(out)
 }

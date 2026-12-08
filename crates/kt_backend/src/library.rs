@@ -155,7 +155,29 @@ pub fn load(
     let code = method
         .code
         .ok_or_else(|| format!("{part}.{name} has no code"))?;
-    let smap = Smap::parse(class.source_debug.as_deref().unwrap_or_default())?;
+    let mut smap = Smap::parse(class.source_debug.as_deref().unwrap_or_default())?;
+    // A class without a source map maps the method's own lines to its source file, one range from
+    // line 0 to the method's last line (`toTypedArray` of `ArraysJVM.kt`: `37,2:74`).
+    // Kotlin: compiler/backend/src/org/jetbrains/kotlin/codegen/inline/inlineCodegenUtils.kt:getMethodNode
+    // Kotlin: compiler/backend.common.jvm/src/org/jetbrains/kotlin/codegen/inline/SMAP.kt:identityMapping
+    if class.source_debug.is_none()
+        && let Some(source_file) = class.source_file.as_deref().filter(|name| !name.is_empty())
+        && let Some(last) = code.lines.iter().map(|(_, line)| *line).max()
+    {
+        smap = Smap {
+            files: vec![SmapFile {
+                id: 1,
+                name: source_file.to_owned(),
+                facade: part.to_owned(),
+            }],
+            ranges: vec![SmapRange {
+                input: 0,
+                file: 1,
+                count: last + 1,
+                output: 0,
+            }],
+        };
+    }
     let inline_only = method
         .visible_annotations
         .iter()
@@ -1002,7 +1024,7 @@ fn is_parameter_check(insns: &[Insn], index: usize) -> bool {
 }
 
 /// Whether a library inline function is `@InlineOnly`, which kotlinc expands without markers.
-fn is_inline_only(facades: &Module<'_>, function: &FunctionSymbol<'_>) -> bool {
+pub(crate) fn is_inline_only(facades: &Module<'_>, function: &FunctionSymbol<'_>) -> bool {
     let Some(part) = function.flags.body_class.as_deref() else {
         return false;
     };
@@ -1020,6 +1042,38 @@ fn is_inline_only(facades: &Module<'_>, function: &FunctionSymbol<'_>) -> bool {
     facades
         .library_method(part, &jvm_name, &descriptor)
         .is_ok_and(|method| method.inline_only)
+}
+
+/// Whether an inline function's lambdas are inlined in place: a library body calls them
+/// (`Function.invoke`); one that only hands them to an object it makes (`sortedBy`'s
+/// `$$inlined$compareBy$1`) does not, and kotlinc keeps a `new` before such a call's value. A
+/// source inline function counts as calling them (derived from kotlinc output).
+pub(crate) fn invokes_lambdas_in_place(
+    facades: &Module<'_>,
+    function: &FunctionSymbol<'_>,
+) -> bool {
+    let Some(part) = function.flags.body_class.as_deref() else {
+        return true;
+    };
+    let jvm_name = function
+        .jvm_name
+        .clone()
+        .unwrap_or_else(|| function.name.clone());
+    let descriptor = match &function.jvm_descriptor {
+        Some(stated) => stated.clone(),
+        None => match code::function_descriptor(function) {
+            Ok(descriptor) => descriptor,
+            Err(_) => return true,
+        },
+    };
+    facades
+        .library_method(part, &jvm_name, &descriptor)
+        .map_or(true, |method| {
+            method.code.insns.iter().any(|insn| {
+                matches!(insn, Insn::Method(op::INVOKEINTERFACE, owner, name, _, _)
+                    if owner.starts_with("kotlin/jvm/functions/Function") && name == "invoke")
+            })
+        })
 }
 
 /// The first slot that the body of a method loads, after its parameter checks.
@@ -1599,7 +1653,7 @@ fn default_value(
     Ok(value.to_vec())
 }
 
-fn int_constant(insn: &Insn) -> Option<i32> {
+pub(crate) fn int_constant(insn: &Insn) -> Option<i32> {
     match insn {
         Insn::Op(opcode) if (op::ICONST_0..=op::ICONST_5).contains(opcode) => {
             Some(opcode - op::ICONST_0)
@@ -1815,9 +1869,17 @@ pub fn expand<'a>(
 ) -> Result<String, String> {
     // Whether a library expansion is open around this one: the lambdas inside it reserve their spills.
     code.library_depth += 1;
+    // A later expansion among a constructor's arguments has its `new; dup` under it too.
+    let uninitialized_below = code.uninitialized_below;
+    let references_before = code.reference_markers.len();
     let expanded = expand_call(
         code, facades, function, type_args, receiver, args, call_line,
     );
+    code.uninitialized_below = uninitialized_below;
+    // The lambdas made from this call's callable references are gone: their addresses are free.
+    for key in code.reference_markers.split_off(references_before) {
+        code.lambda_markers.remove(&key);
+    }
     code.library_depth -= 1;
     expanded
 }
@@ -1832,6 +1894,8 @@ fn expand_call<'a>(
     call_line: u32,
 ) -> Result<String, String> {
     let expected = code.call_result.take();
+    let erased_argument = std::mem::take(&mut code.erased_inline_argument);
+    let erased_result = std::mem::take(&mut code.erased_result);
     let call_discarded = std::mem::take(&mut code.call_discarded);
     // An expansion of a library function is nested in the expansion of the caller's inline function too.
     code.expansions += 1;
@@ -1843,10 +1907,17 @@ fn expand_call<'a>(
     // An expansion that is an argument evaluated in place: the call that it is an argument of has
     // marked its line already, before its arguments, so the return of this one has no line.
     let in_place_argument = std::mem::take(&mut code.in_place_argument);
+    let call_line_marked = std::mem::take(&mut code.call_line_marked);
+    // The expansions in this one's lambdas have no constructor under them.
+    let uninitialized_below = std::mem::take(&mut code.uninitialized_below);
+    let stacked_call_line = std::mem::take(&mut code.stacked_call_line);
+    let initializer_value = std::mem::take(&mut code.initializer_value);
     let no_return_line = std::mem::take(&mut code.no_return_line);
     let stored_expansion = std::mem::take(&mut code.stored_expansion);
+    let initializer_expansion = std::mem::take(&mut code.initializer_expansion);
     // Whether the expansion is the value of a condition that is jumped on.
     let in_condition = std::mem::take(&mut code.in_condition);
+    let in_loop_condition = in_condition && std::mem::take(&mut code.in_loop_condition);
     let part = function
         .flags
         .body_class
@@ -1961,6 +2032,14 @@ fn expand_call<'a>(
     let descriptor = match &function.jvm_descriptor {
         Some(stated) if crate::access::split(stated).0.len() == descriptors.len() => {
             descriptors = crate::access::split(stated).0;
+            stated.clone()
+        }
+        // An inline member of a library class: its method's descriptor leaves out the receiver,
+        // which is its `this`.
+        Some(stated)
+            if receiver.is_some()
+                && crate::access::split(stated).0.len() + 1 == descriptors.len() =>
+        {
             stated.clone()
         }
         _ => format!("({}){result}", descriptors.concat()),
@@ -2094,6 +2173,10 @@ fn expand_call<'a>(
             } else if local_descriptor.starts_with('L')
                 && descriptors[index].starts_with('L')
                 && !descriptors[index].starts_with("[")
+                // A cast value read twice (`isNullOrBlank` of a `String?` local, as a
+                // `CharSequence?`) is no plain load: kotlinc stores it in the body's own local
+                // (derived from kotlinc output: `aload_1; checkcast; astore_2`, `UriKt.appendToPath`).
+                && loads.get(&slot_of[index]) == Some(&1)
             {
                 aliases.insert(slot_of[index], local_slot);
                 let class = descriptors[index][1..descriptors[index].len() - 1].to_owned();
@@ -2173,6 +2256,9 @@ fn expand_call<'a>(
             || movable_argument(facades, value) == Some(false)
                 && !matches!(value, Expr::GetLocal { id, .. } if *id == code::STACKED))
         && receiver.is_none()
+        // A platform value checked for a non-null parameter is stored, as below (`in_place`):
+        // `String(Character.toChars(c))` is `toChars; dup; checkNotNullExpressionValue; astore`.
+        && (code::is_nullable(&types[0]) || code::platform_text(value).is_none())
         && !stored.contains(&slot_of[0])
         && loads.get(&slot_of[0]) == Some(&1)
         && let Passed::Value(expr) = &passed[0]
@@ -2191,6 +2277,9 @@ fn expand_call<'a>(
         && loads.get(&slot_of[0]) == Some(&1)
         && let Passed::Value(expr @ (Expr::Const { .. } | Expr::Call { .. })) = &passed[0]
         && !matches!(expr, Expr::Call { function, .. } if function.flags.inline)
+        // A platform receiver checked for a non-null receiver is stored (`body.payload.array()
+        // .inputStream()`: `array; dup; checkNotNullExpressionValue; astore`), as above.
+        && (code::is_nullable(&types[0]) || code::platform_text(expr).is_none())
     {
         Some(expr)
     } else {
@@ -2289,6 +2378,15 @@ fn expand_call<'a>(
         {
             code.line(value.line());
             deferred_call_line = true;
+        } else if library.inline_only
+            && !code.in_reference
+            && value.line() != 0
+            && value.line() < call_line
+            && code.last_line() == Some(code.map_line(value.line()))
+        {
+            // A receiver on the line already marked (a `when` branch's, `1 -> send(s)\n.run { }`)
+            // leaves the call's line to follow it too (derived from kotlinc output).
+            deferred_call_line = true;
         } else if !library.inline_only
             && !code.in_reference
             && matches!(value, Expr::GetLocal { id, .. } if *id != code::STACKED)
@@ -2326,8 +2424,14 @@ fn expand_call<'a>(
         // starts the body (below).
         // A receiver of a function with a body of its own keeps its store (its parameter has a local),
         // so the line follows the store (`filterNotNull()\n.flatMap { }`).
+        // A function value that is not a lambda (`.let(modifier)`) is loaded before the receiver,
+        // which keeps its store: the line follows it (derived from kotlinc output).
+        let function_value = passed.iter().zip(&types).any(|(parameter, ty)| {
+            matches!(parameter, Passed::Value(_)) && lambda::is_function_type(ty)
+        });
         if deferred_call_line
             && !receiver_is_inline_call
+            && !function_value
             && library.inline_only
             && loads.get(&slot_of[0]).copied().unwrap_or(0) <= 1
         {
@@ -2338,7 +2442,9 @@ fn expand_call<'a>(
     // The statement's line is at the start of the expansion; an aliased or inlined-constant receiver
     // takes it at its first load, as kotlinc puts the line on the argument's load/ldc.
     let mut alias_line = (field_receiver_line.is_none()
-        && (slot_of
+        // Only a receiver: a value argument that is an aliased local leaves the call's line at the
+        // body's start (`String(cs)`: `line; new; dup; aload cs`, derived from kotlinc output).
+        && (receiver.is_some() && slot_of
         .first()
         .is_some_and(|slot| aliases.contains_key(slot))
         // A local given as the argument is reused rather than moved: the call's line stays at the
@@ -2407,10 +2513,21 @@ fn expand_call<'a>(
         // The call's line that the alias took from the end is written back: an in-place argument's
         // expansion keeps it (`s ?: error(..)`, the right side's line before the body).
         if alias_line.take().is_some() {
+            // A line entry left at the body's start keeps an instruction of its own: the
+            // expansion's `nop`, which kotlinc's cleanup keeps for the debugger (derived from
+            // kotlinc output: a safe-call chain's lines over `value.trim()`,
+            // `StringBiDiMappings.basicCredentials`).
+            // Kotlin: compiler/backend/src/org/jetbrains/kotlin/codegen/optimization/RedundantNopsCleanupMethodTransformer.kt:recordNopsRequiredForDebugger
+            if code.line_is_at_end() && code.last_line() != Some(code.map_line(call_line)) {
+                code.op(op::NOP);
+            }
             code.line(call_line);
         }
+        // A safe call's inline access is in its not-null branch, which leaves no `nop` (derived
+        // from kotlinc output: `header(..)?.uppercase().orEmpty()`).
         if passed.iter().any(|parameter| {
-            matches!(parameter, Passed::Value(value) if movable_argument(facades, value) == Some(true))
+            matches!(parameter, Passed::Value(value) if movable_argument(facades, value) == Some(true)
+                && !matches!(value, Expr::Call { safe: true, .. } | Expr::GetProperty { safe: true, .. }))
         }) {
             code.line(call_line);
             code.op(op::NOP);
@@ -2449,12 +2566,22 @@ fn expand_call<'a>(
                 .and_then(|(params, _)| params.first().cloned())
                 .and_then(|ty| code::descriptor(&ty).ok())
                 .is_some_and(|d| !d.starts_with(['L', '['])));
-    let block = local_count(&library.code)
+    // Stored unboxed (not in place), a `Long` or `Double` receiver takes two slots where the library's
+    // `Object` takes one (`v.let { it + 1 }` on a `Long`: the marker follows `it` in slots 2 and 3).
+    let wide_let_receiver = primitive_let_receiver
+        && !in_place
+        && matches!(passed.last(), Some(Passed::Lambda(lambda))
+            if lambda::function_types(&lambda.ty)
+                .ok()
+                .and_then(|(params, _)| params.first().cloned())
+                .and_then(|ty| code::descriptor(&ty).ok())
+                .is_some_and(|d| d == "J" || d == "D"));
+    let block = (local_count(&library.code) + u32::from(wide_let_receiver))
         .max(next_parameter)
         .saturating_sub(
             lambda_slots.len() as u32
                 + skipped_slots
-                + u32::from(primitive_let_receiver)
+                + u32::from(primitive_let_receiver && in_place)
                 + remapped.values().sum::<u32>()
                 + vararg_width,
         );
@@ -2472,6 +2599,26 @@ fn expand_call<'a>(
         code.reserve(1);
     }
     let base = code.reserve(block);
+    // The slot of a local that lies over a freed temporary (`hole_local`: `val split =
+    // s.split(",")` in a `let`, whose `vararg` array's slot is reused) is skipped by the frame of an
+    // inline call after it: the call's parameters, spilled values and body locals take the next
+    // slots that are not holes. Derived from kotlinc output (http4k `Cacheability.invoke`: `split`
+    // in slot 5, `$this$map$iv` in the array's slot 4, the spilled `listOf(name)` in slot 6).
+    let frame_holes = code.holes_from(base as u16);
+    let past_holes = |slot: u32| -> u16 {
+        let mut actual = slot as u16;
+        for hole in &frame_holes {
+            if *hole <= actual {
+                actual += 1;
+            }
+        }
+        actual
+    };
+    if block > 0 {
+        let last = past_holes(base + block - 1);
+        let holes_in_block = frame_holes.iter().filter(|hole| **hole < last).count() as u16;
+        code.reserve_more(holes_in_block);
+    }
     // The width of the values spilled under a call inside an inlined lambda, which take the slots
     // right after the arguments: the body's own locals follow them.
     let spill_shift = std::cell::Cell::new(0u32);
@@ -2487,7 +2634,7 @@ fn expand_call<'a>(
         } else {
             0
         };
-        (base + old - lambdas_below - remapped_below + shift) as u16
+        past_holes(base + old - lambdas_below - remapped_below + shift)
     };
     // A local of a (not `@InlineOnly`) body that it meets first after an inlined lambda: kotlinc's
     // `LocalVariablesSorter` numbers the locals as it meets them, keyed by their index in the body,
@@ -2513,6 +2660,28 @@ fn expand_call<'a>(
         .map(|local| local.index as u32 + 1)
         .max()
         .unwrap_or(0);
+    // The marker shift counts the inlined lambdas' captured values twice: `calcMarkerShift` reads
+    // the markers of the body whose locals are already shifted past the captured parameters, and
+    // adds `argsSizeOnStack`, which counts them again. With three captured slots or more, the
+    // lambda's parameters are keyed past the body's locals: `flatMap`'s `list` no longer shares the
+    // parameter's slot but takes the next new slot after the lambda's frame (derived from kotlinc
+    // output: `flatMap { (s, n) -> f(x, y, z) }`).
+    // Kotlin: compiler/backend/src/org/jetbrains/kotlin/codegen/inline/inlineCodegenUtils.kt:calcMarkerShift
+    let captured_width: u16 = passed
+        .iter()
+        .filter_map(|parameter| match parameter {
+            Passed::Lambda(lambda) => Some(lambda),
+            _ => None,
+        })
+        .flat_map(|lambda| lambda.captures.iter())
+        .map(|capture| match capture {
+            kt_front::fir::Capture::Local { ty, .. } => match code::descriptor(ty).as_deref() {
+                Ok("J" | "D") => 2,
+                _ => 1,
+            },
+            _ => 1,
+        })
+        .sum();
     let new_slot = |old: u32| -> u16 {
         aliases
             .get(&old)
@@ -2573,6 +2742,9 @@ fn expand_call<'a>(
     // drops with the body's first load of it (`@InlineOnly`, whose arguments have no table entry).
     let mut last_parameter_store: Option<usize> = None;
     let mut last_store_is_receiver = false;
+    // The descriptor of the value stored in each parameter's local, which a cast of the body to
+    // the same class after its load leaves redundant.
+    let mut stored_parameter_types: HashMap<u32, String> = HashMap::new();
     for (index, parameter) in passed.iter().enumerate() {
         if index == 0 && const_receiver.is_some() {
             continue;
@@ -2606,14 +2778,53 @@ fn expand_call<'a>(
                         && value.line() != 0
                     {
                         code.line(value.line());
+                    } else if !in_place
+                        && !code.in_reference
+                        && index > 0
+                        && code::expr_start_line(value) != 0
+                    {
+                        // Each stored argument is generated by
+                        // `genValueAndPut` with `codegen.gen`, whose visit marks the argument's
+                        // start line (`s.replaceFirst(\nRegex(..),\n"x")`: `line 3` at the `new`,
+                        // `line 4` at the `ldc`).
+                        // Kotlin: compiler/ir/backend.jvm/codegen/src/org/jetbrains/kotlin/backend/jvm/codegen/IrInlineCodegen.kt:genValueAndPut
+                        code.line(code::expr_start_line(value));
                     }
                     code.in_place_argument = in_place;
                     code.direct_inline_value = true;
+                    // An inline call given for an erased parameter leaves its erased value uncast
+                    // (`m[k] = v.ifEmpty { null }`: `set`'s `value`; derived from kotlinc output).
+                    code.erased_inline_argument = index > 0
+                        && matches!(types[index], Type::Param { .. })
+                        && descriptors[index] == OBJECT
+                        && matches!(value, Expr::Call { function, safe: false, .. }
+                            if function.flags.inline && function.flags.body_class.is_some());
                     code.inline_only_argument = library.inline_only
                         && !receiver_like_argument(receiver)
                         && feeds_lambda(&library.code, slot_of[index]);
+                    // An inline call given for a later parameter is lowered before that parameter's
+                    // temporary is taken: its expansion's locals start at that slot, which its value
+                    // then takes (`m[k] = v.ifEmpty { null }`: `$this$ifEmpty` and `value` share it).
+                    // Kotlin: compiler/ir/backend.jvm/codegen/src/org/jetbrains/kotlin/backend/jvm/codegen/IrInlineCodegen.kt:genValueAndPut
+                    let late_frame = (index > 0
+                        && !in_place
+                        && matches!(value, Expr::Call { function, safe: false, .. }
+                            if function.flags.inline && function.flags.body_class.is_some()))
+                    .then(|| {
+                        let saved = code.save_slots();
+                        let own = new_slot(slot_of[index]);
+                        if own < saved {
+                            code.set_next_slot(own);
+                        }
+                        saved
+                    });
                     let pushed = expression(code, facades, value);
+                    if let Some(saved) = late_frame {
+                        let now = code.save_slots();
+                        code.free_temporaries(saved.max(now));
+                    }
                     code.in_place_argument = false;
+                    code.erased_inline_argument = false;
                     let pushed = pushed?;
                     // A platform receiver that the body takes in place is checked where it is pushed; one
                     // that is stored in a local is not (`payload.array().inputStream(..)` of `MemoryBody`).
@@ -2658,8 +2869,12 @@ fn expand_call<'a>(
                         ));
                         pushed
                     }
+                    // An inline call's value is left as its expansion leaves it: the erased value
+                    // given for an erased parameter is not cast (`m[k] = v.ifEmpty { null }`,
+                    // derived from kotlinc output).
                     Expr::Call { function, .. }
                         if pushed == OBJECT
+                            && !(function.flags.inline && erasure == OBJECT)
                             // A body with a local of its own for the parameter stores the erased
                             // value as it is; its uses cast it (`fold(next(request)) { }`), as an
                             // `@InlineOnly` body that loads it twice does (`next(r).apply { }`).
@@ -2714,7 +2929,13 @@ fn expand_call<'a>(
                 }
                 // A primitive value given for an erased type parameter (`fold(0)`) is boxed into the
                 // library's `Object` local, which the body loads as a reference.
-                if !pushed.starts_with('L') && !pushed.starts_with('[') && erasure == OBJECT {
+                // The primitive receiver of an inline `let` is not boxed: it goes straight into the
+                // lambda's parameter (kotlinc's `x.let { it * 2 }` on an `Int` is `iload_0; istore_1`;
+                // derived from kotlinc output).
+                if primitive_let_receiver && index == 0 && !pushed.starts_with(['L', '[']) {
+                    pushed
+                } else if !pushed.starts_with('L') && !pushed.starts_with('[') && erasure == OBJECT
+                {
                     crate::lambda::box_value(code, &pushed);
                     OBJECT.to_owned()
                 } else {
@@ -2795,7 +3016,22 @@ fn expand_call<'a>(
             }
             last_parameter_store = Some(code.insn_count());
             last_store_is_receiver = index == 0;
+            stored_parameter_types.insert(slot_of[index], stored.clone());
+            // A safe access's receiver stored by the body: the call's line follows the store
+            // (`code.stacked_call_line`).
+            let stacked_line = index == 0
+                && stacked_call_line
+                && matches!(value, Expr::GetLocal { id, .. } if *id == code::STACKED)
+                // A receiver loaded once goes on to the lambda's parameter (`let`): no store of its own.
+                && loads.get(&slot_of[index]).copied().unwrap_or(0) > 1
+                && code.last_line() == Some(code.map_line(call_line));
+            if stacked_line {
+                code.pop_line();
+            }
             code.store(&stored, new_slot(slot_of[index]));
+            if stacked_line {
+                code.line(call_line);
+            }
             if let Some(line) = moved_line {
                 code.raw_line(line);
             }
@@ -2903,11 +3139,14 @@ fn expand_call<'a>(
     // The body of an `@InlineOnly` function is on the call's line, which starts after the
     // arguments (a receiver on an earlier line, `x\n.apply { }`, keeps its own line).
     // An aliased receiver takes the line at its first load instead (`alias_line`).
+    // A safe access that marked the call's line before the receiver's load has it already
+    // (`code.call_line_marked`).
     if library.inline_only
         && !code.in_reference
         && !defer_call_line
         && alias_line.is_none()
         && !in_place
+        && !call_line_marked
     {
         // In a condition, the receiver's expansion wrote the line already (`markLineNumberAfterInlineIfNeeded`).
         if inline_only_receiver && !code.inside_condition {
@@ -2934,15 +3173,21 @@ fn expand_call<'a>(
         // Inside an inlined lambda, the spilled values take the slots after the arguments, and the
         // body's locals come after them (derived from kotlinc output: `run { act(flatMap { }) }`
         // spills `act` in the slot after `$this$flatMap$iv`, before `$i$f$flatMap`).
-        let mut nested = new_slot_base(next_parameter);
+        let mut nested = 0;
+        // A constructor's `new; dup` under the arguments are at the bottom: their slots are
+        // reserved, and their stores go with them (`code.uninitialized_below`).
+        if !spill_top_level && uninitialized_below > 0 {
+            code.reserve(uninitialized_below);
+            nested += uninitialized_below;
+        }
         for kind in stack {
             let width: u16 = if kind.wide() { 2 } else { 1 };
             let slot = if spill_top_level {
                 offset
             } else {
                 code.reserve(width as u32);
-                nested += width;
-                nested - width
+                nested += u32::from(width);
+                new_slot_base(next_parameter + nested - u32::from(width))
             };
             offset += width;
             stack_spills.push((slot, kind));
@@ -2952,7 +3197,8 @@ fn expand_call<'a>(
                 stack_spills
                     .iter()
                     .map(|(_, kind)| if kind.wide() { 2 } else { 1 })
-                    .sum(),
+                    .sum::<u32>()
+                    + uninitialized_below,
             );
         }
         for (slot, kind) in stack_spills.iter().rev() {
@@ -2977,6 +3223,8 @@ fn expand_call<'a>(
     // before the body's locals, and the lambda reads the temporary.
     // Kotlin: compiler/ir/backend.jvm/codegen/src/org/jetbrains/kotlin/backend/jvm/codegen/IrInlineCodegen.kt:genValueAndPut
     let mut bound_values: Vec<LocalId> = Vec::new();
+    // The slot after the bound values, where an inlined lambda's frame starts at the earliest.
+    let mut bound_end: u16 = 0;
     if !code.in_reference
         && let (Some(this_class), Some(this_slot)) = (code.this_class.clone(), code.this_slot)
     {
@@ -3008,6 +3256,7 @@ fn expand_call<'a>(
                 code.store(&descriptor, slot);
                 code.slots.insert(*id, (slot, descriptor));
                 bound_values.push(*id);
+                bound_end = bound_end.max(slot + width as u16);
             }
         }
     }
@@ -3169,9 +3418,26 @@ fn expand_call<'a>(
     let original = &library.code.insns;
     // A lambda whose value is the result of a call (or a constructor) ends the expansion with a `nop`, as
     // the call's value is returned, as kotlinc writes it.
-    let value_call = passed.iter().any(
-        |parameter| matches!(parameter, Passed::Lambda(lambda) if lambda_ends_with_call(lambda)),
-    );
+    // A lambda that the body hands to an object it makes (`sortedBy`'s comparator) is not inlined
+    // here and adds no `nop` (derived from kotlinc output).
+    // The body's value is the lambda's: its last `return` follows an `invoke` (`let`, not
+    // `firstOrNull`'s `return null`; derived from kotlinc output).
+    let returns_invoke = library
+        .code
+        .insns
+        .iter()
+        .rposition(|insn| matches!(insn, Insn::Op(op::ARETURN)))
+        .and_then(|at| {
+            library.code.insns[..at]
+                .iter()
+                .rev()
+                .find(|insn| !matches!(insn, Insn::Label(_) | Insn::Type(op::CHECKCAST, _)))
+        })
+        .is_none_or(|insn| !matches!(insn, Insn::Op(op::ACONST_NULL)));
+    let value_call = returns_invoke
+        && lambda_slots.iter().any(|(slot, lambda)| {
+            lambda_ends_with_call(lambda) && !handed_to_object(&library.code, *slot)
+        });
     let remaining_call = original.iter().enumerate().any(|(index, insn)| {
         matches!(
             insn,
@@ -3218,6 +3484,13 @@ fn expand_call<'a>(
     let own_receiver_return = returns_own_receiver_type
         && receiver_stored_as_expected
         && returns_receiver(&library.code, slot_of.first().copied());
+    // A class `this` stored erased stays an `Object` on the stack: its use casts it to the type it
+    // needs (`= apply { }` returning the class itself, a supertype, or nothing for `Any`).
+    // Derived from kotlinc output (`fun f() = apply { }` in a class: `checkcast A` at the return).
+    let receiver_erased_this = slot_of
+        .first()
+        .and_then(|slot| source_of.get(slot))
+        .is_some_and(|stored| stored == ERASED_THIS);
     let receiver_cast: Option<String> = match expected.as_deref() {
         Some(expected)
             if result == OBJECT
@@ -3229,6 +3502,7 @@ fn expand_call<'a>(
                     .is_some_and(|ty| matches!(ty, Type::Param { .. }))
                 && !(returns_own_receiver_type && receiver_stored_as_expected)
                 && !code.in_reference
+                && !erased_argument
                 && returns_receiver(&library.code, slot_of.first().copied()) =>
         {
             Some(expected.to_owned())
@@ -3251,19 +3525,29 @@ fn expand_call<'a>(
         });
     // A generic result of the body (`first` returns `T`) is cast to the call's class, which is the erasure of the
     // call's type, as kotlinc casts it.
-    let result_cast: Option<String> = match (&receiver_cast, expected.as_deref()) {
-        (None, Some(expected))
-            if result == OBJECT
-                && expected.starts_with('L')
-                && expected != OBJECT
-                && !code.in_reference
-                && !lambda_returns_result
-                && !own_receiver_return =>
-        {
-            Some(expected.to_owned())
-        }
-        _ => None,
-    };
+    let generic_result = receiver_cast.is_none()
+        && result == OBJECT
+        && expected
+            .as_deref()
+            .is_some_and(|expected| expected.starts_with('L') && expected != OBJECT)
+        && !code.in_reference
+        && !lambda_returns_result
+        && !own_receiver_return
+        && !erased_argument;
+    // Given to an erased parameter (`to(A, B)`), the value stays an `Object`: no cast, but the
+    // call's line is written again after the expansion all the same (kotlinc resets its last line).
+    // An erased array result (`toTypedArray`'s `Object[]`) is cast to the call's array type.
+    let array_result = receiver_cast.is_none()
+        && result == "[Ljava/lang/Object;"
+        && expected
+            .as_deref()
+            .is_some_and(|expected| expected.starts_with("[L") && expected != result)
+        && !code.in_reference;
+    let result_cast: Option<String> = expected
+        .as_deref()
+        .filter(|_| (generic_result && !erased_result) || array_result)
+        .map(str::to_owned);
+    let erased_line = generic_result && erased_result;
     let mut value_dropped = false;
     let mut line_after_reload = false;
     let mut pending_nop = false;
@@ -3476,8 +3760,15 @@ fn expand_call<'a>(
                     if (lambda.receiver.is_some() || lambda.parameters.len() == 1)
                         && !destructured
                         && !in_try
-                        && !primitive_parameter
+                        // A primitive receiver stored unboxed (`x.let { }` on an `Int`) is the
+                        // lambda's parameter as it is.
+                        && (!primitive_parameter
+                            || source.as_deref().is_some_and(|s| !s.starts_with(['L', '['])))
                         && source.is_some()
+                        // Only a parameter of the body is read in place; a local of it (`mapTo`'s
+                        // `item`, already of the parameter's class) is copied to the lambda's
+                        // parameter (derived from kotlinc output: `m.map { e -> e.key }`).
+                        && (*slot as u32) < next_parameter
                         && !insns[index + 1..]
                             .iter()
                             .any(|insn| matches!(insn, Insn::Var(op::ALOAD, s) if s == slot)) =>
@@ -3499,6 +3790,10 @@ fn expand_call<'a>(
             // `LocalVariablesSorter` numbers as it meets them; a local of the body met only after
             // the lambda takes a slot of its frame again (`require`'s `message`).
             // Kotlin: compiler/backend/src/org/jetbrains/kotlin/codegen/inline/MethodInliner.kt:doInline
+            // A library `Object` slot that holds an unboxed `Long` or `Double` (`v.let { }` on a `Long`)
+            // takes two slots.
+            let stored_wide =
+                |slot: u32| matches!(source_of.get(&slot).map(String::as_str), Some("J" | "D"));
             let seen_end = insns[..index]
                 .iter()
                 .filter_map(|insn| match insn {
@@ -3508,14 +3803,16 @@ fn expand_call<'a>(
                 })
                 .filter(|(_, slot)| !lambda_slots.contains_key(slot))
                 .map(|(opcode, slot)| {
-                    let wide = matches!(opcode, op::LLOAD | op::DLOAD | op::LSTORE | op::DSTORE);
+                    let wide = matches!(opcode, op::LLOAD | op::DLOAD | op::LSTORE | op::DSTORE)
+                        || stored_wide(slot);
                     new_slot(slot) + if wide { 2 } else { 1 }
                 })
                 .chain(
                     (0..next_parameter)
                         .filter(|slot| !lambda_slots.contains_key(slot))
-                        .map(|slot| new_slot(slot) + 1),
+                        .map(|slot| new_slot(slot) + if stored_wide(slot) { 2 } else { 1 }),
                 )
+                .chain(std::iter::once(bound_end))
                 .filter(|end| *end > base as u16)
                 .max()
                 .unwrap_or(base as u16);
@@ -3532,7 +3829,7 @@ fn expand_call<'a>(
             let lambda_insns_start = code.insn_count();
             let lambda_frame_start = frame_start.unwrap_or(reserved_next);
             let marker_key = if marker_end > 0 {
-                new_slot_base(marker_end)
+                new_slot_base(marker_end) + captured_width
             } else {
                 0
             };
@@ -3585,6 +3882,19 @@ fn expand_call<'a>(
                 if reused.iter().all(Option::is_none) {
                     reused.clear();
                 }
+            }
+            // The body's line where it calls the lambda is written before the lambda's marker, when
+            // nothing of the body was written on it (`getOrPut`'s `defaultValue()`, whose `aload`
+            // of the lambda is all its line has before the `invoke`).
+            // Kotlin: compiler/backend/src/org/jetbrains/kotlin/codegen/inline/MethodInliner.kt:doInline
+            if let Some(line) = current
+                && !code.in_reference
+                && let Some(virt) = virt_of_line.get(&line)
+                && last_virt != Some(*virt)
+            {
+                let label = code.here();
+                code.line_at(label, *virt);
+                last_virt = Some(*virt);
             }
             let consumed_lambda = inline_lambda(
                 code,
@@ -3740,6 +4050,7 @@ fn expand_call<'a>(
                         && matches!(
                             insns[..index].iter().rev().find(|insn| !matches!(insn, Insn::Label(_))),
                             Some(Insn::Var(op::ALOAD, slot)) if erased_slots.contains(&(*slot as u32))
+                                || source_of.get(&(*slot as u32)).is_some_and(|stored| stored == ERASED_THIS)
                         );
                     // A value returned after a call that yields a value ends with a `nop`; a `Unit`
                     // lambda's expansion does not.
@@ -3761,7 +4072,11 @@ fn expand_call<'a>(
                             // A lambda whose `return` marked its line has its `nop` already.
                             if !(library.inline_only && std::mem::take(&mut code.lambda_value_nop))
                             {
-                                raw_line(code, call_line);
+                                // A body with a line of its own at its `return` keeps it on the
+                                // `nop` (`getOrPut`'s `line 461`, derived from kotlinc output).
+                                if library.inline_only || last_virt.is_none() {
+                                    raw_line(code, call_line);
+                                }
                                 let nop_idx = code.insn_count();
                                 code.op(op::NOP);
                                 if library.inline_only {
@@ -3784,6 +4099,16 @@ fn expand_call<'a>(
                             code.expansion_end_nop = Some(code.insn_count());
                             code.optional_nop();
                             value_nop = true;
+                        } else if !library.inline_only
+                            && *opcode == op::ARETURN
+                            && !lambda_slots.is_empty()
+                            && last_virt.is_some()
+                        {
+                            // The body's `return` is a `nop` (`processReturns`) on the body's own
+                            // line, which the cleanup keeps when nothing else has that line
+                            // (`getOrPut { "b" }`'s `line 461`, derived from kotlinc output).
+                            // Kotlin: compiler/backend/src/org/jetbrains/kotlin/codegen/inline/MethodInliner.kt:processReturns
+                            code.optional_nop();
                         }
                     }
                     // An `@InlineOnly` value ends with a `nop` on the call's line, which a `return` of it drops.
@@ -3800,7 +4125,9 @@ fn expand_call<'a>(
                     // and the `nop` goes (`markLineNumberAfterInlineIfNeeded(isInsideCondition)`).
                     // Kotlin: compiler/ir/backend.jvm/codegen/src/org/jetbrains/kotlin/backend/jvm/codegen/IrInlineCodegen.kt:genInlineCall
                     // An argument moved in place has no line of its own after it.
-                    if inline_value && !in_place_argument {
+                    // A `while` condition is not inside a `when`: neither the line nor the `nop`.
+                    // Kotlin: compiler/ir/backend.jvm/codegen/src/org/jetbrains/kotlin/backend/jvm/codegen/LineNumberMapper.kt:markLineNumberAfterInlineIfNeeded
+                    if inline_value && !in_place_argument && !in_loop_condition {
                         raw_line(code, call_line);
                         if !in_condition {
                             code.optional_nop();
@@ -3820,7 +4147,9 @@ fn expand_call<'a>(
                         && !(line_after_lambda_written && !stored_expansion)
                     {
                         // After spilled values, the line follows their reload.
-                        if in_place_argument || no_return_line {
+                        // So has a body whose call's line is before its moved receiver
+                        // (`code.call_line_marked`).
+                        if in_place_argument || no_return_line || call_line_marked {
                         } else if stack_spills.is_empty() {
                             // A field initializer's receiver expansion ends on the outer call's line.
                             code.line_again(field_receiver_line.unwrap_or(call_line));
@@ -4035,11 +4364,27 @@ fn expand_call<'a>(
                 keys: keys.clone(),
                 labels: targets.iter().map(|label| labels[*label]).collect(),
             }),
+            // A cast of a parameter's value, loaded just before, to the class it was stored as goes:
+            // kotlinc's redundant-cast elimination sees the stored value's type (`toTypedArray`'s
+            // `checkcast Collection` of a receiver stored as a `Collection`).
+            // Kotlin: compiler/backend/src/org/jetbrains/kotlin/codegen/optimization/RedundantCheckCastElimination.kt:transform
+            Insn::Type(op::CHECKCAST, class)
+                if !code.in_reference
+                    && let Some(Insn::Var(op::ALOAD, slot)) =
+                        index.checked_sub(1).and_then(|i| insns.get(i))
+                    && !stored.contains(&(*slot as u32))
+                    && stored_parameter_types
+                        .get(&(*slot as u32))
+                        .is_some_and(|stored| {
+                            stored.len() > 2 && &stored[1..stored.len() - 1] == class.as_str()
+                        })
+                    && matches!(code.insns().last(), Some(Insn::Var(op::ALOAD, _))) => {}
             other => {
                 // kotlinc lists no `InnerClasses` entry for a class that only the inlined
                 // bytecode of a library refers to (`Map$Entry` in `filterKeys`).
+                // Inside a source expansion, `Code::insn` notes them.
                 for name in crate::referenced_names(other) {
-                    if name.contains('$') {
+                    if name.contains('$') && code.body_lines.is_none() {
                         facades.note_inlined_reference(&code.owner, &name);
                     }
                 }
@@ -4088,34 +4433,110 @@ fn expand_call<'a>(
     // Kotlin: compiler/ir/backend.jvm/codegen/src/org/jetbrains/kotlin/backend/jvm/codegen/LineNumberMapper.kt:markLineNumberAfterInlineIfNeeded
     let merged_primitive =
         merges_values && result == OBJECT && expected.as_ref().is_some_and(|e| e.len() == 1);
+    let mut line_before_cast = false;
+    // A body with lines of its own (not `@InlineOnly`) ends on its own line: the call's line is
+    // written after the cast only, at the next mark (derived from kotlinc output: `= m.getOrPut(k)
+    // { N(k) }` has the line at the `areturn`); an `@InlineOnly` body's lines are the call's, so
+    // the line is before the cast and again after it (`Status(code, values.getOrElse(2) { "" })`).
     if merges_values
         && !defer_call_line
         && !unit_expansion
         && !code.in_reference
         && (result_cast.is_some() || merged_primitive)
         && receiver_cast.is_none()
+        && (library.inline_only || merged_primitive)
     {
         code.line_again(call_line);
         if merged_primitive {
             code.unbox_line = Some(call_line);
         }
+    } else if (code.inside_condition
+        || initializer_value
+        || (stored_expansion && !library.inline_only))
+        && !defer_call_line
+        && !unit_expansion
+        && !code.in_reference
+        && !no_return_line
+        && !in_place_argument
+        && (receiver_cast.is_some() || result_cast.is_some())
+    {
+        // Inside a condition (an elvis's left side), the line is written at once after the
+        // expansion, before the value is cast to its type (`l.find { } ?: throw ..`: `line 18` at
+        // the `checkcast`). So is it for the initializer of a local (`val x = m.getOrPut(k) { .. }`:
+        // `visitVariable` marks the initializer before the cast) when the body has lines of its own.
+        // Kotlin: compiler/ir/backend.jvm/codegen/src/org/jetbrains/kotlin/backend/jvm/codegen/LineNumberMapper.kt:markLineNumberAfterInlineIfNeeded
+        code.line_again(call_line);
+        line_before_cast = true;
+    }
+    // A variable's initializer (`val p = xs.first { }`, the receiver of `find { }?.second`) is marked
+    // with its line before its value is cast to the variable's type, a cast of the receiver's value
+    // too (`val p = uri.path.ifEmpty { "/" }`, `ifemptyline15s4a`).
+    // Kotlin: compiler/ir/backend.jvm/codegen/src/org/jetbrains/kotlin/backend/jvm/codegen/ExpressionCodegen.kt:visitVariable
+    let initializer_line = initializer_expansion
+        && !line_before_cast
+        && !merges_values
+        && !defer_call_line
+        && !unit_expansion
+        && !code.in_reference
+        && (result_cast.is_some() || receiver_cast.is_some())
+        && !((no_return_line || in_place_argument) && !code.inside_condition);
+    if initializer_line {
+        code.line_again(call_line);
+    }
+    // A returned value of a platform type is checked before it is cast to its type, on the call's
+    // line; the check goes when the value is known not to be null (`= m.getOrPut(k) { N() }` of a
+    // `SortedMap`: `nop`, the line, `checkcast`, derived from kotlinc output).
+    // Kotlin: compiler/ir/backend.jvm/lower/src/org/jetbrains/kotlin/backend/jvm/lower/TypeOperatorLowering.kt:visitTypeOperator
+    // Kotlin: compiler/backend/src/org/jetbrains/kotlin/codegen/optimization/nullCheck/RedundantNullCheckMethodTransformer.kt
+    if result_cast.is_some() && receiver_cast.is_none() && !code.in_reference {
+        match code.check_before_cast.take() {
+            Some((depth, text)) if depth == code.library_depth => {
+                if !line_before_cast && !initializer_line {
+                    code.line_again(call_line);
+                    line_before_cast = true;
+                }
+                if !code.stack_top_not_null() {
+                    code.op(op::DUP);
+                    code.insn(Insn::Ldc(Constant::String(text)));
+                    code.insn(Insn::Method(
+                        op::INVOKESTATIC,
+                        "kotlin/jvm/internal/Intrinsics".to_owned(),
+                        "checkNotNullExpressionValue".to_owned(),
+                        "(Ljava/lang/Object;Ljava/lang/String;)V".to_owned(),
+                        false,
+                    ));
+                }
+                code.checked_before_cast = true;
+            }
+            other => code.check_before_cast = other,
+        }
     }
     if let Some(expected) = receiver_cast.as_deref().or(result_cast.as_deref()) {
-        code.insn(Insn::Type(
-            op::CHECKCAST,
-            expected[1..expected.len() - 1].to_owned(),
-        ));
+        let class = if expected.starts_with('[') {
+            expected.to_owned()
+        } else {
+            expected[1..expected.len() - 1].to_owned()
+        };
+        code.insn(Insn::Type(op::CHECKCAST, class));
     }
     // Kotlin: compiler/ir/backend.jvm/codegen/src/org/jetbrains/kotlin/backend/jvm/codegen/LineNumberMapper.kt:markLineNumberAfterInlineIfNeeded
-    code.line_reset_at = Some(code.line_count());
+    // An initializer's line, marked before the cast, is kotlinc's last line again: no reset then
+    // (derived from kotlinc output: `xs.find { }?.second` has no line on its null path).
+    // So is the line written before the cast of a stored expansion (a constructor's argument).
+    code.line_reset_at = (!initializer_line && !line_before_cast).then(|| code.line_count());
     if !defer_call_line && !unit_expansion {
         // Inside a condition (an elvis's left side), kotlinc writes the line at once.
         // Kotlin: compiler/ir/backend.jvm/codegen/src/org/jetbrains/kotlin/backend/jvm/codegen/ExpressionCodegen.kt:markLineNumberAfterInlineIfNeeded
         if (no_return_line || in_place_argument) && !code.inside_condition {
             // The value of an expansion that an inline call stores as its receiver has no return line,
             // nor has an argument moved in place (its call marked the line before it).
+        } else if call_line_marked && !code.inside_condition {
+            // The body's line is before the receiver's load that it took (`code.call_line_marked`).
+        } else if line_before_cast || initializer_line {
+            // Written before the cast (above).
         } else if receiver_cast.is_some()
             || result_cast.is_some()
+            || erased_line
             || own_receiver_return
             || code.inside_condition
         {
@@ -4158,15 +4579,24 @@ fn expand_call<'a>(
     match (receiver_cast, result_cast, expected) {
         (Some(expected), _, _) => Ok(expected),
         (None, Some(expected), _) => Ok(expected),
+        // A function value that is called, not inlined (`let(check)`), leaves its erased value,
+        // which the call's use unboxes.
         (None, None, Some(expected))
-            if result == OBJECT && expected.len() == 1 && !merges_values =>
+            if result == OBJECT
+                && expected.len() == 1
+                && !merges_values
+                && !(function.name == "let"
+                    && !passed.iter().any(|p| matches!(p, Passed::Lambda(_)))) =>
         {
             Ok(expected.to_owned())
         }
         // A function that returns its receiver (`also`) leaves the receiver on the stack, of the class it
         // was stored with, which is the call's own class.
         (None, None, Some(expected))
-            if own_receiver_return && result == OBJECT && expected.starts_with('L') =>
+            if own_receiver_return
+                && !receiver_erased_this
+                && result == OBJECT
+                && expected.starts_with('L') =>
         {
             Ok(expected.to_owned())
         }
@@ -4245,6 +4675,21 @@ fn feeds_lambda(code: &CodeNode, slot: u32) -> bool {
         matches!(&pair[0], Insn::Var(op::ALOAD, s) if *s as u32 == slot)
             && matches!(&pair[1], Insn::Method(op::INVOKEINTERFACE, owner, name, _, _)
                 if owner.starts_with("kotlin/jvm/functions/Function") && name == "invoke")
+    })
+}
+
+/// Whether a body hands the function value in `slot` to an anonymous object it makes (`new C; dup;
+/// aload slot; invokespecial C.<init>`), whose copy takes the lambda (`copy_captured_lambdas`).
+fn handed_to_object(code: &CodeNode, slot: u32) -> bool {
+    code.insns.iter().enumerate().any(|(index, insn)| {
+        matches!(insn, Insn::Var(op::ALOAD, s) if *s as u32 == slot)
+            && code.insns[index + 1..]
+                .iter()
+                .find(|next| !matches!(next, Insn::Var(..) | Insn::Label(_)))
+                .is_some_and(|next| {
+                    matches!(next, Insn::Method(op::INVOKESPECIAL, owner, name, _, _)
+                        if name == "<init>" && is_anonymous(owner))
+                })
     })
 }
 
@@ -4595,7 +5040,21 @@ fn lambda_call_value_end(lambda: &Lambda<'_>) -> Option<u32> {
             end_line,
             ..
         } if !function.flags.inline && *end_line != 0 && end_line != line => Some(*end_line),
+        // An operator call (`listOf(..) +\n child.lines(..)`) ends where its last operand ends
+        // (derived from kotlinc output: the `nop` of `flatMap { (k, v) -> .. + .. }` is on it).
+        Expr::Call { function, line, .. }
+            if !function.flags.inline
+                && function.flags.operator
+                && code::expr_last_line(last) > *line =>
+        {
+            Some(code::expr_last_line(last))
+        }
         Expr::New { line, end_line, .. } if *end_line != 0 && end_line != line => Some(*end_line),
+        // A comparison ends where its right operand ends (derived from kotlinc output, `letelvis15s4`).
+        Expr::Comparison { left, right, .. } => {
+            let last = code::expr_last_line(right);
+            (last > code::expr_start_line(left)).then_some(last)
+        }
         _ => None,
     }
 }
@@ -4604,9 +5063,21 @@ fn lambda_call_value_end(lambda: &Lambda<'_>) -> Option<u32> {
 /// lambda starts on the same line as its call and therefore gets a fake SMAP line).
 fn lambda_first_line(lambda: &Lambda<'_>) -> u32 {
     match &*lambda.body {
+        // The components of a destructured parameter (`{ (a, b) -> .. }`, a value of line 0) have
+        // no line of their own: the lambda's first line entry is its body's first statement.
+        // Kotlin: compiler/backend/src/org/jetbrains/kotlin/codegen/inline/MethodInliner.kt:doInline
+        // (`firstLine`, the first `LineNumberNode` of the lambda's node).
         Expr::Block {
             statements, line, ..
-        } => match statements.first() {
+        } => match statements.iter().find(|statement| {
+            !matches!(
+                statement,
+                Statement::Destructuring {
+                    value: Expr::GetLocal { line: 0, .. },
+                    ..
+                }
+            )
+        }) {
             Some(Statement::Expr(expr)) => expr.line(),
             Some(Statement::Local { value: Some(v), .. }) => v.line(),
             Some(
@@ -5038,7 +5509,15 @@ fn inline_lambda_body<'a>(
         for (index, descriptor) in descriptors.iter().enumerate().rev() {
             // A primitive parameter arrives boxed, and is unboxed into its slot (an array is a reference).
             if !descriptor.starts_with(['L', '[']) {
-                crate::lambda::unbox_result(code, descriptor)?;
+                // A primitive that reached the lambda unboxed (the receiver of `x.let { }` on an `Int`)
+                // is stored as it is.
+                let unboxed = descriptors.len() == 1
+                    && caller_stack(code)
+                        .and_then(|stack| stack.last().copied())
+                        .is_some_and(|kind| kind != Kind::A);
+                if !unboxed {
+                    crate::lambda::unbox_result(code, descriptor)?;
+                }
                 if unused[index] {
                     code.op(if matches!(descriptor.as_str(), "J" | "D") {
                         op::POP2
@@ -5125,6 +5604,9 @@ fn inline_lambda_body<'a>(
         None => {
             let (suffix, _) = code.next_marker_for(lambda.local_number);
             code.lambda_markers.insert(lambda_key, suffix.clone());
+            if lambda.from_reference {
+                code.reference_markers.push(lambda_key);
+            }
             suffix
         }
     };
@@ -5185,9 +5667,35 @@ fn inline_lambda_body<'a>(
     // The receiver of a lambda is named after the inline function that takes it (`$this_run`).
     let outer_callee = receiver.then(|| std::mem::replace(&mut code.callee, callee.to_owned()));
     let returns_before = code.returns;
+    // A `return@label` of the lambda jumps to the end of its value; a `Unit` lambda's, past the
+    // `nop` its body ends with (below).
+    let lambda_return = code.new_label();
+    let lambda_result = if unit {
+        "V".to_owned()
+    } else {
+        code::descriptor(&lambda.return_type).unwrap_or_else(|_| OBJECT.to_owned())
+    };
+    code.lambda_returns
+        .push((lambda.key, lambda_return, lambda_result, false));
+    let body_start = code.here();
+    let body_base = code.next_slot();
     let pushed = lambda_value(code, facades, lambda);
+    let body_end = code.here();
+    code.renumber_regions
+        .push((body_start, body_end, body_base));
+    let mut unit_return = None;
+    if let Some((_, _, _, true)) = code.lambda_returns.pop() {
+        if unit {
+            unit_return = Some(lambda_return);
+        } else {
+            code.mark(lambda_return);
+        }
+    }
     // A lambda body that returns from the function does not add the lambda's own end `nop`, as kotlinc has it.
-    let returns = code.returns != returns_before;
+    // One that returns only on a branch (`forEach { if (c) return it }`) ends as any other body
+    // (derived from kotlinc output).
+    let branch_returns = code.returns != returns_before && !diverges;
+    let returns = code.returns != returns_before && diverges;
     if let Some(outer) = outer_callee {
         code.callee = outer;
     }
@@ -5219,6 +5727,17 @@ fn inline_lambda_body<'a>(
             Expr::Block { end_line, .. } => Some(*end_line),
             _ => None,
         };
+        // A value coerced to `Unit` (`forEach { x -> ys.map { .. } }`, `apply { xs.fold(..) }`) is
+        // dropped with no line: the line an expansion wrote after it is the lambda's return's, which
+        // marks it again (derived from kotlinc output).
+        // Kotlin: compiler/ir/backend.jvm/codegen/src/org/jetbrains/kotlin/backend/jvm/codegen/LineNumberMapper.kt:markLineNumberAfterInlineIfNeeded
+        if (!inline_only || pushed == "V")
+            && std::mem::take(&mut code.line_after_expansion)
+            && let Some(last) = code.last_line()
+        {
+            code.drop_line_at_end(last);
+            code.line_reset_at = Some(code.line_count());
+        }
         let popped_value = match pushed.as_str() {
             "V" => code.last_real_is_pop(),
             // The `Unit` object a body ends with (`{ }`) is not pushed and popped: kotlinc's
@@ -5286,14 +5805,32 @@ fn inline_lambda_body<'a>(
             // `nop` of its own (`unit_nop_pending`).
             // A body that returns ends its scope before the `nop`, which follows the scope's end.
             // Kotlin: compiler/ir/backend.jvm/codegen/src/org/jetbrains/kotlin/backend/jvm/codegen/LineNumberMapper.kt:markLineNumber
+            // After a branch's `return` the mark is not reset: the return marked its line
+            // (`forEach { if (pick(it)) return it }` on one line has no `nop`).
+            // Such a lambda's end is in the lines of the body it is written in (a source inline
+            // function's, mapped).
+            let end = lambda_end.or(call_line).map(|line| {
+                if branch_returns {
+                    code.map_line(line)
+                } else {
+                    line
+                }
+            });
             if !returns
-                && let Some(line) = lambda_end.or(call_line)
-                && (code.line_reset_at == Some(code.line_count()) || code.last_line() != Some(line))
+                && let Some(line) = end
+                && ((code.line_reset_at == Some(code.line_count()) && !branch_returns)
+                    || code.last_line() != Some(line))
             {
                 raw_line(code, line);
                 code.op(op::NOP);
             }
             code.unit_nop_pending = !returns;
+        }
+        // The `return@label`s jump past the body's last `nop`, to what the library does after the
+        // `invoke` (kotlinc's `endLabel` follows the lambda's final return).
+        // Kotlin: compiler/backend/src/org/jetbrains/kotlin/codegen/inline/MethodInliner.kt:processReturns
+        if let Some(label) = unit_return {
+            code.mark(label);
         }
         let popped = matches!(following.first(), Some(Insn::Op(op::POP)));
         // A `Unit` lambda whose value is discarded, returned straight after its `invoke` (`let`), leaves
@@ -5377,9 +5914,15 @@ fn inline_lambda_body<'a>(
             // line goes to the cast, as kotlinc's locals of the expansion end before that line
             // (derived from kotlinc output: `.run { .. map { } }` as a `flatMap` lambda's value).
             code.drop_expansion_end_nop();
-            code.insn(cast.clone());
+            // A cast to the class the lambda's value already has is left out (`associate { k to v }`
+            // returns a `Pair`, and kotlinc has no `checkcast Pair`; derived from kotlinc output,
+            // `safechain15s4`).
+            let same_class = matches!(cast, Insn::Type(_, class) if pushed == format!("L{class};"));
+            if !same_class {
+                code.insn(cast.clone());
+                cast_in_scope = true;
+            }
             consumed = 1;
-            cast_in_scope = true;
         }
         // When an `@InlineOnly` lambda's value ends with a multi-line braced `if`/`when`/`try`,
         // kotlinc emits a `nop` on that expression's closing `}` line inside the lambda's scope.
@@ -5442,13 +5985,24 @@ fn inline_lambda_body<'a>(
             // (`fold { r, n -> r.f(\n n,\n g\n) }`), on a `nop`.
             raw_line(code, end_line);
             code.optional_nop();
-        } else if cast_in_scope
-            && let Some(end_line) = lambda_inline_value_end_with_lambdas(lambda)
+        } else if let Some(end_line) = lambda_inline_value_end_with_lambdas(lambda)
+            && (cast_in_scope || !matches!(following.first(), Some(Insn::Op(op::POP))))
             && (code.line_reset_at == Some(code.line_count()) || code.last_line() != Some(end_line))
         {
             // A value that is an inline call with lambdas (`flatMap { x.split(..).filter { } }`)
             // returns on its last line after the library's cast of the result, on a `nop`: the
-            // expansion's own `nop` is before the cast (derived from kotlinc output).
+            // expansion's own `nop` is before the cast (derived from kotlinc output). With no cast
+            // (`map { x -> ys.map { .. } }`), the return's `nop` follows the expansion's.
+            raw_line(code, end_line);
+            code.optional_nop();
+        } else if let Some(end_line) = lambda_inline_value_end_with_lambdas(lambda)
+            && consumed == 0
+            && code.line_reset_at == Some(code.line_count())
+        {
+            // A value that is an inline call with lambdas (`mapValues { it.value.map { .. } }`) left
+            // no last line: the lambda's `return` marks the value's line again, on a `nop` after the
+            // expansion's own (derived from kotlinc output: `WebFormKt.formParametersFrom`).
+            // Kotlin: compiler/backend/src/org/jetbrains/kotlin/codegen/inline/MethodInliner.kt:processReturns
             raw_line(code, end_line);
             code.optional_nop();
         } else if let Some(end_line) = lambda_inline_call_value_end(lambda) {
@@ -5647,12 +6201,40 @@ fn lambda_body_value<'a>(
                 );
             };
             block_statements(code, facades, rest)?;
+            // A safe call that ends a `Unit` lambda is coerced to `Unit`: kotlinc lowers it as a
+            // statement, whose value is not pushed (`apply { h?.toLongOrNull()?.let { length = it } }`
+            // ends with `goto; pop; nop`, as the statement does).
+            // Kotlin: compiler/ir/backend.jvm/codegen/src/org/jetbrains/kotlin/backend/jvm/codegen/ExpressionCodegen.kt:visitTypeOperator
+            if is_unit_result(lambda) && matches!(value, Expr::Call { safe: true, .. }) {
+                block_statements(
+                    code,
+                    facades,
+                    std::slice::from_ref(statements.last().unwrap()),
+                )?;
+                return Ok("V".to_owned());
+            }
             code.line(value.line());
-            expression(code, facades, value)
+            code.statement_call = discarded_value(lambda, value);
+            let pushed = expression(code, facades, value);
+            code.statement_call = false;
+            pushed
         }
         other => {
             code.line(other.line());
-            expression(code, facades, other)
+            code.statement_call = discarded_value(lambda, other);
+            let pushed = expression(code, facades, other);
+            code.statement_call = false;
+            pushed
         }
     }
+}
+
+/// Whether the value of a `Unit` lambda is an inline call whose value is discarded as a statement's
+/// is (`apply { xs.fold(this) { .. } }`): kotlinc coerces it to `Unit`, and the expansion does not
+/// load its value (derived from kotlinc output).
+fn discarded_value(lambda: &Lambda<'_>, value: &Expr<'_>) -> bool {
+    is_unit_result(lambda)
+        && !matches!(&value.ty(), Type::Class { id, .. } if id.internal_name() == "kotlin/Unit")
+        && matches!(value, Expr::Call { function, .. }
+            if function.flags.inline && function.flags.body_class.is_some())
 }

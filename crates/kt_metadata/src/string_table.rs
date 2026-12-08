@@ -199,6 +199,9 @@ impl StringTable {
 }
 
 fn predefined_index(class_name: &str) -> Option<i32> {
+    // A nested predefined class is listed with a dot (`kotlin/collections/Map.Entry`); the JVM
+    // internal form has `$` (`kotlin/collections/Map$Entry`).
+    let class_name = class_name.replace('$', ".");
     PREDEFINED_STRINGS
         .iter()
         .position(|name| *name == class_name)

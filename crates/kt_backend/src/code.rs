@@ -47,6 +47,13 @@ pub struct BodyLines {
     pub(crate) call_line: u32,
     map: HashMap<u32, u32>,
     runs: Vec<LineRun>,
+    /// The state before the last line was mapped: its line, its virtual line, the runs and the
+    /// counter before, and the counter after (`BodyLines::unmap`).
+    last: Option<(u32, u32, Vec<LineRun>, u32, u32)>,
+    /// The ranges of the same source that earlier expansions committed, in order (`with_committed`).
+    committed: Vec<crate::module::InlineRange>,
+    /// The ranges of the same source committed since the outermost expansion began.
+    visited: Vec<crate::module::InlineRange>,
 }
 
 impl BodyLines {
@@ -57,6 +64,72 @@ impl BodyLines {
             call_line,
             map: HashMap::new(),
             runs: Vec::new(),
+            last: None,
+            committed: Vec::new(),
+            visited: Vec::new(),
+        }
+    }
+
+    /// The ranges that the file's earlier expansions committed: a line that the first or the last
+    /// range of the same source made at the same call line covers keeps its virtual line, as
+    /// kotlinc's `FileMapping` reuses a range (`4#2:24` for two calls of `make` on one line).
+    // Kotlin: compiler/backend.common.jvm/src/org/jetbrains/kotlin/codegen/inline/SMAP.kt:mapNewLineNumber
+    ///
+    /// The ranges committed since the outermost expansion began (`since`) are the lines kotlinc's
+    /// copier of that expansion has visited already (`SourceMapCopier.visitedLines`): a nested
+    /// expansion that maps the same lines again reuses them (the dead `else` of a folded `$default`).
+    pub fn with_committed(mut self, ranges: Vec<crate::module::InlineRange>, since: usize) -> Self {
+        self.visited = ranges
+            .iter()
+            .skip(since)
+            .filter(|range| range.file == self.source)
+            .copied()
+            .collect();
+        self.committed = ranges
+            .into_iter()
+            .filter(|range| range.file == self.source)
+            .collect();
+        self
+    }
+
+    /// A committed range (the last one only while this expansion has no run of its own, or one this
+    /// outermost expansion visited) that covers `line` at the same call line.
+    fn committed_virt(&self, line: u32) -> Option<u32> {
+        let last = self
+            .runs
+            .is_empty()
+            .then(|| self.committed.last())
+            .flatten();
+        [last, self.committed.first()]
+            .into_iter()
+            .flatten()
+            .chain(&self.visited)
+            .find(|range| {
+                range.call_line == self.call_line
+                    && line >= range.first
+                    && line < range.first + range.count
+            })
+            .map(|range| range.virt + (line - range.first))
+    }
+
+    /// Whether a source line of the body has its virtual line already.
+    fn is_mapped(&self, line: u32) -> bool {
+        self.map.contains_key(&line)
+    }
+
+    /// Undoes the mapping of the last line mapped, when it is `virt` and nothing was mapped since: the
+    /// line entry it was for is replaced before any instruction, so the line never reaches kotlinc's
+    /// bytecode, whose source map copier maps only the lines it visits (derived from kotlinc output:
+    /// `= wrap(\n if (..) ..` maps the `if` line first).
+    // Kotlin: compiler/backend/src/org/jetbrains/kotlin/codegen/inline/SourceMapper.kt:mapLineNumber
+    fn unmap(&mut self, virt: u32) {
+        if let Some((line, mapped, runs, before, after)) = self.last.take()
+            && mapped == virt
+            && self.counter.get() == after
+        {
+            self.map.remove(&line);
+            self.runs = runs;
+            self.counter.set(before);
         }
     }
 
@@ -66,12 +139,19 @@ impl BodyLines {
             return virt;
         }
         let next = self.counter.get();
+        let saved = self.runs.clone();
+        let committed = self.committed_virt(line);
         // A later line of the body extends the run that is the last one allocated, over the lines in between
         // (which have no code), as kotlinc's ranges do.
         let virt = match self.runs.last_mut() {
             Some(run) if run.virt + run.count == next && line >= run.first + run.count => {
                 run.count = line - run.first + 1;
                 run.virt + (line - run.first)
+            }
+            _ if let Some(virt) = committed => {
+                self.map.insert(line, virt);
+                self.last = None;
+                return virt;
             }
             _ => {
                 self.runs.push(LineRun {
@@ -86,6 +166,7 @@ impl BodyLines {
         let end = self.runs.last().map_or(next, |run| run.virt + run.count);
         self.counter.set(end.max(next + 1));
         self.map.insert(line, virt);
+        self.last = Some((line, virt, saved, next, self.counter.get()));
         virt
     }
 
@@ -174,6 +255,12 @@ pub struct Code<'a> {
     pub expansions: usize,
     /// How many library expansions are open around the code.
     pub library_depth: usize,
+    /// The text of the platform check of a returned library expansion's value, at the expansion
+    /// depth that takes it: kotlinc checks the generic value before casting it to its type, and
+    /// leaves the check out when the value is known not to be null (`getOrPut(k) { N() }`).
+    pub check_before_cast: Option<(usize, String)>,
+    /// Whether the expansion took `check_before_cast` (written or left out).
+    pub checked_before_cast: bool,
     /// The slot and descriptor of the receiver that the inline function's `this` reads, when it is a
     /// member expanded on a receiver (`$this$enum`).
     pub inline_this: Option<(u16, String)>,
@@ -257,6 +344,14 @@ pub struct Code<'a> {
     /// keeps it at its first instruction (`new`) instead of moving it to an in-place receiver's `ldc`
     /// (derived from kotlinc output: `line 5: 0` at `new` in `<clinit>`, `line 2: 4` at `ldc` for a local).
     pub field_store_line: bool,
+    /// The nested classes that the code of a source inline function's expansion names, which the
+    /// expansion's end hands to the module (`Module::note_inlined_reference`).
+    pub(crate) inlined_names: Vec<String>,
+    /// The index of a line entry that a later line at the same offset does not replace: a field
+    /// initializer's line, which kotlinc marks at the field access's start and keeps when the value's
+    /// first mark (a vararg's line) lands at the same offset (`line 151: 11`, `line 152: 11` for
+    /// `HEADER_DATA` in http4k `Gzip.kt`; `mark_field_line`).
+    pub(crate) pinned_line: Option<usize>,
     /// The expansion is the inline receiver of a field initializer's inline call
     /// (`library::expand_call`).
     pub(crate) field_receiver_line: Option<u32>,
@@ -277,6 +372,13 @@ pub struct Code<'a> {
     /// The instructions that read or write a constructor's argument temporary, with its offset: kotlinc's
     /// `UninitializedStoresProcessor` takes them after every local and stack spill of the method.
     pub(crate) late_sites: Vec<(usize, u16)>,
+    /// The width of the constructor argument temporaries so far: each constructor takes the slots
+    /// after the ones before it, as `UninitializedStoresProcessor` raises `maxLocals` for each.
+    pub(crate) late_end: u16,
+    /// The uninitialized `new; dup` that kotlinc has under a constructor's arguments, before
+    /// `UninitializedStoresProcessor` moves them after the arguments: inside an inlined lambda an
+    /// expansion that needs an empty stack reserves their spill slots after its arguments.
+    pub(crate) uninitialized_below: u32,
     /// The width of the values that the enclosing inline calls have spilled to the spill slots, which
     /// the spills of a nested call come after.
     pub(crate) spill_depth: u16,
@@ -300,14 +402,34 @@ pub struct Code<'a> {
     /// Set by an expansion whose value is read from a local of the body (`fold`'s accumulator), which
     /// its use casts to the call's type.
     pub(crate) expansion_erased_value: bool,
+    /// The index of the cast of an expansion's erased value (`expansion_erased_value`), which a use
+    /// that needs another class replaces: kotlinc coerces the `Object` straight to the use's type.
+    pub(crate) erased_value_cast: Option<usize>,
     /// Whether the expression being lowered is an argument of an inline call that kotlinc
     /// evaluates in place (`library::expand`).
     pub(crate) in_place_argument: bool,
+    /// The safe access that this expansion is has marked the call's line already, before the
+    /// receiver's load that its body takes (`?.trim()` on a line of its own).
+    pub(crate) call_line_marked: bool,
+    /// The safe access that this expansion is marked the call's line before its receiver's load:
+    /// a body that stores the receiver has the line after the store (`?.takeIf { }`).
+    pub(crate) stacked_call_line: bool,
     /// Whether the call being lowered is a condition that is jumped on (`library::expand`).
     pub(crate) in_condition: bool,
+    /// Whether that condition is a `while` loop's, which kotlinc does not generate as a `when`
+    /// branch's (`isInsideCondition` stays false), so an `@InlineOnly` value gets no line after it.
+    pub(crate) in_loop_condition: bool,
+    /// Set by `push_argument` for a value given to an erased parameter (`to(A, B)`'s `Object`): the
+    /// generic result of an inline call there is not cast to its class (`erased_result`).
+    pub(crate) erased_argument: bool,
+    /// Whether the inline call being lowered is such an argument (`library::expand`).
+    pub(crate) erased_result: bool,
     /// Whether the value being lowered is part of a condition that kotlinc generates as one (an
     /// elvis's left side), after which an inline call's line is written at once.
     pub(crate) inside_condition: bool,
+    /// Whether the inline call lowered next is the initializer of a temporary (a spread array):
+    /// kotlinc's `visitVariable` marks the initializer's line before the value is cast to its type.
+    pub(crate) initializer_value: bool,
     /// Whether the next call is the value of a statement (set by the statement, taken by the call).
     pub(crate) statement_call: bool,
     /// Whether the expression lowered next is an elvis that is a statement (its value is discarded).
@@ -334,6 +456,9 @@ pub struct Code<'a> {
     pub(crate) no_return_line: bool,
     /// Whether the inline call being lowered is the value of a local's assignment (`set_local`).
     pub(crate) stored_expansion: bool,
+    /// Whether the inline call being lowered is the initializer of a variable (a local's declaration or
+    /// a safe access's receiver temporary), whose line kotlinc marks before the value's cast.
+    pub(crate) initializer_expansion: bool,
     /// Whether the value being lowered is a Java generic call stored in a local of a platform type
     /// of a primitive wrapper (`val already = ref.get()` with `AtomicReference<Boolean>`): the local
     /// keeps the wrapper, and the value is not unboxed (`expression_value` takes it).
@@ -347,6 +472,9 @@ pub struct Code<'a> {
     pub(crate) keep_vararg_array: bool,
     /// The marker suffix of each lambda inlined so far, by the lambda's address.
     pub(crate) lambda_markers: HashMap<usize, String>,
+    /// The addresses in `lambda_markers` of the lambdas made from callable references, which live
+    /// only as long as their call's expansion: another reference made later may take the address.
+    pub(crate) reference_markers: Vec<usize>,
     /// Set by `library::expand` for a value argument of an `@InlineOnly` call, which an expansion takes.
     pub(crate) inline_only_argument: bool,
     /// How many calls' receivers and arguments enclose the expression being lowered.
@@ -436,13 +564,34 @@ pub struct Code<'a> {
     /// call, and whether it has one of the enum operation (5), which needs the class reified in a static
     /// initializer.
     pub(crate) reified_marker: bool,
+    /// The number of the file's committed inline ranges when the outermost source expansion began
+    /// (`BodyLines::with_committed`).
+    pub(crate) outer_ranges_start: usize,
     /// The null exit of the safe-call chain whose next link is being lowered (`a?.b` of `a?.b?.c`).
     pub(crate) chain_null: Option<usize>,
     /// The links of a safe-call chain keep their receivers in temporaries (`astore t; aload t;
     /// ifnull; aload t`), as one link of the chain cannot be folded into `dup`s.
     pub(crate) chain_temps: bool,
+    /// The inlined lambdas whose body is being lowered, innermost last: the lambda's key, which a
+    /// `return@label` to it names, the label after its value where such a return jumps with its
+    /// value, the value's descriptor, and whether a return jumped there.
+    pub(crate) lambda_returns: Vec<(u32, usize, String, bool)>,
+    /// The number of `try` bodies (with a `catch`) that the code being lowered is in.
+    pub(crate) try_bodies: u32,
     /// The safe-call chain whose last link is being lowered started with an inline call's value.
     pub(crate) chain_from_inline: bool,
+    /// The library expansion being lowered is the value of an erased parameter of another
+    /// expansion (`Object`), which takes its erased result without a cast.
+    pub(crate) erased_inline_argument: bool,
+    /// The next link of a safe-call chain asks the link that is its receiver for its temporary,
+    /// which that link takes once its own receiver is tested, before its access.
+    pub(crate) link_temp_request: bool,
+    /// The primitive value that the access of a safe call is compared with (`a?.f() == true`).
+    pub(crate) safe_compare: Option<(Expr<'a>, u32)>,
+    /// The bodies of inlined lambdas, innermost first: their start and end labels and the first
+    /// slot of their own locals, which `finish` numbers in the order they are first used.
+    pub(crate) renumber_regions: Vec<(usize, usize, u16)>,
+    pub(crate) link_temp_granted: Option<u16>,
     pub(crate) reified_enum: bool,
     /// How many references with a class the body being lowered has made, in order: the ordinal of the
     /// next one, which names it in the body of a public inline function (`Module::inline_reference`).
@@ -516,6 +665,28 @@ impl<'a> Code<'a> {
     /// Starts a line: a label at the current position, with the line number. Returns the label.
     pub fn line(&mut self, line: u32) -> usize {
         let label = self.here();
+        // A pending entry at this position that a new line of the body replaces gives its virtual
+        // line back.
+        if self.line_map.is_none()
+            && let Some(&(prev_label, prev_line)) = self.lines.last()
+            && self.pinned_line != Some(self.lines.len() - 1)
+            && self
+                .body_lines
+                .as_ref()
+                .is_some_and(|body| !body.is_mapped(line))
+            && self
+                .insns
+                .iter()
+                .rev()
+                .take_while(|insn| matches!(insn, Insn::Label(_)))
+                .any(|insn| matches!(insn, Insn::Label(found) if *found == prev_label))
+            && !self.lines[..self.lines.len() - 1]
+                .iter()
+                .any(|&(_, other)| other == prev_line)
+            && let Some(body) = self.body_lines.as_mut()
+        {
+            body.unmap(prev_line);
+        }
         let mapped = self.map_line(line);
         self.line_at(label, mapped);
         label
@@ -693,6 +864,7 @@ impl<'a> Code<'a> {
         // (0 same-PC entries) while preserving `line_again`/`line_forced` entries for the same line.
         if let Some(&(prev_label, prev_line)) = self.lines.last()
             && prev_line != line
+            && self.pinned_line != Some(self.lines.len() - 1)
             && self
                 .insns
                 .iter()
@@ -797,6 +969,41 @@ impl<'a> Code<'a> {
     }
 
     /// Drops a `getstatic Unit.INSTANCE` that is the last instruction; whether there was one.
+    /// kotlinc's pop-backward propagation for a discarded safe call of `Unit` value
+    /// (`getstatic Unit.INSTANCE; goto end; null: pop; aconst_null; end: pop`): the `Unit` push goes,
+    /// the null path's `aconst_null` becomes a `nop`, and the value's `pop` goes.
+    // Kotlin: compiler/backend/src/org/jetbrains/kotlin/codegen/optimization/PopBackwardPropagationTransformer.kt:transform
+    pub fn drop_safe_unit_value(&mut self) -> bool {
+        let real: Vec<usize> = self
+            .insns
+            .iter()
+            .enumerate()
+            .rev()
+            .filter(|(_, insn)| !matches!(insn, Insn::Label(_)))
+            .take(4)
+            .map(|(index, _)| index)
+            .collect();
+        let [null_value, pop, jump, unit] = real[..] else {
+            return false;
+        };
+        let (Insn::Jump(op::GOTO, end), Insn::Op(op::POP), Insn::Op(op::ACONST_NULL)) =
+            (&self.insns[jump], &self.insns[pop], &self.insns[null_value])
+        else {
+            return false;
+        };
+        let end = *end;
+        if !matches!(&self.insns[unit], Insn::Field(op::GETSTATIC, owner, name, _) if owner == "kotlin/Unit" && name == "INSTANCE")
+            || !self.insns[null_value + 1..]
+                .iter()
+                .any(|insn| matches!(insn, Insn::Label(label) if *label == end))
+        {
+            return false;
+        }
+        self.insns[null_value] = Insn::Op(op::NOP);
+        self.insns.remove(unit);
+        true
+    }
+
     pub fn drop_last_unit_push(&mut self) -> bool {
         let Some(at) = self
             .insns
@@ -814,6 +1021,11 @@ impl<'a> Code<'a> {
     }
 
     /// The line of the last line entry.
+    /// Drops the last line entry, wherever it is.
+    pub fn pop_line(&mut self) {
+        self.lines.pop();
+    }
+
     pub fn last_line(&self) -> Option<u32> {
         self.lines.last().map(|&(_, line)| line)
     }
@@ -862,6 +1074,17 @@ impl<'a> Code<'a> {
     }
 
     pub fn insn(&mut self, insn: Insn) {
+        // kotlinc compiles a source inline function in its own class's codegen and copies its
+        // bytecode, so the caller lists no `InnerClasses` entry for a class that only the body names
+        // (`LensGet$Companion` in `ZipkinTraces`), as for a library body.
+        // Kotlin: compiler/ir/backend.jvm/codegen/src/org/jetbrains/kotlin/backend/jvm/codegen/IrSourceCompilerForInline.kt:compileInlineFunction
+        if self.body_lines.is_some() {
+            self.inlined_names.extend(
+                crate::referenced_names(&insn)
+                    .into_iter()
+                    .filter(|name| name.contains('$')),
+            );
+        }
         if let Some(line) = self.trailing_unit_line.take()
             && matches!(insn, Insn::Jump(op::GOTO, _))
         {
@@ -964,6 +1187,56 @@ impl<'a> Code<'a> {
         )
     }
 
+    /// Whether the value that ends the code so far is the load of a local that kotlinc's bytecode
+    /// nullability analysis knows is not null: a parameter checked by `checkNotNullParameter`, a
+    /// value tested by `dup; ifnull` before it is stored, or a copy of either. Only locals stored
+    /// once are followed.
+    // Kotlin: compiler/backend/src/org/jetbrains/kotlin/codegen/optimization/nullCheck/RedundantNullCheckMethodTransformer.kt
+    // (derived from kotlinc output: `o?.let { t } ?: ""` jumps over the elvis's test, `o?.let {
+    // foo(t) } ?: ""` keeps it)
+    pub fn top_is_non_null_local(&self) -> bool {
+        let real = |insn: &Insn| !matches!(insn, Insn::Label(_) | Insn::Op(op::NOP | OPTIONAL_NOP));
+        let Some(mut end) = self.insns.iter().rposition(real) else {
+            return false;
+        };
+        for _ in 0..8 {
+            let Insn::Var(op::ALOAD, slot) = self.insns[end] else {
+                return false;
+            };
+            let stores: Vec<usize> = self.insns[..end]
+                .iter()
+                .enumerate()
+                .filter(|(_, insn)| matches!(insn, Insn::Var(op::ASTORE, s) if *s == slot))
+                .map(|(at, _)| at)
+                .collect();
+            match stores.as_slice() {
+                [] => {
+                    return self.insns[..end].windows(3).any(|w| {
+                        matches!(&w[0], Insn::Var(op::ALOAD, s) if *s == slot)
+                            && matches!(&w[2], Insn::Method(op::INVOKESTATIC, owner, name, ..)
+                                if owner == "kotlin/jvm/internal/Intrinsics"
+                                    && name == "checkNotNullParameter")
+                    });
+                }
+                [store] => {
+                    let Some(before) = self.insns[..*store].iter().rposition(real) else {
+                        return false;
+                    };
+                    match &self.insns[before] {
+                        Insn::Jump(op::IFNULL, _) => {
+                            return before > 0
+                                && matches!(self.insns[before - 1], Insn::Op(op::DUP));
+                        }
+                        Insn::Var(op::ALOAD, _) => end = before,
+                        _ => return false,
+                    }
+                }
+                _ => return false,
+            }
+        }
+        false
+    }
+
     pub fn has_insn_since_last_line(&self) -> bool {
         let Some(&(last_label, _)) = self.lines.last() else {
             return true;
@@ -1004,6 +1277,24 @@ impl<'a> Code<'a> {
         if called.ends_with(")Ljava/lang/Object;") {
             self.drop_checkcast();
         }
+    }
+
+    /// Removes a trailing unboxing (`checkcast Number; invokevirtual Number.intValue()`), leaving
+    /// the boxed value; whether there was one.
+    pub fn drop_unbox(&mut self) -> bool {
+        let n = self.insns.len();
+        if n >= 2
+            && let (
+                Insn::Type(op::CHECKCAST, cast),
+                Insn::Method(op::INVOKEVIRTUAL, owner, name, ..),
+            ) = (&self.insns[n - 2], &self.insns[n - 1])
+            && cast == owner
+            && name.ends_with("Value")
+        {
+            self.insns.truncate(n - 2);
+            return true;
+        }
+        false
     }
 
     pub fn drop_checkcast(&mut self) -> bool {
@@ -1067,6 +1358,12 @@ impl<'a> Code<'a> {
         self.next_slot += width(descriptor);
         self.parameter_end = self.parameter_end.max(self.next_slot);
         slot
+    }
+
+    /// Ends the parameters of a synthetic method whose slots are temporaries (a `$default` method
+    /// or constructor): its unused slots, such as the marker, stay, as JVM parameters do.
+    pub fn end_parameters(&mut self) {
+        self.parameter_end = self.parameter_end.max(self.next_slot);
     }
 
     /// Declares a parameter in the next free slot, from the start of the method.
@@ -1363,6 +1660,24 @@ impl<'a> Code<'a> {
         base
     }
 
+    /// The slots at or after `base` that a local keeps over a freed temporary below it
+    /// (`hole_local`), in order: an inline call's frame from `base` skips them.
+    pub fn holes_from(&self, base: u16) -> Vec<u16> {
+        let mut holes: Vec<u16> = self
+            .holes
+            .iter()
+            .copied()
+            .filter(|slot| *slot >= base)
+            .collect();
+        holes.sort_unstable();
+        holes
+    }
+
+    /// Advances the first free slot past `count` more slots of a frame that skips `holes`.
+    pub fn reserve_more(&mut self, count: u16) {
+        self.next_slot += count;
+    }
+
     /// Adds a local variable whose range has ended, to the table in the order of its ending.
     pub fn push_closed(&mut self, node: LocalVariableNode) {
         self.closed.push(node);
@@ -1485,10 +1800,17 @@ impl<'a> Code<'a> {
             })
             .chain(self.handlers.iter().map(|handler| handler.handler))
             .collect();
+        // A line entry between the store and another load keeps the temporary from becoming a
+        // `swap` (derived from kotlinc output: `?.let(lookup)` on a line of its own stores the
+        // receiver, marks the line, then loads `lookup` and the receiver).
+        let line_labels: HashSet<usize> = self.lines.iter().map(|&(label, _)| label).collect();
+        let mut lined = false;
         let mut load = store + 1;
         while let Some(insn) = self.insns.get(load) {
             match insn {
-                Insn::Label(label) if !targets.contains(label) => {}
+                Insn::Label(label) if !targets.contains(label) => {
+                    lined |= line_labels.contains(label);
+                }
                 Insn::Op(op::NOP | OPTIONAL_NOP) => {}
                 _ => break,
             }
@@ -1497,6 +1819,7 @@ impl<'a> Code<'a> {
         // `astore t; aload x; aload t` is `aload x; swap`.
         let mut swap_after: Option<usize> = None;
         if allow_swap
+            && !lined
             && store_opcode == op::ASTORE
             && matches!(self.insns.get(load), Some(Insn::Var(op::ALOAD, x)) if *x != slot)
             && matches!(self.insns.get(load + 1), Some(Insn::Var(op::ALOAD, s)) if *s == slot)
@@ -1548,6 +1871,134 @@ impl<'a> Code<'a> {
         }
         self.trailing_inline_only_nop = self.trailing_inline_only_nop.map(shift);
         true
+    }
+
+    /// Whether the value on top of the stack is known not to be null on every path that reaches
+    /// the end of the code, as kotlinc's nullability analysis knows it: a new object, a string
+    /// constant, a local whose last store is one of those, or a local read where its `ifnonnull`
+    /// test jumped (`getOrPut(k) { N() }`'s merged value). Straight-line paths only.
+    // Kotlin: compiler/backend/src/org/jetbrains/kotlin/codegen/optimization/nullCheck/RedundantNullCheckMethodTransformer.kt
+    pub fn stack_top_not_null(&self) -> bool {
+        let insns = &self.insns;
+        let skippable =
+            |insn: &Insn| matches!(insn, Insn::Label(_) | Insn::Op(op::NOP | OPTIONAL_NOP));
+        let jumps_to = |label: usize| -> Vec<usize> {
+            insns
+                .iter()
+                .enumerate()
+                .filter(|(_, insn)| matches!(insn, Insn::Jump(_, target) if *target == label))
+                .map(|(at, _)| at)
+                .collect()
+        };
+        // The producers of the value at `end` (exclusive): the fallthrough one and those of the
+        // `goto`s to the labels passed on the way back.
+        fn producers(
+            insns: &[Insn],
+            end: usize,
+            skippable: &dyn Fn(&Insn) -> bool,
+            jumps_to: &dyn Fn(usize) -> Vec<usize>,
+        ) -> Option<Vec<usize>> {
+            let mut at = end;
+            let mut found = Vec::new();
+            while at > 0 {
+                at -= 1;
+                let insn = &insns[at];
+                if let Insn::Label(label) = insn {
+                    for jump in jumps_to(*label) {
+                        if !matches!(insns[jump], Insn::Jump(op::GOTO, _)) {
+                            return None;
+                        }
+                        let before = insns[..jump].iter().rposition(|insn| !skippable(insn))?;
+                        found.push(before);
+                    }
+                    continue;
+                }
+                if skippable(insn) {
+                    continue;
+                }
+                if matches!(insn, Insn::Jump(op::GOTO, _)) {
+                    return Some(found);
+                }
+                found.push(at);
+                return Some(found);
+            }
+            None
+        }
+        fn not_null(
+            insns: &[Insn],
+            at: usize,
+            skippable: &dyn Fn(&Insn) -> bool,
+            jumps_to: &dyn Fn(usize) -> Vec<usize>,
+        ) -> bool {
+            match &insns[at] {
+                Insn::Ldc(kt_asm::symbols::Constant::String(_)) => true,
+                Insn::Method(op::INVOKESPECIAL, _, name, _, _) if name == "<init>" => true,
+                Insn::Var(op::ALOAD, slot) => {
+                    // Reached only from `aload slot; ifnonnull` jumps (after an unconditional
+                    // jump), or after the last store of a known value.
+                    let start = insns[..at]
+                        .iter()
+                        .rposition(|insn| !matches!(insn, Insn::Label(_)));
+                    let labels: Vec<usize> = insns[start.map_or(0, |s| s + 1)..at]
+                        .iter()
+                        .filter_map(|insn| match insn {
+                            Insn::Label(label) => Some(*label),
+                            _ => None,
+                        })
+                        .collect();
+                    let entries: Vec<usize> = labels.iter().flat_map(|l| jumps_to(*l)).collect();
+                    let unreachable_before = start.is_some_and(|s| {
+                        matches!(
+                            insns[s],
+                            Insn::Jump(op::GOTO, _) | Insn::Op(op::ARETURN | op::ATHROW)
+                        )
+                    });
+                    if unreachable_before && !entries.is_empty() {
+                        return entries.iter().all(|jump| {
+                            matches!(insns[*jump], Insn::Jump(op::IFNONNULL, _))
+                                && insns[..*jump]
+                                    .iter()
+                                    .rposition(|insn| !skippable(insn))
+                                    .is_some_and(|b| matches!(insns[b], Insn::Var(op::ALOAD, s) if s == *slot))
+                        });
+                    }
+                    if !entries.is_empty() {
+                        return false;
+                    }
+                    // The last store of the slot, on straight-line code.
+                    let mut back = at;
+                    while back > 0 {
+                        back -= 1;
+                        match &insns[back] {
+                            Insn::Label(label) if !jumps_to(*label).is_empty() => return false,
+                            Insn::Jump(..)
+                            | Insn::TableSwitch { .. }
+                            | Insn::LookupSwitch { .. } => {
+                                return false;
+                            }
+                            Insn::Var(op::ASTORE, s) if s == slot => {
+                                return insns[..back]
+                                    .iter()
+                                    .rposition(|insn| !skippable(insn))
+                                    .is_some_and(|b| {
+                                        !matches!(insns[b], Insn::Var(op::ALOAD, _))
+                                            && not_null(insns, b, skippable, jumps_to)
+                                    });
+                            }
+                            _ => {}
+                        }
+                    }
+                    false
+                }
+                _ => false,
+            }
+        }
+        match producers(insns, insns.len(), &skippable, &jumps_to) {
+            Some(found) if !found.is_empty() => found
+                .into_iter()
+                .all(|at| not_null(insns, at, &skippable, &jumps_to)),
+            _ => false,
+        }
     }
 
     /// A `nop` that kotlinc writes before its cleanup (the end of an inlined lambda or of an inline
@@ -1615,18 +2066,24 @@ impl<'a> Code<'a> {
                 *slot = i32::from(spill_end + offset);
             }
         }
+        let line_labels: HashSet<usize> = self.lines.iter().map(|&(label, _)| label).collect();
+        let (insns, locals) =
+            renumber_lambda_bodies(insns, locals, &self.renumber_regions, &line_labels);
         // The spill sites are instruction indices, so the `nop`s go after they are rewritten.
         let insns = remove_box_unbox(insns);
         let (insns, locals) = remove_boxed_locals(insns, locals, self.parameter_end);
         let insns = remove_null_casts(insns);
         let insns = simplify_known_safe_call_patterns(insns, &self.lines, &self.handlers);
+        let insns = fold_constant_locals(insns, self.parameter_end);
         let insns = optimize_temporary_vals(insns, &locals, &self.handlers, self.parameter_end);
+        let insns = remove_new_object_null_tests(insns, &locals);
         let (insns, locals) = remove_unused_local_variables(insns, locals, self.parameter_end);
         let (insns, lines, handlers) = eliminate_dead_code(insns, self.lines, self.handlers);
         let insns = remove_redundant_gotos(insns, &lines);
         let (insns, lines, handlers) = eliminate_dead_code(insns, lines, handlers);
         let lines = drop_duplicate_lines(&insns, lines);
         let insns = remove_redundant_nops(insns, &lines, &locals, &handlers);
+        let insns = negate_jumps_over_gotos(insns);
         CodeNode {
             label_count: self.label_count,
             insns,
@@ -1670,6 +2127,115 @@ impl<'a> Code<'a> {
             _ => op::ARETURN,
         });
     }
+}
+
+/// The locals of an inlined lambda's body, numbered in the order the body first uses them: kotlinc
+/// inlines the lambda's own method through a `LocalVariablesSorter`, which gives each local of the
+/// method a new slot when it first meets it. A body whose locals are used outside it (a slot kept
+/// across it) keeps its numbers.
+// Kotlin: compiler/backend/src/org/jetbrains/kotlin/codegen/inline/MethodInliner.kt:doInline
+fn renumber_lambda_bodies(
+    mut insns: Vec<Insn>,
+    mut locals: Vec<LocalVariableNode>,
+    regions: &[(usize, usize, u16)],
+    line_labels: &HashSet<usize>,
+) -> (Vec<Insn>, Vec<LocalVariableNode>) {
+    let position = |insns: &[Insn], label: usize| {
+        insns
+            .iter()
+            .position(|insn| matches!(insn, Insn::Label(l) if *l == label))
+    };
+    let wide = |opcode: i32| matches!(opcode, op::LLOAD | op::DLOAD | op::LSTORE | op::DSTORE);
+    for &(start, end, base) in regions {
+        let (Some(from), Some(to)) = (position(&insns, start), position(&insns, end)) else {
+            continue;
+        };
+        let base = i32::from(base);
+        // ASM's `LocalVariablesSorter.remap` keys a local by its index and its size, so a slot that
+        // the body uses first for an `int` and later for a `long` gets two new slots.
+        let mut mapping: HashMap<(i32, i32), i32> = HashMap::new();
+        let mut next = base;
+        for insn in &insns[from..to] {
+            let (slot, size) = match insn {
+                Insn::Var(opcode, slot) => (*slot, if wide(*opcode) { 2 } else { 1 }),
+                Insn::Iinc(slot, _) => (*slot, 1),
+                _ => continue,
+            };
+            if slot >= base && !mapping.contains_key(&(slot, size)) {
+                mapping.insert((slot, size), next);
+                next += size;
+            }
+        }
+        if mapping.iter().all(|((old, _), new)| old == new) {
+            continue;
+        }
+        let used_outside = insns.iter().enumerate().any(|(index, insn)| {
+            (index < from || index >= to)
+                && match insn {
+                    Insn::Var(_, slot) | Insn::Iinc(slot, _) => {
+                        mapping.contains_key(&(*slot, 1)) || mapping.contains_key(&(*slot, 2))
+                    }
+                    _ => false,
+                }
+        });
+        let label_inside = |insns: &[Insn], label: usize| {
+            position(insns, label).is_some_and(|at| at >= from && at <= to)
+        };
+        let local_size = |local: &LocalVariableNode| {
+            if matches!(local.descriptor.as_str(), "J" | "D") {
+                2
+            } else {
+                1
+            }
+        };
+        let local_outside = locals.iter().any(|local| {
+            mapping.contains_key(&(local.index, local_size(local)))
+                && !label_inside(&insns, local.start)
+        });
+        if used_outside || local_outside {
+            continue;
+        }
+        for insn in &mut insns[from..to] {
+            match insn {
+                Insn::Var(opcode, slot) => {
+                    let size = if wide(*opcode) { 2 } else { 1 };
+                    if let Some(new) = mapping.get(&(*slot, size)) {
+                        *slot = *new;
+                    }
+                }
+                Insn::Iinc(slot, _) => {
+                    if let Some(new) = mapping.get(&(*slot, 1)) {
+                        *slot = *new;
+                    }
+                }
+                _ => {}
+            }
+        }
+        for local in &mut locals {
+            if let Some(new) = mapping.get(&(local.index, local_size(local)))
+                && label_inside(&insns, local.start)
+            {
+                local.index = *new;
+            }
+        }
+    }
+    // The end labels mark nothing else: they go, so that the passes after see the body's value next
+    // to what follows it.
+    let ends: HashSet<usize> = regions
+        .iter()
+        .map(|&(_, end, _)| end)
+        .filter(|end| {
+            !line_labels.contains(end)
+                && !locals
+                    .iter()
+                    .any(|local| local.start == *end || local.end == *end)
+                && !insns
+                    .iter()
+                    .any(|insn| matches!(insn, Insn::Jump(_, target) if target == end))
+        })
+        .collect();
+    insns.retain(|insn| !matches!(insn, Insn::Label(label) if ends.contains(label)));
+    (insns, locals)
 }
 
 /// The slots that no instruction and no table entry uses are left out, and the slots above them
@@ -1754,6 +2320,140 @@ fn optimize_temporary_vals(
         if clear {
             removed.insert(store);
             removed.insert(load);
+        }
+    }
+    if removed.is_empty() {
+        return insns;
+    }
+    insns
+        .into_iter()
+        .enumerate()
+        .filter(|(index, _)| !removed.contains(index))
+        .map(|(_, insn)| insn)
+        .collect()
+}
+
+/// kotlinc's removal of the null test of a value that is known not to be null: a temporary tested
+/// with `astore t; aload t; ifnull L; aload t` whose value is a new object, built there or read from
+/// a local whose last store is a new object (`filter`'s or `associate`'s `destination` as the value of
+/// a safe-call link or an elvis's left side). The value stays on the stack; the line entries in
+/// between stay at the same place. The null path is kept only when other jumps reach it.
+// Kotlin: compiler/backend/src/org/jetbrains/kotlin/codegen/optimization/nullCheck/RedundantNullCheckMethodTransformer.kt
+fn remove_new_object_null_tests(insns: Vec<Insn>, locals: &[LocalVariableNode]) -> Vec<Insn> {
+    let skippable = |insn: &Insn| {
+        matches!(
+            insn,
+            Insn::Label(_) | Insn::Op(op::NOP | OPTIONAL_NOP) | Insn::Type(op::CHECKCAST, _)
+        )
+    };
+    let is_init = |insn: Option<&Insn>| matches!(insn, Some(Insn::Method(op::INVOKESPECIAL, _, name, _, _)) if name == "<init>");
+    let mut jumps: HashMap<usize, usize> = HashMap::new();
+    for insn in &insns {
+        match insn {
+            Insn::Jump(_, label) => *jumps.entry(*label).or_default() += 1,
+            Insn::TableSwitch {
+                default, labels, ..
+            }
+            | Insn::LookupSwitch {
+                default, labels, ..
+            } => {
+                for label in std::iter::once(default).chain(labels.iter()) {
+                    *jumps.entry(*label).or_default() += 1;
+                }
+            }
+            _ => {}
+        }
+    }
+    let next_real = |from: usize| -> Option<usize> {
+        let mut at = from + 1;
+        while let Some(insn) = insns.get(at) {
+            match insn {
+                Insn::Label(label) if jumps.contains_key(label) => return None,
+                Insn::Label(_) => at += 1,
+                _ => return Some(at),
+            }
+        }
+        None
+    };
+    let label_at: HashMap<usize, usize> = insns
+        .iter()
+        .enumerate()
+        .filter_map(|(at, insn)| match insn {
+            Insn::Label(label) => Some((*label, at)),
+            _ => None,
+        })
+        .collect();
+    let mut removed: HashSet<usize> = HashSet::new();
+    let known_new = |value: usize| match &insns[value] {
+        insn @ Insn::Method(..) => is_init(Some(insn)),
+        Insn::Var(op::ALOAD, local) => insns[..value]
+            .iter()
+            .rposition(|insn| matches!(insn, Insn::Var(op::ASTORE, s) if s == local))
+            .is_some_and(|local_store| {
+                is_init(
+                    insns[..local_store]
+                        .iter()
+                        .rev()
+                        .find(|insn| !skippable(insn)),
+                )
+            }),
+        _ => false,
+    };
+    for (store, insn) in insns.iter().enumerate() {
+        // A link of a chain folded into `dup`s: `dup; ifnull` of a new object goes.
+        if let Insn::Op(op::DUP) = insn
+            && let Some(test) = next_real(store)
+            && let Insn::Jump(op::IFNULL, _) = &insns[test]
+            && let Some(value) = insns[..store].iter().rposition(|insn| !skippable(insn))
+            && known_new(value)
+        {
+            removed.extend([store, test]);
+            continue;
+        }
+        let Insn::Var(op::ASTORE, slot) = insn else {
+            continue;
+        };
+        let Some(load) = next_real(store) else {
+            continue;
+        };
+        let Some(test) = next_real(load) else {
+            continue;
+        };
+        let Some(reload) = next_real(test) else {
+            continue;
+        };
+        let (Insn::Var(op::ALOAD, a), Insn::Jump(op::IFNULL, null), Insn::Var(op::ALOAD, b)) =
+            (&insns[load], &insns[test], &insns[reload])
+        else {
+            continue;
+        };
+        if a != slot || b != slot || jumps.get(null).copied().unwrap_or(0) < 2 {
+            continue;
+        }
+        // A slot that a named local holds here is not a temporary (a temporary may reuse the slot
+        // of a local whose scope has ended).
+        if locals.iter().any(|local| {
+            local.index == *slot
+                && label_at
+                    .get(&local.start)
+                    .is_none_or(|&start| start <= reload)
+                && label_at.get(&local.end).is_none_or(|&end| store < end)
+        }) {
+            continue;
+        }
+        // The temporary is read nowhere else before it is stored again.
+        let read_later = insns[reload + 1..]
+            .iter()
+            .take_while(|insn| !matches!(insn, Insn::Var(op::ASTORE, s) if s == slot))
+            .any(|insn| matches!(insn, Insn::Var(op::ALOAD, s) if s == slot));
+        if read_later {
+            continue;
+        }
+        let Some(value) = insns[..store].iter().rposition(|insn| !skippable(insn)) else {
+            continue;
+        };
+        if known_new(value) {
+            removed.extend([store, load, test, reload]);
         }
     }
     if removed.is_empty() {
@@ -1880,20 +2580,21 @@ pub fn is_nullable(ty: &Type) -> bool {
     }
 }
 
-/// Whether a type parameter's values may be null: its first bound may be.
+/// Whether a type parameter's values may be null: every bound may be (an absent bound is `Any?`;
+/// `where T : CharSequence?, T : Comparable<T>` is not nullable).
 fn type_parameter_nullable(id: TypeParamId) -> bool {
-    let bound = TYPE_PARAM_BOUNDS.with(|table| {
+    let bounds = TYPE_PARAM_BOUNDS.with(|table| {
         table
             .borrow()
             .get(id.0 as usize)
-            .and_then(|bounds| bounds.first().cloned())
+            .cloned()
+            .unwrap_or_default()
     });
-    match bound {
-        Some(Type::Class { nullable, .. }) => nullable,
-        Some(Type::Param { id, nullable, .. }) => nullable || type_parameter_nullable(id),
-        Some(_) => true,
-        None => true,
-    }
+    bounds.iter().all(|bound| match bound {
+        Type::Class { nullable, .. } => *nullable,
+        Type::Param { id, nullable, .. } => *nullable || type_parameter_nullable(*id),
+        _ => true,
+    })
 }
 
 thread_local! {
@@ -2200,8 +2901,15 @@ pub fn expression<'a>(
         code.free_temporaries(saved);
         return Ok(pushed);
     }
+    // A link of a safe-call chain that keeps its temporaries keeps its receiver's temporary after
+    // the call: the next link's temporary takes the next slot (derived from kotlinc output:
+    // `getOrNull(1)?.split(",")\n?.filter { }`, `safechain15s4`).
+    let kept_link = matches!(expr, Expr::Call { safe: true, .. })
+        && code.chain_null.is_some()
+        && code.chain_temps;
     if let Expr::Call { function, args, .. } = expr
         && !function.flags.inline
+        && !kept_link
         && args
             .iter()
             .any(|argument| matches!(argument, Argument::Vararg(..)))
@@ -2287,6 +2995,61 @@ fn expression_value<'a>(
         }
         return call_value_member(code, facades, receiver, function, args);
     }
+    // An inline member of a library class (`MatchResult.Destructured.component1()`, `@InlineOnly`) is
+    // expanded from the class's own method, whose `this` (slot 0) takes the receiver, as an
+    // extension's first parameter does.
+    // Kotlin: compiler/backend/src/org/jetbrains/kotlin/codegen/inline/InlineCodegen.kt:inlineCall
+    if let Expr::Call {
+        dispatch: Some(receiver),
+        extension: None,
+        function,
+        type_args,
+        args,
+        safe: false,
+        line,
+        ..
+    } = expr
+        && function.flags.inline
+        && function.flags.body_class.is_none()
+        && !function.flags.is_static
+        && function.receiver.is_none()
+        && let Owner::Class(class) = &function.owner
+        && facades.inline(function).is_none()
+        && !is_value_class_type(&receiver.ty())
+        && let Ok(member_descriptor) = function_descriptor(function)
+        && facades
+            .library_method(&class.internal_name(), &function.name, &member_descriptor)
+            .is_ok()
+    {
+        let mut flags = function.flags.clone();
+        flags.body_class = Some(class.internal_name());
+        let member = FunctionSymbol {
+            name: function.name.clone(),
+            owner: function.owner.clone(),
+            type_params: function.type_params.clone(),
+            receiver: Some(receiver.ty()),
+            params: function.params.clone(),
+            return_type: function.return_type.clone(),
+            visibility: function.visibility,
+            modality: function.modality,
+            flags,
+            jvm_name: function.jvm_name.clone(),
+            jvm_descriptor: Some(member_descriptor),
+            origin: function.origin,
+            declaration: function.declaration,
+            contract: Rc::clone(&function.contract),
+        };
+        code.call_result = descriptor(&expr.ty()).ok();
+        return crate::library::expand(
+            code,
+            facades,
+            &member,
+            type_args,
+            Some(receiver),
+            args,
+            *line,
+        );
+    }
     if let Expr::Call {
         dispatch,
         extension,
@@ -2309,6 +3072,9 @@ fn expression_value<'a>(
         Expr::Call { .. } => descriptor(&expr.ty()).ok(),
         _ => None,
     };
+    code.erased_result =
+        std::mem::take(&mut code.erased_argument) && matches!(expr, Expr::Call { .. });
+    let erased_result = code.erased_result;
     code.call_discarded =
         std::mem::take(&mut code.statement_call) && matches!(expr, Expr::Call { .. });
     let saved_anchor = code.lambda_anchor;
@@ -2376,7 +3142,18 @@ fn expression_value<'a>(
     {
         let wanted = descriptor(&expr.ty())?;
         if matches!(wanted.as_str(), "I" | "Z" | "C" | "J" | "D" | "F") {
+            // The line written after an inline call's expansion stays at the unboxing's cast
+            // (derived from kotlinc output: `?.let(check) == true`).
+            let inline = function.flags.inline && function.flags.body_class.is_some();
+            if inline {
+                code.line_after_expansion = false;
+            }
             let unboxed = crate::lambda::unbox_result(code, &wanted);
+            // That line is kotlinc's mark after the expansion: a constant compared next marks
+            // nothing new.
+            if inline {
+                code.line_reset_at = None;
+            }
             if let Some(line) = code.unbox_line.take() {
                 code.line_again(line);
             }
@@ -2388,6 +3165,7 @@ fn expression_value<'a>(
             && function.flags.body_class.is_some()
             && is_reference(&wanted)
             && wanted != OBJECT_DESCRIPTOR
+            && !erased_result
         {
             let Expr::Call { args, .. } = expr else {
                 unreachable!("matched as a call above");
@@ -2398,7 +3176,8 @@ fn expression_value<'a>(
                     Argument::Value(Expr::Lambda(_) | Expr::CallableReference { .. })
                 )
             });
-            if has_lambda && !std::mem::take(&mut code.expansion_erased_value) {
+            let erased_value = std::mem::take(&mut code.expansion_erased_value);
+            if has_lambda && !erased_value {
                 return Ok(wanted);
             }
             // An array is cast by its descriptor, a class by its name.
@@ -2407,6 +3186,7 @@ fn expression_value<'a>(
             } else {
                 wanted[1..wanted.len() - 1].to_owned()
             };
+            code.erased_value_cast = erased_value.then_some(code.insns.len());
             code.insn(Insn::Type(op::CHECKCAST, internal));
             return Ok(wanted);
         }
@@ -2494,11 +3274,34 @@ fn expression_inner<'a>(
                     code, facades, function, type_args, None, args, *line,
                 );
             }
+            // `array[i]` and `array[i] = v` on an array are its typed load and store.
+            // Kotlin: compiler/ir/backend.jvm/codegen/src/org/jetbrains/kotlin/backend/jvm/intrinsics/IrIntrinsicMethods.kt:arrayMethods
+            // (`ArrayGet`, `ArraySet`).
+            if let Some(receiver) = dispatch
+                && matches!(function.name.as_str(), "get" | "set")
+                && let Some(pushed) = array_access(code, facades, receiver, &function.name, args)?
+            {
+                return Ok(pushed);
+            }
             if let (Some(receiver), Owner::Class(class)) = (dispatch, &function.owner)
                 && class.internal_name() == "kotlin/Long"
                 && let Some(opcode) = long_operator(&function.name)
             {
                 return long_operation(code, facades, receiver, args, opcode);
+            }
+            // A `Double` operator on two primitive doubles is its JVM instruction.
+            // Kotlin: compiler/ir/backend.jvm/codegen/src/org/jetbrains/kotlin/backend/jvm/intrinsics/BinaryOp.kt
+            if let (Some(receiver), Owner::Class(class), [Argument::Value(argument)]) =
+                (dispatch, &function.owner, args.as_slice())
+                && class.internal_name() == "kotlin/Double"
+                && let Some(opcode) = double_operator(&function.name)
+                && descriptor(&receiver.ty()).is_ok_and(|d| d == "D")
+                && descriptor(&argument.ty()).is_ok_and(|d| d == "D")
+            {
+                expression(code, facades, receiver)?;
+                expression(code, facades, argument)?;
+                code.op(opcode);
+                return Ok("D".to_owned());
             }
             // A `toString` of a primitive is `String.valueOf` of it, as kotlinc has it (`n.toString()` of an `Int`).
             if let (Some(receiver), Owner::Class(class), "toString", []) =
@@ -2572,11 +3375,47 @@ fn expression_inner<'a>(
                 && class.internal_name() == "kotlin/Int"
                 && let Some(opcode) = int_operator(&function.name)
             {
-                if let Some(value) = constant_int(expr) {
+                // An operation on constants, `const val`s among them, is folded (`K + PK`).
+                if let Some(value) = constant_int_in(expr, Some(facades)) {
                     code.push_int(value);
                     return Ok("I".to_owned());
                 }
                 return int_operation(code, facades, receiver, args, opcode);
+            }
+            // `-x` of an `Int` is `ineg`.
+            // Kotlin: compiler/ir/backend.jvm/codegen/src/org/jetbrains/kotlin/backend/jvm/intrinsics/IrIntrinsicMethods.kt:unaryFunForPrimitives
+            if let (Some(receiver), Owner::Class(class), "unaryMinus", []) = (
+                dispatch,
+                &function.owner,
+                function.name.as_str(),
+                args.as_slice(),
+            ) && class.internal_name() == "kotlin/Int"
+            {
+                if expression(code, facades, receiver)? != "I" {
+                    return Err("`unaryMinus` of a boxed `Int` is not lowered yet".to_owned());
+                }
+                code.op(op::INEG);
+                return Ok("I".to_owned());
+            }
+            // `a and b`, `a or b`, `a xor b` of `Boolean`s: both values, then the `int` operation.
+            // Kotlin: compiler/ir/backend.jvm/codegen/src/org/jetbrains/kotlin/backend/jvm/intrinsics/IrIntrinsicMethods.kt:binaryOp
+            if let (Some(receiver), Owner::Class(class), [Argument::Value(argument)]) =
+                (dispatch, &function.owner, args.as_slice())
+                && class.internal_name() == "kotlin/Boolean"
+                && let Some(opcode) = match function.name.as_str() {
+                    "and" => Some(op::IAND),
+                    "or" => Some(op::IOR),
+                    "xor" => Some(op::IXOR),
+                    _ => None,
+                }
+            {
+                if expression(code, facades, receiver)? != "Z"
+                    || expression(code, facades, argument)? != "Z"
+                {
+                    return Err("a Boolean operator on another value is not lowered yet".to_owned());
+                }
+                code.op(opcode);
+                return Ok("Z".to_owned());
             }
             if let (Some(Expr::GetLocal { id, .. }), "invoke") =
                 (dispatch.as_deref(), function.name.as_str())
@@ -2716,6 +3555,30 @@ fn expression_inner<'a>(
                 ));
                 return Ok(format!("L{range_class};"));
             }
+            // `a..<b` on primitives (`Int.rangeUntil(Int)`) is the library's `until` extension
+            // (derived from kotlinc output: `RangesKt.until(II)`, `UriKt.normalizePath`).
+            if let (Some(receiver), Owner::Class(class)) = (dispatch, &function.owner)
+                && function.name == "rangeUntil"
+                && let [Argument::Value(end)] = args.as_slice()
+                && let Some((range_class, elem_desc)) = match class.internal_name().as_str() {
+                    "kotlin/Int" => Some(("kotlin/ranges/IntRange", "I")),
+                    "kotlin/Long" => Some(("kotlin/ranges/LongRange", "J")),
+                    "kotlin/Char" => Some(("kotlin/ranges/CharRange", "C")),
+                    _ => None,
+                }
+                && descriptor(&end.ty()).as_deref() == Ok(elem_desc)
+            {
+                expression(code, facades, receiver)?;
+                expression(code, facades, end)?;
+                code.insn(Insn::Method(
+                    op::INVOKESTATIC,
+                    "kotlin/ranges/RangesKt".to_owned(),
+                    "until".to_owned(),
+                    format!("({elem_desc}{elem_desc})L{range_class};"),
+                    false,
+                ));
+                return Ok(format!("L{range_class};"));
+            }
             // `Boolean.not()` (`!flag`, `predicate(x).not()`): branch to 1 or 0, as kotlinc compiles it.
             if let (Some(receiver), Owner::Class(class)) = (dispatch, &function.owner)
                 && class.internal_name() == "kotlin/Boolean"
@@ -2733,11 +3596,14 @@ fn expression_inner<'a>(
                 code.mark(end);
                 return Ok("Z".to_owned());
             }
-            // `Any?.toString()` on a nullable (not platform/flexible) receiver is `String.valueOf(Object)`.
+            // `Any?.toString()` on a nullable (not platform/flexible) receiver is `String.valueOf(Object)`;
+            // a type parameter with a nullable bound (`T`, `T : CharSequence?`) is such a receiver
+            // (derived from kotlinc output: `t.toString()` of `T : CharSequence?` is `String.valueOf`).
             if let Some(receiver) = dispatch
                 && function.name == "toString"
                 && args.is_empty()
-                && receiver.ty().is_marked_nullable()
+                && (receiver.ty().is_marked_nullable()
+                    || matches!(receiver.ty(), Type::Param { .. }) && is_nullable(&receiver.ty()))
             {
                 expression(code, facades, receiver)?;
                 code.insn(Insn::Method(
@@ -3178,7 +4044,7 @@ fn expression_inner<'a>(
             local_number,
             local_path,
             ..
-        } if crate::reference::is_member_property(property) && !code.reference_reflect => {
+        } if crate::reference::is_member_property(property) => {
             code.reference_number = (*local_number != 0).then_some(*local_number);
             code.reference_path = local_path.clone();
             let res = crate::reference::property_instance(code, facades, property, *line);
@@ -3217,6 +4083,14 @@ fn expression_inner<'a>(
             code.reference_path.clear();
             res
         }
+        Expr::Equality {
+            operator: kt_front::fir::EqualityOperator::Equals,
+            left,
+            right,
+            line,
+        } if is_safe_primitive_equality(left, right) => {
+            safe_primitive_equality(code, facades, left, right, *line)
+        }
         // `b == true` of a `Boolean?` is the value of `Intrinsics.areEqual` with the boxed
         // primitive, as kotlinc has it.
         Expr::Equality {
@@ -3231,8 +4105,25 @@ fn expression_inner<'a>(
                 .iter()
                 .any(|side| descriptor(&side.ty()).is_ok_and(|d| d == "Z")) =>
         {
+            // The equality is a call: a constant or local operand marks its own line, and the call
+            // marks its start line again before `areEqual` (derived from kotlinc output: `(a ?: b)
+            // == true` over lines, `letelvis15s4`).
+            // Kotlin: compiler/ir/backend.jvm/codegen/src/org/jetbrains/kotlin/backend/jvm/codegen/ExpressionCodegen.kt:visitConst
+            let start = expr_start_line(left);
             reference_operand(code, facades, left)?;
+            if let Expr::Const { line, .. } | Expr::GetLocal { line, .. } = right.as_ref()
+                && *line > start
+                && start != 0
+            {
+                let mapped = code.map_line(*line);
+                code.line_mark(mapped);
+            }
             reference_operand(code, facades, right)?;
+            if start != 0 && code.last_line() != Some(code.map_line(start)) && right.line() > start
+            {
+                let mapped = code.map_line(start);
+                code.line_mark(mapped);
+            }
             code.insn(Insn::Method(
                 op::INVOKESTATIC,
                 "kotlin/jvm/internal/Intrinsics".to_owned(),
@@ -3925,8 +4816,11 @@ fn expression_inner<'a>(
             Ok("Ljava/lang/String;".to_owned())
         }
         Expr::GetProperty {
-            property, dispatch, ..
-        } => get_property(code, facades, property, dispatch.as_deref()),
+            property,
+            dispatch,
+            line,
+            ..
+        } => get_property(code, facades, property, dispatch.as_deref(), *line),
         Expr::SetProperty {
             property,
             dispatch,
@@ -3984,11 +4878,87 @@ fn expression_inner<'a>(
             Ok("V".to_owned())
         }
         Expr::Throw { value, line } => {
-            expression(code, facades, value)?;
+            // An `if` thrown is a value of the expected `Throwable`: each branch is cast to it
+            // (derived from kotlinc output: `throw if (e is F) e else F(..)` has `checkcast
+            // Throwable` in both branches, `BiDiBodyLensSpec.toLens$lambda$0`).
+            // A branch smart-cast from a value that is a `Throwable` already is not cast to its
+            // smart type: fir2ir casts it only where the expected type needs it.
+            let stripped;
+            let value: &Expr<'a> = match value.as_ref() {
+                Expr::If {
+                    condition,
+                    then,
+                    otherwise: Some(otherwise),
+                    ty,
+                    line,
+                } if throwable_smart_cast(facades, then).is_some()
+                    || throwable_smart_cast(facades, otherwise).is_some() =>
+                {
+                    let strip = |branch: &Expr<'a>| {
+                        throwable_smart_cast(facades, branch)
+                            .cloned()
+                            .unwrap_or_else(|| branch.clone())
+                    };
+                    stripped = Expr::If {
+                        condition: condition.clone(),
+                        then: Box::new(strip(then)),
+                        otherwise: Some(Box::new(strip(otherwise))),
+                        ty: ty.clone(),
+                        line: *line,
+                    };
+                    &stripped
+                }
+                other => other,
+            };
+            expression_returning(code, facades, value, "Ljava/lang/Throwable;")?;
             if is_control_flow(value) {
                 code.line(*line);
             }
             code.op(op::ATHROW);
+            Ok("V".to_owned())
+        }
+        // A `return@label` of an inlined lambda leaves the lambda's body with its value, which goes to
+        // the end of the body, where the lambda's value is (kotlinc's `iconst_0; goto` to the test
+        // of `filter`'s predicate; derived from kotlinc output, `DefaultCookieStorage.retrieve`).
+        Expr::Return { target, value, line }
+            if code
+                .lambda_returns
+                .iter()
+                .any(|(key, ..)| key == target) =>
+        {
+            let index = code
+                .lambda_returns
+                .iter()
+                .rposition(|(key, ..)| key == target)
+                .expect("a lambda with the target is found");
+            let (label, wanted) = (
+                code.lambda_returns[index].1,
+                code.lambda_returns[index].2.clone(),
+            );
+            code.lambda_returns[index].3 = true;
+            if let Some(value) = value {
+                let descriptor = expression(code, facades, value)?;
+                if wanted == "V" {
+                    discard(code, &descriptor);
+                } else if descriptor != wanted
+                    && !(descriptor.starts_with(['L', '[']) && wanted.starts_with(['L', '[']))
+                {
+                    if !descriptor.starts_with(['L', '['])
+                        && crate::lambda::boxed(&descriptor) == wanted
+                    {
+                        crate::lambda::box_value(code, &descriptor);
+                    } else {
+                        return Err(format!(
+                            "a return of {descriptor} from an inlined lambda of {wanted} is not lowered yet (line {line})"
+                        ));
+                    }
+                }
+            } else if wanted != "V" {
+                return Err(format!(
+                    "a return without a value from an inlined lambda of {wanted} is not lowered yet (line {line})"
+                ));
+            }
+            code.insn(Insn::Jump(op::GOTO, label));
             Ok("V".to_owned())
         }
         // A `return` of an inline function being expanded (or of a lambda inside it) leaves the expansion with
@@ -4039,15 +5009,61 @@ fn expression_inner<'a>(
                         && code.frames.is_empty()
                         && platform_text(value).is_some();
                     let check = platform_check.then(|| PlatformCheck::begin(code));
-                    let mut descriptor = expression(code, facades, value)?;
+                    // A library expansion's generic value is checked before its cast
+                    // (`library::expand`).
+                    code.checked_before_cast = false;
+                    if platform_check
+                        && matches!(value.as_ref(), Expr::Call { function, .. } if function.flags.inline)
+                    {
+                        code.check_before_cast = platform_text(value).map(|text| (code.library_depth + 1, text));
+                    }
+                    // A value returned from a `try` body is held in a temporary taken before it is
+                    // computed, which kotlinc's optimizations remove: its slot stays taken (the
+                    // `catch` takes it again), and the `nop` that ends an expansion stays before the
+                    // return, which marks its line again (derived from kotlinc output, `compslot15s4`).
+                    let try_return = code.try_bodies > 0 && code.frames.is_empty() && !code.is_lambda;
+                    let saved = code.save_slots();
+                    if try_return {
+                        let returned = code
+                            .function_descriptor
+                            .rfind(')')
+                            .map(|close| code.function_descriptor[close + 1..].to_owned())
+                            .unwrap_or_default();
+                        code.temporary(&returned);
+                    }
+                    // An `if` returned for a supertype of its own class casts each branch, as an
+                    // expression body's does (`return if (c) { .. } else ".."` as `CharSequence`).
+                    let wanted_return = code
+                        .function_descriptor
+                        .rfind(')')
+                        .map(|close| code.function_descriptor[close + 1..].to_owned())
+                        .filter(|_| !code.is_lambda && code.frames.is_empty());
+                    let mut descriptor = match wanted_return {
+                        Some(wanted) if matches!(value.as_ref(), Expr::If { .. }) => {
+                            expression_returning(code, facades, value, &wanted)?
+                        }
+                        _ => expression(code, facades, value)?,
+                    };
+                    if try_return {
+                        code.free_temporaries(saved);
+                    }
+                    code.check_before_cast = None;
+                    let checked_before_cast = std::mem::take(&mut code.checked_before_cast);
                     let check = check.map(|check| check.end(code));
                     // The value of an `@InlineOnly` call is returned without the `nop` that ends its expansion.
-                    if code.expansion_inline_only && matches!(value.as_ref(), Expr::Call { .. }) {
+                    if code.expansion_inline_only
+                        && matches!(value.as_ref(), Expr::Call { .. })
+                        && !try_return
+                    {
                         code.drop_last_nop();
+                    }
+                    if try_return && *line != 0 && code.ends_with_nop() {
+                        code.line_again(*line);
                     }
                     // A platform value returned for a non-null type is checked, as an expression
                     // body's is.
                     if code.returns_non_null
+                        && !checked_before_cast
                         && !code.is_lambda
                         && code.frames.is_empty()
                         && (descriptor.starts_with('L') || descriptor.starts_with('['))
@@ -4567,6 +5583,25 @@ fn constant_int_in(expr: &Expr<'_>, facades: Option<&Module<'_>>) -> Option<i32>
             return Some(n);
         }
     }
+    // A Java `static final int` field with a `ConstantValue` (`Deflater.DEFLATED`) is a compile-time
+    // constant too: `Deflater.DEFLATED.toByte()` is `bipush 8` in kotlinc 2.4.21 output (derived).
+    if let Some(facades) = facades
+        && let Expr::GetProperty {
+            property: kt_front::fir::PropertyTarget::Property(symbol),
+            extension: None,
+            dispatch,
+            ..
+        } = expr
+        && symbol.java_field
+        && symbol.is_static
+        && (dispatch.is_none() || matches!(dispatch.as_deref(), Some(Expr::Object { .. })))
+        && let Owner::Class(class) = &symbol.owner
+        && descriptor(&symbol.ty).ok().as_deref() == Some("I")
+        && let Some(Constant::Int(n)) =
+            facades.java_const_value(&jvm_name(&class.internal_name()), &symbol.name)
+    {
+        return Some(n);
+    }
     match expr {
         Expr::Const {
             value: kt_front::fir::Constant::Int(number),
@@ -4584,18 +5619,40 @@ fn constant_int_in(expr: &Expr<'_>, facades: Option<&Module<'_>>) -> Option<i32>
             let [Argument::Value(right)] = args.as_slice() else {
                 return None;
             };
-            let (left, right) = (constant_int(left)?, constant_int(right)?);
+            let (left, right) = (
+                constant_int_in(left, facades)?,
+                constant_int_in(right, facades)?,
+            );
+            // Kotlin: compiler/frontend.common/src/org/jetbrains/kotlin/resolve/constants/evaluate/OperationsMapGenerated.kt:evalBinaryOp
+            // (`Int` `shl`/`shr`/`ushr`/`and`/`or`/`xor` as on the JVM: the shift distance is masked to 5 bits).
             match function.name.as_str() {
                 "plus" => Some(left.wrapping_add(right)),
                 "minus" => Some(left.wrapping_sub(right)),
                 "times" => Some(left.wrapping_mul(right)),
                 "div" if right != 0 => Some(left.wrapping_div(right)),
                 "rem" if right != 0 => Some(left.wrapping_rem(right)),
+                "shl" => Some(left.wrapping_shl(right as u32)),
+                "shr" => Some(left.wrapping_shr(right as u32)),
+                "ushr" => Some((left as u32).wrapping_shr(right as u32) as i32),
+                "and" => Some(left & right),
+                "or" => Some(left | right),
+                "xor" => Some(left ^ right),
                 _ => None,
             }
         }
         _ => None,
     }
+}
+
+fn double_operator(name: &str) -> Option<i32> {
+    Some(match name {
+        "plus" => op::DADD,
+        "minus" => op::DSUB,
+        "times" => op::DMUL,
+        "div" => op::DDIV,
+        "rem" => op::DREM,
+        _ => return None,
+    })
 }
 
 fn long_operator(name: &str) -> Option<i32> {
@@ -4605,6 +5662,13 @@ fn long_operator(name: &str) -> Option<i32> {
         "times" => op::LMUL,
         "div" => op::LDIV,
         "rem" => op::LREM,
+        // Kotlin: compiler/ir/backend.jvm/codegen/src/org/jetbrains/kotlin/backend/jvm/intrinsics/IrIntrinsicMethods.kt:binaryOp
+        "shl" => op::LSHL,
+        "shr" => op::LSHR,
+        "ushr" => op::LUSHR,
+        "and" => op::LAND,
+        "or" => op::LOR,
+        "xor" => op::LXOR,
         _ => return None,
     })
 }
@@ -4623,8 +5687,26 @@ fn long_operation<'a>(
     if expression(code, facades, receiver)? != "J" {
         return Err("a Long operator over a boxed Long is not lowered yet".to_owned());
     }
+    // A shift distance stays an `int`.
+    // Kotlin: compiler/ir/backend.jvm/codegen/src/org/jetbrains/kotlin/backend/jvm/intrinsics/BinaryOp.kt:toCallable
+    let shift = matches!(opcode, op::LSHL | op::LSHR | op::LUSHR);
+    // An integer literal is typed by the expected `Long` (K2 resolves `x + 1` to `plus(Long)` with the
+    // literal converted), so it is a long constant: `lconst_1`, not `iconst_1; i2l` (derived from kotlinc
+    // output).
+    // A shift distance literal stays an `int` (below).
+    if !shift
+        && let Expr::Const {
+            value: kt_front::fir::Constant::Int(number),
+            ..
+        } = argument
+    {
+        constant(code, &kt_front::fir::Constant::Long(i64::from(*number)))?;
+        code.op(opcode);
+        return Ok("J".to_owned());
+    }
     match expression(code, facades, argument)?.as_str() {
         "J" => {}
+        "I" if shift => {}
         "I" => code.op(op::I2L),
         _ => {
             return Err(
@@ -4636,6 +5718,94 @@ fn long_operation<'a>(
     Ok("J".to_owned())
 }
 
+/// `array.get(i)` / `array.set(i, v)` on a JVM array: the array, the index (and the value), then the
+/// typed `xaload` / `xastore`. `None` when the receiver is not an array, or when the element is a
+/// type parameter (its erased load would need a cast, not lowered yet).
+fn array_access<'a>(
+    code: &mut Code<'a>,
+    facades: &Module<'a>,
+    receiver: &Expr<'a>,
+    name: &str,
+    args: &[Argument<'a>],
+) -> Result<Option<String>, String> {
+    let Type::Class {
+        id,
+        args: type_args,
+        ..
+    } = receiver.ty()
+    else {
+        return Ok(None);
+    };
+    let primitive = matches!(
+        id.internal_name().as_str(),
+        "kotlin/ByteArray"
+            | "kotlin/ShortArray"
+            | "kotlin/IntArray"
+            | "kotlin/LongArray"
+            | "kotlin/FloatArray"
+            | "kotlin/DoubleArray"
+            | "kotlin/CharArray"
+            | "kotlin/BooleanArray"
+    );
+    if !primitive && id.internal_name() != "kotlin/Array" {
+        return Ok(None);
+    }
+    let Ok(array) = descriptor(&receiver.ty()) else {
+        return Ok(None);
+    };
+    let Some(element) = array.strip_prefix('[').map(str::to_owned) else {
+        return Ok(None);
+    };
+    if !primitive
+        && type_args
+            .iter()
+            .any(|argument| !matches!(argument, TypeArg::Type(_, Type::Class { .. })))
+    {
+        return Ok(None);
+    }
+    let (load, store) = match element.as_str() {
+        "B" | "Z" => (op::BALOAD, op::BASTORE),
+        "S" => (op::SALOAD, op::SASTORE),
+        "C" => (op::CALOAD, op::CASTORE),
+        "I" => (op::IALOAD, op::IASTORE),
+        "J" => (op::LALOAD, op::LASTORE),
+        "F" => (op::FALOAD, op::FASTORE),
+        "D" => (op::DALOAD, op::DASTORE),
+        _ => (op::AALOAD, op::AASTORE),
+    };
+    match (name, args) {
+        ("get", [Argument::Value(index)]) => {
+            if expression(code, facades, receiver)? != array {
+                return Err(
+                    "an array read on a value of another type is not lowered yet".to_owned(),
+                );
+            }
+            if expression(code, facades, index)? != "I" {
+                return Err("an array index of another type is not lowered yet".to_owned());
+            }
+            code.op(load);
+            Ok(Some(element))
+        }
+        ("set", [Argument::Value(index), Argument::Value(value)]) => {
+            if expression(code, facades, receiver)? != array {
+                return Err(
+                    "an array write on a value of another type is not lowered yet".to_owned(),
+                );
+            }
+            if expression(code, facades, index)? != "I" {
+                return Err("an array index of another type is not lowered yet".to_owned());
+            }
+            let pushed = expression(code, facades, value)?;
+            if primitive && pushed != element {
+                return Err("an array element of another type is not lowered yet".to_owned());
+            }
+            code.op(store);
+            Ok(Some("V".to_owned()))
+        }
+        _ => Ok(None),
+    }
+}
+
 fn int_operator(name: &str) -> Option<i32> {
     Some(match name {
         "plus" => op::IADD,
@@ -4643,6 +5813,13 @@ fn int_operator(name: &str) -> Option<i32> {
         "times" => op::IMUL,
         "div" => op::IDIV,
         "rem" => op::IREM,
+        // Kotlin: compiler/ir/backend.jvm/codegen/src/org/jetbrains/kotlin/backend/jvm/intrinsics/IrIntrinsicMethods.kt:binaryOp
+        "shl" => op::ISHL,
+        "shr" => op::ISHR,
+        "ushr" => op::IUSHR,
+        "and" => op::IAND,
+        "or" => op::IOR,
+        "xor" => op::IXOR,
         _ => return None,
     })
 }
@@ -5092,6 +6269,45 @@ fn set_property<'a>(
     Ok(())
 }
 
+/// The receiver of an access to an object's static backing field, from the object's own code. The
+/// default accessor of a property is replaced by the field with the receiver coerced to `Unit`
+/// (`patchReceiver`): a method's own `this` is discarded with no code, and any other receiver (the
+/// object named as `S.a`, or `this` in a lambda, the singleton) is computed and popped
+/// (`getstatic INSTANCE; pop`). A private property is a field access from the start, whose receiver
+/// is dropped (`RemapObjectFieldAccesses`), so it has no code (derived from kotlinc output, measured
+/// on `objprop15r35d`: `S.b` and `b` in a lambda are a bare `getstatic`).
+// Kotlin: compiler/ir/backend.jvm/lower/src/org/jetbrains/kotlin/backend/jvm/lower/JvmPropertiesLowering.kt:patchReceiver
+// Kotlin: compiler/ir/backend.jvm/lower/src/org/jetbrains/kotlin/backend/jvm/lower/MoveCompanionObjectFieldsLowering.kt:RemapObjectFieldAccesses
+fn object_field_receiver<'a>(
+    code: &mut Code<'a>,
+    facades: &Module<'a>,
+    symbol: &kt_front::symbols::PropertySymbol<'a>,
+    receiver: &Expr<'a>,
+) -> Result<(), String> {
+    if symbol.visibility == kt_front::symbols::Visibility::Private {
+        return Ok(());
+    }
+    let own_this = match receiver {
+        Expr::This {
+            target: kt_front::fir::ThisTarget::Class(class),
+            ..
+        }
+        | Expr::Object {
+            class,
+            implicit: true,
+            companion_of: None,
+            ..
+        } => code.this_class.as_deref() == Some(class.internal_name().as_str()),
+        _ => false,
+    };
+    if own_this && code.this_slot.is_some() && !code.foreign_this {
+        return Ok(());
+    }
+    let pushed = expression(code, facades, receiver)?;
+    discard(code, &pushed);
+    Ok(())
+}
+
 /// An assignment to a `var` of a source class: inside the class (on its `this`) the field is stored
 /// directly; any other value of the class goes through its setter, as kotlinc does.
 fn set_source_property<'a>(
@@ -5108,6 +6324,28 @@ fn set_source_property<'a>(
     let owner_name = owner.internal_name();
     let inside = matches!(receiver, Expr::This { .. })
         && code.this_class.as_deref() == Some(owner_name.as_str());
+    // The backing field of an object's property is static: code of the object (its methods and the
+    // lambdas they hold) stores it with `putstatic`, after the receiver's discarded value. An inline
+    // function keeps the setter.
+    // Kotlin: compiler/ir/backend.jvm/lower/src/org/jetbrains/kotlin/backend/jvm/lower/JvmPropertiesLowering.kt:isDefaultAccessorForCompanionPropertyBackingFieldOnCurrentClass, substituteSetter
+    if is_object_class(&owner_name)
+        && !code.public_inline
+        && !code.foreign_this
+        && (inside
+            || code.this_class.as_deref() == Some(owner_name.as_str())
+            || code.this_class.is_none() && code.owner == owner_name)
+    {
+        object_field_receiver(code, facades, symbol, receiver)?;
+        let pushed = expression(code, facades, value)?;
+        checkcast_parameter(code, value, &pushed, &symbol.ty)?;
+        code.insn(Insn::Field(
+            op::PUTSTATIC,
+            owner_name,
+            symbol.name.clone(),
+            descriptor,
+        ));
+        return Ok(());
+    }
     if inside {
         load_this(code, owner)?;
         let pushed = expression(code, facades, value)?;
@@ -5129,12 +6367,18 @@ fn set_source_property<'a>(
     expression(code, facades, receiver)?;
     let pushed = expression(code, facades, value)?;
     checkcast_parameter(code, value, &pushed, &symbol.ty)?;
+    // The setter of an interface's `var` is called through the interface.
+    let interface = owner_is_interface(facades, owner);
     code.insn(Insn::Method(
-        op::INVOKEVIRTUAL,
+        if interface {
+            op::INVOKEINTERFACE
+        } else {
+            op::INVOKEVIRTUAL
+        },
         owner_name,
         setter_name(&symbol.name),
         format!("({descriptor})V"),
-        false,
+        interface,
     ));
     Ok(())
 }
@@ -5260,6 +6504,12 @@ fn erased_class(ty: &Type) -> Option<ClassId> {
 fn receiver_class(receiver: &Expr<'_>) -> Option<ClassId> {
     match receiver.ty() {
         Type::Class { id, .. } => Some(id),
+        // A platform value of a Java class (`ConcurrentHashMap.keys`, a `KeySetView!`) is read
+        // through its own class.
+        Type::Flexible(lower, _) => match *lower {
+            Type::Class { id, .. } => Some(id),
+            _ => None,
+        },
         _ => None,
     }
 }
@@ -5269,6 +6519,7 @@ fn get_property<'a>(
     facades: &Module<'a>,
     property: &kt_front::fir::PropertyTarget<'a>,
     dispatch: Option<&Expr<'a>>,
+    line: u32,
 ) -> Result<String, String> {
     if let (kt_front::fir::PropertyTarget::Property(symbol), Some(receiver)) = (property, dispatch)
         && symbol.name == "code"
@@ -5349,6 +6600,12 @@ fn get_property<'a>(
         let receiver =
             dispatch.ok_or_else(|| format!("the getter {} needs a receiver", getter.name))?;
         expression(code, facades, receiver)?;
+        // The getter is a call: its name on a line of its own (`Duration.between(\n a,\n b\n).seconds`)
+        // marks that line at the call, after the receiver (derived from kotlinc output, `letelvis15s4`).
+        if line != 0 && receiver.line() != 0 && line != receiver.line() {
+            let mapped = code.map_line(line);
+            code.line_mark(mapped);
+        }
         let descriptor = function_descriptor(getter)?;
         let owner = receiver_class(receiver).unwrap_or_else(|| class.clone());
         let interface = owner_is_interface(facades, &owner);
@@ -5552,6 +6809,7 @@ fn get_property<'a>(
             descriptor.clone(),
         ));
     } else if through_value && is_object_class(&owner) {
+        object_field_receiver(code, facades, symbol, receiver)?;
         code.insn(Insn::Field(
             op::GETSTATIC,
             owner,
@@ -5600,17 +6858,31 @@ fn get_property<'a>(
             );
             return Ok("I".to_owned());
         }
+        // A getter on a line of its own after its receiver (`xs.filter { }\n.values`): the chain
+        // starts on its receiver's first line, and the getter's call marks its own line after the
+        // receiver, as kotlinc's `visitCall` marks a call after its arguments (derived from kotlinc
+        // output, `chainproplines15s3c`).
+        // Kotlin: compiler/ir/backend.jvm/codegen/src/org/jetbrains/kotlin/backend/jvm/codegen/ExpressionCodegen.kt:visitCall
+        let receiver_start = expr_start_line(receiver);
+        let own_line = line != 0 && receiver.line() != 0 && line != receiver.line();
+        if own_line && receiver_start != 0 && receiver_start < line {
+            code.line(receiver_start);
+        }
         let pushed = expression(code, facades, receiver)?;
         // A built-in class that is a Java class (`String.length`) has the Java method under the
         // property's own name; a Kotlin property has its getter. The receiver's class names it.
         let named = receiver_class(receiver).unwrap_or_else(|| class.clone());
         let java_name = jvm_name(&named.internal_name());
-        if matches!(receiver, Expr::Call { .. })
+        // So is an erased generic property (`entry.value.length` of a `Map.Entry<String, String>`).
+        if matches!(receiver, Expr::Call { .. } | Expr::GetProperty { .. })
             && pushed.starts_with('L')
             && pushed != format!("L{java_name};")
             && java_name != "java/lang/Object"
         {
             code.insn(Insn::Type(op::CHECKCAST, java_name.clone()));
+        }
+        if own_line {
+            code.line(line);
         }
         let (owner, name) = if java_name != named.internal_name()
             && matches!(symbol.origin, Origin::Builtin)
@@ -5724,7 +6996,26 @@ pub fn push_argument<'a>(
         } => &**operand,
         other => other,
     };
-    let mut pushed = expression(code, facades, value)?;
+    let check_slots = function
+        .params
+        .get(index)
+        .and_then(|parameter| reserve_platform_check(code, value, &parameter.ty));
+    // A generic value given to an erased parameter is passed as the `Object` it is: kotlinc
+    // coerces a call's value to the parameter's JVM type only (derived from kotlinc output:
+    // `l.elementAt(0) to l.elementAtOrNull(1)` has no `checkcast`, `ParametersKt.toParameter`).
+    code.erased_argument = function.params.get(index).is_some_and(|parameter| {
+        matches!(parameter.ty, Type::Param { .. })
+            && parameter_descriptor(parameter).as_deref() == Ok(OBJECT_DESCRIPTOR)
+    });
+    let pushed = expression(code, facades, value);
+    if let Some(saved) = check_slots {
+        code.free_temporaries(saved);
+    }
+    let mut pushed = pushed?;
+    // A platform local given to a non-null parameter is checked as an extension receiver is.
+    if let Some(parameter) = function.params.get(index) {
+        check_platform_local(code, value, &parameter.ty);
+    }
     // A `Unit` call (a `void` method) passed as a value pushes the `Unit` object, as kotlinc
     // materializes it (`gen(foo(s))`).
     if pushed == "V"
@@ -5839,21 +7130,30 @@ pub fn arguments<'a>(
 
 /// The leftmost source line of an expression (walking through chained call/property receivers),
 /// used as the start line of a multi-line vararg or argument expression.
-fn expr_start_line(expr: &Expr<'_>) -> u32 {
+pub(crate) fn expr_start_line(expr: &Expr<'_>) -> u32 {
+    // A member extension's dispatch receiver is implicit (no source can qualify it), so the
+    // expression starts at its extension receiver; derived from kotlinc output
+    // (`ClientFilters$FollowRedirects.toNewLocation`).
     match expr {
         Expr::Call {
-            dispatch: Some(r), ..
+            extension: Some(r), ..
         }
         | Expr::Call {
-            extension: Some(r), ..
-        }
-        | Expr::GetProperty {
             dispatch: Some(r), ..
         }
         | Expr::GetProperty {
             extension: Some(r), ..
         }
+        | Expr::GetProperty {
+            dispatch: Some(r), ..
+        }
         | Expr::TypeOp { operand: r, .. } => {
+            let inner = expr_start_line(r);
+            if inner != 0 { inner } else { expr.line() }
+        }
+        Expr::Elvis { left: r, .. }
+        | Expr::Equality { left: r, .. }
+        | Expr::Comparison { left: r, .. } => {
             let inner = expr_start_line(r);
             if inner != 0 { inner } else { expr.line() }
         }
@@ -5913,7 +7213,13 @@ pub fn arguments_with_lines<'a>(
         }
     }
     code.current_call_line = saved_call_line;
-    if restore_line && !args.is_empty() && call_line != 0 {
+    // Kotlin: compiler/ir/backend.jvm/codegen/src/org/jetbrains/kotlin/backend/jvm/codegen/ExpressionCodegen.kt:visitFunctionAccess
+    // (the call's line is marked before the call instruction; without arguments it is new only
+    // after an inline expansion forgot the current line, derived from kotlinc output).
+    if restore_line
+        && call_line != 0
+        && (!args.is_empty() || code.line_reset_at == Some(code.line_count()))
+    {
         code.line(call_line);
     }
     Ok(mask)
@@ -5945,6 +7251,23 @@ pub(crate) fn check_platform_receiver(
             false,
         ));
     }
+}
+
+/// A platform value's not-null check (`IMPLICIT_NOTNULL`) holds the value in a temporary taken before
+/// the value is computed (`irLetS`), so the slots of the value's own temporaries and inlined locals
+/// come after it; the temporary itself becomes a `dup` (`TemporaryVariablesEliminationTransformer`).
+/// Returns the slots to restore once the value is computed, when the value is checked.
+// Kotlin: compiler/ir/backend.jvm/lower/src/org/jetbrains/kotlin/backend/jvm/lower/TypeOperatorLowering.kt:visitTypeOperator
+pub(crate) fn reserve_platform_check(
+    code: &mut Code<'_>,
+    value: &Expr<'_>,
+    ty: &Type,
+) -> Option<u16> {
+    (platform_text(value).is_some() && !is_nullable(ty)).then(|| {
+        let saved = code.save_slots();
+        code.temporary(OBJECT_DESCRIPTOR);
+        saved
+    })
 }
 
 /// kotlinc casts a checked platform value to its non-null type, a cast its redundant-cast elimination
@@ -6000,6 +7323,19 @@ pub(crate) fn is_java_to_string(value: &Expr<'_>) -> bool {
         && !matches!(receiver.as_ref(), Expr::Super { .. }))
 }
 
+/// A built-in collection property read on a Java class that overrides its getter with a narrower
+/// type (`ConcurrentHashMap.keys`, a `KeySetView`): the built-in getter (`keySet()Set`) is called,
+/// and its value is cast to the override's type where it is used as one (a member call on it).
+// Kotlin: compiler/fir/fir-jvm/src/org/jetbrains/kotlin/fir/java/scopes/JavaClassUseSiteMemberScope.kt:syntheticPropertyFromOverride
+fn is_java_override_value(value: &Expr<'_>) -> bool {
+    matches!(value, Expr::GetProperty {
+        property: kt_front::fir::PropertyTarget::Property(symbol),
+        dispatch: Some(_),
+        ..
+    } if matches!(symbol.origin, Origin::Builtin)
+        && matches!(&symbol.owner, Owner::Class(class) if special_builtin_getter(class, &symbol.name).is_some()))
+}
+
 pub(crate) fn platform_text(value: &Expr<'_>) -> Option<String> {
     // A built-in `Map` property read on a Java class (`ConcurrentHashMap.values`) is a platform
     // value. Only those of `special_builtin_getter` are handled.
@@ -6011,7 +7347,7 @@ pub(crate) fn platform_text(value: &Expr<'_>) -> Option<String> {
     } = value
         && matches!(symbol.origin, Origin::Builtin)
         && matches!(&symbol.owner, Owner::Class(class) if special_builtin_getter(class, &symbol.name).is_some())
-        && matches!(value.ty(), Type::Class { .. })
+        && matches!(value.ty(), Type::Class { .. } | Type::Flexible(..))
         && receiver_class(receiver)
             .is_some_and(|class| !class.internal_name().starts_with("kotlin/"))
         && !matches!(
@@ -6043,6 +7379,18 @@ pub(crate) fn platform_text(value: &Expr<'_>) -> Option<String> {
                 "{}(...)",
                 crate::access::companion_field_accessor(&symbol.name)
             ))
+        }
+        // A Kotlin property whose type is a platform type argument of its receiver (`entry.value` of
+        // a `Map.Entry` of a Java map) is read by its getter (derived from kotlinc output:
+        // `<get-value>(...)`).
+        Expr::GetProperty {
+            property: kt_front::fir::PropertyTarget::Property(symbol),
+            ..
+        } if !symbol.java_field
+            && !matches!(symbol.origin, Origin::Java)
+            && matches!(symbol.ty, Type::Param { .. }) =>
+        {
+            Some(format!("<get-{}>(...)", symbol.name))
         }
         _ => platform_java_field(value).map(str::to_owned),
     }
@@ -6225,7 +7573,11 @@ fn spread_array<'a>(
             // The local of the spread array is numbered before the value's own locals (derived from kotlinc
             // output: `count(*list.map { }.toTypedArray())` keeps slot 1 for the array).
             let slot = code.temporary(array);
-            let pushed = expression(code, facades, value)?;
+            code.initializer_value =
+                matches!(value, Expr::Call { function, .. } if function.flags.inline);
+            let pushed = expression(code, facades, value);
+            code.initializer_value = false;
+            let pushed = pushed?;
             code.store(&pushed, slot);
             code.load(&pushed, slot);
             code.load(&pushed, slot);
@@ -6450,8 +7802,15 @@ pub fn checkcast_parameter<'a>(
     else {
         return Ok(());
     };
+    // The cast of an inline expansion's erased value, which is the last instruction.
+    let erased_cast = code.erased_value_cast.take().is_some_and(|at| {
+        code.insns
+            .iter()
+            .rposition(|insn| !matches!(insn, Insn::Label(_)))
+            == Some(at)
+    });
     if internal == "java/lang/Object" {
-        if is_function_invoke(value) {
+        if is_function_invoke(value) || erased_cast {
             code.drop_checkcast();
         }
         return Ok(());
@@ -6461,8 +7820,9 @@ pub fn checkcast_parameter<'a>(
     }
     // A function value's `invoke` already emitted a `checkcast` from `Object` to its return class
     // (`Response`); when immediately cast again to a supertype parameter (`HttpMessage`), replace
-    // that cast rather than stacking two `checkcast`s.
-    if is_function_invoke(value) {
+    // that cast rather than stacking two `checkcast`s. So is the cast of an erased expansion value
+    // (`apply { }` of a class `this` returned as a supertype).
+    if is_function_invoke(value) || erased_cast {
         code.drop_checkcast();
     }
     code.insn(Insn::Type(op::CHECKCAST, internal.to_owned()));
@@ -7061,6 +8421,55 @@ fn eliminate_dead_code(
     if !(0..insns.len()).any(dead) {
         return (insns, lines, handlers);
     }
+    // Whether each position is reached: a label is when the code before it falls into it or a live
+    // jump or a live handler targets it.
+    let mut targets: HashSet<usize> = HashSet::new();
+    for (index, insn) in insns.iter().enumerate() {
+        if !live[index] {
+            continue;
+        }
+        match insn {
+            Insn::Jump(_, target) => {
+                targets.insert(*target);
+            }
+            Insn::TableSwitch {
+                default, labels, ..
+            }
+            | Insn::LookupSwitch {
+                default, labels, ..
+            } => {
+                targets.insert(*default);
+                targets.extend(labels.iter().copied());
+            }
+            _ => {}
+        }
+    }
+    for (index, handler) in handlers.iter().enumerate() {
+        if handler_done[index] {
+            targets.insert(handler.handler);
+        }
+    }
+    let mut reached = vec![false; insns.len()];
+    let mut falls = true;
+    for (index, insn) in insns.iter().enumerate() {
+        match insn {
+            Insn::Label(label) => {
+                falls |= targets.contains(label);
+                reached[index] = falls;
+            }
+            _ => {
+                reached[index] = live[index];
+                falls = live[index]
+                    && !matches!(
+                        insn,
+                        Insn::Jump(op::GOTO, _)
+                            | Insn::Op(op::IRETURN..=op::RETURN | op::ATHROW)
+                            | Insn::TableSwitch { .. }
+                            | Insn::LookupSwitch { .. }
+                    );
+            }
+        }
+    }
     // A line entry is dead when its run (to the next entry of another line) has dead instructions only.
     let mut line_at: HashMap<usize, Vec<u32>> = HashMap::new();
     for (label, line) in &lines {
@@ -7072,6 +8481,12 @@ fn eliminate_dead_code(
         let Some(start) = at(&label) else {
             return false;
         };
+        // A line entry whose own position is not reached (no live instruction falls into it and no
+        // live jump targets a label of it) has no frame in kotlinc's analysis, and goes.
+        // Kotlin: compiler/backend/src/org/jetbrains/kotlin/codegen/optimization/DeadCodeEliminationMethodTransformer.kt:transform
+        if !reached[start] {
+            return true;
+        }
         let mut has_dead = false;
         for index in start + 1..insns.len() {
             if let Some(found) = line_at.get(&index)
@@ -7121,14 +8536,15 @@ fn drop_branch_call_line(code: &mut Code<'_>, value: &Expr<'_>) {
     }
 }
 
-/// Whether an expression has an inline call with a lambda argument in it (not inside a lambda).
-fn has_inline_lambda_call(expr: &Expr<'_>) -> bool {
+/// Whether an expression has an inline call with a lambda argument in it (not inside a lambda)
+/// whose body is inlined in place (not a library body that hands it to an object, `sortedBy`).
+fn has_inline_lambda_call(facades: &Module<'_>, expr: &Expr<'_>) -> bool {
     let arg_has = |args: &[Argument<'_>]| {
         args.iter().any(|argument| match argument {
-            Argument::Value(value) => has_inline_lambda_call(value),
-            Argument::Vararg(elements, _) => {
-                elements.iter().any(|(_, e)| has_inline_lambda_call(e))
-            }
+            Argument::Value(value) => has_inline_lambda_call(facades, value),
+            Argument::Vararg(elements, _) => elements
+                .iter()
+                .any(|(_, e)| has_inline_lambda_call(facades, e)),
             Argument::Default => false,
         })
     };
@@ -7146,29 +8562,101 @@ fn has_inline_lambda_call(expr: &Expr<'_>) -> bool {
                         a,
                         Argument::Value(Expr::Lambda(_) | Expr::CallableReference { .. })
                     )
-                }))
-                || dispatch.as_deref().is_some_and(has_inline_lambda_call)
-                || extension.as_deref().is_some_and(has_inline_lambda_call)
+                })
+                && crate::library::invokes_lambdas_in_place(facades, function))
+                || dispatch
+                    .as_deref()
+                    .is_some_and(|e| has_inline_lambda_call(facades, e))
+                || extension
+                    .as_deref()
+                    .is_some_and(|e| has_inline_lambda_call(facades, e))
                 || arg_has(args)
         }
         Expr::New { args, .. } => arg_has(args),
         Expr::Elvis { left, right, .. } => {
-            has_inline_lambda_call(left) || has_inline_lambda_call(right)
+            has_inline_lambda_call(facades, left) || has_inline_lambda_call(facades, right)
         }
         Expr::TypeOp { operand, .. } | Expr::NotNull { operand, .. } => {
-            has_inline_lambda_call(operand)
+            has_inline_lambda_call(facades, operand)
         }
-        Expr::Template { parts, .. } => parts.iter().any(has_inline_lambda_call),
+        Expr::Template { parts, .. } => parts.iter().any(|e| has_inline_lambda_call(facades, e)),
         Expr::GetProperty {
             dispatch,
             extension,
             ..
         } => {
-            dispatch.as_deref().is_some_and(has_inline_lambda_call)
-                || extension.as_deref().is_some_and(has_inline_lambda_call)
+            dispatch
+                .as_deref()
+                .is_some_and(|e| has_inline_lambda_call(facades, e))
+                || extension
+                    .as_deref()
+                    .is_some_and(|e| has_inline_lambda_call(facades, e))
         }
         _ => false,
     }
+}
+
+/// kotlinc's constant condition elimination over the whole method: an int local whose every store
+/// is the same constant (a defaulted or literal argument of an inline call, `caseSensitive = true`)
+/// is that constant where it is read, so a jump on it is folded and the branch not taken is dead.
+/// Only locals after the parameters, never incremented, are tracked (a conservative subset of the
+/// constant propagation of kotlinc's interpreter).
+// Kotlin: compiler/backend/src/org/jetbrains/kotlin/codegen/optimization/ConstantConditionEliminationMethodTransformer.kt:transform
+fn fold_constant_locals(insns: Vec<Insn>, parameter_end: u16) -> Vec<Insn> {
+    let mut stored: HashMap<u32, Option<i32>> = HashMap::new();
+    for (index, insn) in insns.iter().enumerate() {
+        match insn {
+            Insn::Var(op::ISTORE, slot) => {
+                let value = index
+                    .checked_sub(1)
+                    .and_then(|before| crate::library::int_constant(&insns[before]));
+                let entry = stored.entry(*slot as u32).or_insert(value);
+                if *entry != value {
+                    *entry = None;
+                }
+            }
+            Insn::Iinc(slot, _) => {
+                stored.insert(*slot as u32, None);
+            }
+            _ => {}
+        }
+    }
+    let constants: HashMap<u32, i32> = stored
+        .into_iter()
+        .filter(|(slot, _)| *slot >= u32::from(parameter_end))
+        .filter_map(|(slot, value)| value.map(|value| (slot, value)))
+        .collect();
+    if constants.is_empty() {
+        return insns;
+    }
+    let value = |insn: &Insn| match insn {
+        Insn::Var(op::ILOAD, slot) => constants.get(&(*slot as u32)).copied(),
+        _ => None,
+    };
+    // The code left unreachable, with its line entries, goes in `eliminate_dead_code`.
+    let mut out: Vec<Insn> = Vec::with_capacity(insns.len());
+    for insn in insns {
+        if let Insn::Jump(opcode, target) = &insn
+            && (op::IFEQ..=op::IFLE).contains(opcode)
+            && let Some(a) = out.last().and_then(value)
+        {
+            let holds = match *opcode {
+                op::IFEQ => a == 0,
+                op::IFNE => a != 0,
+                op::IFLT => a < 0,
+                op::IFGE => a >= 0,
+                op::IFGT => a > 0,
+                _ => a <= 0,
+            };
+            out.pop();
+            if holds {
+                out.push(Insn::Jump(op::GOTO, *target));
+            }
+            continue;
+        }
+        out.push(insn);
+    }
+    out
 }
 
 /// The pseudo-opcode of an optional `nop` (`Code::optional_nop`); none is left after `finish`.
@@ -7199,6 +8687,49 @@ fn drop_duplicate_lines(insns: &[Insn], lines: Vec<(usize, u32)>) -> Vec<(usize,
         kept.push((label, line));
     }
     kept
+}
+
+/// kotlinc's last jump cleanup: a conditional jump over a `goto` to the label right after the
+/// `goto` (`ifne L; goto M; L:`) becomes the negated jump to the `goto`'s target (`ifeq M; L:`).
+// Kotlin: compiler/backend/src/org/jetbrains/kotlin/codegen/optimization/NegatedJumpsMethodTransformer.kt:transform
+fn negate_jumps_over_gotos(insns: Vec<Insn>) -> Vec<Insn> {
+    fn negated(opcode: i32) -> Option<i32> {
+        Some(match opcode {
+            op::IFNULL => op::IFNONNULL,
+            op::IFNONNULL => op::IFNULL,
+            op::IFEQ => op::IFNE,
+            op::IFNE => op::IFEQ,
+            op::IFLT => op::IFGE,
+            op::IFGE => op::IFLT,
+            op::IFLE => op::IFGT,
+            op::IFGT => op::IFLE,
+            op::IF_ICMPEQ => op::IF_ICMPNE,
+            op::IF_ICMPNE => op::IF_ICMPEQ,
+            op::IF_ICMPLT => op::IF_ICMPGE,
+            op::IF_ICMPGE => op::IF_ICMPLT,
+            op::IF_ICMPLE => op::IF_ICMPGT,
+            op::IF_ICMPGT => op::IF_ICMPLE,
+            op::IF_ACMPEQ => op::IF_ACMPNE,
+            op::IF_ACMPNE => op::IF_ACMPEQ,
+            _ => return None,
+        })
+    }
+    let mut out: Vec<Insn> = Vec::with_capacity(insns.len());
+    let mut index = 0;
+    while index < insns.len() {
+        if let Insn::Jump(opcode, label) = &insns[index]
+            && let Some(negated) = negated(*opcode)
+            && let Some(Insn::Jump(op::GOTO, target)) = insns.get(index + 1)
+            && matches!(insns.get(index + 2), Some(Insn::Label(next)) if next == label)
+        {
+            out.push(Insn::Jump(negated, *target));
+            index += 2;
+            continue;
+        }
+        out.push(insns[index].clone());
+        index += 1;
+    }
+    out
 }
 
 /// kotlinc's cleanup of `nop`s, for the optional ones: a `nop` stays only when it is the first `nop`
@@ -7354,7 +8885,7 @@ fn new_instance<'a>(
     // does too: kotlinc's `UninitializedStoresProcessor` moves the `new` after the arguments.
     // Kotlin: compiler/backend/src/org/jetbrains/kotlin/codegen/optimization/fixStack/UninitializedStoresProcessor.kt:run
     let inline_argument = args.iter().any(
-        |argument| matches!(argument, Argument::Value(value) if has_inline_lambda_call(value)),
+        |argument| matches!(argument, Argument::Value(value) if has_inline_lambda_call(facades, value)),
     );
     if inline_argument
         && !private_access
@@ -7379,7 +8910,24 @@ fn new_instance<'a>(
             // of the argument takes the slot after them).
             code.inline_only_argument = true;
             code.keep_expansion_slots = true;
+            // Inside an inlined lambda, kotlinc's `new; dup` are still under the arguments when an
+            // expansion among them spills the stack (derived from kotlinc output:
+            // `BiDiBodyLensSpec.toLens$lambda$0`, `trycatchlet15s5c`).
+            let uninitialized = code.uninitialized_below;
+            if !code.marker_scope.is_empty() {
+                code.uninitialized_below = 2;
+            }
+            let reset_before = code.line_reset_at;
             let pushed = push_argument(code, facades, constructor, index, argument);
+            code.uninitialized_below = uninitialized;
+            // An argument read after an expansion marks its line, which kotlinc forgot: the reset is
+            // used up (`LensFailure(metas.map(::Invalid), e, ..)`: `e`'s mark, no mark of the call).
+            if reset_before.is_some()
+                && code.line_reset_at == reset_before
+                && matches!(argument, Argument::Value(value) if !matches!(value, Expr::Const { .. }))
+            {
+                code.line_reset_at = None;
+            }
             code.inline_only_argument = false;
             code.keep_expansion_slots = false;
             if pushed? {
@@ -7409,7 +8957,7 @@ fn new_instance<'a>(
         }
         // Their slots come after every other local of the method (`Code::finish`).
         let mut temporaries = vec![(0u16, String::new()); descriptors.len()];
-        let mut offset = 0u16;
+        let mut offset = code.late_end;
         for (index, pdesc) in descriptors.iter().enumerate().rev() {
             let at = code.insn_count();
             code.store(pdesc, 0);
@@ -7421,6 +8969,8 @@ fn new_instance<'a>(
                 1
             };
         }
+        // Kotlin: compiler/backend/src/org/jetbrains/kotlin/codegen/coroutines/processUninitializedStores.kt:run
+        code.late_end = offset;
         code.insn(Insn::Type(op::NEW, owner.clone()));
         code.op(op::DUP);
         for (offset, pdesc) in &temporaries {
@@ -7545,7 +9095,9 @@ fn call_member<'a>(
     let pushed = expression(code, facades, receiver)?;
     // If a generic call receiver erased to a supertype (`HttpMessage`) of the target receiver
     // class (`Request`), cast it before evaluating arguments and invoking the member.
-    if matches!(receiver, Expr::Call { .. })
+    // So is a built-in property read through a Java override of its getter
+    // (`ConcurrentHashMap.keys`, `keySet()Set` cast to `KeySetView`).
+    if (matches!(receiver, Expr::Call { .. }) || is_java_override_value(receiver))
         && pushed.starts_with('L')
         && let Some(id) = erased_class(&receiver.ty())
     {
@@ -7563,7 +9115,21 @@ fn call_member<'a>(
     {
         let declaring_name = jvm_name(&declaring.internal_name());
         if pushed != format!("L{declaring_name};") && declaring_name != "java/lang/Object" {
+            // The line a source expansion writes again after itself is kotlinc's next mark, the
+            // first argument's: the cast has none (derived from kotlinc output: `Header.enum<..>()
+            // .multi.required("Allow")`).
+            let again = match code.last_line() {
+                Some(last) if is_source_expansion(facades, receiver) => {
+                    let before = code.line_count();
+                    code.drop_line_at_end(last);
+                    (code.line_count() != before).then_some(last)
+                }
+                _ => None,
+            };
             code.insn(Insn::Type(op::CHECKCAST, declaring_name));
+            if let Some(line) = again {
+                code.line_forced(line);
+            }
         }
     }
     if call_line != 0 && call_line != receiver.line() && !implicit_receiver {
@@ -7609,7 +9175,10 @@ fn call_member<'a>(
         && mask == 0
         && let Owner::Class(declaring) = &function.owner
     {
-        if code.this_class.as_deref() != Some(declaring.internal_name().as_str()) {
+        // An object's static initializer (`<clinit>`, no `this`) is its own class too.
+        if code.this_class.as_deref() != Some(declaring.internal_name().as_str())
+            && code.owner != declaring.internal_name()
+        {
             let mut names = Vec::new();
             if function.receiver.is_some() {
                 names.push("$receiver".to_owned());
@@ -7753,6 +9322,7 @@ fn call_member_extension<'a>(
         .as_ref()
         .ok_or_else(|| format!("{}: an extension member has a receiver type", function.name))?;
     let pushed = expression(code, facades, extension)?;
+    check_platform_local(code, extension, receiver_type);
     if pushed != descriptor(receiver_type)? {
         checkcast_parameter(code, extension, &pushed, receiver_type)?;
     }
@@ -7945,9 +9515,18 @@ fn call_static_extension<'a>(
     {
         code.line(receiver.line());
     }
+    // The slots of a platform receiver's value come after its check's temporary (a `vararg` array of
+    // an `appendIfNotBlank` in a chain under `.append(..)`).
+    let check_slots = reserve_platform_check(code, receiver, receiver_type);
+    // A generic receiver of an erased one (`A.to`) is passed as the `Object` it is (`push_argument`).
+    code.erased_argument =
+        matches!(receiver_type, Type::Param { .. }) && wanted == OBJECT_DESCRIPTOR;
     code.call_nesting += 1;
     let pushed = expression(code, facades, receiver);
     code.call_nesting -= 1;
+    if let Some(saved) = check_slots {
+        code.free_temporaries(saved);
+    }
     let pushed = pushed?;
     check_platform_local(code, receiver, receiver_type);
     if let Some(text) = platform_text(receiver)
@@ -8302,7 +9881,11 @@ fn println<'a>(
             false,
         ));
     };
-    if matches!(value, Expr::GetLocal { .. }) {
+    // A value an anonymous object captured is its field, which is computed first as other values
+    // are (derived from kotlinc output, `anondelegjava15s1a2`).
+    if matches!(value, Expr::GetLocal { id, .. }
+        if code.slots.contains_key(id) || !code.captured_fields.contains_key(id))
+    {
         out(code);
         let pushed = expression(code, facades, value)?;
         print(code, &print_parameter(&pushed)?);
@@ -8364,7 +9947,7 @@ fn is_control_flow<'a>(expr: &Expr<'a>) -> bool {
 /// The closing brace of a `when` that is the value of an expression body: kotlinc's line for the
 /// return that follows it.
 /// The last source line of an expression: a call's closing line, or its last argument's.
-fn expr_last_line(expr: &Expr<'_>) -> u32 {
+pub(crate) fn expr_last_line(expr: &Expr<'_>) -> u32 {
     match expr {
         Expr::Call {
             line,
@@ -8398,6 +9981,24 @@ pub fn closing_line_of<'a>(code: &mut Code<'a>, value: &Expr<'a>) {
     | Expr::Try { end_line, .. } = inner
     {
         code.line(*end_line);
+    } else if let Expr::Comparison { left, right, .. } | Expr::Equality { left, right, .. } = inner
+    {
+        // A comparison whose right operand ends on a later line returns on that line (its value
+        // ends there; derived from kotlinc output, `letelvis15s4`).
+        let last = expr_last_line(right);
+        if last > expr_start_line(left) {
+            let mapped = code.map_line(last);
+            code.line_mark(mapped);
+        }
+    } else if let Expr::And { left, right, .. } | Expr::Or { left, right, .. } = inner {
+        // `a &&\n b.all {\n .. }` returns on the line where its right operand ends (derived from
+        // kotlinc output: `HeadersKt.areSameHeadersAs`).
+        // The value is jumped on in a condition, so an inline call in it leaves its line set
+        // (`IrInlineCodegen`: `markLineNumberAfterInlineIfNeeded(isInsideIfCondition)`).
+        let last = expr_last_line(right);
+        if last > expr_start_line(left) {
+            code.line(last);
+        }
     } else if let Expr::If {
         otherwise: Some(otherwise),
         ..
@@ -8493,7 +10094,7 @@ pub fn closing_line_of<'a>(code: &mut Code<'a>, value: &Expr<'a>) {
         // reference's line).
         code.line_forced(*line);
     }
-    // The return of a call of a source inline function without lambdas, which spans lines, is on its
+    // The return of a call of an inline function without lambdas, which spans lines, is on its
     // closing line, not on the call's line that the expansion writes again (`StringBiDiMappings.locale`).
     if let Expr::Call {
         function,
@@ -8502,7 +10103,6 @@ pub fn closing_line_of<'a>(code: &mut Code<'a>, value: &Expr<'a>) {
         ..
     } = value
         && function.flags.inline
-        && function.flags.body_class.is_none()
         && *end_line != 0
         && *end_line != *line
         && !function
@@ -8557,15 +10157,43 @@ fn try_expression<'a>(
         line,
         copy_line,
     } = parts;
-    let value_slot = (result != "V").then(|| code.temporary(result));
     let start = code.new_label();
     code.mark(start);
     code.line(line);
     code.op(op::NOP);
-    let value = part_value(code, facades, body, result)?;
+    // The body's locals end where its value is computed, and the value's temporary is taken after
+    // them, in the first free slot (a local of the body's slot).
+    // Kotlin: compiler/ir/backend.jvm/codegen/src/org/jetbrains/kotlin/backend/jvm/codegen/ExpressionCodegen.kt:visitTryWithInfo
+    // A body without locals of its own takes the temporary first: kotlinc's slot of an inline
+    // call's dropped receiver temporary (`next(it).let { }`), which rmt does not take, is the
+    // temporary's.
+    let block_body = result != "V"
+        && matches!(body, Expr::Block { statements, .. }
+            if statements.iter().any(|statement| matches!(statement, Statement::Local { .. })));
+    let mut value_slot = (result != "V" && !block_body).then(|| code.temporary(result));
+    let in_body = !catches.is_empty() && finally.is_none();
+    if in_body {
+        code.try_bodies += 1;
+    }
+    // The locals of a `try` body that returns end with the body: a `catch` takes their slots again
+    // (derived from kotlinc output, `compslot15s4`).
+    let body_scope = (in_body && ends_with_return(body)).then(|| code.open_scope());
+    code.branch_block = block_body;
+    let value = part_value(code, facades, body, result);
+    code.branch_block = false;
+    if in_body {
+        code.try_bodies -= 1;
+    }
+    let value = value?;
+    if block_body {
+        value_slot = Some(code.temporary(result));
+    }
     store_value(code, body, &value, result, value_slot)?;
     let body_end = code.new_label();
     code.mark(body_end);
+    if let Some(scope) = body_scope {
+        code.close_scope(scope, body_end);
+    }
     let end = code.new_label();
     if let Some(finally) = finally {
         finally_copy(code, facades, finally)?;
@@ -8678,6 +10306,15 @@ fn store_value<'a>(
                     op::CHECKCAST,
                     result[1..result.len() - 1].to_owned(),
                 ));
+            }
+            // The line an inline expansion left for its value is not marked at the store of the
+            // `try`'s temporary: kotlinc's last line is unknown after inlining, and the store marks
+            // none (`try { .. xs.fold(b) { } } catch ..`).
+            // Kotlin: compiler/ir/backend.jvm/codegen/src/org/jetbrains/kotlin/backend/jvm/codegen/ExpressionCodegen.kt:visitTryWithInfo
+            if std::mem::take(&mut code.line_after_expansion)
+                && let Some(last) = code.last_line()
+            {
+                code.drop_line_at_end(last);
             }
             code.store(result, slot);
             Ok(())
@@ -8847,7 +10484,13 @@ pub(crate) fn when_branch<'a>(
     }
     match result {
         Some(descriptor) => {
-            let mut pushed = expression(code, facades, body)?;
+            // The locals of a branch's block end where its value is computed, before the jump to
+            // the end, as in an `if` branch (`if_expression`): kotlinc lowers a `when` to `if`s
+            // (`bytesRead` in http4k `GZippingInputStream.read`, `64 19 4 bytesRead`).
+            code.branch_block = matches!(body, Expr::Block { .. });
+            let pushed = expression(code, facades, body);
+            code.branch_block = false;
+            let mut pushed = pushed?;
             // A primitive value of a `when` whose result is its wrapper (`Int?`) is boxed.
             if !pushed.starts_with('L')
                 && descriptor.starts_with('L')
@@ -8862,7 +10505,7 @@ pub(crate) fn when_branch<'a>(
             {
                 return Err("the branches of a when have different types".to_owned());
             }
-            cast_generic_branch(code, body, &pushed, descriptor);
+            cast_generic_branch(code, facades, body, &pushed, descriptor);
             Ok(())
         }
         None => branch(code, facades, body),
@@ -9107,7 +10750,21 @@ fn when_expression<'a>(
             (u16::MAX, descriptor)
         }
         other => {
-            let descriptor = expression(code, facades, other)?;
+            let mut descriptor = expression(code, facades, other)?;
+            // A named subject (`when (val p = lens(r))`) is a variable of the value's type: an
+            // erased generic result is cast to it before the store (kotlinc's `visitVariable`).
+            if named_subject.is_some()
+                && descriptor == OBJECT_DESCRIPTOR
+                && let Ok(wanted) = self::descriptor(&other.ty())
+                && wanted.starts_with('L')
+                && wanted != OBJECT_DESCRIPTOR
+            {
+                code.insn(Insn::Type(
+                    op::CHECKCAST,
+                    wanted[1..wanted.len() - 1].to_owned(),
+                ));
+                descriptor = wanted;
+            }
             let slot = code.temporary(&descriptor);
             code.store(&descriptor, slot);
             if let Some(name) = &named_subject {
@@ -9133,6 +10790,19 @@ fn when_expression<'a>(
             line,
             &owner,
             &enum_class,
+        )?;
+    } else if descriptor == "Ljava/lang/String;"
+        && !is_nullable(&value.ty())
+        && let Some(cases) = string_switch_cases(branches, *temporary)
+    {
+        string_when(
+            code,
+            facades,
+            *temporary,
+            (slot, local),
+            branches,
+            &cases,
+            result,
         )?;
     } else if descriptor.starts_with('L') {
         instance_when(
@@ -9284,6 +10954,195 @@ fn int_when<'a>(
     Ok(())
 }
 
+/// The cases of a `when` over a non-null `String` subject that kotlinc lowers as a switch on the
+/// subject's `hashCode()`: every condition is `subject == "constant"`, and the constants fall in
+/// more than two hash buckets (fewer stay an `if` cascade). Each case is the constant and the index
+/// of its branch, in condition order, a repeated constant kept only at its first branch.
+// Kotlin: compiler/ir/backend.jvm/codegen/src/org/jetbrains/kotlin/backend/jvm/codegen/SwitchGenerator.kt:generatePrimitiveSwitch
+// Kotlin: compiler/ir/backend.jvm/codegen/src/org/jetbrains/kotlin/backend/jvm/codegen/SwitchGenerator.kt:StringSwitch.shouldOptimize
+fn string_switch_cases(
+    branches: &[kt_front::fir::WhenBranch<'_>],
+    temporary: LocalId,
+) -> Option<Vec<(String, usize)>> {
+    let mut cases: Vec<(String, usize)> = Vec::new();
+    for (index, branch) in branches.iter().enumerate() {
+        for condition in &branch.conditions {
+            let Ok(InstanceCheck::Equals(
+                Expr::Const {
+                    value: kt_front::fir::Constant::String(text),
+                    ..
+                },
+                false,
+            )) = instance_check(condition, temporary)
+            else {
+                return None;
+            };
+            if !cases.iter().any(|(case, _)| case == text) {
+                cases.push((text.clone(), index));
+            }
+        }
+    }
+    let mut hashes: Vec<i32> = cases
+        .iter()
+        .map(|(text, _)| java_string_hash(text))
+        .collect();
+    hashes.sort_unstable();
+    hashes.dedup();
+    (hashes.len() > 2).then_some(cases)
+}
+
+/// `String.hashCode()`: `31 * h + c` over the UTF-16 units, wrapping.
+fn java_string_hash(text: &str) -> i32 {
+    text.encode_utf16().fold(0i32, |hash, unit| {
+        hash.wrapping_mul(31).wrapping_add(i32::from(unit))
+    })
+}
+
+/// The order in which a `java.util.HashMap<Int, _>` built by inserting `keys` (distinct) in order
+/// iterates them: by bucket (`(h ^ (h >>> 16)) & (capacity - 1)`, the capacity 16 doubled while the
+/// size is above three quarters of it), then by insertion within a bucket (a resize keeps the order
+/// of each bucket's split halves). Bins of eight or more keys, which `HashMap` turns into trees,
+/// are not modelled.
+fn java_hash_map_order(keys: &[i32]) -> Vec<usize> {
+    let mut capacity: usize = 16;
+    while keys.len() > capacity / 4 * 3 {
+        capacity *= 2;
+    }
+    let bucket = |key: i32| {
+        let hash = (key ^ ((key as u32) >> 16) as i32) as u32;
+        hash as usize & (capacity - 1)
+    };
+    let mut order: Vec<usize> = (0..keys.len()).collect();
+    order.sort_by_key(|&index| bucket(keys[index]));
+    order
+}
+
+/// `when` over a non-null `String` subject whose cases are constants in more than two hash buckets:
+/// the subject's `hashCode()` switches to one bucket per hash, in the iteration order of kotlinc's
+/// `HashMap` of the hashes; each bucket compares the subject with its constants (`String.equals`,
+/// `ifne` to the branch) and then goes to the default. The branches follow, each with a `goto` to
+/// the end, then the default (the `else` branch). The subject is read from a temporary, so a local
+/// subject is copied first.
+// Kotlin: compiler/ir/backend.jvm/codegen/src/org/jetbrains/kotlin/backend/jvm/codegen/SwitchGenerator.kt:StringSwitch.genSwitch
+// Kotlin: compiler/ir/backend.jvm/codegen/src/org/jetbrains/kotlin/backend/jvm/codegen/SwitchGenerator.kt:Switch.genBranchTargets
+fn string_when<'a>(
+    code: &mut Code<'a>,
+    facades: &Module<'a>,
+    temporary: LocalId,
+    (mut slot, local): (u16, bool),
+    branches: &[kt_front::fir::WhenBranch<'a>],
+    cases: &[(String, usize)],
+    result: Option<&str>,
+) -> Result<(), String> {
+    const STRING: &str = "Ljava/lang/String;";
+    if local {
+        code.load(STRING, slot);
+        let copy = code.temporary(STRING);
+        code.store(STRING, copy);
+        slot = copy;
+    }
+    code.alias(temporary, slot, STRING);
+    // The buckets: each hash with its constants, in case order.
+    let mut buckets: Vec<(i32, Vec<(&str, usize)>)> = Vec::new();
+    for (text, index) in cases {
+        let hash = java_string_hash(text);
+        match buckets.iter_mut().find(|(key, _)| *key == hash) {
+            Some((_, strings)) => strings.push((text, *index)),
+            None => buckets.push((hash, vec![(text, *index)])),
+        }
+    }
+    let keys: Vec<i32> = buckets.iter().map(|(hash, _)| *hash).collect();
+    let order = java_hash_map_order(&keys);
+    let bucket_labels: Vec<usize> = buckets.iter().map(|_| code.new_label()).collect();
+    let branch_labels: Vec<usize> = branches.iter().map(|_| code.new_label()).collect();
+    let default = code.new_label();
+    let end = code.new_label();
+
+    code.load(STRING, slot);
+    code.insn(Insn::Method(
+        op::INVOKEVIRTUAL,
+        "java/lang/String".to_owned(),
+        "hashCode".to_owned(),
+        "()I".to_owned(),
+        false,
+    ));
+    // Kotlin: compiler/ir/backend.jvm/codegen/src/org/jetbrains/kotlin/backend/jvm/codegen/SwitchGenerator.kt:Switch.genIntSwitch
+    let mut sorted: Vec<(i32, usize)> = order
+        .iter()
+        .map(|&bucket| (buckets[bucket].0, bucket_labels[bucket]))
+        .collect();
+    sorted.sort_by_key(|&(hash, _)| hash);
+    let low = sorted[0].0;
+    let high = sorted[sorted.len() - 1].0;
+    let range = i64::from(high) - i64::from(low) + 1;
+    if range > 2 * sorted.len() as i64 {
+        code.insn(Insn::LookupSwitch {
+            default,
+            keys: sorted.iter().map(|&(hash, _)| hash).collect(),
+            labels: sorted.iter().map(|&(_, label)| label).collect(),
+        });
+    } else {
+        let labels = (0..range)
+            .map(|offset| {
+                let value = (i64::from(low) + offset) as i32;
+                sorted
+                    .iter()
+                    .find(|(hash, _)| *hash == value)
+                    .map_or(default, |&(_, label)| label)
+            })
+            .collect();
+        code.insn(Insn::TableSwitch {
+            min: low,
+            max: high,
+            default,
+            labels,
+        });
+    }
+    for &bucket in &order {
+        code.mark(bucket_labels[bucket]);
+        for &(text, index) in &buckets[bucket].1 {
+            code.load(STRING, slot);
+            code.insn(Insn::Ldc(Constant::String(text.to_owned())));
+            code.insn(Insn::Method(
+                op::INVOKEVIRTUAL,
+                "java/lang/String".to_owned(),
+                "equals".to_owned(),
+                "(Ljava/lang/Object;)Z".to_owned(),
+                false,
+            ));
+            code.insn(Insn::Jump(op::IFNE, branch_labels[index]));
+        }
+        code.insn(Insn::Jump(op::GOTO, default));
+    }
+    let else_index = branches
+        .iter()
+        .position(|branch| branch.conditions.is_empty());
+    for (index, branch) in branches.iter().enumerate() {
+        // A branch whose constants all came earlier is unreachable and left out.
+        if branch.conditions.is_empty() || !cases.iter().any(|&(_, case)| case == index) {
+            continue;
+        }
+        code.mark(branch_labels[index]);
+        if !matches!(branch.body, Expr::Block { .. }) {
+            code.line(branch.line);
+        }
+        when_branch(code, facades, &branch.body, result)?;
+        if !ends_with_return(&branch.body) {
+            drop_branch_call_line(code, &branch.body);
+            code.insn(Insn::Jump(op::GOTO, end));
+        }
+    }
+    code.mark(default);
+    if let Some(index) = else_index {
+        if !matches!(branches[index].body, Expr::Block { .. }) {
+            code.line(branches[index].line);
+        }
+        when_branch(code, facades, &branches[index].body, result)?;
+    }
+    code.mark(end);
+    Ok(())
+}
+
 /// `when` over a class subject: one `instanceof` check per branch, in order. The subject is copied
 /// to a temporary only with two or more checks, as kotlinc does; each branch's line is set at its
 /// check, and it jumps to the next check on failure. A branch ends with a `goto` to the end unless
@@ -9330,6 +11189,42 @@ fn instance_when<'a>(
         // A branch with several conditions jumps to its body at the first one that holds.
         let body = code.new_label();
         for (position, check) in checks[index].iter().enumerate() {
+            // `null ->` is a jump on the subject's null test, on the branch's line before the
+            // subject's load (derived from kotlinc output: `when (val b = f()) { null -> .. }`
+            // has `ifnonnull`).
+            // Kotlin: compiler/ir/backend.jvm/codegen/src/org/jetbrains/kotlin/backend/jvm/codegen/ExpressionCodegen.kt:visitWhen
+            if let InstanceCheck::Equals(
+                Expr::Const {
+                    value: kt_front::fir::Constant::Null,
+                    ..
+                },
+                negated,
+            ) = check
+            {
+                // A local subject read in place (`when (s)`) is loaded on the `when`'s line, and
+                // the branch's line is at the jump (kotlinc's subject temporary, eliminated).
+                if local && check_count == 1 {
+                    code.line(line);
+                    code.load(&descriptor, slot);
+                    code.line(branch.line);
+                } else {
+                    if position == 0 {
+                        code.line(branch.line);
+                    }
+                    code.load(&descriptor, slot);
+                }
+                let jump = match (checks[index].len() == 1, *negated) {
+                    (true, false) => op::IFNONNULL,
+                    (true, true) => op::IFNULL,
+                    (false, false) => op::IFNULL,
+                    (false, true) => op::IFNONNULL,
+                };
+                code.insn(Insn::Jump(
+                    jump,
+                    if checks[index].len() == 1 { next } else { body },
+                ));
+                continue;
+            }
             if check_count == 1 {
                 code.load(&descriptor, slot);
                 code.line(branch.line);
@@ -9338,6 +11233,25 @@ fn instance_when<'a>(
                 code.load(&descriptor, slot);
             } else {
                 code.load(&descriptor, slot);
+            }
+            // Kotlin: compiler/ir/backend.jvm/codegen/src/org/jetbrains/kotlin/backend/jvm/intrinsics/Equals.kt:Equals.invoke
+            // (a `null` condition is a null check of the subject: `ifnonnull` to the next branch).
+            if let InstanceCheck::Equals(
+                Expr::Const {
+                    value: kt_front::fir::Constant::Null,
+                    ..
+                },
+                negated,
+            ) = check
+            {
+                let to_next = if *negated { op::IFNULL } else { op::IFNONNULL };
+                if checks[index].len() == 1 {
+                    code.insn(Insn::Jump(to_next, next));
+                } else {
+                    let to_body = if *negated { op::IFNONNULL } else { op::IFNULL };
+                    code.insn(Insn::Jump(to_body, body));
+                }
+                continue;
             }
             let negated = match check {
                 InstanceCheck::Type(class, negated) => {
@@ -9567,33 +11481,106 @@ fn if_value<'a>(
         code.line(then.line());
     }
     code.branch_block = matches!(then, Expr::Block { .. });
+    let reset_before = code.line_reset_at;
     let pushed = expression(code, facades, then);
     code.branch_block = false;
-    let pushed = box_branch(code, pushed?, result);
+    let pushed = box_branch(code, pushed?, result, &then.ty());
     check_branch(&pushed, result)?;
-    cast_generic_branch(code, then, &pushed, result);
+    cast_generic_branch(code, facades, then, &pushed, result);
     let end = code.new_label();
+    // An inline expansion that ends the `then` branch leaves kotlinc's last line unknown
+    // (`lastLineNumber = -1`), so the `else` marks its line again even when it is the same line
+    // (`if (..) payload.array().inputStream() else stream`, `elseline15s7`).
+    // Kotlin: compiler/ir/backend.jvm/codegen/src/org/jetbrains/kotlin/backend/jvm/codegen/LineNumberMapper.kt:markLineNumberAfterInlineIfNeeded
+    let then_reset =
+        code.line_reset_at != reset_before && code.line_reset_at == Some(code.line_count());
     if !is_nothing(&then.ty()) {
+        // The line an inline call's expansion left for its value is not marked at the branch's
+        // `goto`: kotlinc's `when` marks no line after a branch, so its next mark is the `else`'s
+        // (derived from kotlinc output: `if (c) split(..).map(..) else listOf()`).
+        // Kotlin: compiler/ir/backend.jvm/codegen/src/org/jetbrains/kotlin/backend/jvm/codegen/ExpressionCodegen.kt:visitWhen
+        // A source inline call without lambdas writes its line again after its expansion too.
+        if (std::mem::take(&mut code.line_after_expansion) || is_source_expansion(facades, then))
+            && let Some(last) = code.last_line()
+        {
+            code.drop_line_at_end(last);
+        }
         code.insn(Insn::Jump(op::GOTO, end));
     }
     code.mark(else_label);
     if !matches!(otherwise, Expr::Block { .. }) {
-        code.line(otherwise.line());
+        if then_reset {
+            let mapped = code.map_line(otherwise.line());
+            code.line_forced(mapped);
+        } else {
+            code.line(otherwise.line());
+        }
+    }
+    // An `else if` is a branch of the same `when` in FIR (the raw FIR builder flattens the chain),
+    // so its own branches are cast (derived from kotlinc output: `if (a) "x$v" else if (b) "y$v"
+    // else "z$v"` returned as a `CharSequence` casts all three).
+    if let Expr::If {
+        condition,
+        then,
+        otherwise: Some(nested),
+        ty,
+        ..
+    } = otherwise
+        && !is_unit(ty)
+    {
+        if_value(code, facades, condition, then, nested, result)?;
+        code.mark(end);
+        return Ok(result.to_owned());
     }
     code.branch_block = matches!(otherwise, Expr::Block { .. });
     let pushed = expression(code, facades, otherwise);
     code.branch_block = false;
-    let pushed = box_branch(code, pushed?, result);
+    let pushed = box_branch(code, pushed?, result, &otherwise.ty());
     check_branch(&pushed, result)?;
-    cast_generic_branch(code, otherwise, &pushed, result);
+    cast_generic_branch(code, facades, otherwise, &pushed, result);
+    // The line a source expansion writes again after itself is kotlinc's next mark, after the join:
+    // it stays when the `else` is dead code (a folded constant condition).
+    let again = match code.last_line() {
+        Some(last) if is_source_expansion(facades, otherwise) => {
+            let before = code.line_count();
+            code.drop_line_at_end(last);
+            (code.line_count() != before).then_some(last)
+        }
+        _ => None,
+    };
     code.mark(end);
+    if let Some(line) = again {
+        code.line_forced(line);
+    }
     Ok(result.to_owned())
+}
+
+/// Whether a value is a call of a source inline function without inlined lambdas, whose expansion
+/// writes the call's line again at its end (`inline::expand`).
+fn is_source_expansion(facades: &Module<'_>, value: &Expr<'_>) -> bool {
+    matches!(value, Expr::Call { function, .. }
+    if facades.inline(function).is_some()
+        && !function.params.iter().any(|parameter| {
+            crate::lambda::is_function_type(&parameter.ty) && !parameter.noinline
+        }))
 }
 
 /// A branch of an `if` value whose stack type differs from the `if`'s non-`Object` result class
 /// (a generic call returning `Object`, or a subclass like `Matched`/`NotMatched` for `RoutingResult`)
 /// is cast to the `if`'s class at the end of the branch, as kotlinc casts it.
-fn cast_generic_branch(code: &mut Code<'_>, branch: &Expr<'_>, pushed: &str, result: &str) {
+///
+/// In a method with a reified marker, the value of an inline call with reified type parameters
+/// keeps its cast to the result class too: kotlinc's redundant-cast elimination does not run there
+/// (derived from kotlinc output: `if (caseSensitive) StringBiDiMappings.enum<T>() else ..` of
+/// `Header.enum` casts each branch to `BiDiMapping`).
+// Kotlin: compiler/backend/src/org/jetbrains/kotlin/codegen/optimization/RedundantCheckCastElimination.kt:transform
+fn cast_generic_branch(
+    code: &mut Code<'_>,
+    facades: &Module<'_>,
+    branch: &Expr<'_>,
+    pushed: &str,
+    result: &str,
+) {
     let tail = match branch {
         Expr::Block { statements, .. } => match statements.last() {
             Some(Statement::Expr(expr)) => expr,
@@ -9610,10 +11597,22 @@ fn cast_generic_branch(code: &mut Code<'_>, branch: &Expr<'_>, pushed: &str, res
             }
         )
         && pushed.starts_with('L')
-        && pushed != result
         && result.starts_with('L')
         && result != OBJECT_DESCRIPTOR
     {
+        let reified = pushed == result
+            && code.reified_marker
+            && matches!(tail, Expr::Call { function, .. }
+                if function.flags.inline
+                    && function.type_params.iter().any(|param| facades.is_reified(*param)));
+        if pushed == result && !reified {
+            return;
+        }
+        // The kept cast has no line: kotlinc writes the line after an expansion at its next mark only
+        // (`markLineNumberAfterInlineIfNeeded`), the `else`'s.
+        if reified && let Some(last) = code.last_line() {
+            code.drop_line_at_end(last);
+        }
         code.insn(Insn::Type(
             op::CHECKCAST,
             result[1..result.len() - 1].to_owned(),
@@ -9622,11 +11621,12 @@ fn cast_generic_branch(code: &mut Code<'_>, branch: &Expr<'_>, pushed: &str, res
 }
 
 /// A primitive branch of an `if` value of a reference type (`if (c) null else s.length` of `Int?`)
-/// is boxed, as kotlinc coerces each branch to the `if`'s type.
+/// is boxed, as kotlinc coerces each branch to the `if`'s type; a value class by its `box-impl`
+/// (`if (c) null else Duration.parse(s)`).
 // Kotlin: compiler/ir/backend.jvm/codegen/src/org/jetbrains/kotlin/backend/jvm/codegen/ExpressionCodegen.kt:visitWhen
-fn box_branch(code: &mut Code<'_>, pushed: String, result: &str) -> String {
+fn box_branch(code: &mut Code<'_>, pushed: String, result: &str, ty: &Type) -> String {
     if !pushed.starts_with(['L', '[']) && pushed != "V" && result.starts_with('L') {
-        crate::lambda::box_value(code, &pushed)
+        box_for(code, &pushed, ty)
     } else {
         pushed
     }
@@ -9862,6 +11862,10 @@ fn int_constant(expr: &Expr<'_>) -> Option<i32> {
             value: kt_front::fir::Constant::Int(value),
             ..
         } => Some(*value),
+        Expr::Const {
+            value: kt_front::fir::Constant::Char(value),
+            ..
+        } => Some(i32::from(*value)),
         _ => None,
     }
 }
@@ -9877,11 +11881,14 @@ fn int_range_value<'a>(
     high: &Expr<'a>,
 ) -> Result<String, String> {
     // A value that is not a local is computed once, into a temporary read by both comparisons.
-    let temporary = if matches!(value, Expr::GetLocal { .. }) {
+    // A receiver of the function (`this in 'a'..'z'` in a `Char` extension) is a parameter too.
+    let temporary = if matches!(value, Expr::GetLocal { .. })
+        || (matches!(value, Expr::This { .. }) && !code.is_lambda)
+    {
         None
     } else {
         let pushed = expression(code, facades, value)?;
-        if pushed != "I" {
+        if pushed != "I" && pushed != "C" {
             return Err(
                 "a range check of a value that is not an Int is not lowered yet".to_owned(),
             );
@@ -9937,9 +11944,10 @@ fn int_range_bounds<'r, 'a>(range: &'r Expr<'a>) -> Option<(&'r Expr<'a>, &'r Ex
             dispatch: Some(low),
             args,
             ..
+        // A `Char` range (`c in 'a'..'z'`) is compared as `int`s, as an `Int` range is.
         } if function.name == "rangeTo"
-            && matches!(descriptor(&low.ty()).as_deref(), Ok("I"))
-            && matches!(args.as_slice(), [Argument::Value(high)] if matches!(descriptor(&high.ty()).as_deref(), Ok("I"))) =>
+            && matches!(descriptor(&low.ty()).as_deref(), Ok("I" | "C"))
+            && matches!(args.as_slice(), [Argument::Value(high)] if descriptor(&high.ty()) == descriptor(&low.ty())) =>
         {
             let [Argument::Value(high)] = args.as_slice() else {
                 return None;
@@ -9947,6 +11955,15 @@ fn int_range_bounds<'r, 'a>(range: &'r Expr<'a>) -> Option<(&'r Expr<'a>, &'r Ex
             Some((&**low, high))
         }
         _ => None,
+    }
+}
+
+/// The right operand of `&&`/`||` that starts with a read of a local marks the read's line, as
+/// kotlinc's `visitGetValue` does (`a.all { } &&\n b.all { }` marks the second line at `aload b`).
+// Kotlin: compiler/ir/backend.jvm/codegen/src/org/jetbrains/kotlin/backend/jvm/codegen/ExpressionCodegen.kt:visitGetValue
+fn mark_operand_read(code: &mut Code<'_>, operand: &Expr<'_>) {
+    if let Some(start) = reads_local_first(operand) {
+        code.line(start);
     }
 }
 
@@ -9967,6 +11984,20 @@ fn jump<'a>(
         code.line(left.line());
     }
     match condition {
+        // `a?.f() == v` is a value that kotlinc materializes, then tests with `ifeq`/`ifne`.
+        Expr::Equality {
+            operator: Eq::Equals,
+            left,
+            right,
+            line,
+        } if is_safe_primitive_equality(left, right) => {
+            safe_primitive_equality(code, facades, left, right, *line)?;
+            code.insn(Insn::Jump(
+                if when_true { op::IFNE } else { op::IFEQ },
+                label,
+            ));
+            Ok(())
+        }
         // `x in lo..hi` on `Int`s is a value that kotlinc materializes, then tests with `ifeq`/`ifne`.
         Expr::Call {
             function,
@@ -10030,11 +12061,22 @@ fn jump<'a>(
             ..
         } => {
             let descriptor = operands(code, facades, left, right)?;
+            // The comparison is a call: its line (where it starts) is marked again at its jump,
+            // after operands on other lines (`a.seconds > b(\n ..\n).seconds`; derived from kotlinc
+            // output, `letelvis15s4`).
+            let start = expr_start_line(left);
+            let mark_again = |code: &mut Code<'a>| {
+                if start != 0 {
+                    let mapped = code.map_line(start);
+                    code.line_mark(mapped);
+                }
+            };
             if let Some(compare) = wide_compare(
                 &descriptor,
                 matches!(operator, Cmp::Greater | Cmp::GreaterOrEqual),
             ) {
                 code.op(compare);
+                mark_again(code);
                 let opcode = match (operator, when_true) {
                     (Cmp::Less, true) | (Cmp::GreaterOrEqual, false) => op::IFLT,
                     (Cmp::Less, false) | (Cmp::GreaterOrEqual, true) => op::IFGE,
@@ -10050,6 +12092,7 @@ fn jump<'a>(
                 (Cmp::Greater, true) | (Cmp::LessOrEqual, false) => op::IF_ICMPGT,
                 (Cmp::Greater, false) | (Cmp::LessOrEqual, true) => op::IF_ICMPLE,
             };
+            mark_again(code);
             code.insn(Insn::Jump(operator, label));
             Ok(())
         }
@@ -10124,15 +12167,18 @@ fn jump<'a>(
         }
         Expr::And { left, right, .. } if !when_true => {
             jump(code, facades, left, label, false)?;
+            mark_operand_read(code, right);
             jump(code, facades, right, label, false)
         }
         Expr::Or { left, right, .. } if when_true => {
             jump(code, facades, left, label, true)?;
+            mark_operand_read(code, right);
             jump(code, facades, right, label, true)
         }
         Expr::And { left, right, .. } => {
             let skip = code.new_label();
             jump(code, facades, left, skip, false)?;
+            mark_operand_read(code, right);
             jump(code, facades, right, label, true)?;
             code.mark(skip);
             Ok(())
@@ -10140,6 +12186,7 @@ fn jump<'a>(
         Expr::Or { left, right, .. } => {
             let skip = code.new_label();
             jump(code, facades, left, skip, true)?;
+            mark_operand_read(code, right);
             jump(code, facades, right, label, false)?;
             code.mark(skip);
             Ok(())
@@ -10461,6 +12508,15 @@ fn operands<'a>(
         );
         return Ok(first);
     }
+    // A constant marks its line (`visitConst`), which is written again after an inline expansion
+    // of the left operand forgot the current line (`x?.let(f) == true`).
+    // Kotlin: compiler/ir/backend.jvm/codegen/src/org/jetbrains/kotlin/backend/jvm/codegen/ExpressionCodegen.kt:visitConst
+    if let Expr::Const { line, .. } = right
+        && *line != 0
+        && code.line_reset_at == Some(code.line_count())
+    {
+        code.line_mark(*line);
+    }
     let second = expression(code, facades, right)?;
     if first != second || !matches!(first.as_str(), "I" | "Z" | "C" | "J" | "F" | "D") {
         return Err("a comparison of other types is not lowered yet".to_owned());
@@ -10572,6 +12628,15 @@ fn statement_after<'a>(
             if matches!(expr, Expr::Call { function, .. } if !function.flags.inline) {
                 code.drop_discarded_result_cast();
             }
+            // A safe call whose `Unit` value is discarded pushes nothing on either path.
+            let pushed = if matches!(expr, Expr::Call { safe: true, .. })
+                && pushed == "Lkotlin/Unit;"
+                && code.drop_safe_unit_value()
+            {
+                "V".to_owned()
+            } else {
+                pushed
+            };
             // An inlined call that never returns (`error(..)`) leaves no value to drop.
             let inlined_nothing = is_nothing(&expr.ty())
                 && matches!(expr, Expr::Call { function, .. } if function.flags.inline && function.flags.body_class.is_some());
@@ -10675,6 +12740,7 @@ fn statement_after<'a>(
                     // marks with its line again after the expansion's return (`library::expand`).
                     code.stored_expansion =
                         matches!(value, Expr::Call { function, .. } if function.flags.inline);
+                    code.initializer_expansion = code.stored_expansion;
                     code.boxed_store = matches!(value, Expr::Call { function, .. }
                         if !function.flags.inline
                             && matches!(function.origin, Origin::Java)
@@ -10687,6 +12753,7 @@ fn statement_after<'a>(
                     };
                     code.stored_expansion = false;
                     code.boxed_store = false;
+                    code.initializer_expansion = false;
                     pushed?
                 }
             };
@@ -10798,7 +12865,11 @@ fn statement_after<'a>(
             let head = code.line(*line);
             let end = code.new_label();
             code.set_loop(*loop_key, head, end);
-            jump(code, facades, condition, end, false)?;
+            // Kotlin: compiler/ir/backend.jvm/codegen/src/org/jetbrains/kotlin/backend/jvm/codegen/ExpressionCodegen.kt:visitWhileLoop
+            code.in_loop_condition = matches!(condition, Expr::Call { .. });
+            let jumped = jump(code, facades, condition, end, false);
+            code.in_loop_condition = false;
+            jumped?;
             if let Some(tail) = tail_if(body) {
                 if loop_tail_if(code, facades, tail, head)? {
                     code.insn(Insn::Jump(op::GOTO, head));
@@ -10849,11 +12920,43 @@ fn statement_after<'a>(
                     code.slots.insert(*temporary, slot);
                 }
                 _ => {
+                    // The temporary is declared before its value is computed, so the value's own
+                    // locals (an `if`'s branches) come after it; once the value is computed, its line
+                    // and the declaration's are marked again (`line 75` at the store after an `else`
+                    // branch on line 80; derived from kotlinc output, `DefaultCookieStorage.store`).
+                    // Kotlin: compiler/ir/backend.jvm/codegen/src/org/jetbrains/kotlin/backend/jvm/codegen/ExpressionCodegen.kt:visitVariable
+                    let slot = code.temporary("Ljava/lang/Object;");
                     let descriptor = expression(code, facades, value)?;
-                    let slot = code.temporary(&descriptor);
+                    if !descriptor.starts_with(['L', '[']) {
+                        return Err("destructuring a primitive is not lowered yet".to_owned());
+                    }
+                    // The declaration's line is marked again at the temporary's store, as a
+                    // local's is (`val (a, b) = m?.destructured ?: throw ..`, a value that ends on
+                    // another line).
+                    // Kotlin: compiler/ir/backend.jvm/codegen/src/org/jetbrains/kotlin/backend/jvm/codegen/ExpressionCodegen.kt:visitVariable
+                    if value.line() != 0 {
+                        code.line_keeping(value.line());
+                    }
                     code.store(&descriptor, slot);
                     code.slots.insert(*temporary, (slot, descriptor));
                 }
+            }
+            // The components of a destructured lambda parameter have no line entries: kotlinc
+            // generates their variables (`IR_DESTRUCTURED_PARAMETER_VARIABLE`) in a scope without
+            // line numbers, where the inliner skips the lines of an inlined `component1()` too.
+            // Kotlin: compiler/ir/backend.jvm/codegen/src/org/jetbrains/kotlin/backend/jvm/codegen/ExpressionCodegen.kt:visitVariable
+            let lines_before = (value.line() == 0).then_some(code.lines.len());
+            // The parameter's class is the lambda's own: a nested one (`Map.Entry`) has its
+            // `InnerClasses` entry, though only the inlined `component1()` reads it (derived from
+            // kotlinc output).
+            if value.line() == 0
+                && let Ok(parameter) = descriptor(&value.ty())
+                && let Some(internal) = parameter
+                    .strip_prefix('L')
+                    .and_then(|d| d.strip_suffix(';'))
+                && internal.contains('$')
+            {
+                facades.note_source_reference(&code.owner, internal);
             }
             for (id, call) in components {
                 let pushed = expression(code, facades, call)?;
@@ -10864,6 +12967,9 @@ fn statement_after<'a>(
                 code.store(&descriptor, slot);
                 let start = code.here();
                 code.declare(*id, &descriptor, start, false);
+            }
+            if let Some(before) = lines_before {
+                code.lines.truncate(before);
             }
             Ok(())
         }
@@ -11622,6 +13728,7 @@ pub fn type_signature_ref(
             type_parameter: Some(reference),
             alias: None,
             extension: false,
+            flexible: None,
         }),
         None => Ok(kt_metadata::TypeSignature {
             class_name: metadata_class(ty)?,
@@ -11630,6 +13737,7 @@ pub fn type_signature_ref(
             type_parameter: None,
             alias: type_alias_ref(class_scope, scope, ty)?,
             extension: ty.is_extension_function(),
+            flexible: flexible_type_ref(class_scope, scope, ty)?,
         }),
     }
 }
@@ -11931,7 +14039,12 @@ pub fn load_this<'a>(code: &mut Code<'a>, class: &ClassId) -> Result<String, Str
         return Ok(descriptor);
     }
     let slot = code.this_slot;
+    // In an inlined lambda's body an object's `this` is its singleton too: the lambda is not a
+    // member of the object.
+    // Kotlin: compiler/fir/fir2ir/src/org/jetbrains/kotlin/fir/backend/Fir2IrVisitor.kt:shouldGenerateReceiverAsSingletonReference
+    let in_lambda = !code.marker_scope.is_empty() && object_singleton(&name).is_some();
     if code.this_class.as_deref() == Some(name.as_str())
+        && !in_lambda
         && let Some(slot) = slot
     {
         code.load(&descriptor, slot);
@@ -11969,10 +14082,128 @@ pub fn local_descriptor<'a>(code: &Code<'a>, id: LocalId) -> Result<String, Stri
         .ok_or_else(|| "a local variable is not lowered yet".to_owned())
 }
 
+/// The operand of a smart cast whose own type is a `Throwable` (a caught `Exception` tested with
+/// `is`), which a thrown value needs no cast of.
+fn throwable_smart_cast<'b, 'a>(
+    facades: &Module<'a>,
+    branch: &'b Expr<'a>,
+) -> Option<&'b Expr<'a>> {
+    let Expr::TypeOp {
+        operator: kt_front::fir::TypeOperator::SmartCast,
+        operand,
+        ..
+    } = branch
+    else {
+        return None;
+    };
+    let mut queue = vec![operand.ty()];
+    let mut seen = HashSet::new();
+    while let Some(ty) = queue.pop() {
+        let Ok(found) = descriptor(&ty) else {
+            continue;
+        };
+        if matches!(
+            found.as_str(),
+            "Ljava/lang/Throwable;"
+                | "Ljava/lang/Exception;"
+                | "Ljava/lang/RuntimeException;"
+                | "Ljava/lang/Error;"
+        ) {
+            return Some(operand);
+        }
+        let Type::Class { id, .. } = &ty else {
+            continue;
+        };
+        let internal = id.internal_name();
+        if seen.insert(internal.clone())
+            && let Some(supertypes) = facades.direct_supertypes(&internal)
+        {
+            queue.extend(supertypes.iter().cloned());
+        }
+    }
+    None
+}
+
+/// The lines of the links of a safe-call chain under its last link, from the receiver inwards: the
+/// line of each safe access (`?.f()`, `?.p`).
+fn chain_link_lines(receiver: &Expr<'_>) -> Vec<u32> {
+    let mut lines = Vec::new();
+    let mut link = receiver;
+    loop {
+        while let Expr::TypeOp {
+            operator: kt_front::fir::TypeOperator::SmartCast,
+            operand,
+            ..
+        } = link
+        {
+            link = operand;
+        }
+        match link {
+            Expr::Call {
+                safe: true,
+                dispatch,
+                extension,
+                line,
+                ..
+            } => {
+                lines.push(*line);
+                match extension.as_deref().or(dispatch.as_deref()) {
+                    Some(inner) => link = inner,
+                    None => break,
+                }
+            }
+            Expr::GetProperty {
+                safe: true,
+                dispatch,
+                extension,
+                line,
+                ..
+            } => {
+                lines.push(*line);
+                match extension.as_deref().or(dispatch.as_deref()) {
+                    Some(inner) => link = inner,
+                    None => break,
+                }
+            }
+            _ => break,
+        }
+    }
+    lines
+}
+
 /// A safe access `receiver?.f(args)` or `receiver?.p`: the receiver is tested with `dup; ifnull`,
 /// and the access takes the value that stays on the stack. A null receiver is the result: its `pop`
 /// and `aconst_null`. `access` builds the access on the stacked receiver.
 fn safe_access<'a>(
+    code: &mut Code<'a>,
+    facades: &Module<'a>,
+    receiver: &Expr<'a>,
+    smart: Option<Type>,
+    fallback: Option<&Expr<'a>>,
+    access_line: u32,
+    access: impl FnOnce(Expr<'a>) -> Expr<'a>,
+) -> Result<String, String> {
+    // The temporaries of a folded chain are variables of its block: their slots are free again
+    // once the whole chain is lowered.
+    // Kotlin: compiler/ir/backend.jvm/codegen/src/org/jetbrains/kotlin/backend/jvm/codegen/ExpressionCodegen.kt:visitBlock
+    let outermost = code.chain_null.is_none();
+    let entry_slot = code.next_slot;
+    let result = safe_access_link(
+        code,
+        facades,
+        receiver,
+        smart,
+        fallback,
+        access_line,
+        access,
+    );
+    if outermost && code.next_slot > entry_slot {
+        code.next_slot = entry_slot;
+    }
+    result
+}
+
+fn safe_access_link<'a>(
     code: &mut Code<'a>,
     facades: &Module<'a>,
     receiver: &Expr<'a>,
@@ -11996,7 +14227,24 @@ fn safe_access<'a>(
     // (`TemporaryVariablesEliminationTransformer`), so the receiver is stored, tested and read again
     // on their lines, and the null path pushes `null` itself (derived from kotlinc output).
     // The receiver's line: its own (a call's name), else where it starts.
-    let receiver_line = if receiver.line() != 0 {
+    // A link of a chain reads the temporary of the link before it, whose expression starts where
+    // the chain starts (derived from kotlinc output).
+    let receiver_is_link = {
+        let mut link = receiver;
+        while let Expr::TypeOp {
+            operator: kt_front::fir::TypeOperator::SmartCast,
+            operand,
+            ..
+        } = link
+        {
+            link = operand;
+        }
+        matches!(
+            link,
+            Expr::Call { safe: true, .. } | Expr::GetProperty { safe: true, .. }
+        )
+    };
+    let receiver_line = if receiver.line() != 0 && !(receiver_is_link && receiver_start != 0) {
         receiver.line()
     } else {
         receiver_start
@@ -12030,8 +14278,8 @@ fn safe_access<'a>(
             Expr::Call { safe: true, .. } | Expr::GetProperty { safe: true, .. }
         )
     };
-    let multiline_chain = multiline && !local_receiver && fallback.is_none() && chain_receiver;
-    if multiline && !local_receiver && fallback.is_none() {
+    let multiline_chain = multiline && !local_receiver && chain_receiver;
+    if multiline && !local_receiver && (fallback.is_none() || multiline_chain) {
         // The access's line, then the receiver's, both at the receiver's first instruction. A
         // chain keeps the line of its start before them (derived from kotlinc output).
         let access_mapped = code.map_line(access_line);
@@ -12040,12 +14288,35 @@ fn safe_access<'a>(
             while code.line_is_at_end() {
                 code.lines.pop();
             }
+            // The folded chain is a `when` on the first link's line whose condition is the `&&`s
+            // of the links' tests, each on its link's line, outermost first: the first link's line,
+            // the last's, the ones before it down to the second, then the start (derived from
+            // kotlinc output: `header(..)\n?.trim()\n?.takeIf { }\n?.substringAfter(' ')` has
+            // 126, 128, 127, 125).
+            // Kotlin: compiler/ir/backend.jvm/lower/src/org/jetbrains/kotlin/backend/jvm/lower/JvmSafeCallChainFoldingLowering.kt:foldSafeCall
+            // With an elvis, the folded `when` is the elvis's, on the line where the chain starts.
+            let links = chain_link_lines(receiver);
+            let first = links
+                .last()
+                .copied()
+                .filter(|line| *line != 0 && fallback.is_none());
+            let first_mapped = first.map_or(start_mapped, |line| code.map_line(line));
+            code.raw_line(first_mapped);
+            code.raw_line(access_mapped);
+            for line in links.iter().take(links.len().saturating_sub(1)) {
+                if *line != 0 {
+                    let mapped = code.map_line(*line);
+                    code.raw_line(mapped);
+                }
+            }
             code.raw_line(start_mapped);
         } else if code.line_is_at_end() && code.last_line() == Some(start_mapped) {
             code.lines.pop();
         }
-        code.raw_line(access_mapped);
-        code.raw_line(start_mapped);
+        if !multiline_chain {
+            code.raw_line(access_mapped);
+            code.raw_line(start_mapped);
+        }
     } else if multiline && local_receiver {
         code.line(access_line);
     } else if receiver_start != 0 {
@@ -12088,29 +14359,89 @@ fn safe_access<'a>(
     // A link's temporary is taken before its receiver is computed, unless the receiver is a link
     // itself, whose own temporary comes first.
     let late_slot = chained && (inner_temp || outer_chain_temp);
+    // The folded chain declares each link's temporary in the condition of the link before it,
+    // after that link's receiver is tested and before its access (`{ val t1 = a; t1 != null } &&
+    // { val t2 = t1.let { }; t2 != null }`), and an elvis's temporary after the last link's test:
+    // a variable takes its slot before its initializer is lowered.
+    // Kotlin: compiler/ir/backend.jvm/lower/src/org/jetbrains/kotlin/backend/jvm/lower/JvmSafeCallChainFoldingLowering.kt:foldSafeCall
+    // Kotlin: compiler/ir/backend.jvm/codegen/src/org/jetbrains/kotlin/backend/jvm/codegen/ExpressionCodegen.kt:visitVariable
+    let grant_link_temp = std::mem::take(&mut code.link_temp_request);
+    // Every link that keeps its temporary asks the link before it, so that `t2` of
+    // `getOrNull(1)?.split(",")\n?.filter { }` comes before `split`'s `vararg` array (derived from
+    // kotlinc output, `safechain15s4`).
     let temporary_slot = ((temporary_receiver || inner_temp) && !late_slot)
         .then(|| code.temporary("Ljava/lang/Object;"));
-    let elvis_slot = elvis_temporary.then(|| code.temporary("Ljava/lang/Object;"));
+    // A link folded into `dup`s still declares its temporary where kotlinc does, and the slot stays
+    // until the chain ends: kotlinc removes the unused slot afterwards, which moves only the slots
+    // of values above it that are used (`split`'s `vararg` array under `map`'s frame,
+    // `safechaininline15s3a`). The first link's is taken before its receiver.
+    // Kotlin: compiler/ir/backend.jvm/codegen/src/org/jetbrains/kotlin/backend/jvm/codegen/ExpressionCodegen.kt:visitVariable
+    // Kotlin: compiler/backend/src/org/jetbrains/kotlin/codegen/optimization/common/Util.kt:removeUnusedLocalVariables
+    // So does a single safe call: a local declared after it in an inlined lambda takes the unused
+    // slot, which the lambda's renumbering then moves past the slots used before it
+    // (`elvisretslot15s4a`, `DefaultCookieStorage.retrieve`).
+    let folded_link = temporary_slot.is_none() && !late_slot;
+    if folded_link && !chained {
+        code.temporary("Ljava/lang/Object;");
+    }
+    let request_link_temp = late_slot || (folded_link && chained);
     let chain_temps = code.chain_temps;
     if chained {
         code.chain_temps = inner_temp || outer_chain_temp;
     }
+    code.link_temp_request = request_link_temp;
+    code.initializer_expansion =
+        matches!(link, Expr::Call { function, .. } if function.flags.inline);
     let receiver_descriptor = expression(code, facades, receiver);
+    code.initializer_expansion = false;
+    code.link_temp_request = false;
+    let granted = code.link_temp_granted.take();
+    // The receiver's expression frees its temporaries, the granted one too: it stays taken.
+    if let Some(slot) = granted
+        && code.next_slot <= slot
+    {
+        code.next_slot = slot + 1;
+    }
     code.chain_temps = chain_temps;
     if inner_temp && matches!(link, Expr::Call { function, .. } if function.flags.inline) {
         code.chain_from_inline = true;
     }
-    let temporary_slot =
-        temporary_slot.or_else(|| late_slot.then(|| code.temporary("Ljava/lang/Object;")));
+    let temporary_slot = temporary_slot
+        .or(granted.filter(|_| late_slot))
+        .or_else(|| late_slot.then(|| code.temporary("Ljava/lang/Object;")));
     code.chain_null = None;
     let mut receiver_descriptor = receiver_descriptor?;
     let end = code.new_label();
+    // The receiver read from a link's temporary is on the line where the chain starts, which the
+    // access's inline call compares with its own line (`receiver_before`: the call's line, then a
+    // `nop`, after the receiver's store; derived from kotlinc output, `safechain15s4`).
+    let link_receiver = chained && (inner_temp || multiline_chain) && temporary_slot.is_some();
     let stacked = Expr::GetLocal {
         id: STACKED,
         ty: smart.clone().unwrap_or_else(|| receiver.ty()),
-        line: receiver.line(),
+        line: if link_receiver {
+            receiver_line
+        } else {
+            receiver.line()
+        },
     };
     let plain = access(stacked);
+    // An inline call with markers marks its own line, after its receiver's store, on a `nop`
+    // (derived from kotlinc output, `safechain15s4`).
+    let marks_own_line = matches!(&plain, Expr::Call { function, .. }
+        if function.flags.inline
+            && function.flags.body_class.is_some()
+            && !crate::library::is_inline_only(facades, function));
+    // A link of a chain whose temporary stays marks the lines of its test as a safe access on a
+    // line of its own does (derived from kotlinc output).
+    let link_marks = inner_temp
+        && temporary_slot.is_some()
+        && access_line != 0
+        && receiver_line != 0
+        && access_line != receiver_line
+        && !code.in_reference
+        && code.frames.is_empty();
+    let marks = multiline || link_marks;
     if let Some(slot) = temporary_slot {
         // The temporary's initializer marks its line before its value is coerced: a line written
         // after an inline call's result cast (`firstOrNull { }` to `Cookie`) moves to the cast.
@@ -12130,12 +14461,28 @@ fn safe_access<'a>(
             code.lines.push((label, line));
         }
         code.store(&receiver_descriptor, slot);
-        if multiline {
+        if marks {
             code.line(access_line);
         }
         code.load(&receiver_descriptor, slot);
         code.insn(Insn::Jump(op::IFNULL, null));
-        if multiline {
+        // An `@InlineOnly` access without arguments (`?.trim()`) takes the receiver's load into its
+        // body (`InplaceArgumentsMethodTransformer`): the call's line stays before it, on a `nop`,
+        // and the load keeps its own line (derived from kotlinc output: `HeaderKt.bearerToken`).
+        // Kotlin: compiler/backend/src/org/jetbrains/kotlin/codegen/inline/InplaceArgumentsMethodTransformer.kt:transformCall
+        let in_place_access = marks
+            && matches!(&plain, Expr::Call { function, args, .. }
+                if function.flags.inline
+                    && function.flags.body_class.is_some()
+                    && crate::library::is_inline_only(facades, function)
+                    && args.is_empty());
+        if in_place_access {
+            let access_mapped = code.map_line(access_line);
+            code.line_forced(access_mapped);
+            code.op(op::NOP);
+            code.call_line_marked = true;
+        }
+        if marks {
             code.line(receiver_line);
         }
         code.load(&receiver_descriptor, slot);
@@ -12146,16 +14493,46 @@ fn safe_access<'a>(
             if !function.flags.inline
                 && function.receiver.as_ref().and_then(|ty| descriptor(ty).ok())
                     .is_some_and(|wanted| wanted.starts_with('L') && wanted != receiver_descriptor));
-        if multiline && !cast_extension_receiver {
+        // An inline call without a lambda literal (`?.let(lookup)`) stores the receiver in its
+        // parameter first, unmarked; its body marks the line (derived from kotlinc output).
+        let stored_receiver = matches!(&plain, Expr::Call { function, args, .. }
+            if function.flags.inline
+                && function.flags.body_class.is_some()
+                && !args.iter().any(|a| matches!(a, Argument::Value(Expr::Lambda(_)))));
+        // An inline call with markers on a chain's temporary marks its line itself (above).
+        let marked_by_call = (link_marks || multiline_chain) && marks_own_line;
+        if marks && !cast_extension_receiver && !stored_receiver && !marked_by_call {
             code.line(access_line);
+            // An inline call with a lambda whose body stores its receiver (`?.takeIf { }`) moves
+            // that line past the store, as kotlinc marks a call after its arguments (derived from
+            // kotlinc output: `HeaderKt.bearerToken`).
+            code.stacked_call_line = matches!(&plain, Expr::Call { function, args, .. }
+                if function.flags.inline
+                    && function.flags.body_class.is_some()
+                    && args.iter().any(|a| matches!(a, Argument::Value(Expr::Lambda(_)))));
         }
     } else if local_receiver {
         // A local is tested and read again, on the access's and the receiver's lines.
         code.insn(Insn::Jump(op::IFNULL, null));
         code.line(receiver_line);
         expression(code, facades, receiver)?;
-        code.line(access_line);
+        if !marks_own_line {
+            code.line(access_line);
+        }
     } else {
+        // The line written after an inline call's result cast (`find { }` to `Pair`) is at the cast,
+        // where the expansion ends (derived from kotlinc output, `findsafe15s4`).
+        if matches!(link, Expr::Call { function, .. } if function.flags.inline) {
+            move_line_before_cast(code);
+        }
+        // The test of a link's value after an inline call's expansion (`?.let { }?.groupValues`)
+        // marks the line again, which kotlinc forgot after inlining: the `!= null` of the folded
+        // condition is at the link's offsets (derived from kotlinc output, `ResponseCacheExtKt`).
+        // Kotlin: compiler/ir/backend.jvm/lower/src/org/jetbrains/kotlin/backend/jvm/lower/JvmSafeCallChainFoldingLowering.kt:irValNotNull
+        if chained && access_line != 0 && code.line_reset_at == Some(code.line_count()) {
+            let mapped = code.map_line(access_line);
+            code.line_mark(mapped);
+        }
         code.op(op::DUP);
         code.insn(Insn::Jump(op::IFNULL, null));
     }
@@ -12170,12 +14547,31 @@ fn safe_access<'a>(
     code.stacked = Some(receiver_descriptor);
     // An inline call that is a link of a chain keeps its parameters' slots while the chain goes on
     // (`header?.takeIf { }?.let(::Decision)`: the `let` takes the slots after `takeIf`'s).
-    if chain_null.is_some() {
+    // A link whose value goes to a temporary of its own frees them (the next link's temporary
+    // takes the first one).
+    if chain_null.is_some() && !(inner_temp && temporary_slot.is_some()) {
         code.inline_only_argument = true;
+    }
+    if grant_link_temp {
+        code.link_temp_granted = Some(code.temporary("Ljava/lang/Object;"));
+    }
+    let elvis_slot = elvis_temporary.then(|| code.temporary("Ljava/lang/Object;"));
+    // The receiver of an inline `let` read from the temporary is stored in the `let`'s own
+    // parameter first, whose slot stays taken under the lambda's parameter (kotlinc's temporary
+    // elimination drops the store, and the unused slot goes unless a later local takes it).
+    // Kotlin: compiler/backend/src/org/jetbrains/kotlin/codegen/optimization/common/Util.kt:removeUnusedLocalVariables
+    if (multiline || inner_temp) && temporary_slot.is_some() && !local_receiver {
+        code.chain_from_inline = true;
     }
     // The value of an elvis statement's left call is discarded (kotlinc pushes nothing for it).
     code.statement_call = discarding && matches!(plain, Expr::Call { .. });
+    let closed_before = code.closed.len();
     let result = expression(code, facades, &plain);
+    // The first slot of the access's inlined lambda frame (the `let`'s parameter), if it has one.
+    let lambda_frame_start = code.closed[closed_before.min(code.closed.len())..]
+        .iter()
+        .map(|node| node.index as u16)
+        .min();
     if chain_null.is_none() {
         code.chain_from_inline = false;
     }
@@ -12195,13 +14591,43 @@ fn safe_access<'a>(
         result = wanted;
     }
     if chain_null.is_some() && result != "V" {
-        return Ok(crate::lambda::box_value(code, &result));
+        let result = crate::lambda::box_value(code, &result);
+        // The next link's temporary is stored on this link's line, written again after an inline
+        // call's expansion (derived from kotlinc output).
+        // After a plain call the line is the current one already: kotlinc's mark is deduplicated.
+        if link_marks && !code.line_is_at_end() {
+            let access_mapped = code.map_line(access_line);
+            code.line_mark(access_mapped);
+            code.line_after_expansion = false;
+        }
+        return Ok(result);
     }
     if result == "V" {
         // A safe access of a `Unit` result leaves no value on either path.
+        // After an inline call's expansion kotlinc has forgotten its line: the null path's `null`
+        // (popped, then a `nop`) marks the safe call's line again (derived from kotlinc output:
+        // `h?.forEach { }` has `pop; nop` on the call's line).
+        // Kotlin: compiler/ir/backend.jvm/codegen/src/org/jetbrains/kotlin/backend/jvm/codegen/ExpressionCodegen.kt:markLineNumberAfterInlineIfNeeded
+        let null_line = (!discarding
+            && code.line_reset_at == Some(code.line_count())
+            && matches!(&plain, Expr::Call { function, .. }
+                if function.flags.inline && function.flags.body_class.is_some()))
+        .then_some(if receiver_start != 0 {
+            receiver_start
+        } else {
+            access_line
+        })
+        .filter(|line| *line != 0);
         code.insn(Insn::Jump(op::GOTO, end));
         code.mark(null);
+        if let Some(line) = null_line {
+            let mapped = code.map_line(line);
+            code.raw_line(mapped);
+        }
         code.op(op::POP);
+        if null_line.is_some() {
+            code.op(op::NOP);
+        }
         if discarding && let Some(fallback) = fallback {
             // The elvis is a statement: its right side runs when the receiver is null, and its value
             // is discarded.
@@ -12248,12 +14674,28 @@ fn safe_access<'a>(
         }
         code.insn(Insn::Jump(op::GOTO, end));
         code.mark(null);
-        // A chain's null path is on the line where the chain starts, and the join on the access's.
+        // A chain's null path is on the first link's line (the folded `when`'s), and the join on
+        // the access's.
         if multiline_chain {
-            let start = code.map_line(receiver_start);
-            code.raw_line(start);
+            let first = chain_link_lines(receiver)
+                .last()
+                .copied()
+                .filter(|line| *line != 0)
+                .unwrap_or(receiver_start);
+            let first = code.map_line(first);
+            code.raw_line(first);
         } else if let Some(line) = inline_call_line {
             code.raw_line(line);
+        } else if code.line_reset_at == Some(code.line_count()) {
+            // The `null` of the null path marks its line (`visitConst`), new after the access's
+            // inline expansion (`?.replace(regex, "")`; derived from kotlinc output). An access on
+            // a line of its own has the folded `when`'s line, the access's (`h(n)\n?.lowercase()`).
+            let start = code.map_line(if multiline {
+                access_line
+            } else {
+                receiver_start
+            });
+            code.raw_line(start);
         }
         if temporary_slot.is_none() && !local_receiver {
             code.op(op::POP);
@@ -12272,7 +14714,12 @@ fn safe_access<'a>(
         let result = crate::lambda::box_value(code, &result);
         let access_mapped = code.map_line(access_line);
         let start_mapped = code.map_line(receiver_start);
-        if !code.line_is_at_end() {
+        // The access's line is written again only when kotlinc forgot it (after an inline call's
+        // expansion); after a plain call it is the current line already.
+        if !code.line_is_at_end()
+            && (code.line_reset_at == Some(code.line_count())
+                || code.last_line() != Some(access_mapped))
+        {
             code.raw_line(access_mapped);
         }
         code.raw_line(start_mapped);
@@ -12301,14 +14748,24 @@ fn safe_access<'a>(
     // another reference result is checked with `dup; ifnonnull end` before falling through to the
     // shared `pop` + fallback.
     // A `Unit` value (a `let` whose block returns `Unit`) is never tested: kotlinc takes it as it is.
-    let mut never_null = code.top_is_new_object() || is_unit(&plain.ty());
+    // Nor is a local known not to be null (`out?.let { t } ?: ""` with a checked `t: String`).
+    let mut never_null =
+        code.top_is_new_object() || is_unit(&plain.ty()) || code.top_is_non_null_local();
     // A primitive value of an elvis whose right side is a reference is boxed, and is not null.
+    let mut boxed_primitive = false;
     if !result.starts_with('L')
         && !result.starts_with('[')
         && descriptor(&fallback.ty()).is_ok_and(|right| right.starts_with('L'))
     {
+        // The safe call's value, boxed for the elvis, is on the line where the safe call starts
+        // when its receiver is on a line of its own (derived from kotlinc output, `letelvis15s4`).
+        if multiline && inline_call_line.is_some() && receiver_start != 0 {
+            let start = code.map_line(receiver_start);
+            code.raw_line(start);
+        }
         result = crate::lambda::box_value(code, &result);
         never_null = true;
+        boxed_primitive = true;
     }
     if (result.starts_with('L') || result.starts_with('[')) && !never_null {
         code.op(op::DUP);
@@ -12326,9 +14783,40 @@ fn safe_access<'a>(
     }
     // The elvis's temporary, which kotlinc's optimizations remove when the value is never null,
     // keeps its slot while the right side runs (derived from kotlinc output: `LocalCookie`).
+    // A boxed value's temporary takes the first slot of the left side's inlined lambda frame: kotlinc
+    // numbers the frame after the receiver's temporary, which its optimizations remove, and the elvis's
+    // temporary after it too, so the right side starts one slot after the frame's start (derived from
+    // kotlinc output: `LocalCookie.isExpired`, `letelvis15s4`).
+    // A right side that is a safe access takes its own temporary first, which follows the
+    // elvis's (derived from kotlinc output, `letelvis15s4`).
+    let right_temporary = {
+        let mut right = fallback;
+        while let Expr::TypeOp {
+            operator: kt_front::fir::TypeOperator::SmartCast,
+            operand,
+            ..
+        } = right
+        {
+            right = operand;
+        }
+        matches!(
+            right,
+            Expr::Call { safe: true, .. } | Expr::GetProperty { safe: true, .. }
+        )
+    };
     let elvis_saved = code.save_slots();
     if fused {
-        code.temporary("Ljava/lang/Object;");
+        let mut frame_slot = false;
+        if boxed_primitive
+            && let Some(start) = lambda_frame_start
+            && start >= elvis_saved
+        {
+            code.set_next_slot(start);
+            frame_slot = true;
+        }
+        if !(frame_slot && right_temporary) {
+            code.temporary("Ljava/lang/Object;");
+        }
     }
     let right = expression(code, facades, fallback);
     code.free_temporaries(elvis_saved);
@@ -12347,6 +14835,25 @@ fn safe_access<'a>(
     Ok(result)
 }
 
+/// Moves a line entry at the end of the code, after a cast, to the cast: kotlinc marks the line
+/// where an inline call's expansion ends, before its result is coerced.
+// Kotlin: compiler/ir/backend.jvm/codegen/src/org/jetbrains/kotlin/backend/jvm/codegen/ExpressionCodegen.kt:visitVariable
+fn move_line_before_cast(code: &mut Code<'_>) {
+    if code.line_is_at_end()
+        && matches!(code.insns.last(), Some(Insn::Label(_)))
+        && let Some(cast) = code
+            .insns
+            .iter()
+            .rposition(|insn| !matches!(insn, Insn::Label(_)))
+        && matches!(code.insns[cast], Insn::Type(op::CHECKCAST, _))
+        && let Some((_, line)) = code.lines.pop()
+    {
+        let label = code.new_label();
+        code.insns.insert(cast, Insn::Label(label));
+        code.lines.push((label, line));
+    }
+}
+
 /// A safe call `receiver?.f(args)`, as a safe access of the call on the stacked receiver.
 /// A safe property access `receiver?.p`, with the elvis's right side as its null value if there is one.
 fn safe_property_with<'a>(
@@ -12358,16 +14865,77 @@ fn safe_property_with<'a>(
     line: u32,
     fallback: Option<&Expr<'a>>,
 ) -> Result<String, String> {
+    let compare = code.safe_compare.take();
+    // Compared on the not-null path, the property has its own (not-null) type.
+    let mut ty = ty.clone();
+    if compare.is_some()
+        && let Type::Class { nullable, .. } = &mut ty
+    {
+        *nullable = false;
+    }
     safe_access(code, facades, receiver, None, fallback, line, |stacked| {
-        Expr::GetProperty {
+        let access = Expr::GetProperty {
             property: property.clone(),
             dispatch: Some(Box::new(stacked)),
             extension: None,
             safe: false,
             ty: ty.clone(),
             line,
+        };
+        match compare {
+            Some((right, line)) => Expr::Equality {
+                operator: kt_front::fir::EqualityOperator::Equals,
+                left: Box::new(access),
+                right: Box::new(right),
+                line,
+            },
+            None => access,
         }
     })
+}
+
+/// Whether `left == right` compares a safe access with a primitive value (`a?.f() == true`).
+fn is_safe_primitive_equality(left: &Expr<'_>, right: &Expr<'_>) -> bool {
+    matches!(
+        left,
+        Expr::Call { safe: true, .. } | Expr::GetProperty { safe: true, .. }
+    ) && !is_marked_nullable(&right.ty())
+        && !is_null_constant(right)
+        && descriptor(&right.ty()).is_ok_and(|d| matches!(d.as_str(), "Z" | "I" | "C" | "B" | "S"))
+}
+
+/// `a?.f() == v` with a primitive `v`: the comparison is made on the access's value where the
+/// receiver is not null, and is `false` where it is.
+// Kotlin: compiler/ir/backend.jvm/lower/src/org/jetbrains/kotlin/backend/jvm/lower/JvmSafeCallChainFoldingLowering.kt:visitCall
+fn safe_primitive_equality<'a>(
+    code: &mut Code<'a>,
+    facades: &Module<'a>,
+    left: &Expr<'a>,
+    right: &Expr<'a>,
+    line: u32,
+) -> Result<String, String> {
+    let fallse = Expr::Const {
+        value: kt_front::fir::Constant::Boolean(false),
+        ty: Type::boolean(),
+        line: 0,
+    };
+    code.safe_compare = Some((right.clone(), line));
+    let result = match left {
+        Expr::GetProperty {
+            property,
+            dispatch: Some(receiver),
+            ty,
+            line,
+            ..
+        } => safe_property_with(code, facades, property, receiver, ty, *line, Some(&fallse)),
+        _ => safe_call_with(code, facades, left, Some(&fallse)),
+    };
+    code.safe_compare = None;
+    let result = result?;
+    if result != "Z" {
+        return Err("a safe comparison of another value is not lowered yet".to_owned());
+    }
+    Ok(result)
 }
 
 fn safe_call_with<'a>(
@@ -12442,6 +15010,10 @@ fn safe_call_with<'a>(
         && !is_marked_nullable(&call_ty)
         && descriptor(&call_ty)
             .is_ok_and(|d| !d.starts_with('L') && !d.starts_with('[') && d != "V");
+    let compare = code.safe_compare.take();
+    if compare.is_some() {
+        code.safe_fused = false;
+    }
     safe_access(code, facades, receiver, smart, fallback, *line, |stacked| {
         let stacked = Box::new(stacked);
         let (dispatch, extension) = if on_dispatch {
@@ -12449,7 +15021,7 @@ fn safe_call_with<'a>(
         } else {
             (dispatch.clone(), Some(stacked))
         };
-        Expr::Call {
+        let call = Expr::Call {
             function: function.clone(),
             dispatch,
             extension,
@@ -12459,6 +15031,15 @@ fn safe_call_with<'a>(
             ty: call_ty.clone(),
             line: *line,
             end_line: *line,
+        };
+        match compare {
+            Some((right, line)) => Expr::Equality {
+                operator: kt_front::fir::EqualityOperator::Equals,
+                left: Box::new(call),
+                right: Box::new(right),
+                line,
+            },
+            None => call,
         }
     })
 }
@@ -12561,6 +15142,38 @@ fn lambda_class_name(method: &str) -> String {
 }
 
 /// Whether the expression is a call of an inline library function (expanded by `library::expand`).
+/// The line of a field initializer, marked at the start of its field store; a mark of another line
+/// at the same offset (a vararg's first element line) is written after it rather than replacing it.
+// Kotlin: compiler/ir/backend.jvm/codegen/src/org/jetbrains/kotlin/backend/jvm/codegen/ExpressionCodegen.kt:visitFieldAccess
+pub(crate) fn mark_field_line(code: &mut Code<'_>, initializer: &Expr<'_>) {
+    let before = code.lines.len();
+    code.line(initializer.line());
+    code.pinned_line = (code.lines.len() > before).then(|| code.lines.len() - 1);
+}
+
+/// The line of a field initializer marked again at its `putfield`/`putstatic` when the value's code
+/// ended on another line (a `byteArrayOf(` whose elements are on the lines after it). An inline
+/// call's expansion keeps its own handling (`field_store_line`).
+// Kotlin: compiler/ir/backend.jvm/codegen/src/org/jetbrains/kotlin/backend/jvm/codegen/ExpressionCodegen.kt:visitFieldAccess
+pub(crate) fn mark_field_store_line(code: &mut Code<'_>, initializer: &Expr<'_>) {
+    code.pinned_line = None;
+    let line = initializer.line();
+    // After the expansion of a source inline function, kotlinc's last line is reset, so the store's
+    // line is written again (`private val lens = Header.composite(get(), set())`).
+    // Kotlin: compiler/ir/backend.jvm/codegen/src/org/jetbrains/kotlin/backend/jvm/codegen/ExpressionCodegen.kt:visitFieldAccess
+    if line != 0
+        && matches!(initializer, Expr::Call { function, .. }
+            if function.flags.inline && function.flags.body_class.is_none())
+    {
+        code.line_mark(line);
+    } else if line != 0
+        && !matches!(initializer, Expr::Call { function, .. } if function.flags.inline)
+        && code.lines.last().is_some_and(|&(_, last)| last != line)
+    {
+        code.line(line);
+    }
+}
+
 pub(crate) fn is_inline_call(expr: &Expr<'_>) -> bool {
     matches!(expr, Expr::Call { function, safe: false, .. }
         if function.flags.inline && function.flags.body_class.is_some())

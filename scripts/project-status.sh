@@ -132,3 +132,9 @@ if [[ -f "$work/identical.prev.txt" ]]; then
   fi
 fi
 echo "module identical: $module"
+# The `.kotlin_module` alone (`module identical` above is the whole output tree).
+if diff -r "$work/kotlinc/META-INF" "$work/rmt/META-INF" > /dev/null 2>&1; then
+  echo "kotlin_module identical: yes"
+else
+  echo "kotlin_module identical: no"
+fi

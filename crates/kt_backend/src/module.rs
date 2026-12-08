@@ -4,7 +4,7 @@
 //! source map of a file records.
 
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ops::Deref;
 use std::rc::Rc;
 
@@ -81,6 +81,16 @@ pub(crate) struct FileState {
 /// The class of a lambda of a public inline function, and whether the lambda is reified.
 pub type InlineLambda = (String, bool);
 
+/// A request of a synthetic member of a class: the class, the member, the first source line that
+/// uses it, whether only static initializers use it, and whether only lambdas' methods use it.
+type MemberRequest = (String, crate::access::Synthetic, u32, bool, bool);
+
+/// The lambda and reference classes of the module's public inline functions, by owner, function and ordinal.
+pub type InlineRecords = (
+    HashMap<(String, String, u32), InlineLambda>,
+    HashMap<(String, String, u32), String>,
+);
+
 struct FileLines {
     name: String,
     lines: u32,
@@ -148,6 +158,8 @@ pub struct Module<'a> {
     /// The lambda classes of the public inline functions of the module, by owner, function and ordinal: the
     /// class, and whether the lambda is reified (its copies are made in the calls).
     inline_lambdas: RefCell<HashMap<(String, String, u32), InlineLambda>>,
+    /// The lambdas of public inline functions that a call site asked for before their owner was compiled.
+    inline_misses: RefCell<Vec<(String, String, u32)>>,
     /// The type parameters of the module, by id, with their final bounds.
     type_params: Vec<TypeParamData>,
     /// The declared variance of the type parameters of each class of the module.
@@ -155,12 +167,17 @@ pub struct Module<'a> {
     /// The arity of the function type that each class of the module implements (its supertypes),
     /// by internal name.
     function_arities: HashMap<String, usize>,
+    /// The classes of the module that declare an `invoke` of their own, or delegate a function type
+    /// (`(Request) -> R by handler`).
+    invoke_declarers: HashSet<String>,
     /// The declared variance of each library class that is named, read once.
     library_variance: RefCell<HashMap<String, ClassVariance>>,
     /// The members that other classes use of each owner's private members, in the order requested.
     /// Each with the smallest source line it was requested at, and whether only a static initializer
     /// requested it.
-    members: RefCell<Vec<(String, crate::access::Synthetic, u32, bool)>>,
+    members: RefCell<Vec<MemberRequest>>,
+    /// Whether the code being lowered is the body of a lambda's method (`invokedynamic`).
+    in_lambda_method: Cell<bool>,
     /// The line where the declaration of each class of the module starts, by internal name.
     class_lines: HashMap<String, u32>,
     /// The facade and the method name of each local function that is lowered, by the checker's key.
@@ -179,6 +196,9 @@ pub struct Module<'a> {
     /// The class names that the instructions copied from library inline bodies refer to, with
     /// their counts, by the class they are copied into.
     inlined_references: RefCell<HashMap<String, HashMap<String, usize>>>,
+    /// The nested classes that a class's own code names without an instruction of its own (the
+    /// type of a destructured lambda parameter), by class.
+    source_references: RefCell<HashMap<String, std::collections::HashSet<String>>>,
     /// The inlined lines of lambda methods, numbered provisionally while the lambda is lowered and
     /// given their virtual lines when the class's methods are in order (`finalize_lambda_lines`):
     /// the file, the method's name and descriptor, and its provisional ranges.
@@ -471,6 +491,19 @@ impl<'a> Module<'a> {
                 break;
             }
         }
+        let invoke_declarers: HashSet<String> = check
+            .classes
+            .iter()
+            .flatten()
+            .filter(|class| {
+                class.functions.iter().any(|f| f.symbol.name == "invoke")
+                    || class
+                        .delegates
+                        .iter()
+                        .any(|delegate| crate::lambda::is_function_type(&delegate.interface))
+            })
+            .map(|class| class.symbol.id.internal_name())
+            .collect();
         let source_variance = check
             .classes
             .iter()
@@ -568,10 +601,13 @@ impl<'a> Module<'a> {
             references: RefCell::new(HashMap::new()),
             inline_references: RefCell::new(HashMap::new()),
             inline_lambdas: RefCell::new(HashMap::new()),
+            inline_misses: RefCell::new(Vec::new()),
             source_variance,
             function_arities,
+            invoke_declarers,
             library_variance: RefCell::new(HashMap::new()),
             members: RefCell::new(Vec::new()),
+            in_lambda_method: Cell::new(false),
             local_functions: RefCell::new(HashMap::new()),
             trailing_lambdas: RefCell::new(HashMap::new()),
             companions: check
@@ -598,6 +634,7 @@ impl<'a> Module<'a> {
             java_const_values: RefCell::new(HashMap::new()),
             lambda_counts: RefCell::new(HashMap::new()),
             inlined_references: RefCell::new(HashMap::new()),
+            source_references: RefCell::new(HashMap::new()),
             deferred_lines: RefCell::new(Vec::new()),
             provisional: Cell::new(0),
             lambda_depth: Cell::new(0),
@@ -718,6 +755,24 @@ impl<'a> Module<'a> {
             .or_default()
             .entry(name.to_owned())
             .or_insert(0) += 1;
+    }
+
+    /// Records that the code of `owner` itself names the nested class `name`, which keeps its
+    /// `InnerClasses` entry even when only inlined library bytecode refers to it.
+    pub fn note_source_reference(&self, owner: &str, name: &str) {
+        self.source_references
+            .borrow_mut()
+            .entry(owner.to_owned())
+            .or_default()
+            .insert(name.to_owned());
+    }
+
+    /// Whether the code of `owner` itself names the nested class `name`.
+    pub fn source_referenced(&self, owner: &str, name: &str) -> bool {
+        self.source_references
+            .borrow()
+            .get(owner)
+            .is_some_and(|names| names.contains(name))
     }
 
     /// How many references to `name` in `owner` were copied from library inline bodies.
@@ -1119,10 +1174,31 @@ impl<'a> Module<'a> {
         function: &str,
         ordinal: u32,
     ) -> Option<(String, bool)> {
-        self.inline_lambdas
+        let key = (owner.to_owned(), function.to_owned(), ordinal);
+        let found = self.inline_lambdas.borrow().get(&key).cloned();
+        if found.is_none() {
+            self.inline_misses.borrow_mut().push(key);
+        }
+        found
+    }
+
+    /// The classes of the lambdas and references of the module's public inline functions, once every
+    /// file is compiled, when a call site asked for one before its owner was compiled: a second pass
+    /// starts with them (`seed_inline`), as kotlinc compiles an inline function on demand.
+    pub fn inline_records_for_rerun(&self) -> Option<InlineRecords> {
+        let lambdas = self.inline_lambdas.borrow();
+        self.inline_misses
             .borrow()
-            .get(&(owner.to_owned(), function.to_owned(), ordinal))
-            .cloned()
+            .iter()
+            .any(|key| lambdas.contains_key(key))
+            .then(|| (lambdas.clone(), self.inline_references.borrow().clone()))
+    }
+
+    /// Starts the module with the inline records of a first pass (`inline_records_for_rerun`).
+    pub fn seed_inline(&self, records: InlineRecords) {
+        let (lambdas, references) = records;
+        *self.inline_lambdas.borrow_mut() = lambdas;
+        *self.inline_references.borrow_mut() = references;
     }
 
     /// The class of the reference with this ordinal in the body of a public inline function, if its
@@ -1336,17 +1412,24 @@ impl<'a> Module<'a> {
         line: u32,
         late: bool,
     ) {
+        let in_lambda = self.in_lambda_method.get();
         let mut members = self.members.borrow_mut();
         match members
             .iter_mut()
-            .find(|(name, existing, _, _)| name == owner && *existing == member)
+            .find(|(name, existing, _, _, _)| name == owner && *existing == member)
         {
-            Some((_, _, first, only_late)) => {
+            Some((_, _, first, only_late, only_lambda)) => {
                 *first = (*first).min(line);
                 *only_late &= late;
+                *only_lambda &= in_lambda;
             }
-            None => members.push((owner.to_owned(), member, line, late)),
+            None => members.push((owner.to_owned(), member, line, late, in_lambda)),
         }
+    }
+
+    /// Sets whether the code being lowered is a lambda's method body, and returns the previous state.
+    pub fn enter_lambda_method(&self, in_lambda: bool) -> bool {
+        self.in_lambda_method.replace(in_lambda)
     }
 
     /// The members that other classes use of `owner`'s private members, in the order requested. A
@@ -1356,19 +1439,28 @@ impl<'a> Module<'a> {
     /// makes the companion) after its other methods (a `by lazy` lambda's `standardTypes_delegate$lambda$0`):
     /// `access$loadStandard`, then `<init>(DefaultConstructorMarker)` (derived from kotlinc output,
     /// `MimeTypes$Companion`; in `ZipkinTraces$Companion` both come from `<clinit>`, in order).
+    /// A class's requests from its lambdas' methods come after its other methods': kotlinc lowers the
+    /// lambdas to methods at the end of the class before it adds the accessors (`ZipkinTraces`:
+    /// `access$getLens$cp` of `invoke`, then `access$getX_B3_SAMPLED$cp` of `set$lambda$0`).
+    // Kotlin: compiler/ir/backend.jvm/lower/src/org/jetbrains/kotlin/backend/jvm/lower/SyntheticAccessorLowering.kt:lower
     pub fn members_of(&self, owner: &str) -> Vec<crate::access::Synthetic> {
-        let mut members: Vec<(crate::access::Synthetic, u32, bool)> = self
+        let mut members: Vec<(crate::access::Synthetic, u32, bool, bool)> = self
             .members
             .borrow()
             .iter()
-            .filter(|(name, _, _, _)| name == owner)
-            .map(|(_, member, line, late)| (member.clone(), *line, *late))
+            .filter(|(name, _, _, _, _)| name == owner)
+            .map(|(_, member, line, late, lambda)| (member.clone(), *line, *late, *lambda))
             .collect();
         if self.facades.iter().any(|facade| facade == owner) {
-            members.sort_by_key(|(_, line, _)| *line);
+            members.sort_by_key(|(_, line, _, _)| *line);
+        } else {
+            members.sort_by_key(|(_, _, _, lambda)| *lambda);
         }
-        members.sort_by_key(|(_, _, late)| *late);
-        members.into_iter().map(|(member, _, _)| member).collect()
+        members.sort_by_key(|(_, _, late, _)| *late);
+        members
+            .into_iter()
+            .map(|(member, _, _, _)| member)
+            .collect()
     }
 
     /// The outer class and the field that holds the instance, when the class is a companion object.
@@ -1401,6 +1493,14 @@ impl<'a> Module<'a> {
         self.local_functions.borrow().get(&key).cloned()
     }
 
+    /// Whether a method of `owner` is a lowered local function (`f$g`).
+    pub fn is_local_function_method(&self, owner: &str, name: &str) -> bool {
+        self.local_functions
+            .borrow()
+            .values()
+            .any(|(local_owner, local_name, _)| local_owner == owner && local_name == name)
+    }
+
     /// The line where the declaration of a class of the module starts.
     pub fn class_line(&self, owner: &str) -> u32 {
         self.class_lines.get(owner).copied().unwrap_or(1)
@@ -1409,6 +1509,11 @@ impl<'a> Module<'a> {
     /// The arity of the function type that a class of the module implements, if it does.
     pub fn function_arity(&self, internal: &str) -> Option<usize> {
         self.function_arities.get(internal).copied()
+    }
+
+    /// Whether a class of the module declares an `invoke` of its own or delegates a function type.
+    pub fn declares_invoke(&self, internal: &str) -> bool {
+        self.invoke_declarers.contains(internal)
     }
 
     /// Whether a library class has a method of this name with no parameters, from its class file.

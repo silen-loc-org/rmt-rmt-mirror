@@ -79,7 +79,20 @@ fn expand_with<'a>(
     let scope = code.open_scope();
     let receiver_slot = match receiver {
         Some(receiver) => {
-            let descriptor = expression(code, facades, receiver)?;
+            let mut descriptor = expression(code, facades, receiver)?;
+            // An extension's receiver of a subclass is cast to the receiver's declared class and kept
+            // as it (`Header` for a `BiDiLensSpec` receiver), as a value argument is.
+            if extension
+                && let Some(declared) = callee.receiver.as_ref()
+                && let Ok(wanted) = code::descriptor(declared)
+                && wanted.starts_with('L')
+                && wanted != "Ljava/lang/Object;"
+                && descriptor.starts_with('L')
+                && wanted != descriptor
+            {
+                code::checkcast_parameter(code, receiver, &descriptor, declared)?;
+                descriptor = wanted;
+            }
             let slot = code.temporary(&descriptor);
             code.store(&descriptor, slot);
             Some((slot, descriptor, code.here()))
@@ -91,9 +104,15 @@ fn expand_with<'a>(
     let iv = "$iv".repeat(code.frames.len() + 1);
     let mut params = HashMap::new();
     let mut values = Vec::new();
+    let mut reused: Vec<(LocalId, u16, String)> = Vec::new();
     // Whether an argument wrote a line of its own, after which the call's line is on a `nop` before the
     // body, as kotlinc writes it (`StringBiDiMappings.locale`).
     let mut moved = false;
+    // The virtual lines of the body, made at the first defaulted argument (`$default`'s first line).
+    let mut early_lines: Option<crate::code::BodyLines> = None;
+    if code.frames.is_empty() {
+        code.outer_ranges_start = facades.ranges(code.file).len();
+    }
     for (index, (argument, id)) in args.iter().zip(&body.parameters).enumerate() {
         // A `noinline` lambda is a value of the call, not an inlined body (kotlinc stores its object in a local).
         let noinline = callee
@@ -129,6 +148,21 @@ fn expand_with<'a>(
                 params.insert(*id, (marker, Rc::clone(lambda)));
                 let _ = code.next_lambda_index(facades);
             }
+            // A local given for a function-typed parameter that is inlined (`match` passed on) is
+            // read from its own slot: kotlinc's `genOrGetLocal` remaps the parameter to it, with no
+            // temporary and no `match$iv` local.
+            // Kotlin: compiler/ir/backend.jvm/codegen/src/org/jetbrains/kotlin/backend/jvm/codegen/IrInlineCodegen.kt:genValueAndPut
+            Argument::Value(Expr::GetLocal { id: local, .. })
+                if !noinline
+                    && *local != code::STACKED
+                    && code.slots.contains_key(local)
+                    && callee.params.get(index).is_some_and(|parameter| {
+                        crate::lambda::is_function_type(&parameter.ty)
+                    }) =>
+            {
+                let (slot, descriptor) = code.slot_of(*local);
+                reused.push((*id, slot, descriptor));
+            }
             Argument::Value(value) => {
                 // A value argument is evaluated once, into a temporary of the call, which the body reads.
                 let parameter = callee
@@ -161,6 +195,31 @@ fn expand_with<'a>(
                 ));
             }
             Argument::Default => {
+                // A call with a defaulted argument inlines the function's `$default` method, whose code starts
+                // on the declaration's line, at the mask check that precedes the first default value (the
+                // check is folded away), after the `nop` that starts every inlined body.
+                // Kotlin: compiler/ir/backend.jvm/codegen/src/org/jetbrains/kotlin/backend/jvm/codegen/IrInlineCodegen.kt:inlineCall
+                if early_lines.is_none() {
+                    let (_, _, source) = callee_source(code, facades, callee);
+                    let range_call_line = code
+                        .frames
+                        .first()
+                        .map_or(call_line, |frame| frame.call_line);
+                    let lines = crate::code::BodyLines::new(
+                        facades.line_counter(code.file),
+                        source,
+                        range_call_line,
+                    )
+                    .with_committed(facades.ranges(code.file), code.outer_ranges_start);
+                    let outer_map = code.line_map.take();
+                    let outer_lines = code.body_lines.replace(lines);
+                    if let Some(declaration) = callee.declaration {
+                        code.optional_nop();
+                        code.line(declaration.line);
+                    }
+                    early_lines = std::mem::replace(&mut code.body_lines, outer_lines);
+                    code.line_map = outer_map;
+                }
                 // A defaulted parameter's value is evaluated into a temporary of the call, as a value argument is.
                 let default = body
                     .defaults
@@ -197,25 +256,7 @@ fn expand_with<'a>(
             }
         }
     }
-    let callee_owner = match &callee.owner {
-        kt_front::symbols::Owner::Class(declaring) => declaring.internal_name(),
-        _ => match &callee.origin {
-            kt_front::symbols::Origin::Source { file } => facades.facade_of(*file).to_owned(),
-            _ => code.owner.clone(),
-        },
-    };
-    let callee_file = match &callee.origin {
-        kt_front::symbols::Origin::Source { file } => *file,
-        _ => code.file,
-    };
-    // A callee of another facade (a member of a class, or a top-level function of another file) is a source
-    // of its own in the source map, as kotlinc has it.
-    let source = if callee_owner != facades.facade_of(code.file) {
-        let name = facades.file_name(callee_file);
-        facades.source_id(code.file, &name, &callee_owner)
-    } else {
-        1
-    };
+    let (callee_owner, callee_file, source) = callee_source(code, facades, callee);
     // The source map records the call that the outermost expansion is made at.
     let range_call_line = code
         .frames
@@ -241,8 +282,20 @@ fn expand_with<'a>(
     code.store("I", slot);
     let start = code.here();
     code.name_local(&format!("$i$f${}", body.name), "I", slot, start);
-    if let Some((slot, descriptor, _)) = &receiver_slot {
-        if extension {
+    if let Some((slot, descriptor, stored)) = &receiver_slot {
+        if extension && early_lines.is_some() {
+            // The `$default` method's receiver is named for it (`$this$enum_u24default`), from its
+            // store: the inlined `$default` code starts there.
+            code.name_local(
+                &format!(
+                    "$this${}{iv}",
+                    format!("{}$default", callee.name).replace('$', "_u24")
+                ),
+                descriptor,
+                *slot,
+                *stored,
+            );
+        } else if extension {
             code.name_local(
                 &format!("$this${}{iv}", callee.name),
                 descriptor,
@@ -258,6 +311,7 @@ fn expand_with<'a>(
         code.name_local(name, descriptor, *slot, marker_start);
     }
     let callee_descriptor = code::function_descriptor(callee)?;
+    let defaulted = early_lines.is_some();
     code.expansions += 1;
     let outer_ordinal = std::mem::take(&mut code.reference_ordinal);
     let return_label = code.new_label();
@@ -292,16 +346,18 @@ fn expand_with<'a>(
                 .map(|(slot, descriptor, _)| (*slot, descriptor.clone())),
         ),
         line_map: code.line_map.take(),
-        body_lines: code.body_lines.replace(crate::code::BodyLines::new(
-            counter,
-            source,
-            range_call_line,
-        )),
+        body_lines: code.body_lines.replace(early_lines.unwrap_or_else(|| {
+            crate::code::BodyLines::new(counter, source, range_call_line)
+                .with_committed(facades.ranges(code.file), code.outer_ranges_start)
+        })),
         params: std::mem::replace(&mut code.params, params),
     });
     code.set_names(&body.locals);
     let value_names: Vec<String> = values.iter().map(|(_, _, _, name)| name.clone()).collect();
     for (id, slot, descriptor, _) in values {
+        code.slots.insert(id, (slot, descriptor));
+    }
+    for (id, slot, descriptor) in reused {
         code.slots.insert(id, (slot, descriptor));
     }
     let expansions = code.expansions;
@@ -313,9 +369,64 @@ fn expand_with<'a>(
     }
     // The body is a declaration of its own: no call of the caller is around its lambdas.
     let anchor = code.lambda_anchor.take();
+    // The `$default` method's own line and the copied function's first line are two entries, even
+    // of the same line (derived from kotlinc output: `Header.enum()` writes its line at the default
+    // value and again at the body).
+    if defaulted && !matches!(body.body, Expr::Block { .. }) {
+        let first = code.map_line(body.body.line());
+        code.line_forced(first);
+    }
     let value = inline_body(code, facades, body);
     code.lambda_anchor = anchor;
-    let value = value?;
+    let mut value = value?;
+    // The body's value is coerced to the function's return type inside the body, as the function's
+    // own bytecode does (`LensBuilder.required$default` returns `Lens`, `composite` a `BiDiLens`).
+    // Kotlin: compiler/ir/backend.jvm/codegen/src/org/jetbrains/kotlin/backend/jvm/codegen/PromisedValue.kt:materializeAt
+    // A type parameter's value is already the type argument's (a reified `T`).
+    if let Some(frame) = code.frames.last()
+        && matches!(&body.return_type, Type::Class { .. })
+        && value.starts_with('L')
+        && frame.return_descriptor.starts_with('L')
+        && frame.return_descriptor != value
+        && frame.return_descriptor != "Ljava/lang/Object;"
+    {
+        let wanted = frame.return_descriptor.clone();
+        code.insn(Insn::Type(
+            op::CHECKCAST,
+            wanted[1..wanted.len() - 1].to_owned(),
+        ));
+        value = wanted;
+    }
+    // The body's `return` becomes `nop; goto end` (`processReturns`): a return on a line of its
+    // own (the closing line of an expression body spanning lines, `= wrap(\n..\n)`) keeps its
+    // line on the `nop`.
+    // Kotlin: compiler/backend/src/org/jetbrains/kotlin/codegen/inline/MethodInliner.kt:processReturns
+    if !matches!(body.body, Expr::Block { .. })
+        && value != "V"
+        && !code::is_nothing(&body.body.ty())
+        && !callee
+            .params
+            .iter()
+            .any(|parameter| crate::lambda::is_function_type(&parameter.ty) && !parameter.noinline)
+    {
+        let before = code.line_count();
+        match &body.body {
+            // A source inline call spanning lines (`BiDiMapping(\n..\n)`, the companion's `invoke`)
+            // returns on its closing line, as the function's own method does.
+            Expr::Call {
+                function,
+                line,
+                end_line,
+                ..
+            } if facades.inline(function).is_some() && *end_line != 0 && *end_line != *line => {
+                code.line(*end_line);
+            }
+            _ => code::closing_line_of(code, &body.body),
+        }
+        if code.line_count() != before {
+            code.optional_nop();
+        }
+    }
     code.mark(return_label);
     // The receiver's and the values' locals are listed after the body's locals, as kotlinc lists them.
     let mut moved: Vec<String> = value_names;
@@ -371,6 +482,9 @@ fn expand_with<'a>(
     if let Some(body) = std::mem::replace(&mut code.body_lines, frame.body_lines) {
         facades.commit_runs(code.file, body.call_line, &body.into_runs());
     }
+    for name in std::mem::take(&mut code.inlined_names) {
+        facades.note_inlined_reference(&code.owner, &name);
+    }
     code.params = frame.params;
     code.reified = outer_reified;
     code.reference_ordinal = outer_ordinal;
@@ -382,6 +496,35 @@ fn expand_with<'a>(
     Ok(value)
 }
 
+/// The class that an inline function's code is in, its file, and the id of that file in the
+/// caller's source map.
+fn callee_source(
+    code: &Code<'_>,
+    facades: &Module<'_>,
+    callee: &FunctionSymbol<'_>,
+) -> (String, usize, u32) {
+    let callee_owner = match &callee.owner {
+        kt_front::symbols::Owner::Class(declaring) => declaring.internal_name(),
+        _ => match &callee.origin {
+            kt_front::symbols::Origin::Source { file } => facades.facade_of(*file).to_owned(),
+            _ => code.owner.clone(),
+        },
+    };
+    let callee_file = match &callee.origin {
+        kt_front::symbols::Origin::Source { file } => *file,
+        _ => code.file,
+    };
+    // A callee of another facade (a member of a class, or a top-level function of another file) is a source
+    // of its own in the source map, as kotlinc has it.
+    let source = if callee_owner != facades.facade_of(code.file) {
+        let name = facades.file_name(callee_file);
+        facades.source_id(code.file, &name, &callee_owner)
+    } else {
+        1
+    };
+    (callee_owner, callee_file, source)
+}
+
 /// The body of an inline function: its statements, and for a value its last expression.
 fn inline_body<'a>(
     code: &mut Code<'a>,
@@ -389,7 +532,17 @@ fn inline_body<'a>(
     body: &crate::module::InlineBody<'a>,
 ) -> Result<String, String> {
     let Expr::Block { statements, .. } = &body.body else {
-        code.line(body.body.line());
+        // A call on a constructor call of an earlier line (`BiDiLensSpec(..)\n.required(..)`) starts
+        // with the constructor's line: kotlinc marks the call's line after its receiver, so the
+        // call's line takes its virtual line after the receiver's (`422,5:111`).
+        // Kotlin: compiler/ir/backend.jvm/codegen/src/org/jetbrains/kotlin/backend/jvm/codegen/ExpressionCodegen.kt:visitFunctionAccess
+        let receiver_first = matches!(&body.body, Expr::Call { dispatch, extension, line, .. }
+        if dispatch.as_deref().or(extension.as_deref()).is_some_and(|receiver| {
+            matches!(receiver, Expr::New { .. }) && receiver.line() != 0 && receiver.line() < *line
+        }));
+        if !receiver_first {
+            code.line(body.body.line());
+        }
         code.lambda_tail = tail_is_lambda_call(&body.body);
         let descriptor = expression(code, facades, &body.body);
         code.lambda_tail = false;

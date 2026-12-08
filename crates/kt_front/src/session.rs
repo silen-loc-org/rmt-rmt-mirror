@@ -22,7 +22,7 @@ use crate::module::{SourceModule, class_name};
 use crate::names::ClassId;
 use crate::resolve::{Classifier, Resolver};
 use crate::symbols::*;
-use crate::types::{Type, TypeArg, TypeParamId, Variance, java_to_kotlin, kotlin};
+use crate::types::{Type, TypeArg, TypeParamId, Variance, collections, java_to_kotlin, kotlin};
 
 /// What a written type can see: the file, the classes it is in (outermost first), and the type
 /// parameters in scope (innermost last).
@@ -1310,13 +1310,65 @@ impl<'a> Session<'a> {
             ),
         };
         let interface = class.access & ACC_INTERFACE != 0;
+        // A purely implemented collection (`ArrayList`, `HashMap`, `TreeMap`, ..) has its Kotlin
+        // collection interface as its last supertype, in place of the Java one, with the class's
+        // own type parameters as plain (not flexible) arguments; `supertype_of_class` prefers
+        // that path over the Java ones, whose arguments are flexible. A Kotlin call through it
+        // (`l.first()` of an `ArrayList`, `m.getValue(k)` of a `TreeMap`) gets no
+        // `checkNotNullExpressionValue`; through any other Java class (`SortedMap`,
+        // `NavigableMap`, `AbstractMap`) kotlinc checks.
+        // Kotlin: core/compiler.common.jvm/src/org/jetbrains/kotlin/load/java/FakePureImplementationsProvider.kt:init
+        // Kotlin: compiler/fir/fir-jvm/src/org/jetbrains/kotlin/fir/java/enhancement/SignatureEnhancement.kt:enhanceSuperTypes
+        let pure = match id.internal_name().as_str() {
+            "java/util/ArrayList" | "java/util/LinkedList" => Some(collections("MutableList")),
+            "java/util/HashSet" | "java/util/TreeSet" | "java/util/LinkedHashSet" => {
+                Some(collections("MutableSet"))
+            }
+            "java/util/HashMap"
+            | "java/util/TreeMap"
+            | "java/util/LinkedHashMap"
+            | "java/util/concurrent/ConcurrentHashMap"
+            | "java/util/concurrent/ConcurrentSkipListMap" => Some(collections("MutableMap")),
+            "java/util/function/UnaryOperator" => {
+                Some(ClassId::new("java.util.function", "Function"))
+            }
+            "java/util/function/BinaryOperator" => {
+                Some(ClassId::new("java.util.function", "BiFunction"))
+            }
+            _ => None,
+        };
         let mut supertypes = Vec::new();
         for ty in superclass.iter().chain(&interfaces) {
             if interface && matches!(ty, JType::Class { name, .. } if name == "java/lang/Object") {
                 continue;
             }
-            // Supertypes are not flexible.
-            supertypes.push(self.java_type(ty, &scope).with_nullable(false));
+            // Kotlin: compiler/fir/fir-jvm/src/org/jetbrains/kotlin/fir/java/JavaTypeConversion.kt:toFirResolvedTypeRef
+            let ty = self.java_type(ty, &scope).with_nullable(false);
+            if pure.is_some() && ty.class_id() == pure.as_ref() {
+                continue;
+            }
+            supertypes.push(ty);
+        }
+        // Kotlin: compiler/fir/fir-jvm/src/org/jetbrains/kotlin/fir/java/enhancement/SignatureEnhancement.kt:getPurelyImplementedSupertype
+        if let Some(pure) = pure {
+            let count = self
+                .class(&pure)?
+                .map_or(0, |class| class.type_params.len());
+            let args: Vec<TypeArg> = if type_params.len() == count {
+                type_params
+                    .iter()
+                    .map(|id| TypeArg::Type(Variance::Invariant, Type::param(*id)))
+                    .collect()
+            } else if type_params.len() == 1 && count > 1 {
+                (0..count)
+                    .map(|_| TypeArg::Type(Variance::Invariant, Type::param(type_params[0])))
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            if !args.is_empty() {
+                supertypes.push(Type::class(pure, args));
+            }
         }
         if supertypes.is_empty() {
             supertypes.push(Type::any());
@@ -2103,6 +2155,12 @@ impl<'a> Session<'a> {
                     Origin::Kotlin,
                 );
                 symbol.flags.body_class = Some(facade.part.clone());
+                // A private function of a library file is not visible outside it
+                // (`split(":", limit = 2)` is the public `vararg` overload, not the private
+                // `split(CharSequence, String, ..)` of `Strings.kt`).
+                if symbol.visibility == crate::symbols::Visibility::Private {
+                    continue;
+                }
                 scope
                     .functions
                     .entry(symbol.name.clone())

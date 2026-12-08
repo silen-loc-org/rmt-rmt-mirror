@@ -386,6 +386,8 @@ pub struct TypeSignature {
     pub type_parameter: Option<TypeParamRef>,
     pub alias: Option<AliasRef>,
     pub extension: bool,
+    /// A platform type (`Any!`, the bound of a Java type parameter), written whole.
+    pub flexible: Option<TypeArgRef>,
 }
 
 /// A type parameter of a function, as the metadata describes it: its name and its upper bounds.
@@ -399,6 +401,9 @@ pub struct TypeParameterSignature {
 /// The `Type` message of a bound.
 pub(crate) fn bound_message(strings: &mut StringTable, bound: &TypeSignature) -> Message {
     let mut ty = Message::new();
+    if let Some(flexible) = &bound.flexible {
+        return argument_type_message(strings, flexible, false);
+    }
     if let Some(reference) = &bound.type_parameter {
         if bound.nullable {
             ty.int32(FIELD_TYPE_NULLABLE, 1);
@@ -499,6 +504,9 @@ pub struct ValueParameter {
     pub extension: bool,
     /// The element type of a `vararg` parameter, such as `kotlin/String` or `Pair<String, String?>`.
     pub vararg_element: Option<Box<TypeSignature>>,
+    /// A platform type (`TimeUnit!` of a Java member), written whole in place of the class, its
+    /// nullability and its arguments.
+    pub flexible: Option<TypeArgRef>,
 }
 
 /// A top-level typealias of a file facade: its name and the JVM internal name of the class it stands
@@ -609,6 +617,9 @@ pub(crate) fn return_type_message(
 /// The `Type` message of a value parameter's type (or of a receiver).
 pub(crate) fn value_type_message(strings: &mut StringTable, parameter: &ValueParameter) -> Message {
     let mut parameter_type = Message::new();
+    if let Some(flexible) = &parameter.flexible {
+        return argument_type_message(strings, flexible, false);
+    }
     match &parameter.type_parameter {
         Some(type_parameter) => {
             if parameter.nullable {

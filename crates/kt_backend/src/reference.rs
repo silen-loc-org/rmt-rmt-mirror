@@ -25,6 +25,7 @@ use kt_front::fir::{Capture, Lambda};
 const SUPER: &str = "kotlin/jvm/internal/FunctionReferenceImpl";
 const ADAPTED_SUPER: &str = "kotlin/jvm/internal/AdaptedFunctionReference";
 const PROPERTY_SUPER: &str = "kotlin/jvm/internal/PropertyReference1Impl";
+const MUTABLE_PROPERTY_SUPER: &str = "kotlin/jvm/internal/MutablePropertyReference1Impl";
 /// The capture of the class's `this` among the captured locals of a lambda class.
 const THIS_CAPTURE: kt_front::fir::LocalId = kt_front::fir::LocalId::MAX - 1;
 /// The capture of an extension receiver among the captured locals of a lambda class.
@@ -167,7 +168,7 @@ pub fn is_member_property(property: &PropertySymbol<'_>) -> bool {
                 | kt_front::symbols::Origin::Kotlin
                 | kt_front::symbols::Origin::Builtin
         )
-        && !property.is_var
+        && (!property.is_var || is_settable(property))
         && !property.is_const
         && !property.is_static
         && !property.java_field
@@ -178,6 +179,25 @@ pub fn is_member_property(property: &PropertySymbol<'_>) -> bool {
         })
         && property.type_params.is_empty()
         && code::descriptor(&property.ty).is_ok()
+}
+
+/// Whether a reference to a `var` is a mutable one whose class this lowering writes: a public source
+/// property whose setter is the plain `setX` with no visibility of its own and no `@JvmName`.
+/// Kotlin: compiler/ir/backend.jvm/lower/src/org/jetbrains/kotlin/backend/jvm/lower/PropertyReferenceLowering.kt:propertyReferenceClassFor
+/// (`mutable = expression.setterFunction != null`).
+fn is_settable(property: &PropertySymbol<'_>) -> bool {
+    matches!(property.origin, kt_front::symbols::Origin::Source { .. })
+        && property.visibility == kt_front::symbols::Visibility::Public
+        && property.declaration.is_none_or(|declaration| {
+            declaration
+                .setter
+                .as_ref()
+                .is_none_or(|setter| setter.modifiers.keywords.is_empty())
+        })
+        && property.setter_jvm.as_ref().is_none_or(|(name, _)| {
+            name.as_deref()
+                .is_none_or(|name| name == code::setter_name(&property.name))
+        })
 }
 
 /// Where a reference class is named and enclosed: the class it is named after, the part of its name
@@ -319,6 +339,7 @@ pub fn property_instance<'a>(
             property.name
         ));
     };
+    let reflect = std::mem::take(&mut code.reference_reflect);
     let ordinal = std::mem::take(&mut code.reference_ordinal);
     code.reference_ordinal = ordinal + 1;
     if let Some(instance) = inline_instance(code, facades, ordinal) {
@@ -372,6 +393,13 @@ pub fn property_instance<'a>(
     };
     record_inline_instance(code, facades, ordinal, &name);
 
+    // A `var` is a `KMutableProperty1`: its class extends `MutablePropertyReference1Impl` and also
+    // overrides `set`. Kotlin: compiler/ir/backend.jvm/lower/src/org/jetbrains/kotlin/backend/jvm/lower/PropertyReferenceLowering.kt:createKPropertySubclass
+    let super_name = if property.is_var {
+        MUTABLE_PROPERTY_SUPER
+    } else {
+        PROPERTY_SUPER
+    };
     let mut init = Code::default();
     let start = init.new_label();
     init.mark(start);
@@ -385,7 +413,7 @@ pub fn property_instance<'a>(
     init.push_int(0);
     init.insn(Insn::Method(
         op::INVOKESPECIAL,
-        PROPERTY_SUPER.to_owned(),
+        super_name.to_owned(),
         "<init>".to_owned(),
         "(Ljava/lang/Class;Ljava/lang/String;Ljava/lang/String;I)V".to_owned(),
         false,
@@ -448,6 +476,43 @@ pub fn property_instance<'a>(
         Vec::new(),
     );
 
+    // The `set` of a `var`: the receiver cast to its class, the value unboxed to the property's type,
+    // and the setter called, at the reference's line.
+    let set_method = if property.is_var {
+        let mut set = Code::default();
+        let start = set.new_label();
+        set.mark(start);
+        set.this_local(&name, start);
+        let receiver = set.anonymous_parameter("receiver0", OBJECT, start);
+        let value = set.anonymous_parameter("value", OBJECT, start);
+        set.line(line);
+        set.insn(Insn::Var(op::ALOAD, i32::from(receiver)));
+        set.insn(Insn::Type(op::CHECKCAST, owner.clone()));
+        set.insn(Insn::Var(op::ALOAD, i32::from(value)));
+        crate::lambda::unbox_result(&mut set, &descriptor)?;
+        set.insn(Insn::Method(
+            op::INVOKEVIRTUAL,
+            owner.clone(),
+            code::setter_name(&property.name),
+            format!("({descriptor})V"),
+            false,
+        ));
+        set.op(op::RETURN);
+        let end = set.new_label();
+        set.mark(end);
+        Some(method(
+            op::ACC_PUBLIC,
+            "set",
+            format!("({OBJECT}{OBJECT})V"),
+            set,
+            end,
+            Vec::new(),
+            Vec::new(),
+        ))
+    } else {
+        None
+    };
+
     let mut clinit = Code::default();
     let start = clinit.new_label();
     clinit.mark(start);
@@ -490,7 +555,7 @@ pub fn property_instance<'a>(
         access: CLASS_ACCESS | public,
         name: name.clone(),
         signature: None,
-        super_name: Some(PROPERTY_SUPER.to_owned()),
+        super_name: Some(super_name.to_owned()),
         interfaces: Vec::new(),
         source_file: source.as_ref().map(|_| facades.file_name(code.file)),
         source_debug: source.clone(),
@@ -528,7 +593,15 @@ pub fn property_instance<'a>(
             visible_annotations: Vec::new(),
             invisible_annotations: Vec::new(),
         }],
-        methods: vec![constructor, get_method, initializer],
+        methods: [
+            Some(constructor),
+            Some(get_method),
+            set_method,
+            Some(initializer),
+        ]
+        .into_iter()
+        .flatten()
+        .collect(),
     };
     facades.add_synthetic(class);
     record_lambda_outer(code, facades, &name);
@@ -538,6 +611,18 @@ pub fn property_instance<'a>(
         "INSTANCE".to_owned(),
         format!("L{name};"),
     ));
+    // A reference that initializes a local without a declared type is typed `KProperty1` (or
+    // `KMutableProperty1`) there, and is cast to it. Derived from kotlinc output (fixture
+    // `propref15r19c`: `val f = User::name` is `checkcast kotlin/reflect/KProperty1`).
+    if reflect {
+        let interface = if property.is_var {
+            "kotlin/reflect/KMutableProperty1"
+        } else {
+            "kotlin/reflect/KProperty1"
+        };
+        code.insn(Insn::Type(op::CHECKCAST, interface.to_owned()));
+        return Ok(format!("L{interface};"));
+    }
     Ok(format!("L{name};"))
 }
 
@@ -1812,6 +1897,10 @@ fn build_lambda_class<'a>(
     let mut parameter_signatures = Vec::new();
     // The captured extension receivers: their place among the captures, their key and type.
     let mut receivers: Vec<(usize, u32, Type)> = Vec::new();
+    // A copy's fields and constructor have no generic signatures: kotlinc's regenerated class declares
+    // them with a null signature.
+    // Kotlin: compiler/backend/src/org/jetbrains/kotlin/codegen/inline/AnonymousObjectTransformer.kt:generateConstructorAndFields
+    let generic_captures = public && copy_of.is_none();
     for capture in &lambda.captures {
         match capture {
             Capture::Local {
@@ -1819,7 +1908,7 @@ fn build_lambda_class<'a>(
             } => {
                 let descriptor = code::local_descriptor(code, *id)?;
                 match code.types.get(id) {
-                    Some(ty) if public => {
+                    Some(ty) if generic_captures => {
                         field_signatures.push(code::generic_type_signature(ty, &code.type_names)?);
                         parameter_signatures.push(
                             if matches!(ty, Type::Class { args, .. } if !args.is_empty()) {
@@ -1844,7 +1933,7 @@ fn build_lambda_class<'a>(
                     .ok_or_else(|| "a lambda captures `this` in a static method".to_owned())?;
                 let descriptor = format!("L{class};");
                 let scope = facades.class_type_scope(&class);
-                let signature = if scope.is_empty() {
+                let signature = if scope.is_empty() || !generic_captures {
                     descriptor.clone()
                 } else {
                     let arguments: String = scope
@@ -1862,6 +1951,13 @@ fn build_lambda_class<'a>(
             Capture::Receiver { key, ty } if public => {
                 let field = crate::code::receiver_capture_name(code, *key)?;
                 let descriptor = code::descriptor(ty)?;
+                if !generic_captures {
+                    field_signatures.push(descriptor.clone());
+                    parameter_signatures.push(descriptor.clone());
+                    receivers.push((captured.len(), *key, ty.clone()));
+                    captured.push((RECEIVER_CAPTURE, field, descriptor));
+                    continue;
+                }
                 field_signatures.push(code::generic_type_signature(ty, &code.type_names)?);
                 parameter_signatures.push(
                     if matches!(ty, Type::Class { args, .. } if !args.is_empty()) {
@@ -2354,16 +2450,23 @@ fn lower_lambda_invoke<'a>(
         Vec::new(),
         Vec::new(),
     );
-    // A parameter's type has its declaration-site wildcards (`List<+TT;>`).
+    // A parameter's type has its declaration-site wildcards (`List<+TT;>`). A copy's are the owner's,
+    // written for its type parameters, with the caller's types put in the signature for its reified
+    // ones (`List<+Lorg/http4k/filter/ZipkinTraces;>` though the class is final), as kotlinc remaps the
+    // signatures of the class it regenerates.
+    // Kotlin: compiler/backend/src/org/jetbrains/kotlin/codegen/inline/AnonymousObjectTransformer.kt:doTransform
     let mut generic = String::new();
-    for ty in generic_parameters {
-        generic.push_str(
-            &if matches!(ty, Type::Class { args, .. } if !args.is_empty()) {
+    for (index, ty) in generic_parameters.iter().enumerate() {
+        let original = parameters.get(index).filter(|_| copy_source.is_some());
+        generic.push_str(&match original {
+            Some(original @ Type::Class { args, .. }) if !args.is_empty() => {
+                reified_signature(code, facades, original)?
+            }
+            _ if matches!(ty, Type::Class { args, .. } if !args.is_empty()) => {
                 code::parameter_generic_descriptor(ty, &code.type_names, facades)?
-            } else {
-                code::generic_type_signature(ty, &code.type_names)?
-            },
-        );
+            }
+            _ => code::generic_type_signature(ty, &code.type_names)?,
+        });
     }
     let generic_method = format!(
         "({generic}){}",
@@ -2373,6 +2476,22 @@ fn lower_lambda_invoke<'a>(
         invoke.signature = Some(generic_method);
     }
     Ok((invoke, methods, reified, reified_enum))
+}
+
+/// The parameter signature of a type of an inline function's lambda in a copy of its class: the owner's
+/// signature, its declaration-site wildcards chosen for the reified type parameters, which are then
+/// replaced by the caller's types.
+fn reified_signature(code: &Code<'_>, facades: &Module<'_>, ty: &Type) -> Result<String, String> {
+    let mut scope = code.type_names.clone();
+    for (index, (id, _)) in code.reified.iter().enumerate() {
+        scope.push((*id, format!("\u{0}{index}")));
+    }
+    let mut text = code::parameter_generic_descriptor(ty, &scope, facades)?;
+    for (index, (_, argument)) in code.reified.iter().enumerate() {
+        let replacement = code::generic_type_signature(argument, &code.type_names)?;
+        text = text.replace(&format!("T\u{0}{index};"), &replacement);
+    }
+    Ok(text)
 }
 
 /// The instance of a lambda of a public inline function, in a call of it (an expansion of its body): the

@@ -2102,6 +2102,61 @@ impl<'s, 'a> Checker<'s, 'a> {
                             if let Some(function) = self.sam_function_type(&target)? {
                                 converted.ty = function;
                             }
+                            // On a Java class (`HashSet`, `ConcurrentHashMap.KeySetView`), the JDK
+                            // member is the Java class's own, whose parameter types are platform
+                            // types: the lambda's parameters are not checked (on `MutableSet` they
+                            // are). Derived from kotlinc output (`keysetview15s4f`).
+                            // The function value's parameters take the collection's element
+                            // type, which is not nullable: the lambda checks them as a Kotlin
+                            // lambda does (derived from kotlinc output: `MutableSet.removeIf { }`
+                            // checks `it`). On a Java class (`HashSet`, `ConcurrentHashMap`'s
+                            // `KeySetView`) the member is the Java class's own, whose parameters
+                            // are platform types, not checked (derived from kotlinc output,
+                            // `keysetview15s4f`).
+                            if converted.sam_via_function
+                                && let Some((fn_receiver, inputs, result)) =
+                                    function_type_parts(&converted.ty)
+                            {
+                                let java_receiver = match &candidate.dispatch {
+                                    Some(receiver) => {
+                                        let ty = match receiver.ty() {
+                                            Type::Flexible(lower, _) => *lower,
+                                            other => other,
+                                        };
+                                        match ty.class_id() {
+                                            Some(id) => {
+                                                self.session.class(id)?.is_some_and(|class| {
+                                                    class.origin == crate::symbols::Origin::Java
+                                                        && crate::types::java_to_kotlin(
+                                                            &class.jvm_name,
+                                                        )
+                                                        .is_none()
+                                                })
+                                            }
+                                            None => false,
+                                        }
+                                    }
+                                    None => false,
+                                };
+                                let inputs = inputs
+                                    .into_iter()
+                                    .map(|input| match input {
+                                        Type::Class { .. } | Type::Flexible(..)
+                                            if !java_receiver =>
+                                        {
+                                            input.with_nullable(false)
+                                        }
+                                        Type::Class {
+                                            nullable: false, ..
+                                        } => Type::Flexible(
+                                            Box::new(input.clone()),
+                                            Box::new(input.with_nullable(true)),
+                                        ),
+                                        other => other,
+                                    })
+                                    .collect();
+                                converted.ty = Type::function(fn_receiver, inputs, result);
+                            }
                             value = Expr::TypeOp {
                                 operator: crate::fir::TypeOperator::SmartCast,
                                 operand: Box::new(Expr::Lambda(Rc::new(converted))),

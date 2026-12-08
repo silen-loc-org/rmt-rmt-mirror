@@ -36,17 +36,11 @@ const SYNTHETIC_CLASS_KIND: i32 = 3;
 /// The `xi` flags that kotlinc writes into the metadata of `$DefaultImpls`.
 const DEFAULT_IMPLS_EXTRA_FLAGS: i32 = 816;
 
-/// The facade's internal name for a source file: `main.kt` in package `p` is `p/MainKt`.
-pub fn facade_name(package: &str, source_file: &str) -> String {
-    let stem = source_file.strip_suffix(".kt").unwrap_or(source_file);
-    let mut chars = stem.chars();
-    let mut name = match chars.next() {
-        Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
-        None => String::new(),
-    };
-    name.push_str("Kt");
+/// The facade's internal name from its package and simple name: `MainKt` in package `p` is
+/// `p/MainKt`.
+pub fn facade_name(package: &str, name: &str) -> String {
     if package.is_empty() {
-        name
+        name.to_owned()
     } else {
         format!("{}/{name}", package.replace('.', "/"))
     }
@@ -284,7 +278,7 @@ pub fn class<'a>(
         let mut group = vec![method];
         lambdas.extend(produced);
         // The lambdas of the default values follow the facade's functions, as the body's do.
-        let mut defaults = default_method(function, facades, None)?;
+        let mut defaults = default_method_with(function, facades, None, group.first())?;
         if !defaults.is_empty() {
             group.push(defaults.remove(0));
             lambdas.extend(defaults);
@@ -294,6 +288,14 @@ pub fn class<'a>(
     }
     members.sort_by_key(|(line, _)| *line);
     methods.extend(members.into_iter().flat_map(|(_, group)| group));
+    // The local functions of all the functions come before all the lambdas: kotlinc lifts the local
+    // functions of the whole file first (`f$g` of a later function before an earlier one's
+    // `h$lambda$0`; derived from kotlinc output, `UriKt`).
+    let (mut locals, others): (Vec<_>, Vec<_>) = lambdas
+        .into_iter()
+        .partition(|method| facades.is_local_function_method(facade, &method.name));
+    locals.extend(others);
+    let lambdas = locals;
     // The `@JvmOverloads` wrappers are added to the end of the facade's functions.
     methods.extend(overloads);
     // An annotated typealias has a synthetic method that holds its annotation, as kotlinc writes it.
@@ -351,6 +353,7 @@ pub fn class<'a>(
                         alias: code::type_alias_ref(&[], &[], recv)?,
                         extension: recv.is_extension_function(),
                         vararg_element: None,
+                        flexible: None,
                     })
                 })
                 .transpose()?;
@@ -371,6 +374,7 @@ pub fn class<'a>(
                     alias: code::type_alias_ref(&[], &[], &property.symbol.ty)?,
                     extension: property.symbol.ty.is_extension_function(),
                     vararg_element: None,
+                    flexible: None,
                 },
                 receiver,
                 private,
@@ -637,6 +641,11 @@ fn property_getter<'a>(
                     property.symbol.name
                 ));
             }
+            // A value of another class (a `$default` call of a supertype's member returning `Lens` for
+            // a `BiLens` property) is cast to the property's class, as a function's return is.
+            if pushed != descriptor {
+                code::checkcast_parameter(&mut code, getter, &pushed, &property.symbol.ty)?;
+            }
         }
         _ => {
             code.line(property.line);
@@ -740,7 +749,15 @@ fn property_initializer<'a>(
             continue;
         }
         if let Some(delegate) = &property.delegate {
+            // The delegate's line stays even when its value starts on another line at the same
+            // place (derived from kotlinc output: `val Header.ACCEPT_CHARSET by lazyOf(\n
+            // Header.mapWithNewMeta(..` writes lines 18 and 19 at offset 0).
+            let before = code.line_count();
             code.line(delegate.line());
+            let pinned = code.pinned_line;
+            if code.line_count() > before {
+                code.pinned_line = Some(code.line_count() - 1);
+            }
             let saved = code.save_slots();
             code.set_names(&property.locals);
             code.lambda_count = 0;
@@ -752,6 +769,7 @@ fn property_initializer<'a>(
             code.class_scope = Some(property.symbol.name.clone());
             code.scope_enclosing = Some(None);
             let pushed = code::expression(&mut code, facades, delegate);
+            code.pinned_line = pinned;
             code.class_scope = None;
             code.scope_enclosing = None;
             code.function_name = function;
@@ -784,7 +802,7 @@ fn property_initializer<'a>(
         ) {
             continue;
         }
-        code.line(initializer.line());
+        code::mark_field_line(&mut code, initializer);
         code.field_store_line = code::is_inline_call(initializer);
         let descriptor = code::descriptor(&property.symbol.ty)?;
         let saved = code.save_slots();
@@ -809,6 +827,7 @@ fn property_initializer<'a>(
                 property.symbol.name
             ));
         }
+        code::mark_field_store_line(&mut code, initializer);
         code.insn(Insn::Field(
             op::PUTSTATIC,
             facade.to_owned(),
@@ -954,6 +973,17 @@ pub fn default_method<'a>(
     facades: &Module<'a>,
     instance: Option<&str>,
 ) -> Result<Vec<MethodNode>, String> {
+    default_method_with(function, facades, instance, None)
+}
+
+/// The `$default` method of a function whose own method is `original`: the `$default` of an inline
+/// function inlines it (`default_method`).
+pub fn default_method_with<'a>(
+    function: &CheckedFunction<'a>,
+    facades: &Module<'a>,
+    instance: Option<&str>,
+    original: Option<&MethodNode>,
+) -> Result<Vec<MethodNode>, String> {
     let symbol = &function.symbol;
     if !function.body.defaults.iter().any(Option::is_some) {
         return Ok(Vec::new());
@@ -1035,6 +1065,7 @@ pub fn default_method<'a>(
     }
     let mask = code.temporary("I");
     let marker = code.temporary("Ljava/lang/Object;");
+    code.end_parameters();
     if member.is_some() && symbol.modality != kt_front::symbols::Modality::Final {
         let super_call = code.new_label();
         code.load("Ljava/lang/Object;", marker);
@@ -1107,6 +1138,127 @@ pub fn default_method<'a>(
             code.line_mark(line);
         }
     }
+    let method_name = code::method_name(symbol);
+    // The `$default` method of an inline function has the function's code itself after the defaults, as
+    // kotlinc inlines the function into it: its locals as they are, and its parameters named for
+    // the `$default` method over the whole method (the receiver `$this$name_u24default`).
+    // Kotlin: compiler/ir/backend.jvm/lower/src/org/jetbrains/kotlin/backend/jvm/lower/JvmDefaultArgumentStubGenerator.kt
+    if symbol.flags.inline
+        && member.is_none()
+        && let Some(CodeNode {
+            label_count,
+            insns,
+            handlers,
+            lines,
+            locals,
+        }) = original.and_then(|original| original.code.as_ref())
+    {
+        let prefix_end = code.new_label();
+        code.mark(prefix_end);
+        let lambdas = std::mem::take(&mut code.lambdas);
+        let prefix = code.finish(prefix_end);
+        let base = prefix.label_count;
+        let shift = |label: usize| label + base;
+        let mut all = prefix.insns;
+        all.extend(insns.iter().map(|insn| match insn {
+            Insn::Label(label) => Insn::Label(shift(*label)),
+            Insn::Jump(opcode, target) => Insn::Jump(*opcode, shift(*target)),
+            Insn::TableSwitch {
+                min,
+                max,
+                default,
+                labels,
+            } => Insn::TableSwitch {
+                min: *min,
+                max: *max,
+                default: shift(*default),
+                labels: labels.iter().map(|label| shift(*label)).collect(),
+            },
+            Insn::LookupSwitch {
+                default,
+                keys,
+                labels,
+            } => Insn::LookupSwitch {
+                default: shift(*default),
+                keys: keys.clone(),
+                labels: labels.iter().map(|label| shift(*label)).collect(),
+            },
+            other => other.clone(),
+        }));
+        // The copy's references to nested classes that only inlined bodies made stay without an
+        // `InnerClasses` entry, as the original's do.
+        let mut counts: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+        for name in insns.iter().flat_map(crate::referenced_names) {
+            if name.contains('$') {
+                *counts.entry(name).or_default() += 1;
+            }
+        }
+        for (name, count) in counts {
+            if facades.inlined_reference_count(&owner, &name) >= count {
+                for _ in 0..count {
+                    facades.note_inlined_reference(&owner, &name);
+                }
+            }
+        }
+        let mut all_lines = prefix.lines;
+        all_lines.extend(lines.iter().map(|(label, line)| (shift(*label), *line)));
+        let mut all_handlers = prefix.handlers;
+        all_handlers.extend(handlers.iter().map(|handler| {
+            let mut handler = handler.clone();
+            handler.start = shift(handler.start);
+            handler.end = shift(handler.end);
+            handler.handler = shift(handler.handler);
+            handler
+        }));
+        let first = insns.iter().find_map(|insn| match insn {
+            Insn::Label(label) => Some(*label),
+            _ => None,
+        });
+        let parameter_slots = u32::from(extension.is_some()) + slots.len() as u32;
+        let all_locals: Vec<LocalVariableNode> = locals
+            .iter()
+            .map(|local| {
+                let mut local = local.clone();
+                let parameter =
+                    (local.index as u32) < parameter_slots && Some(local.start) == first;
+                local.start = if parameter { start } else { shift(local.start) };
+                local.end = shift(local.end);
+                if parameter && extension.is_some() && local.index == 0 {
+                    local.name = format!(
+                        "$this${}",
+                        format!("{method_name}$default").replace('$', "_u24")
+                    );
+                }
+                local
+            })
+            .collect();
+        let private = symbol.visibility == Visibility::Private;
+        let mut methods = vec![MethodNode {
+            access: if private {
+                op::ACC_STATIC | op::ACC_SYNTHETIC
+            } else {
+                op::ACC_PUBLIC | op::ACC_STATIC | op::ACC_SYNTHETIC
+            },
+            name: format!("{method_name}$default"),
+            descriptor: format!("{parameters_part}I{OBJECT}){return_descriptor}"),
+            signature: None,
+            exceptions: Vec::new(),
+            visible_annotations: Vec::new(),
+            invisible_annotations: Vec::new(),
+            visible_parameter_annotations: Vec::new(),
+            invisible_parameter_annotations: Vec::new(),
+            code: Some(CodeNode {
+                label_count: base + label_count,
+                insns: all,
+                handlers: all_handlers,
+                lines: all_lines,
+                locals: all_locals,
+            }),
+        }];
+        methods.extend(lambdas);
+        methods.extend(facades.take_trailing_lambdas(Rc::as_ptr(symbol) as usize));
+        return Ok(methods);
+    }
     if let Some(receiver) = receiver {
         code.load(&format!("L{owner};"), receiver);
     }
@@ -1116,10 +1268,15 @@ pub fn default_method<'a>(
     for (slot, parameter_descriptor) in &slots {
         code.load(parameter_descriptor, *slot);
     }
-    let method_name = code::method_name(symbol);
+    // A private member is called with `invokespecial`, as kotlinc calls private members (derived
+    // from kotlinc output: `makeRequest$default`).
     match member {
         Some(_) => code.insn(Insn::Method(
-            op::INVOKEVIRTUAL,
+            if symbol.visibility == Visibility::Private {
+                op::INVOKESPECIAL
+            } else {
+                op::INVOKEVIRTUAL
+            },
             owner.clone(),
             method_name.clone(),
             descriptor.clone(),
@@ -1199,6 +1356,7 @@ pub fn interface_default_method<'a>(
     }
     let mask = code.temporary("I");
     let marker = code.temporary(OBJECT);
+    code.end_parameters();
     let super_call = code.new_label();
     code.load(OBJECT, marker);
     code.insn(Insn::Jump(op::IFNULL, super_call));
@@ -1472,6 +1630,19 @@ pub fn overload_methods<'a>(
         });
     }
     Ok(methods)
+}
+
+/// Whether a value class type is passed unboxed on the JVM, so that the method's descriptor differs
+/// from the one the metadata reads off the Kotlin signature, where a value class is its own class
+/// (`Duration?` is `Lkotlin/time/Duration;` in both: only the mangled name is written).
+// (derived from kotlinc output: `fun String.ttl(d: Duration?)` writes the name alone)
+fn unboxed_value(ty: &kt_front::types::Type) -> bool {
+    match ty {
+        kt_front::types::Type::Class { id, .. } if crate::mangle::is_value(ty) => {
+            code::descriptor(ty).is_ok_and(|d| d != format!("L{};", id.internal_name()))
+        }
+        _ => false,
+    }
 }
 
 /// Splits a method `Signature` into its head (type parameters and `(`), its parameter types and its
@@ -1782,28 +1953,37 @@ fn is_any_bound(bound: &kt_front::types::Type) -> bool {
     matches!(bound, kt_front::types::Type::Class { id, .. } if id.internal_name() == "kotlin/Any")
 }
 
-/// A type parameter in a `Signature`: `T:Ljava/lang/Object;` without a bound, `T:LC;` for a class
-/// bound and `T::LI;` for an interface bound (kotlinc's two colons).
+/// A type parameter in a `Signature`: the name, `:` and the first bound that is a class (neither an
+/// interface nor a type parameter; `Any` is `Ljava/lang/Object;`), then `:` and each interface or
+/// type-parameter bound in declaration order. Without a class bound the class bound is empty
+/// (`T::LI;`); without any bound it is `Ljava/lang/Object;`.
+// Kotlin: compiler/backend/src/org/jetbrains/kotlin/codegen/state/KotlinTypeMapper.kt:writeFormalTypeParameter
 pub(crate) fn type_parameter_signature(
     name: &str,
     bounds: &[kt_front::types::Type],
     scope: &[(kt_front::types::TypeParamId, String)],
     module: &Module<'_>,
 ) -> Result<String, String> {
-    let bounds: Vec<_> = bounds.iter().filter(|bound| !is_any_bound(bound)).collect();
-    match bounds.as_slice() {
-        [] => Ok(format!("{name}:Ljava/lang/Object;")),
-        [bound] => {
-            let interface = matches!(bound, kt_front::types::Type::Class { id, .. } if module.is_interface(&id.internal_name()))
-                || matches!(bound, kt_front::types::Type::Param { .. });
-            let colon = if interface { "::" } else { ":" };
-            Ok(format!(
-                "{name}{colon}{}",
-                code::generic_argument_descriptor(bound, scope, module)?
-            ))
-        }
-        _ => Err(format!("{name}: several upper bounds are not lowered yet")),
+    if bounds.is_empty() {
+        return Ok(format!("{name}:Ljava/lang/Object;"));
     }
+    let interface = |bound: &kt_front::types::Type| {
+        matches!(bound, kt_front::types::Type::Class { id, .. } if module.is_interface(&id.internal_name()))
+            || matches!(bound, kt_front::types::Type::Param { .. })
+    };
+    let mut signature = format!("{name}:");
+    if let Some(class) = bounds.iter().find(|bound| !interface(bound)) {
+        if is_any_bound(class) {
+            signature.push_str("Ljava/lang/Object;");
+        } else {
+            signature.push_str(&code::generic_argument_descriptor(class, scope, module)?);
+        }
+    }
+    for bound in bounds.iter().filter(|bound| interface(bound)) {
+        signature.push(':');
+        signature.push_str(&code::generic_argument_descriptor(bound, scope, module)?);
+    }
+    Ok(signature)
 }
 
 /// Whether a bound is the implicit default `Any?`, which kotlinc omits from metadata upper bounds.
@@ -1995,15 +2175,35 @@ pub fn lower_function<'a>(
             parameter_annotations.push(Vec::new());
         }
     }
+    // A function mangled for a value class parameter is lowered as its replacement, whose
+    // receiver keeps the old receiver's name (`$this$maxAge`), which its check names, while the
+    // local variable table names the receiver after the mangled function, with `-` as `_u2d`
+    // (`$this$maxAge_u2dHG0u8IE`).
+    // Kotlin: compiler/ir/backend.jvm/src/org/jetbrains/kotlin/backend/jvm/MemoizedInlineClassReplacements.kt:createMethodReplacement
+    // Kotlin: compiler/ir/backend.jvm/codegen/src/org/jetbrains/kotlin/backend/jvm/codegen/ExpressionCodegen.kt:getNameForReceiverParameter
+    let mangled_receiver = symbol
+        .receiver
+        .as_ref()
+        .filter(|_| fields.local_name.is_none())
+        .and_then(|receiver| {
+            crate::mangle::suffix(
+                std::iter::once(receiver).chain(symbol.params.iter().map(|param| &param.ty)),
+                &kt_front::types::Type::unit(),
+            )
+        })
+        .map(|suffix| format!("{}-{suffix}", symbol.name).replace('-', "_u2d"));
     if let Some(receiver) = &symbol.receiver {
         let slot = code.anonymous_parameter(
             &format!(
                 "$this${}",
                 // kotlinc writes a `$` of a local function's name as `_u24`.
-                fields
-                    .local_name
-                    .as_deref()
-                    .map_or_else(|| symbol.name.clone(), |name| name.replace('$', "_u24"))
+                match &mangled_receiver {
+                    Some(mangled) => mangled.clone(),
+                    None => fields
+                        .local_name
+                        .as_deref()
+                        .map_or_else(|| symbol.name.clone(), |name| name.replace('$', "_u24")),
+                }
             ),
             &code::descriptor(receiver)?,
             start,
@@ -2029,7 +2229,11 @@ pub fn lower_function<'a>(
     {
         let slot = code.receiver.expect("the receiver has a slot");
         code.insn(Insn::Var(op::ALOAD, i32::from(slot)));
-        code.insn(Insn::Ldc(Constant::String("<this>".to_owned())));
+        code.insn(Insn::Ldc(Constant::String(if mangled_receiver.is_some() {
+            format!("$this${}", symbol.name)
+        } else {
+            "<this>".to_owned()
+        })));
         code.insn(Insn::Method(
             op::INVOKESTATIC,
             "kotlin/jvm/internal/Intrinsics".to_owned(),
@@ -2112,8 +2316,18 @@ pub fn lower_function<'a>(
                 && !code::is_nullable(&symbol.return_type)
                 && code::platform_text(expression).is_some();
             let check = platform_check.then(|| code::PlatformCheck::begin(&mut code));
+            // A library expansion's generic value is checked before its cast (`library::expand`).
+            code.checked_before_cast = false;
+            if platform_check
+                && matches!(expression, Expr::Call { function, .. } if function.flags.inline)
+                && let Some(text) = code::platform_text(expression)
+            {
+                code.check_before_cast = Some((code.library_depth + 1, text));
+            }
             let pushed =
                 code::expression_returning(&mut code, facades, expression, return_descriptor)?;
+            code.check_before_cast = None;
+            let checked_before_cast = std::mem::take(&mut code.checked_before_cast);
             let check = check.map(|check| check.end(&mut code));
             if !marks {
                 code.line(expression.line());
@@ -2122,7 +2336,7 @@ pub fn lower_function<'a>(
             // kotlinc writes it (`Throwable.asString` of `BiDiMappingKt`).
             let mut platform_checked = false;
             // A body that never returns (`= error(..)`) ends with its `athrow`: no return follows.
-            if code::is_nothing(&expression.ty()) {
+            if code::is_nothing(&expression.ty()) || checked_before_cast {
             } else if return_descriptor != "V"
                 && (pushed.starts_with('L') || pushed.starts_with('['))
                 && (return_descriptor.starts_with('L') || return_descriptor.starts_with('['))
@@ -2303,6 +2517,16 @@ pub fn lower_function<'a>(
             }
         }
     }
+    // `@PublishedApi` (binary retention) is in the class file, before the return's `@NotNull`, and
+    // in the metadata (derived from kotlinc output: `PathKt.map`).
+    if symbol.declaration.is_some_and(|declaration| {
+        declaration.modifiers.annotations.iter().any(|annotation| {
+            annotation.target.is_none() && annotation.simple_name() == Some("PublishedApi")
+        })
+    }) {
+        invisible_annotations.push(annotation("Lkotlin/PublishedApi;"));
+        meta_annotations.push(MetaAnnotation::new("kotlin/PublishedApi"));
+    }
     invisible_annotations.extend(return_annotations);
     if let Some(deprecation) = &deprecation {
         meta_annotations.push(deprecation.meta.clone());
@@ -2403,6 +2627,7 @@ pub fn lower_function<'a>(
                     alias: code::type_alias_ref(&fields.type_params, &scope, receiver)?,
                     extension: receiver.is_extension_function(),
                     vararg_element: None,
+                    flexible: None,
                 })
             })
             .transpose()?,
@@ -2470,6 +2695,7 @@ pub fn lower_function<'a>(
                         )?)),
                         None => None,
                     },
+                    flexible: None,
                 })
             })
             .collect::<Result<_, String>>()?,
@@ -2498,8 +2724,25 @@ pub fn lower_function<'a>(
         return_flexible: code::flexible_type_ref(&fields.type_params, &scope, &symbol.return_type)?,
         jvm_descriptor: (has_vararg
             || erases_type_parameter(symbol, &scope)
-            || value_mangled
+            || (value_mangled
+                && symbol
+                    .receiver
+                    .iter()
+                    .chain(symbol.params.iter().map(|p| &p.ty))
+                    .any(unboxed_value))
             || crate::mangle::is_value(&symbol.return_type)
+            // A local or anonymous class's `ClassId` does not map to its JVM name, so a signature
+            // that names one is written.
+            // Kotlin: compiler/fir/fir2ir/jvm-backend/src/org/jetbrains/kotlin/fir/backend/jvm/FirJvmSerializerExtension.kt:requiresFunctionSignature
+            || symbol
+                .receiver
+                .iter()
+                .chain(symbol.params.iter().map(|p| &p.ty))
+                .chain(std::iter::once(&symbol.return_type))
+                .any(|ty| {
+                    ty.class_id()
+                        .is_some_and(|id| facades.is_anonymous(&id.internal_name()))
+                })
             || boxed_result
             || nullable_primitive(&symbol.return_type)
             || (symbol

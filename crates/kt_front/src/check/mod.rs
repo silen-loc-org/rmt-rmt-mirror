@@ -124,7 +124,7 @@ pub struct CheckedDelegate<'a> {
     pub expr: Expr<'a>,
     pub line: u32,
     /// The members of the interface that the delegate receives calls of (`lookup::delegable_members`).
-    pub members: Vec<Rc<crate::symbols::FunctionSymbol<'a>>>,
+    pub members: Vec<lookup::DelegatedMember<'a>>,
 }
 
 pub struct CheckedClass<'a> {
@@ -163,6 +163,11 @@ pub struct CheckedClass<'a> {
     pub super_call: Option<Expr<'a>>,
     /// `Interface by expr` interface delegations on the class/object header, in declaration order.
     pub delegates: Vec<CheckedDelegate<'a>>,
+    /// The stubs of the mutable collection members that the class gets (`lookup::collection_stubs`).
+    pub collection_stubs: Vec<lookup::CollectionStub<'a>>,
+    /// The built-in collection members with special bridges that the class inherits from a Java
+    /// superclass (`lookup::java_collection_special_members`).
+    pub java_special_members: Vec<lookup::JavaSpecialMember<'a>>,
     /// The table of the locals that the superclass call's arguments declare, by id.
     pub super_locals: Vec<Local>,
     /// The captures that only the superclass call of an anonymous object takes: constructor
@@ -284,6 +289,9 @@ pub struct Checker<'s, 'a> {
     pub lambda_ordinals: HashMap<String, u32>,
     /// Nesting depth of lambdas currently being checked (`0` = top level of current function).
     pub lambda_depth: u32,
+    /// Nesting depth of `if` and `when` branches being checked, reset in a lambda's body: a `when`
+    /// inside a branch does not take the expected type as its own (`when_expr`).
+    pub branch_depth: u32,
     /// While numbering local classes, the names kotlinc puts between the enclosing scope and a class's
     /// number: the locals whose initializer holds it and the numbers of the lambdas around it.
     pub name_path: Vec<String>,
@@ -491,6 +499,7 @@ impl<'s, 'a> Checker<'s, 'a> {
             anonymous_count: HashMap::new(),
             lambda_ordinals: HashMap::new(),
             lambda_depth: 0,
+            branch_depth: 0,
             name_path: Vec::new(),
             member_scope: None,
             numbering_in_lambda: 0,
@@ -985,8 +994,12 @@ impl<'s, 'a> Checker<'s, 'a> {
         self.context = saved_context;
         let overrides = self.overrides(&class)?;
         let property_overrides = self.property_overrides(&class)?;
+        let collection_stubs = lookup::collection_stubs(self.session, &class)?;
+        let java_special_members = lookup::java_collection_special_members(self.session, &class)?;
         self.classes.push(CheckedClass {
             symbol: class,
+            collection_stubs,
+            java_special_members,
             overrides,
             property_overrides,
             property_owner: None,
@@ -1250,6 +1263,7 @@ impl<'s, 'a> Checker<'s, 'a> {
     ) -> Result<(ClassId, usize, Vec<Capture>), String> {
         let property_owner = self.property_scope.as_ref().map(|(class, _)| class.clone());
         let saved_lambda_depth = std::mem::replace(&mut self.lambda_depth, 0);
+        let saved_branch_depth = std::mem::replace(&mut self.branch_depth, 0);
         let owner = Owner::Class(id.clone());
         let origin = Origin::Source { file: self.file };
         let mut functions = Vec::new();
@@ -1472,8 +1486,12 @@ impl<'s, 'a> Checker<'s, 'a> {
             .collect();
         let overrides = self.overrides(&class)?;
         let property_overrides = self.property_overrides(&class)?;
+        let collection_stubs = lookup::collection_stubs(self.session, &class)?;
+        let java_special_members = lookup::java_collection_special_members(self.session, &class)?;
         self.classes.push(CheckedClass {
             symbol: Rc::clone(&class),
+            collection_stubs,
+            java_special_members,
             overrides,
             property_overrides,
             property_owner,
@@ -1501,6 +1519,7 @@ impl<'s, 'a> Checker<'s, 'a> {
             entry_locals: Vec::new(),
         });
         self.lambda_depth = saved_lambda_depth;
+        self.branch_depth = saved_branch_depth;
         let passed = captures.into_iter().map(|(capture, _)| capture).collect();
         Ok((id, bodies, passed))
     }
@@ -1549,13 +1568,8 @@ impl<'s, 'a> Checker<'s, 'a> {
         let (package, outer) = match &enclosing.owner {
             Owner::Class(class) => (class.package.clone(), class.relative.clone()),
             _ => {
-                let package = self.session.module.files[self.file].package();
-                let path = &self.session.module.files[self.file].path;
-                let source = std::path::Path::new(path)
-                    .file_name()
-                    .and_then(|name| name.to_str())
-                    .unwrap_or_default();
-                (package, facade_simple_name(source))
+                let file = &self.session.module.files[self.file];
+                (file.package(), file.facade_simple_name())
             }
         };
         Some((package, outer, enclosing.name.clone()))
@@ -1610,14 +1624,9 @@ impl<'s, 'a> Checker<'s, 'a> {
     ) {
         let saved = self.property_scope.clone();
         if saved.is_none() && self.enclosing.is_none() {
-            let package = self.session.module.files[self.file].package();
-            let path = &self.session.module.files[self.file].path;
-            let source = std::path::Path::new(path)
-                .file_name()
-                .and_then(|name| name.to_str())
-                .unwrap_or_default();
+            let file = &self.session.module.files[self.file];
             self.property_scope = Some((
-                ClassId::new(package, facade_simple_name(source)),
+                ClassId::new(file.package(), file.facade_simple_name()),
                 symbol.name.clone(),
             ));
         }
@@ -1932,9 +1941,11 @@ impl<'s, 'a> Checker<'s, 'a> {
     ) -> Result<(Body<'a>, Type), String> {
         let saved = self.enclosing.replace(Rc::clone(symbol));
         let saved_lambda_depth = std::mem::replace(&mut self.lambda_depth, 0);
+        let saved_branch_depth = std::mem::replace(&mut self.branch_depth, 0);
         let result = self.check_function_body(symbol);
         self.enclosing = saved;
         self.lambda_depth = saved_lambda_depth;
+        self.branch_depth = saved_branch_depth;
         result
     }
 
@@ -2021,9 +2032,18 @@ impl<'s, 'a> Checker<'s, 'a> {
                 let mut checked = self.expr(value, expected.as_ref())?;
                 self.assign_numbers_expr(&mut checked);
                 let ty = if implicit {
+                    // A member of an anonymous or local class, or a local function, keeps a local
+                    // type (its container's visibility is `Local`).
+                    // Kotlin: compiler/fir/providers/src/org/jetbrains/kotlin/fir/types/TypeUtils.kt:visibilityForApproximation
+                    // Kotlin: compiler/fir/providers/src/org/jetbrains/kotlin/fir/types/TypeUtils.kt:shouldApproximateLocalTypesOfNonLocalDeclaration
+                    let visibility = if self.is_in_body(&symbol.owner) {
+                        crate::symbols::Visibility::Private
+                    } else {
+                        symbol.visibility
+                    };
                     self.approximate_anonymous(
                         checked.ty(),
-                        symbol.visibility,
+                        visibility,
                         &checked,
                         symbol.flags.is_override,
                     )?
@@ -2418,18 +2438,6 @@ impl<'a> Checker<'_, 'a> {
             line,
         }
     }
-}
-
-/// The simple name of the file facade of a source file, such as `MainKt` for `main.kt`.
-fn facade_simple_name(source_file: &str) -> String {
-    let stem = source_file.strip_suffix(".kt").unwrap_or(source_file);
-    let mut chars = stem.chars();
-    let mut name = match chars.next() {
-        Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
-        None => String::new(),
-    };
-    name.push_str("Kt");
-    name
 }
 
 /// The kind and the id of a capture, which identify it.

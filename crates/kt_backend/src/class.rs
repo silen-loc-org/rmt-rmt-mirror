@@ -16,8 +16,8 @@ use kt_metadata::{
     ABSTRACT_MODALITY, COMPANION_KIND, ConstructorSignature, DEFAULT_FLAGS, DELEGATION_MEMBER,
     ENUM_HAS_ENTRIES, ENUM_KIND, FUN_INTERFACE, FunctionSignature, INTERFACE_JVM_FLAGS,
     INTERFACE_KIND, OBJECT_KIND, OPEN_MODALITY, OPERATOR_FUNCTION, PRIVATE_VISIBILITY,
-    PROTECTED_VISIBILITY, PropertySignature, RETURN_VALUE_STATUS, SEALED_MODALITY, TypeArgRef,
-    ValueParameter, encode_class,
+    PROTECTED_VISIBILITY, PropertySignature, RETURN_VALUE_STATUS, SEALED_MODALITY,
+    SYNTHESIZED_MEMBER, TypeArgRef, ValueParameter, encode_class,
 };
 
 use crate::code::{self, Code, Fields, TypeScope};
@@ -710,7 +710,6 @@ pub fn class<'a>(
         _ => None,
     });
     let mut invoke_descriptor = None;
-    let mut invoke_bridge = None;
     let mut overloads = Vec::new();
     // The `@JvmOverloads` constructors of the primary constructor come first among the overloads.
     let primary = &symbol.constructors[0];
@@ -769,42 +768,8 @@ pub fn class<'a>(
     methods.extend(groups.into_iter().flat_map(|(_, group)| group));
     // The `@JvmOverloads` wrappers are added to the end of the class's functions.
     methods.extend(overloads);
-    if let (Some(descriptor), Some(function)) = (
-        invoke_descriptor,
-        checked
-            .functions
-            .iter()
-            .find(|function| function.symbol.name == "invoke"),
-    ) {
-        let parameters = function
-            .symbol
-            .params
-            .iter()
-            .map(code::parameter_descriptor)
-            .collect::<Result<Vec<_>, _>>()?;
-        let erased = format!(
-            "({}){OBJECT_DESCRIPTOR}",
-            OBJECT_DESCRIPTOR.repeat(parameters.len())
-        );
-        // An `invoke` that overrides an interface's own `invoke` (`LensExtractor.invoke(target)`)
-        // is bridged as that override, with its parameter names and `throws`
-        // (`override_bridges`), not as the function type's (derived from kotlinc output).
-        let interface_override = checked.overrides.iter().any(|(own, overridden)| {
-            own.name == "invoke"
-                && code::function_descriptor(overridden).ok().as_deref() == Some(erased.as_str())
-                && !matches!(&overridden.owner, Owner::Class(owner)
-                    if owner.package == "kotlin" && owner.relative.starts_with("Function"))
-        });
-        if erased != descriptor && !interface_override {
-            invoke_bridge = Some(function_bridge(
-                &name,
-                checked.line,
-                &erased,
-                &descriptor,
-                &parameters,
-            )?);
-        }
-    }
+    let invoke_bridge =
+        function_type_invoke_bridge(checked, &name, function_arity, invoke_descriptor)?;
     if symbol.is_data && object {
         let simple = symbol
             .id
@@ -840,6 +805,8 @@ pub fn class<'a>(
     // Interface delegation methods (`: (Req) -> R by handler`, `: Events by System.err::println`):
     // emitted after data-class members and before synthetic bridges.
     let mut delegated_bridges = Vec::new();
+    // The delegated methods, which no inherited default method forwards to `DefaultImpls`.
+    let mut delegated_methods: Vec<(String, String)> = Vec::new();
     // The members of an interface delegation that the class does not declare forward to the delegate
     // (`override fun greet()` is declared, `count()` is forwarded), as kotlinc writes them.
     for (field_name, field_desc, delegate) in &delegate_bindings {
@@ -849,33 +816,36 @@ pub fn class<'a>(
         let Type::Class { id: interface, .. } = &delegate.interface else {
             continue;
         };
-        for member in &delegate.members {
-            let member_name = code::method_name(member);
-            let descriptor = code::function_descriptor(member)?;
-            let declared = checked.functions.iter().any(|f| {
-                code::method_name(&f.symbol) == member_name
-                    && code::function_descriptor(&f.symbol).ok().as_deref()
-                        == Some(descriptor.as_str())
-            });
-            if declared {
-                continue;
-            }
-            methods.push(delegated_member(
-                &member_name,
-                &descriptor,
-                &name,
-                field_name,
-                field_desc,
-                &interface.internal_name(),
-                member,
-                checked.start_line,
-            )?);
-            let sig = delegated_member_signature(member, &class_scope, facades)?;
-            let pos = signatures
+        let delegation = delegation_members(
+            &name,
+            field_name,
+            field_desc,
+            &code::jvm_name(&interface.internal_name()),
+            delegate,
+            checked,
+            checked.start_line,
+            &class_scope,
+            facades,
+        )?;
+        delegated_methods.extend(
+            delegation
+                .methods
                 .iter()
-                .position(|s| s.declared == u32::MAX && s.name.as_str() > sig.name.as_str())
-                .unwrap_or(signatures.len());
-            signatures.insert(pos, sig);
+                .map(|m| (m.name.clone(), m.descriptor.clone())),
+        );
+        methods.extend(delegation.methods);
+        delegated_bridges.extend(delegation.bridges);
+        for sig in delegation.functions {
+            insert_non_declared_function(&mut signatures, sig);
+        }
+        for sig in delegation.properties {
+            let pos = property_signatures
+                .iter()
+                .position(|s: &PropertySignature| {
+                    s.declared == u32::MAX && s.name.as_str() > sig.name.as_str()
+                })
+                .unwrap_or(property_signatures.len());
+            property_signatures.insert(pos, sig);
         }
     }
     for (field_name, field_desc, delegate) in &delegate_bindings {
@@ -910,6 +880,18 @@ pub fn class<'a>(
             }
         }
     }
+    let (stubs, stub_bridges) =
+        collection_stub_members(&name, checked.start_line, checked, &class_scope, facades)?;
+    methods.extend(stubs);
+    delegated_bridges.extend(stub_bridges);
+    delegated_bridges.extend(java_collection_bridges(
+        &name,
+        superclass.as_deref().unwrap_or("java/lang/Object"),
+        checked.start_line,
+        checked,
+        &class_scope,
+        facades,
+    )?);
     let mut zero_arg_at: Option<usize> = None;
     // When every primary constructor parameter has a default value, kotlinc emits a zero-arg
     // constructor after the class's member functions and data-class members (before lambda helpers).
@@ -1021,6 +1003,7 @@ pub fn class<'a>(
                 alias: code::type_alias_ref(&class_scope, &class_scope, &parameter.ty)?,
                 extension: parameter.ty.is_extension_function(),
                 vararg_element,
+                flexible: None,
             })
         })
         .collect::<Result<Vec<_>, String>>()?;
@@ -1061,170 +1044,21 @@ pub fn class<'a>(
             sig.push_str("Lkotlin/jvm/internal/markers/KMappedMarker;");
         }
     }
-    let mut bridged: Vec<(String, String)> = Vec::new();
+    let mut bridged: Vec<(String, String)> = delegated_methods;
     let mut forwarder_bridges: Vec<MethodNode> = Vec::new();
     let forwarders_start = methods.len();
-    for interface in &interfaces {
-        for (method, descriptor, parameters, default_symbol) in
-            facades.interface_defaults(interface)
-        {
-            let own = checked.functions.iter().any(|function| {
-                function.symbol.name == method
-                    && code::function_descriptor(&function.symbol).ok().as_deref()
-                        == Some(descriptor.as_str())
-            }) || symbol.properties.iter().any(|property| {
-                code::getter_name(&property.name) == method
-                    && code::descriptor(&property.ty)
-                        .ok()
-                        .map(|d| format!("(){d}"))
-                        .as_deref()
-                        == Some(descriptor.as_str())
-            });
-            if !own
-                && !facades.superclass_implements(&super_name, &method, &descriptor)
-                && !bridged
-                    .iter()
-                    .any(|(m, d)| *m == method && *d == descriptor)
-            {
-                bridged.push((method.clone(), descriptor.clone()));
-                let subst = match &default_symbol.owner {
-                    Owner::Class(declaring) => {
-                        facades.supertype_substitution(&name, &declaring.internal_name())
-                    }
-                    _ => std::collections::HashMap::new(),
-                };
-                // The forwarder takes the erasure of the substituted signature (`extract(Msg)` of
-                // `Extractor<Msg, FINAL>`), and a synthetic bridge answers to the interface's
-                // erasure; kotlinc makes the forwarder a fake override with the class's types.
-                // Kotlin: compiler/ir/backend.jvm/lower/src/org/jetbrains/kotlin/backend/jvm/lower/BridgeLowering.kt:lower
-                let substituted = substituted_default_signature(&default_symbol, &subst, facades)
-                    .ok()
-                    .map(|(params, ret, _)| {
-                        let joined: String = params.iter().map(|(_, d, _)| d.as_str()).collect();
-                        (format!("({joined}){ret}"), params)
-                    })
-                    .filter(|(own, _)| *own != descriptor);
-                let exceptions: Vec<String> = default_symbol
-                    .flags
-                    .throws
-                    .iter()
-                    .map(|id| code::jvm_name(&id.internal_name()))
-                    .collect();
-                let mut bridge = match &substituted {
-                    Some((own, params)) => {
-                        let mut forwarder = inherited_default_bridge(
-                            &name,
-                            interface,
-                            &method,
-                            own,
-                            &parameters
-                                .iter()
-                                .zip(params)
-                                .map(|((n, _, c), (_, d, _))| (n.clone(), d.clone(), *c))
-                                .collect::<Vec<_>>(),
-                            checked.start_line,
-                        );
-                        // The call is to the interface's method, with its own erasure, and its
-                        // value is cast to the substituted result (`R : OUT` as `Msg`).
-                        let own_result = result_of(own).to_owned();
-                        let cast =
-                            own_result != result_of(&descriptor) && own_result.starts_with('L');
-                        if let Some(code) = forwarder.code.as_mut()
-                            && let Some(at) = code.insns.iter().position(|insn| {
-                                matches!(insn, Insn::Method(op::INVOKESPECIAL, ..))
-                            })
-                        {
-                            if let Insn::Method(_, _, _, called, _) = &mut code.insns[at] {
-                                *called = descriptor.clone();
-                            }
-                            if cast {
-                                code.insns.insert(
-                                    at + 1,
-                                    Insn::Type(
-                                        op::CHECKCAST,
-                                        own_result[1..own_result.len() - 1].to_owned(),
-                                    ),
-                                );
-                            }
-                        }
-                        let names: Vec<String> =
-                            parameters.iter().map(|(n, _, _)| n.clone()).collect();
-                        let mut synthetic = override_bridge(
-                            &name,
-                            checked.start_line,
-                            &method,
-                            &descriptor,
-                            own,
-                            &names,
-                            false,
-                        )?;
-                        synthetic.exceptions = exceptions.clone();
-                        forwarder_bridges.push(synthetic);
-                        forwarder
-                    }
-                    None => inherited_default_bridge(
-                        &name,
-                        interface,
-                        &method,
-                        &descriptor,
-                        &parameters,
-                        checked.start_line,
-                    ),
-                };
-                bridge.exceptions = exceptions;
-                bridge.signature =
-                    inherited_bridge_signature(&default_symbol, &class_scope, &subst, facades)?;
-                let ret_ty = kt_front::session::substitute(&default_symbol.return_type, &subst);
-                // A type parameter returned (`fun <R : OUT> set(..): R` with `OUT` the class's `IN : Any`) is
-                // `NotNull` when its bound, substituted, is not nullable (derived from kotlinc output).
-                let ret_annotation = match &ret_ty {
-                    kt_front::types::Type::Param {
-                        id,
-                        nullable: false,
-                        ..
-                    } => facades
-                        .type_param_bounds(*id)
-                        .first()
-                        .map(|bound| kt_front::session::substitute(bound, &subst))
-                        .and_then(|bound| nullability(&bound))
-                        .filter(|text| *text == NOT_NULL),
-                    _ => nullability(&ret_ty),
-                };
-                bridge.invisible_annotations = ret_annotation.map(annotation).into_iter().collect();
-                let param_anns: Vec<Vec<kt_asm::tree::AnnotationNode>> = default_symbol
-                    .params
-                    .iter()
-                    .map(|p| {
-                        let ty = kt_front::session::substitute(&p.ty, &subst);
-                        let ann = nullability(&ty).or_else(|| {
-                            if let Type::Param {
-                                id,
-                                nullable: false,
-                                ..
-                            } = &ty
-                                && facades.type_param_bounds(*id).first().is_some_and(|bound| {
-                                    let sub_bound = kt_front::session::substitute(bound, &subst);
-                                    !code::is_nullable(&sub_bound)
-                                })
-                            {
-                                Some(NOT_NULL)
-                            } else {
-                                None
-                            }
-                        });
-                        ann.map(annotation).into_iter().collect()
-                    })
-                    .collect();
-                bridge.invisible_parameter_annotations = if param_anns.iter().any(|a| !a.is_empty())
-                {
-                    param_anns
-                } else {
-                    Vec::new()
-                };
-                methods.push(bridge);
-            }
-        }
-    }
+    inherited_default_forwarders(
+        &name,
+        &interfaces,
+        checked,
+        &super_name,
+        &class_scope,
+        facades,
+        checked.start_line,
+        &mut bridged,
+        &mut methods,
+        &mut forwarder_bridges,
+    )?;
     // The bridges come after the forwarders of the interfaces' default methods, the bridges of
     // the class's own members first (kotlinc's `BridgeLowering` runs after the forwarders are made).
     // The zero-argument constructor comes after the forwarders too (derived from kotlinc output:
@@ -1705,7 +1539,7 @@ fn initialize_properties<'a>(
             continue;
         }
         let descriptor = code::descriptor(&initialized.symbol.ty)?;
-        code.line(initializer.line());
+        code::mark_field_line(code, initializer);
         code.field_store_line = code::is_inline_call(initializer);
         if !statics {
             code.insn(Insn::Var(op::ALOAD, 0));
@@ -1721,7 +1555,14 @@ fn initialize_properties<'a>(
         // return, as one stored in a local is (`code.stored_expansion`).
         code.stored_expansion =
             matches!(initializer, Expr::Call { function, .. } if function.flags.inline);
+        // A copy made by an inline call in the initializer is named `special` and enclosed by the
+        // constructor (`Holder$special$$inlined$composite$1`), or the static initializer of an object.
+        let copy = code.initializer_copy.replace((
+            "special".to_owned(),
+            if statics { "<clinit>" } else { "<init>" }.to_owned(),
+        ));
         let pushed = code::expression(code, facades, initializer);
+        code.initializer_copy = copy;
         code.stored_expansion = false;
         code.function_name = function;
         code.enclosing_method = saved_enclosing;
@@ -1753,6 +1594,7 @@ fn initialize_properties<'a>(
                 false,
             ));
         }
+        code::mark_field_store_line(code, initializer);
         code.insn(Insn::Field(
             if statics { op::PUTSTATIC } else { op::PUTFIELD },
             class.to_owned(),
@@ -1947,10 +1789,15 @@ fn setter_method(
         ));
     }
     code.line(line);
-    code.insn(Insn::Var(op::ALOAD, 0));
+    // An object's backing field is static: its setter stores the value with no receiver.
+    // Kotlin: compiler/ir/backend.jvm/lower/src/org/jetbrains/kotlin/backend/jvm/lower/MoveCompanionObjectFieldsLowering.kt:RemapObjectFieldAccesses
+    let object = code::is_object_class(class);
+    if !object {
+        code.insn(Insn::Var(op::ALOAD, 0));
+    }
     code.load(descriptor, slot);
     code.insn(Insn::Field(
-        op::PUTFIELD,
+        if object { op::PUTSTATIC } else { op::PUTFIELD },
         class.to_owned(),
         property.name.clone(),
         descriptor.to_owned(),
@@ -1963,7 +1810,13 @@ fn setter_method(
         setter = format!("{setter}${}", facades.module_suffix());
     }
     MethodNode {
-        access: op::ACC_PUBLIC | op::ACC_FINAL,
+        // An `override` or `open` property's setter is not `final`, as its getter.
+        access: op::ACC_PUBLIC
+            | if overrides(property) || property.modality == Modality::Open {
+                0
+            } else {
+                op::ACC_FINAL
+            },
         name: setter,
         descriptor: format!("({descriptor})V"),
         signature: None,
@@ -2522,6 +2375,39 @@ fn interface_class<'a>(
         group.extend(crate::facade::interface_default_method(
             &name, function, facades,
         )?);
+        // An abstract `var` has an abstract setter after its getter, its parameter annotated with
+        // its nullability (derived from kotlinc output).
+        if let Some(property) = symbol
+            .properties
+            .iter()
+            .find(|p| code::getter_name(&p.name) == function.symbol.name && p.is_var)
+            && function.symbol.modality == Modality::Abstract
+        {
+            let descriptor = code::descriptor(&property.ty)?;
+            let reference = descriptor.starts_with('L') || descriptor.starts_with('[');
+            group.push(MethodNode {
+                access: op::ACC_PUBLIC | op::ACC_ABSTRACT,
+                name: code::setter_name(&property.name),
+                descriptor: format!("({descriptor})V"),
+                signature: generic_property_signature(&property.ty, &class_scope, facades)?
+                    .map(|signature| format!("({signature})V")),
+                exceptions: Vec::new(),
+                visible_annotations: Vec::new(),
+                invisible_annotations: Vec::new(),
+                visible_parameter_annotations: Vec::new(),
+                invisible_parameter_annotations: if reference {
+                    vec![
+                        nullability(&property.ty)
+                            .map(annotation)
+                            .into_iter()
+                            .collect(),
+                    ]
+                } else {
+                    Vec::new()
+                },
+                code: None,
+            });
+        }
         member_methods.push((line, group));
     }
     let function_arity = symbol.supertypes.iter().find_map(|ty| match ty {
@@ -2644,6 +2530,8 @@ fn interface_class<'a>(
         } else {
             ABSTRACT_BITS
         };
+        // An abstract `var` is a `var` with a setter (`IS_VAR`, `HAS_SETTER`).
+        let abstract_var = property.is_var && !default_getter;
         property_signatures.push(PropertySignature {
             declared: property
                 .declaration
@@ -2662,7 +2550,13 @@ fn interface_class<'a>(
             ),
             arguments: code::type_argument_refs(&class_scope, &class_scope, &property.ty)?,
             field_descriptor: None,
-            flags: 518 + modality,
+            flags: 518
+                + modality
+                + if abstract_var {
+                    IS_VAR_BIT | HAS_SETTER_BIT
+                } else {
+                    0
+                },
             name: property.name.clone(),
             class_name: code::metadata_class(&property.ty)?,
             nullable: code::is_marked_nullable(&property.ty),
@@ -2673,8 +2567,16 @@ fn interface_class<'a>(
             jvm_flags: 0,
             getter_name: code::getter_name(&property.name),
             getter_descriptor: format!("(){descriptor}"),
-            setter_name: String::new(),
-            setter_descriptor: String::new(),
+            setter_name: if abstract_var {
+                code::setter_name(&property.name)
+            } else {
+                String::new()
+            },
+            setter_descriptor: if abstract_var {
+                format!("({descriptor})V")
+            } else {
+                String::new()
+            },
         });
     }
     let has_defaults = getters.iter().chain(&checked.functions).any(|f| {
@@ -3102,6 +3004,7 @@ fn enum_class<'a>(
                 alias: code::type_alias_ref(&[], &[], &parameter.ty)?,
                 extension: parameter.ty.is_extension_function(),
                 vararg_element: None,
+                flexible: None,
             })
         })
         .collect::<Result<_, _>>()?;
@@ -3874,11 +3777,21 @@ fn companion_statics<'a>(
                 Vec::new(),
             ));
         }
-        code.line(initializer.line());
+        code::mark_field_line(&mut code, initializer);
         code.field_store_line = code::is_inline_call(initializer);
+        // The initializer's lambdas name their parameters (`{ _, t -> .. }`: `<unused var>`, `t`).
+        code.set_names(&initialized.locals);
         code.reference_scope = Some(companion_name.clone());
         let function = std::mem::replace(&mut code.function_name, property.name.clone());
+        // A copy made by an inline call in the initializer is named `special` and enclosed by the
+        // outer class's `<clinit>`, as a top-level property's is (`ZipkinTraces$special$$inlined$composite$1`).
+        let copy = code
+            .initializer_copy
+            .replace(("special".to_owned(), "<clinit>".to_owned()));
+        let descriptor_before = std::mem::replace(&mut code.function_descriptor, "()V".to_owned());
         let pushed = code::expression(&mut code, facades, initializer);
+        code.function_descriptor = descriptor_before;
+        code.initializer_copy = copy;
         code.function_name = function;
         code.reference_scope = None;
         let pushed = pushed?;
@@ -3897,6 +3810,7 @@ fn companion_statics<'a>(
             ));
         }
         code::checkcast_parameter(&mut code, initializer, &pushed, &property.ty)?;
+        code::mark_field_store_line(&mut code, initializer);
         code.insn(Insn::Field(
             op::PUTSTATIC,
             name.clone(),
@@ -4437,7 +4351,7 @@ fn companion_class<'a>(
                     nullable: code::is_marked_nullable(&property.ty),
                     alias: code::type_alias_ref(&[], &[], &property.ty)?,
                     extension: property.ty.is_extension_function(),
-                    flexible: None,
+                    flexible: code::flexible_type_ref(&[], &[], &property.ty)?,
                     backing_field_annotations: if jvm_field {
                         vec![kt_metadata::MetaAnnotation {
                             class: "kotlin/jvm/JvmField".to_owned(),
@@ -5341,6 +5255,232 @@ fn supertype_signature(
     Ok(Some(text))
 }
 
+/// The forwarders of the interfaces' default methods that the class does not declare and its
+/// superclass does not implement, each with its bridge when the class's type arguments change its
+/// erasure (`forwarder_bridges`, written after the class's own bridges).
+#[allow(clippy::too_many_arguments)]
+fn inherited_default_forwarders<'a>(
+    name: &str,
+    interfaces: &[String],
+    checked: &CheckedClass<'a>,
+    super_name: &str,
+    class_scope: &[(kt_front::types::TypeParamId, String)],
+    facades: &Module<'a>,
+    line: u32,
+    bridged: &mut Vec<(String, String)>,
+    methods: &mut Vec<MethodNode>,
+    forwarder_bridges: &mut Vec<MethodNode>,
+) -> Result<(), String> {
+    for interface in interfaces {
+        for (method, descriptor, parameters, default_symbol) in
+            facades.interface_defaults(interface)
+        {
+            let own = checked.functions.iter().any(|function| {
+                function.symbol.name == method
+                    && code::function_descriptor(&function.symbol).ok().as_deref()
+                        == Some(descriptor.as_str())
+            }) || checked.symbol.properties.iter().any(|property| {
+                code::getter_name(&property.name) == method
+                    && code::descriptor(&property.ty)
+                        .ok()
+                        .map(|d| format!("(){d}"))
+                        .as_deref()
+                        == Some(descriptor.as_str())
+            });
+            if !own
+                && !facades.superclass_implements(super_name, &method, &descriptor)
+                && !bridged
+                    .iter()
+                    .any(|(m, d)| *m == method && *d == descriptor)
+            {
+                bridged.push((method.clone(), descriptor.clone()));
+                let subst = match &default_symbol.owner {
+                    Owner::Class(declaring) => {
+                        facades.supertype_substitution(name, &declaring.internal_name())
+                    }
+                    _ => std::collections::HashMap::new(),
+                };
+                // The forwarder takes the erasure of the substituted signature (`extract(Msg)` of
+                // `Extractor<Msg, FINAL>`), and a synthetic bridge answers to the interface's
+                // erasure; kotlinc makes the forwarder a fake override with the class's types.
+                // Kotlin: compiler/ir/backend.jvm/lower/src/org/jetbrains/kotlin/backend/jvm/lower/BridgeLowering.kt:lower
+                let substituted = substituted_default_signature(&default_symbol, &subst, facades)
+                    .ok()
+                    .map(|(params, ret, _)| {
+                        let joined: String = params.iter().map(|(_, d, _)| d.as_str()).collect();
+                        (format!("({joined}){ret}"), params)
+                    })
+                    .filter(|(own, _)| *own != descriptor);
+                let exceptions: Vec<String> = default_symbol
+                    .flags
+                    .throws
+                    .iter()
+                    .map(|id| code::jvm_name(&id.internal_name()))
+                    .collect();
+                let mut bridge = match &substituted {
+                    Some((own, params)) => {
+                        let mut forwarder = inherited_default_bridge(
+                            name,
+                            interface,
+                            &method,
+                            own,
+                            &parameters
+                                .iter()
+                                .zip(params)
+                                .map(|((n, _, c), (_, d, _))| (n.clone(), d.clone(), *c))
+                                .collect::<Vec<_>>(),
+                            line,
+                        );
+                        // The call is to the interface's method, with its own erasure, and its
+                        // value is cast to the substituted result (`R : OUT` as `Msg`).
+                        let own_result = result_of(own).to_owned();
+                        let cast =
+                            own_result != result_of(&descriptor) && own_result.starts_with('L');
+                        if let Some(code) = forwarder.code.as_mut()
+                            && let Some(at) = code.insns.iter().position(|insn| {
+                                matches!(insn, Insn::Method(op::INVOKESPECIAL, ..))
+                            })
+                        {
+                            if let Insn::Method(_, _, _, called, _) = &mut code.insns[at] {
+                                *called = descriptor.clone();
+                            }
+                            if cast {
+                                code.insns.insert(
+                                    at + 1,
+                                    Insn::Type(
+                                        op::CHECKCAST,
+                                        own_result[1..own_result.len() - 1].to_owned(),
+                                    ),
+                                );
+                            }
+                        }
+                        let names: Vec<String> =
+                            parameters.iter().map(|(n, _, _)| n.clone()).collect();
+                        let mut synthetic =
+                            override_bridge(name, line, &method, &descriptor, own, &names, false)?;
+                        synthetic.exceptions = exceptions.clone();
+                        forwarder_bridges.push(synthetic);
+                        forwarder
+                    }
+                    None => inherited_default_bridge(
+                        name,
+                        interface,
+                        &method,
+                        &descriptor,
+                        &parameters,
+                        line,
+                    ),
+                };
+                bridge.exceptions = exceptions;
+                bridge.signature =
+                    inherited_bridge_signature(&default_symbol, class_scope, &subst, facades)?;
+                let ret_ty = kt_front::session::substitute(&default_symbol.return_type, &subst);
+                // A type parameter returned (`fun <R : OUT> set(..): R` with `OUT` the class's `IN : Any`) is
+                // `NotNull` when its bound, substituted, is not nullable (derived from kotlinc output).
+                let ret_annotation = match &ret_ty {
+                    kt_front::types::Type::Param {
+                        id,
+                        nullable: false,
+                        ..
+                    } => facades
+                        .type_param_bounds(*id)
+                        .first()
+                        .map(|bound| kt_front::session::substitute(bound, &subst))
+                        .and_then(|bound| nullability(&bound))
+                        .filter(|text| *text == NOT_NULL),
+                    _ => nullability(&ret_ty),
+                };
+                bridge.invisible_annotations = ret_annotation.map(annotation).into_iter().collect();
+                let param_anns: Vec<Vec<kt_asm::tree::AnnotationNode>> = default_symbol
+                    .params
+                    .iter()
+                    .map(|p| {
+                        let ty = kt_front::session::substitute(&p.ty, &subst);
+                        let ann = nullability(&ty).or_else(|| {
+                            if let Type::Param {
+                                id,
+                                nullable: false,
+                                ..
+                            } = &ty
+                                && facades.type_param_bounds(*id).first().is_some_and(|bound| {
+                                    let sub_bound = kt_front::session::substitute(bound, &subst);
+                                    !code::is_nullable(&sub_bound)
+                                })
+                            {
+                                Some(NOT_NULL)
+                            } else {
+                                None
+                            }
+                        });
+                        ann.map(annotation).into_iter().collect()
+                    })
+                    .collect();
+                bridge.invisible_parameter_annotations = if param_anns.iter().any(|a| !a.is_empty())
+                {
+                    param_anns
+                } else {
+                    Vec::new()
+                };
+                // The members of an anonymous object have no nullability annotations, as its own
+                // members (derived from kotlinc output).
+                if checked.symbol.visibility == Visibility::Local {
+                    bridge.invisible_annotations.clear();
+                    bridge.invisible_parameter_annotations.clear();
+                }
+                methods.push(bridge);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The bridge of a class's `invoke` that overrides a function type's generic `invoke`: the
+/// erased `invoke` casts its arguments and calls the override (the override of the function
+/// type's arity, not another `invoke` overload).
+fn function_type_invoke_bridge(
+    checked: &CheckedClass<'_>,
+    name: &str,
+    function_arity: Option<usize>,
+    invoke_descriptor: Option<String>,
+) -> Result<Option<MethodNode>, String> {
+    if let (Some(descriptor), Some(function)) = (
+        invoke_descriptor,
+        checked.functions.iter().find(|function| {
+            function.symbol.name == "invoke" && Some(function.symbol.params.len()) == function_arity
+        }),
+    ) {
+        let parameters = function
+            .symbol
+            .params
+            .iter()
+            .map(code::parameter_descriptor)
+            .collect::<Result<Vec<_>, _>>()?;
+        let erased = format!(
+            "({}){OBJECT_DESCRIPTOR}",
+            OBJECT_DESCRIPTOR.repeat(parameters.len())
+        );
+        // An `invoke` that overrides an interface's own `invoke` (`LensExtractor.invoke(target)`)
+        // is bridged as that override, with its parameter names and `throws`
+        // (`override_bridges`), not as the function type's (derived from kotlinc output).
+        let interface_override = checked.overrides.iter().any(|(own, overridden)| {
+            own.name == "invoke"
+                && code::function_descriptor(overridden).ok().as_deref() == Some(erased.as_str())
+                && !matches!(&overridden.owner, Owner::Class(owner)
+                    if owner.package == "kotlin" && owner.relative.starts_with("Function"))
+        });
+        if erased != descriptor && !interface_override {
+            return Ok(Some(function_bridge(
+                name,
+                checked.line,
+                &erased,
+                &descriptor,
+                &parameters,
+            )?));
+        }
+    }
+    Ok(None)
+}
+
 /// An anonymous object: a final class named by its enclosing function, with a package-private
 /// constructor at the object's line, its members, and the `EnclosingMethod` of its function.
 fn anonymous_class<'a>(
@@ -5598,7 +5738,8 @@ fn anonymous_class<'a>(
             nullable: code::is_marked_nullable(&property.ty),
             alias: code::type_alias_ref(&[], &[], &property.ty)?,
             extension: property.ty.is_extension_function(),
-            flexible: None,
+            // A platform type (a private `val server = HttpServer.create(..)`) keeps both bounds.
+            flexible: code::flexible_type_ref(&enclosing_scope, &[], &property.ty)?,
             backing_field_annotations: Vec::new(),
             jvm_flags: 0,
             getter_name: if private {
@@ -5646,6 +5787,10 @@ fn anonymous_class<'a>(
     });
     let (constructor, constructor_lambdas) = anonymous_constructor(
         &name,
+        match symbol.origin {
+            Origin::Source { file } => file,
+            _ => 0,
+        },
         public_inline,
         checked.line,
         &captured_values,
@@ -5675,34 +5820,6 @@ fn anonymous_class<'a>(
             .map(|signature| format!("(){signature}"));
         methods.push(method);
     }
-    // The members of the delegations that the object does not declare forward to their delegate.
-    for (field_name, field_desc, delegate) in &delegate_inits {
-        let Type::Class { id: interface, .. } = &delegate.interface else {
-            continue;
-        };
-        for member in &delegate.members {
-            let member_name = code::method_name(member);
-            let descriptor = code::function_descriptor(member)?;
-            let declared = checked.functions.iter().any(|f| {
-                code::method_name(&f.symbol) == member_name
-                    && code::function_descriptor(&f.symbol).ok().as_deref()
-                        == Some(descriptor.as_str())
-            });
-            if declared {
-                continue;
-            }
-            methods.push(delegated_member(
-                &member_name,
-                &descriptor,
-                &name,
-                field_name,
-                field_desc,
-                &interface.internal_name(),
-                member,
-                checked.line,
-            )?);
-        }
-    }
     let mut signatures = Vec::new();
     let mut lambdas = constructor_lambdas;
     // An anonymous object that implements a function type (directly or through a superinterface):
@@ -5713,7 +5830,6 @@ fn anonymous_class<'a>(
         _ => None,
     });
     let mut invoke_descriptor = None;
-    let mut invoke_bridge = None;
     for function in &checked.functions {
         let overrides_invoke = function_arity.is_some_and(|arity| {
             function.symbol.name == "invoke"
@@ -5735,81 +5851,87 @@ fn anonymous_class<'a>(
         lambdas.extend(produced);
         signatures.push(signature);
     }
-    if let (Some(descriptor), Some(function)) = (
-        invoke_descriptor,
-        checked
-            .functions
-            .iter()
-            .find(|function| function.symbol.name == "invoke"),
-    ) {
-        let parameters = function
-            .symbol
-            .params
-            .iter()
-            .map(code::parameter_descriptor)
-            .collect::<Result<Vec<_>, _>>()?;
-        let erased = format!(
-            "({}){OBJECT_DESCRIPTOR}",
-            OBJECT_DESCRIPTOR.repeat(parameters.len())
+    let invoke_bridge =
+        function_type_invoke_bridge(checked, &name, function_arity, invoke_descriptor)?;
+    // The members of the delegations that the object does not declare forward to their delegate.
+    let mut delegated_bridges = Vec::new();
+    // The delegated methods, which no inherited default method forwards to `DefaultImpls`.
+    let mut delegated_methods: Vec<(String, String)> = Vec::new();
+    for (field_name, field_desc, delegate) in &delegate_inits {
+        let Type::Class { id: interface, .. } = &delegate.interface else {
+            continue;
+        };
+        let delegation = delegation_members(
+            &name,
+            field_name,
+            field_desc,
+            &code::jvm_name(&interface.internal_name()),
+            delegate,
+            checked,
+            checked.line,
+            &enclosing_scope,
+            facades,
+        )?;
+        delegated_methods.extend(
+            delegation
+                .methods
+                .iter()
+                .map(|m| (m.name.clone(), m.descriptor.clone())),
         );
-        if erased != descriptor {
-            invoke_bridge = Some(function_bridge(
-                &name,
-                checked.line,
-                &erased,
-                &descriptor,
-                &parameters,
-            )?);
+        methods.extend(delegation.methods);
+        delegated_bridges.extend(delegation.bridges);
+        // The metadata lists the delegated functions after the declared ones, as a class's.
+        for sig in delegation.functions {
+            insert_non_declared_function(&mut signatures, sig);
         }
     }
     methods.extend(lambdas);
-    let mut bridged: Vec<(String, String)> = Vec::new();
-    for interface in &interfaces {
-        for (method, descriptor, parameters, _) in facades.interface_defaults(interface) {
-            let own = checked.functions.iter().any(|function| {
-                function.symbol.name == method
-                    && code::function_descriptor(&function.symbol).ok().as_deref()
-                        == Some(descriptor.as_str())
-            }) || symbol.properties.iter().any(|property| {
-                code::getter_name(&property.name) == method
-                    && code::descriptor(&property.ty)
-                        .ok()
-                        .map(|d| format!("(){d}"))
-                        .as_deref()
-                        == Some(descriptor.as_str())
-            });
-            if !own
-                && !bridged
-                    .iter()
-                    .any(|(m, d)| *m == method && *d == descriptor)
-            {
-                bridged.push((method.clone(), descriptor.clone()));
-                methods.push(inherited_default_bridge(
-                    &name,
-                    interface,
-                    &method,
-                    &descriptor,
-                    &parameters,
-                    checked.line,
-                ));
-            }
-        }
-    }
+    let mut bridged: Vec<(String, String)> = delegated_methods;
+    let mut forwarder_bridges: Vec<MethodNode> = Vec::new();
+    inherited_default_forwarders(
+        &name,
+        &interfaces,
+        checked,
+        &superclass,
+        &enclosing_scope,
+        facades,
+        checked.line,
+        &mut bridged,
+        &mut methods,
+        &mut forwarder_bridges,
+    )?;
+    delegated_bridges.extend(java_collection_bridges(
+        &name,
+        &superclass,
+        checked.line,
+        checked,
+        &enclosing_scope,
+        facades,
+    )?);
     methods.extend(invoke_bridge);
     override_bridges(checked, &name, &mut methods, false)?;
+    methods.extend(forwarder_bridges);
+    methods.extend(delegated_bridges);
     let super_name_metadata = if superclass == "java/lang/Object" {
         "kotlin/Any".to_owned()
     } else {
         superclass.clone()
     };
     // An enum entry's subclass is named as a nested class of the enum (`Op.PLUS`), as kotlinc writes it.
-    let metadata_name = match enum_entry_of_symbol(&checked.symbol) {
-        Some((owner, entry)) => format!("{owner}.{entry}"),
-        None => name.clone(),
+    // Its class kind is `ENUM_ENTRY` (3, bits 6-8 of the flags), its visibility local as for any
+    // anonymous object.
+    // Kotlin: compiler/fir/fir-serialization/src/org/jetbrains/kotlin/fir/serialization/FirElementSerializer.kt:classProto
+    // (`Visibilities.Local` when the class is not a regular class, `ProtoEnumFlags.classKind(klass.classKind, ..)`).
+    let (metadata_name, class_flags) = match enum_entry_of_symbol(&checked.symbol) {
+        Some((owner, entry)) => (
+            format!("{owner}.{entry}"),
+            LOCAL_CLASS_FLAGS | ENUM_ENTRY_CLASS_KIND,
+        ),
+        None => (name.clone(), LOCAL_CLASS_FLAGS),
     };
     let (d1, d2) = encode_class(
         &metadata_name,
-        LOCAL_CLASS_FLAGS,
+        class_flags,
         &super_name_metadata,
         &superclass_arguments,
         superclass_alias.as_ref(),
@@ -5926,6 +6048,9 @@ fn anonymous_class<'a>(
 
 /// The class flags of a local class: its visibility is local.
 const LOCAL_CLASS_FLAGS: i32 = 10;
+
+/// The class kind `ENUM_ENTRY` (3) in the class flags (bits 6 to 8).
+const ENUM_ENTRY_CLASS_KIND: i32 = 3 << 6;
 
 /// The synthetic constructor that takes the parameters with a mask of the defaulted ones and a
 /// `DefaultConstructorMarker`: each defaulted parameter whose bit is set gets its default, then the
@@ -6058,6 +6183,7 @@ fn constructor_default_method<'a>(
     }
     let mask = code.temporary("I");
     let _marker = code.temporary("Lkotlin/jvm/internal/DefaultConstructorMarker;");
+    code.end_parameters();
     code.line(line);
     for (index, default) in defaults.iter().enumerate() {
         let Some(default) = default else {
@@ -6251,6 +6377,7 @@ struct AnonymousParameter {
 #[allow(clippy::too_many_arguments)]
 fn anonymous_constructor<'a>(
     class: &str,
+    file: usize,
     public_inline: bool,
     line: u32,
     captured: &[AnonymousParameter],
@@ -6262,6 +6389,8 @@ fn anonymous_constructor<'a>(
 ) -> Result<(MethodNode, Vec<MethodNode>), String> {
     let mut code = Code::default();
     code.owner = class.to_owned();
+    // The initializers' inlined lines are numbered in the object's own file.
+    code.file = file;
     let start = code.new_label();
     code.mark(start);
     code.this_local(class, start);
@@ -6417,6 +6546,7 @@ fn secondary_signature<'a>(
                 alias: code::type_alias_ref(class_scope, class_scope, &parameter.ty)?,
                 extension: parameter.ty.is_extension_function(),
                 vararg_element,
+                flexible: None,
             })
         })
         .collect::<Result<Vec<_>, String>>()?;
@@ -6657,6 +6787,477 @@ fn override_bridge(
         Vec::new(),
         Vec::new(),
     ))
+}
+
+/// What a special bridge returns when one of its first `checked` arguments is not of the
+/// member's parameter type.
+// Kotlin: compiler/ir/backend.common/src/org/jetbrains/kotlin/backend/common/lower/SpecialBridgeMethods.kt
+// (`SpecialMethodWithDefaultInfo`: `defaultValueGenerator`, `argumentsToCheck`)
+#[derive(Clone, Copy)]
+struct SpecialDefault {
+    value: SpecialValue,
+    checked: usize,
+}
+
+#[derive(Clone, Copy)]
+enum SpecialValue {
+    /// `iconst_0` (`false`), `aconst_null` or `iconst_m1`.
+    Constant(i32),
+    /// The second argument (`getOrDefault`'s default value).
+    SecondArgument,
+}
+
+/// The value a special bridge returns when its first argument is not of the member's parameter
+/// type (`containsKey(Object)` of a `Map<String, V>` answers `false` to an `Int`), for the members
+/// of the built-in collections whose JVM signature takes `Object` where Kotlin takes the type
+/// parameter. Only the members of `Map` are listed yet.
+// Kotlin: core/compiler.common.jvm/src/org/jetbrains/kotlin/load/java/BuiltinMethodsWithSpecialGenericSignature.kt
+// (`SpecialSignatureInfo`, `TypeSafeBarrierDescription`: `FALSE` for `containsKey`/`containsValue`,
+// `NULL` for `get`)
+fn special_generic_default(function: &FunctionSymbol<'_>) -> Option<i32> {
+    let Owner::Class(owner) = &function.owner else {
+        return None;
+    };
+    if owner.internal_name() != "kotlin/collections/Map" || function.params.len() != 1 {
+        return None;
+    }
+    match function.name.as_str() {
+        "containsKey" | "containsValue" => Some(op::ICONST_0),
+        "get" => Some(op::ACONST_NULL),
+        _ => None,
+    }
+}
+
+/// The Java method of a built-in property (`Map.size` is `size()`, `keys` is `keySet()`).
+// Kotlin: core/compiler.common.jvm/src/org/jetbrains/kotlin/load/java/BuiltinSpecialProperties.kt
+fn special_property_method(
+    property: &kt_front::symbols::PropertySymbol<'_>,
+) -> Option<&'static str> {
+    let Owner::Class(owner) = &property.owner else {
+        return None;
+    };
+    if owner.internal_name() != "kotlin/collections/Map" {
+        return None;
+    }
+    match property.name.as_str() {
+        "size" => Some("size"),
+        "keys" => Some("keySet"),
+        "values" => Some("values"),
+        "entries" => Some("entrySet"),
+        _ => None,
+    }
+}
+
+/// The special bridges of a member that implements a built-in member of another JVM name or
+/// signature (`containsKey(String)` for `Map.containsKey(Object)`, `getSize()` for `size()`): the
+/// one of the built-in's erased signature first, synthetic, when it differs from the member's
+/// signature with the checked parameter taken as `Object`, then that one; both are final. With a
+/// default, the first argument is checked to be of the member's parameter type, and the default is
+/// returned if it is not. They are on the class's line.
+// Kotlin: compiler/ir/backend.jvm/lower/src/org/jetbrains/kotlin/backend/jvm/lower/BridgeLowering.kt:createBridges
+// (`addSpecialBridge`, the unsubstituted special bridge before the substituted one;
+// `parameterTypeCheck`), flags derived from kotlinc output.
+fn special_bridges(
+    class: &str,
+    line: u32,
+    (bridge_name, target_name): (&str, &str),
+    unsubstituted: &str,
+    target: &str,
+    param_names: &[String],
+    default: Option<SpecialDefault>,
+) -> Result<Vec<MethodNode>, String> {
+    let target_parameters = descriptor_parameters(target);
+    let substituted = match &default {
+        Some(default) => {
+            let mut parameters = target_parameters.clone();
+            for parameter in parameters.iter_mut().take(default.checked) {
+                OBJECT_DESCRIPTOR.clone_into(parameter);
+            }
+            format!("({}){}", parameters.concat(), result_of(target))
+        }
+        None => target.to_owned(),
+    };
+    let mut signatures = Vec::new();
+    if unsubstituted != substituted {
+        signatures.push((unsubstituted.to_owned(), op::ACC_SYNTHETIC));
+    }
+    if substituted != target || bridge_name != target_name {
+        signatures.push((substituted, 0));
+    }
+    let mut out = Vec::new();
+    for (descriptor, synthetic) in signatures {
+        let parameters = descriptor_parameters(&descriptor);
+        let mut code = Code::default();
+        let start = code.new_label();
+        code.mark(start);
+        code.this_local(class, start);
+        code.line(line);
+        let mut slots = Vec::new();
+        for (index, parameter) in parameters.iter().enumerate() {
+            let fallback = format!("p{index}");
+            let local_name = param_names.get(index).unwrap_or(&fallback);
+            slots.push(code.anonymous_parameter(local_name, parameter, start));
+        }
+        if let Some(default) = &default {
+            for (slot, wanted) in slots.iter().zip(&target_parameters).take(default.checked) {
+                let Some(internal) = wanted.strip_prefix('L').and_then(|w| w.strip_suffix(';'))
+                else {
+                    continue;
+                };
+                if wanted == OBJECT_DESCRIPTOR {
+                    continue;
+                }
+                let checked = code.new_label();
+                code.insn(Insn::Var(op::ALOAD, i32::from(*slot)));
+                code.insn(Insn::Type(op::INSTANCEOF, internal.to_owned()));
+                code.insn(Insn::Jump(op::IFNE, checked));
+                match default.value {
+                    SpecialValue::Constant(opcode) => code.op(opcode),
+                    SpecialValue::SecondArgument => code.load(&parameters[1], slots[1]),
+                }
+                code.return_value(result_of(&descriptor));
+                code.mark(checked);
+            }
+        }
+        code.insn(Insn::Var(op::ALOAD, 0));
+        for ((slot, parameter), wanted) in slots.iter().zip(&parameters).zip(&target_parameters) {
+            code.load(parameter, *slot);
+            if parameter != wanted {
+                match wanted.strip_prefix('L').and_then(|w| w.strip_suffix(';')) {
+                    Some(internal) => code.insn(Insn::Type(op::CHECKCAST, internal.to_owned())),
+                    None => {
+                        return Err(format!(
+                            "a special bridge of a primitive parameter {wanted} is not lowered yet"
+                        ));
+                    }
+                }
+            }
+        }
+        code.insn(Insn::Method(
+            op::INVOKEVIRTUAL,
+            class.to_owned(),
+            target_name.to_owned(),
+            target.to_owned(),
+            false,
+        ));
+        code.return_value(result_of(&descriptor));
+        let end = code.new_label();
+        code.mark(end);
+        out.push(method(
+            op::ACC_PUBLIC | op::ACC_FINAL | op::ACC_BRIDGE | synthetic,
+            bridge_name,
+            descriptor,
+            code,
+            end,
+            Vec::new(),
+            Vec::new(),
+        ));
+    }
+    Ok(out)
+}
+
+/// The bridges of the built-in collection members that a class inherits from a Java superclass
+/// (`lookup::java_collection_special_members`, `class C : LinkedHashMap<K, V>()`): for each, a
+/// bridge of the member's signature as the class sees it (`get(Pair)CachedResponse`, `getSize()`)
+/// that calls the superclass's Java method with `invokespecial` and casts its result, unless the
+/// two are the same; then the special bridges to it (`special_bridges`: `get(Object)Object`,
+/// `get(Object)CachedResponse`, `size()`). The first bridge has the Java member's parameter names
+/// (`p0`), the special bridges the built-in's.
+// Kotlin: compiler/ir/backend.jvm/lower/src/org/jetbrains/kotlin/backend/jvm/lower/BridgeLowering.kt:createBridges
+// (`getSpecialBridgeTargetAddingExtraBridges`: a non-final fake override gets `superBridge`,
+// `isFinal = false`, `argumentsToCheck = 0`, then `unsubstitutedSpecialBridge`, then the special
+// bridge) and compiler/ir/backend.jvm/src/org/jetbrains/kotlin/backend/jvm/caches/BridgeLoweringCache.kt:computeSpecialBridge
+// (the substituted signature: the checked arguments erased to `Any?`, the substituted return type).
+fn java_collection_bridges(
+    class: &str,
+    superclass: &str,
+    line: u32,
+    checked: &CheckedClass<'_>,
+    class_scope: &TypeScope,
+    facades: &Module<'_>,
+) -> Result<Vec<MethodNode>, String> {
+    let mut out = Vec::new();
+    for member in &checked.java_special_members {
+        // A type parameter's primitive argument is boxed in the signature (`V` = `Long` is
+        // `java.lang.Long`): the arguments are taken as nullable, which maps them to the boxed
+        // class and leaves the generic signature unchanged (derived from kotlinc output).
+        let substitution: kt_front::check::lookup::Substitution = member
+            .substitution
+            .iter()
+            .map(|(param, arg)| {
+                let arg = match arg {
+                    kt_front::types::TypeArg::Type(variance, ty) => {
+                        kt_front::types::TypeArg::Type(*variance, ty.clone().with_nullable(true))
+                    }
+                    kt_front::types::TypeArg::Star => kt_front::types::TypeArg::Star,
+                };
+                (*param, arg)
+            })
+            .collect();
+        let (name, descriptor, signature, kotlin_names, default, unsubstituted) =
+            match (&member.function, &member.property) {
+                (Some(function), _) => {
+                    let symbol = substituted_function(function, &substitution);
+                    let descriptor = code::function_descriptor(&symbol)?;
+                    let signature =
+                        member_generic_signature(&symbol, &descriptor, class_scope, facades)?;
+                    let names: Vec<String> = symbol.params.iter().map(|p| p.name.clone()).collect();
+                    // Kotlin: compiler/ir/backend.common/src/org/jetbrains/kotlin/backend/common/lower/SpecialBridgeMethods.kt
+                    // (`specialMethodsWithDefaults`)
+                    let (value, checked_count, unsubstituted) =
+                        match (function.name.as_str(), function.params.len()) {
+                            ("get" | "remove", 1) => {
+                                (SpecialValue::Constant(op::ACONST_NULL), 1, true)
+                            }
+                            ("getOrDefault", 2) => (SpecialValue::SecondArgument, 1, true),
+                            ("remove", 2) => (SpecialValue::Constant(op::ICONST_0), 2, false),
+                            _ => (SpecialValue::Constant(op::ICONST_0), 1, false),
+                        };
+                    let unsubstituted = unsubstituted.then(|| {
+                        format!(
+                            "({}){OBJECT_DESCRIPTOR}",
+                            OBJECT_DESCRIPTOR.repeat(symbol.params.len())
+                        )
+                    });
+                    let default = SpecialDefault {
+                        value,
+                        checked: checked_count,
+                    };
+                    (
+                        member.java_name.clone(),
+                        descriptor,
+                        signature,
+                        names,
+                        Some(default),
+                        unsubstituted,
+                    )
+                }
+                (None, Some(property)) => {
+                    let ty = kt_front::session::substitute(&property.ty, &substitution);
+                    let descriptor = format!("(){}", code::descriptor(&ty)?);
+                    let signature = generic_property_signature(&ty, class_scope, facades)?
+                        .map(|signature| format!("(){signature}"));
+                    (
+                        code::getter_name(&property.name),
+                        descriptor,
+                        signature,
+                        Vec::new(),
+                        None,
+                        None,
+                    )
+                }
+                (None, None) => continue,
+            };
+        let special = match &default {
+            Some(default) => {
+                let mut parameters = descriptor_parameters(&descriptor);
+                for parameter in parameters.iter_mut().take(default.checked) {
+                    OBJECT_DESCRIPTOR.clone_into(parameter);
+                }
+                format!("({}){}", parameters.concat(), result_of(&descriptor))
+            }
+            None => descriptor.clone(),
+        };
+        if name == member.java_name && descriptor == special {
+            continue;
+        }
+        let java_name = member.java_name.as_str();
+        let java_descriptor = member.java_descriptor.as_str();
+        let (target_name, target) = if name == java_name && descriptor == java_descriptor {
+            (java_name.to_owned(), java_descriptor.to_owned())
+        } else {
+            let mut code = Code::default();
+            let start = code.new_label();
+            code.mark(start);
+            code.this_local(class, start);
+            code.line(line);
+            let mut slots = Vec::new();
+            for (index, parameter) in descriptor_parameters(&descriptor).iter().enumerate() {
+                slots.push((
+                    code.anonymous_parameter(&format!("p{index}"), parameter, start),
+                    parameter.clone(),
+                ));
+            }
+            code.insn(Insn::Var(op::ALOAD, 0));
+            for (slot, parameter) in &slots {
+                code.load(parameter, *slot);
+            }
+            code.insn(Insn::Method(
+                op::INVOKESPECIAL,
+                superclass.to_owned(),
+                java_name.to_owned(),
+                java_descriptor.to_owned(),
+                false,
+            ));
+            let result = result_of(&descriptor);
+            if result != result_of(java_descriptor)
+                && let Some(internal) = result.strip_prefix('L').and_then(|r| r.strip_suffix(';'))
+            {
+                code.insn(Insn::Type(op::CHECKCAST, internal.to_owned()));
+            }
+            code.return_value(result);
+            let end = code.new_label();
+            code.mark(end);
+            let mut bridge = method(
+                op::ACC_PUBLIC | op::ACC_BRIDGE,
+                &name,
+                descriptor.clone(),
+                code,
+                end,
+                Vec::new(),
+                Vec::new(),
+            );
+            bridge.signature.clone_from(&signature);
+            out.push(bridge);
+            (name.clone(), descriptor.clone())
+        };
+        let mut bridges = special_bridges(
+            class,
+            line,
+            (java_name, &target_name),
+            unsubstituted.as_deref().unwrap_or(&special),
+            &target,
+            &kotlin_names,
+            default,
+        )?;
+        if member.property.is_some() {
+            for bridge in &mut bridges {
+                bridge.signature.clone_from(&signature);
+            }
+        }
+        out.extend(bridges);
+    }
+    Ok(out)
+}
+
+/// The stubs of the mutable collection members that a class implementing a read-only collection
+/// gets (`lookup::collection_stubs`), each throwing `UnsupportedOperationException`, and their
+/// bridges for the erased signatures of the members they stub. A stub of `remove` takes `Any?`
+/// parameters; its bridge calls it, as the special bridge of `MutableMap.remove(K)` (the other
+/// bridges throw too). A member the class declares gets no stub.
+// Kotlin: compiler/ir/backend.jvm/lower/src/org/jetbrains/kotlin/backend/jvm/lower/CollectionStubMethodLowering.kt:lower
+// (`createStubMethod`, `remove` with `anyNType` parameters) and BridgeLowering.kt:addBridge (a
+// throwing stub's bridge throws: `isThrowingStub`).
+fn collection_stub_members(
+    class: &str,
+    line: u32,
+    checked: &CheckedClass<'_>,
+    class_scope: &TypeScope,
+    facades: &Module<'_>,
+) -> Result<(Vec<MethodNode>, Vec<MethodNode>), String> {
+    let mut stubs = Vec::new();
+    let mut bridges = Vec::new();
+    for stub in &checked.collection_stubs {
+        let mut symbol = substituted_function(&stub.symbol, &stub.substitution);
+        if symbol.name == "remove" {
+            let mut params = symbol.params.clone();
+            for param in &mut params {
+                param.ty = Type::simple(kt_front::types::kotlin("Any")).with_nullable(true);
+            }
+            symbol = std::rc::Rc::new(FunctionSymbol {
+                name: symbol.name.clone(),
+                owner: symbol.owner.clone(),
+                type_params: symbol.type_params.clone(),
+                receiver: symbol.receiver.clone(),
+                params,
+                return_type: symbol.return_type.clone(),
+                visibility: symbol.visibility,
+                modality: symbol.modality,
+                flags: symbol.flags.clone(),
+                jvm_name: symbol.jvm_name.clone(),
+                jvm_descriptor: None,
+                origin: symbol.origin,
+                declaration: symbol.declaration,
+                contract: std::rc::Rc::clone(&symbol.contract),
+            });
+        }
+        let name = code::method_name(&symbol);
+        let descriptor = code::function_descriptor(&symbol)?;
+        let declared = checked.functions.iter().any(|f| {
+            code::method_name(&f.symbol) == name
+                && code::function_descriptor(&f.symbol).ok().as_deref() == Some(descriptor.as_str())
+        });
+        if declared {
+            continue;
+        }
+        let erased = match &stub.symbol.jvm_descriptor {
+            Some(descriptor) => descriptor.clone(),
+            None => code::function_descriptor(&stub.symbol)?,
+        };
+        let param_names: Vec<String> = symbol.params.iter().map(|p| p.name.clone()).collect();
+        let mut stub_method = throwing_stub(class, &name, &descriptor, &param_names, 0);
+        stub_method.signature =
+            member_generic_signature(&symbol, &descriptor, class_scope, facades)?;
+        stubs.push(stub_method);
+        if erased != descriptor {
+            bridges.push(if symbol.name == "remove" {
+                override_bridge(
+                    class,
+                    line,
+                    &name,
+                    &erased,
+                    &descriptor,
+                    &param_names,
+                    false,
+                )?
+            } else {
+                throwing_stub(
+                    class,
+                    &name,
+                    &erased,
+                    &param_names,
+                    op::ACC_BRIDGE | op::ACC_SYNTHETIC,
+                )
+            });
+        }
+    }
+    Ok((stubs, bridges))
+}
+
+/// A public method that throws `UnsupportedOperationException("Operation is not supported for
+/// read-only collection")`, without line numbers.
+// Kotlin: compiler/ir/backend.jvm/lower/src/org/jetbrains/kotlin/backend/jvm/lower/CollectionStubMethodLowering.kt:createThrowingStubBody
+fn throwing_stub(
+    class: &str,
+    name: &str,
+    descriptor: &str,
+    param_names: &[String],
+    flags: i32,
+) -> MethodNode {
+    let mut code = Code::default();
+    let start = code.new_label();
+    code.mark(start);
+    code.this_local(class, start);
+    for (index, parameter) in descriptor_parameters(descriptor).iter().enumerate() {
+        let fallback = format!("p{index}");
+        let local_name = param_names.get(index).unwrap_or(&fallback);
+        code.anonymous_parameter(local_name, parameter, start);
+    }
+    let exception = "java/lang/UnsupportedOperationException";
+    code.insn(Insn::Type(op::NEW, exception.to_owned()));
+    code.op(op::DUP);
+    code.insn(Insn::Ldc(Constant::String(
+        "Operation is not supported for read-only collection".to_owned(),
+    )));
+    code.insn(Insn::Method(
+        op::INVOKESPECIAL,
+        exception.to_owned(),
+        "<init>".to_owned(),
+        "(Ljava/lang/String;)V".to_owned(),
+        false,
+    ));
+    code.op(op::ATHROW);
+    let end = code.new_label();
+    code.mark(end);
+    method(
+        op::ACC_PUBLIC | flags,
+        name,
+        descriptor.to_owned(),
+        code,
+        end,
+        Vec::new(),
+        Vec::new(),
+    )
 }
 
 /// The descriptors of the parameters of a method descriptor, in order.
@@ -6907,6 +7508,7 @@ fn delegated_function_invoke(
                 alias: code::type_alias_ref(class_scope, class_scope, ty)?,
                 extension: ty.is_extension_function(),
                 vararg_element: None,
+                flexible: None,
             })
         })
         .collect::<Result<_, _>>()?;
@@ -7260,28 +7862,628 @@ pub fn enum_entry_of_symbol(
     (identifier && !entry.contains('$')).then(|| (owner, entry.to_owned()))
 }
 
+/// The members of an interface delegation that a class does not declare: their methods (in the
+/// order kotlinc's fake-override builder lists them, `lookup::delegable_members`), the bridges of
+/// the delegated functions that override a function of another erasure, and their metadata.
+struct DelegationMembers {
+    methods: Vec<MethodNode>,
+    bridges: Vec<MethodNode>,
+    functions: Vec<FunctionSignature>,
+    properties: Vec<PropertySignature>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn delegation_members(
+    class: &str,
+    field_name: &str,
+    field_desc: &str,
+    interface: &str,
+    delegate: &kt_front::check::CheckedDelegate<'_>,
+    checked: &CheckedClass<'_>,
+    line: u32,
+    class_scope: &TypeScope,
+    facades: &Module<'_>,
+) -> Result<DelegationMembers, String> {
+    use kt_front::check::lookup::DelegatedMember;
+    let mut out = DelegationMembers {
+        methods: Vec::new(),
+        bridges: Vec::new(),
+        functions: Vec::new(),
+        properties: Vec::new(),
+    };
+    for member in &delegate.members {
+        match member {
+            DelegatedMember::Function {
+                symbol: original,
+                overridden,
+                substitution,
+            } => {
+                // The member takes the delegated type's arguments (`put(String)` of
+                // `Box<String>`); the call is to the interface's erasure (`put(Object)`).
+                let symbol = &substituted_function(original, substitution);
+                let member_name = code::method_name(symbol);
+                let descriptor = code::function_descriptor(symbol)?;
+                let called = code::function_descriptor(original)?;
+                let declared = checked.functions.iter().any(|f| {
+                    code::method_name(&f.symbol) == member_name
+                        && code::function_descriptor(&f.symbol).ok().as_deref()
+                            == Some(descriptor.as_str())
+                });
+                if declared {
+                    continue;
+                }
+                out.methods.push(delegated_member(
+                    &member_name,
+                    &descriptor,
+                    &called,
+                    class,
+                    field_name,
+                    field_desc,
+                    interface,
+                    symbol,
+                    class_scope,
+                    facades,
+                )?);
+                out.functions
+                    .push(delegated_member_signature(symbol, class_scope, facades)?);
+                // A delegated function that overrides one of another erasure gets its bridge, as a
+                // declared override does (`Message header(String, String)` of `Req header(..)`).
+                // Kotlin: compiler/ir/backend.jvm/lower/src/org/jetbrains/kotlin/backend/jvm/lower/BridgeLowering.kt:lower
+                let param_names: Vec<String> =
+                    symbol.params.iter().map(|p| p.name.clone()).collect();
+                if let Some(default) = special_generic_default(original) {
+                    out.bridges.extend(special_bridges(
+                        class,
+                        line,
+                        (&member_name, &member_name),
+                        &called,
+                        &descriptor,
+                        &param_names,
+                        Some(SpecialDefault {
+                            value: SpecialValue::Constant(default),
+                            checked: 1,
+                        }),
+                    )?);
+                    continue;
+                }
+                let mut erasures = vec![(called.clone(), &original.flags.throws)];
+                for overridden in overridden {
+                    erasures.push((
+                        code::function_descriptor(overridden)?,
+                        &overridden.flags.throws,
+                    ));
+                }
+                for (erased, throws) in erasures {
+                    if erased == descriptor
+                        || out
+                            .bridges
+                            .iter()
+                            .any(|known| known.name == member_name && known.descriptor == erased)
+                    {
+                        continue;
+                    }
+                    let mut bridge = override_bridge(
+                        class,
+                        line,
+                        &member_name,
+                        &erased,
+                        &descriptor,
+                        &param_names,
+                        false,
+                    )?;
+                    bridge.exceptions = throws
+                        .iter()
+                        .map(|id| code::jvm_name(&id.internal_name()))
+                        .collect();
+                    out.bridges.push(bridge);
+                }
+            }
+            DelegatedMember::Property {
+                symbol: property,
+                substitution,
+            } => {
+                let declared = checked
+                    .symbol
+                    .properties
+                    .iter()
+                    .any(|own| own.name == property.name && own.receiver.is_none());
+                if declared || property.receiver.is_some() {
+                    continue;
+                }
+                let ty = &kt_front::session::substitute(&property.ty, substitution);
+                let descriptor = code::descriptor(ty)?;
+                let called = code::descriptor(&property.ty)?;
+                let getter = code::getter_name(&property.name);
+                let setter = code::setter_name(&property.name);
+                let mut accessor = delegated_accessor(
+                    class,
+                    field_name,
+                    field_desc,
+                    interface,
+                    &getter,
+                    &descriptor,
+                    &called,
+                    None,
+                    ty,
+                    class_scope,
+                    facades,
+                )?;
+                // A built-in property that is a Java method (`Map.size` is `size()`, `keys` is
+                // `keySet()`) is read with that method, and the class gets it as a final bridge
+                // to the getter.
+                // Kotlin: core/compiler.common.jvm/src/org/jetbrains/kotlin/load/java/BuiltinSpecialProperties.kt
+                if let Some(special) = special_property_method(property) {
+                    if let Some(code) = accessor.code.as_mut() {
+                        for insn in &mut code.insns {
+                            if let Insn::Method(op::INVOKEINTERFACE, _, called_name, _, _) = insn
+                                && *called_name == getter
+                            {
+                                *called_name = special.to_owned();
+                            }
+                        }
+                    }
+                    let mut bridges = special_bridges(
+                        class,
+                        line,
+                        (special, &getter),
+                        &format!("(){descriptor}"),
+                        &format!("(){descriptor}"),
+                        &[],
+                        None,
+                    )?;
+                    for bridge in &mut bridges {
+                        bridge.signature.clone_from(&accessor.signature);
+                    }
+                    out.bridges.extend(bridges);
+                }
+                out.methods.push(accessor);
+                if property.is_var {
+                    out.methods.push(delegated_accessor(
+                        class,
+                        field_name,
+                        field_desc,
+                        interface,
+                        &setter,
+                        &descriptor,
+                        &called,
+                        Some("<set-?>"),
+                        ty,
+                        class_scope,
+                        facades,
+                    )?);
+                }
+                // An accessor of another erasure than the interface's gets its bridge.
+                if called != descriptor {
+                    out.bridges.push(override_bridge(
+                        class,
+                        line,
+                        &getter,
+                        &format!("(){called}"),
+                        &format!("(){descriptor}"),
+                        &[],
+                        false,
+                    )?);
+                    if property.is_var {
+                        out.bridges.push(override_bridge(
+                            class,
+                            line,
+                            &setter,
+                            &format!("({called})V"),
+                            &format!("({descriptor})V"),
+                            &["<set-?>".to_owned()],
+                            false,
+                        )?);
+                    }
+                }
+                out.properties.push(PropertySignature {
+                    declared: u32::MAX,
+                    has_field: false,
+                    field_name: None,
+                    getter_flags: 0,
+                    arguments: code::type_argument_refs(class_scope, class_scope, ty)?,
+                    type_parameter: code::type_parameter_reference(class_scope, class_scope, ty),
+                    field_descriptor: None,
+                    // Public, open, a delegation member, with a getter (and a `var`'s setter).
+                    flags: 518
+                        | OPEN_BITS
+                        | DELEGATION_MEMBER
+                        | if property.is_var {
+                            IS_VAR_BIT | HAS_SETTER_BIT
+                        } else {
+                            0
+                        }
+                        | if stdlib_member(property.origin, &property.owner) {
+                            MUST_USE_PROPERTY
+                        } else {
+                            0
+                        },
+                    name: property.name.clone(),
+                    class_name: code::metadata_class(ty)?,
+                    nullable: code::is_marked_nullable(ty),
+                    alias: code::type_alias_ref(class_scope, class_scope, ty)?,
+                    extension: property.ty.is_extension_function(),
+                    flexible: code::flexible_type_ref(class_scope, class_scope, ty)?,
+                    backing_field_annotations: Vec::new(),
+                    jvm_flags: 0,
+                    getter_name: getter,
+                    getter_descriptor: format!("(){descriptor}"),
+                    setter_name: if property.is_var {
+                        setter
+                    } else {
+                        String::new()
+                    },
+                    setter_descriptor: if property.is_var {
+                        format!("({descriptor})V")
+                    } else {
+                        String::new()
+                    },
+                });
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Puts the metadata of a function that the class does not declare among the other ones (the
+/// members of `Any` of a data class, the delegated members), which kotlinc sorts after the declared
+/// ones: by name, then by result type, then by parameters. A data class's `componentN` and `copy`
+/// count as declared.
+// Kotlin: compiler/fir/fir-serialization/src/org/jetbrains/kotlin/fir/serialization/FirElementSerializer.kt:collectDeclarations
+// (`declared + nonDeclared.sortedWith(FirCallableDeclarationComparator)`), and
+// compiler/fir/tree/src/org/jetbrains/kotlin/fir/declarations/comparators/FirCallableDeclarationComparator.kt:compare
+fn insert_non_declared_function(signatures: &mut Vec<FunctionSignature>, sig: FunctionSignature) {
+    fn data_declared(s: &FunctionSignature) -> bool {
+        s.flags & SYNTHESIZED_MEMBER == SYNTHESIZED_MEMBER
+            && (s.name == "copy"
+                || s.name
+                    .strip_prefix("component")
+                    .is_some_and(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit())))
+    }
+    // `ConeKotlinTypeComparator`: a flexible type (by its bounds) before a class-like one; a
+    // class-like one by its short name, then a nullable type first, then its arguments (their
+    // count, then each by its projection kind, `*` < `in` < `out` < invariant, and its type).
+    use kt_metadata::TypeParamRef;
+    #[derive(PartialEq, Eq, PartialOrd, Ord)]
+    enum TypeKey {
+        Flexible(Box<TypeKey>, Box<TypeKey>),
+        Tag(String, bool, usize, Vec<(u8, Option<TypeKey>)>),
+    }
+    fn short(class_name: &str) -> String {
+        class_name
+            .rsplit(['/', '.'])
+            .next()
+            .unwrap_or(class_name)
+            .to_owned()
+    }
+    fn param_name(reference: &TypeParamRef) -> String {
+        match reference {
+            TypeParamRef::Name(name) => name.clone(),
+            TypeParamRef::Class(index) => index.to_string(),
+        }
+    }
+    fn tag(
+        class_name: &str,
+        nullable: bool,
+        parameter: Option<&TypeParamRef>,
+        arguments: &[TypeArgRef],
+    ) -> TypeKey {
+        let name = parameter.map_or_else(|| short(class_name), param_name);
+        TypeKey::Tag(
+            name,
+            !nullable,
+            arguments.len(),
+            arguments.iter().map(argument_key).collect(),
+        )
+    }
+    fn argument_key(argument: &TypeArgRef) -> (u8, Option<TypeKey>) {
+        match argument {
+            TypeArgRef::Star => (0, None),
+            TypeArgRef::Projected {
+                projection,
+                argument,
+            } => (
+                if *projection == 0 { 1 } else { 2 },
+                Some(arg_type_key(argument)),
+            ),
+            other => (3, Some(arg_type_key(other))),
+        }
+    }
+    fn arg_type_key(argument: &TypeArgRef) -> TypeKey {
+        match argument {
+            TypeArgRef::Class { name, nullable, .. } => tag(name, *nullable, None, &[]),
+            TypeArgRef::Generic {
+                class,
+                nullable,
+                arguments,
+                ..
+            } => tag(class, *nullable, None, arguments),
+            TypeArgRef::Param {
+                reference,
+                nullable,
+                ..
+            } => tag("", *nullable, Some(reference), &[]),
+            TypeArgRef::Projected { argument, .. } => arg_type_key(argument),
+            TypeArgRef::Star => TypeKey::Tag(String::new(), false, 0, Vec::new()),
+            TypeArgRef::Flexible { lower, upper } => {
+                TypeKey::Flexible(Box::new(arg_type_key(lower)), Box::new(arg_type_key(upper)))
+            }
+        }
+    }
+    fn parameter_key(p: &ValueParameter) -> TypeKey {
+        match &p.flexible {
+            Some(flexible) => arg_type_key(flexible),
+            None => tag(
+                &p.class_name,
+                p.nullable,
+                p.type_parameter.as_ref(),
+                &p.arguments,
+            ),
+        }
+    }
+    let key = |s: &FunctionSignature| {
+        (
+            s.name.clone(),
+            match &s.return_flexible {
+                Some(flexible) => arg_type_key(flexible),
+                None => tag(
+                    &s.return_type,
+                    s.return_nullable,
+                    s.return_type_parameter.as_ref(),
+                    &s.return_arguments,
+                ),
+            },
+            s.parameters.len(),
+            s.parameters
+                .iter()
+                .map(|p| (p.name.clone(), parameter_key(p)))
+                .collect::<Vec<_>>(),
+            s.type_parameters.len(),
+        )
+    };
+    let wanted = key(&sig);
+    let pos = signatures
+        .iter()
+        .position(|s| s.declared == u32::MAX && !data_declared(s) && key(s) > wanted)
+        .unwrap_or(signatures.len());
+    signatures.insert(pos, sig);
+}
+
+/// A member function of an interface with the delegated type's arguments substituted into its
+/// parameters and result.
+fn substituted_function<'a>(
+    function: &std::rc::Rc<FunctionSymbol<'a>>,
+    substitution: &kt_front::check::lookup::Substitution,
+) -> std::rc::Rc<FunctionSymbol<'a>> {
+    use kt_front::session::substitute;
+    let changes = |ty: &Type| substitute(ty, substitution) != *ty;
+    if substitution.is_empty()
+        || !(changes(&function.return_type) || function.params.iter().any(|p| changes(&p.ty)))
+    {
+        return std::rc::Rc::clone(function);
+    }
+    let mut params = function.params.clone();
+    for param in &mut params {
+        param.ty = substitute(&param.ty, substitution);
+    }
+    std::rc::Rc::new(FunctionSymbol {
+        name: function.name.clone(),
+        owner: function.owner.clone(),
+        type_params: function.type_params.clone(),
+        receiver: function.receiver.clone(),
+        params,
+        return_type: substitute(&function.return_type, substitution),
+        visibility: function.visibility,
+        modality: function.modality,
+        flags: function.flags.clone(),
+        jvm_name: function.jvm_name.clone(),
+        jvm_descriptor: None,
+        origin: function.origin,
+        declaration: function.declaration,
+        contract: std::rc::Rc::clone(&function.contract),
+    })
+}
+
 /// A forwarder of a member of an interface delegation: the member is called on the delegate field
-/// with the member's parameters, and its result is returned (`count()` of `Greeter by inner`).
+/// with the member's parameters, and its result is returned (`count()` of `Greeter by inner`). Its
+/// parameters are checked for `null` and annotated, and its types are in its `Signature`, as a
+/// declared member's.
+// Kotlin: compiler/fir/entrypoint/src/org/jetbrains/kotlin/fir/backend/Fir2IrFakeOverrideStrategy.kt:generateDelegatedFunctionBody
 #[allow(clippy::too_many_arguments)]
 fn delegated_member(
     name: &str,
     descriptor: &str,
+    called: &str,
     class: &str,
     field_name: &str,
     field_desc: &str,
     interface: &str,
     member: &kt_front::symbols::FunctionSymbol<'_>,
-    line: u32,
+    class_scope: &TypeScope,
+    facades: &Module<'_>,
+) -> Result<MethodNode, String> {
+    let parameters: Vec<(String, Type)> = member
+        .params
+        .iter()
+        .map(|p| (p.name.clone(), p.ty.clone()))
+        .collect();
+    let mut method = delegated_forwarder(
+        class,
+        field_name,
+        field_desc,
+        interface,
+        name,
+        descriptor,
+        called,
+        &parameters,
+        &member.return_type,
+    )?;
+    method.signature = member_generic_signature(member, descriptor, class_scope, facades)?;
+    Ok(method)
+}
+
+/// The generic `Signature` of a member that the class writes for a supertype's function (a
+/// delegated member, a collection stub), when its types need one.
+fn member_generic_signature(
+    member: &kt_front::symbols::FunctionSymbol<'_>,
+    descriptor: &str,
+    class_scope: &TypeScope,
+    facades: &Module<'_>,
+) -> Result<Option<String>, String> {
+    let ret = result_of(descriptor);
+    // The member's own type parameters (`<T> submit(Callable<T>)`) come first, with their bounds.
+    let class_scope = &member_type_scope(member, class_scope, facades);
+    let needs_signature = !member.type_params.is_empty()
+        || member
+            .params
+            .iter()
+            .any(|p| generic_needed(&p.ty, class_scope))
+        || (ret != "V" && generic_needed(&member.return_type, class_scope));
+    if !needs_signature {
+        return Ok(None);
+    }
+    let mut signature = String::new();
+    if !member.type_params.is_empty() {
+        signature.push('<');
+        for (id, name) in &class_scope[class_scope.len() - member.type_params.len()..] {
+            signature.push_str(&crate::facade::type_parameter_signature(
+                name,
+                &facades.type_param_bounds(*id),
+                class_scope,
+                facades,
+            )?);
+        }
+        signature.push('>');
+    }
+    signature.push('(');
+    for parameter in &member.params {
+        signature.push_str(&code::parameter_generic_descriptor(
+            &parameter.ty,
+            class_scope,
+            facades,
+        )?);
+    }
+    signature.push(')');
+    if ret == "V" {
+        signature.push('V');
+    } else {
+        signature.push_str(&code::return_generic_descriptor(
+            &member.return_type,
+            class_scope,
+            facades,
+        )?);
+    }
+    Ok(Some(signature))
+}
+
+/// The type scope of a member that the class writes for a supertype's function: the class's, then
+/// the member's own type parameters.
+fn member_type_scope(
+    member: &kt_front::symbols::FunctionSymbol<'_>,
+    class_scope: &TypeScope,
+    facades: &Module<'_>,
+) -> TypeScope {
+    let mut scope = class_scope.clone();
+    scope.extend(member.type_params.iter().map(|id| {
+        (
+            *id,
+            facades
+                .type_param_name(*id)
+                .unwrap_or_else(|| "T".to_owned()),
+        )
+    }));
+    scope
+}
+
+/// The getter (or, with the setter's parameter name, the setter) of a property of an interface
+/// delegation, which forwards to the delegate's.
+#[allow(clippy::too_many_arguments)]
+fn delegated_accessor(
+    class: &str,
+    field_name: &str,
+    field_desc: &str,
+    interface: &str,
+    name: &str,
+    descriptor: &str,
+    called: &str,
+    setter: Option<&str>,
+    ty: &Type,
+    class_scope: &TypeScope,
+    facades: &Module<'_>,
+) -> Result<MethodNode, String> {
+    let unit = Type::simple(kt_front::types::kotlin("Unit"));
+    let (method_descriptor, called_descriptor, parameters, ret) = match setter {
+        Some(parameter) => (
+            format!("({descriptor})V"),
+            format!("({called})V"),
+            vec![(parameter.to_owned(), ty.clone())],
+            &unit,
+        ),
+        None => (
+            format!("(){descriptor}"),
+            format!("(){called}"),
+            Vec::new(),
+            ty,
+        ),
+    };
+    let mut method = delegated_forwarder(
+        class,
+        field_name,
+        field_desc,
+        interface,
+        name,
+        &method_descriptor,
+        &called_descriptor,
+        &parameters,
+        ret,
+    )?;
+    if let Some(signature) = generic_property_signature(ty, class_scope, facades)? {
+        method.signature = Some(match setter {
+            Some(_) => format!("({signature})V"),
+            None => format!("(){signature}"),
+        });
+    }
+    Ok(method)
+}
+
+/// The code of a delegated member: its reference parameters checked for `null`, then the call of
+/// the member on the delegate field with the parameters, and the result returned; the result and
+/// the parameters are annotated with their nullability. It has no line numbers.
+#[allow(clippy::too_many_arguments)]
+fn delegated_forwarder(
+    class: &str,
+    field_name: &str,
+    field_desc: &str,
+    interface: &str,
+    name: &str,
+    descriptor: &str,
+    called: &str,
+    parameters: &[(String, Type)],
+    ret: &Type,
 ) -> Result<MethodNode, String> {
     let mut code = Code::default();
     let start = code.new_label();
     code.mark(start);
     code.this_local(class, start);
+    let parameter_descriptors = descriptor_parameters(descriptor);
     let mut slots = Vec::new();
-    for parameter in &member.params {
-        let pdesc = code::parameter_descriptor(parameter)?;
-        let slot = code.anonymous_parameter(&parameter.name, &pdesc, start);
-        slots.push((slot, pdesc));
+    let mut parameter_annotations = Vec::new();
+    for ((parameter, ty), pdesc) in parameters.iter().zip(&parameter_descriptors) {
+        let slot = code.anonymous_parameter(parameter, pdesc, start);
+        slots.push((slot, pdesc.clone()));
+        let reference = pdesc.starts_with('L') || pdesc.starts_with('[');
+        let nullness = if reference { nullability(ty) } else { None };
+        if nullness == Some(NOT_NULL) {
+            code.insn(Insn::Var(op::ALOAD, i32::from(slot)));
+            code.insn(Insn::Ldc(Constant::String(parameter.clone())));
+            code.insn(Insn::Method(
+                op::INVOKESTATIC,
+                "kotlin/jvm/internal/Intrinsics".to_owned(),
+                "checkNotNullParameter".to_owned(),
+                "(Ljava/lang/Object;Ljava/lang/String;)V".to_owned(),
+                false,
+            ));
+        }
+        parameter_annotations.push(nullness.map(annotation).into_iter().collect::<Vec<_>>());
     }
     code.insn(Insn::Var(op::ALOAD, 0));
     code.insn(Insn::Field(
@@ -7297,25 +8499,38 @@ fn delegated_member(
         op::INVOKEINTERFACE,
         interface.to_owned(),
         name.to_owned(),
-        descriptor.to_owned(),
+        called.to_owned(),
         true,
     ));
-    let ret = descriptor
-        .rfind(')')
-        .map_or("V", |close| &descriptor[close + 1..])
-        .to_owned();
-    code.return_value(&ret);
+    let result = result_of(descriptor).to_owned();
+    // The interface's erased result is cast to the member's (`T` as `String`).
+    if result != result_of(called) {
+        if let Some(internal) = result.strip_prefix('L').and_then(|r| r.strip_suffix(';')) {
+            code.insn(Insn::Type(op::CHECKCAST, internal.to_owned()));
+        } else if result.starts_with('[') {
+            code.insn(Insn::Type(op::CHECKCAST, result.clone()));
+        }
+    }
+    code.return_value(&result);
     let end = code.new_label();
     code.mark(end);
-    let _ = line;
+    let result_annotations = if result.starts_with('L') || result.starts_with('[') {
+        nullability(ret).map(annotation).into_iter().collect()
+    } else {
+        Vec::new()
+    };
     Ok(method(
         op::ACC_PUBLIC,
         name,
         descriptor.to_owned(),
         code,
         end,
-        Vec::new(),
-        Vec::new(),
+        result_annotations,
+        if parameter_annotations.iter().any(|a| !a.is_empty()) {
+            parameter_annotations
+        } else {
+            Vec::new()
+        },
     ))
 }
 
@@ -7326,7 +8541,9 @@ fn delegated_member_signature(
     class_scope: &TypeScope,
     facades: &Module<'_>,
 ) -> Result<FunctionSignature, String> {
-    let _ = facades;
+    // The member's own type parameters are in scope (`T` of `<T> submit(Callable<T>)`).
+    let scope = &member_type_scope(member, class_scope, facades);
+    let own = &scope[class_scope.len()..];
     let parameters: Vec<ValueParameter> = member
         .params
         .iter()
@@ -7338,12 +8555,13 @@ fn delegated_member_signature(
                 name: parameter.name.clone(),
                 class_name: code::metadata_class(ty)?,
                 nullable: code::is_marked_nullable(ty),
-                type_parameter: code::type_parameter_reference(class_scope, class_scope, ty),
-                arguments: code::type_argument_refs(class_scope, class_scope, ty)?,
+                type_parameter: code::type_parameter_reference(class_scope, scope, ty),
+                arguments: code::type_argument_refs(class_scope, scope, ty)?,
                 declares_default: false,
-                alias: code::type_alias_ref(class_scope, class_scope, ty)?,
+                alias: code::type_alias_ref(class_scope, scope, ty)?,
                 extension: ty.is_extension_function(),
                 vararg_element: None,
+                flexible: code::flexible_type_ref(class_scope, scope, ty)?,
             })
         })
         .collect::<Result<_, _>>()?;
@@ -7351,23 +8569,74 @@ fn delegated_member_signature(
     Ok(FunctionSignature {
         name: member.name.clone(),
         declared: u32::MAX,
-        type_parameters: Vec::new(),
+        type_parameters: own
+            .iter()
+            .map(|(id, name)| {
+                Ok(kt_metadata::TypeParameterSignature {
+                    name: name.clone(),
+                    reified: false,
+                    upper_bounds: crate::facade::metadata_bounds(
+                        &facades.type_param_bounds(*id),
+                        class_scope,
+                        scope,
+                        false,
+                    )?,
+                })
+            })
+            .collect::<Result<_, String>>()?,
         type_parameter_offset: class_scope.len() as u32,
         receiver: None,
         parameters,
         return_type: code::metadata_class(ret)?,
         return_nullable: code::is_marked_nullable(ret),
-        return_type_parameter: code::type_parameter_reference(class_scope, class_scope, ret),
-        return_arguments: code::type_argument_refs(class_scope, class_scope, ret)?,
-        return_alias: code::type_alias_ref(class_scope, class_scope, ret)?,
+        return_type_parameter: code::type_parameter_reference(class_scope, scope, ret),
+        return_arguments: code::type_argument_refs(class_scope, scope, ret)?,
+        return_alias: code::type_alias_ref(class_scope, scope, ret)?,
         return_extension: ret.is_extension_function(),
-        return_flexible: None,
-        jvm_descriptor: None,
+        return_flexible: code::flexible_type_ref(class_scope, scope, ret)?,
+        // A parameter or result that is one of the member's type parameters erases to its bound,
+        // so the metadata states the JVM descriptor, as for a declared generic function.
+        jvm_descriptor: member
+            .params
+            .iter()
+            .map(|p| &p.ty)
+            .chain(std::iter::once(ret))
+            .any(|ty| {
+                let ty = match ty {
+                    Type::Flexible(lower, _) => lower.as_ref(),
+                    other => other,
+                };
+                code::scoped_type_parameter(ty, own).is_some()
+            })
+            .then(|| code::function_descriptor(member))
+            .transpose()?,
         jvm_name: None,
         version_requirement: false,
-        flags: DEFAULT_FLAGS | OPEN_MODALITY | DELEGATION_MEMBER,
+        flags: DEFAULT_FLAGS
+            | OPEN_MODALITY
+            | DELEGATION_MEMBER
+            // A member of the standard library keeps its must-use result and its `operator`
+            // (kotlinc 2.4.21, measured on `Map.get` of `WwwAuthenticate`).
+            | if stdlib_member(member.origin, &member.owner) {
+                RETURN_VALUE_STATUS
+                    | if member.flags.operator {
+                        OPERATOR_FUNCTION
+                    } else {
+                        0
+                    }
+            } else {
+                0
+            },
         annotations: Vec::new(),
     })
+}
+
+/// Whether a member is declared in a class of the standard library (`kotlin.*`), whose metadata
+/// marks its result as must-use.
+fn stdlib_member(origin: Origin, owner: &Owner) -> bool {
+    !matches!(origin, Origin::Source { .. } | Origin::Java)
+        && matches!(owner, Owner::Class(class)
+            if class.package == "kotlin" || class.package.starts_with("kotlin."))
 }
 
 /// Whether a type is an anonymous object's class (`Spec$hidden$1`), which the field's descriptor names.

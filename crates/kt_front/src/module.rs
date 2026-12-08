@@ -21,6 +21,50 @@ impl SourceFile {
     pub fn package(&self) -> String {
         self.file.package.join(".")
     }
+
+    /// The name given by `@file:JvmName("X")`, if any.
+    pub fn jvm_name(&self) -> Option<String> {
+        let annotation = self
+            .file
+            .annotations
+            .iter()
+            .find(|annotation| annotation.simple_name() == Some("JvmName"))?;
+        match &annotation.arguments.first()?.value {
+            kt_parse::ast::Expr::String { parts, .. } => {
+                let mut text = String::new();
+                for part in parts {
+                    match part {
+                        kt_parse::ast::StringPart::Text(chunk) => text.push_str(chunk),
+                        _ => return None,
+                    }
+                }
+                Some(text)
+            }
+            _ => None,
+        }
+    }
+
+    /// The simple name of the file facade: the `@file:JvmName` name, or `MainKt` for `main.kt`.
+    // Kotlin: compiler/frontend.common.jvm/src/org/jetbrains/kotlin/fileClasses/JvmFileClassUtil.kt:getFileClassInfoNoResolve
+    // (the `@JvmName` argument, when it is a valid identifier, over the file's part name).
+    // `@file:JvmMultifileClass` is refused by the backend (row 15r43b).
+    pub fn facade_simple_name(&self) -> String {
+        if let Some(name) = self.jvm_name() {
+            return name;
+        }
+        let source = std::path::Path::new(&self.path)
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or_default();
+        let stem = source.strip_suffix(".kt").unwrap_or(source);
+        let mut chars = stem.chars();
+        let mut name = match chars.next() {
+            Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
+            None => String::new(),
+        };
+        name.push_str("Kt");
+        name
+    }
 }
 
 /// A class declared in the sources: where it is, and the declaration.

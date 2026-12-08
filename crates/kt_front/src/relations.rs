@@ -39,20 +39,33 @@ impl Session<'_> {
     }
 
     /// The supertype of `ty` whose class is `target`, with arguments substituted; `None` if `ty`
-    /// is not a subtype of that class. Nullability is the one of `ty`.
+    /// is not a subtype of that class. Nullability is the one of `ty`. Of several paths to the
+    /// class, the first one whose arguments are not flexible wins (a purely implemented Java
+    /// collection's Kotlin interface over its Java supertypes), else the first one.
+    /// Kotlin: core/compiler.common/src/org/jetbrains/kotlin/types/AbstractTypeChecker.kt:selectOnlyPureKotlinSupertypes
     pub fn supertype_of_class(&self, ty: &Type, target: &ClassId) -> Result<Option<Type>, String> {
         let nullable = ty.is_marked_nullable();
         let mut queue = vec![ty.clone().with_nullable(false)];
         let mut seen = 0;
+        let mut first: Option<Type> = None;
         while let Some(current) = queue.pop() {
             seen += 1;
             if seen > 512 {
                 break;
             }
-            if let Type::Class { id, .. } = &current
+            if let Type::Class { id, args, .. } = &current
                 && id == target
             {
-                return Ok(Some(current.with_nullable(nullable)));
+                let pure = args
+                    .iter()
+                    .all(|arg| !matches!(arg, TypeArg::Type(_, Type::Flexible(..))));
+                if pure || seen == 1 {
+                    return Ok(Some(current.with_nullable(nullable)));
+                }
+                if first.is_none() {
+                    first = Some(current.with_nullable(nullable));
+                }
+                continue;
             }
             if let Type::Flexible(lower, _) = &current {
                 queue.push(lower.as_ref().clone());
@@ -62,7 +75,7 @@ impl Session<'_> {
             supertypes.reverse();
             queue.extend(supertypes);
         }
-        Ok(None)
+        Ok(first)
     }
 
     /// Whether `sub` is a subtype of `sup`.

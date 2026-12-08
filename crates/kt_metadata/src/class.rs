@@ -459,7 +459,20 @@ pub fn encode_class(
                 .map(|(index, function)| (function.declared, 1, index)),
         )
         .collect();
-    members.sort_by_key(|(declared, kind, _)| (*declared, *kind));
+    // The members that the class does not declare (`declared == u32::MAX`: the members of `Any` of
+    // a data class, the delegated members) come after the declared ones, the functions first.
+    // Kotlin: compiler/fir/fir-serialization/src/org/jetbrains/kotlin/fir/serialization/FirElementSerializer.kt:collectDeclarations
+    // (`nonDeclared.sortedWith(FirCallableDeclarationComparator)`, a function before a property).
+    members.sort_by_key(|(declared, kind, _)| {
+        (
+            *declared,
+            if *declared == u32::MAX {
+                1 - *kind
+            } else {
+                *kind
+            },
+        )
+    });
     let mut property_messages = Vec::with_capacity(properties.len());
     let mut function_messages = Vec::with_capacity(functions.len());
     let entry_messages: Vec<Message> = if enum_entries.is_empty() {

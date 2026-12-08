@@ -206,7 +206,20 @@ impl ClassNode {
     }
 
     fn visit_fields(&self, writer: &mut ClassWriter) {
+        let mut constructor_named = false;
         for field in &self.fields {
+            // A regenerated copy's captured fields are made after its constructor is started, so the
+            // constructor's name and descriptor come before them in the pool.
+            // Kotlin: compiler/backend/src/org/jetbrains/kotlin/codegen/inline/AnonymousObjectTransformer.kt:generateConstructorAndFields
+            if self.copy_order
+                && !constructor_named
+                && field.access & crate::opcodes::ACC_SYNTHETIC != 0
+                && let Some(init) = self.methods.iter().find(|method| method.name == "<init>")
+            {
+                writer.symbols.add_constant_utf8(&init.name);
+                writer.symbols.add_constant_utf8(&init.descriptor);
+                constructor_named = true;
+            }
             let index = writer.add_field(
                 field.access,
                 &field.name,

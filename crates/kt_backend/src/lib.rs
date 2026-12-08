@@ -31,15 +31,44 @@ pub fn compile<'a>(
     module: Option<&str>,
     classpath: &'a kt_front::Classpath,
 ) -> Result<Vec<Output>, String> {
+    // Files are lowered in order, but kotlinc compiles an inline function of a later file on demand
+    // when a call needs its bytecode, and regenerates the classes of its lambdas at the call
+    // (`ZipkinTraces$special$$inlined$composite$1` from `LensSpecKt$composite$2`). A call that
+    // asked for such a class before its owner was lowered makes the module compile again, starting
+    // with the classes the first pass recorded.
+    // Kotlin: compiler/ir/backend.jvm/codegen/src/org/jetbrains/kotlin/backend/jvm/codegen/IrSourceCompilerForInline.kt:compileInlineFunction
+    let (outputs, rerun) = compile_pass(files, check, module, classpath, None)?;
+    match rerun {
+        Some(records) => {
+            compile_pass(files, check, module, classpath, Some(records)).map(|(outputs, _)| outputs)
+        }
+        None => Ok(outputs),
+    }
+}
+
+/// One lowering of the module, from the inline records of a first pass when there is one; the
+/// records to compile again with when a call needed a class of a file lowered after it.
+fn compile_pass<'a>(
+    files: &[kt_front::SourceFile],
+    check: &ModuleCheck<'a>,
+    module: Option<&str>,
+    classpath: &'a kt_front::Classpath,
+    seed: Option<module::InlineRecords>,
+) -> Result<(Vec<Output>, Option<module::InlineRecords>), String> {
+    // A multifile class (facade and `Name__PartKt` parts, fields 3 and 4 of a `.kotlin_module`
+    // part) and a `@JvmPackageName` are not written yet (row 15r43b).
+    for file in files {
+        for annotation in &file.file.annotations {
+            if let Some(name @ ("JvmMultifileClass" | "JvmPackageName" | "JvmSynthetic")) =
+                annotation.simple_name()
+            {
+                return Err(format!("{}: @file:{name} is not supported", file.path));
+            }
+        }
+    }
     let facades: Vec<String> = files
         .iter()
-        .map(|file| {
-            let source_file = std::path::Path::new(&file.path)
-                .file_name()
-                .and_then(|name| name.to_str())
-                .unwrap_or_default();
-            facade::facade_name(&file.package(), source_file)
-        })
+        .map(|file| facade::facade_name(&file.package(), &file.facade_simple_name()))
         .collect();
     let lines: Vec<u32> = files.iter().map(|file| file.lines).collect();
     let names: Vec<String> = files
@@ -54,6 +83,10 @@ pub fn compile<'a>(
         .collect();
     code::set_module_suffix(module.unwrap_or("main").replace('-', "_"));
     let shared = module::Module::new(facades, &names, &lines, check, classpath, module);
+    let seeded = seed.is_some();
+    if let Some(records) = seed {
+        shared.seed_inline(records);
+    }
     let nested: Vec<kt_asm::tree::InnerClassNode> = check
         .classes
         .iter()
@@ -260,6 +293,21 @@ pub fn compile<'a>(
             &type_aliases,
             &alias_deprecations,
         )?;
+        // `@file:JvmName` is kept on the facade (BINARY retention), before `kotlin.Metadata`.
+        // Derived from kotlinc output (`@file:JvmName("Solo")`: `RuntimeInvisibleAnnotations`
+        // with `kotlin.jvm.JvmName(name="Solo")`, its pool entries after the methods').
+        if let Some(name) = files[index].jvm_name() {
+            class.invisible_annotations.insert(
+                0,
+                kt_asm::tree::AnnotationNode {
+                    descriptor: "Lkotlin/jvm/JvmName;".to_owned(),
+                    values: vec![(
+                        "name".to_owned(),
+                        kt_asm::annotation::AnnotationValue::String(name),
+                    )],
+                },
+            );
+        }
         shared.add_enum_mappings(&facade);
         referenced_nested(
             &mut class,
@@ -342,7 +390,12 @@ pub fn compile<'a>(
         path: format!("META-INF/{}.kotlin_module", module.unwrap_or("main")),
         bytes: kt_metadata::serialize_module(&parts),
     });
-    Ok(outputs)
+    let rerun = if seeded {
+        None
+    } else {
+        shared.inline_records_for_rerun()
+    };
+    Ok((outputs, rerun))
 }
 
 /// Attaches a `SourceDebugExtension` attribute and its matching invisible annotation to a class.
@@ -461,12 +514,26 @@ fn referenced_nested(
     scan: Scan,
 ) {
     let mut owners = Vec::new();
+    // A nested class in a generic signature is listed too (a captured `(HttpRequest.Builder) ->
+    // HttpRequest.Builder` field: `Function1<HttpRequest$Builder, ..>`), as kotlinc's type mapper
+    // records it when it writes the signature.
+    // Kotlin: compiler/ir/backend.jvm/codegen/src/org/jetbrains/kotlin/backend/jvm/codegen/ClassCodegen.kt:generateInnerAndOuterClasses
+    if scan != Scan::Initializer {
+        for field in &class.fields {
+            if let Some(signature) = &field.signature {
+                owners.extend(signature_classes(signature));
+            }
+        }
+    }
     for method in class.methods.iter().filter(|method| match scan {
         Scan::Initializer => method.name == "<clinit>",
         _ => true,
     }) {
         // A nested class in a method's descriptor is listed too (`DefaultImpls.getStopMode` returns `StopMode`).
         owners.extend(descriptor_classes(&method.descriptor));
+        if let Some(signature) = &method.signature {
+            owners.extend(signature_classes(signature));
+        }
         let Some(code) = &method.code else {
             continue;
         };
@@ -491,7 +558,9 @@ fn referenced_nested(
     let inlined_only: Vec<String> = counts
         .iter()
         .filter(|(name, count)| {
-            name.contains('$') && shared.inlined_reference_count(&class.name, name) >= **count
+            name.contains('$')
+                && shared.inlined_reference_count(&class.name, name) >= **count
+                && !shared.source_referenced(&class.name, name)
         })
         .map(|(name, _)| (*name).to_owned())
         .collect();
@@ -633,6 +702,43 @@ fn descriptor_classes(descriptor: &str) -> Vec<String> {
         };
         names.push(rest[start + 1..start + end].to_owned());
         rest = &rest[start + end + 1..];
+    }
+    names
+}
+
+/// The internal names of the classes that a generic signature names
+/// (`Lkotlin/jvm/functions/Function1<Ljava/net/http/HttpRequest$Builder;..>;` names both).
+fn signature_classes(signature: &str) -> Vec<String> {
+    let mut names = Vec::new();
+    let bytes = signature.as_bytes();
+    let mut index = 0;
+    while index < bytes.len() {
+        // A class type starts with `L`; a type variable (`TT;`) is skipped whole.
+        match bytes[index] {
+            b'T' => {
+                while index < bytes.len() && bytes[index] != b';' {
+                    index += 1;
+                }
+            }
+            // The inner part of a generic outer class's type (`Outer<TT;>.Inner`) is skipped.
+            b'.' => {
+                while index + 1 < bytes.len() && !matches!(bytes[index + 1], b'<' | b';') {
+                    index += 1;
+                }
+            }
+            b'L' => {
+                let start = index + 1;
+                let mut end = start;
+                while end < bytes.len() && !matches!(bytes[end], b'<' | b';' | b'.') {
+                    end += 1;
+                }
+                names.push(signature[start..end].to_owned());
+                index = end;
+                continue;
+            }
+            _ => {}
+        }
+        index += 1;
     }
     names
 }
