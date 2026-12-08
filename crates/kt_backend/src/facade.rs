@@ -1933,8 +1933,15 @@ fn erases_type_parameter(
     scope: &[(kt_front::types::TypeParamId, String)],
 ) -> bool {
     let array = |ty: &kt_front::types::Type| matches!(ty, kt_front::types::Type::Class { id, .. } if id.internal_name() == "kotlin/Array");
-    code::scoped_type_parameter(&symbol.return_type, scope).is_some()
-        || array(&symbol.return_type)
+    // A platform type's class is its lower bound's (kotlinc's `classId` of a flexible type).
+    // Kotlin: compiler/fir/fir2ir/jvm-backend/src/org/jetbrains/kotlin/fir/backend/jvm/FirJvmSerializerExtension.kt:requiresFunctionSignature
+    let lower = |ty: &kt_front::types::Type| match ty {
+        kt_front::types::Type::Flexible(lower, _) => lower.as_ref().clone(),
+        other => other.clone(),
+    };
+    let return_type = lower(&symbol.return_type);
+    code::scoped_type_parameter(&return_type, scope).is_some()
+        || array(&return_type)
         || symbol.receiver.as_ref().is_some_and(|receiver| {
             code::scoped_type_parameter(receiver, scope).is_some() || array(receiver)
         })
@@ -2802,6 +2809,15 @@ pub fn lower_function<'a>(
                 .any(|value| nullable_primitive(&value.ty)))
         .then_some(jvm_descriptor),
         jvm_name: mangled,
+        definitely_not_null: symbol.return_type.contains_definitely_not_null()
+            || symbol
+                .params
+                .iter()
+                .any(|value| value.ty.contains_definitely_not_null())
+            || symbol
+                .receiver
+                .as_ref()
+                .is_some_and(|receiver| receiver.contains_definitely_not_null()),
         version_requirement: symbol.flags.inline
             && symbol.params.iter().any(|value| {
                 value.vararg_element.is_none() && crate::lambda::is_function_type(&value.ty)

@@ -38,6 +38,10 @@ struct TypeMetaInner {
     unexpanded_alias: bool,
     /// A JDK member's enhanced result (`Optional.of`): kotlinc writes `EnhancedNullability` on it.
     enhanced: bool,
+    /// A definitely-not-null type parameter (`T & Any`): the lower bound of a platform type whose
+    /// type parameter is nullable, as K2 makes it after a substitution. kotlinc writes it with
+    /// `Type.flags = 2` and the function gets the `DefinitelyNonNullableTypes` version requirement.
+    definitely_not_null: bool,
 }
 
 /// Non-semantic metadata carried by a `Type` for Kotlin metadata emission (`abbreviated_type`
@@ -88,6 +92,19 @@ impl TypeMeta {
                 self.0 = None;
             }
         }
+    }
+
+    pub fn is_definitely_not_null(&self) -> bool {
+        self.0
+            .as_ref()
+            .is_some_and(|inner| inner.definitely_not_null)
+    }
+
+    /// Marks the type as definitely not null; it is never unmarked (a substitution builds a new type).
+    pub fn set_definitely_not_null(&mut self) {
+        self.0
+            .get_or_insert_with(|| Box::new(TypeMetaInner::default()))
+            .definitely_not_null = true;
     }
 
     pub fn is_unexpanded_alias(&self) -> bool {
@@ -310,6 +327,26 @@ impl Type {
     /// Whether the type is a JDK member's enhanced result (`Optional.of`).
     pub fn is_enhanced(&self) -> bool {
         matches!(self, Type::Class { meta, .. } if meta.is_enhanced())
+    }
+
+    /// Whether the type or one of its arguments is a definitely-not-null type parameter.
+    pub fn contains_definitely_not_null(&self) -> bool {
+        match self {
+            Type::Param { .. } => self.is_definitely_not_null(),
+            Type::Class { args, .. } => args.iter().any(|arg| match arg {
+                TypeArg::Type(_, inner) => inner.contains_definitely_not_null(),
+                TypeArg::Star => false,
+            }),
+            Type::Flexible(lower, upper) => {
+                lower.contains_definitely_not_null() || upper.contains_definitely_not_null()
+            }
+            Type::Error => false,
+        }
+    }
+
+    /// Whether the type is a definitely-not-null type parameter (`T & Any`).
+    pub fn is_definitely_not_null(&self) -> bool {
+        matches!(self, Type::Param { meta, .. } if meta.is_definitely_not_null())
     }
 
     pub fn is_unexpanded_alias(&self) -> bool {

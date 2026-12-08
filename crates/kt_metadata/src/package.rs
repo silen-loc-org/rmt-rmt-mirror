@@ -43,6 +43,9 @@ const FIELD_TYPE_CLASS_NAME: u32 = 6;
 pub(crate) const FIELD_TYPE_ARGUMENT: u32 = 2;
 pub(crate) const FIELD_ARGUMENT_TYPE: u32 = 2;
 const FIELD_TYPE_NULLABLE: u32 = 3;
+/// `Type.flags` (field 1): the definitely-not-null flag is `Flags.getTypeFlags(false, true)`, 2.
+const FIELD_TYPE_FLAGS: u32 = 1;
+const TYPE_FLAGS_DEFINITELY_NOT_NULL: i32 = 2;
 const FIELD_TYPE_FLEXIBLE_CAPABILITIES: u32 = 4;
 const FIELD_TYPE_FLEXIBLE_UPPER_BOUND: u32 = 5;
 pub(crate) const FIELD_TYPE_ABBREVIATED_TYPE: u32 = 13;
@@ -112,6 +115,8 @@ pub enum TypeArgRef {
         reference: TypeParamRef,
         nullable: bool,
         parameter_name: Option<String>,
+        /// A definitely-not-null type parameter (`T & Any`): `Type.flags = 2`.
+        definitely_not_null: bool,
     },
     Projected {
         projection: i32,
@@ -327,9 +332,13 @@ pub(crate) fn argument_type_message(
             reference,
             nullable,
             parameter_name,
+            definitely_not_null,
         } => {
             if *nullable {
                 argument_type.int32(FIELD_TYPE_NULLABLE, 1);
+            }
+            if *definitely_not_null {
+                argument_type.int32(FIELD_TYPE_FLAGS, TYPE_FLAGS_DEFINITELY_NOT_NULL);
             }
             type_parameter_message(&mut argument_type, strings, reference);
             if let Some(pname) = parameter_name {
@@ -509,6 +518,9 @@ pub struct FunctionSignature {
     /// Whether the function records the version requirement that kotlinc gives an inline function
     /// with a function-typed parameter: entry 0 of the file's version requirement table.
     pub version_requirement: bool,
+    /// Whether a type of the function is a definitely-not-null type parameter: the function records
+    /// the `DefinitelyNonNullableTypes` version requirement (Kotlin 1.7), after the inline one.
+    pub definitely_not_null: bool,
     /// The annotations on the function, with their arguments (`kotlin/jvm/JvmStatic`, or
     /// `kotlin/Deprecated` with its message).
     pub annotations: Vec<MetaAnnotation>,
@@ -570,12 +582,38 @@ pub struct TypeAliasSignature {
 /// The version requirement table that kotlinc writes for inline functions with a function-typed
 /// parameter. Its one entry, version 6425 of kind 1, is what kotlinc 2.4.21 writes; the metadata
 /// does not derive it from the types.
-pub(crate) fn version_requirement_table() -> Message {
-    let mut requirement = Message::new();
-    requirement.int32(FIELD_REQUIREMENT_VERSION, INLINE_VERSION_REQUIREMENT);
-    requirement.int32(FIELD_REQUIREMENT_KIND, INLINE_VERSION_KIND);
+/// The encoded version 1.7.0 of `DefinitelyNonNullableTypes`.
+const DEFINITELY_NOT_NULL_VERSION: i32 = 57;
+
+/// Whether any function records the inline requirement, and whether any records the
+/// definitely-not-null one.
+pub(crate) fn version_requirements_used(functions: &[FunctionSignature]) -> (bool, bool) {
+    (
+        functions
+            .iter()
+            .any(|function| function.version_requirement),
+        functions
+            .iter()
+            .any(|function| function.definitely_not_null),
+    )
+}
+
+pub(crate) fn version_requirement_table(inline: bool, definitely_not_null: bool) -> Message {
     let mut table = Message::new();
-    table.message(FIELD_TABLE_REQUIREMENT, requirement);
+    if inline {
+        let mut requirement = Message::new();
+        requirement.int32(FIELD_REQUIREMENT_VERSION, INLINE_VERSION_REQUIREMENT);
+        requirement.int32(FIELD_REQUIREMENT_KIND, INLINE_VERSION_KIND);
+        table.message(FIELD_TABLE_REQUIREMENT, requirement);
+    }
+    if definitely_not_null {
+        // Kotlin: compiler/fir/serialization/src/org/jetbrains/kotlin/fir/serialization/FirElementSerializer.kt:writeLanguageVersionRequirement
+        // (`DefinitelyNonNullableTypes` since 1.7.0: version (patch << 7) + (minor << 3) + major = 57, kind
+        // LANGUAGE_VERSION, which is the default, and level ERROR, which is the default too).
+        let mut requirement = Message::new();
+        requirement.int32(FIELD_REQUIREMENT_VERSION, DEFINITELY_NOT_NULL_VERSION);
+        table.message(FIELD_TABLE_REQUIREMENT, requirement);
+    }
     table
 }
 
@@ -960,7 +998,11 @@ fn value_message(strings: &mut StringTable, value: &MetaValue) -> Message {
 }
 
 /// The `Function` message of a file facade's function, numbering its strings.
-fn facade_function_message(strings: &mut StringTable, function: &FunctionSignature) -> Message {
+fn facade_function_message(
+    strings: &mut StringTable,
+    function: &FunctionSignature,
+    definitely_not_null_index: i32,
+) -> Message {
     // The strings are numbered in the order they are first used here; the fields are written in
     // field-number order.
     let name = strings.string_index(&function.name);
@@ -1043,6 +1085,12 @@ fn facade_function_message(strings: &mut StringTable, function: &FunctionSignatu
     if function.version_requirement {
         message.int32(FIELD_FUNCTION_VERSION_REQUIREMENT, 0);
     }
+    if function.definitely_not_null {
+        message.int32(
+            FIELD_FUNCTION_VERSION_REQUIREMENT,
+            definitely_not_null_index,
+        );
+    }
     if jvm_name.is_some() || jvm_signature.is_some() {
         let mut signature = Message::new();
         if let Some(name) = jvm_name {
@@ -1091,10 +1139,17 @@ pub fn encode_file_facade(
     let mut property_messages = Vec::with_capacity(properties.len());
     let mut function_messages = Vec::with_capacity(functions.len());
     let mut alias_messages = Vec::with_capacity(type_aliases.len());
+    let (inline_any, dnn_any) = version_requirements_used(functions);
+    // The table lists the inline entry first, so the definitely-not-null entry is 1 when there is one.
+    let definitely_not_null_index = i32::from(inline_any);
     for (_, kind, index) in members {
         match kind {
             0 => property_messages.push(facade_property_message(&mut strings, &properties[index])),
-            1 => function_messages.push(facade_function_message(&mut strings, &functions[index])),
+            1 => function_messages.push(facade_function_message(
+                &mut strings,
+                &functions[index],
+                definitely_not_null_index,
+            )),
             _ => alias_messages.push(facade_alias_message(&mut strings, &type_aliases[index])),
         }
     }
@@ -1107,11 +1162,11 @@ pub fn encode_file_facade(
     for message in alias_messages {
         package.message(FIELD_PACKAGE_TYPE_ALIAS, message);
     }
-    if functions
-        .iter()
-        .any(|function| function.version_requirement)
-    {
-        package.message(FIELD_PACKAGE_VERSION_TABLE, version_requirement_table());
+    if inline_any || dnn_any {
+        package.message(
+            FIELD_PACKAGE_VERSION_TABLE,
+            version_requirement_table(inline_any, dnn_any),
+        );
     }
     if let Some(module) = module_name {
         package.int32(FIELD_MODULE_NAME, strings.string_index(module));
@@ -1144,6 +1199,7 @@ mod tests {
             return_flexible: None,
             jvm_descriptor: None,
             version_requirement: false,
+            definitely_not_null: false,
             flags: DEFAULT_FLAGS,
         }
     }

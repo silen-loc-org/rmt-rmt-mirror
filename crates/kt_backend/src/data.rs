@@ -794,6 +794,7 @@ pub fn metadata<'a>(
             reference: TypeParamRef::Class(index as i32),
             nullable: false,
             parameter_name: None,
+            definitely_not_null: false,
         })
         .collect();
     // A type parameter's erasure, and a nullable primitive's box, are written as the JVM descriptor of `copy`.
@@ -908,6 +909,7 @@ pub(crate) fn function_named(
         return_type_parameter: None,
         jvm_descriptor: None,
         version_requirement: false,
+        definitely_not_null: false,
         flags,
     }
 }

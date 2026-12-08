@@ -7675,6 +7675,7 @@ fn delegated_function_invoke(
         jvm_descriptor: erases_param.then_some(descriptor),
         jvm_name: None,
         version_requirement: false,
+        definitely_not_null: false,
         flags: DEFAULT_FLAGS
             | OPEN_MODALITY
             | OPERATOR_FUNCTION
@@ -8798,6 +8799,7 @@ fn delegated_member_signature(
             .transpose()?,
         jvm_name: None,
         version_requirement: false,
+        definitely_not_null: false,
         flags: DEFAULT_FLAGS
             | OPEN_MODALITY
             | DELEGATION_MEMBER

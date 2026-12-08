@@ -125,6 +125,63 @@ impl<'a> Session<'a> {
         Ref::map(self.params.borrow(), |params| &params[id.0 as usize])
     }
 
+    /// Marks the lower bound of each platform type that is a nullable-bounded type parameter as
+    /// definitely not null (`T!` becomes `FLEX[T & Any .. T?]`), in the type and its arguments.
+    /// Derived from kotlinc 2.4.21 output (`invokeAny(tasks.map { Callable { it.call() } })`, `invokeAll`
+    /// of a function whose result is inferred); the upstream rule was not followed.
+    pub fn mark_definitely_not_null(&self, ty: &Type) -> Type {
+        match ty {
+            Type::Flexible(lower, upper) => {
+                let mut lower = self.mark_definitely_not_null(lower);
+                if let Type::Param {
+                    id,
+                    nullable: false,
+                    meta,
+                } = &mut lower
+                    && self.type_param_admits_null(*id)
+                {
+                    meta.set_definitely_not_null();
+                }
+                Type::Flexible(
+                    Box::new(lower),
+                    Box::new(self.mark_definitely_not_null(upper)),
+                )
+            }
+            Type::Class {
+                id,
+                args,
+                nullable,
+                extension,
+                meta,
+            } => Type::Class {
+                id: id.clone(),
+                args: args
+                    .iter()
+                    .map(|arg| match arg {
+                        TypeArg::Type(variance, inner) => {
+                            TypeArg::Type(*variance, self.mark_definitely_not_null(inner))
+                        }
+                        other => other.clone(),
+                    })
+                    .collect(),
+                nullable: *nullable,
+                extension: *extension,
+                meta: meta.clone(),
+            },
+            other => other.clone(),
+        }
+    }
+
+    /// Whether a type parameter admits `null`: its bounds are all nullable (none is `Any`).
+    fn type_param_admits_null(&self, id: TypeParamId) -> bool {
+        self.type_param(id).bounds.iter().all(|bound| {
+            matches!(
+                bound,
+                Type::Class { nullable: true, .. } | Type::Param { nullable: true, .. }
+            )
+        })
+    }
+
     /// Every type parameter of the session, by id, with its final bounds.
     pub fn type_params_table(&self) -> Vec<TypeParamData> {
         self.params.borrow().clone()

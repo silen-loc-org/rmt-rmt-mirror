@@ -14106,6 +14106,7 @@ fn plain_type_arg_ref(
             reference,
             nullable,
             parameter_name,
+            definitely_not_null: argument.is_definitely_not_null(),
         },
         None => {
             let alias = type_alias_ref(class_scope, scope, argument)?.map(Box::new);

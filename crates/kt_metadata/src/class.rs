@@ -294,7 +294,11 @@ fn constructor_message(strings: &mut StringTable, constructor: &ConstructorSigna
 }
 
 /// The `Function` message of a function, numbering its strings.
-fn function_message(strings: &mut StringTable, function: &FunctionSignature) -> Message {
+fn function_message(
+    strings: &mut StringTable,
+    function: &FunctionSignature,
+    definitely_not_null_index: i32,
+) -> Message {
     let mut message = Message::new();
     message.int32(FIELD_FUNCTION_NAME, strings.string_index(&function.name));
     message.message(
@@ -357,6 +361,12 @@ fn function_message(strings: &mut StringTable, function: &FunctionSignature) -> 
     // An inline function with a function type parameter requires the version 1.1 of the compiler, as kotlinc marks it.
     if function.version_requirement {
         message.int32(FIELD_FUNCTION_VERSION_REQUIREMENT, 0);
+    }
+    if function.definitely_not_null {
+        message.int32(
+            FIELD_FUNCTION_VERSION_REQUIREMENT,
+            definitely_not_null_index,
+        );
     }
     message
 }
@@ -499,12 +509,18 @@ pub fn encode_class(
     });
     let mut property_messages = Vec::with_capacity(properties.len());
     let mut function_messages = Vec::with_capacity(functions.len());
+    let (inline_any, _) = crate::package::version_requirements_used(functions);
+    let definitely_not_null_index = i32::from(inline_any);
     let entry_messages: Vec<Message> = if enum_entries.is_empty() {
         for (_, kind, index) in members {
             if kind == 0 {
                 property_messages.push(property_message(&mut strings, &properties[index]));
             } else {
-                function_messages.push(function_message(&mut strings, &functions[index]));
+                function_messages.push(function_message(
+                    &mut strings,
+                    &functions[index],
+                    definitely_not_null_index,
+                ));
             }
         }
         Vec::new()
@@ -524,7 +540,11 @@ pub fn encode_class(
             .collect();
         for (_, kind, index) in &members {
             if *kind == 1 {
-                function_messages.push(function_message(&mut strings, &functions[*index]));
+                function_messages.push(function_message(
+                    &mut strings,
+                    &functions[*index],
+                    definitely_not_null_index,
+                ));
             }
         }
         entries
@@ -540,13 +560,11 @@ pub fn encode_class(
         class.message(FIELD_CLASS_FUNCTION, message);
     }
     // The version requirement of an inline function with a function type parameter is in the class's table.
-    if functions
-        .iter()
-        .any(|function| function.version_requirement)
-    {
+    let (inline_any, dnn_any) = crate::package::version_requirements_used(functions);
+    if inline_any || dnn_any {
         class.message(
             FIELD_CLASS_VERSION_TABLE,
-            crate::package::version_requirement_table(),
+            crate::package::version_requirement_table(inline_any, dnn_any),
         );
     }
     for message in property_messages {
