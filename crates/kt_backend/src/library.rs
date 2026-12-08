@@ -4664,7 +4664,10 @@ fn expand_call<'a>(
         code.slots.remove(&id);
     }
     code.expansion_inline_only = library.inline_only && !value_nop;
-    code.last_expansion_jumps = has_jumps;
+    // A jumping expansion whose result is cast (generic) leaves its line to the return (kotlinc writes
+    // no line again there); a non-generic one writes its return line (derived from kotlinc output:
+    // `cap`/`capLambda` in `replacefirst15s4c` vs `getOrPut` in `sortedmap15s1b`).
+    code.last_expansion_jumps = has_jumps && result_cast.is_some();
     if value_dropped {
         return Ok("V".to_owned());
     }
