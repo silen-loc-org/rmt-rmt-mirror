@@ -412,7 +412,12 @@ pub fn check_inferred<'a>(
     let session = Session::new(module, classpath);
     let (types, params, declared) = first.inferred_types();
     session.preset_inferred(types, params, declared);
-    check_module(&session)
+    let result = check_module(&session);
+    // The sessions hold every library symbol that was loaded; the compiler exits soon after the
+    // check, so they are not freed (dropping them took 9% of a small compile).
+    std::mem::forget(first);
+    std::mem::forget(session);
+    result
 }
 
 pub fn check_module<'a>(session: &Session<'a>) -> Result<ModuleCheck<'a>, String> {

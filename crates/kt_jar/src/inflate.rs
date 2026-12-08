@@ -55,7 +55,7 @@ pub fn inflate(input: &[u8], expected: usize) -> Result<Vec<u8>, String> {
 struct BitReader<'a> {
     input: &'a [u8],
     position: usize,
-    bits: u32,
+    bits: u64,
     count: u32,
 }
 
@@ -68,26 +68,46 @@ impl BitReader<'_> {
                 .get(self.position)
                 .ok_or("unexpected end of compressed data")?;
             self.position += 1;
-            self.bits |= u32::from(byte) << self.count;
+            self.bits |= u64::from(byte) << self.count;
             self.count += 8;
         }
-        let value = self.bits & ((1u32 << n) - 1);
+        let value = (self.bits & ((1u64 << n) - 1)) as u32;
         self.bits >>= n;
         self.count -= n;
         Ok(value)
     }
 
-    /// Drops the bits left in the current byte, as stored blocks start on a byte boundary.
+    /// Loads whole bytes into the buffer until it holds at least 56 bits or the input ends.
+    fn refill(&mut self) {
+        while self.count <= 56 {
+            let Some(&byte) = self.input.get(self.position) else {
+                return;
+            };
+            self.position += 1;
+            self.bits |= u64::from(byte) << self.count;
+            self.count += 8;
+        }
+    }
+
+    /// Drops the bits left in the current byte, as stored blocks start on a byte boundary. Whole
+    /// bytes still in the buffer are given back to the input.
     fn align(&mut self) {
+        self.position -= (self.count / 8) as usize;
         self.bits = 0;
         self.count = 0;
     }
 }
 
-/// A canonical Huffman code: the number of codes of each length and the symbols in code order.
+/// Bits looked up at once by the decoding table; longer codes fall back to the canonical walk.
+const FAST_BITS: u32 = 10;
+
+/// A canonical Huffman code: the number of codes of each length and the symbols in code order,
+/// plus a table indexed by the next `FAST_BITS` input bits that holds, for each code of at most
+/// that length, `symbol << 4 | length` (0 when the code is longer).
 struct Huffman {
     counts: [u16; MAX_BITS + 1],
     symbols: Vec<u16>,
+    fast: Vec<u16>,
 }
 
 impl Huffman {
@@ -109,11 +129,57 @@ impl Huffman {
                 *slot += 1;
             }
         }
-        Ok(Self { counts, symbols })
+        // The first code of each length (RFC 1951, 3.2.2), then each symbol's code in order.
+        let mut next = [0u32; MAX_BITS + 2];
+        let mut code = 0u32;
+        for length in 1..=MAX_BITS {
+            code = (code + u32::from(counts[length - 1])) << 1;
+            next[length] = code;
+        }
+        let mut fast = vec![0u16; 1 << FAST_BITS];
+        for (symbol, &length) in lengths.iter().enumerate() {
+            let length = u32::from(length);
+            if length == 0 {
+                continue;
+            }
+            let code = next[length as usize];
+            next[length as usize] += 1;
+            if length > FAST_BITS {
+                continue;
+            }
+            // The stream holds the code's bits most significant first, so the table is indexed
+            // by the reversed code; every value of the remaining high bits maps to the symbol.
+            let reversed = code.reverse_bits() >> (32 - length);
+            let entry = ((symbol as u16) << 4) | length as u16;
+            let mut index = reversed;
+            while index < (1 << FAST_BITS) {
+                fast[index as usize] = entry;
+                index += 1 << length;
+            }
+        }
+        Ok(Self {
+            counts,
+            symbols,
+            fast,
+        })
     }
 
-    /// Reads one symbol, one bit at a time, as RFC 1951 describes the canonical code.
+    /// Reads one symbol: through the table for codes of at most `FAST_BITS` bits, otherwise one
+    /// bit at a time, as RFC 1951 describes the canonical code.
     fn decode(&self, reader: &mut BitReader<'_>) -> Result<u16, String> {
+        if reader.count < FAST_BITS {
+            reader.refill();
+        }
+        let entry = self.fast[(reader.bits & ((1 << FAST_BITS) - 1)) as usize];
+        if entry != 0 {
+            let length = u32::from(entry & 15);
+            if length > reader.count {
+                return Err("unexpected end of compressed data".to_owned());
+            }
+            reader.bits >>= length;
+            reader.count -= length;
+            return Ok(entry >> 4);
+        }
         let mut code: i32 = 0;
         let mut first: i32 = 0;
         let mut index: i32 = 0;
@@ -228,9 +294,13 @@ fn compressed_block(
                     return Err("distance beyond the output".to_owned());
                 }
                 let start = output.len() - distance;
-                for offset in 0..length {
-                    let byte = output[start + offset];
-                    output.push(byte);
+                if distance >= length {
+                    output.extend_from_within(start..start + length);
+                } else {
+                    for offset in 0..length {
+                        let byte = output[start + offset];
+                        output.push(byte);
+                    }
                 }
             }
         }

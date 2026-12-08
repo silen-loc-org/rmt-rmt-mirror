@@ -41,7 +41,7 @@ rmt is a Rust port of the Kotlin/JVM compiler, modeled on
    the tool):
    `kotlinc tests/fixtures/<name>/main.kt -d tests/fixtures/<name>/expected`
    Never edit `expected/` by hand.
-3. Build: `mise run build` (incremental release build, about 4 s after a one-line change). Run
+3. Build: `mise run build` (incremental release build, under 1 s after a one-line change). Run
    rmt through mise so it finds the JDK and the stdlib:
    `mise exec -- target/release/rmt tests/fixtures/<name>/main.kt -d /tmp/x`. A bare run from a
    shell where mise is not activated fails every file with `unresolved call` (no `JAVA_HOME`);
@@ -52,25 +52,54 @@ rmt is a Rust port of the Kotlin/JVM compiler, modeled on
 5. Hill-climb: change one thing, keep it only if the corpus moves forward. Use
    `scripts/corpus-fast.sh tests/fixtures/<a> tests/fixtures/<b>` to recheck a few fixtures.
 6. `mise run fmt`, then `mise run gate`: fmt check, clippy with `-D warnings`, nextest (release
-   profile, shares the build), `corpus-fast` and `project-fast`, in parallel, about 13 s after an
-   edit. All must pass. `project-fast` writes `target/project/http4k-core/identical.txt`, keeps the
+   profile, shares the build; the fixture test is left out because `corpus-fast` makes the same
+   comparison), `corpus-fast` and `project-fast`, in parallel, about 5.5 s after an edit. All
+   must pass. `project-fast` writes `target/project/http4k-core/identical.txt`, keeps the
    previous run's list as `identical.prev.txt`, and prints the classes gained and `LOST since last
    run`, so no manual `comm` is needed.
-7. Update the status row in `docs/ROADMAP.md`, commit on the working branch, then fast-forward
-   `main` (the main checkout is `/home/silen/rmt`, which is a worktree-shared repo).
+7. Update the status row in `docs/ROADMAP.md`, commit on the working branch, then land it with
+   `scripts/land.sh`: under a lock shared by all worktrees it rebases the branch onto `main`,
+   runs the gate on the result, and fast-forwards `main` (in whichever worktree has it checked
+   out). Do not fast-forward `main` by hand while other agents may be landing.
 8. Push only when asked.
 
 ## Always use the fast checks
 
 - Check the corpus with the fast path only: `scripts/corpus-fast.sh` (`mise run corpus-fast`). It
-  compares rmt's output with the committed kotlinc baselines in `expected/` and takes about 5 s.
+  compares rmt's output with the committed kotlinc baselines in `expected/` and takes about 3.5 s.
 - Measure the project with the fast path only: `FAST=1 scripts/project-status.sh
-  tests/projects/http4k-core` (`mise run project-fast`, about 1.2 s). kotlinc's output is cached,
-  so only rmt runs.
+  tests/projects/http4k-core` (`mise run project-fast`, about 1.2 s). kotlinc's output is cached
+  in the git common directory (`.git/rmt-cache/kotlinc/<hash of the inputs>`), shared by every
+  worktree, so only rmt runs, also in a new worktree.
 - `mise run gate` runs every check a commit needs in one command; prefer it to running `ci`,
   `corpus-fast` and `project-fast` one by one.
 - Do not run the slow gates (`mise run corpus`, the full `mise run project`) unless the user asks.
   Run kotlinc only to create the baseline of a new fixture, once.
+
+## Several agents at once
+
+Open rows are mostly independent (one pending fixture each), so several agents can work on them
+at once, each in its own git worktree on its own branch:
+
+- Claim the row before starting: `scripts/claim.sh <row>`; it fails if another worktree holds it.
+  `scripts/claim.sh --open` lists the open rows nobody holds, `--list` the claims, `--release
+  <row>` gives one back (when the row is done, or left with findings for later). Claims live in
+  the git common directory; a claim whose worktree was removed is free again.
+- Prefer rows in different areas (a `when` row and a metadata row rather than two inliner rows):
+  `code.rs` and `class.rs` are large and most rows touch them; git merges different functions of
+  one file cleanly, but two changes to the same function conflict.
+- Land with `scripts/land.sh` only, never by fast-forwarding `main` by hand: it serializes the
+  agents, and the gate runs on the rebased branch, so a change that passes alone but breaks
+  with another agent's change never reaches `main`. On a rebase conflict, it aborts and leaves
+  the branch as it was; rebase by hand and land again. A `docs/ROADMAP.md` conflict is two
+  agents editing neighbouring rows: keep both rows.
+- A new worktree needs `mise trust` once and a cold `mise run build` (about 11 s); the kotlinc
+  cache of `project-fast` is already shared.
+- A gate uses all 10 cores, so gates that run at the same moment share them: measured after an
+  edit, one gate takes 5.4 s, two at once 10.2 s each, three at once 15.3 s each. Most of an
+  agent's time is reading and thinking, so gates rarely overlap; three or four agents are a good
+  number. In the inner loop, recheck only the fixtures at hand (`scripts/corpus-fast.sh
+  tests/fixtures/<a>`) and keep the full gate for the commit.
 
 ## Things learned from kotlinc output (do not rediscover them)
 
@@ -121,6 +150,6 @@ rmt is a Rust port of the Kotlin/JVM compiler, modeled on
 
 ## Working style
 
-- One writer per file. Keep the change set to one step of the roadmap.
+- One writer per file within a worktree. Keep the change set to one step of the roadmap.
 - Failing fixtures live in `tests/pending/`, not `tests/fixtures/`.
 - Report measured outcomes (fixtures byte-identical, tests passing) rather than expectations.

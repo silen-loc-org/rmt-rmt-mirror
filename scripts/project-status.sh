@@ -2,8 +2,8 @@
 # Measure how far rmt is on a project fixture (step 15g): how many files parse, whether the module
 # compiles, and how many of kotlinc's class files rmt writes byte for byte.
 #
-# kotlinc's output is cached under the work directory, keyed by a hash of the sources, the
-# classpath and the module name, so a run after a change to rmt only runs rmt.
+# kotlinc's output is cached, keyed by a hash of the sources, the classpath and the module name, so
+# a run after a change to rmt only runs rmt.
 #
 # usage: scripts/project-status.sh [project-dir] [work-dir]
 set -euo pipefail
@@ -43,13 +43,22 @@ else
   kotlinc_version=$(kotlinc -version 2>&1)
 fi
 key=$( { cat "${sources[@]}" "${classpath_files[@]}"; echo "${module_args[*]}"; echo "$kotlinc_version"; } | sha256sum | cut -d' ' -f1)
-if [[ ! -f "$work/kotlinc.key" || "$(cat "$work/kotlinc.key")" != "$key" ]]; then
-  rm -rf "$work/kotlinc"
-  mkdir -p "$work/kotlinc"
-  kotlinc "${sources[@]}" "${module_args[@]}" "${classpath_args[@]}" -d "$work/kotlinc" \
-    > "$work/kotlinc.log" 2>&1
-  echo "$key" > "$work/kotlinc.key"
+# kotlinc's output is shared by every worktree of the repository (each agent works in its own), in
+# the git common directory, keyed by the hash above: a new worktree reuses it instead of running
+# kotlinc again (about 20 s). `$work/kotlinc` is a link to the entry.
+cache=${RMT_KOTLINC_CACHE:-$(git rev-parse --path-format=absolute --git-common-dir)/rmt-cache/kotlinc}
+entry="$cache/$key"
+if [[ ! -d $entry ]]; then
+  mkdir -p "$cache"
+  staging=$(mktemp -d "$cache/.staging.XXXXXX")
+  kotlinc "${sources[@]}" "${module_args[@]}" "${classpath_args[@]}" -d "$staging/out" \
+    > "$staging/kotlinc.log" 2>&1 || true
+  # A concurrent run may have made the entry meanwhile; either copy is the same output.
+  mv "$staging" "$entry" 2> /dev/null || rm -rf "$staging"
 fi
+rm -rf "$work/kotlinc" "$work/kotlinc.key"
+ln -s "$entry/out" "$work/kotlinc"
+cp "$entry/kotlinc.log" "$work/kotlinc.log"
 
 # FAST=1 skips the parse, type, symbol and check passes and only compiles and compares (the edit
 # loop); the full run is the measurement that goes into the roadmap.

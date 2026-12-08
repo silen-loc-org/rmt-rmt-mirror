@@ -25,6 +25,10 @@ run = "cargo build --workspace --release"
 description = "Run all Rust tests (release profile: shares the build with target/release/rmt, and the fixture tests run 6x faster than unoptimized)"
 run = "cargo nextest run --workspace --cargo-profile release"
 
+[tasks.test-gate]
+description = "The tests without `fixtures_match_kotlinc_output_byte_for_byte`, which compiles every fixture again; in the gate, corpus-fast makes the same comparison"
+run = "cargo nextest run --workspace --cargo-profile release -E 'not test(fixtures_match_kotlinc_output_byte_for_byte)'"
+
 [tasks.fmt]
 description = "Format Rust sources"
 run = "cargo fmt --all"
@@ -73,8 +77,8 @@ description = "Formatting, lint and tests"
 depends = ["fmt-check", "lint", "test"]
 
 [tasks.gate]
-description = "Everything a commit needs, in one command: fmt check, clippy, tests, corpus-fast, project-fast"
-depends = ["fmt-check", "lint", "test", "corpus-fast", "project-fast"]
+description = "Everything a commit needs, in one command: fmt check, clippy, tests (less the fixture test, which corpus-fast covers), corpus-fast, project-fast"
+depends = ["fmt-check", "lint", "test-gate", "corpus-fast", "project-fast"]
 
 [tasks.ref-versions]
 description = "Print the reference JVM toolchain (kotlinc, javac, gradle)"
