@@ -960,6 +960,25 @@ impl<'a> Code<'a> {
 
     /// A line entry at the current place, even when the line is the last one's.
     /// Whether the last instruction is a `nop` (an expansion's end).
+    /// Whether the last line entry is followed only by labels and one `checkcast` (the result cast
+    /// of an inline call whose line was written again after its expansion).
+    pub fn line_is_before_end_cast(&self) -> bool {
+        let Some(&(label, _)) = self.lines.last() else {
+            return false;
+        };
+        let mut rev = self.insns.iter().rev();
+        let mut seen_cast = false;
+        for insn in rev.by_ref() {
+            match insn {
+                Insn::Label(found) if *found == label => return seen_cast,
+                Insn::Label(_) => {}
+                Insn::Type(op::CHECKCAST, _) if !seen_cast => seen_cast = true,
+                _ => return false,
+            }
+        }
+        false
+    }
+
     pub fn ends_with_nop(&self) -> bool {
         matches!(
             self.insns
@@ -3440,9 +3459,11 @@ fn expression_inner<'a>(
             type_args,
             args,
             line,
+            safe: false,
             ..
         // An extension with a function parameter (a lambda, with its own `return`) is still a call: its
-        // expansion does not lower the lambda's locals yet.
+        // expansion does not lower the lambda's locals yet. A safe call (`p?.pick(..)`) tests its
+        // receiver first (`safe_call_with`), then comes back here with the receiver on the stack.
         } if function.flags.inline
             && facades.inline(function).is_some() =>
         {
@@ -15150,10 +15171,16 @@ fn safe_access_link<'a>(
         {
             code.line_after_expansion = false;
             code.line_again(line);
-        } else if inline_call_line.is_none() && access_line != 0 && code.line_is_at_end() {
+        } else if inline_call_line.is_none()
+            && access_line != 0
+            && (code.line_is_at_end() || code.line_is_before_end_cast())
+        {
             // The line an expansion wrote again after its value (a plain `@InlineOnly` call such as
             // `?.trim()`) is written after the `goto` instead, where kotlinc's mark is the null path's
-            // `pop` (derived from kotlinc output: `h(x)?.trim() == "*"`).
+            // `pop` (derived from kotlinc output: `h(x)?.trim() == "*"`). A source inline call's
+            // line, written again before its result's `checkcast` (`p?.pick(..)`), moves the same way:
+            // kotlinc forgets the line after an inline call and writes it at the next marked element.
+            // Kotlin: compiler/ir/backend.jvm/codegen/src/org/jetbrains/kotlin/backend/jvm/codegen/ExpressionCodegen.kt:markLineNumberAfterInlineIfNeeded
             let mapped = code.map_line(access_line);
             if code.last_line() == Some(mapped) {
                 code.lines.pop();
