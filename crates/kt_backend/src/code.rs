@@ -623,6 +623,9 @@ pub struct Code<'a> {
     /// Whether the safe access being lowered fuses with its elvis: its value is never null, so it
     /// needs no temporary of its own (`IfNullExpressionsFusionLowering`).
     pub(crate) safe_fused: bool,
+    /// Whether the safe access being lowered calls an inline function (`p?.pick(..)`), whose
+    /// receiver is a local read in place: no temporary is kept for it (`safe_access_link`).
+    pub(crate) safe_inline_access: bool,
 }
 
 /// The local that stands for a receiver already on the stack, in a safe call.
@@ -751,6 +754,23 @@ impl<'a> Code<'a> {
     pub fn line_forced(&mut self, line: u32) {
         let label = self.here();
         self.lines.push((label, line));
+    }
+
+    /// A line at the current position that replaces the line entry the expansion wrote at the same
+    /// position: kotlinc keeps one entry per position (`p5` in `allnop15s8a`).
+    pub fn line_replace_here(&mut self, line: u32) {
+        // The entry's label is at the same position when only labels follow it.
+        let same_position = self.lines.last().is_some_and(|&(at, _)| {
+            self.insns
+                .iter()
+                .rev()
+                .take_while(|insn| matches!(insn, Insn::Label(_)))
+                .any(|insn| matches!(insn, Insn::Label(label) if *label == at))
+        });
+        if same_position {
+            self.lines.pop();
+        }
+        self.line_forced(line);
     }
 
     /// A line that starts at an existing label, such as the increment of a loop. A line that is the
@@ -4188,9 +4208,18 @@ fn expression_inner<'a>(
             && !is_null_constant(left)
             && !is_null_constant(right) =>
         {
-            // `==` of references is the value of `Intrinsics.areEqual`, as kotlinc has it.
+            // `==` of references is the value of `Intrinsics.areEqual`, as kotlinc has it. A right
+            // operand on a later line (`name == other\n.trim()`) moves the line back to the start
+            // of the equality before `areEqual` (derived from kotlinc output: `p5` in
+            // `allnop15s8a`, `line 2: 23` after the `trim` expansion's `line 3: 13`).
+            let start = expr_start_line(left);
             expression(code, facades, left)?;
             expression(code, facades, right)?;
+            if start != 0 && code.last_line() != Some(code.map_line(start)) && right.line() > start
+            {
+                let mapped = code.map_line(start);
+                code.line_replace_here(mapped);
+            }
             code.insn(Insn::Method(
                 op::INVOKESTATIC,
                 "kotlin/jvm/internal/Intrinsics".to_owned(),
@@ -11202,6 +11231,39 @@ fn when_expression<'a>(
             (slot, descriptor)
         }
     };
+    // `when (p) { null -> null; else -> p.E }` over a local: the safe call `p?.E` on the subject
+    // (`aload; dup; ifnull`). A named subject (`when (val q = p)`) is a copy of `p` in a slot of its
+    // own, with its name, which the safe call reads.
+    let rewritten = if local && descriptor.starts_with('L') {
+        let subject = match &named_subject {
+            Some(_) => Expr::GetLocal {
+                id: *temporary,
+                ty: value.ty(),
+                line,
+            },
+            None => (**value).clone(),
+        };
+        null_when_as_safe_call(*temporary, &subject, branches)
+    } else {
+        None
+    };
+    if let Some(safe) = rewritten {
+        if let Some(name) = &named_subject {
+            code.load(&descriptor, slot);
+            let copy = code.temporary(&descriptor);
+            code.store(&descriptor, copy);
+            let after = code.here();
+            code.name_local(name, &descriptor, copy, after);
+            code.alias(*temporary, copy, &descriptor);
+        }
+        let pushed = expression(code, facades, &safe)?;
+        if let Some(scope) = subject_scope {
+            let end = code.here();
+            code.close_scope(scope, end);
+        }
+        code.free_temporaries(saved);
+        return Ok(pushed);
+    }
     if descriptor == "I" {
         int_when(code, facades, *temporary, slot, branches, result)?;
     } else if let Some(enum_class) = enum_class {
@@ -14671,6 +14733,7 @@ fn safe_access_link<'a>(
     // the next link, as kotlinc folds the chain.
     // Kotlin: compiler/ir/backend.jvm/lower/src/org/jetbrains/kotlin/backend/jvm/lower/JvmSafeCallChainFoldingLowering.kt
     let chain_null = code.chain_null.take();
+    let inline_access = std::mem::take(&mut code.safe_inline_access);
     // The left side of an elvis statement is discarded, and its right side runs on the null path.
     let discarding = std::mem::take(&mut code.safe_discard) && fallback.is_some();
     let receiver_start = expr_start_line(receiver);
@@ -14836,7 +14899,7 @@ fn safe_access_link<'a>(
     // slot, which the lambda's renumbering then moves past the slots used before it
     // (`elvisretslot15s4a`, `DefaultCookieStorage.retrieve`).
     let folded_link = temporary_slot.is_none() && !late_slot;
-    if folded_link && !chained {
+    if folded_link && !chained && !(inline_access && matches!(receiver, Expr::GetLocal { .. })) {
         code.temporary("Ljava/lang/Object;");
     }
     let request_link_temp = late_slot || (folded_link && chained);
@@ -15564,6 +15627,7 @@ fn safe_call_with<'a>(
     if compare.is_some() {
         code.safe_fused = false;
     }
+    code.safe_inline_access = function.flags.inline;
     safe_access(code, facades, receiver, smart, fallback, *line, |stacked| {
         let stacked = Box::new(stacked);
         let (dispatch, extension) = if on_dispatch {
@@ -15591,6 +15655,91 @@ fn safe_call_with<'a>(
             },
             None => call,
         }
+    })
+}
+
+/// `when (p) { null -> null; else -> p.E }` over an unnamed subject that is a local, where the `else`
+/// is a call on the subject: kotlinc lowers it as the safe call `p?.E` (`aload_0; dup; ifnull L; ..;
+/// L: pop; aconst_null`). Returns that safe call, with the subject as its receiver.
+// Kotlin: compiler/ir/backend.jvm/codegen/src/org/jetbrains/kotlin/backend/jvm/codegen/ExpressionCodegen.kt:visitWhen
+// (derived from kotlinc output: `when (p) { null -> null; else -> p.pick(b) }` has the safe call's bytecode).
+fn null_when_as_safe_call<'a>(
+    temporary: LocalId,
+    value: &Expr<'a>,
+    branches: &[kt_front::fir::WhenBranch<'a>],
+) -> Option<Expr<'a>> {
+    let [first, second] = branches else {
+        return None;
+    };
+    let null_branch = matches!(
+        first.conditions.as_slice(),
+        [Expr::Equality { operator: kt_front::fir::EqualityOperator::Equals, left, right, .. }]
+            if matches!(&**left, Expr::GetLocal { id, .. } if *id == temporary)
+                && matches!(&**right, Expr::Const { value: kt_front::fir::Constant::Null, .. })
+    ) && matches!(
+        first.body,
+        Expr::Const {
+            value: kt_front::fir::Constant::Null,
+            ..
+        }
+    );
+    if !null_branch || !second.conditions.is_empty() {
+        return None;
+    }
+    let Expr::Call {
+        function,
+        dispatch,
+        extension,
+        type_args,
+        args,
+        line: call_line,
+        end_line,
+        ..
+    } = &second.body
+    else {
+        return None;
+    };
+    // The receiver is the subject, as it is or smart cast to its non-null type.
+    // The subject is read as its temporary or as the local it is copied from.
+    let Expr::GetLocal { id: source, .. } = value else {
+        return None;
+    };
+    let source = *source;
+    let is_subject = |receiver: &Expr<'a>| {
+        let receiver = match receiver {
+            Expr::TypeOp {
+                operator: kt_front::fir::TypeOperator::SmartCast,
+                operand,
+                ..
+            } => &**operand,
+            other => other,
+        };
+        matches!(receiver, Expr::GetLocal { id, .. } if *id == temporary || *id == source)
+    };
+    let on_subject = |receiver: &Option<Box<Expr<'a>>>| receiver.as_deref().is_some_and(is_subject);
+    // The receiver is the subject's value: the safe call tests it itself, as `p?.E` does.
+    let replace = |receiver: &Option<Box<Expr<'a>>>| -> Option<Box<Expr<'a>>> {
+        receiver.as_deref()?;
+        Some(Box::new(value.clone()))
+    };
+    let (new_dispatch, new_extension) = if on_subject(extension) {
+        (dispatch.clone(), replace(extension))
+    } else if on_subject(dispatch) {
+        (replace(dispatch), extension.clone())
+    } else {
+        return None;
+    };
+    Some(Expr::Call {
+        function: function.clone(),
+        dispatch: new_dispatch,
+        extension: new_extension,
+        type_args: type_args.clone(),
+        args: args.clone(),
+        safe: true,
+        // The `when`'s value is the call's, made nullable by the null branch.
+        ty: second.body.ty().with_nullable(true),
+        line: *call_line,
+        end_line: *end_line,
     })
 }
 
