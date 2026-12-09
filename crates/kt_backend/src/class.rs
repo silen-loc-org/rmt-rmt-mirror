@@ -417,6 +417,7 @@ pub fn class<'a>(
             crate::code::setter_name(&property.name)
         };
         property_signatures.push(PropertySignature {
+            enum_constructor: false,
             declared: property
                 .declaration
                 .map_or(0, |declaration| declaration.line),
@@ -1163,15 +1164,19 @@ pub fn class<'a>(
         .map(|parameter| {
             let (class_name, arguments, vararg_element) = match &parameter.vararg_element {
                 Some(element) => (
-                    "kotlin/Array".to_owned(),
-                    code::type_args_refs(
-                        &class_scope,
-                        &class_scope,
-                        &[kt_front::types::TypeArg::Type(
-                            kt_front::types::Variance::Invariant,
-                            element.clone(),
-                        )],
-                    )?,
+                    code::vararg_class_name(element),
+                    if code::is_primitive_vararg(element) {
+                        Vec::new()
+                    } else {
+                        code::type_args_refs(
+                            &class_scope,
+                            &class_scope,
+                            &[kt_front::types::TypeArg::Type(
+                                kt_front::types::Variance::Invariant,
+                                element.clone(),
+                            )],
+                        )?
+                    },
                     Some(Box::new(code::type_signature_ref(
                         &class_scope,
                         &class_scope,
@@ -3053,6 +3058,7 @@ fn interface_class<'a>(
         // An abstract `var` is a `var` with a setter (`IS_VAR`, `HAS_SETTER`).
         let abstract_var = property.is_var && !default_getter;
         property_signatures.push(PropertySignature {
+            enum_constructor: false,
             declared: property
                 .declaration
                 .map_or(0, |declaration| declaration.line),
@@ -3284,7 +3290,10 @@ fn enum_class<'a>(
         || symbol.is_inner
         || symbol.properties.iter().any(|property| {
             property.name != "entries"
-                && (property.constructor_parameter.is_none() || property.is_var)
+                && match property.constructor_parameter {
+                    Some(_) => property.is_var,
+                    None => !enum_body_property_lowered(checked, property),
+                }
         })
         || symbol
             .supertypes
@@ -3292,7 +3301,7 @@ fn enum_class<'a>(
             .any(|ty| !matches!(ty, Type::Class { id, .. } if id.internal_name() == "kotlin/Enum"))
     {
         return Err(format!(
-            "enum {name}: only enums without properties or nested classes are lowered yet"
+            "enum {name}: only enums with plain body properties (row 15u14b15b) and no nested classes are lowered yet"
         ));
     }
     let [constructor] = symbol.constructors.as_slice() else {
@@ -3362,6 +3371,29 @@ fn enum_class<'a>(
                 .collect(),
         });
     }
+    // A body property with an initializer has a private field after the constructor properties' (kotlinc
+    // order: `code`, `zz`, `count`, then the entries); a `var`'s is not final (derived from kotlinc output).
+    for property in symbol
+        .properties
+        .iter()
+        .filter(|p| is_enum_body_property(p))
+    {
+        if !has_enum_body_field(checked, property) {
+            continue;
+        }
+        fields.push(FieldNode {
+            access: op::ACC_PRIVATE | if property.is_var { 0 } else { op::ACC_FINAL },
+            name: property.name.clone(),
+            descriptor: code::descriptor(&property.ty)?,
+            signature: generic_property_signature(&property.ty, &[], facades)?,
+            constant: None::<Constant>,
+            visible_annotations: Vec::new(),
+            invisible_annotations: nullability(&property.ty)
+                .map(annotation)
+                .into_iter()
+                .collect(),
+        });
+    }
     fields.extend(entries.iter().map(|entry| FieldNode {
         access: op::ACC_PUBLIC | op::ACC_STATIC | op::ACC_FINAL | op::ACC_ENUM,
         name: entry.clone(),
@@ -3417,14 +3449,23 @@ fn enum_class<'a>(
                 .transpose()
         })
         .collect::<Result<_, String>>()?;
-    let mut methods = vec![enum_constructor(
+    let class_file = match symbol.origin {
+        Origin::Source { file } => file,
+        _ => 0,
+    };
+    let (enum_ctor, enum_ctor_lambdas) = enum_constructor(
         &name,
+        class_file,
         checked.line,
         &parameters,
         &stored,
         &enum_constructor_descriptor,
         enum_ctor_sig,
-    )];
+        &checked.property_initializers,
+        facades,
+    )?;
+    let mut methods = vec![enum_ctor];
+    methods.extend(enum_ctor_lambdas);
     // A public constructor property has a getter (emitted before member functions); a private one
     // is read directly from its field.
     for property in symbol
@@ -3449,6 +3490,44 @@ fn enum_class<'a>(
             .map(|signature| format!("(){signature}"));
         methods.push(getter);
     }
+    // Body property accessors and member functions, in declaration order (`member_key`, as a class's).
+    let mut groups: Vec<((u32, u32), Vec<MethodNode>)> = Vec::new();
+    for property in symbol
+        .properties
+        .iter()
+        .filter(|p| is_enum_body_property(p))
+    {
+        let descriptor = code::descriptor(&property.ty)?;
+        let line = property_line(property, checked);
+        let initialized = checked
+            .property_initializers
+            .iter()
+            .find(|initialized| initialized.symbol.name == property.name);
+        let mut getter = getter_method(
+            &name,
+            line,
+            property,
+            &crate::mangle::getter_name(&property.name, &property.ty),
+            &descriptor,
+            initialized.and_then(|initialized| initialized.getter.as_ref()),
+            initialized.and_then(|initialized| initialized.getter_field),
+            initialized.map_or(&[], |initialized| initialized.locals.as_slice()),
+            facades,
+        )?;
+        getter.signature = generic_property_signature(&property.ty, &[], facades)?
+            .map(|signature| format!("(){signature}"));
+        let mut accessors = vec![getter];
+        if property.is_var {
+            let mut setter = setter_method(&name, line, property, &descriptor, facades);
+            setter.signature = generic_property_signature(&property.ty, &[], facades)?
+                .map(|signature| format!("({signature})V"));
+            accessors.push(setter);
+        }
+        groups.push((
+            member_key(line, property_order(checked, &property.name)),
+            accessors,
+        ));
+    }
     let mut signatures = Vec::new();
     let mut overloads = Vec::new();
     for function in &checked.functions {
@@ -3461,15 +3540,22 @@ fn enum_class<'a>(
             &name,
             &method,
         )?);
-        methods.push(method);
-        methods.extend(produced);
-        methods.extend(crate::facade::default_method(
+        let line = function
+            .symbol
+            .declaration
+            .map_or(checked.line, |declaration| declaration.line);
+        let mut group = vec![method];
+        group.extend(produced);
+        group.extend(crate::facade::default_method(
             function,
             facades,
             Some(&name),
         )?);
+        groups.push((member_key(line, Some(function.order)), group));
         signatures.push(signature);
     }
+    groups.sort_by_key(|(key, _)| *key);
+    methods.extend(groups.into_iter().flat_map(|(_, group)| group));
     methods.extend(overloads);
     methods.push(enum_values(&name, &array));
     methods.push(enum_value_of(&name));
@@ -3546,6 +3632,7 @@ fn enum_class<'a>(
         let descriptor = code::descriptor(&property.ty)?;
         let private_prop = property.visibility == Visibility::Private;
         enum_property_signatures.push(PropertySignature {
+            enum_constructor: true,
             declared: property
                 .declaration
                 .map_or(checked.line, |declaration| declaration.line),
@@ -3583,6 +3670,13 @@ fn enum_class<'a>(
             setter_name: String::new(),
             setter_descriptor: String::new(),
         });
+    }
+    for property in symbol
+        .properties
+        .iter()
+        .filter(|p| is_enum_body_property(p))
+    {
+        enum_property_signatures.push(enum_body_property_signature(checked, property)?);
     }
     let (d1, d2) = encode_class(
         &name,
@@ -3659,15 +3753,21 @@ struct EnumArguments<'r, 'a> {
     facades: &'r Module<'a>,
 }
 
-fn enum_constructor(
+#[allow(clippy::too_many_arguments)]
+fn enum_constructor<'a>(
     class: &str,
+    file: usize,
     line: u32,
     parameters: &[(String, String)],
     stored: &[Option<(String, String)>],
     descriptor: &str,
     signature: Option<String>,
-) -> MethodNode {
+    initializers: &[kt_front::check::CheckedProperty<'a>],
+    facades: &Module<'a>,
+) -> Result<(MethodNode, Vec<MethodNode>), String> {
     let mut code = Code::default();
+    code.owner = class.to_owned();
+    code.file = file;
     let start = code.new_label();
     code.mark(start);
     code.this_local(class, start);
@@ -3700,10 +3800,20 @@ fn enum_constructor(
             ));
         }
     }
+    // The body initializers run after the constructor properties are stored, on the enum's header
+    // line for the return (as an ordinary class's constructor; fixture `enumbody15u14b15b`).
+    let lambdas = if initializers.is_empty() {
+        Vec::new()
+    } else {
+        initialize_properties(&mut code, class, facades, initializers, false)?;
+        let lambdas = std::mem::take(&mut code.lambdas);
+        code.line(line);
+        lambdas
+    };
     code.op(op::RETURN);
     let end = code.new_label();
     code.mark(end);
-    MethodNode {
+    let method = MethodNode {
         access: op::ACC_PRIVATE,
         name: "<init>".to_owned(),
         descriptor: descriptor.to_owned(),
@@ -3714,7 +3824,114 @@ fn enum_constructor(
         visible_parameter_annotations: Vec::new(),
         invisible_parameter_annotations: Vec::new(),
         code: Some(code.finish(end)),
+    };
+    Ok((method, lambdas))
+}
+
+/// A body property of an enum (not a constructor property, not the synthetic `entries`).
+fn is_enum_body_property(property: &kt_front::symbols::PropertySymbol<'_>) -> bool {
+    property.name != "entries" && property.constructor_parameter.is_none()
+}
+
+/// Whether an enum's body property is lowered: a public, final, non-const, non-lateinit, plain
+/// property with no receiver, delegate, custom setter or `override`, whose field (when it has an
+/// initializer) or getter is written. Other shapes are refused with row 15u14b15b.
+fn enum_body_property_lowered(
+    checked: &CheckedClass<'_>,
+    property: &kt_front::symbols::PropertySymbol<'_>,
+) -> bool {
+    if property.constructor_parameter.is_some() {
+        return true;
     }
+    let initialized = checked
+        .property_initializers
+        .iter()
+        .find(|initialized| initialized.symbol.name == property.name);
+    property.visibility == Visibility::Public
+        && property.modality == Modality::Final
+        && !property.is_lateinit
+        && !code::is_const_property(property)
+        && property.receiver.is_none()
+        && !overrides(property)
+        && !code::has_custom_setter(property)
+        && delegate_of(checked, &property.name).is_none()
+        && property.declaration.is_some()
+        && initialized.is_some_and(|initialized| {
+            initialized.initializer.is_some() || initialized.getter.is_some()
+        })
+}
+
+/// Whether an enum's body property has a backing field: it has an initializer.
+fn has_enum_body_field(
+    checked: &CheckedClass<'_>,
+    property: &kt_front::symbols::PropertySymbol<'_>,
+) -> bool {
+    checked.property_initializers.iter().any(|initialized| {
+        initialized.symbol.name == property.name && initialized.initializer.is_some()
+    })
+}
+
+/// The metadata signature of an enum body property (`enum_body_property_lowered`): the flags of a
+/// public property, as `class_node` writes them, with the getter and setter of a `var`.
+fn enum_body_property_signature(
+    checked: &CheckedClass<'_>,
+    property: &kt_front::symbols::PropertySymbol<'_>,
+) -> Result<PropertySignature, String> {
+    let descriptor = code::descriptor(&property.ty)?;
+    let has_field = has_enum_body_field(checked, property);
+    let has_constant = has_constant_initializer(checked, &property.name);
+    let custom_getter = property
+        .declaration
+        .is_some_and(|declaration| declaration.getter.is_some());
+    Ok(PropertySignature {
+        enum_constructor: false,
+        declared: property
+            .declaration
+            .map_or(checked.line, |declaration| declaration.line),
+        order: property
+            .declaration
+            .map_or(0, |declaration| declaration.order),
+        has_field,
+        field_name: None,
+        setter_flags: code::setter_flags(property),
+        setter_parameter: code::setter_parameter_name(property),
+        getter_flags: if custom_getter {
+            0x40 | (visibility_bits(property.visibility) << 1)
+        } else {
+            0
+        },
+        arguments: code::type_argument_refs(&[], &[], &property.ty)?,
+        type_parameter: None,
+        field_descriptor: None,
+        flags: if property.is_var {
+            518 | IS_VAR_BIT | HAS_SETTER_BIT
+        } else if has_constant {
+            HAS_CONSTANT_BIT | 518
+        } else {
+            0
+        },
+        enhanced: property.ty.is_enhanced(),
+        name: property.name.clone(),
+        class_name: code::metadata_class(&property.ty)?,
+        nullable: code::is_marked_nullable(&property.ty),
+        alias: code::type_alias_ref(&[], &[], &property.ty)?,
+        extension: property.ty.is_extension_function(),
+        flexible: code::flexible_type_ref(&[], &[], &property.ty)?,
+        backing_field_annotations: Vec::new(),
+        jvm_flags: 0,
+        getter_name: crate::mangle::getter_name(&property.name, &property.ty),
+        getter_descriptor: format!("(){descriptor}"),
+        setter_name: if property.is_var {
+            crate::code::setter_name(&property.name)
+        } else {
+            String::new()
+        },
+        setter_descriptor: if property.is_var {
+            format!("({descriptor})V")
+        } else {
+            String::new()
+        },
+    })
 }
 
 /// `public static C[] values() { return $VALUES.clone(); }`, cloned as `Object.clone` and cast.
@@ -4752,6 +4969,7 @@ fn companion_class<'a>(
                         });
                     }
                     property_signatures.push(PropertySignature {
+                        enum_constructor: false,
                         enhanced: false,
                         order: property
                             .declaration
@@ -4810,6 +5028,7 @@ fn companion_class<'a>(
                         vec![getter_method],
                     ));
                     property_signatures.push(PropertySignature {
+                        enum_constructor: false,
                         enhanced: false,
                         order: property
                             .declaration
@@ -4913,6 +5132,7 @@ fn companion_class<'a>(
                 }
                 let has_const_init = has_constant_initializer(checked, &property.name);
                 property_signatures.push(PropertySignature {
+                    enum_constructor: false,
                     enhanced: false,
                     declared: property
                         .declaration
@@ -6353,6 +6573,7 @@ fn anonymous_class<'a>(
         let private = property.visibility == Visibility::Private;
         let overriding = overrides(property);
         property_signatures.push(PropertySignature {
+            enum_constructor: false,
             declared: property
                 .declaration
                 .map_or(initialized.line, |declaration| declaration.line),
@@ -7185,15 +7406,19 @@ fn secondary_signature<'a>(
             // A `vararg` is an `Array` of its element, which is also its element class.
             let (class_name, arguments, vararg_element) = match &parameter.vararg_element {
                 Some(element) => (
-                    "kotlin/Array".to_owned(),
-                    code::type_args_refs(
-                        class_scope,
-                        class_scope,
-                        &[kt_front::types::TypeArg::Type(
-                            kt_front::types::Variance::Invariant,
-                            element.clone(),
-                        )],
-                    )?,
+                    code::vararg_class_name(element),
+                    if code::is_primitive_vararg(element) {
+                        Vec::new()
+                    } else {
+                        code::type_args_refs(
+                            class_scope,
+                            class_scope,
+                            &[kt_front::types::TypeArg::Type(
+                                kt_front::types::Variance::Invariant,
+                                element.clone(),
+                            )],
+                        )?
+                    },
                     Some(Box::new(code::type_signature_ref(
                         class_scope,
                         class_scope,
@@ -9065,6 +9290,7 @@ fn delegation_members(
                     }
                 }
                 out.properties.push(PropertySignature {
+                    enum_constructor: false,
                     enhanced: false,
                     order: 0,
                     declared: u32::MAX,

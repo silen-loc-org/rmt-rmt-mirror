@@ -584,6 +584,10 @@ pub struct Code<'a> {
     /// The `Ref` classes of the `var`s that an inlined lambda touches, which the method's `InnerClasses` lists
     /// (row 15r44c1). Set where the zero value is stored.
     pub(crate) inline_refs: Vec<String>,
+    /// The `long` and `double` `var`s that an inlined lambda writes, which kotlinc's `CapturedVarsOptimizationMethodTransformer`
+    /// gives a slot after every other local of the method (`maxLocals`), since a wide value has no slot of its own. Each
+    /// takes a placeholder slot (`captured_wide_slot`) until `finish` places it.
+    pub(crate) captured_wide: Vec<u16>,
     /// The locals that a lambda body takes as captured parameters (by value): an increment of one is
     /// refused, since its write would not reach the enclosing function (row 15r44b).
     pub(crate) captured_parameters: std::collections::HashSet<LocalId>,
@@ -1233,6 +1237,38 @@ impl<'a> Code<'a> {
             self.insns.truncate(from);
             self.insns.extend(insns);
         }
+    }
+
+    /// Moves the instruction indices that `finish` reads after the instructions from `from..` were rewritten:
+    /// instruction `from + i` became `counts[i]` instructions (0 removed, 1 kept, 2 split in two). An index past
+    /// the rewritten run moves by the difference in its length.
+    pub(crate) fn shift_sites_after_rewrite(&mut self, from: usize, counts: &[usize]) {
+        let mut first_new = Vec::with_capacity(counts.len() + 1);
+        let mut total = 0usize;
+        for count in counts {
+            first_new.push(total);
+            total += count;
+        }
+        let delta = total as isize - counts.len() as isize;
+        let shift = |index: usize| {
+            if index < from {
+                index
+            } else if index - from < counts.len() {
+                from + first_new[index - from]
+            } else {
+                (index as isize + delta) as usize
+            }
+        };
+        for site in self
+            .spill_sites
+            .iter_mut()
+            .chain(self.late_sites.iter_mut())
+            .chain(self.inner_spills.iter_mut())
+        {
+            site.0 = shift(site.0);
+        }
+        self.expansion_end_nop = self.expansion_end_nop.map(shift);
+        self.trailing_inline_only_nop = self.trailing_inline_only_nop.map(shift);
     }
 
     /// Moves the instruction indices that `finish` reads (spill and late sites, the trailing nops) after
@@ -2011,14 +2047,17 @@ impl<'a> Code<'a> {
         self.defaulted_locals = locals
             .iter()
             .enumerate()
-            // Only an `Int` `var` takes kotlinc's zero-initialized slot (row 15r44c, measured for `Int`);
-            // a `var` of another kind keeps the earlier lowering, which runs correctly with other bytes
-            // (sweep `v10`, `x02`, `x20`), rather than being refused (row 15r44c3).
+            // An `Int`, `Long`, `Double` or reference `var` takes kotlinc's zero-initialized slot (rows 15r44c1,
+            // 15u14b1, measured for these kinds); the other kinds keep the earlier lowering (row 15r44c3).
             .filter(|(_, local)| {
                 local.inline_referenced
                     && !local.shared
                     && matches!(local.kind, kt_front::fir::LocalKind::Var)
-                    && descriptor(&local.ty).is_ok_and(|d| d == "I")
+                    && descriptor(&local.ty).is_ok_and(|d| {
+                        matches!(d.as_str(), "I" | "J" | "D")
+                            || d.starts_with('L')
+                            || d.starts_with('[')
+                    })
             })
             .map(|(index, _)| index as LocalId)
             .collect();
@@ -2539,6 +2578,14 @@ impl<'a> Code<'a> {
         slot
     }
 
+    /// The placeholder slot of a wide `var` that an inlined lambda writes (`captured_wide`): `finish` gives it the
+    /// slot after the method's `maxLocals`, so it takes no slot of the scope now.
+    pub fn captured_wide_slot(&mut self) -> u16 {
+        let slot = CAPTURED_WIDE_BASE + self.captured_wide.len() as u16;
+        self.captured_wide.push(slot);
+        slot
+    }
+
     /// The slot of an inline marker: a temporary that does not count in `frame_high`.
     pub fn marker_temporary(&mut self) -> u16 {
         let slot = self.skip_holes();
@@ -2906,6 +2953,7 @@ impl<'a> Code<'a> {
             .enumerate()
             .filter(|(index, _)| !spill_indices.contains(index))
             .filter_map(|(_, insn)| match insn {
+                Insn::Var(_, slot) | Insn::Iinc(slot, _) if is_captured_wide_slot(*slot) => None,
                 Insn::Var(opcode, slot) => Some(
                     shift(*slot) as u16
                         + if matches!(*opcode, op::LLOAD | op::DLOAD | op::LSTORE | op::DSTORE) {
@@ -2917,14 +2965,19 @@ impl<'a> Code<'a> {
                 Insn::Iinc(slot, _) => Some(shift(*slot) as u16 + 1),
                 _ => None,
             })
-            .chain(locals.iter().map(|local| {
-                shift(local.index) as u16
-                    + if matches!(local.descriptor.as_str(), "J" | "D") {
-                        2
-                    } else {
-                        1
-                    }
-            }))
+            .chain(
+                locals
+                    .iter()
+                    .filter(|local| !is_captured_wide_slot(local.index))
+                    .map(|local| {
+                        shift(local.index) as u16
+                            + if matches!(local.descriptor.as_str(), "J" | "D") {
+                                2
+                            } else {
+                                1
+                            }
+                    }),
+            )
             .max()
             .unwrap_or(0);
         let line_labels: HashSet<usize> = self.lines.iter().map(|&(label, _)| label).collect();
@@ -2942,7 +2995,11 @@ impl<'a> Code<'a> {
         for site in spill_sites.iter_mut().chain(late_sites.iter_mut()) {
             site.0 = remap.get(site.0).copied().unwrap_or(site.0);
         }
-        let (mut insns, locals) = widen_wide_boxes(insns, locals, &shift);
+        let (insns, locals) = widen_wide_boxes(insns, locals, &shift);
+        // The wide captured `var`s take the slots after `maxLocals`, in their declaration order.
+        // Kotlin: compiler/backend/src/org/jetbrains/kotlin/codegen/optimization/CapturedVarsOptimizationMethodTransformer.kt:assignLocalVars
+        let (mut insns, locals) =
+            place_captured_wide(insns, locals, &self.captured_wide, max_locals);
         // The body's locals are numbered by now: the top-level spills start above them too.
         let renumbered_max = insns
             .iter()
@@ -3055,6 +3112,91 @@ impl<'a> Code<'a> {
 /// method a new slot when it first meets it. A body whose locals are used outside it (a slot kept
 /// across it) keeps its numbers.
 // Kotlin: compiler/backend/src/org/jetbrains/kotlin/codegen/inline/MethodInliner.kt:doInline
+/// The first placeholder slot of a wide captured `var` (`Code::captured_wide_slot`); the method's slots stay below it.
+const CAPTURED_WIDE_BASE: u16 = 0xFE00;
+
+/// Whether a `var` of `zero`'s kind that an inlined lambda writes, initialized with `value`, keeps one store: an `Int`,
+/// `Long` or `Double` initialized with the constant zero (kotlinc writes the zero store and the initializer's identical
+/// pair once; derived from kotlinc output: `var r = 0` in `repeat { r = r + 2 }` and `var x = 0` in `sumOf { x += it }`,
+/// sweep `v28`; `var r = 0L`, probe `q5`; `var r = 0.0`, probe `d1`; `var s: String? = null`, probe `s1`).
+fn zero_store_once(zero: &str, value: &Expr<'_>) -> bool {
+    match (zero, value) {
+        (
+            "I",
+            Expr::Const {
+                value: kt_front::fir::Constant::Int(0),
+                ..
+            },
+        )
+        | (
+            "J",
+            Expr::Const {
+                value: kt_front::fir::Constant::Long(0),
+                ..
+            },
+        ) => true,
+        (
+            "D",
+            Expr::Const {
+                value: kt_front::fir::Constant::Double(zero),
+                ..
+            },
+        ) => *zero == 0.0 && zero.is_sign_positive(),
+        (
+            d,
+            Expr::Const {
+                value: kt_front::fir::Constant::Null,
+                ..
+            },
+        ) => d.starts_with('L') || d.starts_with('['),
+        _ => false,
+    }
+}
+
+/// Whether a slot is a placeholder of a wide captured `var`.
+pub(crate) fn is_captured_wide_slot(slot: i32) -> bool {
+    (i32::from(CAPTURED_WIDE_BASE)..i32::from(CAPTURED_WIDE_BASE) + 0x100).contains(&slot)
+}
+
+/// Gives each placeholder slot of a wide captured `var` its slot: after `max_locals`, one after another in
+/// declaration order, each two slots wide.
+// Kotlin: compiler/backend/src/org/jetbrains/kotlin/codegen/optimization/CapturedVarsOptimizationMethodTransformer.kt:assignLocalVars
+fn place_captured_wide(
+    insns: Vec<Insn>,
+    locals: Vec<LocalVariableNode>,
+    placeholders: &[u16],
+    max_locals: u16,
+) -> (Vec<Insn>, Vec<LocalVariableNode>) {
+    if placeholders.is_empty() {
+        return (insns, locals);
+    }
+    let mut placed: HashMap<i32, i32> = HashMap::new();
+    let mut next = max_locals;
+    for placeholder in placeholders {
+        placed.insert(i32::from(*placeholder), i32::from(next));
+        next += 2;
+    }
+    let insns = insns
+        .into_iter()
+        .map(|insn| match insn {
+            Insn::Var(opcode, slot) if is_captured_wide_slot(slot) => {
+                Insn::Var(opcode, placed[&slot])
+            }
+            other => other,
+        })
+        .collect();
+    let locals = locals
+        .into_iter()
+        .map(|mut local| {
+            if let Some(slot) = placed.get(&local.index) {
+                local.index = *slot;
+            }
+            local
+        })
+        .collect();
+    (insns, locals)
+}
+
 fn wide_op(opcode: i32) -> bool {
     matches!(opcode, op::LLOAD | op::DLOAD | op::LSTORE | op::DSTORE)
 }
@@ -3141,7 +3283,9 @@ fn renumber_lambda_bodies(
                 Insn::Iinc(slot, _) => (*slot, 1),
                 _ => continue,
             };
-            if slot >= base && !mapping.contains_key(&(slot, size)) {
+            // A wide captured `var`'s placeholder is the method's, not the body's: it is placed by `finish`.
+            if slot >= base && !is_captured_wide_slot(slot) && !mapping.contains_key(&(slot, size))
+            {
                 mapping.insert((slot, size), next);
                 next += size;
             }
@@ -3584,7 +3728,9 @@ fn remove_unused_local_variables(
     }
     for insn in &mut insns {
         match insn {
-            Insn::Var(_, slot) | Insn::Iinc(slot, _) => *slot = remapping[*slot as usize],
+            Insn::Var(_, slot) | Insn::Iinc(slot, _) if !is_captured_wide_slot(*slot) => {
+                *slot = remapping[*slot as usize]
+            }
             _ => {}
         }
     }
@@ -4666,6 +4812,27 @@ fn expression_inner<'a>(
     }
     // A constant numeric operation or conversion is one value: kotlinc folds `2.5 + 2` to `ldc2_w 4.5`,
     // `2.5f * 2` to `ldc 5.0f` and `2.5.toInt()` to `iconst_2` (`folded_number`).
+    // A constant `String` member is one value too: `"ab"[1]` is `bipush 98`, `"x".plus("y").length` is `iconst_2`
+    // (`folded_string_member`; the `Char` and `Boolean` results keep their descriptor).
+    if let Expr::Call { .. } | Expr::GetProperty { .. } = expr
+        && let Some(value) = folded_string_call(expr, facades)
+    {
+        return Ok(match &value {
+            Constant::Int(n) => {
+                code.push_int(*n);
+                match descriptor(&expr.ty())?.as_str() {
+                    "C" => "C",
+                    "Z" => "Z",
+                    _ => "I",
+                }
+            }
+            _ => {
+                push_constant(code, &value, "Ljava/lang/String;");
+                "Ljava/lang/String;"
+            }
+        }
+        .to_owned());
+    }
     if let Expr::Call { .. } = expr
         && let Some(value) = folded_call(expr, facades)
     {
@@ -6196,6 +6363,10 @@ fn expression_inner<'a>(
             target,
             ..
         } => {
+            if let Some(holds) = constant_instance(expr, facades) {
+                code.push_int(i32::from(holds));
+                return Ok("Z".to_owned());
+            }
             instance_test(code, facades, operand, target)?;
             Ok("Z".to_owned())
         }
@@ -8593,6 +8764,15 @@ fn folded_call(expr: &Expr<'_>, facades: &Module<'_>) -> Option<Constant> {
     folded_number(expr, &lookup)
 }
 
+/// `folded_string_member` with the module's `const val`s resolved.
+fn folded_string_call(expr: &Expr<'_>, facades: &Module<'_>) -> Option<Constant> {
+    let lookup = |symbol: &kt_front::symbols::PropertySymbol<'_>| {
+        let (owner, name) = const_key(symbol, &|file| facades[file].clone())?;
+        facades.const_value(&owner, &name)
+    };
+    folded_string_member(expr, &lookup)
+}
+
 /// The `Int` value of a constant expression whose `const val`s are resolved by `lookup`.
 fn constant_int_with(expr: &Expr<'_>, lookup: ConstLookup<'_>) -> Option<i32> {
     match expr {
@@ -8992,11 +9172,148 @@ fn constant_strings(
         let (owner, name) = const_key(symbol, &|file| facades[file].clone())?;
         facades.const_value(&owner, &name)
     };
-    let text = |expr: &Expr<'_>| match const_property_value_in(expr, &lookup)? {
+    let text = |expr: &Expr<'_>| constant_string_text(expr, &lookup);
+    Some((text(left)?, text(right)?))
+}
+
+/// The text of a constant `String` expression: a literal, a template or `const val` (`const_property_value_in`), or
+/// a `String` member that kotlinc folds (`toString()` and `plus(x)` of constants, see `folded_string_member`).
+// Kotlin: analysis/stubs/testData/builtins/stubs/kotlin.kotlin_builtins.decompiled.text.kt (`String.plus`, `toString`,
+// `get`, `equals`, `length` are `@IntrinsicConstEvaluation` at 9180ce6a); evaluated by
+// compiler/ir/ir.interpreter/src/org/jetbrains/kotlin/ir/interpreter/checker/EvaluationMode.kt:OnlyIntrinsicConst.
+fn constant_string_text(expr: &Expr<'_>, lookup: ConstLookup<'_>) -> Option<String> {
+    if let Expr::Call {
+        function,
+        dispatch: Some(receiver),
+        extension: None,
+        args,
+        safe: false,
+        ..
+    } = expr
+        && matches!(&function.owner, Owner::Class(class) if class.internal_name() == "kotlin/String")
+    {
+        let text = constant_string_text(receiver, lookup)?;
+        return match (function.name.as_str(), args.as_slice()) {
+            ("toString", []) => Some(text),
+            ("plus", [Argument::Value(argument)]) => {
+                let value = const_property_value_in(argument, lookup)?;
+                let ty = descriptor(&argument.ty()).ok()?;
+                Some(format!("{text}{}", constant_value_text(&value, &ty)?))
+            }
+            _ => None,
+        };
+    }
+    match const_property_value_in(expr, lookup)? {
         Constant::String(text) => Some(text),
         _ => None,
+    }
+}
+
+/// A `String` member of a constant `String` receiver that kotlinc folds: `get(i)` (a `Char`, in bounds only),
+/// `equals(x)` (a constant `String` or `null`), `length` (an `Int`), and `toString()` and `plus(x)` (a `String`).
+/// `None` when the call is not one of these, or an operand is not constant (`"ab".equals("ab", ignoreCase = true)`
+/// stays a call).
+// Kotlin: analysis/stubs/testData/builtins/stubs/kotlin.kotlin_builtins.decompiled.text.kt (`get`, `equals`, `length`
+// are `@IntrinsicConstEvaluation`). Derived from kotlinc output (probe `p1`: `"ab"[1]` is `bipush 98`, `"abc".equals("abd")`
+// is `iconst_0`, `"ab".equals(null)` is `iconst_0`, `"x".plus("y").length` is `iconst_2`, `"x".plus(1).toString()` is `ldc "x1"`).
+fn folded_string_member(expr: &Expr<'_>, lookup: ConstLookup<'_>) -> Option<Constant> {
+    match expr {
+        Expr::Call {
+            function,
+            dispatch: Some(receiver),
+            extension: None,
+            args,
+            safe: false,
+            ..
+        } if matches!(&function.owner, Owner::Class(class) if class.internal_name() == "kotlin/String") => {
+            match (function.name.as_str(), args.as_slice()) {
+                ("get", [Argument::Value(index)]) => {
+                    let text = constant_string_text(receiver, lookup)?;
+                    let index = constant_int_with(index, lookup)?;
+                    let unit = *text
+                        .encode_utf16()
+                        .collect::<Vec<u16>>()
+                        .get(usize::try_from(index).ok()?)?;
+                    Some(Constant::Int(i32::from(unit)))
+                }
+                ("equals", [Argument::Value(other)]) => {
+                    let text = constant_string_text(receiver, lookup)?;
+                    if let Expr::Const {
+                        value: kt_front::fir::Constant::Null,
+                        ..
+                    } = other
+                    {
+                        return Some(Constant::Int(0));
+                    }
+                    let other = constant_string_text(other, lookup)?;
+                    Some(Constant::Int(i32::from(text == other)))
+                }
+                ("toString" | "plus", _) => {
+                    constant_string_text(expr, lookup).map(Constant::String)
+                }
+                _ => None,
+            }
+        }
+        Expr::GetProperty {
+            property: kt_front::fir::PropertyTarget::Property(symbol),
+            dispatch: Some(receiver),
+            extension: None,
+            ..
+        } if symbol.name == "length"
+            && matches!(&symbol.owner, Owner::Class(class) if class.internal_name() == "kotlin/String") =>
+        {
+            let text = constant_string_text(receiver, lookup)?;
+            Some(Constant::Int(text.encode_utf16().count() as i32))
+        }
+        // `"abc"[1].code` is the `Int` of a folded `Char` (the `code` of a `Char` operand, as `'a'.code`).
+        Expr::GetProperty {
+            property: kt_front::fir::PropertyTarget::Property(symbol),
+            extension: Some(receiver),
+            dispatch: None,
+            ..
+        } if symbol.name == "code"
+            && matches!(symbol.origin, Origin::Builtin | Origin::Kotlin)
+            && descriptor(&receiver.ty()).ok()?.as_str() == "C" =>
+        {
+            match folded_string_member(receiver, lookup)? {
+                Constant::Int(n) => Some(Constant::Int(n)),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+/// `x is String` and `x !is String` on a constant `String` `x`: kotlinc folds the test to its result, for a `String`
+/// target only (`"s" is String?` too). `"s" is Any`, `is CharSequence` and `is Comparable<*>` are not folded and stay
+/// `instanceof`. Derived from kotlinc output (probe `p1`: `"s" is String` `iconst_1`, `!is String` `iconst_0`,
+/// `"s" is CharSequence` `instanceof`). The interpreter's `INSTANCEOF` is `isSubtypeOf`
+/// (compiler/ir/ir.interpreter/src/org/jetbrains/kotlin/ir/interpreter/IrInterpreter.kt); why the supertypes of a
+/// `String` constant fail there is not traced.
+fn constant_instance(expr: &Expr<'_>, facades: &Module<'_>) -> Option<bool> {
+    let Expr::TypeOp {
+        operator,
+        operand,
+        target,
+        ..
+    } = expr
+    else {
+        return None;
     };
-    Some((text(left)?, text(right)?))
+    let negated = match operator {
+        kt_front::fir::TypeOperator::Is => false,
+        kt_front::fir::TypeOperator::NotIs => true,
+        _ => return None,
+    };
+    if bound_class(target).ok()? != "java/lang/String" {
+        return None;
+    }
+    let lookup = |symbol: &kt_front::symbols::PropertySymbol<'_>| {
+        let (owner, name) = const_key(symbol, &|file| facades[file].clone())?;
+        facades.const_value(&owner, &name)
+    };
+    constant_string_text(operand, &lookup)?;
+    Some(!negated)
 }
 
 fn constant_comparison(expr: &Expr<'_>, facades: &Module<'_>) -> Option<bool> {
@@ -12248,6 +12565,30 @@ fn flatten_array_of_spreads<'s, 'a>(
 /// The array of a `vararg` parameter: an empty one is `anewarray` of no elements; otherwise the
 /// array is kept in a temporary while each element is stored, as kotlinc does. Reference elements
 /// only; spread arguments (`*array`) are not lowered yet.
+/// Whether a `vararg` of this element is a primitive array (`IntArray`), whose metadata type has no type
+/// arguments (kotlinc: the `Array<out Int>` of a primitive `vararg` is an `IntArray` on the JVM, derived from
+/// kotlinc output, `vsum` of `vararg xs: Int`).
+pub fn is_primitive_vararg(element: &Type) -> bool {
+    descriptor(element).is_ok_and(|d| d.len() == 1)
+}
+
+/// The class of a `vararg`'s array in the metadata: `kotlin/IntArray` for `Int`, `kotlin/Array` otherwise
+/// (kotlinc's predefined string of the primitive array, derived from kotlinc output, `vsum`).
+pub fn vararg_class_name(element: &Type) -> String {
+    let name = match descriptor(element).as_deref() {
+        Ok("Z") => "BooleanArray",
+        Ok("C") => "CharArray",
+        Ok("F") => "FloatArray",
+        Ok("D") => "DoubleArray",
+        Ok("B") => "ByteArray",
+        Ok("S") => "ShortArray",
+        Ok("I") => "IntArray",
+        Ok("J") => "LongArray",
+        _ => return "kotlin/Array".to_owned(),
+    };
+    format!("kotlin/{name}")
+}
+
 pub(crate) fn vararg_array<'a>(
     code: &mut Code<'a>,
     facades: &Module<'a>,
@@ -12847,6 +13188,9 @@ fn wide_box_shift(boxes: &[u16]) -> impl Fn(i32) -> i32 {
     boxes.sort_unstable();
     boxes.dedup();
     move |slot: i32| {
+        if is_captured_wide_slot(slot) {
+            return slot;
+        }
         slot + boxes
             .iter()
             .filter(|&&box_slot| i32::from(box_slot) < slot)
@@ -12862,7 +13206,9 @@ fn widen_wide_boxes(
     let insns = insns
         .into_iter()
         .map(|insn| match insn {
-            Insn::Var(opcode, slot) => Insn::Var(opcode, shift(slot)),
+            Insn::Var(opcode, slot) if !is_captured_wide_slot(slot) => {
+                Insn::Var(opcode, shift(slot))
+            }
             Insn::Iinc(slot, increment) => Insn::Iinc(shift(slot), increment),
             other => other,
         })
@@ -12870,7 +13216,9 @@ fn widen_wide_boxes(
     let locals = locals
         .into_iter()
         .map(|mut local| {
-            local.index = shift(local.index);
+            if !is_captured_wide_slot(local.index) {
+                local.index = shift(local.index);
+            }
             local
         })
         .collect();
@@ -16238,6 +16586,20 @@ fn when_expression<'a>(
             int_when(code, facades, variable, slot, branches, result, None)?;
             return Ok(result.unwrap_or("V").to_owned());
         }
+        // The same over a non-null `String` local: `string_when` switches on its `hashCode()` and reads the local
+        // in each `equals`, no copy (the subject's temporary is the local itself).
+        if let Some((variable, slot, cases)) = string_switch_variable(code, branches) {
+            string_when(
+                code,
+                facades,
+                variable,
+                (slot, false),
+                branches,
+                &cases,
+                result,
+            )?;
+            return Ok(result.unwrap_or("V").to_owned());
+        }
         conditional_when(code, facades, branches, result, exhaustive, line, true)?;
         return Ok(result.unwrap_or("V").to_owned());
     };
@@ -16513,7 +16875,15 @@ fn when_expression<'a>(
         )?;
     } else if descriptor == "Ljava/lang/String;"
         && !is_nullable(&value.ty())
-        && let Some(cases) = string_switch_cases(branches, *temporary)
+        && let Some(cases) = string_switch_cases(
+            branches.iter().enumerate().flat_map(|(index, branch)| {
+                branch
+                    .conditions
+                    .iter()
+                    .map(move |condition| (index, condition))
+            }),
+            *temporary,
+        )
     {
         string_when(
             code,
@@ -16609,6 +16979,53 @@ fn switch_variable(
     }
     let (slot, descriptor) = code.slots.get(&variable)?;
     (descriptor == "I" || descriptor == "C").then_some((variable, *slot))
+}
+
+/// The cases of a `String` switch: each constant with the index of its branch.
+type StringCases = Vec<(String, usize)>;
+
+/// The local a subject-less `when` switches on as a `String`: every condition (`||` leaves included) is
+/// `local == "constant"` on one non-null `String` local, in more than two hash buckets (`string_switch_cases`,
+/// as for a `when` over the subject). Returns the local, its slot and the cases.
+// Kotlin: compiler/ir/backend.jvm/codegen/src/org/jetbrains/kotlin/backend/jvm/codegen/SwitchGenerator.kt:SwitchGenerator.generate
+// Kotlin: compiler/ir/backend.jvm/codegen/src/org/jetbrains/kotlin/backend/jvm/codegen/SwitchGenerator.kt:generatePrimitiveSwitch
+// Kotlin: compiler/ir/backend.jvm/codegen/src/org/jetbrains/kotlin/backend/jvm/codegen/SwitchGenerator.kt:StringSwitch.shouldOptimize
+fn string_switch_variable(
+    code: &Code<'_>,
+    branches: &[kt_front::fir::WhenBranch<'_>],
+) -> Option<(LocalId, u16, StringCases)> {
+    let leaves = || {
+        branches.iter().enumerate().flat_map(|(index, branch)| {
+            branch
+                .conditions
+                .iter()
+                .flat_map(or_leaves)
+                .map(move |condition| (index, condition))
+        })
+    };
+    // The subject is the left side of the first condition, a non-null `String` local.
+    let (_, first) = leaves().next()?;
+    let Expr::Equality {
+        operator: kt_front::fir::EqualityOperator::Equals,
+        left,
+        ..
+    } = first
+    else {
+        return None;
+    };
+    let Expr::GetLocal { id, ty, .. } = &**left else {
+        return None;
+    };
+    if is_nullable(ty) || code.shared_locals.contains(id) {
+        return None;
+    }
+    let variable = *id;
+    let (slot, descriptor) = code.slots.get(&variable)?;
+    if descriptor != "Ljava/lang/String;" {
+        return None;
+    }
+    let cases = string_switch_cases(leaves(), variable)?;
+    Some((variable, *slot, cases))
 }
 
 /// `when` over an `Int` subject. One constant is an `if`; two or more are a `tableswitch`, or a
@@ -16758,26 +17175,27 @@ fn int_when<'a>(
 /// of its branch, in condition order, a repeated constant kept only at its first branch.
 // Kotlin: compiler/ir/backend.jvm/codegen/src/org/jetbrains/kotlin/backend/jvm/codegen/SwitchGenerator.kt:generatePrimitiveSwitch
 // Kotlin: compiler/ir/backend.jvm/codegen/src/org/jetbrains/kotlin/backend/jvm/codegen/SwitchGenerator.kt:StringSwitch.shouldOptimize
-fn string_switch_cases(
-    branches: &[kt_front::fir::WhenBranch<'_>],
+fn string_switch_cases<'b, 'a>(
+    conditions: impl Iterator<Item = (usize, &'b Expr<'a>)>,
     temporary: LocalId,
-) -> Option<Vec<(String, usize)>> {
+) -> Option<Vec<(String, usize)>>
+where
+    'a: 'b,
+{
     let mut cases: Vec<(String, usize)> = Vec::new();
-    for (index, branch) in branches.iter().enumerate() {
-        for condition in &branch.conditions {
-            let Ok(InstanceCheck::Equals(
-                Expr::Const {
-                    value: kt_front::fir::Constant::String(text),
-                    ..
-                },
-                false,
-            )) = instance_check(condition, temporary)
-            else {
-                return None;
-            };
-            if !cases.iter().any(|(case, _)| case == text) {
-                cases.push((text.clone(), index));
-            }
+    for (index, condition) in conditions {
+        let Ok(InstanceCheck::Equals(
+            Expr::Const {
+                value: kt_front::fir::Constant::String(text),
+                ..
+            },
+            false,
+        )) = instance_check(condition, temporary)
+        else {
+            return None;
+        };
+        if !cases.iter().any(|(case, _)| case == text) {
+            cases.push((text.clone(), index));
         }
     }
     let mut hashes: Vec<i32> = cases
@@ -17558,7 +17976,9 @@ fn condition_value<'a>(
     expr: &Expr<'a>,
 ) -> Result<String, String> {
     use kt_front::fir::EqualityOperator as Eq;
-    if let Some(holds) = constant_comparison(expr, facades) {
+    if let Some(holds) =
+        constant_comparison(expr, facades).or_else(|| constant_instance(expr, facades))
+    {
         code.push_int(i32::from(holds));
         return Ok("Z".to_owned());
     }
@@ -17903,8 +18323,9 @@ fn jump<'a>(
 ) -> Result<(), String> {
     use kt_front::fir::{ComparisonOperator as Cmp, EqualityOperator as Eq};
     // A comparison of two constants is a constant: kotlinc folds it, so the jump is a `goto` or nothing.
-    if let Some(holds) =
-        constant_comparison(condition, facades).or_else(|| primitive_null_test(condition))
+    if let Some(holds) = constant_comparison(condition, facades)
+        .or_else(|| constant_instance(condition, facades))
+        .or_else(|| primitive_null_test(condition))
     {
         if holds == when_true {
             code.insn(Insn::Jump(op::GOTO, label));
@@ -19362,34 +19783,49 @@ fn statement_after<'a>(
                     }
                 };
                 // The `Ref` cell class of the local's kind is listed in the `InnerClasses` (derived from kotlinc
-                // output for `Int`, `Long`, `Double` and a reference; other kinds are not measured).
-                // Only `Int` is measured (the slot order of several kinds is not, row 15r44c3).
+                // output for `Int`, `Long`, `Double` and a reference; other kinds are not measured, row 15r44c3).
                 let cell = match zero.as_str() {
                     "I" => "IntRef",
+                    "J" => "LongRef",
+                    "D" => "DoubleRef",
+                    d if d.starts_with('L') || d.starts_with('[') => "ObjectRef",
                     _ => {
                         return Err(format!(
                             "line {declaration_line}: a `var` of this type written or read in an inlined lambda is not lowered yet (row 15r44c3)"
                         ));
                     }
                 };
+                let object_cell = cell == "ObjectRef";
                 let cell = format!("kotlin/jvm/internal/Ref${cell}");
                 if !code.inline_refs.contains(&cell) {
                     code.inline_refs.push(cell);
                 }
                 let slot = match reserved {
                     Some(slot) => slot,
+                    // A wide `var` takes its slot after `maxLocals` (`place_captured_wide`).
+                    None if matches!(zero.as_str(), "J" | "D") => code.captured_wide_slot(),
                     None => code.temporary(&zero),
                 };
-                match zero.as_str() {
-                    "J" => code.op(op::LCONST_0),
-                    "F" => code.op(op::FCONST_0),
-                    "D" => code.op(op::DCONST_0),
-                    "I" | "Z" | "B" | "S" | "C" => code.push_int(0),
-                    _ => code.op(op::ACONST_NULL),
+                // An `Int` or `Long` `var` initialized with zero keeps one store: kotlinc writes the zero store and the
+                // initializer's identical pair once (derived from kotlinc output: `var r = 0` in `repeat { r = r + 2 }`
+                // and `var x = 0` in `sumOf { x += it }`, sweep `v28`; `var r = 0L`, probe `q5`).
+                if !zero_store_once(&zero, value) {
+                    match zero.as_str() {
+                        "J" => code.op(op::LCONST_0),
+                        "F" => code.op(op::FCONST_0),
+                        "D" => code.op(op::DCONST_0),
+                        "I" | "Z" | "B" | "S" | "C" => code.push_int(0),
+                        _ => code.op(op::ACONST_NULL),
+                    }
+                    code.store(&zero, slot);
                 }
-                code.store(&zero, slot);
                 let start = code.here();
                 code.declare_at(*id, &zero, slot, start);
+                // The table describes a reference `var` as its `Ref` cell's element, `Object`
+                // (`CapturedVarsOptimizationMethodTransformer.rewriteRefValue`).
+                if object_cell && let Some(node) = code.open.last_mut() {
+                    node.descriptor = OBJECT_DESCRIPTOR.to_owned();
+                }
                 Some((slot, zero))
             } else {
                 None
@@ -19584,7 +20020,21 @@ fn statement_after<'a>(
                 (reserved, _) => reserved,
             };
             match (defaulted, reserved) {
-                (Some((slot, _)), _) => code.store(&descriptor, slot),
+                (Some((slot, zero)), _) => {
+                    code.store(&descriptor, slot);
+                    // The one store of a zero-initialized `var` is the initializer's, so its live range starts after it.
+                    if zero_store_once(&zero, value) {
+                        let start = code.here();
+                        if let Some(node) = code
+                            .open
+                            .iter_mut()
+                            .rev()
+                            .find(|node| node.index == i32::from(slot))
+                        {
+                            node.start = start;
+                        }
+                    }
+                }
                 (None, Some(slot)) => {
                     code.store(&descriptor, slot);
                     let start = code.here();
@@ -20022,6 +20472,9 @@ fn set_local<'a>(
         ] = args.as_slice()
         && (function.name == "plus" || function.name == "minus")
         && !matches!(receiver.ty(), Type::Flexible(..))
+        // A `var` that an inlined lambda writes is a `Ref` cell while kotlinc generates the lambda, so its
+        // assignment is not an `iinc` (`iload; iconst_2; iadd; istore`, derived from kotlinc output, probe `f3`).
+        && !(code.inline_lambda_depth > 0 && code.defaulted_locals.contains(&id))
     {
         let delta = if function.name == "plus" {
             *amount

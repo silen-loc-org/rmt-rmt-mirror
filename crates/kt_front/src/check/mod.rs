@@ -323,6 +323,8 @@ pub struct Checker<'s, 'a> {
     pub locals: Vec<Local>,
     /// The `val`s initialized with the `null` literal: `x == null` on one is `true` (kotlinc folds it).
     pub null_vals: std::collections::HashSet<LocalId>,
+    /// The `val`s of a nullable `String` initialized with a `String` literal: a safe call on one is not null-tested.
+    pub nonnull_vals: std::collections::HashSet<LocalId>,
     pub scopes: Vec<LocalScope<'a>>,
     pub tower: Vec<TowerElement>,
     pub flow: Vec<HashMap<FlowKey, Type>>,
@@ -558,6 +560,7 @@ impl<'s, 'a> Checker<'s, 'a> {
             context,
             locals: Vec::new(),
             null_vals: std::collections::HashSet::new(),
+            nonnull_vals: std::collections::HashSet::new(),
             scopes: Vec::new(),
             tower,
             flow: vec![HashMap::new()],

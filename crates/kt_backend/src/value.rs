@@ -603,6 +603,7 @@ pub fn value_class<'a>(
         annotations: Vec::new(),
     };
     let property_signature = PropertySignature {
+        enum_constructor: false,
         enhanced: false,
         order: 0,
         declared: 0,

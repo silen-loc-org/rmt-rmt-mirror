@@ -2708,12 +2708,146 @@ fn eliminate_body_temporaries(insns: Vec<Insn>) -> Vec<Insn> {
     out
 }
 
+/// The classes whose value an iterator is taken from for kotlinc's `ProgressionIteratorBasicValue`: a range or
+/// progression cast to `Iterable` keeps its type.
+const PROGRESSION_CASTS: [&str; 5] = [
+    "java/lang/Iterable",
+    "kotlin/ranges/IntProgression",
+    "kotlin/ranges/IntRange",
+    "kotlin/ranges/LongProgression",
+    "kotlin/ranges/LongRange",
+];
+
+/// The kind of the range that the value the instruction at `end` pushes is: a load of a range slot, or such a load cast
+/// to `Iterable`, `IntProgression` or `IntRange`.
+fn range_value_kind(insns: &[Insn], end: usize, ranges: &HashMap<i32, char>) -> Option<char> {
+    match &insns[end] {
+        Insn::Var(op::ALOAD, slot) => ranges.get(slot).copied(),
+        Insn::Type(op::CHECKCAST, class) if PROGRESSION_CASTS.contains(&class.as_str()) => {
+            match end.checked_sub(1).map(|previous| &insns[previous]) {
+                Some(Insn::Var(op::ALOAD, slot)) => ranges.get(slot).copied(),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+/// The index of the instruction after `index` that is not a label.
+fn next_real(insns: &[Insn], index: usize) -> Option<usize> {
+    (index + 1..insns.len()).find(|&j| !matches!(insns[j], Insn::Label(_)))
+}
+
+/// The `Iterator.next` calls, in an expansion's instructions, of an iterator that kotlinc reads as a primitive: the
+/// iterator of an `IntRange`, `IntProgression` or `LongRange` (`iterator()` called on a range or a copy of it), kept
+/// in a local that only `hasNext` and `next` read. `receivers` are the slots that hold the receiver of the expansion,
+/// with the primitive of its range. A range that is stored from any other value is no range, and an iterator that any
+/// other use reads is tainted: its calls stay. Returns each call's primitive. Derived from kotlinc output
+/// (`(2 until n).none { }`, sweep `v11`: `checkcast IntIterator; nextInt`; `(2L until n).none { }`: `LongIterator;
+/// nextLong`).
+// Kotlin: compiler/backend/src/org/jetbrains/kotlin/codegen/optimization/boxing/BoxingInterpreter.kt:naryOperation
+// Kotlin: compiler/backend/src/org/jetbrains/kotlin/codegen/optimization/boxing/ProgressionIteratorBasicValue.kt:byProgressionClassType
+fn progression_next_calls(insns: &[Insn], receivers: &[(u32, char)]) -> HashMap<usize, char> {
+    // The slots that hold a range, with the primitive of its elements: the receivers, and the slots stored from a range.
+    let mut ranges: HashMap<i32, char> = receivers
+        .iter()
+        .map(|(slot, kind)| (*slot as i32, *kind))
+        .collect();
+    let mut converged = false;
+    for _ in 0..8 {
+        let mut next = ranges.clone();
+        for (index, insn) in insns.iter().enumerate() {
+            if let Insn::Var(op::ASTORE, slot) = insn
+                && index > 0
+                && let Some(kind) = range_value_kind(insns, index - 1, &ranges)
+            {
+                next.insert(*slot, kind);
+            }
+        }
+        for (index, insn) in insns.iter().enumerate() {
+            if let Insn::Var(opcode, slot) = insn
+                && (op::ISTORE..=op::ASTORE).contains(opcode)
+                && !(*opcode == op::ASTORE
+                    && index > 0
+                    && range_value_kind(insns, index - 1, &ranges).is_some())
+            {
+                next.remove(slot);
+            }
+        }
+        if next == ranges {
+            converged = true;
+            break;
+        }
+        ranges = next;
+    }
+    if !converged {
+        return HashMap::new();
+    }
+    // The `iterator()` calls on a range, and the locals they store their iterator in, with the primitive.
+    let mut iterator_calls: HashMap<usize, char> = HashMap::new();
+    let mut iterator_slots: HashMap<i32, char> = HashMap::new();
+    for (index, insn) in insns.iter().enumerate() {
+        if let Insn::Method(op::INVOKEINTERFACE, owner, name, descriptor, _) = insn
+            && owner == "java/lang/Iterable"
+            && name == "iterator"
+            && descriptor == "()Ljava/util/Iterator;"
+            && index > 0
+            && let Some(kind) = range_value_kind(insns, index - 1, &ranges)
+            && let Some(store) = next_real(insns, index)
+            && let Insn::Var(op::ASTORE, slot) = &insns[store]
+        {
+            iterator_calls.insert(index, kind);
+            iterator_slots.insert(*slot, kind);
+        }
+    }
+    // An iterator local is used only by `hasNext` and `next`, and is stored only from a range's `iterator()`.
+    let mut nexts: HashMap<usize, char> = HashMap::new();
+    for (slot, kind) in iterator_slots {
+        let mut calls = Vec::new();
+        let mut usable = true;
+        for (index, insn) in insns.iter().enumerate() {
+            match insn {
+                Insn::Var(op::ASTORE, stored) if *stored == slot => {
+                    if !(index > 0 && iterator_calls.get(&(index - 1)) == Some(&kind)) {
+                        usable = false;
+                    }
+                }
+                Insn::Var(_, loaded) if *loaded == slot => {
+                    let Some(call) = next_real(insns, index) else {
+                        usable = false;
+                        break;
+                    };
+                    match &insns[call] {
+                        Insn::Method(op::INVOKEINTERFACE, owner, name, descriptor, _)
+                            if owner == "java/util/Iterator"
+                                && name == "hasNext"
+                                && descriptor == "()Z" => {}
+                        Insn::Method(op::INVOKEINTERFACE, owner, name, descriptor, _)
+                            if owner == "java/util/Iterator"
+                                && name == "next"
+                                && descriptor == "()Ljava/lang/Object;" =>
+                        {
+                            calls.push(call);
+                        }
+                        _ => usable = false,
+                    }
+                }
+                _ => {}
+            }
+        }
+        if usable {
+            nexts.extend(calls.into_iter().map(|call| (call, kind)));
+        }
+    }
+    nexts
+}
+
 /// The result of a scan for boxed primitives: the instructions that the rewrite removes or replaces, the
 /// number of boxes among them, and the locals that hold a boxed value in some store with the primitive
 /// each one holds (`I`, `J` or `D`).
 struct BoxScan {
     removed: Vec<bool>,
-    replaced: Vec<Option<Insn>>,
+    replaced: Vec<Option<Vec<Insn>>>,
     boxes: usize,
     unboxed: HashMap<i32, char>,
 }
@@ -2762,7 +2896,11 @@ fn record_box(unboxed: &mut HashMap<i32, char>, slot: i32, kind: char) -> Option
 /// primitive, which the rewrite turns into the primitive. The state is per store, not per slot: a load
 /// reads the kind of the last store to its slot before it (a slot may hold an `Object` for one value and a
 /// boxed `Int` for the next, as kotlinc reuses slots). `seeds` are slots that hold a box from the start.
-fn scan_boxes(insns: &[Insn], seeds: &[(u32, char)]) -> Option<BoxScan> {
+fn scan_boxes(
+    insns: &[Insn],
+    seeds: &[(u32, char)],
+    progression_nexts: &HashMap<usize, char>,
+) -> Option<BoxScan> {
     let mut scan = BoxScan {
         removed: vec![false; insns.len()],
         replaced: vec![None; insns.len()],
@@ -2860,7 +2998,7 @@ fn scan_boxes(insns: &[Insn], seeds: &[(u32, char)]) -> Option<BoxScan> {
                             'D' => op::DLOAD,
                             _ => op::ILOAD,
                         };
-                        scan.replaced[index] = Some(Insn::Var(load, *slot));
+                        scan.replaced[index] = Some(vec![Insn::Var(load, *slot)]);
                         record_box(&mut scan.unboxed, *slot, kind)?;
                         stack.push(Some(kind));
                     } else {
@@ -2885,7 +3023,7 @@ fn scan_boxes(insns: &[Insn], seeds: &[(u32, char)]) -> Option<BoxScan> {
                                 'D' => op::DSTORE,
                                 _ => op::ISTORE,
                             };
-                            scan.replaced[index] = Some(Insn::Var(store, *slot));
+                            scan.replaced[index] = Some(vec![Insn::Var(store, *slot)]);
                             record_box(&mut scan.unboxed, *slot, kind)?;
                         } else {
                             plain_stored.insert(*slot);
@@ -2990,7 +3128,7 @@ fn scan_boxes(insns: &[Insn], seeds: &[(u32, char)]) -> Option<BoxScan> {
                     // two `int`s (kotlinc's `RedundantBoxingMethodTransformer` compares them directly).
                     stack.truncate(stack.len() - 2);
                     scan.removed[index] = true;
-                    scan.replaced[index + 1] = Some(Insn::Jump(
+                    scan.replaced[index + 1] = Some(vec![Insn::Jump(
                         match *jump {
                             op::IFEQ => op::IF_ICMPEQ,
                             op::IFNE => op::IF_ICMPNE,
@@ -3000,12 +3138,34 @@ fn scan_boxes(insns: &[Insn], seeds: &[(u32, char)]) -> Option<BoxScan> {
                             _ => op::IF_ICMPLE,
                         },
                         *target,
-                    ));
+                    )]);
                     if stack.iter().any(Option::is_some) {
                         return None;
                     }
                     index += 2;
                     continue;
+                } else if let Some(kind) = progression_nexts.get(&index).copied() {
+                    // The `next()` of a progression's iterator: its element is read as the primitive
+                    // (`checkcast IntIterator; invokevirtual nextInt()I`, `LongIterator.nextLong()J`), so the box goes.
+                    // Kotlin: compiler/backend/src/org/jetbrains/kotlin/codegen/optimization/boxing/BoxingInterpreter.kt:naryOperation
+                    // Kotlin: compiler/backend/src/org/jetbrains/kotlin/codegen/optimization/boxing/RedundantBoxingMethodTransformer.kt:transform
+                    let (iterator, accessor, desc) = match kind {
+                        'J' => ("kotlin/collections/LongIterator", "nextLong", "()J"),
+                        _ => ("kotlin/collections/IntIterator", "nextInt", "()I"),
+                    };
+                    take_plain(&mut stack, 1)?;
+                    stack.push(Some(kind));
+                    scan.replaced[index] = Some(vec![
+                        Insn::Type(op::CHECKCAST, iterator.to_owned()),
+                        Insn::Method(
+                            op::INVOKEVIRTUAL,
+                            iterator.to_owned(),
+                            accessor.to_owned(),
+                            desc.to_owned(),
+                            false,
+                        ),
+                    ]);
+                    scan.boxes += 1;
                 } else {
                     take_plain(&mut stack, args.len() + receiver)?;
                     if result.is_some() {
@@ -3062,29 +3222,47 @@ fn scan_boxes(insns: &[Insn], seeds: &[(u32, char)]) -> Option<BoxScan> {
 // the lambda's unboxing read the `int`; `fold(0.0)` the same with `dstore`/`doubleValue` (fixture `inlslots15u13e`);
 // the pinned sources are not fetched here)
 /// The rewritten instructions, the locals that now hold a primitive with its kind, and the removed instructions.
-type BoxRewrite = (Vec<Insn>, HashMap<i32, char>, Vec<bool>);
+type BoxRewrite = (Vec<Insn>, HashMap<i32, char>, Vec<usize>);
 
-fn unbox_erased_locals(insns: &[Insn], seeds: &[(u32, char)]) -> Option<BoxRewrite> {
-    let scan = scan_boxes(insns, seeds)?;
+/// The rewritten instructions, the locals with their kinds, and for each instruction the number of instructions it
+/// became (0 removed, 2 split in two, as `next` becomes `checkcast IntIterator; nextInt`).
+fn unbox_erased_locals(
+    insns: &[Insn],
+    seeds: &[(u32, char)],
+    receivers: &[(u32, char)],
+) -> Option<BoxRewrite> {
+    let nexts = progression_next_calls(insns, receivers);
+    let scan = scan_boxes(insns, seeds, &nexts)?;
     if scan.boxes == 0 {
         return None;
     }
     let mut out = Vec::with_capacity(insns.len());
+    let mut counts = Vec::with_capacity(insns.len());
     for (index, insn) in insns.iter().enumerate() {
         if scan.removed[index] {
+            counts.push(0);
             continue;
         }
-        out.push(match &scan.replaced[index] {
-            Some(replacement) => replacement.clone(),
-            None => insn.clone(),
-        });
+        match &scan.replaced[index] {
+            Some(replacement) => {
+                counts.push(replacement.len());
+                out.extend(replacement.iter().cloned());
+            }
+            None => {
+                counts.push(1);
+                out.push(insn.clone());
+            }
+        }
     }
-    Some((out, scan.unboxed, scan.removed))
+    Some((out, scan.unboxed, counts))
 }
 
 /// The slot of a body's local (`slot`) once the wide locals `wide` (their first slots) took one more slot each
 /// below it: a slot above a wide local moves up by one.
 fn shift_past(wide: &[i32], slot: i32) -> i32 {
+    if crate::code::is_captured_wide_slot(slot) {
+        return slot;
+    }
     slot + wide.iter().filter(|wide| **wide < slot).count() as i32
 }
 
@@ -6547,44 +6725,59 @@ fn expand_call<'a>(
     }
     let mut trailing_unbox = false;
     {
-        let mut removed_flags: Option<Vec<bool>> = None;
+        let mut removed_flags: Option<Vec<usize>> = None;
         // The receiver's code, before the first argument, is kept as it is (see `arg_start`).
         let head = arg_start.map_or(0, |start| start - emit_start);
+        // The slot of an `IntRange` or `IntProgression` receiver: its iterator's elements are read as `int`s
+        // (`progression_next_calls`).
+        let progression_receivers: Vec<(u32, char)> = match receiver {
+            Some(receiver) => match code::descriptor(&receiver.ty()).as_deref() {
+                Ok("Lkotlin/ranges/IntRange;" | "Lkotlin/ranges/IntProgression;") => {
+                    vec![(u32::from(new_slot(slot_of[0])), 'I')]
+                }
+                Ok("Lkotlin/ranges/LongRange;" | "Lkotlin/ranges/LongProgression;") => {
+                    vec![(u32::from(new_slot(slot_of[0])), 'J')]
+                }
+                _ => Vec::new(),
+            },
+            None => Vec::new(),
+        };
         code.rewrite_insns_from(emit_start, |region| {
             let (prefix, emitted) = region.split_at(head);
-            let (rewritten, slots, removed) = match unbox_erased_locals(emitted, &boxed_slots) {
-                Some(found) => found,
-                None => {
-                    // The value of a type parameter's call is an `int` when the expansion's box is the
-                    // last thing on the stack: the unboxing the caller would write (`checkcast Number;
-                    // intValue`) goes into the expansion, so the box goes with it (`minOf { it.p + 1 }`,
-                    // whose body returns its `R` as an erased `Comparable`).
-                    // A merged value (`getOrElse`'s) keeps its box, which the caller unboxes.
-                    if merges_values
-                        || !(expected.as_deref() == Some("I")
-                            && matches!(function.return_type, Type::Param { .. }))
-                    {
-                        return None;
+            let (rewritten, slots, removed) =
+                match unbox_erased_locals(emitted, &boxed_slots, &progression_receivers) {
+                    Some(found) => found,
+                    None => {
+                        // The value of a type parameter's call is an `int` when the expansion's box is the
+                        // last thing on the stack: the unboxing the caller would write (`checkcast Number;
+                        // intValue`) goes into the expansion, so the box goes with it (`minOf { it.p + 1 }`,
+                        // whose body returns its `R` as an erased `Comparable`).
+                        // A merged value (`getOrElse`'s) keeps its box, which the caller unboxes.
+                        if merges_values
+                            || !(expected.as_deref() == Some("I")
+                                && matches!(function.return_type, Type::Param { .. }))
+                        {
+                            return None;
+                        }
+                        let mut with_unbox = emitted.to_vec();
+                        with_unbox.push(Insn::Type(op::CHECKCAST, "java/lang/Number".to_owned()));
+                        with_unbox.push(Insn::Method(
+                            op::INVOKEVIRTUAL,
+                            "java/lang/Number".to_owned(),
+                            "intValue".to_owned(),
+                            "()I".to_owned(),
+                            false,
+                        ));
+                        let (rewritten, slots, removed) =
+                            unbox_erased_locals(&with_unbox, &boxed_slots, &progression_receivers)?;
+                        // Only a box on the stack's top is unboxed here; any other value leaves the expansion as it is.
+                        if removed[emitted.len()] != 0 {
+                            return None;
+                        }
+                        trailing_unbox = true;
+                        (rewritten, slots, removed[..emitted.len()].to_vec())
                     }
-                    let mut with_unbox = emitted.to_vec();
-                    with_unbox.push(Insn::Type(op::CHECKCAST, "java/lang/Number".to_owned()));
-                    with_unbox.push(Insn::Method(
-                        op::INVOKEVIRTUAL,
-                        "java/lang/Number".to_owned(),
-                        "intValue".to_owned(),
-                        "()I".to_owned(),
-                        false,
-                    ));
-                    let (rewritten, slots, removed) =
-                        unbox_erased_locals(&with_unbox, &boxed_slots)?;
-                    // Only a box on the stack's top is unboxed here; any other value leaves the expansion as it is.
-                    if !removed[emitted.len()] {
-                        return None;
-                    }
-                    trailing_unbox = true;
-                    (rewritten, slots, removed[..emitted.len()].to_vec())
-                }
-            };
+                };
             wide_slots.extend(
                 slots
                     .iter()
@@ -6599,15 +6792,15 @@ fn expand_call<'a>(
                 }
             }
             unboxed_slots.extend(slots);
-            let mut flags = vec![false; head];
-            flags.extend(removed);
-            removed_flags = Some(flags);
+            let mut counts = vec![1; head];
+            counts.extend(removed);
+            removed_flags = Some(counts);
             let mut out = prefix.to_vec();
             out.extend(rewritten);
             Some(out)
         });
-        if let Some(removed) = removed_flags {
-            code.shift_sites_after_removal(emit_start, &removed);
+        if let Some(counts) = removed_flags {
+            code.shift_sites_after_rewrite(emit_start, &counts);
         }
         // The table entries that the inlined lambdas wrote are numbered like the body's code.
         if !wide_slots.is_empty() {

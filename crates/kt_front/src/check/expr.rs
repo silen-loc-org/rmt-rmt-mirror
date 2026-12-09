@@ -1765,6 +1765,27 @@ impl<'s, 'a> Checker<'s, 'a> {
                     expected.or(Some(&left_type.clone().with_nullable(false))),
                 )?;
                 let right_type = right.ty();
+                // A safe call on a `val` whose value is known (`val s: String? = null; s?.length ?: -1`): kotlinc
+                // evaluates the right side only, for a `null` value, and calls without the null test, for a literal.
+                // The test goes because the value is known at the bytecode level: an `ifnull` on a known value is
+                // decided (compiler/backend/src/org/jetbrains/kotlin/codegen/optimization/nullCheck/RedundantNullCheckMethodTransformer.kt:transformTrivialChecks).
+                // FIR adds no type statement for a literal initializer (compiler/fir/resolve/src/org/jetbrains/kotlin/fir/resolve/dfa/FirDataFlowAnalyzer.kt:exitVariableInitialization).
+                // Derived from kotlinc output (sweep `s07`, `s15u14a5a`).
+                if let Some(id) = safe_receiver_local(&left) {
+                    if self.null_vals.contains(&id) {
+                        return Ok(right);
+                    }
+                    if self.nonnull_vals.contains(&id) {
+                        let mut left = left;
+                        if let Expr::Call { safe, ty, .. } | Expr::GetProperty { safe, ty, .. } =
+                            &mut left
+                        {
+                            *safe = false;
+                            *ty = ty.clone().with_nullable(false);
+                        }
+                        return Ok(left);
+                    }
+                }
                 // kotlinc folds `x ?: y` on a local whose value is known: `y` after `x = null`, `x` after
                 // `x = 5` (derived from kotlinc output, fixtures `nullsmart15u12`: no `ifnull` in either).
                 if let Some(FlowKey::Local(id)) = flow_key(self.session, &left)
@@ -2539,6 +2560,19 @@ impl<'s, 'a> Checker<'s, 'a> {
                 ) && matches!(self.locals[id as usize].kind, LocalKind::Val)
                 {
                     self.null_vals.insert(id);
+                }
+                // A `val` initialized with a `String` literal is known to be non-null: kotlinc drops the null test of
+                // a safe call on it (`val t: String? = "abc"; t?.length ?: -1` is `aload; invokevirtual length`). Derived
+                // from kotlinc output (sweep `s07`); the local is still stored.
+                if matches!(
+                    value,
+                    Some(Expr::Const {
+                        value: Constant::String(_),
+                        ..
+                    })
+                ) && matches!(self.locals[id as usize].kind, LocalKind::Val)
+                {
+                    self.nonnull_vals.insert(id);
                 }
                 // A `var` initialized with `null` is known to be `null` until it is assigned (`x ?: y` folds to `y`).
                 if property.mutable
@@ -4312,6 +4346,26 @@ fn assigned_int(declared: &Type, value: &Expr<'_>) -> Option<Type> {
 }
 
 /// Whether an assignment makes a `var` of nullable type known to be `null` (`x = null`).
+/// The local read as the receiver of a safe call or safe property access (`s` in `s?.length`).
+fn safe_receiver_local(expr: &Expr<'_>) -> Option<LocalId> {
+    match expr {
+        Expr::Call {
+            safe: true,
+            dispatch: Some(receiver),
+            ..
+        }
+        | Expr::GetProperty {
+            safe: true,
+            dispatch: Some(receiver),
+            ..
+        } => match receiver.as_ref() {
+            Expr::GetLocal { id, .. } => Some(*id),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 fn assigned_null(declared: &Type, value: &Expr<'_>) -> bool {
     declared.is_marked_nullable()
         && matches!(

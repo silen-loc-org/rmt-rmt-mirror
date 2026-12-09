@@ -9,6 +9,7 @@ use std::collections::HashSet;
 
 use kt_front::fir::{Argument, Expr, Statement};
 use kt_front::symbols::{FunctionSymbol, Owner};
+use kt_front::types::Type;
 
 /// The loop head, the parameters' slots with their descriptors, and the result descriptor of a tail call.
 pub type TailPlan = (usize, Vec<(u16, String)>, String);
@@ -329,17 +330,75 @@ pub fn planned(code: &crate::code::Code<'_>, expr: &Expr<'_>) -> Option<TailPlan
     })
 }
 
+/// A constant expression, as kotlinc folds it: a literal, or arithmetic on literals.
+fn constant_expr(value: &Expr<'_>) -> bool {
+    match value {
+        Expr::Const { .. } => true,
+        Expr::Call {
+            function,
+            dispatch,
+            extension,
+            args,
+            ..
+        } => {
+            matches!(
+                function.name.as_str(),
+                "plus" | "minus" | "times" | "div" | "rem" | "unaryMinus"
+            ) && dispatch
+                .as_deref()
+                .into_iter()
+                .chain(extension.as_deref())
+                .all(constant_expr)
+                && args.iter().all(
+                    |argument| matches!(argument, Argument::Value(value) if constant_expr(value)),
+                )
+        }
+        _ => false,
+    }
+}
+
+/// A conversion of a constant (`(1 + 2).toLong()`): kotlinc folds it into a constant, which is not lowered
+/// yet (row 15u14b7g2; a conversion of a value that is not constant is lowered as kotlinc does, `tl`).
+fn folded_conversion(value: &Expr<'_>) -> bool {
+    let Expr::Call {
+        function,
+        dispatch,
+        extension,
+        args,
+        ..
+    } = value
+    else {
+        return false;
+    };
+    function.name.starts_with("to")
+        && args.is_empty()
+        && dispatch
+            .as_deref()
+            .or(extension.as_deref())
+            .is_some_and(constant_expr)
+}
+
+/// The value of one argument of a tail call: an expression, or the elements of a `vararg`, whose array
+/// is built as kotlinc's block builds it.
+#[derive(Clone, Copy)]
+enum Value<'b, 'a> {
+    Expr(&'b Expr<'a>),
+    Vararg(&'b [(bool, Expr<'a>)], Option<&'b Type>),
+}
+
+impl Value<'_, '_> {
+    /// A constant: kotlinc stores it straight, without a temporary (derived from kotlinc output).
+    fn is_const(&self) -> bool {
+        matches!(self, Value::Expr(Expr::Const { .. }))
+    }
+}
+
 /// One argument of a tail call: an explicit value or a default value, with the slot of its parameter
 /// (the receivers first).
 struct Item<'b, 'a> {
-    value: &'b Expr<'a>,
+    value: Value<'b, 'a>,
     slot: usize,
     default: bool,
-}
-
-/// A value that is a constant (kotlinc's temporary for it is inlined, derived from kotlinc output).
-fn is_const(value: &Expr<'_>) -> bool {
-    matches!(value, Expr::Const { .. })
 }
 
 /// A tail call (kotlinc's `genTailCall`): the arguments and the default values are computed in order
@@ -355,6 +414,7 @@ pub fn tail_call<'a>(
     (head, slots, return_descriptor): TailPlan,
 ) -> Result<String, String> {
     let Expr::Call {
+        function,
         dispatch,
         extension,
         args,
@@ -385,7 +445,7 @@ pub fn tail_call<'a>(
     let mut items: Vec<Item<'_, 'a>> = Vec::new();
     for (slot, value) in receiver_values.iter().enumerate() {
         items.push(Item {
-            value,
+            value: Value::Expr(value),
             slot,
             default: false,
         });
@@ -393,29 +453,41 @@ pub fn tail_call<'a>(
     for (index, argument) in args.iter().enumerate() {
         match argument {
             Argument::Value(value) => items.push(Item {
-                value,
+                value: Value::Expr(value),
+                slot: receivers + index,
+                default: false,
+            }),
+            Argument::Vararg(elements, element) => items.push(Item {
+                value: Value::Vararg(elements, element.as_ref()),
                 slot: receivers + index,
                 default: false,
             }),
             Argument::Default => {}
-            Argument::Vararg(..) => {
-                return Err(
-                    "a tail call with a vararg argument is not lowered yet (row 15u14b7f)"
-                        .to_owned(),
-                );
-            }
         }
     }
     for (index, argument) in args.iter().enumerate() {
         if let Argument::Default = argument {
+            // A `vararg` left to its default is the empty array (kotlinc's default value of a `vararg`).
+            if function
+                .params
+                .get(index)
+                .is_some_and(|parameter| parameter.vararg_element.is_some())
+            {
+                items.push(Item {
+                    value: Value::Vararg(&[], None),
+                    slot: receivers + index,
+                    default: true,
+                });
+                continue;
+            }
             let Some(Some(value)) = defaults.get(index) else {
                 return Err(
-                    "a tail call with a vararg argument left to its default is not lowered yet (row 15u14b7f)"
+                    "a tail call with a default argument that has no value is not lowered yet (row 15u14b7h)"
                         .to_owned(),
                 );
             };
             items.push(Item {
-                value,
+                value: Value::Expr(value),
                 slot: receivers + index,
                 default: true,
             });
@@ -423,59 +495,52 @@ pub fn tail_call<'a>(
     }
     if member && items.iter().any(|item| item.default) {
         return Err(
-            "a tail call of a `tailrec` member with a default argument is not lowered yet (row 15u14b7h)"
+            "a tail call of a `tailrec` member with a default argument is not lowered yet (row 15u14b7h2)"
                 .to_owned(),
         );
     }
-    let non_const = items.iter().filter(|item| !is_const(item.value)).count();
-    // kotlinc's temporaries: a single argument that is not a constant is stored straight into its
-    // parameter; with two or more, the values that are not constants are temporaries (`two`, `withDefault`).
-    if items.len() > 1 {
-        if items
-            .iter()
-            .any(|item| !item.default && is_const(item.value))
-        {
-            return Err(
-                "a tail call with a constant argument and others is not lowered yet (row 15u14b7h)"
-                    .to_owned(),
-            );
-        }
-        if non_const == 0 {
-            return Err(
-                "a tail call with only constant values is not lowered yet (row 15u14b7h)"
-                    .to_owned(),
-            );
-        }
-        if non_const == 1 && is_const(items[0].value) {
-            return Err(
-                "a tail call with a constant first and a value after it is not lowered yet (row 15u14b7h)"
-                    .to_owned(),
-            );
-        }
+    if items
+        .iter()
+        .any(|item| matches!(item.value, Value::Expr(value) if folded_conversion(value)))
+    {
+        return Err(
+            "a tail call with a conversion of a constant, which kotlinc folds, is not lowered yet (row 15u14b7g2)"
+                .to_owned(),
+        );
     }
+    let non_const = items.iter().filter(|item| !item.value.is_const()).count();
     if receivers > 0
         && items
             .iter()
-            .any(|item| item.default && !is_const(item.value))
+            .any(|item| item.default && !item.value.is_const())
     {
         return Err(
-            "a tail call with a non-constant default of a function with a receiver is not lowered yet (row 15u14b7h)"
+            "a tail call with a non-constant default of a function with a receiver is not lowered yet (row 15u14b7h3)"
                 .to_owned(),
         );
     }
-    if items.iter().filter(|item| item.default).count() > 1
-        && items
+    // A constant value is not a temporary, so a default that reads a parameter of a constant value would read
+    // the parameter, not the value kotlinc substitutes (`e2`, `e1`: measured): refused, row 15u14b7h.
+    if let Some(first) = items.iter().position(|item| item.value.is_const())
+        && items[first..]
             .iter()
-            .any(|item| item.default && !is_const(item.value))
+            .any(|item| item.default && !item.value.is_const())
     {
         return Err(
-            "a tail call with a non-constant default and other defaults is not lowered yet (row 15u14b7h)"
+            "a tail call with a non-constant default after a constant argument is not lowered yet (row 15u14b7h4)"
                 .to_owned(),
         );
     }
+    // kotlinc's temporaries (derived from kotlinc output, `mid` and `constFirst`): a value that is not a
+    // constant is a temporary when there are two or more such values, or when a constant is stored into
+    // a parameter before it (the store would change what the value reads).
     let temporary_of: Vec<bool> = items
         .iter()
-        .map(|item| non_const >= 2 && !is_const(item.value))
+        .enumerate()
+        .map(|(index, item)| {
+            !item.value.is_const()
+                && (non_const >= 2 || items[..index].iter().any(|before| before.value.is_const()))
+        })
         .collect();
     let saved = code.save_slots();
     // The values that are temporaries, in order.
@@ -484,31 +549,48 @@ pub fn tail_call<'a>(
         if !temporary_of[index] {
             continue;
         }
-        // The parameters that already hold a temporary are read from it while a default is computed.
-        let mut restore: Vec<(kt_front::fir::LocalId, (u16, String))> = Vec::new();
-        if item.default {
-            for (other, temp) in items.iter().zip(&temporaries) {
-                if let (false, Some(temp)) = (other.default, temp)
-                    && other.slot >= receivers
-                {
-                    let id = parameters[other.slot - receivers];
-                    restore.push((id, code.slot_of(id)));
-                    code.alias(id, temp.0, &temp.1);
-                }
-            }
-        }
-        let descriptor = crate::code::expression(code, facades, item.value)?;
         let (_, parameter) = &slots[item.slot];
-        check_same(&descriptor, parameter)?;
-        for (id, (slot, descriptor)) in restore {
-            code.alias(id, slot, &descriptor);
-        }
-        let slot = code.temporary(&descriptor);
-        code.insn(kt_asm::tree::Insn::Var(
-            crate::code::store_opcode(&descriptor),
-            i32::from(slot),
-        ));
-        temporaries[index] = Some((slot, descriptor));
+        let temp = match item.value {
+            Value::Expr(value) => {
+                // The parameters that already hold a temporary (an explicit value or an earlier default) are read
+                // from it while a default is computed (derived from kotlinc output, `d1`).
+                let mut restore: Vec<(kt_front::fir::LocalId, (u16, String))> = Vec::new();
+                if item.default {
+                    for (other, temp) in items.iter().zip(&temporaries) {
+                        if let Some(temp) = temp
+                            && other.slot >= receivers
+                        {
+                            let id = parameters[other.slot - receivers];
+                            restore.push((id, code.slot_of(id)));
+                            code.alias(id, temp.0, &temp.1);
+                        }
+                    }
+                }
+                let descriptor = crate::code::expression(code, facades, value)?;
+                check_same(&descriptor, parameter)?;
+                for (id, (slot, descriptor)) in restore {
+                    code.alias(id, slot, &descriptor);
+                }
+                let slot = code.temporary(&descriptor);
+                code.insn(kt_asm::tree::Insn::Var(
+                    crate::code::store_opcode(&descriptor),
+                    i32::from(slot),
+                ));
+                (slot, descriptor)
+            }
+            // The array's temporary is declared before the array's own (kotlinc's block: the argument's slot
+            // first, then the `newarray` temporary inside it).
+            Value::Vararg(elements, element) => {
+                let slot = code.temporary(parameter);
+                vararg_value(code, facades, function, elements, element)?;
+                code.insn(kt_asm::tree::Insn::Var(
+                    crate::code::store_opcode(parameter),
+                    i32::from(slot),
+                ));
+                (slot, parameter.clone())
+            }
+        };
+        temporaries[index] = Some(temp);
     }
     // The stores into the parameters, in the same order. A value that is not a temporary is evaluated here.
     for (index, item) in items.iter().enumerate() {
@@ -521,17 +603,26 @@ pub fn tail_call<'a>(
                     i32::from(*slot),
                 ));
             }
-            None => {
-                let value = crate::code::expression(code, facades, item.value)?;
-                check_same(&value, descriptor)?;
-            }
+            None => match item.value {
+                Value::Expr(value) => {
+                    let value = crate::code::expression(code, facades, value)?;
+                    check_same(&value, descriptor)?;
+                }
+                Value::Vararg(elements, element) => {
+                    vararg_value(code, facades, function, elements, element)?;
+                }
+            },
         }
         code.insn(kt_asm::tree::Insn::Var(
             crate::code::store_opcode(descriptor),
             i32::from(*parameter),
         ));
     }
-    if temporaries.iter().any(Option::is_some) {
+    if temporaries.iter().any(Option::is_some)
+        || items
+            .iter()
+            .any(|item| matches!(item.value, Value::Vararg(..)))
+    {
         code.free_temporaries(saved);
     }
     code.insn(kt_asm::tree::Insn::Jump(kt_asm::opcodes::GOTO, head));
@@ -539,6 +630,24 @@ pub fn tail_call<'a>(
         tail.lowered += 1;
     }
     Ok(return_descriptor)
+}
+
+/// The array of a `vararg` argument of a tail call, on the stack. Its elements are plain values of the
+/// element's descriptor (a spread or a converted element is refused, row 15u14b7f).
+fn vararg_value<'a>(
+    code: &mut crate::code::Code<'a>,
+    facades: &crate::module::Module<'a>,
+    function: &FunctionSymbol<'a>,
+    elements: &[(bool, Expr<'a>)],
+    element: Option<&Type>,
+) -> Result<(), String> {
+    if elements.iter().any(|(spread, _)| *spread) {
+        return Err(
+            "a tail call with a spread vararg argument is not lowered yet (row 15u14b7f)"
+                .to_owned(),
+        );
+    }
+    crate::code::vararg_array(code, facades, function, elements, element)
 }
 
 /// A value of the same descriptor as its parameter, or a reference for a reference (the other descriptors

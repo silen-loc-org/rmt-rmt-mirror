@@ -2591,9 +2591,9 @@ pub fn lower_function<'a>(
     if let Some(body) = function.body.body.as_ref().filter(|_| symbol.flags.tailrec) {
         let calls = crate::tailrec::tail_calls(body, symbol, function.body.return_key)?;
         if !calls.is_empty() {
-            if fields.local_name.is_some() || symbol.flags.inline {
+            if symbol.flags.inline {
                 return Err(
-                    "a `tailrec` local or inline function is not lowered yet (row 15u14b7e)"
+                    "a `tailrec` inline function: kotlinc rejects the recursion of an inline function (row 15u14b7e)"
                         .to_owned(),
                 );
             }
@@ -3121,12 +3121,13 @@ pub fn lower_function<'a>(
                     crossinline: value.crossinline,
                     name: value.name.clone(),
                     class_name: match &value.vararg_element {
-                        Some(_) => "kotlin/Array".to_owned(),
+                        Some(element) => code::vararg_class_name(element),
                         None => code::metadata_class(&value.ty)?,
                     },
                     nullable: code::is_marked_nullable(&value.ty),
                     type_parameter: type_parameter_name(&fields.type_params, &scope, &value.ty),
                     arguments: match &value.vararg_element {
+                        Some(element) if code::is_primitive_vararg(element) => Vec::new(),
                         Some(element) => code::type_args_refs(
                             &fields.type_params,
                             &scope,

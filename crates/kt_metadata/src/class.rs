@@ -117,6 +117,9 @@ pub struct ConstructorSignature {
 /// A property with a backing field and a getter, as the metadata describes it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PropertySignature {
+    /// A constructor property of an enum: kotlinc numbers it before the enum entries, while the other
+    /// properties come after them with the body members.
+    pub enum_constructor: bool,
     /// The type is a JDK member's enhanced result: its type arguments carry `EnhancedNullability`.
     pub enhanced: bool,
     /// The source line of the property's declaration, which orders its strings among the members
@@ -560,7 +563,7 @@ pub fn encode_class(
         Vec::new()
     } else {
         for (_, _, kind, index) in &members {
-            if *kind == 0 {
+            if *kind == 0 && properties[*index].enum_constructor {
                 property_messages.push(property_message(&mut strings, &properties[*index]));
             }
         }
@@ -572,8 +575,12 @@ pub fn encode_class(
                 message
             })
             .collect();
+        // The body members (body properties and functions) come after the entries, in declaration order
+        // (derived from kotlinc output: `enumbody15u14b15b`, `zz` after `A` and `B`).
         for (_, _, kind, index) in &members {
-            if *kind == 1 {
+            if *kind == 0 && !properties[*index].enum_constructor {
+                property_messages.push(property_message(&mut strings, &properties[*index]));
+            } else if *kind == 1 {
                 function_messages.push(function_message(
                     &mut strings,
                     &functions[*index],
