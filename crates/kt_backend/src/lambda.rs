@@ -8,7 +8,7 @@ use kt_asm::opcodes as op;
 use kt_asm::symbols::{Constant, Handle};
 use kt_asm::tree::{Insn, MethodNode};
 use kt_front::fir::{Argument, Capture, Expr, Lambda, Statement};
-use kt_front::symbols::FunctionSymbol;
+use kt_front::symbols::{FunctionSymbol, Origin, Owner, Visibility};
 use kt_front::types::{Type, TypeArg};
 
 use crate::code::{
@@ -1240,6 +1240,270 @@ fn sam_wrapper<'a>(
         ],
     ));
     Ok(interface)
+}
+
+/// A callable reference to a Kotlin function given to a Java functional interface (`Thread(::run2)`,
+/// `Optional.filter("abc"::equals)`, `executor.submit(::task)`): no wrapper and no class. The value is an
+/// `invokedynamic` of the interface method through `LambdaMetafactory`, whose implementation is a
+/// private static bridge `<owner fn>$<name>` of the enclosing class: it takes the bound receiver (as
+/// `<this>`, checked for `null`) and the function's parameters, calls the function and returns its value.
+/// The bridge has the function's own JVM types; the instantiated method type is its parameters and result.
+/// Derived from kotlinc output (fixtures `samref15s4i16b`, `samref15s4i16c`, `samref15s4i16bdup`,
+/// `samref15s4i16bother`, `samref15s4i16bcall`, `samref15s4i16cmember`, `samref15s4i16cext`,
+/// `samref15s4i16canyproj`). A reference is a direct indy for an invariant SAM type, and for an `in`
+/// projection only when the reference's parameters are `Any?` (kotlinc: `removeIf(c::check2(Any?))`
+/// and `filter(c::check3(Any?))` are indy, `filter(c::check(String))` is a class); upstream reads that
+/// projection in `LambdaMetafactoryArguments.kt:getLambdaMetafactoryArguments`.
+// Kotlin: compiler/ir/backend.jvm/lower/src/org/jetbrains/kotlin/backend/jvm/lower/FunctionReferenceLowering.kt:setIndyDataIfPossible
+// Kotlin: compiler/ir/backend.jvm/lower/src/org/jetbrains/kotlin/backend/jvm/lower/indy/LambdaMetafactoryArguments.kt:getLambdaMetafactoryArguments
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn java_sam_reference<'a>(
+    code: &mut Code<'a>,
+    facades: &Module<'a>,
+    function: &FunctionSymbol<'a>,
+    bound: Option<&Expr<'a>>,
+    interface: &kt_front::names::ClassId,
+    method: &FunctionSymbol<'a>,
+    projected: bool,
+    line: u32,
+) -> Result<String, String> {
+    let unsupported = |why: &str| {
+        format!(
+            "a callable reference to {} given to the Java interface of {} is not lowered yet ({why}) (row 15s4i16d)",
+            function.name, method.name
+        )
+    };
+    if code.is_lambda || matches!(code.function_name.as_str(), "<clinit>" | "<init>") {
+        return Err(unsupported("in a lambda or an initializer"));
+    }
+    // A top-level function is a source one; a member may be a library class's (`String.equals`).
+    let source_file = match function.origin {
+        Origin::Source { file } => Some(file),
+        _ => None,
+    };
+    let library_member = matches!(function.owner, Owner::Class(_))
+        && matches!(function.origin, Origin::Builtin | Origin::Kotlin);
+    if source_file.is_none() && !library_member {
+        return Err(unsupported(
+            "a Java function or a library top-level function",
+        ));
+    }
+    if function.flags.inline
+        || function.flags.suspend
+        || function.flags.external
+        || function.visibility == Visibility::Private
+        || function
+            .params
+            .iter()
+            .any(|p| p.has_default || p.vararg_element.is_some())
+    {
+        return Err(unsupported(
+            "an inline, suspend, private member, default or vararg function",
+        ));
+    }
+    let facade = match &function.owner {
+        Owner::Package { .. } => {
+            let file = source_file.ok_or_else(|| unsupported("a library top-level function"))?;
+            facades
+                .get(file)
+                .ok_or_else(|| format!("{}: the file of the function is unknown", function.name))?
+                .clone()
+        }
+        Owner::Class(class) if !facades.is_interface(&code::jvm_name(&class.internal_name())) => {
+            code::jvm_name(&class.internal_name())
+        }
+        Owner::Class(_) => return Err(unsupported("a member of an interface")),
+        Owner::Local(_) => return Err(unsupported("a local function")),
+    };
+    if function.visibility == Visibility::Private && facade != code.owner {
+        return Err(unsupported("a private function of another file"));
+    }
+    // Which receiver the bridge takes: the bound value of a member or of an extension.
+    let receiver = match (&function.owner, function.receiver.is_some(), bound) {
+        (Owner::Package { .. }, true, Some(bound)) | (Owner::Class(_), false, Some(bound)) => {
+            let ty = bound.ty();
+            if code::is_nullable(&ty) || matches!(ty, Type::Flexible(..)) {
+                return Err(unsupported("a nullable or platform receiver"));
+            }
+            let descriptor = code::descriptor(&ty)?;
+            let expected = match (&function.owner, &function.receiver) {
+                (_, Some(receiver)) => code::descriptor(receiver)?,
+                _ => format!("L{facade};"),
+            };
+            if descriptor != expected {
+                return Err(unsupported(
+                    "a receiver of another class than the function's",
+                ));
+            }
+            Some(descriptor)
+        }
+        (Owner::Package { .. }, false, None) if bound.is_none() => None,
+        // An unbound member or extension is a class or a wrapper, not a bridge.
+        _ => return Err(unsupported("an unbound member or extension")),
+    };
+    if projected
+        && function
+            .params
+            .iter()
+            .any(|p| code::parameter_descriptor(p).is_ok_and(|d| d != OBJECT))
+    {
+        return Err(format!(
+            "a callable reference to {} given to the Java interface of {} with a projected type is a wrapper, not lowered yet (row 15s4i16a)",
+            function.name, method.name
+        ));
+    }
+    // The function's parameters: a reference type that is not nullable is checked by the function, which
+    // the bridge does not repeat here (not derived), so it is refused.
+    let mut value_params = Vec::new();
+    for parameter in &function.params {
+        let descriptor = code::parameter_descriptor(parameter)?;
+        if descriptor.starts_with(['L', '[']) && !code::is_nullable(&parameter.ty) {
+            return Err(unsupported("a non-null reference parameter"));
+        }
+        if code::is_value_class_type(&parameter.ty) {
+            return Err(unsupported("a value class parameter"));
+        }
+        value_params.push(descriptor);
+    }
+    let target = code::function_descriptor(function)?;
+    let target_close = target.rfind(')').unwrap_or(0);
+    let target_return = target[target_close + 1..].to_owned();
+    // The interface method's erased signature, and the bridge's result.
+    let erased = code::function_descriptor(method)?;
+    let erased_close = erased.rfind(')').unwrap_or(0);
+    let erased_params = split_descriptor_params(&erased[1..erased_close]);
+    let erased_return = erased[erased_close + 1..].to_owned();
+    if erased_params.len() != value_params.len() {
+        return Err(unsupported(
+            "a parameter count that differs from the interface method's",
+        ));
+    }
+    for (erased_param, value_param) in erased_params.iter().zip(&value_params) {
+        let compatible = erased_param == value_param
+            || (erased_param == OBJECT && value_param.starts_with(['L', '[']));
+        if !compatible {
+            return Err(unsupported("a parameter that needs boxing or a cast"));
+        }
+    }
+    let instantiated_return = match (erased_return.as_str(), target_return.as_str()) {
+        ("V", "V") => "V".to_owned(),
+        ("V", _) | (_, "V") => {
+            return Err(unsupported("a result that is not `Unit` on both sides"));
+        }
+        (erased, returned) if erased == returned => returned.to_owned(),
+        (OBJECT, returned) if returned.starts_with(['L', '[']) => returned.to_owned(),
+        _ => return Err(unsupported("a result that needs boxing or a cast")),
+    };
+    // The bridge is named after the enclosing function and the referenced one (`main$run2`); a second
+    // reference to the same one is `main$run2$0`, as kotlinc numbers them.
+    let base = format!("{}${}", code.function_name, function.name);
+    let index = facades.next_lambda(&code.owner, &base);
+    let name = if index == 0 {
+        base
+    } else {
+        format!("{base}${}", index - 1)
+    };
+    let value_descriptors = value_params.concat();
+    let bridge_descriptor = format!(
+        "({}{value_descriptors}){instantiated_return}",
+        receiver.clone().unwrap_or_default()
+    );
+    let instantiated = format!("({value_descriptors}){instantiated_return}");
+    let mut body = code.lambda_child(&name);
+    let start = body.new_label();
+    body.mark(start);
+    let receiver_slot = receiver
+        .as_ref()
+        .map(|descriptor| body.anonymous_parameter("<this>", descriptor, start));
+    let mut slots = Vec::new();
+    for (index, descriptor) in value_params.iter().enumerate() {
+        slots.push((
+            body.anonymous_parameter(&format!("p{index}"), descriptor, start),
+            descriptor.clone(),
+        ));
+    }
+    if let Some(slot) = receiver_slot {
+        body.insn(Insn::Var(op::ALOAD, i32::from(slot)));
+        body.insn(Insn::Ldc(Constant::String("<this>".to_owned())));
+        body.insn(Insn::Method(
+            op::INVOKESTATIC,
+            "kotlin/jvm/internal/Intrinsics".to_owned(),
+            "checkNotNullParameter".to_owned(),
+            "(Ljava/lang/Object;Ljava/lang/String;)V".to_owned(),
+            false,
+        ));
+    }
+    body.line(line);
+    if let Some(slot) = receiver_slot {
+        body.insn(Insn::Var(op::ALOAD, i32::from(slot)));
+    }
+    for (slot, descriptor) in &slots {
+        body.load(descriptor, *slot);
+    }
+    match &function.owner {
+        Owner::Class(_) => body.insn(Insn::Method(
+            op::INVOKEVIRTUAL,
+            facade.clone(),
+            code::method_name(function),
+            target.clone(),
+            false,
+        )),
+        _ => body.insn(Insn::Method(
+            op::INVOKESTATIC,
+            facade.clone(),
+            code::method_name(function),
+            target.clone(),
+            false,
+        )),
+    }
+    body.return_value(&instantiated_return);
+    let end = body.new_label();
+    body.mark(end);
+    code.lambdas.push(MethodNode {
+        access: if facades.is_interface(&code.owner) {
+            op::ACC_PRIVATE | op::ACC_STATIC
+        } else {
+            op::ACC_PRIVATE | op::ACC_STATIC | op::ACC_FINAL
+        },
+        name: name.clone(),
+        descriptor: bridge_descriptor.clone(),
+        signature: None,
+        exceptions: Vec::new(),
+        visible_annotations: Vec::new(),
+        invisible_annotations: Vec::new(),
+        visible_parameter_annotations: Vec::new(),
+        invisible_parameter_annotations: Vec::new(),
+        code: Some(body.finish(end)),
+    });
+    if let Some(bound) = bound {
+        expression(code, facades, bound)?;
+    }
+    let interface_descriptor = format!("L{};", code::jvm_name(&interface.internal_name()));
+    let implementation = Handle {
+        tag: op::H_INVOKESTATIC,
+        owner: code.owner.clone(),
+        name,
+        descriptor: bridge_descriptor,
+        is_interface: facades.is_interface(&code.owner),
+    };
+    let bootstrap = Handle {
+        tag: op::H_INVOKESTATIC,
+        owner: "java/lang/invoke/LambdaMetafactory".to_owned(),
+        name: "metafactory".to_owned(),
+        descriptor: METAFACTORY.to_owned(),
+        is_interface: false,
+    };
+    code.insn(Insn::InvokeDynamic(
+        code::method_name(method),
+        format!("({}){interface_descriptor}", receiver.unwrap_or_default()),
+        bootstrap,
+        vec![
+            Constant::MethodType(erased),
+            Constant::Handle(implementation),
+            Constant::MethodType(instantiated),
+        ],
+    ));
+    Ok(interface_descriptor)
 }
 
 pub(crate) fn split_descriptor_params(mut rest: &str) -> Vec<String> {

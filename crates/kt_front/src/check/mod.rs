@@ -24,7 +24,8 @@ use kt_parse::ast::{
 };
 
 use crate::captures::{
-    Captures, refuse_shared_member_writes, refuse_shared_writes, refuse_shared_writes_expr,
+    Captures, refuse_shared_member_writes, refuse_shared_writes, refuse_shared_writes_accessor,
+    refuse_shared_writes_expr,
 };
 use crate::fir::{self, Body, Capture, Expr, Local, LocalId, LocalKind, ThisTarget};
 use crate::module::class_name;
@@ -2316,7 +2317,7 @@ impl<'s, 'a> Checker<'s, 'a> {
                         None
                     };
                     let checked = self.expr(value, expected.as_ref())?;
-                    refuse_shared_writes_expr(&checked)?;
+                    refuse_shared_writes_accessor(&mut self.locals, &checked)?;
                     if getter && !declared && declaration.initializer.is_none() {
                         ty = checked.ty();
                     }
@@ -2346,7 +2347,7 @@ impl<'s, 'a> Checker<'s, 'a> {
                 {
                     // A getter block with its own statements: its `return` is the getter's target.
                     let checked = self.block(block, expected_block.as_ref(), true)?;
-                    refuse_shared_writes_expr(&checked)?;
+                    refuse_shared_writes_accessor(&mut self.locals, &checked)?;
                     let Expr::Block { statements, .. } = &checked else {
                         unreachable!("a block checks to a block")
                     };
@@ -2366,7 +2367,7 @@ impl<'s, 'a> Checker<'s, 'a> {
                 } else if let FunctionBody::Block(block) = written {
                     // Only a setter gets here: a block getter is refused above.
                     let checked = self.block(block, None, true)?;
-                    refuse_shared_writes_expr(&checked)?;
+                    refuse_shared_writes_accessor(&mut self.locals, &checked)?;
                     if let Some(value) = value_local {
                         self.last_setter = Some(CheckedSetter {
                             body: checked,

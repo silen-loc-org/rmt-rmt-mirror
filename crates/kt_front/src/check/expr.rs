@@ -3745,6 +3745,7 @@ impl<'s, 'a> Checker<'s, 'a> {
                     line,
                     local_number: 0,
                     local_path: String::new(),
+                    sam: None,
                 });
             }
             // An extension property of the receiver's type (`User::upper`, `user::upper`), not generic:
@@ -3785,6 +3786,7 @@ impl<'s, 'a> Checker<'s, 'a> {
                             line,
                             local_number: 0,
                             local_path: String::new(),
+                            sam: None,
                         });
                     }
                 }
@@ -3910,6 +3912,7 @@ impl<'s, 'a> Checker<'s, 'a> {
                         line,
                         local_number: 0,
                         local_path: String::new(),
+                        sam: None,
                     });
                 }
             }
@@ -3943,6 +3946,7 @@ impl<'s, 'a> Checker<'s, 'a> {
                             line,
                             local_number: 0,
                             local_path: String::new(),
+                            sam: None,
                         });
                     }
                 }
@@ -4072,6 +4076,7 @@ impl<'s, 'a> Checker<'s, 'a> {
             line,
             local_number: 0,
             local_path: String::new(),
+            sam: None,
         })
     }
 }

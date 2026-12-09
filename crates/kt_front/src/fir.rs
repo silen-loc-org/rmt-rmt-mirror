@@ -144,6 +144,9 @@ pub enum Capture {
         id: LocalId,
         name: String,
         ty: Type,
+        /// The local is a `var` kept in a `Ref` cell that the closure takes, not its value (row 15r44g3):
+        /// a `var` of a kind with a cell (`captures::ref_cell`), captured by a non-inline closure.
+        shared: bool,
     },
     This,
     /// The extension receiver of the function or lambda with this key, which the body names as
@@ -399,6 +402,9 @@ pub enum Expr<'a> {
         local_number: u32,
         /// The names between the enclosing scope and `local_number` (`Lambda::local_path`).
         local_path: String,
+        /// The Java functional interface and its abstract method, when the reference is given to a Java SAM
+        /// parameter (`Thread(::run2)`), and whether the parameter type has an `in` projection (`Predicate<? super T>`).
+        sam: Option<(ClassId, Rc<FunctionSymbol<'a>>, bool)>,
     },
     /// `T::class`: the class, or the class of a bound value. `reified` is the name of a reified type
     /// parameter, whose class is the type argument of the call.

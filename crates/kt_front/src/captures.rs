@@ -189,13 +189,19 @@ impl<'l> Captures<'l> {
         {
             return;
         }
-        let (name, ty) = self
-            .locals
-            .get(id as usize)
-            .map_or((String::new(), Type::Error), |local| {
-                (local.name.clone(), local.ty.clone())
-            });
-        self.uses.push(Capture::Local { id, name, ty });
+        let (name, ty, shared) =
+            self.locals
+                .get(id as usize)
+                .map_or((String::new(), Type::Error, false), |local| {
+                    let shared = local.kind == LocalKind::Var && ref_cell(&local.ty).is_some();
+                    (local.name.clone(), local.ty.clone(), shared)
+                });
+        self.uses.push(Capture::Local {
+            id,
+            name,
+            ty,
+            shared,
+        });
     }
 
     fn this(&mut self, class: &ClassId) {
@@ -466,9 +472,6 @@ struct SharedWrites {
     writes: Vec<(LocalId, u32)>,
     /// The locals that a non-inline closure (a lambda, a local function, an anonymous object) takes.
     captured: HashSet<LocalId>,
-    /// The locals that a local function or an anonymous object takes: their methods and fields keep
-    /// the value, not a `Ref` cell, so a shared local is refused (row 15r44g3).
-    object_captured: HashSet<LocalId>,
 }
 
 /// Refuses a body whose non-inline closures capture a local that the body writes (row 15r44b).
@@ -493,17 +496,24 @@ pub fn refuse_shared_writes(body: &mut Body<'_>) -> Result<(), String> {
             local.shared = true;
         }
     }
-    for id in &scan.object_captured {
-        if let Some(local) = body.locals.get(*id as usize)
-            && local.shared
+    scan.check(&body.locals)
+}
+
+/// Marks the shared locals of an accessor's expression (a getter or a setter body, whose locals are
+/// the property's: `locals`), then refuses the writes that are not lowered (row 15r44b, row 15r44g).
+// Kotlin: compiler/ir/backend.common/src/org/jetbrains/kotlin/backend/common/lower/SharedVariablesLowering.kt:collectSharedVariables
+pub fn refuse_shared_writes_accessor(locals: &mut [Local], expr: &Expr<'_>) -> Result<(), String> {
+    let mut scan = SharedWrites::default();
+    scan.expr(expr);
+    for id in &scan.captured {
+        if let Some(local) = locals.get_mut(*id as usize)
+            && local.kind == LocalKind::Var
+            && ref_cell(&local.ty).is_some()
         {
-            return Err(format!(
-                "line {}: a `var` captured by a local function or an object is not lowered yet (row 15r44g3)",
-                local.line
-            ));
+            local.shared = true;
         }
     }
-    scan.check(&body.locals)
+    scan.check(locals)
 }
 
 /// The `Ref` cell that a captured `var` of this type is kept in: `IntRef` for `Int`, `ObjectRef`
@@ -552,8 +562,12 @@ pub fn refuse_shared_member_writes(
             scan.expr(value);
         }
     }
+    // A shared local's cell is written through by its members (row 15r44g3), so only a local that is
+    // not shared, whose kind is not lowered, is refused when a member writes it.
     for capture in captures {
-        if let Capture::Local { id, .. } = capture {
+        if let Capture::Local { id, shared, .. } = capture
+            && !shared
+        {
             scan.captured.insert(*id);
         }
     }
@@ -582,14 +596,9 @@ impl SharedWrites {
         }
     }
 
-    /// The captures of a local function or an anonymous object.
+    /// The captures of a local function or an anonymous object: closures, as a lambda's are.
     fn capture_object_locals(&mut self, captures: &[Capture]) {
         self.capture_locals(captures);
-        for capture in captures {
-            if let Capture::Local { id, .. } = capture {
-                self.object_captured.insert(*id);
-            }
-        }
     }
 
     fn argument(&mut self, argument: &Argument<'_>) {

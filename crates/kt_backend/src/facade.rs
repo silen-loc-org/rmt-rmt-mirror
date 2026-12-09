@@ -1159,12 +1159,14 @@ pub fn annotation(descriptor: &str) -> AnnotationNode {
 /// A top-level function: its parameters are checked for `null` (`Intrinsics.checkNotNullParameter`)
 /// and annotated, its body is lowered, and its metadata signature is returned.
 /// The descriptor of a local function that takes values of the code around it: they are its first
-/// parameters, before the receiver and the declared ones.
+/// parameters, before the receiver and the declared ones. A shared local's parameter is its `Ref`
+/// cell (row 15r44g3).
+// Kotlin: compiler/ir/backend.common/src/org/jetbrains/kotlin/backend/common/lower/LocalDeclarationsLowering.kt:createTransformedValueParameters
 pub fn with_local_captures(descriptor: &str, captures: &[Capture]) -> Result<String, String> {
     let mut prefix = String::new();
     for capture in captures {
-        if let Capture::Local { ty, .. } = capture {
-            prefix.push_str(&code::descriptor(ty)?);
+        if let Capture::Local { ty, shared, .. } = capture {
+            prefix.push_str(&code::captured_descriptor(ty, *shared)?);
         }
     }
     Ok(format!("({prefix}{}", &descriptor[1..]))
@@ -1992,11 +1994,19 @@ fn generic_signature<'a>(
     symbol: &FunctionSymbol<'a>,
     names: &[String],
     scope: &[(kt_front::types::TypeParamId, String)],
-    captured: &[kt_front::types::Type],
+    captured: &[(kt_front::types::Type, bool)],
     module: &Module<'a>,
 ) -> Result<Option<String>, String> {
     let generic = |ty: &kt_front::types::Type| {
         code::has_type_arguments(ty) || code::scoped_type_parameter(ty, scope).is_some()
+    };
+    // A shared local's `Ref$ObjectRef<T>` cell has a type argument; `Ref$IntRef` has none (row 15r44g3).
+    let captured_generic = |(ty, shared): &(kt_front::types::Type, bool)| {
+        if *shared {
+            code::shared_signature(ty, None).is_ok_and(|signature| signature.is_some())
+        } else {
+            generic(ty)
+        }
     };
     // A `vararg` is generic when its element type is generic (`vararg formData: Pair<String, String?>`).
     let generic_parameter = |value: &kt_front::symbols::ValueParam| match &value.vararg_element {
@@ -2007,7 +2017,7 @@ fn generic_signature<'a>(
     // own parameters (`f$check` captures a `(String) -> Boolean`).
     if names.is_empty()
         && !symbol.params.iter().any(generic_parameter)
-        && !captured.iter().any(generic)
+        && !captured.iter().any(captured_generic)
         && !symbol.receiver.as_ref().is_some_and(generic)
         && !generic(&symbol.return_type)
     {
@@ -2031,8 +2041,16 @@ fn generic_signature<'a>(
         text.push('>');
     }
     text.push('(');
-    for ty in captured {
-        text.push_str(&generic_type(scope, ty, true, module)?);
+    for (ty, shared) in captured {
+        if *shared {
+            let value = generic_type(scope, ty, true, module)?;
+            match code::shared_signature(ty, Some(value))? {
+                Some(signature) => text.push_str(&signature),
+                None => text.push_str(&code::captured_descriptor(ty, true)?),
+            }
+        } else {
+            text.push_str(&generic_type(scope, ty, true, module)?);
+        }
     }
     if let Some(receiver) = &symbol.receiver {
         text.push_str(&generic_type(scope, receiver, true, module)?);
@@ -2379,6 +2397,7 @@ pub fn lower_function<'a>(
     if let Some(owner) = instance.filter(|_| !is_static) {
         code.this_local(owner, start);
         code.captured_fields = fields.captured.clone();
+        code.captured_types = fields.captured_types.clone();
         code.outer_field = fields.outer.clone();
         code.anonymous_class = fields.anonymous_class;
         code.receiver_fields = fields.receivers.clone();
@@ -2388,10 +2407,27 @@ pub fn lower_function<'a>(
     }
     let mut parameter_annotations = Vec::new();
     for capture in &fields.local_captures {
-        if let Capture::Local { id, name, ty } = capture {
-            let descriptor = code::descriptor(ty)?;
-            let slot = code.anonymous_parameter(&format!("${name}"), &descriptor, start);
+        if let Capture::Local {
+            id,
+            name,
+            ty,
+            shared,
+        } = capture
+        {
+            // A shared local's parameter is its `Ref` cell, read and written through its `element`.
+            // A shared local's cell parameter is named as the local (`c`); another captured value is `$c`.
+            let descriptor = code::captured_descriptor(ty, *shared)?;
+            let parameter = if *shared {
+                name.clone()
+            } else {
+                format!("${name}")
+            };
+            let slot = code.anonymous_parameter(&parameter, &descriptor, start);
             code.alias(*id, slot, &descriptor);
+            if *shared {
+                code.shared_locals.insert(*id);
+                code.types.insert(*id, ty.clone());
+            }
             parameter_annotations.push(Vec::new());
         }
     }
@@ -2808,11 +2844,11 @@ pub fn lower_function<'a>(
     };
     // The values a local function captures are its leading parameters, in the `Signature` as in its
     // descriptor.
-    let captured_types: Vec<kt_front::types::Type> = fields
+    let captured_types: Vec<(kt_front::types::Type, bool)> = fields
         .local_captures
         .iter()
         .filter_map(|capture| match capture {
-            Capture::Local { ty, .. } => Some(ty.clone()),
+            Capture::Local { ty, shared, .. } => Some((ty.clone(), *shared)),
             _ => None,
         })
         .collect();

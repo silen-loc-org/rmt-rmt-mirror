@@ -1479,10 +1479,15 @@ impl<'s, 'a> Checker<'s, 'a> {
                         {
                             sam_conversions += 1;
                         }
-                        !(matches!(&target, Type::Class { id, .. } if id.internal_name() != "kotlin/Any")
-                            && function_type_parts(&target).is_none()
+                        // A platform type (`String!` of a Java parameter) is checked as its class.
+                        let plain = match &target {
+                            Type::Flexible(lower, _) => lower.as_ref().clone(),
+                            other => other.clone(),
+                        };
+                        !(matches!(&plain, Type::Class { id, .. } if id.internal_name() != "kotlin/Any")
+                            && function_type_parts(&plain).is_none()
                             && self.sam_method(&target)?.is_none()
-                            && !inference.mentions_unfixed(&target))
+                            && !inference.mentions_unfixed(&plain))
                     }
                 };
                 if !ok {
@@ -2308,6 +2313,24 @@ impl<'s, 'a> Checker<'s, 'a> {
                             };
                         }
                     }
+                    // A callable reference given to a Java functional interface (`Thread(::run2)`,
+                    // `Optional.filter("abc"::equals)`) is an indy of the interface's method. A
+                    // mapped JDK member's table (`Map.merge`) is left to the function-value path.
+                    if is_unset_reference(&value)
+                        && param.vararg_element.is_none()
+                        && self.mapped_functional_interface(&candidate.function)?.is_none()
+                    {
+                        let target = inference.apply(&param.ty);
+                        if let Some(id) = target.class_id().cloned()
+                            && self
+                                .session
+                                .class(&id)?
+                                .is_some_and(|class| class.origin == Origin::Java)
+                            && let Some(method) = self.sam_method(&target)?
+                        {
+                            set_reference_sam(&mut value, (id, method, has_in_projection(&target)));
+                        }
+                    }
                     if param.vararg_element.is_some() {
                         Argument::Vararg(
                             vec![(args[*index].spread, value)],
@@ -2897,6 +2920,35 @@ fn a_types_generic(candidate: &Applicable<'_, '_>) -> bool {
     !candidate.candidate.function.type_params.is_empty()
 }
 
+/// Whether a value is a callable reference that is not yet given a Java SAM, possibly under a smart cast.
+fn is_unset_reference(value: &Expr<'_>) -> bool {
+    match value {
+        Expr::CallableReference { sam, .. } => sam.is_none(),
+        Expr::TypeOp {
+            operator: crate::fir::TypeOperator::SmartCast,
+            operand,
+            ..
+        } => is_unset_reference(operand),
+        _ => false,
+    }
+}
+
+/// Gives a callable reference (under a smart cast) the Java functional interface it is converted to.
+fn set_reference_sam<'a>(
+    value: &mut Expr<'a>,
+    sam: (crate::names::ClassId, Rc<FunctionSymbol<'a>>, bool),
+) {
+    match value {
+        Expr::CallableReference { sam: slot, .. } => *slot = Some(sam),
+        Expr::TypeOp {
+            operator: crate::fir::TypeOperator::SmartCast,
+            operand,
+            ..
+        } => set_reference_sam(operand, sam),
+        _ => {}
+    }
+}
+
 /// Whether a type is `Any` (nullable or not): a `? super Any` of a Java SAM type is not a projection for
 /// kotlinc (`Optional<Any>.map` and `Optional<Any?>.map` are indy SAM conversions; `Optional<String?>.map`
 /// is not), derived from kotlinc output, `gensam15s4i6e`, `gensam15s4i6f`.
@@ -2906,4 +2958,20 @@ fn is_non_null_any(ty: &Type) -> bool {
         Type::Class { id, .. } => *id == kotlin("Any"),
         _ => false,
     }
+}
+
+/// Whether a Java functional interface type has an `in` projection that is not `Any`
+/// (`Predicate<? super T>`). The projection rule is the one of a lambda's SAM conversion (the `java_in_projection`
+/// of the lambda branch in `complete`); a callable reference is then lowered only when its parameters are `Any?`
+/// (`lambda.rs:java_sam_reference`).
+fn has_in_projection(ty: &Type) -> bool {
+    let ty = match ty {
+        Type::Flexible(lower, _) => lower.as_ref(),
+        other => other,
+    };
+    matches!(ty, Type::Class { args, .. }
+    if args.iter().any(|arg| matches!(
+        arg,
+        TypeArg::Type(Variance::In, bound) if !is_non_null_any(bound)
+    )))
 }

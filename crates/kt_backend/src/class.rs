@@ -5873,17 +5873,28 @@ fn anonymous_class<'a>(
                 });
                 continue;
             }
-            let Capture::Local { id, name, ty } = capture else {
+            let Capture::Local {
+                id,
+                name,
+                ty,
+                shared,
+            } = capture
+            else {
                 return Err(format!(
                     "{name}: an anonymous object whose constructor takes a `this` is not lowered yet"
                 ));
             };
+            let generic = parameter_generic_signature(ty, facades)?;
             captured_values.push(AnonymousParameter {
                 field: None,
                 parameter: format!("${name}"),
-                descriptor: code::descriptor(ty)?,
+                descriptor: code::captured_descriptor(ty, *shared)?,
                 local: Some(*id),
-                generic: parameter_generic_signature(ty, facades)?,
+                generic: if *shared {
+                    code::shared_signature(ty, generic)?
+                } else {
+                    generic
+                },
                 receiver: None,
             });
             continue;
@@ -5893,11 +5904,18 @@ fn anonymous_class<'a>(
             _ => None,
         };
         let (field, parameter, descriptor) = match capture {
-            Capture::Local { id, name, ty } => {
-                let descriptor = code::descriptor(ty)?;
+            Capture::Local {
+                id,
+                name,
+                ty,
+                shared,
+            } => {
+                // A shared local is read and written through its `Ref` cell field (row 15r44g3).
+                let descriptor = code::captured_descriptor(ty, *shared)?;
                 fields
                     .captured
                     .insert(*id, (format!("${name}"), descriptor.clone()));
+                fields.captured_types.insert(*id, ty.clone());
                 (format!("${name}"), format!("${name}"), descriptor)
             }
             Capture::Receiver { key, ty } => {
@@ -5949,7 +5967,15 @@ fn anonymous_class<'a>(
             _ => None,
         };
         let field_signature = match capture {
-            Capture::Local { ty, .. } | Capture::Receiver { ty, .. } => {
+            Capture::Local { ty, shared, .. } => {
+                let generic = generic_property_signature(ty, &enclosing_scope, facades)?;
+                if *shared {
+                    code::shared_signature(ty, generic)?
+                } else {
+                    generic
+                }
+            }
+            Capture::Receiver { ty, .. } => {
                 generic_property_signature(ty, &enclosing_scope, facades)?
             }
             _ => this_generic.clone(),
@@ -5964,7 +5990,15 @@ fn anonymous_class<'a>(
             invisible_annotations: Vec::new(),
         });
         let generic = match capture {
-            Capture::Local { ty, .. } | Capture::Receiver { ty, .. } => {
+            Capture::Local { ty, shared, .. } => {
+                let generic = parameter_generic_signature_in(ty, &enclosing_scope, facades)?;
+                if *shared {
+                    code::shared_signature(ty, generic)?
+                } else {
+                    generic
+                }
+            }
+            Capture::Receiver { ty, .. } => {
                 parameter_generic_signature_in(ty, &enclosing_scope, facades)?
             }
             _ => this_generic,
