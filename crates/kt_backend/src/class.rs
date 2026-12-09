@@ -7414,7 +7414,7 @@ fn collection_stub_members(
         if symbol.name == "toArray" {
             let mut method = to_array_stub(class, &name, &descriptor, &stub_names(&symbol));
             method.signature =
-                member_generic_signature(&symbol, &descriptor, class_scope, facades)?;
+                collection_stub_generic_signature(&symbol, &descriptor, class_scope, facades)?;
             bridges.push(method);
             continue;
         }
@@ -7425,7 +7425,7 @@ fn collection_stub_members(
         let param_names: Vec<String> = symbol.params.iter().map(|p| p.name.clone()).collect();
         let mut stub_method = throwing_stub(class, &name, &descriptor, &param_names, 0);
         stub_method.signature =
-            member_generic_signature(&symbol, &descriptor, class_scope, facades)?;
+            collection_stub_generic_signature(&symbol, &descriptor, class_scope, facades)?;
         stubs.push(stub_method);
         if erased != descriptor {
             // `removeAt`'s erased bridge comes right after its stub (kotlinc's order), the others
@@ -8692,6 +8692,32 @@ fn member_generic_signature(
     class_scope: &TypeScope,
     facades: &Module<'_>,
 ) -> Result<Option<String>, String> {
+    member_generic_signature_in(member, descriptor, class_scope, facades, false)
+}
+
+/// The generic signature of a collection stub. `addAll(Collection<E>)` writes every declaration-site
+/// wildcard of its parameter, nested ones too (`Collection<? extends Set<? extends String>>`), so its
+/// parameters are mapped in `GENERIC_ARGUMENT` mode (`toGenericArgumentMode` with no skipping). The
+/// mode is derived from kotlinc's output (`tests/fixtures/abstractlist15r42d`), not from the stub's
+/// lowering code, which is in `CollectionStubMethodLowering.kt:lower`.
+// Kotlin: core/compiler.common.jvm/src/org/jetbrains/kotlin/load/kotlin/TypeMappingMode.kt:toGenericArgumentMode
+fn collection_stub_generic_signature(
+    member: &kt_front::symbols::FunctionSymbol<'_>,
+    descriptor: &str,
+    class_scope: &TypeScope,
+    facades: &Module<'_>,
+) -> Result<Option<String>, String> {
+    let generic_params = member.name == "addAll";
+    member_generic_signature_in(member, descriptor, class_scope, facades, generic_params)
+}
+
+fn member_generic_signature_in(
+    member: &kt_front::symbols::FunctionSymbol<'_>,
+    descriptor: &str,
+    class_scope: &TypeScope,
+    facades: &Module<'_>,
+    generic_params: bool,
+) -> Result<Option<String>, String> {
     let ret = result_of(descriptor);
     // The member's own type parameters (`<T> submit(Callable<T>)`) come first, with their bounds.
     let class_scope = &member_type_scope(member, class_scope, facades);
@@ -8719,11 +8745,11 @@ fn member_generic_signature(
     }
     signature.push('(');
     for parameter in &member.params {
-        signature.push_str(&code::parameter_generic_descriptor(
-            &parameter.ty,
-            class_scope,
-            facades,
-        )?);
+        signature.push_str(&if generic_params {
+            code::generic_argument_descriptor(&parameter.ty, class_scope, facades)?
+        } else {
+            code::parameter_generic_descriptor(&parameter.ty, class_scope, facades)?
+        });
     }
     signature.push(')');
     if ret == "V" {

@@ -524,6 +524,7 @@ pub fn inlined_class<'a>(
                                 expected: None,
                                 alias: None,
                                 box_in_scope: true,
+                                erased_return: false,
                                 call_line: None,
                                 fake_line: None,
                                 inline_only: false,
@@ -4531,6 +4532,13 @@ fn expand_call<'a>(
                     expected: expected.as_deref().filter(|_| !merges_values),
                     alias,
                     box_in_scope: false,
+                    // A lambda whose library function type returns a type parameter (`minOf`'s `(T) -> R`) is
+                    // read as an erased `Object`, so its primitive value is boxed (`minOf { it.p + 1 }`).
+                    erased_return: function.params.iter().any(|param| {
+                        crate::lambda::is_function_type(&param.ty)
+                            && crate::lambda::function_types(&param.ty)
+                                .is_ok_and(|(_, ret)| matches!(ret, Type::Param { .. }))
+                    }),
                     call_line: Some(call_line),
                     invoke_line: last_virt,
                     extension: function.receiver.is_some(),
@@ -5050,10 +5058,43 @@ fn expand_call<'a>(
         }
         index += 1;
     }
+    let mut trailing_unbox = false;
     {
         let mut removed_flags: Option<Vec<bool>> = None;
         code.rewrite_insns_from(emit_start, |emitted| {
-            let (rewritten, slots, removed) = unbox_erased_locals(emitted, &boxed_slots)?;
+            let (rewritten, slots, removed) = match unbox_erased_locals(emitted, &boxed_slots) {
+                Some(found) => found,
+                None => {
+                    // The value of a type parameter's call is an `int` when the expansion's box is the
+                    // last thing on the stack: the unboxing the caller would write (`checkcast Number;
+                    // intValue`) goes into the expansion, so the box goes with it (`minOf { it.p + 1 }`,
+                    // whose body returns its `R` as an erased `Comparable`).
+                    // A merged value (`getOrElse`'s) keeps its box, which the caller unboxes.
+                    if merges_values
+                        || !(expected.as_deref() == Some("I")
+                            && matches!(function.return_type, Type::Param { .. }))
+                    {
+                        return None;
+                    }
+                    let mut with_unbox = emitted.to_vec();
+                    with_unbox.push(Insn::Type(op::CHECKCAST, "java/lang/Number".to_owned()));
+                    with_unbox.push(Insn::Method(
+                        op::INVOKEVIRTUAL,
+                        "java/lang/Number".to_owned(),
+                        "intValue".to_owned(),
+                        "()I".to_owned(),
+                        false,
+                    ));
+                    let (rewritten, slots, removed) =
+                        unbox_erased_locals(&with_unbox, &boxed_slots)?;
+                    // Only a box on the stack's top is unboxed here; any other value leaves the expansion as it is.
+                    if !removed[emitted.len()] {
+                        return None;
+                    }
+                    trailing_unbox = true;
+                    (rewritten, slots, removed[..emitted.len()].to_vec())
+                }
+            };
             unboxed_slots.extend(slots);
             removed_flags = Some(removed);
             Some(rewritten)
@@ -5271,6 +5312,9 @@ fn expand_call<'a>(
         return Ok("V".to_owned());
     }
     // The value of a generic result that is kept unboxed has the type the call is expected to have.
+    if trailing_unbox {
+        return Ok("I".to_owned());
+    }
     match (receiver_cast, result_cast, expected) {
         (Some(expected), _, _) => Ok(expected),
         (None, Some(expected), _) => Ok(expected),
@@ -6038,6 +6082,9 @@ struct LambdaHints<'h> {
     expected: Option<&'h str>,
     alias: Option<u16>,
     box_in_scope: bool,
+    /// Whether the library's function type returns a type parameter, which the library reads as an erased
+    /// `Object` (`minOf`'s `selector: (T) -> R`): a primitive value of the lambda is boxed.
+    erased_return: bool,
     /// The line of the call, which a `Unit` body's `nop` is on.
     call_line: Option<u32>,
     /// The virtual line of the `fake.kt` line that an inlined lambda's marker is on, in an `@InlineOnly` body.
@@ -6096,6 +6143,7 @@ fn inline_lambda_body<'a>(
         expected,
         alias,
         box_in_scope,
+        erased_return,
         call_line,
         fake_line,
         inline_only,
@@ -6689,7 +6737,14 @@ fn inline_lambda_body<'a>(
         };
         // A primitive value that a copy of a library class returns is boxed in the lambda's scope, as
         // kotlinc's table of the copy ends the body after the box.
-        let boxes = consumed == 0 && !result.starts_with('L') && expected != Some(result.as_str());
+        // An erased return (`erased_return`) is boxed even when the call is expected as the primitive.
+        // The library reads an erased return's value as a reference when it casts it (`minOf`'s `checkcast
+        // Comparable`); a body that returns it as it is (`let`) gets the primitive.
+        let read_erased =
+            erased_return && matches!(following.first(), Some(Insn::Type(op::CHECKCAST, _)));
+        let boxes = consumed == 0
+            && !result.starts_with('L')
+            && (expected != Some(result.as_str()) || read_erased);
         if boxes && box_in_scope {
             lambda::box_value(code, &result);
         }

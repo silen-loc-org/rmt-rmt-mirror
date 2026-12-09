@@ -2543,6 +2543,15 @@ fn lower_lambda_invoke<'a>(
     let mut body = code.lambda_child(name);
     if copy_source.is_some() {
         body.file = code.callee_file;
+        // The call-site lambda's lines are the caller's: the copy's source map names the caller's file as a source
+        // of its own, with virtual lines from the copy's file counter (`+ 2 main.kt p/MainKt`, `5:7`). The source
+        // is registered only when one of its lines maps (see below).
+        // Kotlin: compiler/backend/src/org/jetbrains/kotlin/codegen/inline/AnonymousObjectTransformer.kt:doTransform (derived from kotlinc output for the second source)
+        body.copied_lines = Some(crate::code::BodyLines::new(
+            facades.line_counter(body.file),
+            0,
+            0,
+        ));
         // The copy's markers name the inline function it is copied from, and its locals the caller's names.
         body.callee = code.callee.clone();
         // The lambda's own parameters keep their names: the caller's names may share their ids.
@@ -2651,6 +2660,21 @@ fn lower_lambda_invoke<'a>(
         return_descriptor,
         lambda.line,
     )?;
+    // The call-site lines of the copy are committed to the copy's file, as an expansion commits its lines.
+    if let Some(lines) = body.copied_lines.take() {
+        let mut runs = lines.into_runs();
+        if !runs.is_empty() {
+            let source = facades.source_id(
+                body.file,
+                &facades.file_name(code.file),
+                facades.facade_of(code.file),
+            );
+            for run in &mut runs {
+                run.source = source;
+            }
+            facades.commit_runs(body.file, 0, &runs);
+        }
+    }
     let end = body.new_label();
     body.mark(end);
     let reified = body.reified_marker;

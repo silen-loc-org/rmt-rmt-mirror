@@ -739,11 +739,20 @@ pub fn invoke_lambda<'a>(
         .push(marker_suffix.trim_end_matches("$iv").to_owned());
     let (_, lambda_return) = crate::lambda::function_types(&lambda.ty)?;
     let unit = matches!(&lambda_return, kt_front::types::Type::Class { id, .. } if id.internal_name() == "kotlin/Unit");
+    // In a copy of an inline function's lambda, the body's lines are the caller's: they map through the copy's
+    // caller lines while the body is lowered.
+    let copied = code.copied_lines.is_some();
+    if copied {
+        std::mem::swap(&mut code.body_lines, &mut code.copied_lines);
+    }
     let value = if unit {
         lower_discarded(code, facades, &lambda.body).map(|()| "V".to_owned())
     } else {
         lower_value(code, facades, &lambda.body)
     };
+    if copied {
+        std::mem::swap(&mut code.body_lines, &mut code.copied_lines);
+    }
     code.marker_scope.pop();
     code.marker_local = outer_local;
     let mut value = value?;

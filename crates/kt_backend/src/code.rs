@@ -288,6 +288,11 @@ pub struct Code<'a> {
     pub line_map: Option<(u32, u32)>,
     /// The virtual lines of the user inline function being expanded, when its body is lowered.
     pub body_lines: Option<BodyLines>,
+    /// The virtual lines of the call-site lambda's body in a copy of an inline function's lambda. Those lines are
+    /// the caller's, which the copy's source map names as a source of its own (`+ 2 main.kt p/MainKt`, `5:7`).
+    /// They are swapped with `body_lines` while a lambda invoked in the copy is lowered (`invoke_lambda`).
+    // Kotlin: compiler/backend/src/org/jetbrains/kotlin/codegen/inline/SourceMapper.kt:mapLineNumber (derived from kotlinc output; no upstream line cited for the copy's second source)
+    pub(crate) copied_lines: Option<BodyLines>,
     /// The lambdas that the parameters of the inline function being expanded stand for.
     pub params: HashMap<LocalId, (PendingMarker, Rc<Lambda<'a>>)>,
     /// The type arguments of the inline function being expanded, by its type parameter, which a
