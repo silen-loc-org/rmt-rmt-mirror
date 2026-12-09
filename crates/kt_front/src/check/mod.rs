@@ -579,6 +579,7 @@ impl<'s, 'a> Checker<'s, 'a> {
             ty,
             kind,
             line,
+            shared: false,
         });
         if name != "_"
             && let Some(scope) = self.scopes.last_mut()
@@ -1194,7 +1195,7 @@ impl<'s, 'a> Checker<'s, 'a> {
         let expr = self.block(block, None, true)?;
         self.targets.pop();
         let locals = std::mem::replace(&mut self.locals, saved_locals);
-        let body = Body {
+        let mut body = Body {
             locals,
             parameters: Vec::new(),
             defaults: Vec::new(),
@@ -1202,7 +1203,7 @@ impl<'s, 'a> Checker<'s, 'a> {
             receiver_key: None,
             return_key: None,
         };
-        refuse_shared_writes(&body)?;
+        refuse_shared_writes(&mut body)?;
         Ok(body)
     }
 
@@ -2114,7 +2115,7 @@ impl<'s, 'a> Checker<'s, 'a> {
             None => (None, symbol.return_type.clone()),
         };
         self.targets.pop();
-        let result = Body {
+        let mut result = Body {
             locals: std::mem::take(&mut self.locals),
             parameters,
             defaults,
@@ -2122,7 +2123,7 @@ impl<'s, 'a> Checker<'s, 'a> {
             receiver_key: symbol.receiver.as_ref().map(|_| key),
             return_key: Some(key),
         };
-        refuse_shared_writes(&result)?;
+        refuse_shared_writes(&mut result)?;
         self.locals = saved_locals;
         self.scopes = saved_scopes;
         self.tower = saved_tower;

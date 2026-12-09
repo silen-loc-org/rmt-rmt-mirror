@@ -2605,6 +2605,7 @@ fn expand_call<'a>(
             && !stored.contains(&slot_of[index])
             && loads.contains_key(&slot_of[index])
             && matches!(types[index], Type::Class { .. })
+            && !code.shared_locals.contains(id)
             && let Some((local_slot, local_descriptor)) = code.slots.get(id).cloned()
             && (local_descriptor.starts_with('L')
                 || crate::code::is_value_class_type(&types[index]))
@@ -2675,6 +2676,8 @@ fn expand_call<'a>(
             && !has_defaults
             && !aliases.contains_key(&slot_of[index])
             && !stored.contains(&slot_of[index])
+            // A shared local's slot holds its `Ref` cell, not the argument's value (row 15r44g).
+            && !code.shared_locals.contains(id)
             && let Some((local_slot, local_descriptor)) = code.slots.get(id).cloned()
         {
             let reference =

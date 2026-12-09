@@ -2545,8 +2545,13 @@ pub fn lower_function<'a>(
             {
                 code.check_before_cast = Some((code.library_depth + 1, text));
             }
-            let pushed =
-                code::expression_returning(&mut code, facades, expression, return_descriptor)?;
+            // A `Unit` object of a function that returns `void` is not loaded (`fun u(): Unit = Unit`,
+            // derived from kotlinc output, row 15r19q5).
+            let pushed = if return_descriptor == "V" && code::is_unit_object(expression) {
+                "V".to_owned()
+            } else {
+                code::expression_returning(&mut code, facades, expression, return_descriptor)?
+            };
             code.check_before_cast = None;
             let checked_before_cast = std::mem::take(&mut code.checked_before_cast);
             let check = check.map(|check| check.end(&mut code));

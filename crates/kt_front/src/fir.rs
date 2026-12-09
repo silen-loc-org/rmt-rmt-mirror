@@ -29,6 +29,9 @@ pub struct Local {
     pub ty: Type,
     pub kind: LocalKind,
     pub line: u32,
+    /// A `var` that a non-inline closure captures and that is kept in a `kotlin/jvm/internal/Ref`
+    /// cell (row 15r44g). Set by `captures::refuse_shared_writes`.
+    pub shared: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]

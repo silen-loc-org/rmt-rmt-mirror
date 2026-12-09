@@ -174,6 +174,7 @@ fn expand_with<'a>(
                 if !noinline
                     && *local != code::STACKED
                     && code.slots.contains_key(local)
+                    && !code.shared_locals.contains(local)
                     && callee.params.get(index).is_some_and(|parameter| {
                         crate::lambda::is_function_type(&parameter.ty)
                     }) =>
@@ -345,6 +346,7 @@ fn expand_with<'a>(
         slots: std::mem::take(&mut code.slots),
         names: std::mem::take(&mut code.names),
         types: std::mem::take(&mut code.types),
+        shared_locals: std::mem::take(&mut code.shared_locals),
         // A call with a defaulted argument expands the function's `$default` method, whose copies are named so.
         callee: std::mem::replace(&mut code.callee, body.name.clone()),
         callee_defaulted: std::mem::replace(
@@ -515,6 +517,7 @@ fn expand_with<'a>(
     code.slots = frame.slots;
     code.names = frame.names;
     code.types = frame.types;
+    code.shared_locals = frame.shared_locals;
     code.callee = frame.callee;
     code.callee_defaulted = frame.callee_defaulted;
     code.callee_descriptor = frame.callee_descriptor;

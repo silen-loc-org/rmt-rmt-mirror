@@ -12,7 +12,7 @@ use kt_front::symbols::FunctionSymbol;
 use kt_front::types::{Type, TypeArg};
 
 use crate::code::{
-    self, Code, block_statements, expression, load_current_this, load_local, load_receiver,
+    self, Code, block_statements, expression, load_current_this, load_receiver,
     receiver_capture_name,
 };
 
@@ -1038,7 +1038,7 @@ fn lambda_with<'a>(
     for capture in &lambda.captures {
         match capture {
             Capture::Local { id, .. } => {
-                load_local(code, *id)?;
+                crate::code::load_capture(code, *id)?;
             }
             Capture::This => {
                 load_current_this(code)?;

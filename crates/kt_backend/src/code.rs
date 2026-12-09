@@ -26,6 +26,7 @@ pub struct Frame<'a> {
     pub(crate) slots: HashMap<LocalId, (u16, String)>,
     pub(crate) names: HashMap<LocalId, String>,
     pub(crate) types: HashMap<LocalId, Type>,
+    pub(crate) shared_locals: HashSet<LocalId>,
     pub(crate) callee: String,
     pub(crate) callee_defaulted: bool,
     pub(crate) callee_descriptor: String,
@@ -574,6 +575,9 @@ pub struct Code<'a> {
     /// The primitive parameters of a function value (a lambda given through a wrapper) that are
     /// `Integer`-like in its method: each load unboxes them (`load_local`).
     pub(crate) boxed_locals: HashSet<LocalId>,
+    /// The `var` locals that a non-inline closure captures: each lives in a `Ref` cell, and its slot
+    /// holds the cell (row 15r44g). Set from `Local::shared` by `set_names`.
+    pub(crate) shared_locals: HashSet<LocalId>,
     /// The `var` locals (a platform `var` given for a primitive parameter is refused, row 15r35aq16).
     pub(crate) var_locals: HashSet<LocalId>,
     /// The end of the parameter slots of the inlined lambda lowered last, which an expansion that keeps
@@ -1853,6 +1857,12 @@ impl<'a> Code<'a> {
             .enumerate()
             .map(|(index, local)| (index as LocalId, local.ty.clone()))
             .collect();
+        self.shared_locals = locals
+            .iter()
+            .enumerate()
+            .filter(|(_, local)| local.shared)
+            .map(|(index, _)| index as LocalId)
+            .collect();
     }
 
     /// The receiver of an instance method: slot 0, from the start of the method. The class of the
@@ -2221,6 +2231,7 @@ impl<'a> Code<'a> {
             })),
             is_lambda: true,
             types: self.types.clone(),
+            shared_locals: self.shared_locals.clone(),
             names: self.names.clone(),
             this_class: self.this_class.clone(),
             outer_field: self.outer_field.clone(),
@@ -4323,6 +4334,17 @@ fn expression_inner<'a>(
             {
                 return Ok(pushed);
             }
+            // An arithmetic operator on operands of different numeric kinds (`s + 1L`, `i + d`), see `mixed_arithmetic`.
+            if let (Some(receiver), Owner::Class(class), [Argument::Value(argument)], Expr::Call { extension: None, .. }) =
+                (dispatch, &function.owner, args.as_slice(), expr)
+                && matches!(
+                    class.internal_name().as_str(),
+                    "kotlin/Int" | "kotlin/Short" | "kotlin/Byte" | "kotlin/Long" | "kotlin/Float" | "kotlin/Double"
+                )
+                && let Some(pushed) = mixed_arithmetic(code, facades, receiver, &function.name, argument)?
+            {
+                return Ok(pushed);
+            }
             if let (Some(receiver), Owner::Class(class)) = (dispatch, &function.owner)
                 && class.internal_name() == "kotlin/Long"
                 && let Some(opcode) = long_operator(&function.name)
@@ -4413,9 +4435,13 @@ fn expression_inner<'a>(
                 (dispatch, &function.owner, function.name.as_str(), args.as_slice())
                 && matches!(
                     class.internal_name().as_str(),
-                    "kotlin/Int" | "kotlin/Long" | "kotlin/Double" | "kotlin/Float" | "kotlin/Char" | "kotlin/Boolean"
+                    "kotlin/Int" | "kotlin/Long" | "kotlin/Double" | "kotlin/Float" | "kotlin/Char" | "kotlin/Boolean" | "kotlin/Short" | "kotlin/Byte"
                 )
-                && let Ok(primitive) = descriptor(&receiver.ty())
+                // `Short` and `Byte` are `String.valueOf(I)`, as kotlinc has it (derived from kotlinc output, probe rem `r2`).
+                && let Ok(primitive) = descriptor(&receiver.ty()).map(|d| match d.as_str() {
+                    "S" | "B" => "I".to_owned(),
+                    _ => d,
+                })
                 && matches!(primitive.as_str(), "I" | "J" | "D" | "F" | "C" | "Z")
             {
                 expression(code, facades, receiver)?;
@@ -4478,6 +4504,51 @@ fn expression_inner<'a>(
                 ));
                 return Ok("I".to_owned());
             }
+            // `compareTo` of `Short`, `Byte`, `Char` and `Int` as `int`s, of `Long` with an `Int`, of `Float`s and
+            // `Double`s: `Intrinsics.compare`, `Float.compare` or `Double.compare`, each operand converted to the
+            // compared kind first (`Double.compareTo(Double)` is `Double.compare(DD)I`, derived from kotlinc output).
+            // Kotlin: compiler/ir/backend.jvm/codegen/src/org/jetbrains/kotlin/backend/jvm/intrinsics/CompareTo.kt (derived
+            // from kotlinc output, probes mix2 `a9`, `b8`, `b9`, `c1`, `c2`, `f3`, mix4 `h8`)
+            if let (Some(receiver), Owner::Class(class), "compareTo", [Argument::Value(other)], Expr::Call { extension: None, .. }) = (
+                dispatch,
+                &function.owner,
+                function.name.as_str(),
+                args.as_slice(),
+                expr,
+            ) && matches!(
+                class.internal_name().as_str(),
+                "kotlin/Int" | "kotlin/Long" | "kotlin/Short" | "kotlin/Byte" | "kotlin/Char" | "kotlin/Float" | "kotlin/Double"
+            ) && let (Ok(left), Ok(right)) = (descriptor(&receiver.ty()), descriptor(&other.ty()))
+                && let Some(kind) = compare_kind(&left, &right)
+            {
+                let pushed = expression(code, facades, receiver)?;
+                if !numeric_pushed(&pushed) {
+                    return Err("a `compareTo` on a boxed operand is not lowered yet (row 15r44f2)".to_owned());
+                }
+                convert_to_kind(code, &pushed, kind);
+                code.operands.push(kind.to_owned());
+                let pushed = expression(code, facades, other);
+                code.operands.pop();
+                let pushed = pushed?;
+                if !numeric_pushed(&pushed) {
+                    return Err("a `compareTo` on a boxed operand is not lowered yet (row 15r44f2)".to_owned());
+                }
+                convert_to_kind(code, &pushed, kind);
+                let (owner, desc) = match kind {
+                    "I" => ("kotlin/jvm/internal/Intrinsics", "(II)I"),
+                    "J" => ("kotlin/jvm/internal/Intrinsics", "(JJ)I"),
+                    "F" => ("java/lang/Float", "(FF)I"),
+                    _ => ("java/lang/Double", "(DD)I"),
+                };
+                code.insn(Insn::Method(
+                    op::INVOKESTATIC,
+                    owner.to_owned(),
+                    "compare".to_owned(),
+                    desc.to_owned(),
+                    false,
+                ));
+                return Ok("I".to_owned());
+            }
             if let (Some(receiver), Owner::Class(class)) = (dispatch, &function.owner)
                 && class.internal_name() == "kotlin/Int"
                 && let Some(opcode) = int_operator(&function.name)
@@ -4528,6 +4599,113 @@ fn expression_inner<'a>(
                 }
                 code.op(op::LNEG);
                 return Ok("J".to_owned());
+            }
+            // `-x` of a `Short` or `Byte` is `ineg` (an `Int`), of a `Long`, `Float` or `Double` its `lneg`, `fneg`,
+            // `dneg`. Kotlin: compiler/ir/backend.jvm/codegen/src/org/jetbrains/kotlin/backend/jvm/intrinsics/Not.kt (derived
+            // from kotlinc output, probes mix2 `b3`..`b5`, mix3 `e5`, `e6`)
+            if let (Some(receiver), Owner::Class(class), "unaryMinus", []) = (
+                dispatch,
+                &function.owner,
+                function.name.as_str(),
+                args.as_slice(),
+            ) && matches!(
+                class.internal_name().as_str(),
+                "kotlin/Short" | "kotlin/Byte" | "kotlin/Long" | "kotlin/Float" | "kotlin/Double"
+            ) && let Ok(desc) = descriptor(&receiver.ty())
+                && let Some((negate, result)) = match desc.as_str() {
+                    "S" | "B" => Some((op::INEG, "I")),
+                    "J" => Some((op::LNEG, "J")),
+                    "F" => Some((op::FNEG, "F")),
+                    "D" => Some((op::DNEG, "D")),
+                    _ => None,
+                }
+            {
+                let pushed = expression(code, facades, receiver)?;
+                if !numeric_pushed(&pushed) {
+                    return Err("`unaryMinus` of a boxed operand is not lowered yet (row 15r44f2)".to_owned());
+                }
+                convert_to_kind(code, &pushed, result);
+                code.op(negate);
+                return Ok(result.to_owned());
+            }
+            // `x.inv()` of an `Int` is `iconst_m1; ixor`, of a `Long` is `ldc2_w -1; lxor`
+            // (kotlinc output, probe bits: `Int.inv` and `Long.inv`).
+            if let (Some(receiver), Owner::Class(class), "inv", []) = (
+                dispatch,
+                &function.owner,
+                function.name.as_str(),
+                args.as_slice(),
+            ) && matches!(
+                (class.internal_name().as_str(), descriptor(&receiver.ty()).as_deref()),
+                ("kotlin/Int", Ok("I")) | ("kotlin/Long", Ok("J"))
+            ) {
+                let long = class.internal_name() == "kotlin/Long";
+                expression(code, facades, receiver)?;
+                if long {
+                    push_constant(code, &kt_asm::symbols::Constant::Long(-1), "J");
+                    code.op(op::LXOR);
+                    return Ok("J".to_owned());
+                }
+                code.push_int(-1);
+                code.op(op::IXOR);
+                return Ok("I".to_owned());
+            }
+            // `x.inc()` and `x.dec()` of a primitive: `+1` or `-1` in its kind, narrowed for `Short`, `Byte` and
+            // `Char` (kotlinc output, probes mix3 `e1`..`e4`, `e7`, `e8`, mix4 `h2`..`h5`: `iconst_1; iadd; i2s`,
+            // `lconst_1; ladd`, `fconst_1; fadd`, `ldc -1.0f; fadd`, `dconst_1; dadd`, `ldc2_w -1.0; dadd`).
+            // Kotlin: compiler/ir/backend.jvm/codegen/src/org/jetbrains/kotlin/backend/jvm/intrinsics/IrIntrinsicMethods.kt:unaryFunForPrimitives
+            if let (Some(receiver), Owner::Class(class), "inc" | "dec", []) = (
+                dispatch,
+                &function.owner,
+                function.name.as_str(),
+                args.as_slice(),
+            ) && matches!(
+                class.internal_name().as_str(),
+                "kotlin/Int" | "kotlin/Short" | "kotlin/Byte" | "kotlin/Char" | "kotlin/Long" | "kotlin/Float" | "kotlin/Double"
+            ) && let Ok(desc) = descriptor(&receiver.ty())
+                && numeric_pushed(&desc)
+            {
+                let delta: i64 = if function.name == "inc" { 1 } else { -1 };
+                let pushed = expression(code, facades, receiver)?;
+                if !numeric_pushed(&pushed) {
+                    return Err("`inc`/`dec` of a boxed operand is not lowered yet (row 15r44f2)".to_owned());
+                }
+                return Ok(match desc.as_str() {
+                    "J" => {
+                        push_constant(code, &kt_asm::symbols::Constant::Long(delta), "J");
+                        code.op(op::LADD);
+                        "J".to_owned()
+                    }
+                    "F" => {
+                        push_constant(code, &kt_asm::symbols::Constant::Float(delta as f32), "F");
+                        code.op(op::FADD);
+                        "F".to_owned()
+                    }
+                    "D" => {
+                        push_constant(code, &kt_asm::symbols::Constant::Double(delta as f64), "D");
+                        code.op(op::DADD);
+                        "D".to_owned()
+                    }
+                    narrow => {
+                        code.push_int(delta as i32);
+                        code.op(op::IADD);
+                        match narrow {
+                            "S" => {
+                                code.op(op::I2S);
+                                "S".to_owned()
+                            }
+                            "B" => {
+                                code.op(op::I2B);
+                                "B".to_owned()
+                            }
+                            "C" => {
+                                code.op(op::I2C);
+                                "C".to_owned()
+                            }
+                            _ => "I".to_owned(),
+                        }
+                    }
+                });
             }
             // `a and b`, `a or b`, `a xor b` of `Boolean`s: both values, then the `int` operation.
             // Kotlin: compiler/ir/backend.jvm/codegen/src/org/jetbrains/kotlin/backend/jvm/intrinsics/IrIntrinsicMethods.kt:binaryOp
@@ -4764,6 +4942,23 @@ fn expression_inner<'a>(
                     args,
                     *line,
                 );
+            }
+            // A member of a primitive that no lowering above takes (`Short.shl`, `Char.times`, `Double.compareTo` of
+            // a `Float`...) is not a method of its class: kotlinc inlines it, and a call to the class is a
+            // `NoSuchMethodError`. It is refused, not emitted (row 15r44f).
+            if let (Some(receiver), Origin::Builtin, Owner::Class(class), Expr::Call { extension: None, .. }) =
+                (dispatch, &function.origin, &function.owner, expr)
+                && matches!(
+                    class.internal_name().as_str(),
+                    "kotlin/Short" | "kotlin/Byte" | "kotlin/Char" | "kotlin/Float" | "kotlin/Int" | "kotlin/Long" | "kotlin/Double" | "kotlin/Boolean"
+                )
+                && descriptor(&receiver.ty()).is_ok_and(|d| matches!(d.as_str(), "S" | "B" | "C" | "F" | "I" | "J" | "D" | "Z"))
+            {
+                return Err(format!(
+                    "`{}.{}` on a primitive is not lowered yet (row 15r44f)",
+                    class.internal_name(),
+                    function.name
+                ));
             }
             if let (
                 Some(receiver),
@@ -5834,7 +6029,7 @@ fn expression_inner<'a>(
             let mut descriptors = String::new();
             for capture in captures {
                 descriptors.push_str(&match capture {
-                    Capture::Local { id, .. } => load_local(code, *id)?,
+                    Capture::Local { id, .. } => load_capture(code, *id)?,
                     Capture::This => load_current_this(code)?,
                     Capture::Receiver { key, ty } => load_receiver(code, *key, ty)?,
                 });
@@ -6324,6 +6519,13 @@ fn expression_inner<'a>(
         }
         Expr::Return { value, line, .. } => {
             code.returns += 1;
+            // A `return Unit` of a function that returns `void` is a plain `return`: the `Unit` object is
+            // not loaded (derived from kotlinc output, row 15r19q5).
+            let void_result = code.function_descriptor.ends_with(")V");
+            let value = match value.as_deref() {
+                Some(unit) if is_unit_object(unit) && void_result && !code.is_lambda && code.frames.is_empty() => None,
+                _ => value.as_ref(),
+            };
             match value {
                 Some(value) => {
                     // A platform value's not-null check holds the value in a temporary taken before the
@@ -7203,6 +7405,103 @@ fn small_operator(
     }
 }
 
+/// The kind that two numeric operands of an operator or a comparison are converted to: `S`, `B` and `I`
+/// are `int`s (`I`), then `J`, `F` and `D`, each wider than the one before. `None` when a side is not
+/// numeric (`Char`, `Boolean`, a reference).
+// Kotlin: compiler/ir/backend.jvm/codegen/src/org/jetbrains/kotlin/backend/jvm/intrinsics/BinaryOp.kt (derived from kotlinc
+// output, probes mix2, mix3: `i + l` is `iload; i2l; lload; ladd`, `d - f` is `dload; fload; f2d; dsub`)
+fn promoted_kind(left: &str, right: &str) -> Option<&'static str> {
+    fn rank(desc: &str) -> Option<usize> {
+        match desc {
+            "I" | "S" | "B" => Some(0),
+            "J" => Some(1),
+            "F" => Some(2),
+            "D" => Some(3),
+            _ => None,
+        }
+    }
+    Some(["I", "J", "F", "D"][rank(left)?.max(rank(right)?)])
+}
+
+/// Whether a pushed value is a numeric primitive (`S`, `B` and `C` are `int`s on the stack).
+fn numeric_pushed(pushed: &str) -> bool {
+    matches!(pushed, "I" | "S" | "B" | "C" | "J" | "F" | "D")
+}
+
+/// Converts the primitive on the stack to the kind `to` and returns `to` (`promoted_kind`).
+fn convert_to_kind(code: &mut Code<'_>, pushed: &str, to: &'static str) -> String {
+    convert_primitive(code, pushed, to);
+    to.to_owned()
+}
+
+/// An arithmetic operator (`plus`, `minus`, `times`, `div`, `rem`) whose operands are of different numeric
+/// kinds (`s + 1L`, `b * 2.0`, `i + s`, `i + d`, `d - f`): both operands are converted to the wider kind, the
+/// receiver first, and the operator of that kind is applied. The same-kind operators and `Long` with an `Int`
+/// have their own lowering, so they return `None` before anything is emitted.
+// Kotlin: compiler/ir/backend.jvm/codegen/src/org/jetbrains/kotlin/backend/jvm/intrinsics/BinaryOp.kt (derived from kotlinc
+// output, probes mix2 `a1`..`a8`, `f4`..`f6`, mix4 `h1`, `h6`: `2` as a `Double` is `iconst_2; i2d`)
+fn mixed_arithmetic<'a>(
+    code: &mut Code<'a>,
+    facades: &Module<'a>,
+    receiver: &Expr<'a>,
+    name: &str,
+    argument: &Expr<'a>,
+) -> Result<Option<String>, String> {
+    if !matches!(name, "plus" | "minus" | "times" | "div" | "rem") {
+        return Ok(None);
+    }
+    let (Ok(left), Ok(right)) = (descriptor(&receiver.ty()), descriptor(&argument.ty())) else {
+        return Ok(None);
+    };
+    let Some(kind) = promoted_kind(&left, &right) else {
+        return Ok(None);
+    };
+    let same_kind = left == right && !matches!(left.as_str(), "S" | "B");
+    let int_argument = matches!(
+        (left.as_str(), right.as_str()),
+        ("I", "I") | ("J", "I") | ("S" | "B", "I")
+    );
+    if same_kind || int_argument {
+        return Ok(None);
+    }
+    let opcode = match kind {
+        "I" => int_operator(name),
+        "J" => long_operator(name),
+        "F" => float_operator(name),
+        _ => double_operator(name),
+    }
+    .ok_or_else(|| format!("`{name}` of these operands is not lowered yet (row 15r44f)"))?;
+    let pushed = expression(code, facades, receiver)?;
+    if !numeric_pushed(&pushed) {
+        return Err(format!(
+            "`{name}` on a boxed operand is not lowered yet (row 15r44f2)"
+        ));
+    }
+    convert_to_kind(code, &pushed, kind);
+    code.operands.push(kind.to_owned());
+    let pushed = expression(code, facades, argument);
+    code.operands.pop();
+    let pushed = pushed?;
+    if !numeric_pushed(&pushed) {
+        return Err(format!(
+            "`{name}` on a boxed operand is not lowered yet (row 15r44f2)"
+        ));
+    }
+    convert_to_kind(code, &pushed, kind);
+    code.op(opcode);
+    Ok(Some(kind.to_owned()))
+}
+
+/// The kind a `compareTo` of two primitives compares as: `I` (`Intrinsics.compare(II)I`), `J`
+/// (`Intrinsics.compare(JJ)I`), `F` (`Float.compare(FF)I`) or `D` (`Double.compare(DD)I`). `Short`, `Byte` and
+/// `Char` are `int`s; a `Char` is compared with a `Char` only.
+fn compare_kind(left: &str, right: &str) -> Option<&'static str> {
+    match (left, right) {
+        ("C", "C") => Some("I"),
+        _ => promoted_kind(left, right),
+    }
+}
+
 fn long_operator(name: &str) -> Option<i32> {
     Some(match name {
         "plus" => op::LADD,
@@ -7382,7 +7681,9 @@ fn expands_inline(expr: &Expr<'_>) -> bool {
     matches!(expr, Expr::Call { function, .. } if function.flags.inline)
         || matches!(expr, Expr::GetProperty { property: kt_front::fir::PropertyTarget::Property(symbol), dispatch, extension, .. }
             if symbol.name == "code" && [dispatch, extension].into_iter().flatten().any(|receiver|
-                matches!(&receiver.ty(), Type::Class { id, .. } if id.internal_name() == "kotlin/Char")))
+                // `'a'.code` is a constant that kotlinc folds, so it does not expand (derived from kotlinc output, probe mix2 `c5`).
+                !matches!(&**receiver, Expr::Const { .. })
+                    && matches!(&receiver.ty(), Type::Class { id, .. } if id.internal_name() == "kotlin/Char")))
 }
 
 // The operator's line is written again after an operand that expanded inline, as kotlinc's
@@ -8476,6 +8777,39 @@ fn increment_local<'a>(
             "line {line}: increment of a captured local is not lowered yet (row 15r44b)"
         ));
     };
+    if code.shared_locals.contains(&id) {
+        // A shared `Int` (`IntRef`) incremented as a statement: `tmp = cell.element; cell.element = tmp + d`,
+        // the postfix's old value in a temporary (derived from kotlinc output, `capvar15r44bc`). Other
+        // forms of a shared local are not lowered yet (row 15r44g2).
+        if descriptor != "Lkotlin/jvm/internal/Ref$IntRef;" || !discarded || prefix {
+            return Err(format!(
+                "line {line}: increment of a shared local in this form is not lowered yet (row 15r44g2)"
+            ));
+        }
+        let (class, element) = cell_element(&descriptor);
+        let saved = code.save_slots();
+        code.load(&descriptor, slot);
+        code.insn(Insn::Field(
+            op::GETFIELD,
+            class.clone(),
+            "element".to_owned(),
+            element.clone(),
+        ));
+        let temporary = code.temporary("I");
+        code.store("I", temporary);
+        code.load(&descriptor, slot);
+        code.load("I", temporary);
+        code.push_int(if function == "inc" { 1 } else { -1 });
+        code.op(op::IADD);
+        code.insn(Insn::Field(
+            op::PUTFIELD,
+            class,
+            "element".to_owned(),
+            element,
+        ));
+        code.free_temporaries(saved);
+        return Ok("V".to_owned());
+    }
     if code.captured_parameters.contains(&id) {
         return Err(format!(
             "line {line}: increment of a captured local is not lowered yet (row 15r44b)"
@@ -12291,7 +12625,7 @@ fn call_local<'a>(
     for capture in &captures {
         match capture {
             Capture::Local { id, .. } => {
-                load_local(code, *id)?;
+                load_capture(code, *id)?;
             }
             _ => {
                 return Err(format!(
@@ -13411,7 +13745,12 @@ fn when_expression<'a>(
     let subject_scope = named_subject.as_ref().map(|_| code.open_scope());
     let (slot, descriptor) = match &**value {
         _ if this_slot.is_some() => this_slot.clone().expect("the subject is a this in a slot"),
-        Expr::GetLocal { id, .. } if code.slots.contains_key(id) => code.slot_of(*id),
+        // A shared local's slot holds its `Ref` cell, not its value (row 15r44g): read it as an expression.
+        Expr::GetLocal { id, .. }
+            if code.slots.contains_key(id) && !code.shared_locals.contains(id) =>
+        {
+            code.slot_of(*id)
+        }
         // An unnamed `Int` subject that is an expression stays on the stack: no branch can read it, so kotlinc
         // switches on the value without a temporary (`when (size) { 0 -> .. }`).
         other
@@ -14529,8 +14868,9 @@ fn condition_value<'a>(
         && matches!(descriptor(&left.ty()).as_deref(), Ok("D" | "F"))
     {
         let descriptor = operands(code, facades, left, right)?;
-        let compare = wide_compare(&descriptor, false)
-            .ok_or_else(|| "a comparison of other types is not lowered yet".to_owned())?;
+        let compare = wide_compare(&descriptor, false).ok_or_else(|| {
+            "a comparison of other types is not lowered yet (row 15r44f)".to_owned()
+        })?;
         let unequal = code.new_label();
         let done = code.new_label();
         code.op(compare);
@@ -14572,6 +14912,8 @@ fn branch<'a>(code: &mut Code<'a>, facades: &Module<'a>, expr: &Expr<'a>) -> Res
             code.close_scope(scope, end);
             Ok(())
         }
+        // A `Unit` branch of an `if` statement that nothing uses writes no instruction (row 15r19q5).
+        other if is_unit_object(other) => Ok(()),
         other => {
             let boxed = is_wide_inline_call(other);
             code.statement_call = boxed;
@@ -14595,6 +14937,11 @@ fn branch<'a>(code: &mut Code<'a>, facades: &Module<'a>, expr: &Expr<'a>) -> Res
 fn is_wide_inline_call(expr: &Expr<'_>) -> bool {
     matches!(expr, Expr::Call { function, .. } if function.flags.inline)
         && matches!(descriptor(&expr.ty()).as_deref(), Ok("J" | "D"))
+}
+
+/// The `Unit` object, which has no effect when its value is not used.
+pub(crate) fn is_unit_object(expr: &Expr<'_>) -> bool {
+    matches!(expr, Expr::Object { class, companion_of: None, .. } if class.internal_name() == "kotlin/Unit")
 }
 
 /// Drops a value that nothing uses: `pop`, or `pop2` for a long or double.
@@ -15851,6 +16198,18 @@ fn operands_after<'a>(
         );
         return Ok(first);
     }
+    // Operands of different numeric kinds are converted to the wider one, the left one before the right is
+    // pushed (`i < l` is `iload; i2l; lload; lcmp`; `Short` and `Byte` compare as `int`s). Derived from kotlinc
+    // output, probes mix2 `b1`, `b2`, `d1`, mix4 `h9`.
+    // Kotlin: compiler/ir/backend.jvm/codegen/src/org/jetbrains/kotlin/backend/jvm/intrinsics/Equals.kt:invoke
+    let target = match (descriptor(&left.ty()), descriptor(&right.ty())) {
+        (Ok(left), Ok(right)) => promoted_kind(&left, &right),
+        _ => None,
+    };
+    let first = match target {
+        Some(kind) if numeric_pushed(&first) => convert_to_kind(code, &first, kind),
+        _ => first,
+    };
     // A constant marks its line (`visitConst`), which is written again after an inline expansion
     // of the left operand forgot the current line (`x?.let(f) == true`).
     // Kotlin: compiler/ir/backend.jvm/codegen/src/org/jetbrains/kotlin/backend/jvm/codegen/ExpressionCodegen.kt:visitConst
@@ -15862,8 +16221,12 @@ fn operands_after<'a>(
     }
     let second = expression(code, facades, right)?;
     let second = unbox_erased_operand(code, right, second)?;
+    let second = match target {
+        Some(kind) if numeric_pushed(&second) => convert_to_kind(code, &second, kind),
+        _ => second,
+    };
     if first != second || !matches!(first.as_str(), "I" | "Z" | "C" | "J" | "F" | "D") {
-        return Err("a comparison of other types is not lowered yet".to_owned());
+        return Err("a comparison of other types is not lowered yet (row 15r44f)".to_owned());
     }
     Ok(first)
 }
@@ -15980,6 +16343,10 @@ fn statement_after<'a>(
         .map(|_| ()),
         // A local function is lowered with its file's methods, before the body that calls it.
         Statement::Function { .. } => Ok(()),
+        // A `Unit` object that nothing uses is not evaluated: `{ Unit }`, `{ side(); Unit }` and a
+        // `Unit` branch of an `if` statement write no instruction (derived from kotlinc output,
+        // row 15r19q5).
+        Statement::Expr(expr) if is_unit_object(expr) => Ok(()),
         Statement::Expr(expr) => {
             if !is_empty_vararg_call(expr) && !is_unbound_class_return(expr) {
                 if after_unit {
@@ -16051,6 +16418,9 @@ fn statement_after<'a>(
             value: Some(value),
             line: declaration_line,
         } => {
+            if code.shared_locals.contains(id) {
+                return shared_declaration(code, facades, *id, value, *declaration_line);
+            }
             // A `T::class` value takes its line after the value is computed, at the store (see
             // `is_unbound_class_return`), not at the statement's start.
             if !is_unbound_class(value) {
@@ -16106,7 +16476,15 @@ fn statement_after<'a>(
                             && !matches!(value, Expr::Call { dispatch: Some(dispatch), function, .. }
                                 if function.name == "invoke" && matches!(dispatch.as_ref(), Expr::GetLocal { .. })) =>
                     {
-                        Some(code.temporary(&descriptor(&local_ty)?))
+                        // A `Unit` local is stored as its object (`val v = Unit` is `Lkotlin/Unit;`), so it
+                        // takes a slot, which its `V` descriptor would not (derived from kotlinc output,
+                        // row 15r19q5).
+                        let stored = if is_unit(&local_ty) {
+                            UNIT_OBJECT.to_owned()
+                        } else {
+                            descriptor(&local_ty)?
+                        };
+                        Some(code.temporary(&stored))
                     }
                     _ => None,
                 },
@@ -16339,6 +16717,7 @@ fn statement_after<'a>(
                 Expr::GetLocal { id, ty, .. }
                     if *id != STACKED
                         && code.slots.contains_key(id)
+                        && !code.shared_locals.contains(id)
                         && code.slot_of(*id).1 == descriptor(ty)? =>
                 {
                     let slot = code.slot_of(*id);
@@ -16533,6 +16912,11 @@ fn set_local<'a>(
     {
         return backing_field_store(code, facades, &field, value);
     }
+    if code.shared_locals.contains(&id)
+        && let Some((slot, cell)) = code.slots.get(&id).cloned()
+    {
+        return store_shared(code, facades, slot, &cell, value);
+    }
     let Some((slot, descriptor)) = code.slots.get(&id).cloned() else {
         return Err("assigning a captured local is not lowered yet".to_owned());
     };
@@ -16653,7 +17037,8 @@ fn counted_loop<'a>(
         code.insn(Insn::Jump(op::GOTO, head));
     } else {
         let bound = match last {
-            Expr::GetLocal { id, .. } => code.slot_of(*id).0,
+            // A shared local's slot holds its `Ref` cell (row 15r44g): its value goes to a temporary.
+            Expr::GetLocal { id, .. } if !code.shared_locals.contains(id) => code.slot_of(*id).0,
             other => {
                 if expression(code, facades, other)? != "I" {
                     return Err("a for loop over other than Int is not lowered yet".to_owned());
@@ -16717,7 +17102,11 @@ fn element_loop<'a>(
             return Err("a for loop over an array of primitives is not lowered yet".to_owned());
         }
         let array = match iterable {
-            Expr::GetLocal { id, .. } if code.slots.contains_key(id) => code.slot_of(*id).0,
+            Expr::GetLocal { id, .. }
+                if code.slots.contains_key(id) && !code.shared_locals.contains(id) =>
+            {
+                code.slot_of(*id).0
+            }
             other => {
                 if expression(code, facades, other)? != array_descriptor {
                     return Err(
@@ -18987,7 +19376,178 @@ fn null_when_as_safe_call<'a>(
 }
 
 /// Loads the value of a local: from its slot, or in a member of an anonymous object from its field.
+/// The `Ref` cell of a shared local (row 15r44g): the cell's class, its descriptor, and the descriptor
+/// of its `element` field. `IntRef` for `Int`, `ObjectRef` for a reference type (`captures::ref_cell`).
+// Kotlin: compiler/ir/backend.jvm/src/org/jetbrains/kotlin/backend/jvm/JvmSharedVariablesManager.kt:getProvider
+fn shared_cell(ty: &Type) -> Result<(String, String, String), String> {
+    let cell = match kt_front::captures::ref_cell(ty) {
+        Some(cell) => cell,
+        None => {
+            return Err(
+                "a captured `var` of this type is not lowered yet (row 15r44g1)".to_owned(),
+            );
+        }
+    };
+    let class = format!("kotlin/jvm/internal/Ref${cell}");
+    let element = if cell == "IntRef" {
+        "I"
+    } else {
+        "Ljava/lang/Object;"
+    };
+    Ok((class.clone(), format!("L{class};"), element.to_owned()))
+}
+
+/// The `element` field's descriptor of a cell, from the cell's descriptor in a slot.
+fn cell_element(cell: &str) -> (String, String) {
+    let class = cell[1..cell.len() - 1].to_owned();
+    let element = if class.ends_with("IntRef") {
+        "I"
+    } else {
+        "Ljava/lang/Object;"
+    };
+    (class, element.to_owned())
+}
+
+/// Declares a shared local: `new Ref; dup; invokespecial <init>; astore`, then the value is stored in
+/// the cell's `element` (`aload; <value>; putfield`). The local is in the cell's slot from after the
+/// `astore`, as kotlinc has it.
+// Kotlin: compiler/ir/backend.jvm/src/org/jetbrains/kotlin/backend/jvm/JvmSharedVariablesManager.kt:defineSharedValue
+fn shared_declaration<'a>(
+    code: &mut Code<'a>,
+    facades: &Module<'a>,
+    id: LocalId,
+    value: &Expr<'a>,
+    line: u32,
+) -> Result<(), String> {
+    let ty = code
+        .types
+        .get(&id)
+        .cloned()
+        .ok_or_else(|| "a shared local has no type".to_owned())?;
+    let (class, cell, element) = shared_cell(&ty)?;
+    if line != 0 {
+        code.line_keeping(line);
+    }
+    code.insn(Insn::Type(op::NEW, class.clone()));
+    code.op(op::DUP);
+    code.insn(Insn::Method(
+        op::INVOKESPECIAL,
+        class.clone(),
+        "<init>".to_owned(),
+        "()V".to_owned(),
+        false,
+    ));
+    let slot = code.skip_holes();
+    code.store(&cell, slot);
+    let start = code.here();
+    code.declare(id, &cell, start, false);
+    // The field starts at the default value, so a constant default (`0`, `false`, `null`) is not stored.
+    // Kotlin: compiler/ir/backend.jvm/src/org/jetbrains/kotlin/backend/jvm/JvmSharedVariablesManager.kt:defineSharedValue
+    if matches!(
+        value,
+        Expr::Const {
+            value: kt_front::fir::Constant::Int(0)
+                | kt_front::fir::Constant::Boolean(false)
+                | kt_front::fir::Constant::Null,
+            ..
+        }
+    ) {
+        return Ok(());
+    }
+    code.load(&cell, slot);
+    let pushed = expression(code, facades, value)?;
+    if pushed != element && !(element.starts_with('L') && pushed.starts_with('L')) {
+        return Err(format!(
+            "a shared local of {element} is given {pushed} is not lowered yet (row 15r44g1)"
+        ));
+    }
+    code.insn(Insn::Field(
+        op::PUTFIELD,
+        class,
+        "element".to_owned(),
+        element,
+    ));
+    Ok(())
+}
+
+/// Loads a captured local for a closure or an object: a shared local's cell itself, not its value
+/// (row 15r44g), otherwise its value.
+pub fn load_capture<'a>(code: &mut Code<'a>, id: LocalId) -> Result<String, String> {
+    if code.shared_locals.contains(&id)
+        && let Some((slot, cell)) = code.slots.get(&id).cloned()
+    {
+        code.load(&cell, slot);
+        return Ok(cell);
+    }
+    load_local(code, id)
+}
+
+/// Reads a shared local: `aload` of its cell, then `getfield element`. An `ObjectRef` element is
+/// `Object`, so a read of a reference type is checked to the local's type.
+// Kotlin: compiler/ir/backend.jvm/src/org/jetbrains/kotlin/backend/jvm/JvmSharedVariablesManager.kt:getSharedValue
+fn load_shared<'a>(
+    code: &mut Code<'a>,
+    id: LocalId,
+    slot: u16,
+    cell: &str,
+) -> Result<String, String> {
+    let (class, element) = cell_element(cell);
+    code.load(cell, slot);
+    code.insn(Insn::Field(
+        op::GETFIELD,
+        class,
+        "element".to_owned(),
+        element.clone(),
+    ));
+    if element == "I" {
+        return Ok(element);
+    }
+    let declared = match code.types.get(&id).cloned() {
+        Some(ty) => descriptor(&ty)?,
+        None => element.clone(),
+    };
+    if declared != element && declared.starts_with('L') {
+        code.insn(Insn::Type(
+            op::CHECKCAST,
+            declared[1..declared.len() - 1].to_owned(),
+        ));
+        return Ok(declared);
+    }
+    Ok(element)
+}
+
+/// Stores into a shared local: `aload` of its cell, the value, then `putfield element`.
+// Kotlin: compiler/ir/backend.jvm/src/org/jetbrains/kotlin/backend/jvm/JvmSharedVariablesManager.kt:setSharedValue
+fn store_shared<'a>(
+    code: &mut Code<'a>,
+    facades: &Module<'a>,
+    slot: u16,
+    cell: &str,
+    value: &Expr<'a>,
+) -> Result<(), String> {
+    let (class, element) = cell_element(cell);
+    code.load(cell, slot);
+    let pushed = expression(code, facades, value)?;
+    if pushed != element && !(element.starts_with('L') && pushed.starts_with('L')) {
+        return Err(format!(
+            "an assignment of {pushed} to a shared local of {element} is not lowered yet (row 15r44g1)"
+        ));
+    }
+    code.insn(Insn::Field(
+        op::PUTFIELD,
+        class,
+        "element".to_owned(),
+        element,
+    ));
+    Ok(())
+}
+
 pub fn load_local<'a>(code: &mut Code<'a>, id: LocalId) -> Result<String, String> {
+    if code.shared_locals.contains(&id)
+        && let Some((slot, cell)) = code.slots.get(&id).cloned()
+    {
+        return load_shared(code, id, slot, &cell);
+    }
     if id == STACKED {
         let descriptor = code
             .stacked
