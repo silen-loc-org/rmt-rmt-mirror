@@ -2311,6 +2311,21 @@ impl<'a> Code<'a> {
 
     /// A `nop` that kotlinc writes before its cleanup (the end of an inlined lambda or of an inline
     /// body's `return`), which `finish` keeps only where the debugger needs it.
+    /// Moves the line just written (its label, last) before the labels that precede it, right after
+    /// the last instruction.
+    pub fn move_line_before_labels(&mut self) {
+        let Some(Insn::Label(label)) = self.insns.last().cloned() else {
+            return;
+        };
+        let at = self
+            .insns
+            .iter()
+            .rposition(|insn| !matches!(insn, Insn::Label(_)))
+            .map_or(0, |at| at + 1);
+        self.insns.pop();
+        self.insns.insert(at, Insn::Label(label));
+    }
+
     pub fn optional_nop(&mut self) {
         self.insns.push(Insn::Op(OPTIONAL_NOP));
     }
@@ -2611,7 +2626,7 @@ fn renumber_lambda_bodies(
                 if let Insn::Var(_, at) = &mut insns[index] {
                     *at = slot;
                 }
-                numbered.remove(&index);
+                // The spill stays the inner body's: an outer body maps it as one of its locals.
             }
             // The body keeps its numbers: a spill then holds its slot from its store on, and the
             // locals stored after it at or above that slot move up by its width, as if it had been

@@ -4633,15 +4633,34 @@ fn expand_call<'a>(
                             && calls_function
                             && !unit_expansion
                             && !dead_after_lambda
-                            && !has_jumps
+                            && (!has_jumps
+                                || !(merges_values
+                                    && (result_cast.is_some()
+                                        || (result == OBJECT
+                                            && expected.as_ref().is_some_and(|e| e.len() == 1))))
+                                    && matches!(
+                                        insns[..index].iter().rev().find(|insn| !matches!(insn, Insn::Label(_))),
+                                        Some(Insn::Method(op::INVOKEINTERFACE, owner, name, _, _))
+                                            if owner.starts_with("kotlin/jvm/functions/Function") && name == "invoke"
+                                    ))
                         {
                             // The line after the lambda (`MethodInliner`'s end label) and the
                             // `nop` of the body's `return`, which the cleanup keeps only when the
                             // next instruction has a line of its own.
                             // Kotlin: compiler/backend/src/org/jetbrains/kotlin/codegen/inline/MethodInliner.kt:doInline
                             raw_line(code, call_line);
+                            if has_jumps {
+                                // The line is the lambda's end, before the body's own labels at its
+                                // `return`; the `return` is `nop; goto end` (`processReturns`), so a jump
+                                // to it goes past the `nop` (`RedundantGotoMethodTransformer`).
+                                // Kotlin: compiler/backend/src/org/jetbrains/kotlin/codegen/inline/MethodInliner.kt:processReturns
+                                code.move_line_before_labels();
+                            }
                             code.expansion_end_nop = Some(code.insn_count());
                             code.optional_nop();
+                            if has_jumps {
+                                code.insn(Insn::Jump(op::GOTO, end));
+                            }
                             value_nop = true;
                         } else if !library.inline_only
                             && *opcode == op::ARETURN
