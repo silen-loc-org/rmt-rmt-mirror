@@ -1,0 +1,1 @@
+fun main() { val words = listOf("apple", "banana", "cherry"); val lens = words.associateWith { it.length }; println(lens); println(words.zip(words.indices).toMap()); println(words.withIndex().map { "${it.index}:${it.value}" }) }

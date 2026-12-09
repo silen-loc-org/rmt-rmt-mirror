@@ -476,6 +476,11 @@ pub struct Code<'a> {
     /// Set when the last line entry is the line an inline call's expansion ends on: a `checkcast` of
     /// its value that follows is still on the expansion's last line, before the entry.
     pub(crate) line_after_expansion: bool,
+    /// The line entry that an inline call's coercion wrote, and the number of line entries, when a store of
+    /// its spilled receiver follows: kotlinc writes the line at the `new` of the next inline call instead,
+    /// after the store (derived from kotlinc output: `thenby15u33`, line 5 at the `new` of the second
+    /// copy, after the `astore`).
+    pub(crate) line_after_spill: Option<(u32, usize)>,
     /// The number of line entries when a source inline function's value expansion with a lambda
     /// ended: kotlinc's last line is reset, so a constant or a getter call after it marks its line.
     pub(crate) source_reset_at: Option<usize>,
@@ -562,6 +567,21 @@ pub struct Code<'a> {
     /// Whether the increment lowered next is a statement (its value is discarded): a postfix `count++`
     /// then loads no value after its store (`increment_property`).
     pub(crate) statement_increment: bool,
+    /// How many inlined lambda bodies the code being lowered is in. An increment there is not an `iinc`: kotlinc
+    /// lowers it as an assignment with a temporary (derived from kotlinc output, row 15r44c).
+    pub(crate) inline_lambda_depth: usize,
+    /// The `var` locals written inside an inlined lambda (not shared): kotlinc stores their zero value before
+    /// their initializer (derived from kotlinc output, row 15r44c1). Set from `Local::inline_referenced` by `set_names`.
+    pub(crate) defaulted_locals: HashSet<LocalId>,
+    /// Whether the increment lowered next is the last statement of an inlined lambda whose value is discarded (its
+    /// postfix keeps the old value in a temporary, row 15r44c).
+    pub(crate) inline_tail_increment: bool,
+    /// Set by an inlined lambda whose value is discarded and that leaves no value (`run { x++ }` as a statement):
+    /// the statement then has no value to pop (row 15r44c).
+    pub(crate) no_value_expansion: bool,
+    /// The `Ref` classes of the `var`s that an inlined lambda touches, which the method's `InnerClasses` lists
+    /// (row 15r44c1). Set where the zero value is stored.
+    pub(crate) inline_refs: Vec<String>,
     /// The locals that a lambda body takes as captured parameters (by value): an increment of one is
     /// refused, since its write would not reach the enclosing function (row 15r44b).
     pub(crate) captured_parameters: std::collections::HashSet<LocalId>,
@@ -1613,6 +1633,26 @@ impl<'a> Code<'a> {
                     .filter(|name| name.contains('$')),
             );
         }
+        // The entry of a spilled receiver's coercion moves to the `new` of the next inline call, when that
+        // is the next instruction after the store; any other instruction keeps the entry where it is.
+        if let Some((line, count)) = self.line_after_spill.take()
+            && !matches!(insn, Insn::Label(_))
+            && matches!(insn, Insn::Type(op::NEW, ref class) if class.contains("$$inlined$"))
+            && self.lines.len() == count
+            && self.lines.last().is_some_and(|&(_, last)| last == line)
+        {
+            self.lines.pop();
+            self.raw_line(line);
+        }
+        if matches!(insn, Insn::Var(op::ASTORE, _))
+            && self.line_after_expansion
+            && self.line_is_at_end()
+        {
+            self.line_after_spill = Some((
+                self.lines.last().map_or(0, |entry| entry.1),
+                self.lines.len(),
+            ));
+        }
         if let Some(line) = self.trailing_unit_line.take()
             && matches!(insn, Insn::Jump(op::GOTO, _))
         {
@@ -1880,6 +1920,20 @@ impl<'a> Code<'a> {
             .filter(|(_, local)| local.shared)
             .map(|(index, _)| index as LocalId)
             .collect();
+        self.defaulted_locals = locals
+            .iter()
+            .enumerate()
+            // Only an `Int` `var` takes kotlinc's zero-initialized slot (row 15r44c, measured for `Int`);
+            // a `var` of another kind keeps the earlier lowering, which runs correctly with other bytes
+            // (sweep `v10`, `x02`, `x20`), rather than being refused (row 15r44c3).
+            .filter(|(_, local)| {
+                local.inline_referenced
+                    && !local.shared
+                    && matches!(local.kind, kt_front::fir::LocalKind::Var)
+                    && descriptor(&local.ty).is_ok_and(|d| d == "I")
+            })
+            .map(|(index, _)| index as LocalId)
+            .collect();
     }
 
     /// The receiver of an instance method: slot 0, from the start of the method. The class of the
@@ -1897,6 +1951,15 @@ impl<'a> Code<'a> {
         self.parameter_end = self.parameter_end.max(1);
         self.this_class = Some(class.to_owned());
         self.this_slot = Some(0);
+    }
+
+    /// A parameter that the table does not list (a value a copy's constructor takes after the library's
+    /// parameters): its slot is the next free one.
+    pub fn unlisted_parameter(&mut self, descriptor: &str) -> u16 {
+        let slot = self.skip_holes();
+        self.next_slot += width(descriptor);
+        self.parameter_end = self.parameter_end.max(self.next_slot);
+        slot
     }
 
     /// A parameter that no body refers to by its id (a constructor parameter): its slot is the next
@@ -2729,6 +2792,7 @@ impl<'a> Code<'a> {
             node.end = end;
             locals.push(node);
         }
+        let inline_refs = self.inline_refs.clone();
 
         // The spilled values of the top-level inline calls take the slots after the highest marker of
         // the method, and after every other local, as kotlinc's `FixStackMethodTransformer` numbers
@@ -2852,6 +2916,7 @@ impl<'a> Code<'a> {
             handlers,
             lines,
             locals,
+            inline_refs,
         }
     }
 
@@ -7196,8 +7261,9 @@ fn expression_inner<'a>(
             ..
         } => {
             let discarded = std::mem::take(&mut code.statement_increment);
+            let tail = std::mem::take(&mut code.inline_tail_increment);
             if let Expr::GetLocal { id, .. } = &**target {
-                return increment_local(code, *id, &function.name, *prefix, discarded, *line);
+                return increment_local(code, *id, &function.name, *prefix, discarded, tail, *line);
             }
             // `x++` on an `Int?` local smart cast to `Int`, as a statement: read with `intValue`, the old value
             // in a temporary, then the sum boxed back into the local (derived from kotlinc output, row 15u12a:
@@ -10348,6 +10414,7 @@ fn increment_local<'a>(
     function: &str,
     prefix: bool,
     discarded: bool,
+    tail: bool,
     line: u32,
 ) -> Result<String, String> {
     let refused =
@@ -10359,15 +10426,44 @@ fn increment_local<'a>(
     };
     if code.shared_locals.contains(&id) {
         // A shared `Int` (`IntRef`) incremented as a statement: `tmp = cell.element; cell.element = tmp + d`,
-        // the postfix's old value in a temporary (derived from kotlinc output, `capvar15r44bc`). Other
-        // forms of a shared local are not lowered yet (row 15r44g2).
-        if descriptor != "Lkotlin/jvm/internal/Ref$IntRef;" || !discarded || prefix {
+        // the postfix's old value in a temporary (derived from kotlinc output, `capvar15r44bc`). As a value,
+        // a prefix is `cell.element = cell.element + d; cell.element`, and a postfix is the same with the old
+        // value in a temporary, loaded after the store (derived from kotlinc output, the lambda `{ ++c }` and
+        // `{ c++ }` of `counter` and `g`, row 15r44c). Other forms of a shared local are not lowered yet (row 15r44g2).
+        if descriptor != "Lkotlin/jvm/internal/Ref$IntRef;" || (discarded && prefix) {
             return Err(format!(
                 "line {line}: increment of a shared local in this form is not lowered yet (row 15r44g2)"
             ));
         }
         let (class, element) = cell_element(&descriptor);
         let saved = code.save_slots();
+        if prefix {
+            code.load(&descriptor, slot);
+            code.load(&descriptor, slot);
+            code.insn(Insn::Field(
+                op::GETFIELD,
+                class.clone(),
+                "element".to_owned(),
+                element.clone(),
+            ));
+            code.push_int(if function == "inc" { 1 } else { -1 });
+            code.op(op::IADD);
+            code.insn(Insn::Field(
+                op::PUTFIELD,
+                class.clone(),
+                "element".to_owned(),
+                element.clone(),
+            ));
+            code.load(&descriptor, slot);
+            code.insn(Insn::Field(
+                op::GETFIELD,
+                class,
+                "element".to_owned(),
+                element,
+            ));
+            code.free_temporaries(saved);
+            return Ok("I".to_owned());
+        }
         code.load(&descriptor, slot);
         code.insn(Insn::Field(
             op::GETFIELD,
@@ -10387,8 +10483,13 @@ fn increment_local<'a>(
             "element".to_owned(),
             element,
         ));
+        if discarded {
+            code.free_temporaries(saved);
+            return Ok("V".to_owned());
+        }
+        code.load("I", temporary);
         code.free_temporaries(saved);
-        return Ok("V".to_owned());
+        return Ok("I".to_owned());
     }
     if code.captured_parameters.contains(&id) {
         return Err(format!(
@@ -10415,7 +10516,21 @@ fn increment_local<'a>(
     if !matches!(descriptor.as_str(), "I" | "J" | "D" | "F" | "S" | "B" | "C") {
         return Err(refused());
     }
-    if descriptor == "I" {
+    // A postfix statement of an inlined lambda that is not its last has no value, so it is the prefix's assignment
+    // with no temporary (derived from kotlinc output: `run { a++; b++ }` stores `a` as `iload; iconst_1; iadd; istore`).
+    // Only the `Int` form is measured (row 15r44c4).
+    if code.inline_lambda_depth > 0 && discarded && !prefix && !tail {
+        if descriptor != "I" {
+            return Err(format!(
+                "line {line}: a postfix statement of this type in an inlined lambda is not lowered yet (row 15r44c4)"
+            ));
+        }
+        code.load("I", slot);
+        add_increment(code, "I", delta);
+        code.store("I", slot);
+        return Ok("V".to_owned());
+    }
+    if descriptor == "I" && code.inline_lambda_depth == 0 {
         if discarded {
             code.insn(Insn::Iinc(i32::from(slot), delta));
             return Ok("V".to_owned());
@@ -12463,7 +12578,20 @@ fn widen_wide_boxes(
     (insns, locals)
 }
 
+/// The descriptor of a box class (`java/lang/Integer` is `Ljava/lang/Integer;`).
+fn descriptor_of_wrapper(wrapper: &str) -> String {
+    format!("L{wrapper};")
+}
+
 fn remove_boxed_locals(
+    insns: Vec<Insn>,
+    locals: Vec<LocalVariableNode>,
+    parameter_end: u16,
+) -> (Vec<Insn>, Vec<LocalVariableNode>) {
+    remove_boxed_locals_once(insns, locals, parameter_end)
+}
+
+fn remove_boxed_locals_once(
     mut insns: Vec<Insn>,
     mut locals: Vec<LocalVariableNode>,
     parameter_end: u16,
@@ -12482,14 +12610,23 @@ fn remove_boxed_locals(
         .map(|name| (name, op::ILOAD, op::ISTORE, op::IRETURN)),
         _ => None,
     };
-    let mut index = 0;
-    while index + 1 < insns.len() {
+    // The boxes are decided from the last one back: a box's window runs to the next store of its slot, so the
+    // boxes after it are already decided (a later box of the slot that is unboxed makes the earlier one primitive too).
+    let mut next_index = insns.len();
+    while next_index > 0 {
+        next_index -= 1;
+        let index = next_index;
+        if index + 1 >= insns.len() {
+            continue;
+        }
         let Insn::Method(op::INVOKESTATIC, wrapper, name, descriptor, false) = &insns[index] else {
-            index += 1;
             continue;
         };
-        let Some(Insn::Var(op::ASTORE, slot)) = insns.get(index + 1) else {
-            index += 1;
+        // The box's store follows it, with labels between them (`Integer.valueOf; L; astore`).
+        let store_at = (index + 1..insns.len())
+            .find(|at| !matches!(insns[*at], Insn::Label(_)))
+            .unwrap_or(insns.len());
+        let Some(Insn::Var(op::ASTORE, slot)) = insns.get(store_at) else {
             continue;
         };
         let slot = *slot;
@@ -12498,13 +12635,11 @@ fn remove_boxed_locals(
             || !descriptor[2..].starts_with(')')
             || (slot as u16) < parameter_end
         {
-            index += 1;
             continue;
         }
         let primitive = descriptor[1..2].to_owned();
         let wrapper = wrapper.clone();
         let Some((unbox, load, store, ret)) = unbox_name(&primitive) else {
-            index += 1;
             continue;
         };
         // The box's live range: from its store to the next reference store of the slot, which starts
@@ -12512,7 +12647,7 @@ fn remove_boxed_locals(
         let end = insns
             .iter()
             .enumerate()
-            .skip(index + 2)
+            .skip(store_at + 1)
             .find(|(_, insn)| matches!(insn, Insn::Var(op::ASTORE, s) if *s == slot))
             .map_or(insns.len(), |(at, _)| at);
         // A local of the slot that is live over the box (its range covers the box's store) is another
@@ -12526,12 +12661,41 @@ fn remove_boxed_locals(
                 _ => None,
             })
             .collect();
+        // A covering local of the slot is another value of it, unless every store of the slot in its range is a box
+        // of this primitive: its own boxes are unboxed together, as kotlinc does (`var x: Int? = 5; x = 6`, row 15u12b1).
+        // The box call before a store, labels between them skipped (`Integer.valueOf; L; astore`).
+        let is_box = |at: usize| {
+            (0..at)
+                .rev()
+                .find(|before| !matches!(insns[*before], Insn::Label(_)))
+                .is_some_and(|before| matches!(&insns[before], Insn::Method(op::INVOKESTATIC, owner, name, boxed, false)
+                    if *owner == wrapper && name == "valueOf" && *boxed == format!("({primitive}){}", descriptor_of_wrapper(&wrapper))))
+        };
+        let boxes_only = |local: &LocalVariableNode| {
+            let from = label_at.get(&local.start).copied().unwrap_or(0);
+            let to = label_at.get(&local.end).copied().unwrap_or(insns.len());
+            // A store of the slot just before the local starts is its initial value (`var x: Int? = null`): it must be a box too.
+            let initial_is_box = (0..from)
+                .rev()
+                .find(|at| matches!(insns[*at], Insn::Var(op::ASTORE, s) if s == slot))
+                .is_none_or(is_box);
+            initial_is_box
+                && insns
+                    .iter()
+                    .enumerate()
+                    .take(to)
+                    .skip(from)
+                    .all(|(at, insn)| match insn {
+                        Insn::Var(op::ASTORE, s) if *s == slot => is_box(at),
+                        _ => true,
+                    })
+        };
         if locals.iter().any(|local| {
             local.index == slot
                 && label_at.get(&local.start).is_none_or(|start| *start < end)
                 && label_at.get(&local.end).is_none_or(|stop| *stop > index)
+                && !boxes_only(local)
         }) {
-            index += 1;
             continue;
         }
         // Each load and how many instructions after it its unboxing takes.
@@ -12539,7 +12703,7 @@ fn remove_boxed_locals(
         let mut ok = true;
         for (at, insn) in insns.iter().enumerate().take(end).skip(index + 1) {
             match insn {
-                Insn::Var(op::ASTORE, s) if *s == slot && at == index + 1 => {}
+                Insn::Var(op::ASTORE, s) if *s == slot && at == store_at => {}
                 Insn::Var(op::ALOAD, s) if *s == slot => {
                     let next = at + 1;
                     match insns.get(next) {
@@ -12581,21 +12745,27 @@ fn remove_boxed_locals(
                 break;
             }
         }
-        if !ok || loads.is_empty() {
-            index += 1;
+        // A box whose window reads nothing still takes the primitive when a later box of the slot already did (the
+        // slot holds a primitive from there on, as kotlinc's local does, row 15u12b1).
+        let primitive_store = insns
+            .iter()
+            .take(end)
+            .skip(store_at + 1)
+            .any(|insn| matches!(insn, Insn::Var(code, s) if *s == slot && *code == store));
+        if !ok || (loads.is_empty() && !primitive_store) {
             continue;
         }
         let wide = matches!(primitive.as_str(), "J" | "D");
         let mut remove: HashSet<usize> = HashSet::new();
         remove.insert(index);
-        insns[index + 1] = Insn::Var(store, slot);
+        insns[store_at] = Insn::Var(store, slot);
         for (at, unboxing) in loads {
             insns[at] = Insn::Var(load, slot);
             remove.extend(unboxing);
         }
         if wide {
             for (at, insn) in insns.iter_mut().enumerate() {
-                if at == index + 1 {
+                if at == store_at {
                     continue;
                 }
                 match insn {
@@ -12607,6 +12777,17 @@ fn remove_boxed_locals(
                 if local.index > slot {
                     local.index += 1;
                 }
+            }
+        }
+        // The covering local of the slot is now the primitive, so its table entry takes the primitive descriptor.
+        let boxed_descriptor = format!("L{wrapper};");
+        for local in &mut locals {
+            if local.index == slot
+                && local.descriptor == boxed_descriptor
+                && label_at.get(&local.start).is_none_or(|start| *start < end)
+                && label_at.get(&local.end).is_none_or(|stop| *stop > index)
+            {
+                local.descriptor = primitive.clone();
             }
         }
         let mut position = 0;
@@ -14683,6 +14864,26 @@ fn println<'a>(
     line: u32,
     method: &str,
 ) -> Result<String, String> {
+    // `println()` with no argument is `System.out.println()`, the `()V` overload (derived from kotlinc output:
+    // `getstatic System.out; invokevirtual println:()V`, a statement with no value; fixture probe `pl`).
+    if args.is_empty() && method == "println" {
+        code.statement_call = false;
+        code.call_discarded = false;
+        code.insn(Insn::Field(
+            op::GETSTATIC,
+            "java/lang/System".to_owned(),
+            "out".to_owned(),
+            "Ljava/io/PrintStream;".to_owned(),
+        ));
+        code.insn(Insn::Method(
+            op::INVOKEVIRTUAL,
+            "java/io/PrintStream".to_owned(),
+            "println".to_owned(),
+            "()V".to_owned(),
+            false,
+        ));
+        return Ok("V".to_owned());
+    }
     let [Argument::Value(value)] = args else {
         return Err("println takes one argument in this back end".to_owned());
     };
@@ -14716,6 +14917,7 @@ fn println<'a>(
     // so it is never read by this fast path (derived from kotlinc output, fixture uprint15u13f1).
     if matches!(value, Expr::GetLocal { id, .. }
         if (code.slots.contains_key(id) || !code.captured_fields.contains_key(id))
+            && !code.defaulted_locals.contains(id)
             && !code.backing_field.as_ref().is_some_and(|field| field.local == *id))
         && !(matches!(value.ty(), Type::Flexible(..))
             && descriptor(&value.ty()).is_ok_and(|d| !d.starts_with('L')))
@@ -15433,6 +15635,14 @@ fn case_value<'a>(condition: &Expr<'a>, temporary: LocalId) -> Result<i32, Strin
                     ..
                 },
             ) if *id == temporary => Ok(*value),
+            // A `Char` constant (`'a', 'e' ->`) is its code, as the `Char` subject is switched on as an `int`.
+            (
+                Expr::GetLocal { id, .. },
+                Expr::Const {
+                    value: kt_front::fir::Constant::Char(value),
+                    ..
+                },
+            ) if *id == temporary => Ok(i32::from(*value)),
             _ => Err("a when condition other than a constant is not lowered yet".to_owned()),
         },
         _ => Err("a when condition other than a constant is not lowered yet".to_owned()),
@@ -15772,19 +15982,24 @@ fn when_expression<'a>(
     // switch: kotlinc copies the subject to a temporary and tests each condition in turn, as
     // `if_icmpeq` for a constant and a materialized range value with `ifeq`/`ifne` (derived from kotlinc
     // output: fixture whenin15u10, `iload_0; istore_1`, then `iload_1; iconst_1; if_icmpeq`).
-    if descriptor == "I"
+    // A `Char` subject takes the same path, as an `int` copy (kotlinc's `iload_0; istore_1`). A `Long` subject
+    // takes it only with range conditions alone (`in 1L..5L`): `lload_0; lstore_2`, then `lcmp` tests (derived from
+    // kotlinc output, fixture whenchar15u34); a `Long` equality is not measured and is refused below.
+    let conditions = || branches.iter().flat_map(|branch| branch.conditions.iter());
+    let long_ranges_only = conditions().all(|condition| {
+        matches!(condition, Expr::Call { function, dispatch: Some(range), args, .. }
+            if int_range_contains(function.name.as_ref(), range, args).is_some())
+    });
+    if (descriptor == "I" || descriptor == "C" || (descriptor == "J" && long_ranges_only))
         && local
         && named_subject.is_none()
         && slot != u16::MAX
-        && branches
-            .iter()
-            .flat_map(|branch| branch.conditions.iter())
-            .any(|condition| case_value(condition, *temporary).is_err())
+        && conditions().any(|condition| case_value(condition, *temporary).is_err())
     {
-        code.load("I", slot);
-        let copy = code.temporary("I");
-        code.store("I", copy);
-        code.alias(*temporary, copy, "I");
+        code.load(&descriptor, slot);
+        let copy = code.temporary(&descriptor);
+        code.store(&descriptor, copy);
+        code.alias(*temporary, copy, &descriptor);
         conditional_when(code, facades, branches, result, exhaustive, line, false)?;
         code.free_temporaries(saved);
         return Ok(result.unwrap_or("V").to_owned());
@@ -15835,6 +16050,7 @@ fn when_expression<'a>(
         && (slot == u16::MAX
             || (local
                 && (descriptor == "I"
+                    || descriptor == "C"
                     || (descriptor.starts_with('L')
                         && descriptor != "Ljava/lang/String;"
                         && enum_class.is_none()
@@ -15848,7 +16064,8 @@ fn when_expression<'a>(
         let phantom = phantom.to_owned();
         code.temporary(&phantom);
     }
-    if descriptor == "I" {
+    // A `Char` subject is switched on as an `int` (`lookupswitch` over the char codes, fixture whenchar15u34).
+    if descriptor == "I" || descriptor == "C" {
         // An `Int` subject that expanded inline (`when (c.code)`) leaves kotlinc's last line reset:
         // the `when`'s line is marked after the subject, and a single case's `nop` keeps that entry.
         // Kotlin: compiler/ir/backend.jvm/codegen/src/org/jetbrains/kotlin/backend/jvm/codegen/ExpressionCodegen.kt:visitWhen
@@ -16935,12 +17152,28 @@ fn branch<'a>(code: &mut Code<'a>, facades: &Module<'a>, expr: &Expr<'a>) -> Res
         other if is_unit_object(other) => Ok(()),
         other => {
             let boxed = is_wide_inline_call(other);
+            // A branch that is an inline call of a lambda whose last statement is an increment: kotlinc writes the
+            // branch without its value and a `nop` (not measured, row 15r44c5).
+            if inline_lambda_increment(other) {
+                return Err(format!(
+                    "line {}: an increment as the result of an inlined lambda in a branch is not lowered yet (row 15r44c5)",
+                    other.line()
+                ));
+            }
             code.statement_call = boxed;
             code.boxed_branch = boxed;
+            // The value of a branch that is a statement is discarded, as an inline call's value is (row 15r44c).
+            code.call_discarded = true;
             let pushed = expression(code, facades, other);
+            code.call_discarded = false;
             code.statement_call = false;
             code.boxed_branch = false;
             let pushed = pushed?;
+            let pushed = if std::mem::take(&mut code.no_value_expansion) {
+                "V".to_owned()
+            } else {
+                pushed
+            };
             discard(code, &pushed);
             if matches!(other, Expr::Call { .. }) && is_nothing(&other.ty()) {
                 nothing_value_exception(code);
@@ -16961,6 +17194,13 @@ fn is_wide_inline_call(expr: &Expr<'_>) -> bool {
 /// The `Unit` object, which has no effect when its value is not used.
 pub(crate) fn is_unit_object(expr: &Expr<'_>) -> bool {
     matches!(expr, Expr::Object { class, companion_of: None, .. } if class.internal_name() == "kotlin/Unit")
+}
+
+/// Whether an expression is a call with an inlined lambda whose last statement is an increment (row 15r44c).
+fn inline_lambda_increment(expr: &Expr<'_>) -> bool {
+    matches!(expr, Expr::Call { args, .. } if args.iter().any(|argument| matches!(argument,
+        Argument::Value(Expr::Lambda(lambda)) if matches!(lambda.body.as_ref(),
+            Expr::Block { statements, .. } if matches!(statements.last(), Some(Statement::Expr(Expr::IncDec { .. })))))))
 }
 
 /// Drops a value that nothing uses: `pop`, or `pop2` for a long or double.
@@ -17029,26 +17269,33 @@ fn int_range_value<'a>(
 ) -> Result<String, String> {
     // A value that is not a local is computed once, into a temporary read by both comparisons.
     // A receiver of the function (`this in 'a'..'z'` in a `Char` extension) is a parameter too.
+    // A `Long` range (`1L..5L`) compares as `long`s with `lcmp; ifXX`, as an `Int` range compares with `if_icmpXX`.
+    // Derived from kotlinc output (fixture whenchar15u34: `lconst_1; lload_2; lcmp; ifgt`, `ldc2_w 6l; lcmp; ifge`).
+    let elem = if matches!(descriptor(&low.ty()).as_deref(), Ok("J")) {
+        "J"
+    } else {
+        "I"
+    };
     let temporary = if matches!(value, Expr::GetLocal { .. })
         || (matches!(value, Expr::This { .. }) && !code.is_lambda)
     {
         None
     } else {
         let pushed = expression(code, facades, value)?;
-        if pushed != "I" && pushed != "C" {
+        if pushed != elem && !(elem == "I" && pushed == "C") {
             return Err(
                 "a range check of a value that is not an Int is not lowered yet (row 15r35aq10)"
                     .to_owned(),
             );
         }
-        let slot = code.temporary("I");
-        code.store("I", slot);
+        let slot = code.temporary(elem);
+        code.store(elem, slot);
         Some(slot)
     };
     let push_value = |code: &mut Code<'a>| -> Result<(), String> {
         match temporary {
             Some(slot) => {
-                code.load("I", slot);
+                code.load(elem, slot);
                 Ok(())
             }
             None => expression(code, facades, value).map(|_| ()),
@@ -17059,19 +17306,42 @@ fn int_range_value<'a>(
     let end = code.new_label();
     expression(code, facades, low)?;
     push_value(code)?;
-    code.insn(Insn::Jump(op::IF_ICMPGT, below));
+    compare_and_jump(code, elem, op::IF_ICMPGT, below);
     push_value(code)?;
-    match int_constant(high) {
-        Some(bound) if bound < i32::MAX && bound + 1 == 0 => {
-            code.insn(Insn::Jump(op::IFGE, above));
+    if elem == "J" {
+        match high {
+            Expr::Const {
+                value: kt_front::fir::Constant::Long(bound),
+                ..
+            } => {
+                // `bound + 1` is kotlinc's constant; `-1` (a test of `>= 0`) and `Long.MAX_VALUE` are not measured.
+                if *bound == i64::MAX || *bound == -1 {
+                    return Err(
+                        "a `when` range check of a Long with this bound is not lowered yet (row 15u34b)"
+                            .to_owned(),
+                    );
+                }
+                push_constant(code, &Constant::Long(bound + 1), "J");
+                compare_and_jump(code, elem, op::IF_ICMPGE, above);
+            }
+            _ => {
+                expression(code, facades, high)?;
+                compare_and_jump(code, elem, op::IF_ICMPGT, above);
+            }
         }
-        Some(bound) if bound < i32::MAX => {
-            code.push_int(bound + 1);
-            code.insn(Insn::Jump(op::IF_ICMPGE, above));
-        }
-        _ => {
-            expression(code, facades, high)?;
-            code.insn(Insn::Jump(op::IF_ICMPGT, above));
+    } else {
+        match int_constant(high) {
+            Some(bound) if bound < i32::MAX && bound + 1 == 0 => {
+                code.insn(Insn::Jump(op::IFGE, above));
+            }
+            Some(bound) if bound < i32::MAX => {
+                code.push_int(bound + 1);
+                code.insn(Insn::Jump(op::IF_ICMPGE, above));
+            }
+            _ => {
+                expression(code, facades, high)?;
+                code.insn(Insn::Jump(op::IF_ICMPGT, above));
+            }
         }
     }
     code.push_int(1);
@@ -17094,7 +17364,7 @@ fn int_range_bounds<'r, 'a>(range: &'r Expr<'a>) -> Option<(&'r Expr<'a>, &'r Ex
             ..
         // A `Char` range (`c in 'a'..'z'`) is compared as `int`s, as an `Int` range is.
         } if function.name == "rangeTo"
-            && matches!(descriptor(&low.ty()).as_deref(), Ok("I" | "C"))
+            && matches!(descriptor(&low.ty()).as_deref(), Ok("I" | "C" | "J"))
             && matches!(args.as_slice(), [Argument::Value(high)] if descriptor(&high.ty()) == descriptor(&low.ty())) =>
         {
             let [Argument::Value(high)] = args.as_slice() else {
@@ -18454,6 +18724,12 @@ fn statement_after<'a>(
             } else {
                 pushed
             };
+            // An inlined lambda whose value is discarded left no value (row 15r44c).
+            let pushed = if std::mem::take(&mut code.no_value_expansion) {
+                "V".to_owned()
+            } else {
+                pushed
+            };
             // A safe call whose `Unit` value is discarded pushes nothing on either path.
             let pushed = if matches!(expr, Expr::Call { safe: true, .. })
                 && pushed == "Lkotlin/Unit;"
@@ -18564,6 +18840,56 @@ fn statement_after<'a>(
                     }
                     _ => None,
                 },
+            };
+            // A `var` written in an inlined lambda is zero-initialized before its initializer, in the slot the
+            // local takes: the slot is taken first, so the initializer's temporaries come after it (derived from
+            // kotlinc output, `var x = 3; run { x++ }`: `iconst_0; istore_0; iconst_3; istore_0`, row 15r44c1).
+            let defaulted = if code.defaulted_locals.contains(id) {
+                if matches!(value, Expr::Block { .. }) || array_call {
+                    return Err(format!(
+                        "line {declaration_line}: a `var` written in an inlined lambda with this initializer is not lowered yet (row 15r44c2)"
+                    ));
+                }
+                let zero = match code.types.get(id) {
+                    Some(ty) => descriptor(ty)?,
+                    None => {
+                        return Err(format!(
+                            "line {declaration_line}: a local without a type (row 15r44c2)"
+                        ));
+                    }
+                };
+                // The `Ref` cell class of the local's kind is listed in the `InnerClasses` (derived from kotlinc
+                // output for `Int`, `Long`, `Double` and a reference; other kinds are not measured).
+                // Only `Int` is measured (the slot order of several kinds is not, row 15r44c3).
+                let cell = match zero.as_str() {
+                    "I" => "IntRef",
+                    _ => {
+                        return Err(format!(
+                            "line {declaration_line}: a `var` of this type written or read in an inlined lambda is not lowered yet (row 15r44c3)"
+                        ));
+                    }
+                };
+                let cell = format!("kotlin/jvm/internal/Ref${cell}");
+                if !code.inline_refs.contains(&cell) {
+                    code.inline_refs.push(cell);
+                }
+                let slot = match reserved {
+                    Some(slot) => slot,
+                    None => code.temporary(&zero),
+                };
+                match zero.as_str() {
+                    "J" => code.op(op::LCONST_0),
+                    "F" => code.op(op::FCONST_0),
+                    "D" => code.op(op::DCONST_0),
+                    "I" | "Z" | "B" | "S" | "C" => code.push_int(0),
+                    _ => code.op(op::ACONST_NULL),
+                }
+                code.store(&zero, slot);
+                let start = code.here();
+                code.declare_at(*id, &zero, slot, start);
+                Some((slot, zero))
+            } else {
+                None
             };
             let mut pushed = match value {
                 Expr::Try {
@@ -18722,6 +19048,15 @@ fn statement_after<'a>(
             } else if *declaration_line != 0 {
                 code.line_keeping(*declaration_line);
             }
+            // The zero value was stored with the local's type before the initializer, so the initializer's own
+            // type must match it (a boxed or widened initializer is not lowered yet, row 15r44c2).
+            if let Some((_, zero)) = &defaulted
+                && *zero != descriptor
+            {
+                return Err(format!(
+                    "line {declaration_line}: a `var` written in an inlined lambda with an initializer of another type is not lowered yet (row 15r44c2)"
+                ));
+            }
             name_inline_local(code, *id);
             // In an inlined lambda the local of a reordered call takes the slot after its
             // temporaries, and is listed as a reserved one is.
@@ -18729,13 +19064,14 @@ fn statement_after<'a>(
                 (None, Expr::Block { .. }) => Some(code.temporary(&descriptor)),
                 (reserved, _) => reserved,
             };
-            match reserved {
-                Some(slot) => {
+            match (defaulted, reserved) {
+                (Some((slot, _)), _) => code.store(&descriptor, slot),
+                (None, Some(slot)) => {
                     code.store(&descriptor, slot);
                     let start = code.here();
                     code.declare_at(*id, &descriptor, slot, start);
                 }
-                None => {
+                (None, None) => {
                     let slot = code.skip_holes();
                     code.store(&descriptor, slot);
                     let start = code.here();
@@ -19304,6 +19640,68 @@ fn reversed_constant_last<'e, 'a>(
     })
 }
 
+/// The constant of a progression bound of element `elem` when it fits in an `i32`: a `Char` literal, a `Long`
+/// literal, or an `Int` constant. `None` for anything else (a `Long` outside `i32` is refused by the callers).
+fn elem_constant_in(expr: &Expr<'_>, facades: &Module<'_>, elem: &str) -> Option<i32> {
+    match (elem, expr) {
+        (
+            "C",
+            Expr::Const {
+                value: kt_front::fir::Constant::Char(c),
+                ..
+            },
+        ) => Some(i32::from(*c)),
+        (
+            "J",
+            Expr::Const {
+                value: kt_front::fir::Constant::Long(v),
+                ..
+            },
+        ) => i32::try_from(*v).ok(),
+        ("I", _) => constant_int_in(expr, Some(facades)),
+        _ => None,
+    }
+}
+
+/// Pushes a progression constant of element `elem`: an `int` for `Int` and `Char`, a `long` for `Long`.
+fn push_elem(code: &mut Code<'_>, elem: &str, value: i32) {
+    if elem == "J" {
+        push_constant(code, &Constant::Long(i64::from(value)), "J");
+    } else {
+        code.push_int(value);
+    }
+}
+
+/// `(a..b).reversed()` on a `Char` or `Long` progression whose first element `a` is a constant: kotlinc's `asReversed`
+/// header with a constant reversed last, so `canOverflow` is false (`Kind::Reversed`), as on `Int`. A non-constant `a`
+/// is not measured for these types (rows 15r45a1a3a, 15r45a1a3b).
+// Kotlin: compiler/ir/backend.common/src/org/jetbrains/kotlin/backend/common/lower/loops/HeaderInfo.kt:ProgressionHeaderInfo.asReversed
+fn reversed_char_or_long<'e, 'a>(
+    facades: &Module<'a>,
+    elem: &'static str,
+    start: &'e Expr<'a>,
+    end: &'e Expr<'a>,
+) -> Result<Progression<'e, 'a>, String> {
+    match elem_constant_in(start, facades, elem) {
+        Some(last) => Ok(Progression {
+            kind: Kind::Reversed(last),
+            elem,
+            first: Some(end),
+            last: Bound::Expr(start),
+            value: None,
+        }),
+        None if elem == "C" => Err(
+            "a for loop over a reversed Char progression whose first element is not a constant is not lowered yet (row 15r45a1a3a)"
+                .to_owned(),
+        ),
+        // A `Long` constant outside the `Int` range is refused with the same row (its constant is not stored as an `int`).
+        None => Err(
+            "a for loop over a reversed Long progression whose first element is not a constant of Int range is not lowered yet (row 15r45a1a3b)"
+                .to_owned(),
+        ),
+    }
+}
+
 /// A bound of a reversed progression that is read in place, with no side effect: a local (`Expr::GetLocal`) or a
 /// constant. kotlinc stores any other bound in a temporary before the loop, in an order this lowering does not
 /// measure (row 15r45a1a1).
@@ -19344,9 +19742,10 @@ fn progression<'e, 'a>(
                 let Some(receiver) = extension.as_deref() else {
                     return Ok(None);
                 };
-                // Char and Long progressions, and other reversed shapes (Char and Long: row 15r45a1a3).
+                // Char and Long progressions, and other reversed shapes (`downTo`, `until`, `step` inside a reversal,
+                // Char and Long: row 15r45a1a3e).
                 let not_lowered = || {
-                    "a for loop over this reversed progression is not lowered yet (row 15r45a1a3)"
+                    "a for loop over this reversed progression is not lowered yet (row 15r45a1a3e)"
                         .to_owned()
                 };
                 return match progression(code, facades, receiver)? {
@@ -19374,6 +19773,13 @@ fn progression<'e, 'a>(
                             value: Some(ValueSource::Reversed(receiver)),
                         }))
                     }
+                    Some(Progression {
+                        kind: Kind::Up,
+                        elem,
+                        first: Some(start),
+                        last: Bound::Expr(end),
+                        ..
+                    }) if elem != "I" => reversed_char_or_long(facades, elem, start, end).map(Some),
                     // `(a..b).reversed()`: `b` down to `a`, last-inclusive (`asReversed`). A constant `a` is the
                     // reversed last, `canOverflow` false (`Kind::Reversed`). A non-constant `a` makes `canOverflow`
                     // true: the reversed header is a `downTo` from `b` to `a` with a bound (`Kind::Down`).
@@ -19515,6 +19921,29 @@ fn progression<'e, 'a>(
                     // constant last for `downTo`; other progressions and steps are refused.
                     // Kotlin: compiler/ir/backend.common/src/org/jetbrains/kotlin/backend/common/lower/loops/handlers/StepHandler.kt:StepHandler
                     let inner = match progression(code, facades, receiver)? {
+                        // `'a'..'e' step 2`: an ascending `Char` progression with constant first and last; kotlinc's
+                        // `getProgressionLastElement` takes ints and its result is narrowed with `i2c`.
+                        // Derived from kotlinc output (fixture whenchar15u34: `bipush 97; bipush 101; iconst_2;
+                        // invokestatic getProgressionLastElement(III)I; i2c; istore_1`).
+                        Some(inner)
+                            if inner.elem == "C"
+                                && inner.kind == Kind::Up
+                                && inner.first.is_some_and(|first| {
+                                    elem_constant_in(first, facades, "C").is_some()
+                                })
+                                && matches!(inner.last, Bound::Expr(end) if elem_constant_in(end, facades, "C").is_some()) =>
+                        {
+                            inner
+                        }
+                        // `10L downTo 0L step 3`: a descending `Long` progression with a constant last (fixture
+                        // forrevchar15r45a1a3: `getProgressionLastElement(JJJ)J` with a `ldc2_w` step).
+                        Some(inner)
+                            if inner.elem == "J"
+                                && inner.kind == Kind::Down
+                                && matches!(inner.last, Bound::Expr(end) if elem_constant_in(end, facades, "J").is_some()) =>
+                        {
+                            inner
+                        }
                         Some(inner)
                             if inner.elem == "I"
                                 && match inner.kind {
@@ -19549,14 +19978,39 @@ fn progression<'e, 'a>(
                             );
                         }
                     };
-                    let step = constant_int_in(last, Some(facades))
-                        .filter(|step| (1..=127).contains(step));
+                    // A `Long` progression's step is a `Long` (`step 3` of `downTo` on `Long` is `3L`); a `Char` one is an `Int`.
+                    let step = if inner.elem == "J" {
+                        elem_constant_in(last, facades, "J")
+                    } else {
+                        constant_int_in(last, Some(facades))
+                    }
+                    .filter(|step| (1..=127).contains(step));
                     let Some(step) = step else {
                         return Err(
                             "`step` with a non-constant step is not lowered yet (row 15r45b)"
                                 .to_owned(),
                         );
                     };
+                    // A `Char` or `Long` step of 1 is not measured (its header may differ from `Int`'s): row 15r45a1a3c.
+                    if inner.elem != "I" && step == 1 {
+                        return Err(
+                            "a `step` of 1 on a Char or Long progression is not lowered yet (row 15r45a1a3c)"
+                                .to_owned(),
+                        );
+                    }
+                    if inner.elem != "I" {
+                        return Ok(Some(Progression {
+                            kind: Kind::Step(if inner.kind == Kind::Down {
+                                -step
+                            } else {
+                                step
+                            }),
+                            elem: inner.elem,
+                            first: inner.first,
+                            last: inner.last,
+                            value: None,
+                        }));
+                    }
                     // A step of 1 is the nested progression itself, when it is last-inclusive (`..`). A `downTo`
                     // reverted to its inclusive last is a reversed loop, which is not lowered yet (row 15r45a1a).
                     if step == 1 {
@@ -19803,6 +20257,7 @@ fn compare_and_jump(code: &mut Code<'_>, elem: &str, icmp: i32, label: usize) {
         let jump = match icmp {
             op::IF_ICMPGE => op::IFGE,
             op::IF_ICMPGT => op::IFGT,
+            op::IF_ICMPLE => op::IFLE,
             _ => op::IFEQ,
         };
         code.insn(Insn::Jump(jump, label));
@@ -19811,20 +20266,21 @@ fn compare_and_jump(code: &mut Code<'_>, elem: &str, icmp: i32, label: usize) {
     }
 }
 
-/// Adds `by` to the counter: `iinc` for `Int`, `iload; iconst_1; iadd; i2c; istore` for `Char`,
-/// `lload; lconst_1; ladd; lstore` for `Long` (derived from kotlinc output).
+/// Adds `by` to the counter: `iinc` for `Int`, `iload; iconst_m1..5; iadd; i2c; istore` for `Char` (the step is
+/// pushed as an `int`), `lload; lconst/ldc2_w; ladd; lstore` for `Long` (derived from kotlinc output: `iconst_m1`
+/// and `ldc2_w -1l` for a step of -1, `iconst_2` for a step of 2).
 fn step_counter(code: &mut Code<'_>, elem: &str, counter: u16, by: i32) {
     match elem {
         "C" => {
             code.load("I", counter);
-            code.op(op::ICONST_1);
+            code.push_int(by);
             code.op(op::IADD);
             code.op(op::I2C);
             code.store("I", counter);
         }
         "J" => {
             code.load("J", counter);
-            code.op(op::LCONST_1);
+            push_constant(code, &Constant::Long(i64::from(by)), "J");
             code.op(op::LADD);
             code.store("J", counter);
         }
@@ -20005,13 +20461,16 @@ fn counted_inclusive_loop<'a>(
     line: u32,
 ) -> Result<(), String> {
     let ascending = matches!(progression.kind, Kind::Inclusive(_));
+    // The element of the loop: `I`, or `C` and `J` for a reversed `Char` or `Long` progression (the counter is
+    // stepped as that type: `i2c` for `Char`, `ldc2_w; ladd` for `Long`).
+    let elem = progression.elem;
     code.line(line);
     let scope = code.open_scope();
     // The counter is a temporary (no table entry): the first element, `size - 1` for `indices`.
-    let counter = code.temporary("I");
+    let counter = code.temporary(elem);
     match progression.first {
         Some(first) => {
-            if expression(code, facades, first)? != "I" {
+            if expression(code, facades, first)? != elem {
                 return Err(
                     "a for loop over a progression of another type is not lowered yet (row 15r45c)"
                         .to_owned(),
@@ -20030,7 +20489,7 @@ fn counted_inclusive_loop<'a>(
             code.op(op::IADD);
         }
     }
-    code.store("I", counter);
+    code.store(elem, counter);
     let finish = code.new_label();
     let increment = code.new_label();
     let body_start = code.new_label();
@@ -20040,7 +20499,18 @@ fn counted_inclusive_loop<'a>(
     // Derived from kotlinc output (`reversedBothConstant`, `g` in probe `p2` for `n..4 step 1`).
     let first_constant = progression
         .first
-        .and_then(|first| constant_int_in(first, Some(facades)));
+        .and_then(|first| elem_constant_in(first, facades, elem));
+    // A `Long` loop keeps its guard even when both ends are constant: `(0L..5L).reversed()` is `lconst_0; lload_0;
+    // lcmp; ifgt` before the body (derived from kotlinc output, fixture probe `b2`). An empty one is not measured.
+    let first_constant = match (elem, first_constant) {
+        ("J", Some(first)) if (ascending && first <= last) || (!ascending && first >= last) => None,
+        ("J", Some(_)) => {
+            return Err(
+                "a for loop over an empty reversed Long progression is not lowered yet (row 15u34c)".to_owned(),
+            );
+        }
+        (_, constant) => constant,
+    };
     match first_constant {
         Some(first) if (ascending && first <= last) || (!ascending && first >= last) => {}
         Some(_) if ascending => {
@@ -20056,38 +20526,38 @@ fn counted_inclusive_loop<'a>(
             );
         }
         None if ascending => {
-            code.load("I", counter);
-            code.push_int(last);
-            code.insn(Insn::Jump(op::IF_ICMPGT, finish));
+            code.load(elem, counter);
+            push_elem(code, elem, last);
+            compare_and_jump(code, elem, op::IF_ICMPGT, finish);
         }
         None => {
-            code.push_int(last);
-            code.load("I", counter);
-            code.insn(Insn::Jump(op::IF_ICMPGT, finish));
+            push_elem(code, elem, last);
+            code.load(elem, counter);
+            compare_and_jump(code, elem, op::IF_ICMPGT, finish);
         }
     }
     code.mark(body_start);
     // `variable = counter; counter += 1` (ascending) or `-= 1`, then the body.
     let slot = code.next_slot();
-    code.load("I", counter);
-    code.store("I", slot);
+    code.load(elem, counter);
+    code.store(elem, slot);
     let start = code.here();
     name_inline_local(code, variable);
-    code.declare(variable, "I", start, false);
-    step_counter(code, "I", counter, if ascending { 1 } else { -1 });
+    code.declare(variable, elem, start, false);
+    step_counter(code, elem, counter, if ascending { 1 } else { -1 });
     code.set_loop(loop_key, increment, finish);
     branch(code, facades, body)?;
     code.mark(increment);
     increment_line(code, line, body);
     // The tail test after the step: `if (counter <= last) goto body_start` (ascending), `if (last <= counter)` (descending).
     if ascending {
-        code.load("I", counter);
-        code.push_int(last);
+        code.load(elem, counter);
+        push_elem(code, elem, last);
     } else {
-        code.push_int(last);
-        code.load("I", counter);
+        push_elem(code, elem, last);
+        code.load(elem, counter);
     }
-    code.insn(Insn::Jump(op::IF_ICMPLE, body_start));
+    compare_and_jump(code, elem, op::IF_ICMPLE, body_start);
     code.mark(finish);
     code.close_scope(scope, finish);
     Ok(())
@@ -20162,8 +20632,23 @@ fn progression_loop<'a>(
     // Shapes measured from kotlinc only: refused otherwise (rows 15r45b, 15r45c).
     let unmeasured = match (elem, kind) {
         ("C", Kind::Up | Kind::Until) => constant.is_none(),
+        // `'e' downTo 'a'`: the constant last is tested at the head (`bipush 96; iload_0; if_icmpge`).
+        ("C", Kind::Down) => constant.is_none(),
+        // `'a'..'e' step 2`: constant first and last (`progression`), ascending.
+        ("C", Kind::Step(by)) => {
+            by <= 0
+                || constant.is_none()
+                || !progression
+                    .first
+                    .is_some_and(|first| elem_constant_in(first, facades, "C").is_some())
+        }
         ("C", _) => true,
-        ("J", Kind::Down | Kind::Step(_)) => true,
+        // `10L downTo 0L step 3`: descending with a constant last (`progression`).
+        ("J", Kind::Step(by)) => {
+            by >= 0
+                || !matches!(&progression.last, Bound::Expr(last) if elem_constant_in(last, facades, "J").is_some())
+        }
+        ("J", Kind::Down) => true,
         ("J", _) => {
             matches!(&progression.last, Bound::Expr(last) if matches!(last, Expr::Const { .. }))
         }
@@ -20240,19 +20725,29 @@ fn progression_loop<'a>(
                     );
                 };
                 expression(code, facades, first)?;
-                if expression(code, facades, last)? != "I" {
+                if expression(code, facades, last)? != elem {
                     return Err("a for loop over a progression of another type is not lowered yet (row 15r45c)".to_owned());
                 }
-                code.push_int(step);
+                // A `Long` step is a `long` argument of `(JJJ)J`; a `Char` result is narrowed with `i2c`.
+                // Derived from kotlinc output (fixtures whenchar15u34 and forrevchar15r45a1a3).
+                let bound_type = if elem == "J" { "J" } else { "I" };
+                if elem == "J" {
+                    push_constant(code, &Constant::Long(i64::from(step)), "J");
+                } else {
+                    code.push_int(step);
+                }
                 code.insn(Insn::Method(
                     op::INVOKESTATIC,
                     "kotlin/internal/ProgressionUtilKt".to_owned(),
                     "getProgressionLastElement".to_owned(),
-                    "(III)I".to_owned(),
+                    if elem == "J" { "(JJJ)J" } else { "(III)I" }.to_owned(),
                     false,
                 ));
-                let slot = code.temporary("I");
-                code.store("I", slot);
+                if elem == "C" {
+                    code.op(op::I2C);
+                }
+                let slot = code.temporary(bound_type);
+                code.store(bound_type, slot);
                 (slot, step)
             }
             _ => {
@@ -21893,7 +22388,7 @@ pub fn local_descriptor<'a>(code: &Code<'a>, id: LocalId) -> Result<String, Stri
     code.captured_fields
         .get(&id)
         .map(|(_, descriptor)| descriptor.clone())
-        .ok_or_else(|| "a local variable is not lowered yet".to_owned())
+        .ok_or_else(|| "a local variable is not lowered yet (row 15u21a3)".to_owned())
 }
 
 /// The operand of a smart cast whose own type is a `Throwable` (a caught `Exception` tested with
@@ -23510,7 +24005,7 @@ pub fn load_local<'a>(code: &mut Code<'a>, id: LocalId) -> Result<String, String
         .captured_fields
         .get(&id)
         .cloned()
-        .ok_or_else(|| "a local variable is not lowered yet".to_owned())?;
+        .ok_or_else(|| "a local variable is not lowered yet (row 15u21a3)".to_owned())?;
     let this_class = code
         .this_class
         .clone()

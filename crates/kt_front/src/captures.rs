@@ -493,6 +493,11 @@ struct SharedWrites {
     writes: Vec<(LocalId, u32)>,
     /// The locals that a non-inline closure (a lambda, a local function, an anonymous object) takes.
     captured: HashSet<LocalId>,
+    /// The locals read or written inside the body of an inlined lambda, and the ones declared there (row 15r44c1).
+    inline_references: HashSet<LocalId>,
+    inline_declared: HashSet<LocalId>,
+    /// How many inlined lambda bodies the scan is in.
+    inline_depth: usize,
 }
 
 /// Refuses a body whose non-inline closures capture a local that the body writes (row 15r44b).
@@ -515,6 +520,11 @@ pub fn refuse_shared_writes(body: &mut Body<'_>) -> Result<(), String> {
             && ref_cell(&local.ty).is_some()
         {
             local.shared = true;
+        }
+    }
+    for id in scan.inline_references.difference(&scan.inline_declared) {
+        if let Some(local) = body.locals.get_mut(*id as usize) {
+            local.inline_referenced = true;
         }
     }
     scan.check(&body.locals)
@@ -643,7 +653,12 @@ impl SharedWrites {
     fn statement(&mut self, statement: &Statement<'_>) {
         match statement {
             Statement::Expr(value) => self.expr(value),
-            Statement::Local { value, .. } => self.optional(value.as_ref()),
+            Statement::Local { id, value, .. } => {
+                if self.inline_depth > 0 {
+                    self.inline_declared.insert(*id);
+                }
+                self.optional(value.as_ref());
+            }
             Statement::Destructuring {
                 value, components, ..
             } => {
@@ -689,8 +704,8 @@ impl SharedWrites {
 
     fn expr(&mut self, expr: &Expr<'_>) {
         match expr {
+            Expr::GetLocal { id, .. } => self.reference(*id),
             Expr::Const { .. }
-            | Expr::GetLocal { .. }
             | Expr::Object { .. }
             | Expr::EnumEntry { .. }
             | Expr::This { .. }
@@ -705,7 +720,7 @@ impl SharedWrites {
             Expr::SetLocal {
                 id, value, line, ..
             } => {
-                self.writes.push((*id, *line));
+                self.write(*id, *line);
                 self.expr(value);
             }
             Expr::Call {
@@ -726,7 +741,9 @@ impl SharedWrites {
                             .is_some_and(|parameter| !parameter.noinline);
                     match argument {
                         Argument::Value(Expr::Lambda(lambda)) if inlined => {
+                            self.inline_depth += 1;
                             self.expr(&lambda.body);
+                            self.inline_depth -= 1;
                         }
                         _ => self.argument(argument),
                     }
@@ -818,10 +835,23 @@ impl SharedWrites {
             Expr::AnonymousObject { captures, .. } => self.capture_object_locals(captures),
             Expr::IncDec { target, .. } => {
                 if let Expr::GetLocal { id, line, .. } = target.as_ref() {
-                    self.writes.push((*id, *line));
+                    self.write(*id, *line);
                 }
                 self.expr(target);
             }
+        }
+    }
+
+    /// Records a write to a local, and whether it is inside an inlined lambda's body.
+    fn write(&mut self, id: LocalId, line: u32) {
+        self.writes.push((id, line));
+        self.reference(id);
+    }
+
+    /// Records a reference to a local inside an inlined lambda's body.
+    fn reference(&mut self, id: LocalId) {
+        if self.inline_depth > 0 {
+            self.inline_references.insert(id);
         }
     }
 }

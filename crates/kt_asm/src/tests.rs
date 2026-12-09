@@ -124,6 +124,7 @@ fn a_built_tree_writes_a_class_that_reads_back_as_the_same_tree() {
             visible_parameter_annotations: Vec::new(),
             invisible_parameter_annotations: Vec::new(),
             code: Some(CodeNode {
+                inline_refs: Vec::new(),
                 label_count: 1,
                 insns: vec![
                     Insn::Var(op::ILOAD, 0),

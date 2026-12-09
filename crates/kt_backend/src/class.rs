@@ -649,6 +649,9 @@ pub fn class<'a>(
     } else {
         &checked.property_initializers
     };
+    // An object's `init` blocks are in its static initializer, with its properties (see `object_initializer`).
+    let constructor_init_blocks: &[(u32, u32, kt_front::fir::Body<'_>)] =
+        if object { &[] } else { &checked.init_blocks };
     let class_file = match symbol.origin {
         Origin::Source { file } => file,
         _ => 0,
@@ -691,7 +694,7 @@ pub fn class<'a>(
         &checked.super_locals,
         &delegate_inits,
         constructor_initializers,
-        &checked.init_blocks,
+        constructor_init_blocks,
         facades,
         private_constructor || mangled_constructor,
         outer_name.as_deref(),
@@ -1091,8 +1094,13 @@ pub fn class<'a>(
     // that property (derived from kotlinc output: `ServerFilters`, and `Header`, where
     // `injectAcceptContentHeaders$lambda$0` sits between `CONTENT_TYPE$lambda$0` and `LINK$lambda$0$0`).
     let object_init = if object {
-        let (initializer, init_lambdas) =
-            object_initializer(&name, class_file, facades, &checked.property_initializers)?;
+        let (initializer, init_lambdas) = object_initializer(
+            &name,
+            class_file,
+            facades,
+            &checked.property_initializers,
+            &checked.init_blocks,
+        )?;
         let first_property = checked
             .property_initializers
             .iter()
@@ -1434,6 +1442,7 @@ fn object_initializer<'a>(
     file: usize,
     facades: &Module<'a>,
     initializers: &[kt_front::check::CheckedProperty<'a>],
+    init_blocks: &[(u32, u32, kt_front::fir::Body<'a>)],
 ) -> Result<(MethodNode, Vec<MethodNode>), String> {
     let mut code = Code::default();
     code.owner = class.to_owned();
@@ -1462,7 +1471,15 @@ fn object_initializer<'a>(
     // inlined lines come after theirs in the source map (derived from kotlinc output:
     // `ServerFilters$ValidateRequestTracingHeaders`).
     let lines = facades.begin_lambda_lines(file);
-    let initialized = initialize_properties(&mut code, class, facades, initializers, true);
+    let initialized = initialize_properties_and_inits(
+        &mut code,
+        class,
+        facades,
+        initializers,
+        init_blocks,
+        true,
+        None,
+    );
     facades.end_lambda_lines(file, lines, "<clinit>", "()V");
     initialized?;
     code.op(op::RETURN);
@@ -1619,16 +1636,18 @@ fn secondary_constructor<'a>(
     ))
 }
 
-/// Runs the initializers of the body properties in the constructor, in declaration order: each
-/// delegate is created, and each initializer is stored in its field.
-/// Runs property initializers and `init { ... }` blocks in declaration (line) order.
+/// Runs the initializers of the body properties and the `init { ... }` blocks in the order they are
+/// declared in the class body (`order`): a constructor's, or an object's static initializer's.
+// Kotlin: compiler/ir/backend.common/src/org/jetbrains/kotlin/backend/common/lower/InitializersLowering.kt:InitializersLoweringBase.extractInitializers
+// (the class's declarations in order: fields and anonymous initializers, each in its place).
 fn initialize_properties_and_inits<'a>(
     code: &mut Code<'a>,
     class: &str,
     facades: &Module<'a>,
     initializers: &[kt_front::check::CheckedProperty<'a>],
-    init_blocks: &[(u32, kt_front::fir::Body<'a>)],
+    init_blocks: &[(u32, u32, kt_front::fir::Body<'a>)],
     statics: bool,
+    after: Option<u32>,
 ) -> Result<(), String> {
     if init_blocks.is_empty() {
         return initialize_properties(code, class, facades, initializers, statics);
@@ -1637,54 +1656,91 @@ fn initialize_properties_and_inits<'a>(
         Prop(&'b kt_front::check::CheckedProperty<'a>),
         Init(&'b kt_front::fir::Body<'a>),
     }
-    let mut steps: Vec<(u32, u8, Step<'_, 'a>)> = initializers
+    // Each step with its line: a property's declaration line, a block's start line.
+    let mut steps: Vec<(u32, u32, Step<'_, 'a>)> = initializers
         .iter()
-        .map(|prop| (prop.line, 0, Step::Prop(prop)))
+        .map(|prop| (prop.order, prop.line, Step::Prop(prop)))
         .chain(
             init_blocks
                 .iter()
-                .map(|(line, body)| (*line, 1, Step::Init(body))),
+                .map(|(order, line, body)| (*order, *line, Step::Init(body))),
         )
         .collect();
-    steps.sort_by_key(|(line, kind, _)| (*line, *kind));
-    for (_, _, step) in steps {
-        match step {
+    steps.sort_by_key(|(order, _, _)| *order);
+    for index in 0..steps.len() {
+        // The line of the code after this step: the next step's, or `after` for the last one.
+        let next_line = steps.get(index + 1).map(|(_, line, _)| *line).or(after);
+        match &steps[index].2 {
             Step::Prop(prop) => {
                 initialize_properties(code, class, facades, std::slice::from_ref(prop), statics)?;
             }
-            Step::Init(body) => {
-                let saved = code.save_slots();
-                code.set_names(&body.locals);
-                if let Some(expr) = &body.body {
-                    match expr {
-                        Expr::Block {
-                            statements,
-                            line,
-                            end_line,
-                            ..
-                        } => {
-                            code.line(*line);
-                            code.op(op::NOP);
-                            for statement in statements {
-                                code::statement(code, facades, statement)?;
-                            }
-                            code.line(*end_line);
-                            code.op(op::NOP);
-                        }
-                        other => {
-                            code::statement(
-                                code,
-                                facades,
-                                &kt_front::fir::Statement::Expr(other.clone()),
-                            )?;
-                        }
-                    }
-                }
-                code.free_temporaries(saved);
-            }
+            Step::Init(body) => initialize_block(code, facades, body, next_line)?,
         }
     }
     Ok(())
+}
+
+/// Runs one `init { ... }` block: its statements, as a block of kotlinc's `SYNTHESIZED_INIT_BLOCK` origin.
+// Kotlin: compiler/ir/backend.common/src/org/jetbrains/kotlin/backend/common/lower/InitializersLowering.kt:InitializersLoweringBase.handleAnonymousInitializer
+// The block's own line gets a `nop` only when its first statement is on another line; on one line
+// the statement's entry covers it (derived from kotlinc output: `InitOrder`, `init { println(..) }`
+// on line 3, has no `nop` at its start; `S3`, with `init {` on line 6 and `println` on line 7, has one).
+// Its end line is written again after the last statement, even on the same line (`InitOrder` line 3 at 39).
+fn initialize_block<'a>(
+    code: &mut Code<'a>,
+    facades: &Module<'a>,
+    body: &kt_front::fir::Body<'a>,
+    next_line: Option<u32>,
+) -> Result<(), String> {
+    let saved = code.save_slots();
+    code.set_names(&body.locals);
+    if let Some(expr) = &body.body {
+        match expr {
+            Expr::Block {
+                statements,
+                line,
+                end_line,
+                ..
+            } => {
+                code.line(*line);
+                let first_on_line = statements
+                    .first()
+                    .and_then(statement_line)
+                    .is_some_and(|first| first == *line);
+                if !first_on_line {
+                    code.op(op::NOP);
+                }
+                for statement in statements {
+                    code::statement(code, facades, statement)?;
+                }
+                code.line_again(*end_line);
+                // The end gets a `nop` only when the code after it is on another line (derived from
+                // kotlinc output: `OneLine`, `init { .. }` and `val b` both on line 7, has none;
+                // `InitOrder`, with `val b` on line 4, has one; `WithCompanion`, last, has none).
+                if next_line.is_some_and(|next| next != *end_line) {
+                    code.op(op::NOP);
+                }
+            }
+            other => {
+                code::statement(
+                    code,
+                    facades,
+                    &kt_front::fir::Statement::Expr(other.clone()),
+                )?;
+            }
+        }
+    }
+    code.free_temporaries(saved);
+    Ok(())
+}
+
+/// The line of a statement that has one of its own, for ordering a block's own line against it.
+fn statement_line(statement: &kt_front::fir::Statement<'_>) -> Option<u32> {
+    match statement {
+        kt_front::fir::Statement::Expr(expr) => Some(expr.line()),
+        kt_front::fir::Statement::Local { line, .. } => Some(*line),
+        _ => None,
+    }
 }
 
 /// A constant that is the JVM default of its field's type: zero of a number, `false`, `null`, or the
@@ -1851,7 +1907,7 @@ fn constructor_method<'a>(
     super_locals: &[kt_front::fir::Local],
     delegate_inits: &[(String, String, &kt_front::check::CheckedDelegate<'a>)],
     initializers: &[kt_front::check::CheckedProperty<'a>],
-    init_blocks: &[(u32, kt_front::fir::Body<'a>)],
+    init_blocks: &[(u32, u32, kt_front::fir::Body<'a>)],
     facades: &Module<'a>,
     private: bool,
     outer: Option<&str>,
@@ -1967,7 +2023,15 @@ fn constructor_method<'a>(
             field_desc.clone(),
         ));
     }
-    initialize_properties_and_inits(&mut code, class, facades, initializers, init_blocks, false)?;
+    initialize_properties_and_inits(
+        &mut code,
+        class,
+        facades,
+        initializers,
+        init_blocks,
+        false,
+        Some(line),
+    )?;
     if !properties.is_empty()
         || !initializers.is_empty()
         || !init_blocks.is_empty()
@@ -4077,7 +4141,43 @@ fn companion_statics<'a>(
         field,
         format!("L{companion_name};"),
     ));
-    for initialized in &companion.property_initializers {
+    // The companion's properties and `init` blocks, in declaration order: the outer class's static
+    // initializer runs them in that order (see `initialize_properties_and_inits`).
+    enum CompanionStep<'b, 'a> {
+        Property(&'b kt_front::check::CheckedProperty<'a>),
+        Init(&'b kt_front::fir::Body<'a>),
+    }
+    let mut steps: Vec<(u32, u32, CompanionStep<'_, 'a>)> = companion
+        .property_initializers
+        .iter()
+        .map(|initialized| {
+            (
+                initialized.order,
+                initialized.line,
+                CompanionStep::Property(initialized),
+            )
+        })
+        .chain(
+            companion
+                .init_blocks
+                .iter()
+                .map(|(order, line, body)| (*order, *line, CompanionStep::Init(body))),
+        )
+        .collect();
+    steps.sort_by_key(|(order, _, _)| *order);
+    for index in 0..steps.len() {
+        // The static initializer ends after its last step, with no line of its own (`None`).
+        let next_line = steps.get(index + 1).map(|(_, line, _)| *line);
+        let initialized = match &steps[index].2 {
+            CompanionStep::Init(body) => {
+                code.reference_scope = Some(companion_name.clone());
+                let initialized = initialize_block(&mut code, facades, body, next_line);
+                code.reference_scope = None;
+                initialized?;
+                continue;
+            }
+            CompanionStep::Property(initialized) => *initialized,
+        };
         let property = &initialized.symbol;
         if property.is_var || property.receiver.is_some() || initialized.getter.is_some() {
             return Err(format!(
@@ -6871,7 +6971,7 @@ fn anonymous_constructor<'a>(
     delegate_inits: &[(String, String, &kt_front::check::CheckedDelegate<'a>)],
     super_call: Option<&Expr<'a>>,
     initializers: &[kt_front::check::CheckedProperty<'a>],
-    init_blocks: &[(u32, kt_front::fir::Body<'a>)],
+    init_blocks: &[(u32, u32, kt_front::fir::Body<'a>)],
     facades: &Module<'a>,
 ) -> Result<(MethodNode, Vec<MethodNode>), String> {
     let mut code = Code::default();
@@ -6957,7 +7057,15 @@ fn anonymous_constructor<'a>(
             .map(|p| p.descriptor.as_str())
             .collect::<String>()
     );
-    initialize_properties_and_inits(&mut code, class, facades, initializers, init_blocks, false)?;
+    initialize_properties_and_inits(
+        &mut code,
+        class,
+        facades,
+        initializers,
+        init_blocks,
+        false,
+        Some(line),
+    )?;
     code.line(line);
     code.op(op::RETURN);
     let end = code.new_label();

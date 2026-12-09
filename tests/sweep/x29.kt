@@ -1,0 +1,1 @@
+fun main() { val x = 10; val y = 3; println(x.toDouble() / y); println(x / y.toFloat()); println((x * 1.5).toInt()); println(x.toLong() * Int.MAX_VALUE); println(Math.round(2.5)); println(kotlin.math.sqrt(16.0)) }

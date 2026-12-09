@@ -1,0 +1,1 @@
+fun main() { val s: String? = "  hi  "; val r = s?.trim()?.takeIf { it.isNotEmpty() }?.let { "[$it]" } ?: "none"; println(r); val e: String? = "   "; println(e?.trim()?.takeIf { it.isNotEmpty() } ?: "none") }

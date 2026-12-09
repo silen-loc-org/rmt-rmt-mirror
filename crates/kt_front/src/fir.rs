@@ -32,6 +32,10 @@ pub struct Local {
     /// A `var` that a non-inline closure captures and that is kept in a `kotlin/jvm/internal/Ref`
     /// cell (row 15r44g). Set by `captures::refuse_shared_writes`.
     pub shared: bool,
+    /// A `var` read or written inside an inlined lambda (its body is part of the code around it), declared
+    /// outside it. kotlinc zero-initializes it before its initializer, and writes its `Ref` class in the
+    /// `InnerClasses` (row 15r44c1). Set by `captures::refuse_shared_writes`.
+    pub inline_referenced: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]

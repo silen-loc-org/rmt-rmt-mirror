@@ -1359,6 +1359,7 @@ pub fn default_method_with<'a>(
             handlers,
             lines,
             locals,
+            ..
         }) = original.and_then(|original| original.code.as_ref())
     {
         let prefix_end = code.new_label();
@@ -1456,6 +1457,7 @@ pub fn default_method_with<'a>(
             visible_parameter_annotations: Vec::new(),
             invisible_parameter_annotations: Vec::new(),
             code: Some(CodeNode {
+                inline_refs: Vec::new(),
                 label_count: base + label_count,
                 insns: all,
                 handlers: all_handlers,
@@ -3182,6 +3184,7 @@ fn any_member_flags(name: &str, descriptor: &str) -> i32 {
 /// a local variable over the whole method.
 fn entry_point(facade: &str) -> MethodNode {
     let code = CodeNode {
+        inline_refs: Vec::new(),
         label_count: 2,
         insns: vec![
             Insn::Label(0),
@@ -3307,6 +3310,7 @@ pub fn multifile_stubs(part: &ClassNode) -> Vec<MethodNode> {
                 visible_parameter_annotations: method.visible_parameter_annotations.clone(),
                 invisible_parameter_annotations: method.invisible_parameter_annotations.clone(),
                 code: Some(CodeNode {
+                    inline_refs: Vec::new(),
                     label_count: 2,
                     insns,
                     handlers: Vec::new(),

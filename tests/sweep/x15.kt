@@ -1,0 +1,1 @@
+fun main() { val text = "Hello, World"; println(text.lowercase().filter { it.isLetter() }.groupBy { it }.mapValues { it.value.size }.filter { it.value > 1 }); println(text.substringBefore(",")); println(text.substringAfter(", ")); println(text.replace("l", "L")) }

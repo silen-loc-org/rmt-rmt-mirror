@@ -1,0 +1,1 @@
+fun main() { val list = (1..20).toList(); println(list.filter { it % 3 == 0 }.map { it * it }.takeWhile { it < 200 }); println(list.partition { it > 15 }.first); println(list.windowed(3, 5).map { it.sum() }) }

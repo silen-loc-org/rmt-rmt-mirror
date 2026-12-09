@@ -2551,6 +2551,14 @@ impl<'s, 'a> Checker<'s, 'a> {
                 {
                     self.set_flow(FlowKey::Local(id), Type::nothing().with_nullable(true));
                 }
+                // A `var` of a nullable primitive initialized with a non-null value of it is smart cast to that
+                // primitive until it is assigned, as kotlinc's local keeps the primitive (row 15u12b1).
+                if property.mutable
+                    && let Some(initial) = &value
+                    && let Some(assigned) = assigned_int(&self.local_type(id), initial)
+                {
+                    self.set_flow(FlowKey::Local(id), assigned);
+                }
                 // A `val` initialized with a smart-cast value keeps the cast type.
                 Statement::Local {
                     id,
@@ -3322,13 +3330,14 @@ impl<'s, 'a> Checker<'s, 'a> {
         self.branch_depth = saved_branch_depth;
         self.lambda_depth -= 1;
         let mut body = block_result?;
-        // An increment that is the lambda's result is lowered by kotlinc with a temporary that rmt does not
-        // reproduce (`run { x++ }`, row 15r44c), so it stays refused.
+        // An increment of a local that is the lambda's result is lowered as kotlinc does (row 15r44c). An
+        // increment of a property as the result is not lowered yet.
         if let Expr::Block { statements, .. } = &body
-            && let Some(Statement::Expr(Expr::IncDec { line, .. })) = statements.last()
+            && let Some(Statement::Expr(Expr::IncDec { target, line, .. })) = statements.last()
+            && !matches!(target.as_ref(), Expr::GetLocal { .. })
         {
             return Err(format!(
-                "line {line}: an increment as the result of a lambda is not lowered yet (row 15r44c)"
+                "line {line}: an increment of this target as the result of a lambda is not lowered yet (row 15r44c)"
             ));
         }
         if let Expr::Block { statements, .. } = &mut body {

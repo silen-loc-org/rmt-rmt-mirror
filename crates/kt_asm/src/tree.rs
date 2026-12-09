@@ -106,6 +106,9 @@ pub struct CodeNode {
     /// The line number that starts at a label.
     pub lines: Vec<(usize, u32)>,
     pub locals: Vec<LocalVariableNode>,
+    /// Classes that the method's code references without an instruction, which the class file still lists
+    /// as referenced (`InnerClasses`): the `Ref` cell of a `var` that an inlined lambda touches (row 15r44c1).
+    pub inline_refs: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]

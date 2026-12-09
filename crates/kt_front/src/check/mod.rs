@@ -185,8 +185,10 @@ pub struct CheckedClass<'a> {
     pub functions: Vec<CheckedFunction<'a>>,
     /// The body properties of the class, in declaration order, with their initializers.
     pub property_initializers: Vec<CheckedProperty<'a>>,
-    /// The `init { ... }` blocks of the class, in source order, with their start line.
-    pub init_blocks: Vec<(u32, Body<'a>)>,
+    /// The `init { ... }` blocks of the class, in source order, with their member order (the index
+    /// among the class body's members, which orders them against the property initializers), their
+    /// start line and their body.
+    pub init_blocks: Vec<(u32, u32, Body<'a>)>,
     /// The default value of each primary constructor parameter that has one, in order (the
     /// parameters are the ids `0..n`).
     pub constructor_defaults: Vec<Option<Expr<'a>>>,
@@ -415,6 +417,9 @@ pub struct AliasUse {
 pub struct CheckedProperty<'a> {
     pub symbol: Rc<PropertySymbol<'a>>,
     pub line: u32,
+    /// The index of the property among the class body's members. The back end runs the initializers
+    /// and `init` blocks in this order, which the line alone does not give on one line.
+    pub order: u32,
     pub initializer: Option<Expr<'a>>,
     /// The expression of a getter written as `get() = expr`, which the getter returns.
     pub getter: Option<Expr<'a>>,
@@ -585,6 +590,7 @@ impl<'s, 'a> Checker<'s, 'a> {
             kind,
             line,
             shared: false,
+            inline_referenced: false,
         });
         if name != "_"
             && let Some(scope) = self.scopes.last_mut()
@@ -742,6 +748,8 @@ impl<'s, 'a> Checker<'s, 'a> {
                         self.properties.push(CheckedProperty {
                             symbol,
                             line: property.line,
+                            // A top-level property has no `init` blocks to order it against.
+                            order: 0,
                             initializer,
                             getter,
                             getter_field,
@@ -909,7 +917,7 @@ impl<'s, 'a> Checker<'s, 'a> {
         self.tower.extend(elements);
         if let Some(body) = &declaration.body {
             // Property initializers and `init` blocks see the primary constructor's parameters.
-            for member in &body.members {
+            for (order, member) in body.members.iter().enumerate() {
                 match member {
                     Member::Declaration(Declaration::Function(function)) => {
                         if let Some(symbol) = class
@@ -965,6 +973,7 @@ impl<'s, 'a> Checker<'s, 'a> {
                                     property_initializers.push(CheckedProperty {
                                         symbol,
                                         line,
+                                        order: order as u32,
                                         initializer,
                                         getter,
                                         getter_field,
@@ -985,7 +994,7 @@ impl<'s, 'a> Checker<'s, 'a> {
                             false,
                             |checker| checker.check_initializer(block),
                         )?;
-                        init_blocks.push((block.line, body));
+                        init_blocks.push((order as u32, block.line, body));
                     }
                     Member::SecondaryConstructor(constructor) => {
                         bodies += 1;
@@ -1384,7 +1393,7 @@ impl<'s, 'a> Checker<'s, 'a> {
         let mut member_receivers: Vec<u32> = Vec::new();
         let mut property_initializers = Vec::new();
         let mut init_blocks = Vec::new();
-        for member in &body.members {
+        for (order, member) in body.members.iter().enumerate() {
             match member {
                 Member::Declaration(Declaration::Function(function)) => {
                     if let Some(symbol) = class
@@ -1432,6 +1441,7 @@ impl<'s, 'a> Checker<'s, 'a> {
                         property_initializers.push(CheckedProperty {
                             symbol,
                             line,
+                            order: order as u32,
                             initializer: self.last_initializer.take(),
                             getter: self.last_getter.take(),
                             getter_field: self.last_getter_field.take(),
@@ -1444,7 +1454,7 @@ impl<'s, 'a> Checker<'s, 'a> {
                 Member::Initializer(block) => {
                     bodies += 1;
                     let body = self.check_initializer(block)?;
-                    init_blocks.push((block.line, body));
+                    init_blocks.push((order as u32, block.line, body));
                 }
                 _ => {}
             }
@@ -1509,7 +1519,7 @@ impl<'s, 'a> Checker<'s, 'a> {
         for (line, body) in &initializer_bodies {
             ordered_bodies.push((1, *line, body));
         }
-        for (line, body) in &init_blocks {
+        for (_, line, body) in &init_blocks {
             ordered_bodies.push((1, *line, body));
         }
         if let Some(body) = &super_body {

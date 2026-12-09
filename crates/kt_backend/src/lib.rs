@@ -640,6 +640,7 @@ fn referenced_nested(
         let Some(code) = &method.code else {
             continue;
         };
+        owners.extend(code.inline_refs.iter().cloned());
         for insn in &code.insns {
             // An `instanceof` alone does not list its class (kotlinc, measured on `RouterKt`: a nested
             // class that only `is` checks name has no `InnerClasses` entry); a `checkcast`, a `new`

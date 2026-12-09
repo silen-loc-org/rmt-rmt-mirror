@@ -635,6 +635,7 @@ fn read_code(pool: &Pool, bootstraps: &[(Handle, Vec<Constant>)], raw: &RawCode)
         })
         .collect();
     CodeNode {
+        inline_refs: Vec::new(),
         label_count: labels.len(),
         insns,
         handlers,
