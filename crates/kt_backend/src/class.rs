@@ -917,8 +917,9 @@ pub fn class<'a>(
         methods.push(zero_arg_default_constructor(&name, &parameters)?);
     }
     // An object's static initializer is lowered with its lambdas, which kotlinc writes in declaration
-    // order: before the lambdas of the functions declared after the first initialized property
-    // (derived from kotlinc output: `ServerFilters`).
+    // order: each property's initializer lambdas before the lambdas of the functions declared after
+    // that property (derived from kotlinc output: `ServerFilters`, and `Header`, where
+    // `injectAcceptContentHeaders$lambda$0` sits between `CONTENT_TYPE$lambda$0` and `LINK$lambda$0$0`).
     let object_init = if object {
         let (initializer, init_lambdas) =
             object_initializer(&name, class_file, facades, &checked.property_initializers)?;
@@ -929,11 +930,22 @@ pub fn class<'a>(
             .map(|property| property.line)
             .min()
             .unwrap_or(u32::MAX);
-        let at = lambda_lines
+        lambda_lines.resize(lambdas.len(), 0);
+        let mut ordered: Vec<(u32, MethodNode)> = lambda_lines
             .iter()
-            .position(|line| *line > first_property)
-            .unwrap_or(lambdas.len());
-        lambdas.splice(at..at, init_lambdas);
+            .copied()
+            .zip(lambdas.drain(..))
+            .collect();
+        for lambda in init_lambdas {
+            let line = property_lambda_line(&lambda.name, &checked.property_initializers)
+                .unwrap_or(first_property);
+            let at = ordered
+                .iter()
+                .position(|(other, _)| *other > line)
+                .unwrap_or(ordered.len());
+            ordered.insert(at, (line, lambda));
+        }
+        lambdas = ordered.into_iter().map(|(_, method)| method).collect();
         Some(initializer)
     } else {
         None
@@ -1229,6 +1241,22 @@ pub fn class<'a>(
 }
 
 /// `static { INSTANCE = new C(); }`: the static initializer of an `object`, with no line numbers.
+/// The declaration line of the property whose initializer lambda is `name` (`LINK$lambda$0$0` is
+/// `LINK`'s, and a `by lazy` lambda `standardTypes_delegate$lambda$0` is `standardTypes`'s).
+fn property_lambda_line(
+    name: &str,
+    initializers: &[kt_front::check::CheckedProperty<'_>],
+) -> Option<u32> {
+    let prefix = name.split("$lambda$").next()?;
+    initializers
+        .iter()
+        .find(|property| {
+            let property_name = &property.symbol.name;
+            prefix == property_name || prefix == format!("{property_name}_delegate")
+        })
+        .map(|property| property.line)
+}
+
 fn object_initializer<'a>(
     class: &str,
     file: usize,

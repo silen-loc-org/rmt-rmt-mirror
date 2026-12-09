@@ -1081,6 +1081,31 @@ impl<'a> Code<'a> {
         )
     }
 
+    /// Drops the `nop` at the end of the code when the last line entry starts at it, so the next line
+    /// replaces that entry. Reports whether it did.
+    pub fn drop_line_start_nop(&mut self) -> bool {
+        let Some(last) = self
+            .insns
+            .iter()
+            .rposition(|insn| !matches!(insn, Insn::Label(_)))
+        else {
+            return false;
+        };
+        let Some(&(label, _)) = self.lines.last() else {
+            return false;
+        };
+        let starts_here = matches!(self.insns[last], Insn::Op(op::NOP | OPTIONAL_NOP))
+            && self.insns[..last]
+                .iter()
+                .rev()
+                .take_while(|insn| matches!(insn, Insn::Label(_)))
+                .any(|insn| matches!(insn, Insn::Label(found) if *found == label));
+        if starts_here {
+            self.insns[last] = Insn::Label(self.new_label());
+        }
+        starts_here
+    }
+
     /// Drops the `nop` that ends the last `@InlineOnly` expansion (its optional end `nop`, or the `nop`
     /// of its value) when nothing but labels follows it; its line entry stays, for the next instruction.
     pub fn drop_expansion_end_nop(&mut self) {
@@ -4339,7 +4364,9 @@ fn expression_inner<'a>(
             crate::lambda::lambda(code, facades, &lambda)
         }
         // A member of a companion or an `object` (`Duration.Companion::parseIsoString`) is called on
-        // the singleton, which the lambda reads where it is.
+        // the singleton, which the lambda reads where it is. An implicit object receiver (`::parse`
+        // inside the object) is a bound reference instead: kotlinc passes `H.INSTANCE` to its class
+        // (derived from kotlinc output, `H$ACCEPT$1` of `ordlambda15s5i`).
         Expr::CallableReference {
             target: kt_front::fir::CallableTarget::Function(function),
             bound: Some(receiver),
@@ -4347,7 +4374,7 @@ fn expression_inner<'a>(
             line,
             local_number,
             local_path,
-        } if matches!(receiver.as_ref(), Expr::Object { .. })
+        } if matches!(receiver.as_ref(), Expr::Object { implicit: false, .. })
             && crate::reference::needs_lambda(function)
             && !is_value_class_type(&function.return_type) =>
         {
@@ -5671,6 +5698,14 @@ fn template<'a>(
                     changed_line = true;
                 }
                 let mut descriptor = expression(code, facades, other)?;
+                // A part on another line than the template's: an `@InlineOnly` expansion on its own
+                // line ends with a `nop` on that line, which kotlinc does not write before the
+                // template's line (its `markLineNumberAfterInlineIfNeeded` only resets the last line).
+                // Kotlin: compiler/ir/backend.jvm/codegen/src/org/jetbrains/kotlin/backend/jvm/codegen/LineNumberMapper.kt:markLineNumberAfterInlineIfNeeded
+                // Derived from kotlinc output: `it.s + it.str\n.orEmpty()` (`takelet15s5d`).
+                if changed_line {
+                    code.drop_line_start_nop();
+                }
                 // A generic call's erased `Object` whose type is `String` is cast and appended as
                 // a `String` (kotlinc materializes the call at its type).
                 // So is a generic property's (`pair.first`).
@@ -9998,6 +10033,18 @@ fn call_static_member<'a>(
         ));
     };
     let mask = arguments_with_lines(code, facades, function, args, call_line, true, true)?;
+    // After an inline argument's expansion the last line is reset, and a static call writes its line
+    // again even when it equals the last one (derived from kotlinc output: `Objects.requireNonNull(
+    // s.replaceFirstChar { it })` has `line 4` at its `invokestatic`, probe `tests/pending/s15s4c`).
+    if call_line != 0
+        && args.iter().any(|argument| {
+            matches!(argument, Argument::Value(Expr::Call { function, .. }) if function.flags.inline)
+        })
+        && code.line_reset_at == Some(code.line_count())
+    {
+        let mapped = code.map_line(call_line);
+        code.line_mark(mapped);
+    }
     let descriptor = function_descriptor(function)?;
     let close = descriptor
         .rfind(')')
@@ -14841,6 +14888,45 @@ fn chain_link_lines(receiver: &Expr<'_>) -> Vec<u32> {
     lines
 }
 
+/// Whether a safe-call chain starts with an inline call's value (`find { }?.second?.parseDate()`): its
+/// innermost link after the safe links is an inline call.
+fn chain_starts_inline(receiver: &Expr<'_>) -> bool {
+    let mut link = receiver;
+    let mut safe_links = 0;
+    loop {
+        while let Expr::TypeOp {
+            operator: kt_front::fir::TypeOperator::SmartCast,
+            operand,
+            ..
+        } = link
+        {
+            link = operand;
+        }
+        match link {
+            Expr::Call {
+                safe: true,
+                dispatch,
+                extension,
+                ..
+            }
+            | Expr::GetProperty {
+                safe: true,
+                dispatch,
+                extension,
+                ..
+            } => {
+                safe_links += 1;
+                match extension.as_deref().or(dispatch.as_deref()) {
+                    Some(inner) => link = inner,
+                    None => return false,
+                }
+            }
+            Expr::Call { function, .. } => return safe_links > 0 && function.flags.inline,
+            _ => return false,
+        }
+    }
+}
+
 /// A safe access `receiver?.f(args)` or `receiver?.p`: the receiver is tested with `dup; ifnull`,
 /// and the access takes the value that stays on the stack. A null receiver is the result: its `pop`
 /// and `aconst_null`. `access` builds the access on the stacked receiver.
@@ -15251,6 +15337,9 @@ fn safe_access_link<'a>(
     // elimination drops the store, and the unused slot goes unless a later local takes it).
     // Kotlin: compiler/backend/src/org/jetbrains/kotlin/codegen/optimization/common/Util.kt:removeUnusedLocalVariables
     if (multiline || inner_temp) && temporary_slot.is_some() && !local_receiver {
+        code.chain_from_inline = true;
+    }
+    if chained && !local_receiver && chain_starts_inline(receiver) {
         code.chain_from_inline = true;
     }
     // The value of an elvis statement's left call is discarded (kotlinc pushes nothing for it).
