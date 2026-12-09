@@ -519,6 +519,9 @@ pub struct FunctionSignature {
     /// The source line of the function's declaration, which orders its strings among the members'
     /// (0 for a member that is not declared in the source, which comes first).
     pub declared: u32,
+    /// The position of the declaration within its file, which orders the members of one line
+    /// (0 for a member that is not declared in the source).
+    pub order: u32,
     /// The JVM name of the function when it is not the function's own, such as `equals-impl` for
     /// the `equals` of a value class; the metadata then writes the name with the descriptor.
     pub jvm_name: Option<String>,
@@ -1228,6 +1231,7 @@ mod tests {
             type_parameter_offset: 0,
             annotations: Vec::new(),
             declared: 0,
+            order: 0,
             jvm_name: None,
             receiver: None,
             name: name.to_owned(),

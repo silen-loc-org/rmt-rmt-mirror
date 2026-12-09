@@ -178,6 +178,8 @@ pub struct FunctionDeclaration {
     pub constraints: Vec<TypeConstraint>,
     pub body: Option<FunctionBody>,
     pub line: u32,
+    /// The index of the `fun` token in the file's tokens: declarations on one line are ordered by it.
+    pub order: u32,
     pub end_line: u32,
 }
 
@@ -215,6 +217,8 @@ pub struct PropertyDeclaration {
     pub getter: Option<Accessor>,
     pub setter: Option<Accessor>,
     pub line: u32,
+    /// The index of the `val` or `var` token in the file's tokens: declarations on one line are ordered by it.
+    pub order: u32,
     pub end_line: u32,
 }
 

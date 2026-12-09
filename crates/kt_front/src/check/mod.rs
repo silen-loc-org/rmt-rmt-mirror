@@ -108,6 +108,9 @@ pub struct CheckedConstructor<'a> {
     pub defaults: Vec<Option<Expr<'a>>>,
     /// The declaration line of the secondary constructor.
     pub line: u32,
+    /// The index of the constructor among the class body's members (0 for the primary constructor), which
+    /// orders its method against the members on the same line.
+    pub order: u32,
     /// The delegation call (`this(...)`, or `super(...)` in a class without a primary constructor).
     pub delegation: Option<Expr<'a>>,
     /// The line of the delegation call's closing parenthesis, where the constructor returns.
@@ -352,6 +355,9 @@ pub struct CheckedBody<'a> {
 pub struct CheckedFunction<'a> {
     pub symbol: Rc<FunctionSymbol<'a>>,
     pub body: Body<'a>,
+    /// The index of the function among the class body's members (0 for a top-level or local function).
+    /// The back end writes the members in this order, which the line alone does not give on one line.
+    pub order: u32,
     /// The typealias that each declared parameter type names, if any, and the one of the return
     /// type. The metadata records them; the types themselves are the expanded ones.
     pub parameter_aliases: Vec<Option<AliasUse>>,
@@ -721,6 +727,7 @@ impl<'s, 'a> Checker<'s, 'a> {
                             self.declared_aliases(function, &symbol);
                         functions.push(CheckedFunction {
                             symbol,
+                            order: 0,
                             body,
                             parameter_aliases,
                             return_alias,
@@ -935,6 +942,7 @@ impl<'s, 'a> Checker<'s, 'a> {
                                 self.declared_aliases(function, &symbol);
                             checked_functions.push(CheckedFunction {
                                 symbol,
+                                order: order as u32,
                                 body,
                                 parameter_aliases,
                                 return_alias,
@@ -1004,7 +1012,10 @@ impl<'s, 'a> Checker<'s, 'a> {
                             constructor,
                             offset + secondary_index,
                         )?;
-                        secondary.push(checked);
+                        secondary.push(CheckedConstructor {
+                            order: order as u32,
+                            ..checked
+                        });
                         secondary_index += 1;
                     }
                     Member::Declaration(Declaration::Class(nested)) => {
@@ -1304,6 +1315,7 @@ impl<'s, 'a> Checker<'s, 'a> {
         Ok(CheckedConstructor {
             symbol,
             parameters,
+            order: 0,
             locals,
             defaults,
             line: constructor.line,
@@ -1415,6 +1427,7 @@ impl<'s, 'a> Checker<'s, 'a> {
                         }
                         checked_functions.push(CheckedFunction {
                             symbol,
+                            order: order as u32,
                             body,
                             parameter_aliases: Vec::new(),
                             return_alias: None,

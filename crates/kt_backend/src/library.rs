@@ -956,6 +956,27 @@ fn copy_label(code: &mut Code<'_>, labels: &mut HashMap<usize, usize>, label: us
     *labels.entry(label).or_insert_with(|| code.new_label())
 }
 
+/// The inliner's next local index in a body's own indexes after `insns`: one past its highest local, from
+/// `base`. Kotlin: compiler/backend/src/org/jetbrains/kotlin/codegen/inline/InlineAdapter.java:updateIndex
+fn body_end_index(insns: &[Insn], base: u32) -> u32 {
+    let mut end = base;
+    for insn in insns {
+        match insn {
+            Insn::Var(opcode, slot) => {
+                let width = if matches!(*opcode, op::LLOAD | op::DLOAD | op::LSTORE | op::DSTORE) {
+                    2
+                } else {
+                    1
+                };
+                end = end.max(*slot as u32 + width);
+            }
+            Insn::Iinc(slot, _) => end = end.max(*slot as u32 + 1),
+            _ => {}
+        }
+    }
+    end
+}
+
 /// The slot of the copy for a local of the library's body: a parameter keeps its slot, a local the
 /// slot its store gave it.
 fn copy_slot(slots: &HashMap<u32, u16>, parameter_slots: u32, slot: i32) -> Result<i32, String> {
@@ -1852,9 +1873,11 @@ fn first_load(code: &CodeNode) -> Option<u32> {
             return Some(*slot as u32);
         }
         // An allocation and its `dup` do not touch a local, so a parameter after them is still the first load.
+        // A body's leading `nop` (the start marker of an inlined body, `Result.getOrNull-impl`) touches no local either
+        // (derived from kotlinc output: `printlnwide15u22c1`).
         if matches!(
             insns[index],
-            Insn::Label(_) | Insn::Type(op::NEW, _) | Insn::Op(op::DUP)
+            Insn::Label(_) | Insn::Type(op::NEW, _) | Insn::Op(op::DUP | op::NOP)
         ) {
             index += 1;
             continue;
@@ -3592,7 +3615,14 @@ fn expand_call<'a>(
                 || crate::code::is_value_class_type(&types[index]))
             && first_load(&library.code) == Some(slot_of[index])
         {
-            if local_descriptor == descriptors[index] && loads.get(&slot_of[index]) == Some(&1) {
+            // A single argument, the receiver, that the body reads more than once is read in place too: kotlinc
+            // inlines the local itself when no other argument can change it (derived from kotlinc output:
+            // `val r = runCatching { 5 }; println(r.getOrNull())` reads `r`'s slot three times, fixture `printlnwide15u22c1`).
+            // Kotlin: compiler/ir/backend.jvm/codegen/src/org/jetbrains/kotlin/backend/jvm/codegen/IrInlineCodegen.kt:genValueAndPut
+            if local_descriptor == descriptors[index]
+                && (loads.get(&slot_of[index]) == Some(&1)
+                    || (passed.len() == 1 && loads.contains_key(&slot_of[index])))
+            {
                 aliases.insert(slot_of[index], local_slot);
             } else if local_descriptor.starts_with('L')
                 && descriptors[index].starts_with('L')
@@ -4171,6 +4201,19 @@ fn expand_call<'a>(
     // The last inlined lambda's frame: its start, its width, the first key of its locals as a slot,
     // and the next new slot after it.
     let lambda_frame: std::cell::Cell<Option<(u16, u16, u16, u16)>> = std::cell::Cell::new(None);
+    // The parameter slots of the last inlined lambda and whether each is wide: a body local of the other
+    // width with the same key is a new local (`maxOf`'s `maxValue` double after the `it` of `Int`).
+    let lambda_kinds: std::cell::RefCell<Vec<(u16, bool)>> = std::cell::RefCell::new(Vec::new());
+    // The sorter's keys of the inlined lambdas' parameters, by the library index they have and their width:
+    // a body local with the same index and width is the parameter's slot (`minOf`'s `v` shares the `it`).
+    // The index of a lambda's parameters is the inliner's next local index in the body (`max(nextLocalIndex,
+    // markerShift)`), and it is the index of the body's next local too.
+    // Kotlin: compiler/backend/src/org/jetbrains/kotlin/codegen/inline/MethodInliner.kt:doInline
+    // Kotlin: compiler/backend/src/org/jetbrains/kotlin/codegen/inline/InlineAdapter.java:setLambdaInlining
+    let lambda_keys: std::cell::RefCell<HashMap<(u32, bool), u16>> =
+        std::cell::RefCell::new(HashMap::new());
+    // The inliner's next local index after the last lambda's parameters (in the body's own indexes).
+    let orig_end: std::cell::Cell<u32> = std::cell::Cell::new(0);
     // The key after the last inlined lambda's stored parameters: the inliner's next local, from which
     // the next lambda's parameters are keyed (`valueParamShift = max(nextLocalIndex, markerShift)`).
     // Kotlin: compiler/backend/src/org/jetbrains/kotlin/codegen/inline/MethodInliner.kt:doInline
@@ -4217,11 +4260,13 @@ fn expand_call<'a>(
             .unwrap_or_else(|| new_slot_base(old))
     };
     let meet_late = |code: &mut Code<'_>, insns: &[Insn], index: usize, old: u32, wide: bool| {
+        if lambda_keys.borrow().contains_key(&(old, wide)) {
+            return;
+        }
         let Some((start, width, key, next)) = lambda_frame.get() else {
             return;
         };
-        if library.inline_only
-            || old < next_parameter
+        if old < next_parameter
             || aliases.contains_key(&old)
             || lambda_slots.contains_key(&old)
             || late_slots.borrow().contains_key(&old)
@@ -4232,10 +4277,11 @@ fn expand_call<'a>(
             return;
         }
         let identity = new_slot_base(old);
-        if identity < start {
-            return;
-        }
-        let slot = if identity >= key && identity < key + width {
+        let kind_mismatch = lambda_kinds
+            .borrow()
+            .iter()
+            .any(|(slot, parameter_wide)| *slot == identity && *parameter_wide != wide);
+        let slot = if !kind_mismatch && identity >= key && identity < key + width {
             start + (identity - key)
         } else {
             let size = if wide { 2 } else { 1 };
@@ -5643,6 +5689,12 @@ fn expand_call<'a>(
                 .max()
                 .unwrap_or(base as u16);
             let reserved_next = code.next_slot();
+            // An inline-only body's later lambda starts after the previous lambda's frame, which the body's
+            // locals do not show (the previous marker and parameters; `minOf` over `Double`, `s15u13b`).
+            let seen_end = match lambda_frame.get() {
+                Some((_, _, _, prev_next)) if library.inline_only => seen_end.max(prev_next),
+                _ => seen_end,
+            };
             let frame_start = if !code.in_reference && seen_end < reserved_next {
                 Some(seen_end)
             } else {
@@ -5722,6 +5774,41 @@ fn expand_call<'a>(
                 code.line_at(label, *virt);
                 last_virt = Some(*virt);
             }
+            // An inline-only body's later lambda takes the slots its parameters' keys have in the registry.
+            if library.inline_only {
+                let orig_m = body_end_index(&insns[..index], next_parameter.max(orig_end.get()));
+                let mut offset = 0u32;
+                let hits: Vec<Option<u16>> = parameter_widths
+                    .iter()
+                    .map(|width| {
+                        let hit = lambda_keys
+                            .borrow()
+                            .get(&(orig_m + offset, *width == 2))
+                            .copied();
+                        offset += u32::from(*width);
+                        hit
+                    })
+                    .collect();
+                if hits.iter().any(Option::is_some) {
+                    reused = hits;
+                }
+            }
+            let param_slots: Vec<u16> = {
+                let mut offset = 0u16;
+                parameter_widths
+                    .iter()
+                    .enumerate()
+                    .map(|(j, width)| {
+                        let slot = reused
+                            .get(j)
+                            .copied()
+                            .flatten()
+                            .unwrap_or(lambda_key + offset);
+                        offset += width;
+                        slot
+                    })
+                    .collect()
+            };
             let consumed_lambda = inline_lambda(
                 code,
                 facades,
@@ -5799,6 +5886,28 @@ fn expand_call<'a>(
             )?;
             let consumed = consumed_lambda;
             lambda_store_end.set(Some(lambda_key + parameter_widths.iter().sum::<u16>()));
+            if library.inline_only {
+                let body_end = body_end_index(&insns[..index], next_parameter.max(orig_end.get()));
+                let mut offset = 0u32;
+                let mut keys = lambda_keys.borrow_mut();
+                for (j, width) in parameter_widths.iter().enumerate() {
+                    keys.insert((body_end + offset, *width == 2), param_slots[j]);
+                    offset += u32::from(*width);
+                }
+                // The marker is the fake local after the parameters (`valueParamShift`): a later local of that index
+                // shares its slot (`minOf`'s loop value after the first `it`'s marker, `minofint15g6hs`).
+                // Kotlin: compiler/backend/src/org/jetbrains/kotlin/codegen/inline/MethodInliner.kt:doInline
+                let marker = code.insns()[lambda_insns_start..]
+                    .windows(2)
+                    .find_map(|pair| match pair {
+                        [Insn::Op(op::ICONST_0), Insn::Var(op::ISTORE, slot)] => Some(*slot as u16),
+                        _ => None,
+                    });
+                if let Some(slot) = marker {
+                    keys.insert((body_end + offset, false), slot);
+                }
+                orig_end.set(body_end + offset);
+            }
             let lambda_frame_end = code.insns()[lambda_insns_start..]
                 .iter()
                 .filter_map(|insn| match insn {
@@ -5816,6 +5925,15 @@ fn expand_call<'a>(
                 })
                 .filter(|end| *end > lambda_frame_start)
                 .max();
+            {
+                let mut offset = lambda_key;
+                let mut kinds = Vec::new();
+                for width in &parameter_widths {
+                    kinds.push((offset, *width == 2));
+                    offset += width;
+                }
+                *lambda_kinds.borrow_mut() = kinds;
+            }
             if let Some(end) = lambda_frame_end {
                 let key = lambda_frame_start.max(marker_key);
                 lambda_frame.set(Some((
@@ -6285,7 +6403,17 @@ fn expand_call<'a>(
                     {
                         opcode = primitive_var_opcode(prim, true).unwrap_or(opcode);
                     }
-                    code.insn(Insn::Var(opcode, i32::from(new_slot(*slot as u32))));
+                    let keyed = lambda_keys
+                        .borrow()
+                        .get(&(
+                            *slot as u32,
+                            matches!(opcode, op::LLOAD | op::DLOAD | op::LSTORE | op::DSTORE),
+                        ))
+                        .copied();
+                    code.insn(Insn::Var(
+                        opcode,
+                        i32::from(keyed.unwrap_or_else(|| new_slot(*slot as u32))),
+                    ));
                     if opcode == op::ALOAD
                         && let Some(class) = pending_casts.remove(&(*slot as u32))
                     {

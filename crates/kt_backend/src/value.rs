@@ -604,6 +604,7 @@ pub fn value_class<'a>(
     };
     let property_signature = PropertySignature {
         enhanced: false,
+        order: 0,
         declared: 0,
         has_field: true,
         field_name: None,
@@ -732,6 +733,7 @@ fn mangled_function(
     FunctionSignature {
         type_parameter_offset: 0,
         annotations: Vec::new(),
+        order: 0,
         declared: u32::MAX,
         jvm_descriptor: Some(jvm_descriptor),
         jvm_name: Some(jvm_name.to_owned()),

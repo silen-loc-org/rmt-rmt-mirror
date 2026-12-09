@@ -420,6 +420,9 @@ pub fn class<'a>(
             declared: property
                 .declaration
                 .map_or(0, |declaration| declaration.line),
+            order: property
+                .declaration
+                .map_or(0, |declaration| declaration.order),
             has_field,
             field_name: delegate_field
                 .as_ref()
@@ -741,7 +744,7 @@ pub fn class<'a>(
     // The members of the class are in the order of their declarations, as kotlinc writes them: a
     // property's getter and setter, a secondary constructor (with its `$default`), a function (with
     // its `$default`), each at its line.
-    let mut groups: Vec<(u32, Vec<MethodNode>)> = Vec::new();
+    let mut groups: Vec<((u32, u32), Vec<MethodNode>)> = Vec::new();
     let mut property_groups: std::collections::HashMap<String, usize> =
         std::collections::HashMap::new();
     for (property, getter, descriptor) in &getters {
@@ -809,7 +812,10 @@ pub fn class<'a>(
         method.signature = generic_property_signature(&property.ty, &class_scope, facades)?
             .map(|signature| format!("(){signature}"));
         property_groups.insert(property.name.clone(), groups.len());
-        groups.push((line, vec![method]));
+        groups.push((
+            member_key(line, property_order(checked, &property.name)),
+            vec![method],
+        ));
     }
     // A private property has no setter method, unless it has a custom setter: then the setter is
     // written, private (kotlinc, fixture `privset15r19k`).
@@ -842,7 +848,10 @@ pub fn class<'a>(
             .map(|signature| format!("({signature})V"));
         match property_groups.get(&property.name) {
             Some(&index) => groups[index].1.push(method),
-            None => groups.push((line, vec![method])),
+            None => groups.push((
+                member_key(line, property_order(checked, &property.name)),
+                vec![method],
+            )),
         }
     }
     for secondary in &checked.secondary {
@@ -868,7 +877,7 @@ pub fn class<'a>(
             group.push(method);
             default_lambdas.extend(produced);
         }
-        groups.push((secondary.line, group));
+        groups.push((member_key(secondary.line, Some(secondary.order)), group));
     }
 
     let mut signatures = Vec::new();
@@ -935,10 +944,10 @@ pub fn class<'a>(
             lambdas.extend(default_methods);
         }
         lambda_lines.resize(lambdas.len(), line);
-        groups.push((line, group));
+        groups.push((member_key(line, Some(function.order)), group));
         signatures.push(signature);
     }
-    groups.sort_by_key(|(line, _)| *line);
+    groups.sort_by_key(|(key, _)| *key);
     methods.extend(groups.into_iter().flat_map(|(_, group)| group));
     // The `@JvmOverloads` wrappers are added to the end of the class's functions.
     methods.extend(overloads);
@@ -2605,6 +2614,22 @@ fn getter_access(property: &kt_front::symbols::PropertySymbol<'_>) -> i32 {
 /// The delegate of a property written as `by expr`, from the checked initializers.
 /// The line of a property's accessors: its declaration, or its constructor parameter, or else the
 /// line of the class.
+/// The index of a property among the class body's members (`CheckedProperty.order`), or `None` for a
+/// property that is not in the body (a constructor's).
+fn property_order(checked: &CheckedClass<'_>, name: &str) -> Option<u32> {
+    checked
+        .property_initializers
+        .iter()
+        .find(|initialized| initialized.symbol.name == name)
+        .map(|initialized| initialized.order)
+}
+
+/// The sort key of a member written by kotlinc: its line, then its index among the class body's members
+/// (`0` for a member that is not in the body), so the members of one line keep their declaration order.
+fn member_key(line: u32, order: Option<u32>) -> (u32, u32) {
+    (line, order.map_or(0, |order| order + 1))
+}
+
 fn property_line(
     property: &kt_front::symbols::PropertySymbol<'_>,
     checked: &CheckedClass<'_>,
@@ -2691,13 +2716,16 @@ fn has_constant_initializer(checked: &CheckedClass<'_>, name: &str) -> bool {
         .property_initializers
         .iter()
         .find(|initialized| initialized.symbol.name == name)
-        .is_some_and(|initialized| {
-            matches!(
-                initialized.initializer,
-                Some(Expr::Const { ref value, .. })
-                    if !matches!(value, kt_front::fir::Constant::Null)
-            )
-        })
+        .is_some_and(|initialized| is_constant_initializer(initialized.initializer.as_ref()))
+}
+
+/// Whether a property's initializer is a literal other than `null`: the property's `HAS_CONSTANT` flag
+/// (for a `val`; a `var` never has it).
+fn is_constant_initializer(initializer: Option<&Expr<'_>>) -> bool {
+    matches!(
+        initializer,
+        Some(Expr::Const { value, .. }) if !matches!(value, kt_front::fir::Constant::Null)
+    )
 }
 
 /// The getters of an interface's properties, as functions of the interface: an abstract getter for a
@@ -2736,6 +2764,7 @@ pub(crate) fn interface_getters<'a>(checked: &CheckedClass<'a>) -> Vec<CheckedFu
             };
             CheckedFunction {
                 symbol: std::rc::Rc::new(symbol),
+                order: 0,
                 body: kt_front::fir::Body {
                     locals: Vec::new(),
                     parameters: Vec::new(),
@@ -2842,7 +2871,7 @@ fn interface_class<'a>(
     let mut methods = Vec::new();
     let mut signatures = Vec::new();
     let mut lambdas = Vec::new();
-    let mut member_methods: Vec<(u32, Vec<MethodNode>)> = Vec::new();
+    let mut member_methods: Vec<((u32, u32), Vec<MethodNode>)> = Vec::new();
     let getters = interface_getters(checked);
     for function in &getters {
         let line = symbol
@@ -2888,7 +2917,12 @@ fn interface_class<'a>(
                 code: None,
             });
         }
-        member_methods.push((line, group));
+        let order = symbol
+            .properties
+            .iter()
+            .find(|p| crate::mangle::getter_name(&p.name, &p.ty) == function.symbol.name)
+            .and_then(|p| property_order(checked, &p.name));
+        member_methods.push((member_key(line, order), group));
     }
     let function_arity = symbol.supertypes.iter().find_map(|ty| match ty {
         Type::Class { args, .. } if crate::lambda::is_function_type(ty) => Some(args.len() - 1),
@@ -2917,10 +2951,10 @@ fn interface_class<'a>(
         group.extend(crate::facade::interface_default_method(
             &name, function, facades,
         )?);
-        member_methods.push((line, group));
+        member_methods.push((member_key(line, Some(function.order)), group));
         signatures.push(signature);
     }
-    member_methods.sort_by_key(|(line, _)| *line);
+    member_methods.sort_by_key(|(key, _)| *key);
     methods.extend(member_methods.into_iter().flat_map(|(_, group)| group));
     methods.extend(lambdas);
     if let Some(companion_checked) = companion {
@@ -3016,6 +3050,9 @@ fn interface_class<'a>(
             declared: property
                 .declaration
                 .map_or(0, |declaration| declaration.line),
+            order: property
+                .declaration
+                .map_or(0, |declaration| declaration.order),
             has_field: false,
             field_name: None,
             setter_flags: 0,
@@ -3506,6 +3543,9 @@ fn enum_class<'a>(
             declared: property
                 .declaration
                 .map_or(checked.line, |declaration| declaration.line),
+            order: property
+                .declaration
+                .map_or(0, |declaration| declaration.order),
             has_field: true,
             field_name: None,
             setter_flags: 0,
@@ -4663,7 +4703,7 @@ fn companion_class<'a>(
     ];
     let mut const_fields = Vec::new();
     let mut property_signatures = Vec::new();
-    let mut member_methods: Vec<(u32, Vec<MethodNode>)> = Vec::new();
+    let mut member_methods: Vec<((u32, u32), Vec<MethodNode>)> = Vec::new();
     let mut signatures = Vec::new();
     let mut lambdas = Vec::new();
     let mut overloads = Vec::new();
@@ -4707,6 +4747,9 @@ fn companion_class<'a>(
                     }
                     property_signatures.push(PropertySignature {
                         enhanced: false,
+                        order: property
+                            .declaration
+                            .map_or(0, |declaration| declaration.order),
                         declared: line,
                         has_field: true,
                         field_name: None,
@@ -4756,9 +4799,15 @@ fn companion_class<'a>(
                     getter_method.signature =
                         generic_property_signature(&property.ty, &[], facades)?
                             .map(|signature| format!("(){signature}"));
-                    member_methods.push((line, vec![getter_method]));
+                    member_methods.push((
+                        member_key(line, property_order(checked, &property.name)),
+                        vec![getter_method],
+                    ));
                     property_signatures.push(PropertySignature {
                         enhanced: false,
+                        order: property
+                            .declaration
+                            .map_or(0, |declaration| declaration.order),
                         declared: line,
                         has_field: true,
                         field_name: Some(format!("{}$delegate", property.name)),
@@ -4851,7 +4900,10 @@ fn companion_class<'a>(
                     getter_method.signature =
                         generic_property_signature(&property.ty, &[], facades)?
                             .map(|signature| format!("(){signature}"));
-                    member_methods.push((line, vec![getter_method]));
+                    member_methods.push((
+                        member_key(line, property_order(checked, &property.name)),
+                        vec![getter_method],
+                    ));
                 }
                 let has_const_init = has_constant_initializer(checked, &property.name);
                 property_signatures.push(PropertySignature {
@@ -4859,6 +4911,9 @@ fn companion_class<'a>(
                     declared: property
                         .declaration
                         .map_or(0, |declaration| declaration.line),
+                    order: property
+                        .declaration
+                        .map_or(0, |declaration| declaration.order),
                     has_field: true,
                     field_name: None,
                     setter_flags: 0,
@@ -4935,12 +4990,12 @@ fn companion_class<'a>(
                     facades,
                     Some(&name),
                 )?);
-                member_methods.push((line, group));
+                member_methods.push((member_key(line, Some(function.order)), group));
                 signatures.push(signature);
             }
         }
     }
-    member_methods.sort_by_key(|(line, _)| *line);
+    member_methods.sort_by_key(|(key, _)| *key);
     methods.extend(member_methods.into_iter().flat_map(|(_, group)| group));
     // The `@JvmOverloads` wrappers are added to the end of the companion's functions.
     methods.extend(overloads);
@@ -6289,6 +6344,9 @@ fn anonymous_class<'a>(
             declared: property
                 .declaration
                 .map_or(initialized.line, |declaration| declaration.line),
+            order: property
+                .declaration
+                .map_or(0, |declaration| declaration.order),
             has_field: true,
             field_name: None,
             setter_flags: 0,
@@ -6299,7 +6357,8 @@ fn anonymous_class<'a>(
             // An anonymous class's type does not map back to its descriptor, which is written.
             // Kotlin: compiler/fir/fir2ir/jvm-backend/src/org/jetbrains/kotlin/fir/backend/jvm/FirJvmSerializerExtension.kt:requiresPropertySignature
             field_descriptor: anonymous_class_type(&property.ty).then(|| descriptor.clone()),
-            flags: if private {
+            // A `val` with a literal initializer sets `HAS_CONSTANT` (as a named class's does, `has_constant_initializer`).
+            flags: (if private {
                 514
             } else if overriding {
                 (518 | OPEN_BITS)
@@ -6310,6 +6369,12 @@ fn anonymous_class<'a>(
                     }
             } else if property.is_var {
                 518 | IS_VAR_BIT | HAS_SETTER_BIT
+            } else {
+                0
+            }) | if !property.is_var
+                && is_constant_initializer(initialized.initializer.as_ref())
+            {
+                HAS_CONSTANT_BIT
             } else {
                 0
             },
@@ -7252,7 +7317,9 @@ fn override_bridges(
         {
             continue;
         }
-        let param_names: Vec<String> = own.params.iter().map(|p| p.name.clone()).collect();
+        // The bridge's parameters are copies of the overridden member's (`copyParametersWithErasure(this, bridge.overridden)`
+        // in upstream `BridgeLowering.kt:addBridge`), so their local names are the overridden member's: `p0`, `p1` for a Java one.
+        let param_names: Vec<String> = overridden.params.iter().map(|p| p.name.clone()).collect();
         // The bridge is on the line where the class starts, its first annotation's.
         let mut bridge = override_bridge(
             name,
@@ -8339,6 +8406,7 @@ fn delegated_function_invoke(
         || code::scoped_type_parameter(ret, class_scope).is_some();
     let meta_sig = FunctionSignature {
         name: "invoke".to_owned(),
+        order: 0,
         declared: u32::MAX,
         type_parameters: Vec::new(),
         type_parameter_offset: class_scope.len() as u32,
@@ -8986,6 +9054,7 @@ fn delegation_members(
                 }
                 out.properties.push(PropertySignature {
                     enhanced: false,
+                    order: 0,
                     declared: u32::MAX,
                     has_field: false,
                     field_name: None,
@@ -9537,6 +9606,7 @@ fn delegated_member_signature(
     let ret = &member.return_type;
     Ok(FunctionSignature {
         name: member.name.clone(),
+        order: 0,
         declared: u32::MAX,
         type_parameters: own
             .iter()

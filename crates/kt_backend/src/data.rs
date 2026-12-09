@@ -876,6 +876,7 @@ fn function(
     Ok(FunctionSignature {
         type_parameter_offset: 0,
         annotations: Vec::new(),
+        order: 0,
         declared: u32::MAX,
         jvm_name: None,
         receiver: None,
@@ -894,6 +895,7 @@ pub(crate) fn function_named(
     FunctionSignature {
         type_parameter_offset: 0,
         annotations: Vec::new(),
+        order: 0,
         declared: u32::MAX,
         jvm_name: None,
         receiver: None,

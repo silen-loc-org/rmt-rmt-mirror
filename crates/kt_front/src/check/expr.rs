@@ -2471,17 +2471,13 @@ impl<'s, 'a> Checker<'s, 'a> {
                 let declared = property.ty.as_ref().map(|t| self.written_type(t));
                 let value = match (&property.initializer, &property.delegate) {
                     (Some(value), _) => {
-                        // An object initializer is named after the local (`MainKt$r6$o$1` for `val o =
-                        // object : Base() {}`), as kotlinc names it.
-                        // Kotlin: compiler/ir/backend.common/src/org/jetbrains/kotlin/backend/common/lower/InventNamesForLocalClasses.kt:visitVariable
-                        let named = matches!(value, ast::Expr::Object { .. });
-                        if named {
-                            self.name_path.push(property.name.clone());
-                        }
+                        // An object in a local's initializer is named after the local, at any depth (`MainKt$r6$o$1`
+                        // for `val o = object : Base() {}`, `MainKt$main$d$1` for `val d = D(object : Named {})`), as
+                        // kotlinc names it: every local class inside a variable's declaration takes the variable's name.
+                        // Kotlin: compiler/ir/backend.common/src/org/jetbrains/kotlin/backend/common/lower/InventNamesForLocalClasses.kt:visitDeclaration
+                        self.name_path.push(property.name.clone());
                         let checked = self.expr(value, declared.as_ref());
-                        if named {
-                            self.name_path.pop();
-                        }
+                        self.name_path.pop();
                         Some(checked?)
                     }
                     (None, Some(delegate)) => {

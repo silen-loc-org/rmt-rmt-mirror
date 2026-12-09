@@ -122,6 +122,8 @@ pub struct PropertySignature {
     /// The source line of the property's declaration, which orders its strings among the members
     /// (0 for a constructor property, which comes first).
     pub declared: u32,
+    /// The position of the declaration within its file, which orders the members of one line.
+    pub order: u32,
     /// Whether the property has a backing field, which its JVM signature names.
     pub has_field: bool,
     /// The name of the backing field, when it is not the property's (`payload$delegate`).
@@ -511,24 +513,27 @@ pub fn encode_class(
 
     // When an enum has constructor properties (declared on the class header), kotlinc numbers those
     // properties BEFORE the enum entries, and then numbers the enum entries before the body members.
-    let mut members: Vec<(u32, u8, usize)> = properties
+    // Members of one line are ordered by their position in the file (`order`), as kotlinc's
+    // `declared` list is in declaration order (`declarations` of the class).
+    let mut members: Vec<(u32, u32, u8, usize)> = properties
         .iter()
         .enumerate()
-        .map(|(index, property)| (property.declared, 0, index))
+        .map(|(index, property)| (property.declared, property.order, 0, index))
         .chain(
             functions
                 .iter()
                 .enumerate()
-                .map(|(index, function)| (function.declared, 1, index)),
+                .map(|(index, function)| (function.declared, function.order, 1, index)),
         )
         .collect();
     // The members that the class does not declare (`declared == u32::MAX`: the members of `Any` of
     // a data class, the delegated members) come after the declared ones, the functions first.
     // Kotlin: compiler/fir/fir-serialization/src/org/jetbrains/kotlin/fir/serialization/FirElementSerializer.kt:collectDeclarations
     // (`nonDeclared.sortedWith(FirCallableDeclarationComparator)`, a function before a property).
-    members.sort_by_key(|(declared, kind, _)| {
+    members.sort_by_key(|(declared, order, kind, _)| {
         (
             *declared,
+            *order,
             if *declared == u32::MAX {
                 1 - *kind
             } else {
@@ -541,7 +546,7 @@ pub fn encode_class(
     let (inline_any, _) = crate::package::version_requirements_used(functions);
     let definitely_not_null_index = i32::from(inline_any);
     let entry_messages: Vec<Message> = if enum_entries.is_empty() {
-        for (_, kind, index) in members {
+        for (_, _, kind, index) in members {
             if kind == 0 {
                 property_messages.push(property_message(&mut strings, &properties[index]));
             } else {
@@ -554,7 +559,7 @@ pub fn encode_class(
         }
         Vec::new()
     } else {
-        for (_, kind, index) in &members {
+        for (_, _, kind, index) in &members {
             if *kind == 0 {
                 property_messages.push(property_message(&mut strings, &properties[*index]));
             }
@@ -567,7 +572,7 @@ pub fn encode_class(
                 message
             })
             .collect();
-        for (_, kind, index) in &members {
+        for (_, _, kind, index) in &members {
             if *kind == 1 {
                 function_messages.push(function_message(
                     &mut strings,

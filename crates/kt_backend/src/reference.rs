@@ -185,12 +185,12 @@ pub fn is_primitive_member_reference(function: &FunctionSymbol<'_>) -> bool {
         && !function.flags.jvm_static
         && function.receiver.is_none()
         && function.type_params.is_empty()
-        && function.params.len() == 1
         && function.params.iter().all(|parameter| {
             !parameter.has_default
                 && parameter.vararg_element.is_none()
                 && code::parameter_descriptor(parameter).is_ok_and(|d| d == prim)
         })
+        && function.params.len() == usize::from(!is_unary_primitive_member(function))
         && code::function_descriptor(function).is_ok_and(|descriptor| {
             primitive_member_supported(&code::method_name(function), prim, &descriptor)
         })
@@ -1552,12 +1552,18 @@ fn primitive_owner(owner: &str) -> Option<(&'static str, &'static str)> {
 /// the arithmetic operators of `Int`, `Long` and `Double`, `compareTo` of `Int` and `Long`, and `toString`.
 fn primitive_member_supported(name: &str, prim: &str, descriptor: &str) -> bool {
     match name {
+        "inc" | "dec" => prim == "I" && descriptor == "()I",
         "compareTo" => matches!((prim, descriptor), ("I", "(I)I") | ("J", "(J)I")),
         "toString" => descriptor == "()Ljava/lang/String;" && matches!(prim, "I" | "J" | "D"),
         _ => {
             descriptor == format!("({prim}){prim}") && primitive_member_opcode(name, prim).is_some()
         }
     }
+}
+
+/// Whether the member is a unary intrinsic of a primitive receiver (`Int::inc`, no parameter).
+fn is_unary_primitive_member(function: &FunctionSymbol<'_>) -> bool {
+    matches!(function.name.as_str(), "inc" | "dec")
 }
 
 /// The JVM operator of an arithmetic member of a primitive receiver (`Int.plus` is `iadd`).

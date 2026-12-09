@@ -15209,7 +15209,8 @@ fn println<'a>(
             && width_one(&pushed))
         || (is_control_flow(value)
             && width_one(&pushed)
-            && (matches!(value, Expr::When { .. }) || !pushed.starts_with('L')))
+            && (when_argument_stored(value, line)
+                || (!matches!(value, Expr::When { .. }) && !pushed.starts_with('L'))))
         || (inlined_value && width_one(&pushed))
     {
         // The value is on the stack, so the argument's own temporaries (the array of a `vararg` argument,
@@ -15267,6 +15268,23 @@ fn box_short_byte<'a>(code: &mut Code<'a>, pushed: String) -> String {
 /// temporary before it is used as an argument.
 fn is_control_flow<'a>(expr: &Expr<'a>) -> bool {
     matches!(expr, Expr::When { .. } | Expr::If { .. })
+}
+
+/// Whether a `when` argument of `println` is stored in a temporary before `System.out` (derived from kotlinc
+/// output). Only a `when` with an `else` that spans lines is: a one-line `when` (`println(when { ... })` on one
+/// line, fixture-less probes `pa`, `q1`, `po`), or one without `else` (its last check throws
+/// `NoWhenBranchMatchedException`; probes `u1` enum, `u2` sealed, `pm`), is computed in place, `getstatic; swap`.
+/// `exhaustive` is true only for a `when` without `else` (`check/expr.rs`), so `!exhaustive` is "has `else`".
+fn when_argument_stored(value: &Expr<'_>, call_line: u32) -> bool {
+    match value {
+        Expr::When {
+            line,
+            end_line,
+            exhaustive,
+            ..
+        } => !exhaustive && (*line != call_line || end_line != line),
+        _ => false,
+    }
 }
 
 /// The closing brace of a `when` that is the value of an expression body: kotlinc's line for the
@@ -15942,7 +15960,10 @@ fn conditional_when<'a>(
     let end = code.new_label();
     code.line(line);
     if nop {
-        code.op(op::NOP);
+        // kotlinc's `nop` for `IrStatementOrigin.WHEN` is an optional one: the cleanup keeps it only when it
+        // starts a line range (derived from kotlinc output: sweep `v16`, `sb.append(when {...})` on the
+        // `for`'s line has no `nop` after `aload_0`).
+        code.optional_nop();
     }
     let else_index = branches
         .iter()

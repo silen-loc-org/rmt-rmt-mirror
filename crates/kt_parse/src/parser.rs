@@ -738,6 +738,7 @@ impl Parser {
     }
 
     fn function(&mut self, modifiers: Modifiers) -> Result<FunctionDeclaration> {
+        let order = self.pos as u32;
         let start = self.expect_word("fun")?;
         let mut type_parameters = self.type_parameters()?;
         let receiver_function = if self.at_op("(") {
@@ -781,6 +782,7 @@ impl Parser {
             constraints,
             body,
             line: start.line,
+            order,
             end_line: self.last_line(),
         })
     }
@@ -797,6 +799,7 @@ impl Parser {
     }
 
     fn property(&mut self, modifiers: Modifiers, local: bool) -> Result<PropertyDeclaration> {
+        let order = self.pos as u32;
         let start = self.advance();
         let mutable = start.tok == Tok::Word("var");
         let type_parameters = self.type_parameters()?;
@@ -859,6 +862,7 @@ impl Parser {
             getter,
             setter,
             line: start.line,
+            order,
             end_line: self.last_line(),
         })
     }

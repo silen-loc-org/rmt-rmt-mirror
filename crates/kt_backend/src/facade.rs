@@ -2357,6 +2357,7 @@ pub fn lower_function<'a>(
             // The local's names are in the enclosing body's table, as it is checked in place.
             let checked = CheckedFunction {
                 symbol: Rc::clone(local),
+                order: 0,
                 body: body.clone(),
                 parameter_aliases: Vec::new(),
                 return_alias: None,
@@ -3006,6 +3007,9 @@ pub fn lower_function<'a>(
         type_parameter_offset: fields.type_params.len() as u32
             + instance.map_or(0, code::enclosing_type_parameter_count),
         annotations: meta_annotations,
+        order: symbol
+            .declaration
+            .map_or(0, |declaration| declaration.order),
         declared: symbol.declaration.map_or(0, |declaration| declaration.line),
         receiver: symbol
             .receiver
