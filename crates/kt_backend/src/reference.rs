@@ -75,7 +75,10 @@ fn is_enum_value_of(function: &FunctionSymbol<'_>) -> bool {
 /// as a synthetic class: a top-level function, an extension, a static member, or a member with a
 /// primitive (or value class) parameter or result, which the class does not take.
 pub fn needs_lambda(function: &FunctionSymbol<'_>) -> bool {
-    if is_static_reference(function) || is_library_reference(function) {
+    if is_static_reference(function)
+        || is_library_reference(function)
+        || is_builtin_member_reference(function)
+    {
         return false;
     }
     if matches!(function.owner, Owner::Package { .. })
@@ -163,6 +166,63 @@ pub fn is_library_reference(function: &FunctionSymbol<'_>) -> bool {
                 && code::parameter_descriptor(parameter)
                     .is_ok_and(|d| java_static || is_reference(&d))
         })
+}
+
+/// Whether a reference to an intrinsic member of a primitive class (`Int::plus`, `Int::compareTo`) is a
+/// class of its own, whose `invoke` is the member's intrinsic on the unboxed parameters, as a reference to a
+/// Java static is. Derived from kotlinc output (`builtinref15s4i16g2`, `builtinref15s4i16g4`): the class's
+/// owner is `Integer.TYPE`, its signature `plus(I)I`, and `invoke(II)Integer` is `iadd` then `Integer.valueOf`.
+// Kotlin: compiler/ir/backend.jvm/lower/src/org/jetbrains/kotlin/backend/jvm/lower/indy/LambdaMetafactoryArguments.kt:getLambdaMetafactoryArguments
+pub fn is_primitive_member_reference(function: &FunctionSymbol<'_>) -> bool {
+    let Owner::Class(id) = &function.owner else {
+        return false;
+    };
+    let Some((_, prim)) = primitive_owner(&code::jvm_name(&id.internal_name())) else {
+        return false;
+    };
+    matches!(function.origin, kt_front::symbols::Origin::Builtin)
+        && !function.flags.is_static
+        && !function.flags.jvm_static
+        && function.receiver.is_none()
+        && function.type_params.is_empty()
+        && function.params.len() == 1
+        && function.params.iter().all(|parameter| {
+            !parameter.has_default
+                && parameter.vararg_element.is_none()
+                && code::parameter_descriptor(parameter).is_ok_and(|d| d == prim)
+        })
+        && code::function_descriptor(function).is_ok_and(|descriptor| {
+            primitive_member_supported(&code::method_name(function), prim, &descriptor)
+        })
+}
+
+/// Whether a reference to `String.plus` (`String::plus`, `plus(Any?)`) is a class of its own, whose `invoke`
+/// is the string concatenation of its receiver and its argument (a `StringBuilder` of the two appends, as
+/// kotlinc's inline body of `String?.plus`). Derived from kotlinc output (`builtinref15s4i16g2`'s `mergeStr`
+/// probe): `invoke(String, Object)String`, `checkNotNullParameter` on the receiver as `p0`, `append(String)`,
+/// `append(Object)`, `toString`.
+pub fn is_string_plus_reference(function: &FunctionSymbol<'_>) -> bool {
+    matches!(&function.owner, Owner::Class(id) if id.package == "kotlin" && id.relative == "String")
+        && matches!(function.origin, kt_front::symbols::Origin::Builtin)
+        && !function.flags.is_static
+        && !function.flags.jvm_static
+        && function.receiver.is_none()
+        && function.type_params.is_empty()
+        && function.name == "plus"
+        && function.params.len() == 1
+        && function.params.iter().all(|parameter| {
+            !parameter.has_default
+                && parameter.vararg_element.is_none()
+                && code::parameter_descriptor(parameter).is_ok_and(|d| d == OBJECT)
+        })
+        && code::function_descriptor(function)
+            .is_ok_and(|descriptor| descriptor == "(Ljava/lang/Object;)Ljava/lang/String;")
+}
+
+/// Whether a reference to a builtin member with an intrinsic body is a class of its own (`Int::plus`,
+/// `String::plus`), whose `invoke` is that body rather than a call of the member.
+pub fn is_builtin_member_reference(function: &FunctionSymbol<'_>) -> bool {
+    is_primitive_member_reference(function) || is_string_plus_reference(function)
 }
 
 /// Whether an unbound reference to the property is a class of its own: a read-only member property of
@@ -1047,7 +1107,8 @@ fn reference_value_of<'a>(
     // A top-level function of the module is called as a static method of its facade, and so is a
     // function of a library: its class's `invoke` is the lambda's call.
     let library = is_library_reference(function) && bound.is_none() && !constructor;
-    let body_lambda = if library {
+    let primitive_member = is_builtin_member_reference(function) && bound.is_none() && !constructor;
+    let body_lambda = if library || primitive_member {
         Some(crate::library::reference_lambda(
             function, false, None, ty, line,
         )?)
@@ -1631,10 +1692,11 @@ fn reference_class<'a>(
             .to_owned()
     };
 
+    // A primitive member's body is its intrinsic, so the class names the wrapper's `TYPE` as its owner too.
     let primitive_receiver = if !class.bound
         && !class.constructor
         && !class.is_static
-        && class.body.is_none()
+        && (class.body.is_none() || is_primitive_member_reference(function))
         && function.receiver.is_none()
     {
         primitive_owner(class.owner)

@@ -3705,7 +3705,20 @@ impl<'s, 'a> Checker<'s, 'a> {
         expected: Option<&Type>,
         line: u32,
     ) -> Result<Expr<'a>, String> {
-        let expected_parts = expected.and_then(function_type_parts);
+        // A Java functional interface (`BiFunction<..>` of `Map.merge`) gives its method's function type, as a
+        // lambda's SAM does, so an overloaded member (`Int::plus`) is chosen by it. The reference is resolved
+        // against the argument's expected type (`preprocessCallableReference`). Derived from kotlinc output
+        // (`builtinref15s4i16g2`: `plus(I)I`, not the first overload `plus(B)I`).
+        // Kotlin: compiler/fir/resolve/src/org/jetbrains/kotlin/fir/resolve/calls/stages/ArgumentCheckingProcessor.kt:preprocessCallableReference
+        let expected_parts = match expected {
+            Some(ty) => match function_type_parts(ty) {
+                Some(parts) => Some(parts),
+                None => self
+                    .sam_function_type(ty)?
+                    .and_then(|t| function_type_parts(&t)),
+            },
+            None => None,
+        };
         let mut class_qualifier = None;
         // A class with written type arguments (`Pair<String, String>::first`) keeps them: its
         // members are read at those arguments, so the reference is a `KProperty1<Pair<String, String>,

@@ -946,9 +946,24 @@ fn push_inlined(
     nested: &[kt_asm::tree::InnerClassNode],
 ) -> Result<(), String> {
     loop {
+        let objects = shared.take_inlined_objects();
         let copies = shared.take_inlined();
-        if copies.is_empty() {
+        if objects.is_empty() && copies.is_empty() {
             return Ok(());
+        }
+        for mut class in objects {
+            referenced_nested(
+                &mut class,
+                nested,
+                &shared.synthetic_entries(),
+                shared,
+                Scan::All,
+            );
+            sort_inner_classes(&mut class, shared);
+            outputs.push(Output {
+                path: format!("{}.class", class.name),
+                bytes: class.to_bytes(),
+            });
         }
         for copy in &copies {
             let mut class = library::inlined_class(shared, copy)?;

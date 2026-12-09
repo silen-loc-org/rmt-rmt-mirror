@@ -1272,6 +1272,7 @@ pub(crate) fn reference_via_function<'a>(
             ..
         } if matches!(function.origin, Origin::Source { .. })
             || crate::reference::is_library_reference(function)
+            || crate::reference::is_builtin_member_reference(function)
     ) {
         return Err(format!(
             "a callable reference given to the Java interface method {} is a Java or library member, not lowered yet (row 15s4i16g2)",

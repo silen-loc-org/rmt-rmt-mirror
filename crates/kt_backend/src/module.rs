@@ -208,6 +208,9 @@ pub struct Module<'a> {
     libraries: RefCell<HashMap<(String, String, String), Rc<LibraryMethod>>>,
     /// The anonymous classes of library inline bodies that the module copies (`$inlined$`), in order.
     inlined: RefCell<Vec<crate::library::InlinedClass<'a>>>,
+    /// The copies of anonymous library objects that a reified inline body reads as `INSTANCE`, built
+    /// when the body is expanded, in order (`copy_singleton_objects`).
+    inlined_objects: RefCell<Vec<kt_asm::tree::ClassNode>>,
     /// How many copies each name of an inline function has been given, by the name without its number.
     inlined_names: RefCell<HashMap<String, u32>>,
     /// The internal names of the interfaces declared in the module.
@@ -700,6 +703,7 @@ impl<'a> Module<'a> {
             classpath,
             libraries: RefCell::new(HashMap::new()),
             inlined: RefCell::new(Vec::new()),
+            inlined_objects: RefCell::new(Vec::new()),
             inlined_names: RefCell::new(HashMap::new()),
             interfaces,
             inner_classes,
@@ -1838,6 +1842,16 @@ impl<'a> Module<'a> {
         let count = names.entry(base.clone()).or_insert(0);
         *count += 1;
         format!("{base}${count}")
+    }
+
+    /// Records a copy of an anonymous library object, built by `copy_singleton_objects`.
+    pub fn add_inlined_object(&self, class: kt_asm::tree::ClassNode) {
+        self.inlined_objects.borrow_mut().push(class);
+    }
+
+    /// The copies of anonymous library objects recorded so far, which are written after the facade.
+    pub fn take_inlined_objects(&self) -> Vec<kt_asm::tree::ClassNode> {
+        std::mem::take(&mut *self.inlined_objects.borrow_mut())
     }
 
     /// The copies of library anonymous classes recorded so far, which are written after the facade.

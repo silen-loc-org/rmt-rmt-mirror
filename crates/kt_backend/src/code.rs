@@ -17164,7 +17164,11 @@ fn branch<'a>(code: &mut Code<'a>, facades: &Module<'a>, expr: &Expr<'a>) -> Res
             code.boxed_branch = boxed;
             // The value of a branch that is a statement is discarded, as an inline call's value is (row 15r44c).
             code.call_discarded = true;
+            // A postfix increment that is the whole branch (`while (i < n) i++`) is a statement: its value is
+            // not loaded (as `statement` does for an increment statement).
+            code.statement_increment = matches!(other, Expr::IncDec { .. });
             let pushed = expression(code, facades, other);
+            code.statement_increment = false;
             code.call_discarded = false;
             code.statement_call = false;
             code.boxed_branch = false;
@@ -19103,6 +19107,11 @@ fn statement_after<'a>(
                     code.insn(Insn::Jump(op::GOTO, head));
                 }
             } else {
+                // A body that is one increment on its own line is a statement, marked with its line (`while (k > 0)`
+                // then `k--`, derived from kotlinc output: `down` in fixture `whileinc15u14a1` has `line 5: 6`).
+                if matches!(body, Expr::IncDec { .. }) {
+                    code.line(body.line());
+                }
                 branch(code, facades, body)?;
                 code.insn(Insn::Jump(op::GOTO, head));
             }

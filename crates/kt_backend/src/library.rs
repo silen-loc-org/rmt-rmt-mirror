@@ -2056,7 +2056,24 @@ pub(crate) fn reference_lambda<'a>(
             }
         })
         .collect::<Result<_, _>>()?;
-    let body = if constructor {
+    // `String::plus` is the concatenation of its receiver and its argument, as kotlinc's inline body is.
+    let body = if !constructor
+        && bound.is_none()
+        && crate::reference::is_string_plus_reference(function)
+    {
+        match (receiver, args.as_slice()) {
+            (Some(receiver), [Argument::Value(other)]) => Expr::Template {
+                parts: vec![receiver, other.clone()],
+                line,
+            },
+            _ => {
+                return Err(format!(
+                    "the reference to {} takes too few values",
+                    function.name
+                ));
+            }
+        }
+    } else if constructor {
         Expr::New {
             constructor: Rc::clone(function),
             type_args: Vec::new(),
@@ -2167,6 +2184,209 @@ pub(crate) fn property_lambda<'a>(
     })
 }
 
+/// Refuses a body of a reified inline function that builds or reads a lambda object of its own, other
+/// than the `INSTANCE` of an anonymous library class (`copy_singleton_objects` copies that one). Such a
+/// body keeps its marker in the lambda's class, which kotlinc inlines and rmt does not (row 15u24).
+fn refuse_lambda_objects(
+    facades: &Module<'_>,
+    function: &FunctionSymbol<'_>,
+    insns: &[Insn],
+) -> Result<(), String> {
+    let reified = function
+        .type_params
+        .iter()
+        .any(|id| facades.is_reified(*id));
+    if reified
+        && insns.iter().any(|insn| match insn {
+            Insn::Field(op::GETSTATIC, owner, field, _) => {
+                owner.contains('$') && !(field == "INSTANCE" && is_anonymous(owner))
+            }
+            Insn::Type(op::NEW, owner) => owner.contains('$'),
+            _ => false,
+        })
+    {
+        return Err(format!(
+            "{}: a reified inline function with a lambda object is not lowered yet (row 15u24)",
+            function.name
+        ));
+    }
+    Ok(())
+}
+
+/// The copies of the anonymous library objects that a reified inline body reads as their `INSTANCE`
+/// (`Sequence.filterIsInstance`'s `filter { it is R }`, the class `$filterIsInstance$1`). Each read is
+/// redirected to a copy named `Owner$method$$inlined$callee$N`, whose class is `singleton_copy`.
+/// Derived from kotlinc output (`s15u24c`: the copy is the library class with its marker inlined).
+pub(crate) fn copy_singleton_objects(
+    facades: &Module<'_>,
+    function: &FunctionSymbol<'_>,
+    owner: &str,
+    method: &str,
+    descriptor: &str,
+    insns: &[Insn],
+    type_args: &[Type],
+) -> Result<Vec<Insn>, String> {
+    let mut out = insns.to_vec();
+    if !function
+        .type_params
+        .iter()
+        .any(|id| facades.is_reified(*id))
+    {
+        return Ok(out);
+    }
+    for insn in &mut out {
+        let Insn::Field(op::GETSTATIC, library, field, read) = insn else {
+            continue;
+        };
+        if field != "INSTANCE" || !is_anonymous(library) || *read != format!("L{library};") {
+            continue;
+        }
+        let name = facades.inlined_name(owner, method, &function.name);
+        let class = singleton_copy(
+            facades,
+            function,
+            library,
+            &name,
+            (owner, method, descriptor),
+            type_args,
+        )?;
+        facades.add_inlined_object(class);
+        *read = format!("L{name};");
+        *library = name;
+    }
+    Ok(out)
+}
+
+/// The class of a copy of an anonymous library object (`library`, named `name`): the library class with
+/// its own name replaced, its reified markers replaced by the call's type arguments, and its enclosing
+/// method the caller's. Its source map and metadata are the library's (kotlinc's copy of
+/// `SequencesKt___SequencesKt$filterIsInstance$1` is that class in the caller). Derived from kotlinc output.
+// Kotlin: compiler/backend/src/org/jetbrains/kotlin/codegen/inline/ReifiedTypeInliner.kt:processReifyMarker
+fn singleton_copy(
+    facades: &Module<'_>,
+    function: &FunctionSymbol<'_>,
+    library: &str,
+    name: &str,
+    (owner, method, descriptor): (&str, &str, &str),
+    type_args: &[Type],
+) -> Result<kt_asm::tree::ClassNode, String> {
+    let library_class = facades.library_class(library)?;
+    let rename_owner = |text: &str| {
+        if text == library {
+            name.to_owned()
+        } else {
+            text.to_owned()
+        }
+    };
+    let rename_descriptor =
+        |text: &str| text.replace(&format!("L{library};"), &format!("L{name};"));
+    let renamed = |insn: &Insn| match insn {
+        Insn::Type(opcode, class) => Insn::Type(*opcode, rename_owner(class)),
+        Insn::Field(opcode, class, field, descriptor) => Insn::Field(
+            *opcode,
+            rename_owner(class),
+            field.clone(),
+            rename_descriptor(descriptor),
+        ),
+        Insn::Method(opcode, class, method, descriptor, interface) => Insn::Method(
+            *opcode,
+            rename_owner(class),
+            method.clone(),
+            rename_descriptor(descriptor),
+            *interface,
+        ),
+        Insn::Ldc(Constant::Class(class)) => Insn::Ldc(Constant::Class(rename_owner(class))),
+        other => other.clone(),
+    };
+    let arguments: Vec<(String, Type)> = function
+        .type_params
+        .iter()
+        .enumerate()
+        .filter_map(|(position, id)| {
+            Some((
+                facades.type_param_name(*id)?,
+                type_args.get(position)?.clone(),
+            ))
+        })
+        .collect();
+    let class_declared = declared_type_parameters(library_class.signature.as_deref());
+    let mut methods = Vec::with_capacity(library_class.methods.len());
+    for method_node in &library_class.methods {
+        let mut method_copy = method_node.clone();
+        if let Some(code) = &method_node.code {
+            let insns: Vec<Insn> = code.insns.iter().map(renamed).collect();
+            // The `<clinit>` only makes the object; the other methods have the markers of the body.
+            let insns = if method_node.name == "<clinit>" {
+                insns
+            } else {
+                reified_markers(facades, function, &insns, type_args)?
+            };
+            let locals = code
+                .locals
+                .iter()
+                .map(|local| LocalVariableNode {
+                    descriptor: rename_descriptor(&local.descriptor),
+                    ..local.clone()
+                })
+                .collect();
+            method_copy.code = Some(CodeNode {
+                insns,
+                locals,
+                ..code.clone()
+            });
+        }
+        let mut declared = class_declared.clone();
+        declared.extend(declared_type_parameters(method_node.signature.as_deref()));
+        method_copy.signature = method_node
+            .signature
+            .as_deref()
+            .map(|signature| {
+                substitute_signature(signature, &unbound_arguments(&arguments, &declared))
+            })
+            .transpose()?;
+        methods.push(method_copy);
+    }
+    Ok(kt_asm::tree::ClassNode {
+        version: library_class.version,
+        access: library_class.access,
+        name: name.to_owned(),
+        signature: library_class
+            .signature
+            .as_deref()
+            .map(|signature| {
+                substitute_signature(signature, &unbound_arguments(&arguments, &class_declared))
+            })
+            .transpose()?,
+        super_name: library_class.super_name.clone(),
+        interfaces: library_class.interfaces.clone(),
+        source_file: library_class.source_file.clone(),
+        source_debug: library_class.source_debug.clone(),
+        copy_order: true,
+        header_outer: library_class.outer.clone(),
+        outer: Some((
+            owner.to_owned(),
+            Some((method.to_owned(), descriptor.to_owned())),
+        )),
+        inner_classes: vec![kt_asm::tree::InnerClassNode {
+            name: name.to_owned(),
+            outer: None,
+            inner: None,
+            access: op::ACC_PUBLIC | op::ACC_STATIC | op::ACC_FINAL,
+        }],
+        visible_annotations: vec![crate::facade::synthetic_metadata_annotation()],
+        invisible_annotations: library_class.invisible_annotations.clone(),
+        fields: library_class
+            .fields
+            .iter()
+            .map(|field| kt_asm::tree::FieldNode {
+                descriptor: rename_descriptor(&field.descriptor),
+                ..field.clone()
+            })
+            .collect(),
+        methods,
+    })
+}
+
 /// The `reifiedOperationMarker` calls of a library body, each replaced by the call's type argument, as
 /// kotlinc's `ReifiedTypeInliner` does when it inlines the body. The marker's string names the reified
 /// parameter, which is `type_args` at its position in `function`. `arrayOfNulls<T>` and `Array<T>()`
@@ -2181,28 +2401,19 @@ fn reified_markers(
     insns: &[Insn],
     type_args: &[Type],
 ) -> Result<Vec<Insn>, String> {
-    // A body with a lambda object of its own (`Sequence.filterIsInstance`'s `filter { is R }`, the class
-    // `$filterIsInstance$1`) keeps its marker in that class, which kotlinc inlines and rmt does not.
-    let reified = function
-        .type_params
-        .iter()
-        .any(|id| facades.is_reified(*id));
-    if reified
-        && insns.iter().any(|insn| match insn {
-            Insn::Field(op::GETSTATIC, owner, _, _) | Insn::Type(op::NEW, owner) => {
-                owner.contains('$')
-            }
-            _ => false,
-        })
-    {
-        return Err(format!(
-            "{}: a reified inline function with a lambda object is not lowered yet (row 15u24)",
-            function.name
-        ));
-    }
     let mut out = Vec::with_capacity(insns.len());
     let mut index = 0;
     while index < insns.len() {
+        // The body's `needClassReification` check is for the body's own reified call; the inliner
+        // leaves it out, and the receiver it was after stays on the stack (`s15u24c`, derived from kotlinc output).
+        if let Insn::Method(op::INVOKESTATIC, owner, name, descriptor, _) = &insns[index]
+            && owner == INTRINSICS
+            && name == "needClassReification"
+            && descriptor == "()V"
+        {
+            index += 1;
+            continue;
+        }
         if let Insn::Op(opcode) = &insns[index]
             && (op::ICONST_0..=op::ICONST_5).contains(opcode)
             && let Some(Insn::Ldc(Constant::String(marker))) = insns.get(index + 1)
@@ -2218,15 +2429,22 @@ fn reified_markers(
                 )
             };
             let stripped = marker.strip_suffix('?').unwrap_or(marker);
-            let argument = function
+            let position = function
                 .type_params
                 .iter()
                 .position(|id| {
                     facades.is_reified(*id)
                         && facades.type_param_name(*id).as_deref() == Some(stripped)
                 })
-                .and_then(|position| type_args.get(position))
                 .ok_or_else(refused)?;
+            // A type argument that the call infers (`filterIsInstanceTo(d)`, `R` from `C`) is not in the
+            // call's type arguments yet (row 15u24c1).
+            let argument = type_args.get(position).ok_or_else(|| {
+                format!(
+                    "{}: the reified type argument {stripped} is inferred by the call, not lowered yet (row 15u24c1)",
+                    function.name
+                )
+            })?;
             // `JAVA_CLASS` (operation 4): the body's `Object` class constant, cast to `Class`, is the class.
             let class_constant = match (insns.get(index + 3), insns.get(index + 4)) {
                 (
@@ -4210,6 +4428,24 @@ fn expand_call<'a>(
                     pushed
                 }
             };
+            // An `@InlineOnly` receiver that the body never reads (`String.Companion.format`, whose body is
+            // `java.lang.String.format(format, *args)`) is evaluated and dropped, not stored: kotlinc's
+            // inliner pops it (`getstatic StringCompanionObject.INSTANCE; pop`), and the slot it would take
+            // stays reserved for the body's locals. Derived from kotlinc output (fixture `unusedrecv15u14b`).
+            if index == 0
+                && receiver.is_some()
+                && library.inline_only
+                && !in_place
+                && !stored.contains(&slot_of[0])
+                && !loads.contains_key(&slot_of[0])
+            {
+                code.op(if Kind::width(&descriptors[0]) == 2 {
+                    op::POP2
+                } else {
+                    op::POP
+                });
+                continue;
+            }
             let erasure = &descriptors[index];
             let stored = if matches!(types[index], Type::Param { .. })
                 && pushed.starts_with('L')
@@ -4882,11 +5118,21 @@ fn expand_call<'a>(
         })
         .collect();
     let mut body_closed: Vec<LocalVariableNode> = Vec::new();
+    refuse_lambda_objects(facades, function, &library.code.insns)?;
+    let body = copy_singleton_objects(
+        facades,
+        function,
+        &code.owner,
+        &code.function_name,
+        &code.function_descriptor,
+        &library.code.insns,
+        type_args,
+    )?;
     let rewritten = copy_captured_lambdas(
         code,
         facades,
         function,
-        reified_markers(facades, function, &library.code.insns, type_args)?,
+        reified_markers(facades, function, &body, type_args)?,
         &lambda_slots,
         type_args,
         &capture_aliases,
