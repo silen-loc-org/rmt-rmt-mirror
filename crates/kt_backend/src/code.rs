@@ -1107,6 +1107,12 @@ impl<'a> Code<'a> {
         self.insns.insert(at, insn);
     }
 
+    /// Drops every line entry of the method: an object's `<clinit>` that builds `$$delegatedProperties` has
+    /// none (derived from kotlinc output, fixture `delegprop15r44a1a5`).
+    pub fn drop_all_lines(&mut self) {
+        self.lines.clear();
+    }
+
     pub fn line_forced(&mut self, line: u32) {
         let label = self.here();
         self.lines.push((label, line));
@@ -6484,6 +6490,14 @@ fn expression_inner<'a>(
                 // `Int?` local, `aload_0; checkcast Long; longValue` for an `Int` read as `Long`, and for an
                 // `Any` parameter `aload_0; checkcast Integer; intValue`; a nullable operand (`Any?`, `Int?`
                 // parameter) has `ldc "null cannot be cast to non-null type kotlin.Int"; checkNotNull` first.
+                // A smart-cast local read as its primitive (`x` of an `Int?` local, `a` of an `Any` after `a as Int`)
+                // is cast as the boxed value it was read from, when the cast is to another primitive.
+                let mut pushed = pushed;
+                let mut operand_nullable = operand_nullable;
+                if let Some(boxed) = unboxed_local_rollback(code, &pushed, &wanted) {
+                    pushed = boxed;
+                    operand_nullable = false;
+                }
                 return primitive_cast(code, facades, operand, target, &wanted, &pushed, operand_nullable);
             }
             if !is_nullable(target) && operand_nullable {
@@ -8334,6 +8348,58 @@ fn value_class_element(ty: &Type) -> Option<String> {
 /// `x as Int` (or another primitive) on an operand whose value is its wrapper or an `Object`: the operand is
 /// checked for `null` when it is nullable, cast to the wrapper unless it is one already, then read with its
 /// `xValue()` (derived from kotlinc output, fixture primcast15u12f).
+/// The boxed value that a smart-cast local was read from, when its read is the unboxing of it (`aload; intValue`,
+/// or `aload; checkcast Integer; intValue`), and the cast is to another primitive: the unboxing is taken back, so the
+/// cast casts the boxed value (`aload_0; checkcast Long; longValue` for an `Int?` local smart cast to `Int`).
+/// Derived from kotlinc output (probes u12f1 and u12f2b, which kotlinc runs to a `ClassCastException`).
+fn unboxed_local_rollback(code: &mut Code<'_>, pushed: &str, wanted: &str) -> Option<String> {
+    if pushed == wanted
+        || pushed.len() != 1
+        || !matches!(wanted, "I" | "J" | "D" | "F" | "S" | "B" | "C" | "Z")
+    {
+        return None;
+    }
+    let wrapper = crate::lambda::boxed(pushed);
+    let wrapper = wrapper
+        .trim_start_matches('L')
+        .trim_end_matches(';')
+        .to_owned();
+    let method = match pushed {
+        "I" => "intValue",
+        "J" => "longValue",
+        "D" => "doubleValue",
+        "F" => "floatValue",
+        "S" => "shortValue",
+        "B" => "byteValue",
+        "C" => "charValue",
+        "Z" => "booleanValue",
+        _ => return None,
+    };
+    let length = code.insns.len();
+    if length < 2 {
+        return None;
+    }
+    let unbox = matches!(&code.insns[length - 1], Insn::Method(op::INVOKEVIRTUAL, owner, name, _, _)
+        if (*owner == wrapper || owner == "java/lang/Number") && name == method);
+    if !unbox {
+        return None;
+    }
+    // `aload; intValue` (the local is `Object`-typed or the wrapper) or `aload; checkcast wrapper; intValue`.
+    if matches!(&code.insns[length - 2], Insn::Var(op::ALOAD, _)) {
+        code.insns.pop();
+        return Some(OBJECT_DESCRIPTOR.to_owned());
+    }
+    if length >= 3
+        && matches!(&code.insns[length - 2], Insn::Type(op::CHECKCAST, class) if *class == wrapper || class == "java/lang/Number")
+        && matches!(&code.insns[length - 3], Insn::Var(op::ALOAD, _))
+    {
+        code.insns.pop();
+        code.insns.pop();
+        return Some(OBJECT_DESCRIPTOR.to_owned());
+    }
+    None
+}
+
 fn primitive_cast<'a>(
     code: &mut Code<'a>,
     facades: &Module<'a>,
@@ -9338,6 +9404,12 @@ fn folded_number(expr: &Expr<'_>, lookup: ConstLookup<'_>) -> Option<Constant> {
             ..
         } => primitive_companion_constant(symbol)
             .or_else(|| is_const_property(symbol).then(|| lookup(symbol)).flatten())
+            // A library's top-level `const val` (`kotlin.math.PI * 2`) folds as kotlinc's does.
+            .or_else(|| {
+                (symbol.is_const && symbol.origin == Origin::Kotlin && dispatch.is_none())
+                    .then(|| lookup(symbol))
+                    .flatten()
+            })
             .or_else(|| {
                 // A Java `static final` primitive with a `ConstantValue` is a constant too
                 // (`java.lang.Long.MAX_VALUE / 2` is folded, `sweep y24`).
@@ -9571,6 +9643,16 @@ fn folded_call(expr: &Expr<'_>, facades: &Module<'_>) -> Option<Constant> {
                 return None;
             };
             return facades.java_const_value(&class.internal_name(), &symbol.name);
+        }
+        // A library's top-level `const val` (`kotlin.math.PI`) is its field's `ConstantValue` in the facade class.
+        if symbol.is_const
+            && symbol.origin == Origin::Kotlin
+            && let Owner::Package {
+                facade: Some(facade),
+                ..
+            } = &symbol.owner
+        {
+            return facades.java_const_value(facade, &symbol.name);
         }
         let (owner, name) = const_key(symbol, &|file| facades[file].clone())?;
         facades.const_value(&owner, &name)
@@ -14643,7 +14725,7 @@ pub fn checkcast_parameter<'a>(
         .strip_prefix('L')
         .and_then(|rest| rest.strip_suffix(';'))
     else {
-        return Ok(());
+        return checkcast_array_parameter(code, value, pushed, &target);
     };
     // The cast of an inline expansion's erased value, which is the last instruction.
     let erased_cast = code.erased_value_cast.take().is_some_and(|at| {
@@ -14669,6 +14751,37 @@ pub fn checkcast_parameter<'a>(
         code.drop_checkcast();
     }
     code.insn(Insn::Type(op::CHECKCAST, internal.to_owned()));
+    Ok(())
+}
+
+/// An array argument of another array class is cast to the parameter's array class, as a subclass value is:
+/// `arrayOf(3)` for `Array<out Number>` is `checkcast [Ljava/lang/Number;` before the call (derived from
+/// kotlinc output, probe `arrarg15u35m2e`; a `checkcast` in a constructor and a local too, probe `cast`).
+/// An `Object[]` parameter (`Array<Any>`, an erased `Array<T>`) takes no cast, as `Object` takes none, and
+/// a primitive array (`IntArray`) or an equal class takes none.
+fn checkcast_array_parameter<'a>(
+    code: &mut Code<'a>,
+    value: &Expr<'a>,
+    pushed: &str,
+    target: &str,
+) -> Result<(), String> {
+    if !target.starts_with("[L")
+        || !pushed.starts_with("[L")
+        || target == pushed
+        || target == "[Ljava/lang/Object;"
+    {
+        return Ok(());
+    }
+    let erased_cast = code.erased_value_cast.take().is_some_and(|at| {
+        code.insns
+            .iter()
+            .rposition(|insn| !matches!(insn, Insn::Label(_)))
+            == Some(at)
+    });
+    if is_function_invoke(value) || erased_cast {
+        code.drop_checkcast();
+    }
+    code.insn(Insn::Type(op::CHECKCAST, target.to_owned()));
     Ok(())
 }
 
@@ -16112,7 +16225,22 @@ fn new_instance<'a>(
             ));
         }
         let target = format!("{parameters}V");
+        // Kotlin: derived from kotlinc output (`y05`, `Account$Companion.open`: `line 30: 18`, then `line 30: 31` at
+        // the `invokespecial` after `aconst_null`, where the constructor is the synthetic one with the marker). After
+        // an inline last argument, its expansion's end entry is not written there, and the call's line is written
+        // after the `null` marker instead (row 15r44a5j). Without one, the call's line is not written again.
+        let last_inline = matches!(
+            args.last(),
+            Some(Argument::Value(Expr::Call { function, .. })) if function.flags.inline
+        );
+        let after_inline = call_line != 0 && last_inline;
+        if after_inline && code.line_is_at_end() {
+            code.lines.pop();
+        }
         code.op(op::ACONST_NULL);
+        if after_inline {
+            code.line_again(call_line);
+        }
         code.insn(Insn::Method(
             op::INVOKESPECIAL,
             owner,
@@ -17367,6 +17495,21 @@ fn println<'a>(
     } else {
         pushed
     };
+    // A generic member's erased `Object` of a primitive type (`println(p.first)` of a `Pair<Int, Int>`) is unboxed
+    // before the call, as kotlinc does: `getFirst; checkcast Number; intValue`, then a temporary and `println(I)`.
+    // The same unbox as a local stored from a generic member (`unbox_erased_part`). Derived from kotlinc output, probe
+    // `g1` (row 15u11e1).
+    // Kotlin: compiler/ir/backend.jvm/codegen/src/org/jetbrains/kotlin/backend/jvm/codegen/ExpressionCodegen.kt:visitVariable
+    // A value class (`UInt` of `listOf(4u).first()`) is boxed by its own `box-impl`, not a `Number`, so it is not
+    // unboxed here (sweep `s15u13f1a`, `s15u13f3`: `checkcast Number` of a `kotlin.UInt` fails).
+    let pushed = match descriptor(&value.ty()) {
+        Ok(wanted)
+            if !is_primitive_value_class(&value.ty()) && !is_module_value_class(&value.ty()) =>
+        {
+            unbox_erased_part(code, value, pushed, &wanted)?
+        }
+        _ => pushed,
+    };
     // A call of a platform type of a primitive (`a()` of `Int!`, its declared result the wrapper) is read as
     // the primitive for `println(Int)`, which kotlinc picks: `dup; checkNotNullExpressionValue("a(...)")`,
     // `checkcast Number; intValue`.
@@ -17445,12 +17588,24 @@ fn println<'a>(
     // A folded unsigned conversion (`(-1).toUInt()`) is a constant, not an inline expansion.
     // An inline call with no lambda (`s?.uppercase()`) expands without a marker, so it has no `nop` and is
     // a computed value on the stack (`getstatic; swap`), as kotlinc writes it (derived from kotlinc output, `sweep y12`).
-    let inlined_value = matches!(
+    // An `@InlineOnly` getter read (`x.absoluteValue`) is an expansion too: kotlinc stores its value as an inline
+    // call's, and writes the line again after the store (derived from kotlinc output, probe u15b). A `Char`
+    // receiver (`Char.code`) keeps its own line rule above.
+    let inlined_getter = matches!(
         value,
-        Expr::Call { function, safe, args, .. }
-            if function.flags.inline
-                && !(*safe && !args.iter().any(|argument| matches!(argument, Argument::Value(Expr::Lambda { .. }))))
-    ) && folded_unsigned_conversion(value, facades).is_none();
+        Expr::GetProperty { property: kt_front::fir::PropertyTarget::Property(symbol), extension: Some(receiver), .. }
+            if !is_constant_char_expr(receiver)
+                && !symbol.receiver.as_ref().is_some_and(|ty| descriptor(ty).is_ok_and(|d| d == "C"))
+                && crate::library::is_inline_only_getter(facades, symbol)
+    );
+    let inlined_value = (inlined_getter
+        || matches!(
+            value,
+            Expr::Call { function, safe, args, .. }
+                if function.flags.inline
+                    && !(*safe && !args.iter().any(|argument| matches!(argument, Argument::Value(Expr::Lambda { .. }))))
+        ))
+        && folded_unsigned_conversion(value, facades).is_none();
     // A value class local boxed for the call: kotlinc writes the line of the call where the inline body
     // starts (at `getstatic`), not at the statement's start, since the box writes no line of its own. The
     // statement's entry, written before the argument, is replaced (derived from kotlinc output, fixture uprint15u13f1).
@@ -26293,7 +26448,30 @@ fn element_loop<'a>(
         code.insn(Insn::Jump(op::IF_ICMPGE, finish));
         code.load(&array_descriptor, array);
         code.load("I", index);
-        code.op(array_load_opcode(&element_descriptor));
+        // An `Array<Int>` is an `Integer[]`: its element is read with `aaload` and unboxed with the wrapper's
+        // accessor, never with the primitive `iaload` (derived from kotlinc output, row 15u11b1:
+        // `aaload; invokevirtual Integer.intValue`). Another reference array of a primitive element is refused.
+        let array_element = &array_descriptor[1..];
+        if !array_element.starts_with(['L', '[']) || unboxing_method(&element_descriptor).is_none()
+        {
+            code.op(array_load_opcode(&element_descriptor));
+        } else if let (Some((method, _)), true) = (
+            unboxing_method(&element_descriptor),
+            array_element == crate::lambda::boxed(&element_descriptor),
+        ) {
+            code.op(op::AALOAD);
+            code.insn(Insn::Method(
+                op::INVOKEVIRTUAL,
+                array_element[1..array_element.len() - 1].to_owned(),
+                method.to_owned(),
+                format!("(){element_descriptor}"),
+                false,
+            ));
+        } else {
+            return Err(format!(
+                "a for loop over a {array_descriptor} array of {element_descriptor} elements is not lowered yet (row 15u11b1)"
+            ));
+        }
         let inner = code.open_scope();
         if discard {
             // `for ((_, _) in array)`: the element is popped, no component is read (derived from kotlinc

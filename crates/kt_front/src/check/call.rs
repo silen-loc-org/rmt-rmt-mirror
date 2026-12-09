@@ -144,6 +144,14 @@ impl<'s, 'a> Checker<'s, 'a> {
             ast::Expr::Integer { text, .. } if !text.ends_with(['L', 'u', 'U']) => {
                 PreValue::Integer(value)
             }
+            // An unsigned literal without `L` (`5u`) takes the unsigned type of the parameter it is passed for:
+            // a `ULong`, `UByte` or `UShort` parameter (see `unsigned_literal_fits`). It is checked as a value
+            // first, as `UInt`, and checked again against the parameter.
+            // Derived from kotlinc output, probe u13f1e: `show2(5u)` for `fun show2(v: ULong)` is `ldc2_w 5L`.
+            ast::Expr::Integer { text, .. } if text.ends_with(['u', 'U']) => {
+                let checked = self.expr(value, None)?;
+                PreValue::Generic(value, checked)
+            }
             ast::Expr::Prefix {
                 operator, operand, ..
             } if operator == "-"
@@ -1555,6 +1563,11 @@ impl<'s, 'a> Checker<'s, 'a> {
                     _ => param.ty.clone(),
                 };
                 let ok = match &arg.value {
+                    PreValue::Generic(value, _)
+                        if unsigned_literal_fits(value, &inference.apply(&target)) =>
+                    {
+                        true
+                    }
                     PreValue::Checked(value) => {
                         let ty = value.ty();
                         if inference.add_subtype(&ty, &target)? {
@@ -2873,6 +2886,14 @@ fn integer_rank(ty: &Type) -> Option<u8> {
 }
 
 /// Whether an integer literal can be passed for this type.
+/// Whether an unsigned literal (`5u`, given as `value`) fits the parameter type `target`: its unsigned type is
+/// `ULong`, `UByte` or `UShort` (`UInt` is its type as a value, which `fits` checks by class).
+fn unsigned_literal_fits(value: &ast::Expr, target: &Type) -> bool {
+    matches!(value, ast::Expr::Integer { text, .. } if text.ends_with(['u', 'U']))
+        && matches!(target, Type::Class { id, .. }
+            if id.package == "kotlin" && matches!(id.relative.as_str(), "ULong" | "UByte" | "UShort"))
+}
+
 fn integer_fits(target: &Type) -> bool {
     let target = match target {
         Type::Flexible(lower, _) => lower.as_ref().clone(),

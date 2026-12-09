@@ -628,6 +628,8 @@ pub fn value_class<'a>(
         getter_descriptor: format!("(){STRING}"),
         setter_name: String::new(),
         setter_descriptor: String::new(),
+        annotations: Vec::new(),
+        synthetic_method: None,
     };
     let functions = vec![
         mangled_function(

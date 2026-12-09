@@ -655,7 +655,8 @@ fn property_setter<'a>(
     code.mark(start);
     let slot = code.anonymous_parameter("<set-?>", descriptor, start);
     let nullability = nullability(&property.symbol.ty);
-    let checked = nullability == Some(NOT_NULL) && descriptor.starts_with('L');
+    let checked = nullability == Some(NOT_NULL)
+        && (descriptor.starts_with('L') || descriptor.starts_with('['));
     if checked {
         code.insn(Insn::Var(op::ALOAD, i32::from(slot)));
         code.insn(Insn::Ldc(Constant::String("<set-?>".to_owned())));
@@ -722,7 +723,8 @@ fn custom_property_setter<'a>(
         .cloned()
         .unwrap_or_else(|| "value".to_owned());
     let nullability = nullability(&property.symbol.ty);
-    if nullability == Some(NOT_NULL) && descriptor.starts_with('L') {
+    if nullability == Some(NOT_NULL) && (descriptor.starts_with('L') || descriptor.starts_with('['))
+    {
         code.insn(Insn::Var(op::ALOAD, i32::from(slot)));
         code.insn(Insn::Ldc(Constant::String(value_name)));
         code.insn(Insn::Method(

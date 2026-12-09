@@ -1621,6 +1621,36 @@ pub(crate) fn is_inline_only(facades: &Module<'_>, function: &FunctionSymbol<'_>
         .is_ok_and(|method| method.inline_only)
 }
 
+/// Whether a property read expands an `@InlineOnly` getter in place (`x.absoluteValue`): the getter's
+/// `getX$annotations(P)V` method is the one that is `@InlineOnly`, as in `Expr::GetProperty` lowering.
+// Kotlin: libraries/stdlib/jvm/src/kotlin/util/MathJVM.kt:absoluteValue
+pub(crate) fn is_inline_only_getter(
+    facades: &Module<'_>,
+    symbol: &kt_front::symbols::PropertySymbol<'_>,
+) -> bool {
+    let Some(part) = &symbol.part else {
+        return false;
+    };
+    let Some(receiver) = &symbol.receiver else {
+        return false;
+    };
+    let Ok(receiver_descriptor) = code::descriptor(receiver) else {
+        return false;
+    };
+    let getter = symbol
+        .getter_jvm
+        .as_ref()
+        .and_then(|(name, _)| name.clone())
+        .unwrap_or_else(|| code::getter_name(&symbol.name));
+    facades
+        .library_method(
+            part,
+            &format!("{getter}$annotations"),
+            &format!("({receiver_descriptor})V"),
+        )
+        .is_ok_and(|method| method.inline_only)
+}
+
 /// Whether an inline function's lambdas are inlined in place: a library body calls them
 /// (`Function.invoke`); one that only hands them to an object it makes (`sortedBy`'s
 /// `$$inlined$compareBy$1`) does not, and kotlinc keeps a `new` before such a call's value. A

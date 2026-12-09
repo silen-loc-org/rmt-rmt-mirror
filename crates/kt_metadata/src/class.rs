@@ -61,6 +61,8 @@ const FIELD_PROPERTY_SETTER_PARAMETER: u32 = 6;
 const FIELD_PROPERTY_SIGNATURE_FIELD: u32 = 1;
 const FIELD_PROPERTY_SIGNATURE_GETTER: u32 = 3;
 const FIELD_PROPERTY_SIGNATURE_SETTER: u32 = 4;
+const FIELD_PROPERTY_SIGNATURE_SYNTHETIC: u32 = 2;
+const FIELD_PROPERTY_ANNOTATION: u32 = 14;
 const FIELD_TYPE_CLASS_NAME: u32 = 6;
 const FIELD_TYPE_OUTER_TYPE: u32 = 10;
 const FIELD_TYPE_NULLABLE: u32 = 3;
@@ -169,6 +171,11 @@ pub struct PropertySignature {
     /// The setter of a `var` that has one (`setX`), and its descriptor; empty when there is none.
     pub setter_name: String,
     pub setter_descriptor: String,
+    /// The annotations on the property, such as `kotlin/jvm/JvmStatic` (`Property.annotation`, field 14).
+    pub annotations: Vec<MetaAnnotation>,
+    /// The synthetic `getX$annotations()V` method that holds the annotations, named by the getter's
+    /// name (`JvmPropertySignature.synthetic_method`, field 2); `None` when there is none.
+    pub synthetic_method: Option<String>,
 }
 
 /// Encodes the `Class` message of a class with the given superclass, which is `kotlin/Any` for a
@@ -264,11 +271,23 @@ fn property_message(strings: &mut StringTable, property: &PropertySignature) -> 
     }
     // The getter's names are numbered before the field's, as kotlinc numbers them.
     // A private property has no getter, which its metadata does not name.
+    // The synthetic method of the annotations is numbered before the getter, as kotlinc numbers it.
+    let synthetic = property
+        .synthetic_method
+        .as_ref()
+        .map(|name| method_signature(strings, name, "()V"));
     let getter = (!property.getter_name.is_empty())
         .then(|| method_signature(strings, &property.getter_name, &property.getter_descriptor));
     // The setter's names are numbered after the getter's, before the field's.
     let setter = (!property.setter_name.is_empty())
         .then(|| method_signature(strings, &property.setter_name, &property.setter_descriptor));
+    // The annotations are numbered after the setter, and written in field 14 (sorted by the field number).
+    for annotation in &property.annotations {
+        message.message(
+            FIELD_PROPERTY_ANNOTATION,
+            annotation_message(strings, annotation),
+        );
+    }
     // The field's name is the property's, which kotlinc leaves out.
     let field = match &property.field_descriptor {
         Some(descriptor) => {
@@ -293,6 +312,9 @@ fn property_message(strings: &mut StringTable, property: &PropertySignature) -> 
     }
     if let Some(setter) = setter {
         jvm.message(FIELD_PROPERTY_SIGNATURE_SETTER, setter);
+    }
+    if let Some(synthetic) = synthetic {
+        jvm.message(FIELD_PROPERTY_SIGNATURE_SYNTHETIC, synthetic);
     }
     message.message(FIELD_PROPERTY_SIGNATURE, jvm);
     if property.jvm_flags != 0 {

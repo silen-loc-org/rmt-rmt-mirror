@@ -451,11 +451,14 @@ pub struct AliasUse {
 }
 
 /// The member operators of a class-property delegate written as `by expr` for a user class: its
-/// `getValue`, the value type it returns, and its `setValue` for a `var`.
+/// `getValue`, the value type it returns, and its `setValue` for a `var`. A `Map` or `MutableMap`
+/// delegate (`map` set) has no member operators: its accessors are the `MapsKt` extensions, so `get`
+/// and `set` are `None` and `value` is the map's value type (row 15r44a1a3).
 pub struct DelegateAccessors<'a> {
-    pub get: Rc<FunctionSymbol<'a>>,
+    pub get: Option<Rc<FunctionSymbol<'a>>>,
     pub value: Type,
     pub set: Option<Rc<FunctionSymbol<'a>>>,
+    pub map: bool,
 }
 
 /// A top-level property after checking: its symbol, its line and its initializer, which the file
@@ -2640,13 +2643,42 @@ impl<'s, 'a> Checker<'s, 'a> {
         let Some(id) = delegate.class_id().cloned() else {
             self.error(
                 line,
-                "a property delegate other than `lazy` is not lowered yet (row 15r44a1a3)",
+                "a property delegate other than `lazy` is not lowered yet (row 15r44a1a3b)",
             );
             return Ok((Type::Error, None));
         };
+        // A `Map` delegate (`by map`, a `MutableMap` for a `var`): kotlinc calls the `MapsKt` extension
+        // `getOrImplicitDefaultNullable` for a read and `Map.put` for a write, with the property's name
+        // as the key (derived from kotlinc output, fixture `delegprop15r44a1a3`). A `var` needs a
+        // `MutableMap`, which kotlinc's `setValue` extension takes.
+        if id.package == "kotlin.collections"
+            && (id.relative == "Map" || id.relative == "MutableMap")
+        {
+            let value = match delegate.args().get(1) {
+                Some(TypeArg::Type(_, value)) if !is_var || id.relative == "MutableMap" => {
+                    value.clone()
+                }
+                _ => {
+                    self.error(
+                        line,
+                        "a property delegate other than `lazy` is not lowered yet (row 15r44a1a3b)",
+                    );
+                    return Ok((Type::Error, None));
+                }
+            };
+            return Ok((
+                value.clone(),
+                Some(DelegateAccessors {
+                    get: None,
+                    value,
+                    set: None,
+                    map: true,
+                }),
+            ));
+        }
         // A `kotlin.properties` interface (`Delegates.observable`, a `ReadWriteProperty`) has an interface
         // `getValue`, which kotlinc calls through `invokeinterface` and which is not lowered (row 15r44a1a2).
-        // A delegate whose `getValue` is an extension (`by map`, a `Map`) is row 15r44a1a3.
+        // A delegate whose `getValue` is an extension of another type is row 15r44a1a3b (`by map` is 15r44a1a3).
         let is_class = matches!(
             self.session.class(&id)?,
             Some(class) if class.kind != ClassKind::Interface
@@ -2654,7 +2686,7 @@ impl<'s, 'a> Checker<'s, 'a> {
         let refuse = if !is_class && id.package == "kotlin.properties" {
             "a property delegate that is a `kotlin.properties` interface (`Delegates.observable`, `vetoable`) is not lowered yet (row 15r44a1a2)"
         } else {
-            "a property delegate other than `lazy` is not lowered yet (row 15r44a1a3)"
+            "a property delegate other than `lazy` is not lowered yet (row 15r44a1a3b)"
         };
         let operator =
             |name: &str, params: usize| -> Result<Option<Rc<FunctionSymbol<'a>>>, String> {
@@ -2685,7 +2717,15 @@ impl<'s, 'a> Checker<'s, 'a> {
                     self.error(line, refuse);
                     return Ok((Type::Error, None));
                 }
-                Ok((value.clone(), Some(DelegateAccessors { get, value, set })))
+                Ok((
+                    value.clone(),
+                    Some(DelegateAccessors {
+                        get: Some(get),
+                        value,
+                        set,
+                        map: false,
+                    }),
+                ))
             }
             _ => {
                 self.error(line, refuse);
