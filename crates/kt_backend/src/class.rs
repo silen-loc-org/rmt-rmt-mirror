@@ -1713,7 +1713,11 @@ fn initialize_block<'a>(
                 for statement in statements {
                     code::statement(code, facades, statement)?;
                 }
-                code.line_again(*end_line);
+                // The block's end is marked as kotlinc's `markLineNumber(startOffset = false)` does it: not
+                // when the line is the last one's (`v03`, `init { }` on the class line, derived from kotlinc output).
+                // Kotlin: compiler/ir/backend.jvm/codegen/src/org/jetbrains/kotlin/backend/jvm/codegen/ExpressionCodegen.kt:visitBlock
+                let mapped = code.map_line(*end_line);
+                code.line_mark(mapped);
                 // The end gets a `nop` only when the code after it is on another line (derived from
                 // kotlinc output: `OneLine`, `init { .. }` and `val b` both on line 7, has none;
                 // `InitOrder`, with `val b` on line 4, has one; `WithCompanion`, last, has none).

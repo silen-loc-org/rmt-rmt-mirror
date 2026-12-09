@@ -2558,6 +2558,44 @@ pub fn lower_function<'a>(
     let value_block = return_descriptor != "V"
         && matches!(&function.body.body, Some(Expr::Block { statements, .. })
             if matches!(statements.last(), Some(Statement::Expr(value)) if !code::is_nothing(&value.ty())));
+    // A `tailrec` function's body starts at a loop head, which its tail calls jump to after storing
+    // their arguments into the parameters (kotlinc's `TailrecLowering`; `tailrec.rs`).
+    if let Some(body) = function.body.body.as_ref().filter(|_| symbol.flags.tailrec) {
+        let calls = crate::tailrec::tail_calls(body, symbol, function.body.return_key)?;
+        if !calls.is_empty() {
+            if (instance.is_some() && !is_static)
+                || fields.local_name.is_some()
+                || symbol.flags.inline
+            {
+                return Err(
+                    "a `tailrec` member, local or inline function is not lowered yet (row 15u14b7)"
+                        .to_owned(),
+                );
+            }
+            if return_descriptor == "V" {
+                return Err(
+                    "a `tailrec` function that returns Unit is not lowered yet (row 15u14b7)"
+                        .to_owned(),
+                );
+            }
+            let head = code.new_label();
+            code.mark(head);
+            let mut slots = Vec::new();
+            if let (Some(receiver), Some(slot)) = (symbol.receiver.as_ref(), code.receiver) {
+                slots.push((slot, code::descriptor(receiver)?));
+            }
+            for id in &function.body.parameters {
+                slots.push(code.slot_of(*id));
+            }
+            code.tailrec = Some(crate::tailrec::TailRec {
+                head,
+                calls,
+                slots,
+                return_descriptor: return_descriptor.to_string(),
+                lowered: 0,
+            });
+        }
+    }
     match &function.body.body {
         Some(Expr::Block {
             statements,
@@ -2681,6 +2719,12 @@ pub fn lower_function<'a>(
                     code::closing_line_of(&mut code, expression);
                     code.op(op::RETURN);
                 } else {
+                    // An expression body that ends with an inline call (`= println(..)`) has kotlinc's last line
+                    // reset, so the implicit return writes the body's line again (`w14`, derived from kotlinc output).
+                    if code.line_reset_at == Some(code.line_count()) && expression.line() != 0 {
+                        let mapped = code.map_line(expression.line());
+                        code.line_mark(mapped);
+                    }
                     code::closing_line_of(&mut code, expression);
                     code.op(op::RETURN);
                 }
@@ -2754,6 +2798,11 @@ pub fn lower_function<'a>(
         }
         None if abstract_member => {}
         None => return Err(format!("{}: a body is required", symbol.name)),
+    }
+    if let Some(tail) = code.tailrec.as_ref()
+        && tail.lowered != tail.calls.len()
+    {
+        return Err("a tail call of a `tailrec` function is not lowered (row 15u14b7)".to_owned());
     }
     let end = code.new_label();
     code.mark(end);
@@ -3139,6 +3188,13 @@ pub fn lower_function<'a>(
             }
             | if symbol.flags.inline {
                 FUNCTION_FLAG_INLINE as i32
+            } else {
+                0
+            }
+            // `Flags.IS_TAILREC` (bit 11, after the inline bit; `kt_metadata` `function_flags::is_tailrec`), as
+            // kotlinc writes it for every `tailrec` function (derived from kotlinc output, fixture `tailrec15u14b7`).
+            | if symbol.flags.tailrec {
+                1 << 11
             } else {
                 0
             }

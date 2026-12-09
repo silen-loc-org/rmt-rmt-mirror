@@ -1778,7 +1778,14 @@ fn movable_argument(facades: &Module<'_>, expr: &Expr<'_>) -> Option<bool> {
             movable_argument(facades, operand)
         }
         Expr::Template { parts, .. } => all(facades, parts),
-        // Its jumps stay inside it, and it stores nothing.
+        // Its jumps stay inside it, and it stores nothing. Unless its left value is a call or another value that
+        // kotlinc keeps in a temporary (`tmp = left; if (tmp != null) tmp else right`): that store makes the call's
+        // arguments unsafe to move (`m["b"] = (m["a"] ?: 0)` stores its arguments, probes `e1`, `e3`).
+        Expr::Elvis { left, .. }
+            if !matches!(&**left, Expr::GetLocal { .. } | Expr::Const { .. }) =>
+        {
+            None
+        }
         Expr::Elvis { left, right, .. } => all(facades, [&**left, &**right]),
         _ => None,
     }
@@ -3564,11 +3571,14 @@ fn expand_call<'a>(
         .any(|parameter| matches!(parameter, Passed::Default(_)));
     // A local receiver is copied, not aliased, when a later argument is an expression that is not a local or a
     // constant (`e.lowercase(ROOT)`: kotlinc stores `e` into the expansion's `$this` temp first).
+    // In a method whose in-place pass is rejected (`code::inplace_blocked`), kotlinc stores every argument of an
+    // `@InlineOnly` call, the receiver too (`m["b"] = 2` is `aload_0; astore_1; ldc "b"; astore_2; ..`).
     let copied_receiver = passed.len() > 1
-        && passed.iter().skip(1).any(|parameter| {
-            matches!(parameter, Passed::Value(value)
-                if !matches!(value, Expr::GetLocal { .. } | Expr::Const { .. }))
-        });
+        && (library.inline_only && code::inplace_blocked(code)
+            || passed.iter().skip(1).any(|parameter| {
+                matches!(parameter, Passed::Value(value)
+                    if !matches!(value, Expr::GetLocal { .. } | Expr::Const { .. }))
+            }));
     for (index, parameter) in passed.iter().enumerate() {
         if let Passed::Value(Expr::GetLocal { id, .. }) = parameter
             && !has_defaults
@@ -3788,7 +3798,12 @@ fn expand_call<'a>(
         && can_inline_arguments_in_place(&library.code, &descriptors)
         // A single argument is an alias or a constant receiver (`pattern.toRegex()`), not moved here.
         && starts_with_argument_loads(&library.code, &slot_of, passed.len() > 1)
-        && !requires_empty_stack(&library.code);
+        && !requires_empty_stack(&library.code)
+        // A method with a `print` of a local keeps none of its inline calls in place (`note_orphan_print`).
+        && !code::inplace_blocked(code);
+    if in_place {
+        code::note_inplace_used(code);
+    }
     let mut pushed_receiver: Option<String> = None;
     let mut deferred_call_line = false;
     let mut inline_only_receiver = false;
@@ -6568,10 +6583,15 @@ fn expand_call<'a>(
         // A body with lines of its own that is not `@InlineOnly` writes no line before its primitive
         // value is unboxed: only after it (`unbox_line`). Derived from kotlinc output (`localrec15u31`,
         // `fun f(n) = if (..) .. else memo.getOrPut(n) { .. }`: `line 3` at the `lreturn` only).
-        if library.inline_only {
+        // A variable's initializer without a lambda (`val a = l.component1()`) has no line after its unboxing:
+        // its declaration's mark is the same line as the one before the cast, which kotlinc's `markLineNumber` skips.
+        // Kotlin: compiler/ir/backend.jvm/codegen/src/org/jetbrains/kotlin/backend/jvm/codegen/ExpressionCodegen.kt:visitVariable
+        let unboxed_initializer =
+            merged_primitive && initializer_expansion && lambda_invokes.is_empty();
+        if library.inline_only && !unboxed_initializer {
             code.line_again(call_line);
         }
-        if merged_primitive {
+        if merged_primitive && !unboxed_initializer {
             code.unbox_line = Some(call_line);
         }
     } else if (code.inside_condition

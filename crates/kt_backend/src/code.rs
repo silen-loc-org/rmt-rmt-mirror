@@ -263,6 +263,8 @@ pub(crate) struct BackingField {
 /// The instructions of a method under construction.
 #[derive(Default)]
 pub struct Code<'a> {
+    /// The state of a `tailrec` function's body: its loop head and tail calls (`tailrec.rs`).
+    pub(crate) tailrec: Option<crate::tailrec::TailRec>,
     /// The backing field of a custom setter: its block's `field` local is read and stored as the field,
     /// with no slot (row 15r19j).
     pub(crate) backing_field: Option<BackingField>,
@@ -807,6 +809,70 @@ thread_local! {
     /// Set while the access of a safe-call link whose receiver link reads a local (`header?.toLongOrNull()`
     /// in `header?.toLongOrNull()?.let { }`) is lowered; read by `expand_call` for the `let`'s frame.
     pub(crate) static STACKED_LOCAL_LINK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The methods (`method_key`) with a `print`/`println` of a local, which leaves an orphan in-place
+    /// end marker, and the methods with an inline call kept in place (`note_inplace_used`), of this pass.
+    static ORPHAN_PRINT_METHODS: RefCell<HashSet<String>> = RefCell::new(HashSet::new());
+    static INPLACE_METHODS: RefCell<HashSet<String>> = RefCell::new(HashSet::new());
+    /// The methods of the module whose inline calls are stored, kept from a pass that found them
+    /// (`block_inplace`); the module is lowered again with them.
+    static INPLACE_BLOCKED: RefCell<HashSet<String>> = RefCell::new(HashSet::new());
+}
+
+/// The identity of the method that a code is lowered into, for `note_orphan_print` and `inplace_blocked`.
+fn method_key(code: &Code<'_>) -> String {
+    format!(
+        "{}.{}{}",
+        code.owner, code.function_name, code.function_descriptor
+    )
+}
+
+/// Starts a module's passes without the in-place state of an earlier module.
+pub fn reset_inplace_state() {
+    ORPHAN_PRINT_METHODS.with(|set| set.borrow_mut().clear());
+    INPLACE_METHODS.with(|set| set.borrow_mut().clear());
+    INPLACE_BLOCKED.with(|set| set.borrow_mut().clear());
+}
+
+/// Records a `print`/`println` of a local (or a parameter) in the method. kotlinc's `print` is an inline
+/// function whose body starts with `getstatic System.out`, so its arguments are never kept in place, and
+/// a local argument is read from its slot with no code: the argument's end marker is still written, with
+/// no start marker before it. The in-place pass of kotlinc's `InplaceArgumentsMethodTransformer.parseMethodOrNull`
+/// rejects such a method, so none of its inline calls is kept in place.
+// Kotlin: compiler/ir/backend.jvm/codegen/src/org/jetbrains/kotlin/backend/jvm/codegen/IrInlineCodegen.kt:genValueAndPut
+// Kotlin: compiler/backend/src/org/jetbrains/kotlin/codegen/inline/InplaceArgumentsMethodTransformer.kt:parseMethodOrNull
+// Derived from kotlinc output: `m["b"] = 2` on a `MutableMap` is stored in temporaries in a method with
+// `println(m)` (sweep `s04`, probes `q1`, `r4`, `t3`, `t4`, `t5`), and in place in one without it (probes `q3`, `r2`,
+// `r5`); a `println` in a lambda or an inline lambda of the method does not count (probes `v1`, `v3`).
+pub(crate) fn note_orphan_print(code: &Code<'_>) {
+    let key = method_key(code);
+    ORPHAN_PRINT_METHODS.with(|set| set.borrow_mut().insert(key));
+}
+
+/// Records an inline call kept in place in the method (`library::expand_call`).
+pub(crate) fn note_inplace_used(code: &Code<'_>) {
+    let key = method_key(code);
+    INPLACE_METHODS.with(|set| set.borrow_mut().insert(key));
+}
+
+/// Whether the inline calls of the method are stored, not kept in place, because a `print` of a local was
+/// blocked in an earlier pass (`block_inplace`).
+pub(crate) fn inplace_blocked(code: &Code<'_>) -> bool {
+    let key = method_key(code);
+    INPLACE_BLOCKED.with(|set| set.borrow().contains(&key))
+}
+
+/// The methods that had both a `print` of a local and an inline call kept in place in the pass just run.
+pub fn inplace_conflicts() -> HashSet<String> {
+    let orphans = ORPHAN_PRINT_METHODS.with(|set| set.borrow().clone());
+    let inplace = INPLACE_METHODS.with(|set| set.borrow().clone());
+    orphans.intersection(&inplace).cloned().collect()
+}
+
+/// Makes the methods of `conflicts` store their inline calls' arguments, and clears the record of the pass.
+pub fn block_inplace(conflicts: HashSet<String>) {
+    INPLACE_BLOCKED.with(|set| set.borrow_mut().extend(conflicts));
+    ORPHAN_PRINT_METHODS.with(|set| set.borrow_mut().clear());
+    INPLACE_METHODS.with(|set| set.borrow_mut().clear());
 }
 
 impl<'a> Code<'a> {
@@ -988,6 +1054,17 @@ impl<'a> Code<'a> {
             self.lines.pop();
         }
         self.line_forced(line);
+    }
+
+    /// `line_mark_again`, for a reset that an entry dropped after it did not cancel: the reset is
+    /// still the last one when its position is at or after the entries (`finally_copy`, derived from
+    /// kotlinc output: `try { s.toInt() } finally { println(..) }` writes the copy's line again).
+    pub fn line_mark_reset_or_new(&mut self, line: u32) {
+        let mapped = self.map_line(line);
+        let reset = self.line_reset_at.is_some_and(|at| at >= self.lines.len());
+        if reset || self.lines.last().is_none_or(|&(_, last)| last != mapped) {
+            self.line_again(line);
+        }
     }
 
     /// A line entry as kotlinc's `markLineNumber` writes it: not when the line is the last one's,
@@ -3540,7 +3617,7 @@ pub fn load_opcode(descriptor: &str) -> i32 {
     }
 }
 
-fn store_opcode(descriptor: &str) -> i32 {
+pub(crate) fn store_opcode(descriptor: &str) -> i32 {
     match descriptor {
         "J" => op::LSTORE,
         "F" => op::FSTORE,
@@ -4577,6 +4654,10 @@ fn expression_inner<'a>(
     facades: &Module<'a>,
     expr: &Expr<'a>,
 ) -> Result<String, String> {
+    // A tail call of a `tailrec` function is a jump to the head (`tailrec.rs`).
+    if let Some(plan) = crate::tailrec::planned(code, expr) {
+        return crate::tailrec::tail_call(code, facades, expr, plan);
+    }
     // A constant numeric operation or conversion is one value: kotlinc folds `2.5 + 2` to `ldc2_w 4.5`,
     // `2.5f * 2` to `ldc 5.0f` and `2.5.toInt()` to `iconst_2` (`folded_number`).
     if let Expr::Call { .. } = expr
@@ -7491,6 +7572,10 @@ fn template<'a>(
         let descriptor = expression_keeping_wrapper(code, facades, single);
         code.template_part = 0;
         let descriptor = descriptor?;
+        let descriptor = match self::descriptor(&single.ty()) {
+            Ok(wanted) => unbox_erased_part(code, single, descriptor, &wanted)?,
+            Err(_) => descriptor,
+        };
         // A library value class (`UInt`, `ULong`) or a value class of the module alone is its `toString-impl`,
         // with no `valueOf`.
         if value_class_part_to_string(code, single, &descriptor) {
@@ -7610,6 +7695,10 @@ fn template<'a>(
                     code.insn(Insn::Type(op::CHECKCAST, "java/lang/String".to_owned()));
                     descriptor = "Ljava/lang/String;".to_owned();
                 }
+                // A generic member's erased `Object` of a primitive type (`pair.second` of a `Pair<String, Int>`) is
+                // unboxed and appended as that primitive (kotlinc: `checkcast Number; intValue; append(I)`).
+                let wanted = self::descriptor(&other.ty())?;
+                descriptor = unbox_erased_part(code, other, descriptor, &wanted)?;
                 // Kotlin: compiler/ir/backend.jvm/lower/src/org/jetbrains/kotlin/backend/jvm/lower/JvmStringConcatenationLowering.kt:normalizeArgument
                 // A Byte or Short is widened to Int and appended as `append(I)`.
                 match descriptor.as_str() {
@@ -14943,6 +15032,14 @@ fn println<'a>(
     line: u32,
     method: &str,
 ) -> Result<String, String> {
+    // A local or a parameter argument leaves an orphan in-place end marker (`note_orphan_print`). Not in an inline
+    // lambda's body: kotlinc lowers that body as its own method, which is inlined after its markers are stripped.
+    if let [Argument::Value(Expr::GetLocal { id, .. })] = args
+        && *id != STACKED
+        && code.library_depth == 0
+    {
+        note_orphan_print(code);
+    }
     // `println()` with no argument is `System.out.println()`, the `()V` overload (derived from kotlinc output:
     // `getstatic System.out; invokevirtual println:()V`, a statement with no value; fixture probe `pl`).
     if args.is_empty() && method == "println" {
@@ -15204,10 +15301,11 @@ pub fn closing_line_of<'a>(code: &mut Code<'a>, value: &Expr<'a>) {
         } => operand.as_ref(),
         other => other,
     };
-    if let Expr::When { end_line, .. }
-    | Expr::AnonymousObject { end_line, .. }
-    | Expr::Try { end_line, .. } = inner
-    {
+    if let Expr::Try { end_line, .. } = inner {
+        // A `try` whose `finally` copy ended with an inline call (`println`) has kotlinc's last line reset, so
+        // its return writes the closing line again (`w01`, `lines15u14b2`).
+        code.line_mark_reset_or_new(*end_line);
+    } else if let Expr::When { end_line, .. } | Expr::AnonymousObject { end_line, .. } = inner {
         code.line(*end_line);
     } else if let Expr::Comparison { left, right, .. } | Expr::Equality { left, right, .. } = inner
     {
@@ -15623,6 +15721,11 @@ fn finally_copy<'a>(
 ) -> Result<(), String> {
     match finally {
         Expr::Block { statements, .. } => {
+            // The copy's first statement is marked even when an expansion of the try's value reset
+            // kotlinc's last line (`visitTryWithInfo`, `genFinallyBlock` -> `onExit.accept`).
+            if let Some(Statement::Expr(first)) = statements.first() {
+                code.line_mark_reset_or_new(first.line());
+            }
             block_statements(code, facades, statements)?;
             Ok(())
         }
@@ -18684,6 +18787,24 @@ fn unbox_erased_operand<'a>(
     }
 }
 
+/// A generic member's erased value (`Object`, `p.second` of a `Pair<String, Int>`) that has the primitive
+/// type `wanted` is unboxed to it, as kotlinc materializes a call at its type. Other values are unchanged.
+fn unbox_erased_part<'a>(
+    code: &mut Code<'a>,
+    expr: &Expr<'a>,
+    pushed: String,
+    wanted: &str,
+) -> Result<String, String> {
+    if pushed != OBJECT_DESCRIPTOR
+        || !matches!(expr, Expr::Call { .. } | Expr::GetProperty { .. })
+        || !matches!(wanted, "I" | "Z" | "C" | "J" | "D" | "F")
+        || self::descriptor(&expr.ty()).as_deref() != Ok(wanted)
+    {
+        return Ok(pushed);
+    }
+    crate::lambda::unbox_result(code, wanted)
+}
+
 /// The compare instruction of two `long`, `float` or `double` operands, which leaves an `int` for
 /// the jump: `lcmp`, or `fcmpl`/`fcmpg` and `dcmpl`/`dcmpg`. kotlinc takes the `g` form for `<`,
 /// `<=`, `==` and `!=`, and the `l` form for `>` and `>=`, so that a NaN compares as false.
@@ -19100,6 +19221,15 @@ fn statement_after<'a>(
             {
                 pushed = unbox_platform_operand(code, pushed, value, &wanted, true)?;
             }
+            // A generic member's erased `Object` of a primitive type, stored in a local of that type
+            // (`val x = pair.second` of a `Pair<String, Int>`), is unboxed first: kotlinc reads it as
+            // `checkcast Number; intValue; istore`.
+            // Kotlin: compiler/ir/backend.jvm/codegen/src/org/jetbrains/kotlin/backend/jvm/codegen/ExpressionCodegen.kt:visitVariable
+            if let Some(declared) = code.types.get(id).cloned()
+                && let Ok(wanted) = descriptor(&declared)
+            {
+                pushed = unbox_erased_part(code, value, pushed, &wanted)?;
+            }
             // A local of a supertype of the value's class is checked to that type, and has it.
             let descriptor = match code.types.get(id).cloned() {
                 _ if reflect_value => pushed,
@@ -19198,18 +19328,36 @@ fn statement_after<'a>(
             body,
             line,
         } => {
+            let lines_before = code.line_count();
             let head = code.line(*line);
             let end = code.new_label();
             code.set_loop(*loop_key, head, end);
             // Kotlin: compiler/ir/backend.jvm/codegen/src/org/jetbrains/kotlin/backend/jvm/codegen/ExpressionCodegen.kt:visitWhileLoop
-            code.in_loop_condition = matches!(condition, Expr::Call { .. });
-            let jumped = jump(code, facades, condition, end, false);
-            code.in_loop_condition = false;
-            jumped?;
-            if let Some(tail) = tail_if(body) {
-                if loop_tail_if(code, facades, tail, head)? {
-                    code.insn(Insn::Jump(op::GOTO, head));
+            // A constant `true` condition has no test: kotlinc's `markLineNumber` leaves a `nop` at the
+            // head (the line entry), and the `iconst_1; ifeq` of the test is removed by its
+            // `ConstantConditionEliminationMethodTransformer` (derived from kotlinc output, fixture
+            // `whiletrue15u14b8`).
+            // Kotlin: compiler/backend/src/org/jetbrains/kotlin/codegen/optimization/ConstantConditionEliminationMethodTransformer.kt
+            if matches!(
+                condition,
+                Expr::Const {
+                    value: kt_front::fir::Constant::Boolean(true),
+                    ..
                 }
+            ) {
+                // The `nop` comes with the head's line entry: a loop on the line of the statement before
+                // it has none (sweep `w28`, all on line 1).
+                if code.line_count() != lines_before {
+                    code.insn(Insn::Op(op::NOP));
+                }
+            } else {
+                code.in_loop_condition = matches!(condition, Expr::Call { .. });
+                let jumped = jump(code, facades, condition, end, false);
+                code.in_loop_condition = false;
+                jumped?;
+            }
+            if let Some(tail) = tail_if(body) {
+                while_tail_if(code, facades, tail, head)?;
             } else {
                 // A body that is one increment on its own line is a statement, marked with its line (`while (k > 0)`
                 // then `k--`, derived from kotlinc output: `down` in fixture `whileinc15u14a1` has `line 5: 6`).
@@ -19336,8 +19484,14 @@ fn statement_after<'a>(
             components,
         } => {
             // A destructured lambda parameter (line 0) has no line entry of its own.
+            // After an inline expansion reset kotlinc's last line, the value (a local read) marks its line again
+            // (`visitGetValue`), even when it repeats the last one (`val (a, b) = q` after `println`, `s05`).
             if value.line() != 0 {
-                code.line(value.line());
+                if code.line_reset_at == Some(code.line_count()) {
+                    code.line_again(value.line());
+                } else {
+                    code.line(value.line());
+                }
             }
             // A value that is a local is read in place; any other is stored in a temporary first.
             match value {
@@ -19393,7 +19547,13 @@ fn statement_after<'a>(
             for (id, call) in components {
                 // A component of a `Map.Entry` is inline (`map_entry_component`).
                 if !map_entry_component(code, entry.clone(), call)? {
-                    let pushed = expression(code, facades, call)?;
+                    // A component that is an inline call (`List.component1()`) is a variable's initializer for kotlinc's
+                    // line marks, as a local's is.
+                    code.initializer_expansion =
+                        matches!(call, Expr::Call { function, .. } if function.flags.inline);
+                    let pushed = expression(code, facades, call);
+                    code.initializer_expansion = false;
+                    let pushed = pushed?;
                     // A generic component (`K` of a `Map.Entry`) is cast to its type, as it is stored.
                     checkcast_parameter(code, call, &pushed, &call.ty())?;
                 }
@@ -21626,7 +21786,14 @@ fn char_sequence_loop<'a>(
     code.mark(end);
     code.close_scope(inner, end);
     code.mark(increment);
-    code.line_at(increment, line);
+    // The increment marks its line again when the body ends with an inline call whose expansion reset the last
+    // line (`g[ch] = 1`, `print(c)`), as the range loop's increment does. A body that ends with another statement
+    // is marked by that statement's line first (`sb.append(c.uppercaseChar())`, fixture `forchars15u2`).
+    if ends_with_inline_call(body) {
+        code.line_mark_again(line);
+    } else {
+        code.line_at(increment, line);
+    }
     code.insn(Insn::Iinc(i32::from(index), 1));
     code.insn(Insn::Jump(op::GOTO, head));
     code.mark(finish);
@@ -21648,6 +21815,19 @@ fn name_inline_local(code: &mut Code<'_>, id: LocalId) {
 }
 
 /// The parts of a loop body that ends with an `if` without `else`: the statements before it, and the
+/// Whether a loop body ends with a call of an inline function, whose expansion resets the last line that
+/// kotlinc marks (`for (c in s) g[c] = 1`, an inline `set`; `for (c in s) print(c)`).
+fn ends_with_inline_call(body: &Expr<'_>) -> bool {
+    let last = match body {
+        Expr::Block { statements, .. } => match statements.last() {
+            Some(Statement::Expr(last)) => last,
+            _ => return false,
+        },
+        other => other,
+    };
+    matches!(last, Expr::Call { function, .. } if function.flags.inline)
+}
+
 /// `if`'s condition, its then-branch and its line.
 type TailIf<'r, 'a> = (&'r [Statement<'a>], &'r Expr<'a>, &'r Expr<'a>, u32);
 
@@ -21674,6 +21854,38 @@ fn tail_if<'r, 'a>(body: &'r Expr<'a>) -> Option<TailIf<'r, 'a>> {
 /// A loop body that ends with an `if` without `else`, as kotlinc lowers it: the `if`'s false branch jumps to
 /// the loop's `head` itself. Returns whether the then-branch falls through, so that the loop goes back to
 /// `head` after it (the caller writes that `goto`, after the loop's variables end).
+/// The `if` at the end of a `while` body. kotlinc's `if` jumps over its then-branch to a label that
+/// comes before the loop's back jump, so a then-branch that ends in `break` (a `goto` to the loop's
+/// end) is followed by that label and the back jump, and the `goto` stays (the redundant-goto pass
+/// only drops a `goto` to a label right after it). Derived from kotlinc output: fixture
+/// `whiletrue15u14b8`, `first`: `if_icmple 2; goto 14; 14: iload_1`.
+// Kotlin: compiler/backend/src/org/jetbrains/kotlin/codegen/optimization/RedundantGotoMethodTransformer.kt:transform
+fn while_tail_if<'a>(
+    code: &mut Code<'a>,
+    facades: &Module<'a>,
+    (rest, condition, then, line): TailIf<'_, 'a>,
+    head: usize,
+) -> Result<(), String> {
+    let scope = code.open_scope();
+    block_statements(code, facades, rest)?;
+    code.line(line);
+    if ends_with_return(then) {
+        jump(code, facades, condition, head, false)?;
+        branch(code, facades, then)?;
+        let end = code.here();
+        code.close_scope(scope, end);
+        return Ok(());
+    }
+    let back = code.new_label();
+    jump(code, facades, condition, back, false)?;
+    branch(code, facades, then)?;
+    code.mark(back);
+    let end = code.here();
+    code.close_scope(scope, end);
+    code.insn(Insn::Jump(op::GOTO, head));
+    Ok(())
+}
+
 fn loop_tail_if<'a>(
     code: &mut Code<'a>,
     facades: &Module<'a>,

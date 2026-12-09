@@ -548,7 +548,16 @@ pub(crate) fn lower_body<'a>(
             block_statements(code, facades, &rest[..parameters])?;
             let scope = (parameters > 0 && parameters < rest.len()).then(|| code.open_scope());
             block_statements(code, facades, &rest[parameters..])?;
-            code.line(value.line());
+            // A value after an inline call's expansion (which reset kotlinc's last line) marks its line again,
+            // even when it repeats the line (`lazy { println(..); "v" }`, `w13`, `s49`; derived from kotlinc output).
+            // Kotlin: compiler/ir/backend.jvm/codegen/src/org/jetbrains/kotlin/backend/jvm/codegen/ExpressionCodegen.kt:visitConst
+            let after_reset = code.line_reset_at.is_some_and(|at| at >= code.line_count())
+                && !matches!(value, Expr::Call { function, .. } if function.flags.inline);
+            if after_reset {
+                code.line_again(value.line());
+            } else {
+                code.line(value.line());
+            }
             let pushed =
                 crate::code::expression_returning(code, facades, value, return_descriptor)?;
             if let Some(scope) = scope {

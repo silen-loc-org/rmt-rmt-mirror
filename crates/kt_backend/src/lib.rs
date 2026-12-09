@@ -15,6 +15,7 @@ mod mangle;
 mod module;
 mod redundant_cast;
 mod reference;
+mod tailrec;
 mod value;
 
 use kt_front::check::ModuleCheck;
@@ -38,7 +39,15 @@ pub fn compile<'a>(
     // asked for such a class before its owner was lowered makes the module compile again, starting
     // with the classes the first pass recorded.
     // Kotlin: compiler/ir/backend.jvm/codegen/src/org/jetbrains/kotlin/backend/jvm/codegen/IrSourceCompilerForInline.kt:compileInlineFunction
-    let (outputs, rerun) = compile_pass(files, check, module, classpath, None)?;
+    code::reset_inplace_state();
+    let (mut outputs, mut rerun) = compile_pass(files, check, module, classpath, None)?;
+    // A method with a `print` of a local and an inline call kept in place stores that call's arguments: kotlinc's
+    // in-place pass rejects the whole method (`code::note_orphan_print`). The module is lowered again with those methods blocked.
+    let conflicts = code::inplace_conflicts();
+    if !conflicts.is_empty() {
+        code::block_inplace(conflicts);
+        (outputs, rerun) = compile_pass(files, check, module, classpath, rerun)?;
+    }
     match rerun {
         Some(records) => {
             compile_pass(files, check, module, classpath, Some(records)).map(|(outputs, _)| outputs)
