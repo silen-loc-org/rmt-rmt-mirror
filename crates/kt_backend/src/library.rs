@@ -2339,22 +2339,18 @@ fn expand_call<'a>(
                 }
                 Passed::Lambda(Rc::new(lambda))
             }
-            // A member bound to a field (`stored::set`, a property of `this`) is inlined the same way, its
-            // receiver spilled into a temporary when the lambda is inlined (`bound_receivers`).
+            // A member bound to any other receiver (`stored::set`, a property of `this`; `"x"::equals`, a
+            // constant) is inlined the same way, its receiver spilled into a temporary when the lambda is
+            // inlined (`bound_receivers`). Kotlin: compiler/ir/ir.inline/src/org/jetbrains/kotlin/ir/inline/FunctionInlining.kt:evaluateArguments
+            // (a bound value is a temporary unless it is an immutable `IrGetValue`, the local or `this` case above).
             Expr::CallableReference {
                 target: CallableTarget::Function(function),
                 bound: Some(receiver),
                 ty,
                 line,
                 ..
-            } if matches!(
-                receiver.as_ref(),
-                Expr::GetProperty {
-                    safe: false,
-                    extension: None,
-                    ..
-                }
-            ) && matches!(function.owner, Owner::Class(_))
+            } if !matches!(receiver.as_ref(), Expr::This { .. })
+                && matches!(function.owner, Owner::Class(_))
                 && function.receiver.is_none()
                 && !function.flags.is_static =>
             {
@@ -4715,10 +4711,27 @@ fn expand_call<'a>(
                                 if library.inline_only || last_virt.is_none() {
                                     raw_line(code, call_line);
                                 }
+                                // The value is cast after a branch that merged a `null` (an inline call with jumps
+                                // whose else path is `null`, as `pick` returns). Its return gets a second `nop` on the
+                                // call's line, with the lambda's scope ending after the first one (derived from kotlinc
+                                // output: `runinl15s1i`, `b` and `v3`).
+                                // Kotlin: compiler/backend/src/org/jetbrains/kotlin/codegen/inline/MethodInliner.kt:processReturns
+                                let cast_before = code.cast_of_null_merge();
                                 let nop_idx = code.insn_count();
                                 code.op(op::NOP);
                                 if library.inline_only {
                                     code.trailing_inline_only_nop = Some(nop_idx);
+                                    if cast_before {
+                                        // The lambda's scope ends after its `return` `nop` (its `$i$a$` entry
+                                        // covers it), so the labels that closed it move past it.
+                                        let after = code.here();
+                                        code.extend_scope_ends_to(nop_idx, after);
+                                        // The cast of the value has no line of its own (the line written before it is
+                                        // dropped), as kotlinc's `checkcast` of `run { p.pick(bindings) }` has none.
+                                        code.drop_lines_before_last_cast();
+                                        raw_line(code, call_line);
+                                        code.optional_nop();
+                                    }
                                 }
                             }
                             value_nop = true;

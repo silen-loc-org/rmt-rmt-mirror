@@ -1948,6 +1948,61 @@ impl<'a> Code<'a> {
         self.next_slot = scope.slot;
     }
 
+    /// Whether the last `checkcast` casts a value that a branch merged with a `null` (the `null` of an
+    /// inline call with jumps, as `pick` returns it): kotlinc writes no line before that cast.
+    pub fn cast_of_null_merge(&self) -> bool {
+        let Some(cast) = self
+            .insns
+            .iter()
+            .rposition(|insn| matches!(insn, Insn::Type(op::CHECKCAST, _)))
+        else {
+            return false;
+        };
+        self.insns[..cast]
+            .iter()
+            .rev()
+            .find(|insn| !matches!(insn, Insn::Label(_)))
+            .is_some_and(|insn| matches!(insn, Insn::Op(op::ACONST_NULL)))
+    }
+
+    /// Drops the lines written at the labels just before the last `checkcast`.
+    pub fn drop_lines_before_last_cast(&mut self) {
+        let Some(cast) = self
+            .insns
+            .iter()
+            .rposition(|insn| matches!(insn, Insn::Type(op::CHECKCAST, _)))
+        else {
+            return;
+        };
+        let labels: Vec<usize> = self.insns[..cast]
+            .iter()
+            .rev()
+            .map_while(|insn| match insn {
+                Insn::Label(label) => Some(*label),
+                _ => None,
+            })
+            .collect();
+        self.lines.retain(|(label, _)| !labels.contains(label));
+    }
+
+    /// Moves the end of the variables that end at the labels just before instruction `nop` to `label`.
+    pub fn extend_scope_ends_to(&mut self, nop: usize, label: usize) {
+        let mut ends = Vec::new();
+        let mut at = nop;
+        while at > 0 {
+            match self.insns[at - 1] {
+                Insn::Label(found) => ends.push(found),
+                _ => break,
+            }
+            at -= 1;
+        }
+        for node in self.closed.iter_mut() {
+            if ends.contains(&node.end) {
+                node.end = label;
+            }
+        }
+    }
+
     /// Sets the first free slot (an inlined lambda's frame that starts below the body's
     /// reserved locals).
     pub fn set_next_slot(&mut self, slot: u16) {
@@ -15762,6 +15817,18 @@ fn chain_link_lines(receiver: &Expr<'_>) -> Vec<u32> {
     lines
 }
 
+fn unwrap_smart_cast<'a, 'b>(mut expr: &'b Expr<'a>) -> &'b Expr<'a> {
+    while let Expr::TypeOp {
+        operator: kt_front::fir::TypeOperator::SmartCast,
+        operand,
+        ..
+    } = expr
+    {
+        expr = operand;
+    }
+    expr
+}
+
 /// Whether a safe-call chain starts with an inline call's value (`find { }?.second?.parseDate()`): its
 /// innermost link after the safe links is an inline call.
 fn chain_starts_inline(receiver: &Expr<'_>) -> bool {
@@ -16244,6 +16311,18 @@ fn safe_access_link<'a>(
         code.chain_from_inline = true;
     }
     if chained && !local_receiver && chain_starts_inline(receiver) {
+        code.chain_from_inline = true;
+    }
+    // An inline `let` link on a safe call of an argument-less inline call (`s?.trim()?.let { }`) takes
+    // its `it` one slot after the free one, as the chain starts with an inline value: kotlinc stores the
+    // receiver temporaries before the lambda's parameter and removes them without renumbering
+    // (derived from kotlinc `-Xno-optimize` output, `safelet15s4bs`).
+    // Kotlin: compiler/backend/src/org/jetbrains/kotlin/codegen/optimization/common/Util.kt:removeUnusedLocalVariables
+    if chained
+        && !local_receiver
+        && matches!(&plain, Expr::Call { function, .. } if function.flags.inline)
+        && matches!(unwrap_smart_cast(receiver), Expr::Call { safe: true, function, args, .. } if function.flags.inline && args.is_empty())
+    {
         code.chain_from_inline = true;
     }
     // The value of an elvis statement's left call is discarded (kotlinc pushes nothing for it).

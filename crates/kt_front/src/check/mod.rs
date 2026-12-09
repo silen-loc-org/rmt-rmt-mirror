@@ -2160,6 +2160,20 @@ impl<'s, 'a> Checker<'s, 'a> {
             .flatten()
         {
             if let Some(body) = &accessor.body {
+                // A custom setter body, and a getter with a block body, are not lowered yet: the back end
+                // would write the plain accessor for them, which is wrong bytes with no error (row 15r19j).
+                // Refuse them until the back end lowers them.
+                let is_getter = declaration
+                    .getter
+                    .as_ref()
+                    .is_some_and(|g| std::ptr::eq(g, accessor));
+                if !is_getter || matches!(body, FunctionBody::Block(_)) {
+                    return Err(format!(
+                        "{}: a custom {} body is not lowered yet (row 15r19j)",
+                        symbol.name,
+                        if is_getter { "getter" } else { "setter" }
+                    ));
+                }
                 // An accessor sees the property, not the constructor parameters around it.
                 let outer_scopes = std::mem::take(&mut self.scopes);
                 self.scopes.push(LocalScope::default());
