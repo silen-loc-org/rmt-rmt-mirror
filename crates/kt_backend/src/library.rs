@@ -5283,7 +5283,7 @@ fn expand_call<'a>(
             || own_receiver_return
             || code.inside_condition
         {
-            code.line_again(call_line);
+            code.line_again_after_nop(call_line);
         } else if merged_primitive {
             // Written before the value is unboxed (above), and again after it.
         } else {

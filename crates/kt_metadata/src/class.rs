@@ -56,6 +56,8 @@ const FIELD_PROPERTY_JVM_FLAGS: u32 = 101;
 const FIELD_PROPERTY_BACKING_FIELD_ANNOTATION: u32 = 34;
 const FIELD_PROPERTY_FLAGS: u32 = 11;
 const FIELD_PROPERTY_GETTER_FLAGS: u32 = 7;
+const FIELD_PROPERTY_SETTER_FLAGS: u32 = 8;
+const FIELD_PROPERTY_SETTER_PARAMETER: u32 = 6;
 const FIELD_PROPERTY_SIGNATURE_FIELD: u32 = 1;
 const FIELD_PROPERTY_SIGNATURE_GETTER: u32 = 3;
 const FIELD_PROPERTY_SIGNATURE_SETTER: u32 = 4;
@@ -127,6 +129,12 @@ pub struct PropertySignature {
     /// The getter's flags when the getter is written (not the default), such as `70` for a public
     /// getter that is not the default; 0 for the default getter.
     pub getter_flags: i32,
+    /// The setter's flags when the setter is not the default, such as `66` for a `private set` (the
+    /// notDefault bit and the setter's visibility); 0 for the default setter or no setter.
+    pub setter_flags: i32,
+    /// Whether the setter is not the default, so its `value` parameter (named `value`, with the
+    /// property's type) is written, as for a `private set`.
+    pub setter_parameter: bool,
     /// The type arguments of the property's type, such as `kotlin/String` in `List<String>`.
     pub arguments: Vec<TypeArgRef>,
     /// The name of the type parameter that the property's type is, when it is one.
@@ -164,10 +172,8 @@ pub struct PropertySignature {
 /// then the functions, then the companion object's name. The messages themselves are written in
 /// field-number order.
 /// The `Property` message of a property, numbering its strings.
-fn property_message(strings: &mut StringTable, property: &PropertySignature) -> Message {
-    let mut message = Message::new();
-    message.int32(FIELD_PROPERTY_NAME, strings.string_index(&property.name));
-    let return_type = match &property.type_parameter {
+fn property_type_message(strings: &mut StringTable, property: &PropertySignature) -> Message {
+    match &property.type_parameter {
         _ if property.flexible.is_some() => crate::package::argument_type_message(
             strings,
             property.flexible.as_ref().expect("checked"),
@@ -213,10 +219,33 @@ fn property_message(strings: &mut StringTable, property: &PropertySignature) -> 
             }
             ty
         }
-    };
-    message.message(FIELD_PROPERTY_RETURN_TYPE, return_type);
+    }
+}
+
+/// The `Property` message of a property, numbering its strings. A non-default setter's `value` parameter
+/// is numbered before the property's name (kotlinc's `propertyProto` serializes the setter first).
+/// Kotlin: compiler/serialization/src/org/jetbrains/kotlin/serialization/DescriptorSerializer.kt:propertyProto
+fn property_message(strings: &mut StringTable, property: &PropertySignature) -> Message {
+    let mut message = Message::new();
+    if property.setter_parameter {
+        let mut value = Message::new();
+        value.int32(FIELD_VALUE_PARAMETER_NAME, strings.string_index("value"));
+        value.message(
+            FIELD_VALUE_PARAMETER_TYPE,
+            property_type_message(strings, property),
+        );
+        message.message(FIELD_PROPERTY_SETTER_PARAMETER, value);
+    }
+    message.int32(FIELD_PROPERTY_NAME, strings.string_index(&property.name));
+    message.message(
+        FIELD_PROPERTY_RETURN_TYPE,
+        property_type_message(strings, property),
+    );
     if property.getter_flags != 0 {
         message.int32(FIELD_PROPERTY_GETTER_FLAGS, property.getter_flags);
+    }
+    if property.setter_flags != 0 {
+        message.int32(FIELD_PROPERTY_SETTER_FLAGS, property.setter_flags);
     }
     if property.flags != 0 {
         message.int32(FIELD_PROPERTY_FLAGS, property.flags);

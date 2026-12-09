@@ -607,6 +607,8 @@ pub fn value_class<'a>(
         declared: 0,
         has_field: true,
         field_name: None,
+        setter_flags: 0,
+        setter_parameter: false,
         getter_flags: 0,
         arguments: Vec::new(),
         type_parameter: None,

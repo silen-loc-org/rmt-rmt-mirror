@@ -172,7 +172,8 @@ pub fn is_member_property(property: &PropertySymbol<'_>) -> bool {
                 | kt_front::symbols::Origin::Kotlin
                 | kt_front::symbols::Origin::Builtin
         )
-        && (!property.is_var || is_settable(property))
+        // A `var` with a private setter is read-only here: kotlinc's class extends `PropertyReference1Impl`.
+        && (!property.is_var || is_settable(property) || code::private_setter(property))
         && !property.is_const
         && !property.is_static
         && !property.java_field
@@ -438,6 +439,9 @@ fn property_value<'a>(
     // A member is read with one parameter (its receiver) unless it is bound; a top-level property
     // without a receiver is read with none, and an extension takes its receiver as the parameter.
     let arity_one = bound.is_none() && (owner_id.is_some() || property.receiver.is_some());
+    // A `var` with a private setter has no `set`: its class is the read-only one.
+    // Kotlin: compiler/ir/backend.jvm/lower/src/org/jetbrains/kotlin/backend/jvm/lower/PropertyReferenceLowering.kt:propertyReferenceClassFor (`mutable = expression.setterFunction != null`)
+    let mutable = property.is_var && !code::private_setter(property);
     // A top-level `var` is written through its static setter; a bound or an extension `var` is not yet.
     if property.is_var
         && (bound.is_some()
@@ -509,7 +513,7 @@ fn property_value<'a>(
     // overrides `set`. Kotlin: compiler/ir/backend.jvm/lower/src/org/jetbrains/kotlin/backend/jvm/lower/PropertyReferenceLowering.kt:createKPropertySubclass
     // The superclass is chosen by the count of unbound receivers (`PropertyReference0Impl` when none).
     // Kotlin: compiler/ir/backend.jvm/lower/src/org/jetbrains/kotlin/backend/jvm/lower/PropertyReferenceLowering.kt:propertyReferenceClassFor
-    let super_name = match (arity_one, property.is_var) {
+    let super_name = match (arity_one, mutable) {
         (true, true) => MUTABLE_PROPERTY_SUPER,
         (true, false) => PROPERTY_SUPER,
         (false, true) => MUTABLE_PROPERTY0_SUPER,
@@ -719,7 +723,7 @@ fn property_value<'a>(
 
     // The `set` of a `var`: the receiver cast to its class, the value unboxed to the property's type,
     // and the setter called, at the reference's line.
-    let set_method = if property.is_var && owner_id.is_none() {
+    let set_method = if mutable && owner_id.is_none() {
         // A top-level `var`: the value is unboxed and passed to the facade's static setter.
         // Kotlin: compiler/ir/backend.jvm/lower/src/org/jetbrains/kotlin/backend/jvm/lower/PropertyReferenceLowering.kt:createKPropertySubclass
         let mut set = Code::default();
@@ -749,7 +753,7 @@ fn property_value<'a>(
             Vec::new(),
             Vec::new(),
         ))
-    } else if property.is_var {
+    } else if mutable {
         let mut set = Code::default();
         let start = set.new_label();
         set.mark(start);
@@ -905,7 +909,7 @@ fn property_value<'a>(
     // `KMutableProperty1`) there, and is cast to it. Derived from kotlinc output (fixture
     // `propref15r19c`: `val f = User::name` is `checkcast kotlin/reflect/KProperty1`).
     if reflect {
-        let interface = match (arity_one, property.is_var) {
+        let interface = match (arity_one, mutable) {
             (true, true) => "kotlin/reflect/KMutableProperty1",
             (true, false) => "kotlin/reflect/KProperty1",
             (false, true) => "kotlin/reflect/KMutableProperty0",

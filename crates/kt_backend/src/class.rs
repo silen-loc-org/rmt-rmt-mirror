@@ -347,6 +347,17 @@ pub fn class<'a>(
             field_name: delegate_field
                 .as_ref()
                 .map(|_| format!("{}$delegate", property.name)),
+            // A `private set` of a wider property is not the default setter: its flags are the not-default
+            // bit and the setter's visibility, and its `value` parameter is written (kotlinc
+            // `DescriptorSerializer.propertyProto`: `accessorFlags != defaultAccessorFlags`, `!setter.isDefault`).
+            setter_flags: match code::setter_visibility(property) {
+                Some(visibility) if visibility != property.visibility => {
+                    0x40 | (visibility_bits(visibility) << 1)
+                }
+                _ => 0,
+            },
+            setter_parameter: code::setter_visibility(property)
+                .is_some_and(|visibility| visibility != property.visibility),
             // A written getter is not the default: its flags are that and its visibility.
             getter_flags: if property.declaration.is_some_and(|d| d.getter.is_some())
                 || delegate.is_some()
@@ -434,12 +445,12 @@ pub fn class<'a>(
             },
             getter_descriptor: format!("(){descriptor}"),
             // A `var` has a setter, unless it is private (then its field is written directly).
-            setter_name: if property.is_var && !private {
+            setter_name: if property.is_var && !private && !code::private_setter(property) {
                 setter_mangled
             } else {
                 String::new()
             },
-            setter_descriptor: if property.is_var && !private {
+            setter_descriptor: if property.is_var && !private && !code::private_setter(property) {
                 format!("({descriptor})V")
             } else {
                 String::new()
@@ -674,7 +685,7 @@ pub fn class<'a>(
     for property in symbol
         .properties
         .iter()
-        .filter(|p| p.is_var && p.visibility != Visibility::Private)
+        .filter(|p| p.is_var && p.visibility != Visibility::Private && !code::private_setter(p))
     {
         let descriptor = code::descriptor(&property.ty)?;
         let line = property_line(property, checked);
@@ -1885,12 +1896,16 @@ fn setter_method(
     }
     MethodNode {
         // An `override` or `open` property's setter is not `final`, as its getter.
-        access: op::ACC_PUBLIC
-            | if overrides(property) || property.modality == Modality::Open {
-                0
-            } else {
-                op::ACC_FINAL
-            },
+        // A `protected set` is a protected setter (kotlinc: `protected final setProt`).
+        access: (if code::setter_visibility(property) == Some(Visibility::Protected) {
+            op::ACC_PROTECTED
+        } else {
+            op::ACC_PUBLIC
+        }) | if overrides(property) || property.modality == Modality::Open {
+            0
+        } else {
+            op::ACC_FINAL
+        },
         name: setter,
         descriptor: format!("({descriptor})V"),
         signature: None,
@@ -2621,6 +2636,8 @@ fn interface_class<'a>(
                 .map_or(0, |declaration| declaration.line),
             has_field: false,
             field_name: None,
+            setter_flags: 0,
+            setter_parameter: false,
             getter_flags: if default_getter {
                 0x40 | (visibility_bits(property.visibility) << 1) | OPEN_BITS
             } else {
@@ -3107,6 +3124,8 @@ fn enum_class<'a>(
                 .map_or(checked.line, |declaration| declaration.line),
             has_field: true,
             field_name: None,
+            setter_flags: 0,
+            setter_parameter: false,
             getter_flags: 0,
             arguments: code::type_argument_refs(&[], &[], &property.ty)?,
             type_parameter: None,
@@ -4268,6 +4287,8 @@ fn companion_class<'a>(
                         declared: line,
                         has_field: true,
                         field_name: None,
+                        setter_flags: 0,
+                        setter_parameter: false,
                         getter_flags: 0,
                         arguments: Vec::new(),
                         type_parameter: None,
@@ -4321,6 +4342,8 @@ fn companion_class<'a>(
                         arguments: code::type_argument_refs(&[], &[], &property.ty)?,
                         type_parameter: None,
                         field_descriptor: Some(LAZY.to_owned()),
+                        setter_flags: 0,
+                        setter_parameter: false,
                         getter_flags: 0x40 | (visibility_bits(property.visibility) << 1),
                         // A delegated property (`isDelegated`), private or public.
                         flags: if property.visibility == Visibility::Private {
@@ -4415,6 +4438,8 @@ fn companion_class<'a>(
                         .map_or(0, |declaration| declaration.line),
                     has_field: true,
                     field_name: None,
+                    setter_flags: 0,
+                    setter_parameter: false,
                     getter_flags: if jvm_field { DEFAULT_FLAGS } else { 0 },
                     arguments: code::type_argument_refs(&[], &[], &property.ty)?,
                     type_parameter: None,
@@ -5807,6 +5832,8 @@ fn anonymous_class<'a>(
                 .map_or(initialized.line, |declaration| declaration.line),
             has_field: true,
             field_name: None,
+            setter_flags: 0,
+            setter_parameter: false,
             getter_flags: 0,
             arguments: code::type_argument_refs(&enclosing_scope, &[], &property.ty)?,
             type_parameter: code::type_parameter_reference(&enclosing_scope, &[], &property.ty),
@@ -8484,6 +8511,8 @@ fn delegation_members(
                     declared: u32::MAX,
                     has_field: false,
                     field_name: None,
+                    setter_flags: 0,
+                    setter_parameter: false,
                     getter_flags: 0,
                     arguments: code::type_argument_refs(class_scope, class_scope, ty)?,
                     type_parameter: code::type_parameter_reference(class_scope, class_scope, ty),

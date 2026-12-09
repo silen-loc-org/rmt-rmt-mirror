@@ -1830,6 +1830,7 @@ fn generic_signature<'a>(
     symbol: &FunctionSymbol<'a>,
     names: &[String],
     scope: &[(kt_front::types::TypeParamId, String)],
+    captured: &[kt_front::types::Type],
     module: &Module<'a>,
 ) -> Result<Option<String>, String> {
     let generic = |ty: &kt_front::types::Type| {
@@ -1840,8 +1841,11 @@ fn generic_signature<'a>(
         Some(element) => generic(element),
         None => generic(&value.ty),
     };
+    // The values a local function captures are its leading parameters, and make it generic like its
+    // own parameters (`f$check` captures a `(String) -> Boolean`).
     if names.is_empty()
         && !symbol.params.iter().any(generic_parameter)
+        && !captured.iter().any(generic)
         && !symbol.receiver.as_ref().is_some_and(generic)
         && !generic(&symbol.return_type)
     {
@@ -1865,6 +1869,9 @@ fn generic_signature<'a>(
         text.push('>');
     }
     text.push('(');
+    for ty in captured {
+        text.push_str(&generic_type(scope, ty, true, module)?);
+    }
     if let Some(receiver) = &symbol.receiver {
         text.push_str(&generic_type(scope, receiver, true, module)?);
     }
@@ -2617,6 +2624,16 @@ pub fn lower_function<'a>(
     } else {
         0
     };
+    // The values a local function captures are its leading parameters, in the `Signature` as in its
+    // descriptor.
+    let captured_types: Vec<kt_front::types::Type> = fields
+        .local_captures
+        .iter()
+        .filter_map(|capture| match capture {
+            Capture::Local { ty, .. } => Some(ty.clone()),
+            _ => None,
+        })
+        .collect();
     let method = MethodNode {
         access: varargs
             | if symbol.flags.synchronized {
@@ -2658,7 +2675,7 @@ pub fn lower_function<'a>(
             },
         name: fields.local_name.clone().unwrap_or(jvm_method_name),
         descriptor,
-        signature: generic_signature(symbol, &names, &scope, facades)?,
+        signature: generic_signature(symbol, &names, &scope, &captured_types, facades)?,
         exceptions: symbol
             .flags
             .throws

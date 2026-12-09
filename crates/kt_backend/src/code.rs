@@ -700,6 +700,14 @@ pub struct Code<'a> {
     /// Whether the safe access being lowered calls an inline function (`p?.pick(..)`), whose
     /// receiver is a local read in place: no temporary is kept for it (`safe_access_link`).
     pub(crate) safe_inline_access: bool,
+    /// Whether the safe access being lowered is `String.plus` (`p?.plus("a")`), which starts with a
+    /// `StringBuilder` and not with a load of its receiver.
+    pub(crate) safe_builder_access: bool,
+    /// The temporary of a `String.plus` access whose builder is made before the temporary is read: the
+    /// slot and descriptor, loaded by the `STACKED` read of the access's first part.
+    pub(crate) stacked_temp: Option<(u16, String)>,
+    /// The receiver link of a `String.plus` whose temporary stays: its own receiver is a local tested and read again.
+    pub(crate) chain_builder: bool,
 }
 
 /// The local that stands for a receiver already on the stack, in a safe call.
@@ -900,6 +908,31 @@ impl<'a> Code<'a> {
         let label = self.here();
         let mapped = self.map_line(line);
         self.lines.push((label, mapped));
+    }
+
+    /// A line entry at an expansion's end that repeats the line of the entry before it, with only
+    /// labels and `nop`s between, one of them an optional `nop`: the entry before it is the lambda's
+    /// end line, which kotlinc does not write here. It is replaced, so the cleanup drops the `nop`
+    /// (derived from kotlinc output: `g(value.takeIf(predicate), check())`, `tri15g6hi`).
+    pub fn line_again_after_nop(&mut self, line: u32) {
+        let mapped = self.map_line(line);
+        if let Some(&(previous, previous_line)) = self.lines.last()
+            && previous_line == mapped
+            && self.pinned_line != Some(self.lines.len() - 1)
+            && let Some(start) = self
+                .insns
+                .iter()
+                .position(|insn| matches!(insn, Insn::Label(found) if *found == previous))
+            && self.insns[start + 1..]
+                .iter()
+                .all(|insn| matches!(insn, Insn::Label(_) | Insn::Op(op::NOP | OPTIONAL_NOP)))
+            && self.insns[start + 1..]
+                .iter()
+                .any(|insn| matches!(insn, Insn::Op(OPTIONAL_NOP)))
+        {
+            self.lines.pop();
+        }
+        self.line_again(line);
     }
 
     /// The return of an inline call that is the value of a lambda: kotlinc writes that line at the
@@ -8030,6 +8063,32 @@ pub fn setter_name(property: &str) -> String {
     }
 }
 
+/// The visibility of a `var`'s setter when it is written with one (`private set`, `protected set`); None for
+/// a setter with the property's visibility or none. The setter's visibility is its own, not the property's.
+/// Derived from kotlinc output (fixture `cvar15r19f`: `Box` has no `setSize`; `privset15r19g`: `protected
+/// set` is a `protected final setProt`).
+pub fn setter_visibility(
+    property: &kt_front::symbols::PropertySymbol<'_>,
+) -> Option<kt_front::symbols::Visibility> {
+    if !property.is_var {
+        return None;
+    }
+    let modifiers = &property.declaration?.setter.as_ref()?.modifiers;
+    if modifiers.has("private") {
+        Some(kt_front::symbols::Visibility::Private)
+    } else if modifiers.has("protected") {
+        Some(kt_front::symbols::Visibility::Protected)
+    } else {
+        None
+    }
+}
+
+/// Whether a property's setter is `private`: kotlinc writes no setter method for it, and the property's
+/// reference is read-only (fixture `cvar15r19f`).
+pub fn private_setter(property: &kt_front::symbols::PropertySymbol<'_>) -> bool {
+    setter_visibility(property) == Some(kt_front::symbols::Visibility::Private)
+}
+
 pub fn getter_name(property: &str) -> String {
     let mut chars = property.chars();
     match chars.next() {
@@ -8282,6 +8341,17 @@ pub fn arguments_with_lines<'a>(
                         moved = true;
                     }
                 }
+                // After a `Char.code` argument reset kotlinc's last line, the call's line is marked
+                // before the next argument that is not a plain local load (`foo(c.code, 1)` has
+                // `line 19: 1` at the `iconst_1`). Same rule as `line_before_non_load` (15r30c).
+                // Kotlin: compiler/ir/backend.jvm/codegen/src/org/jetbrains/kotlin/backend/jvm/codegen/IrInlineCodegen.kt:genValueAndPut
+                if call_line != 0
+                    && code.char_code_reset_at == Some(code.line_count())
+                    && !matches!(value, Expr::GetLocal { .. })
+                {
+                    let mapped = code.map_line(call_line);
+                    code.line_mark(mapped);
+                }
             }
             Argument::Default => {
                 if moved && call_line != 0 {
@@ -8309,7 +8379,14 @@ pub fn arguments_with_lines<'a>(
         && call_line != 0
         && (!args.is_empty() || code.line_reset_at == Some(code.line_count()))
     {
-        code.line(call_line);
+        // An argument's inline expansion reset kotlinc's last line: the call's line is written again
+        // (`foo(c.code)` has `line 25: 1` at the `invokestatic`).
+        if code.char_code_reset_at == Some(code.line_count()) {
+            let mapped = code.map_line(call_line);
+            code.line_mark(mapped);
+        } else {
+            code.line(call_line);
+        }
     }
     Ok(mask)
 }
@@ -12158,7 +12235,19 @@ fn when_expression<'a>(
         code.temporary(&phantom);
     }
     if descriptor == "I" {
-        int_when(code, facades, *temporary, slot, branches, result)?;
+        // An `Int` subject that expanded inline (`when (c.code)`) leaves kotlinc's last line reset:
+        // the `when`'s line is marked after the subject, and a single case's `nop` keeps that entry.
+        // Kotlin: compiler/ir/backend.jvm/codegen/src/org/jetbrains/kotlin/backend/jvm/codegen/ExpressionCodegen.kt:visitWhen
+        let subject_mark = (slot == u16::MAX && expands_inline(value) && line != 0).then_some(line);
+        int_when(
+            code,
+            facades,
+            *temporary,
+            slot,
+            branches,
+            result,
+            subject_mark,
+        )?;
     } else if let Some(enum_class) = enum_class {
         let owner = code.owner.clone();
         crate::enum_when::enum_when(
@@ -12219,8 +12308,20 @@ fn int_when<'a>(
     slot: u16,
     branches: &[kt_front::fir::WhenBranch<'a>],
     result: Option<&str>,
+    subject_mark: Option<u32>,
 ) -> Result<(), String> {
     code.alias(temporary, slot, "I");
+    // The `when`'s line, marked after a stacked subject: a single case's `nop` carries it (kotlinc's
+    // `visitWhen` emits the `nop` for `IrStatementOrigin.WHEN`; the entry keeps it from cleanup).
+    let mark_subject = |code: &mut Code<'a>, single: bool| {
+        if let Some(line) = subject_mark {
+            let mapped = code.map_line(line);
+            code.line_mark(mapped);
+            if single {
+                code.op(op::NOP);
+            }
+        }
+    };
     let mut cases: Vec<(i32, usize)> = Vec::new();
     let mut else_index = None;
     for (index, branch) in branches.iter().enumerate() {
@@ -12250,6 +12351,7 @@ fn int_when<'a>(
         if !stacked {
             code.load("I", slot);
         }
+        mark_subject(code, false);
         let mut sorted: Vec<(i32, usize)> = cases
             .iter()
             .map(|&(value, index)| (value, labels[index]))
@@ -12306,6 +12408,7 @@ fn int_when<'a>(
         if !stacked {
             code.load("I", slot);
         }
+        mark_subject(code, true);
         if !matches!(branches[index].body, Expr::Block { .. }) {
             code.line(branches[index].line);
         }
@@ -13435,6 +13538,12 @@ fn jump<'a>(
                 }
                 _ => {
                     expression(code, facades, left)?;
+                    // The comparison is a call that kotlinc marks at its jump, after an operand that
+                    // expanded inline (`if (c.code > 0)` has `line 9: 1` at the `ifle`).
+                    if *line != 0 && expands_inline(left) {
+                        let mapped = code.map_line(*line);
+                        code.line_mark(mapped);
+                    }
                 }
             }
             let opcode = match (operator, when_true) {
@@ -14238,7 +14347,13 @@ fn statement_after<'a>(
             // Kotlin: compiler/ir/backend.jvm/codegen/src/org/jetbrains/kotlin/backend/jvm/codegen/ExpressionCodegen.kt:visitVariable
             // The initializer's line, marked just before it after an inline call, stays at the
             // same offset (kotlinc writes both entries).
-            if *declaration_line != 0 {
+            // After an expansion that reset kotlinc's last line (`val k = c.code`), the declaration's
+            // line is written again at the store, as kotlinc's `markLineNumber` does.
+            // Kotlin: compiler/ir/backend.jvm/codegen/src/org/jetbrains/kotlin/backend/jvm/codegen/ExpressionCodegen.kt:visitVariable
+            if *declaration_line != 0 && code.char_code_reset_at == Some(code.line_count()) {
+                let mapped = code.map_line(*declaration_line);
+                code.line_mark(mapped);
+            } else if *declaration_line != 0 {
                 code.line_keeping(*declaration_line);
             }
             name_inline_local(code, *id);
@@ -15698,8 +15813,10 @@ fn safe_access_link<'a>(
     // the next link, as kotlinc folds the chain.
     // Kotlin: compiler/ir/backend.jvm/lower/src/org/jetbrains/kotlin/backend/jvm/lower/JvmSafeCallChainFoldingLowering.kt
     let chain_null = code.chain_null.take();
+    let chain_builder = std::mem::take(&mut code.chain_builder);
     let chain_elvis = std::mem::take(&mut code.chain_elvis);
     let inline_access = std::mem::take(&mut code.safe_inline_access);
+    let builder_access = std::mem::take(&mut code.safe_builder_access);
     // The left side of an elvis statement is discarded, and its right side runs on the null path.
     let discarding = std::mem::take(&mut code.safe_discard) && fallback.is_some();
     let receiver_start = expr_start_line(receiver);
@@ -15737,7 +15854,11 @@ fn safe_access_link<'a>(
         && access_line != receiver_line
         && !code.in_reference
         && code.frames.is_empty();
-    let local_receiver = multiline && matches!(receiver, Expr::GetLocal { .. });
+    // A local that is the receiver of a link before a `String.plus` with its temporary is tested and read
+    // again, as in a multiline chain: the null label has a predecessor that is not rewritable, so
+    // `simplifyKnownSafeCallPatterns` rewrites none of its jumps (derived from kotlinc output, `safechain15s4b`).
+    // Kotlin: compiler/backend/src/org/jetbrains/kotlin/codegen/optimization/temporaryVals/TemporaryVariablesEliminationTransformer.kt:simplifyKnownSafeCallPatterns
+    let local_receiver = (multiline || chain_builder) && matches!(receiver, Expr::GetLocal { .. });
     // With an elvis, its value is stored in a temporary of its own too, tested and read again.
     // A value that is never null needs no temporary of the elvis.
     // Kotlin: compiler/backend/src/org/jetbrains/kotlin/codegen/optimization/nullCheck/RedundantNullCheckMethodTransformer.kt
@@ -15828,12 +15949,16 @@ fn safe_access_link<'a>(
     // value (`takeIf`, `let`) is not stored: kotlinc tests it with `dup; ifnull` (measured on fixture
     // `unitlet15s8a`, `e1`, `e6`; derived from kotlinc output).
     // Kotlin: compiler/ir/backend.jvm/lower/src/org/jetbrains/kotlin/backend/jvm/lower/JvmSafeCallChainFoldingLowering.kt
+    // A `String.plus` of a link's value (`s?.trim()?.plus("a")`) keeps the link's temporary: its access
+    // starts with `new StringBuilder`, not with the `aload` that `isRewritableSafeCallPart` requires.
+    // Kotlin: compiler/backend/src/org/jetbrains/kotlin/codegen/optimization/temporaryVals/TemporaryVariablesEliminationTransformer.kt:isRewritableSafeCallPart
     let temporary_receiver = chain_null.is_none()
         && !discarding
         && ((fallback.is_none()
             && matches!(link, Expr::Call { function, .. }
                 if function.flags.inline && !crate::library::is_inline_only(facades, function)))
-            || (multiline && !local_receiver));
+            || (multiline && !local_receiver)
+            || (builder_access && chained));
     // A chain whose last link keeps its temporary (a link on a line of its own) keeps every link's:
     // kotlinc folds a chain's `aload; ifnull; aload` into `dup`s only when every link matches, and
     // the line entries of that link keep it from matching. The folded chain's temporaries are taken
@@ -15877,7 +16002,9 @@ fn safe_access_link<'a>(
     code.link_temp_request = request_link_temp;
     code.initializer_expansion =
         matches!(link, Expr::Call { function, .. } if function.flags.inline);
+    code.chain_builder = builder_access && chained && temporary_receiver;
     let receiver_descriptor = expression(code, facades, receiver);
+    code.chain_builder = false;
     code.initializer_expansion = false;
     code.link_temp_request = false;
     let granted = code.link_temp_granted.take();
@@ -15996,7 +16123,13 @@ fn safe_access_link<'a>(
                 receiver_line
             });
         }
-        code.load(&receiver_descriptor, slot);
+        // A `String.plus` access builds its `StringBuilder` before it reads the temporary, so the read
+        // is its first part's (`new StringBuilder; dup; <init>; aload t; append`).
+        if builder_access {
+            code.stacked_temp = Some((slot, receiver_descriptor.clone()));
+        } else {
+            code.load(&receiver_descriptor, slot);
+        }
         // The access marks its own line at its first instruction; an extension call whose receiver
         // is cast to its parameter's type marks it after the cast (`?.joinToString("/")` of a
         // `List`; derived from kotlinc output).
@@ -16260,7 +16393,8 @@ fn safe_access_link<'a>(
             code.raw_line(first);
         } else if let Some(line) = inline_call_line {
             code.raw_line(line);
-        } else if code.line_reset_at == Some(code.line_count()) {
+        } else if code.line_reset_at == Some(code.line_count()) && !builder_access {
+            // (A `String.plus` is an intrinsic `StringBuilder`, not an expansion: it writes no line again.)
             // The `null` of the null path marks its line (`visitConst`), new after the access's
             // inline expansion (`?.replace(regex, "")`; derived from kotlinc output). An access on
             // a line of its own has the folded `when`'s line, the access's (`h(n)\n?.lowercase()`).
@@ -16561,6 +16695,18 @@ fn safe_primitive_equality<'a>(
     Ok(result)
 }
 
+/// `String.plus` with one argument, whose access is a `StringBuilder` (`p?.plus("a")`).
+fn on_dispatch_string_plus(
+    function: &FunctionSymbol<'_>,
+    args: &[Argument<'_>],
+    has_extension: bool,
+) -> bool {
+    !has_extension
+        && matches!(&function.owner, Owner::Class(class) if class.internal_name() == "kotlin/String")
+        && function.name == "plus"
+        && matches!(args, [Argument::Value(_)])
+}
+
 fn safe_call_with<'a>(
     code: &mut Code<'a>,
     facades: &Module<'a>,
@@ -16638,6 +16784,7 @@ fn safe_call_with<'a>(
         code.safe_fused = false;
     }
     code.safe_inline_access = function.flags.inline;
+    code.safe_builder_access = on_dispatch_string_plus(function, args, extension.is_some());
     // `x?.let { } ?: y` in an inlined lambda's body: kotlinc's IR temporaries of the elvis, of the
     // safe call and the `let`'s receiver take slots of the lambda's frame before the `let`'s own
     // locals. Their code is folded into `dup`s, so the slots stay unused, but an inline call after
@@ -16779,10 +16926,14 @@ fn null_when_as_safe_call<'a>(
 /// Loads the value of a local: from its slot, or in a member of an anonymous object from its field.
 pub fn load_local<'a>(code: &mut Code<'a>, id: LocalId) -> Result<String, String> {
     if id == STACKED {
-        return code
+        let descriptor = code
             .stacked
             .take()
-            .ok_or_else(|| "a receiver on the stack is missing".to_owned());
+            .ok_or_else(|| "a receiver on the stack is missing".to_owned())?;
+        if let Some((slot, temp)) = code.stacked_temp.take() {
+            code.load(&temp, slot);
+        }
+        return Ok(descriptor);
     }
     if let Some((slot, descriptor)) = code.slots.get(&id).cloned() {
         code.load(&descriptor, slot);
