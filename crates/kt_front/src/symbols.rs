@@ -202,6 +202,9 @@ pub struct PropertySymbol<'a> {
     pub getter_jvm: Option<(Option<String>, Option<String>)>,
     pub setter_jvm: Option<(Option<String>, Option<String>)>,
     pub field_jvm: Option<(Option<String>, Option<String>)>,
+    /// The multifile part class that declares a library property (`kotlin/math/MathKt__MathJVMKt`), whose
+    /// `@InlineOnly` getter is private there; the facade is `owner`'s.
+    pub part: Option<String>,
     pub origin: Origin,
     pub declaration: Option<&'a PropertyDeclaration>,
     /// A `val`/`var` parameter of a primary constructor.

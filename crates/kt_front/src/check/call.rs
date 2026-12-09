@@ -2698,15 +2698,7 @@ fn integer_fits(target: &Type) -> bool {
             id.package == "kotlin"
                 && matches!(
                     id.relative.as_str(),
-                    "Int"
-                        | "Long"
-                        | "Short"
-                        | "Byte"
-                        | "Any"
-                        | "Number"
-                        | "Comparable"
-                        | "Double"
-                        | "Float"
+                    "Int" | "Long" | "Short" | "Byte" | "Any" | "Number" | "Comparable"
                 )
                 || (id.package == "java.io" && id.relative == "Serializable")
         }

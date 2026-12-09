@@ -5153,7 +5153,7 @@ fn expand_call<'a>(
                     || discarded_result
                     || boxed_result_loaded
                 {
-                } else if *opcode == op::ALOAD
+                } else if (op::ILOAD..=op::ALOAD).contains(opcode)
                     && *slot as u32 == slot_of[0]
                     && let Some(expr) = const_receiver.take()
                 {

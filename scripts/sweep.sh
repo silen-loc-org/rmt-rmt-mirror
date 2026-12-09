@@ -36,7 +36,8 @@ one() {
   # The file facade that holds `main`: the file name with its first letter upper-cased, then `Kt`
   # (`s01.kt` is `S01Kt`).
   main="$(tr '[:lower:]' '[:upper:]' <<< "${name:0:1}")${name:1}Kt"
-  key=$( { cat "$file"; echo "$kotlinc_version"; } | sha256sum | cut -d' ' -f1)
+  # The file name is part of the key: the classes are named after it (`s109.kt` is `S109Kt`).
+  key=$( { echo "$name"; cat "$file"; echo "$kotlinc_version"; } | sha256sum | cut -d' ' -f1)
   entry="$cache/$key"
   if [[ ! -d $entry ]]; then
     mkdir -p "$cache"

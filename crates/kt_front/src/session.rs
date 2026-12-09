@@ -886,6 +886,7 @@ impl<'a> Session<'a> {
             getter_jvm: pair(&property.jvm.getter),
             setter_jvm: pair(&property.jvm.setter),
             field_jvm: pair(&property.jvm.field),
+            part: None,
             origin,
             declaration: None,
             constructor_parameter: None,
@@ -1272,6 +1273,7 @@ impl<'a> Session<'a> {
             getter_jvm: None,
             setter_jvm: None,
             field_jvm: None,
+            part: None,
             origin,
             declaration: None,
             constructor_parameter: None,
@@ -1677,6 +1679,7 @@ impl<'a> Session<'a> {
                 getter_jvm: None,
                 setter_jvm: None,
                 field_jvm: Some((Some(field.name.clone()), Some(field.descriptor.clone()))),
+                part: None,
                 origin: Origin::Java,
                 declaration: None,
                 constructor_parameter: None,
@@ -1922,6 +1925,7 @@ impl<'a> Session<'a> {
                         getter_jvm: None,
                         setter_jvm: None,
                         field_jvm: None,
+                        part: None,
                         origin,
                         declaration: None,
                         constructor_parameter: Some(parameter),
@@ -2273,6 +2277,7 @@ impl<'a> Session<'a> {
             getter_jvm: None,
             setter_jvm: None,
             field_jvm: None,
+            part: None,
             origin,
             declaration: Some(property),
             constructor_parameter: None,
@@ -2380,12 +2385,13 @@ impl<'a> Session<'a> {
                     .push(Rc::new(symbol));
             }
             for property in &facade.members.properties {
-                let symbol = self.meta_property(
+                let mut symbol = self.meta_property(
                     property,
                     owner(Some(facade.facade.clone())),
                     &MetaScope::default(),
                     Origin::Kotlin,
                 );
+                symbol.part = Some(facade.part.clone());
                 scope
                     .properties
                     .entry(symbol.name.clone())

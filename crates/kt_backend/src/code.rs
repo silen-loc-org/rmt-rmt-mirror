@@ -4354,6 +4354,14 @@ fn expression_inner<'a>(
             line,
             ..
         } => {
+            if dispatch.is_none()
+                && function.name == "arrayOfNulls"
+                && matches!(function.origin, Origin::Builtin)
+                && let [Argument::Value(size)] = args.as_slice()
+            {
+                code.line(*line);
+                return array_of_nulls(code, facades, size, &expr.ty());
+            }
             if dispatch.is_none() && is_println(function) {
                 // `println` is an inline function: kotlinc forgets its last line after it.
                 let pushed = println(code, facades, args, *line);
@@ -4639,6 +4647,28 @@ fn expression_inner<'a>(
                 }
                 code.op(op::LNEG);
                 return Ok("J".to_owned());
+            }
+            // `-2.5` is one constant: kotlinc folds a negated `Double` or `Float` literal (`ldc2_w -2.5`), with
+            // no `dneg` or `fneg` after the literal (derived from kotlinc output, probe `abs(-2.5)`).
+            if let (Some(Expr::Const { value: kt_front::fir::Constant::Double(number), .. }), Owner::Class(class), "unaryMinus", []) = (
+                dispatch.as_deref(),
+                &function.owner,
+                function.name.as_str(),
+                args.as_slice(),
+            ) && class.internal_name() == "kotlin/Double"
+            {
+                push_constant(code, &Constant::Double(-number), "D");
+                return Ok("D".to_owned());
+            }
+            if let (Some(Expr::Const { value: kt_front::fir::Constant::Float(number), .. }), Owner::Class(class), "unaryMinus", []) = (
+                dispatch.as_deref(),
+                &function.owner,
+                function.name.as_str(),
+                args.as_slice(),
+            ) && class.internal_name() == "kotlin/Float"
+            {
+                push_constant(code, &Constant::Float(-number), "F");
+                return Ok("F".to_owned());
             }
             // `-x` of a `Short` or `Byte` is `ineg` (an `Int`), of a `Long`, `Float` or `Double` its `lneg`, `fneg`,
             // `dneg`. Kotlin: compiler/ir/backend.jvm/codegen/src/org/jetbrains/kotlin/backend/jvm/intrinsics/Not.kt (derived
@@ -5098,6 +5128,17 @@ fn expression_inner<'a>(
             ty,
             ..
         } => load_receiver(code, *key, ty),
+        // `Array(n) { init }` and `IntArray(n) { init }`: a loop that stores `init(i)` in each element
+        // (`array_constructor`).
+        Expr::New {
+            constructor,
+            args,
+            ty,
+            line,
+            ..
+        } if args.len() == 2 && is_array_constructor(constructor) => {
+            array_constructor(code, facades, args, ty, *line)
+        }
         // A primitive array's constructor makes the array of its size (`ByteArray(3)`: `newarray`).
         Expr::New {
             constructor, args, ..
@@ -6182,6 +6223,25 @@ fn expression_inner<'a>(
             push_constant(code, &constant, &desc);
             Ok(desc)
         }
+        // A library's top-level `const val` (`kotlin.math.PI`) is inlined as the `ConstantValue` of its field in the
+        // facade class, as kotlinc does (derived from kotlinc output: `println(PI)` is `ldc2_w 3.141592653589793`).
+        Expr::GetProperty {
+            property: kt_front::fir::PropertyTarget::Property(symbol),
+            extension: None,
+            dispatch: None,
+            ..
+        } if symbol.is_const
+            && matches!(symbol.origin, Origin::Kotlin)
+            && let Owner::Package {
+                facade: Some(facade),
+                ..
+            } = &symbol.owner
+            && let Some(constant) = facades.java_const_value(facade, &symbol.name) =>
+        {
+            let desc = descriptor(&symbol.ty)?;
+            push_constant(code, &constant, &desc);
+            Ok(desc)
+        }
         // A `const val` property read is inlined as its compile-time constant value.
         Expr::GetProperty {
             property: kt_front::fir::PropertyTarget::Property(symbol),
@@ -6292,6 +6352,7 @@ fn expression_inner<'a>(
         Expr::GetProperty {
             property: kt_front::fir::PropertyTarget::Property(symbol),
             extension: Some(receiver),
+            line,
             ..
         } if matches!(symbol.origin, Origin::Kotlin)
             && matches!(
@@ -6313,18 +6374,56 @@ fn expression_inner<'a>(
                 Some(ty) => descriptor(ty)?,
                 None => return Err(format!("{}: a property without a receiver", symbol.name)),
             };
-            expression(code, facades, receiver)?;
             let descriptor = descriptor(&symbol.ty)?;
             let getter = symbol
                 .getter_jvm
                 .as_ref()
                 .and_then(|(name, _)| name.clone())
                 .unwrap_or_else(|| getter_name(&symbol.name));
+            let method_descriptor = format!("({receiver_descriptor}){descriptor}");
+            // An `@InlineOnly` getter is private in its class file, so kotlinc expands its body in place, as for a
+            // call (`(-2.5).absoluteValue` is `ldc2_w; invokestatic Math.abs`).
+            // Kotlin: libraries/stdlib/jvm/src/kotlin/util/MathJVM.kt:absoluteValue
+            // The `@InlineOnly` of a property is on its synthetic `getX$annotations` method, not on the getter.
+            if let Some(part) = &symbol.part
+                && facades
+                    .library_method(
+                        part,
+                        &format!("{getter}$annotations"),
+                        &format!("({receiver_descriptor})V"),
+                    )
+                    .is_ok_and(|method| method.inline_only)
+            {
+                let flags = kt_front::symbols::FunctionFlags {
+                    inline: true,
+                    body_class: Some(part.clone()),
+                    ..Default::default()
+                };
+                let member = FunctionSymbol {
+                    name: symbol.name.clone(),
+                    owner: symbol.owner.clone(),
+                    type_params: symbol.type_params.clone(),
+                    receiver: symbol.receiver.clone(),
+                    params: Vec::new(),
+                    return_type: symbol.ty.clone(),
+                    visibility: symbol.visibility,
+                    modality: symbol.modality,
+                    flags,
+                    jvm_name: Some(getter),
+                    jvm_descriptor: Some(method_descriptor),
+                    origin: symbol.origin,
+                    declaration: None,
+                    contract: Rc::new(Vec::new()),
+                };
+                code.call_result = Some(descriptor.clone());
+                return crate::library::expand(code, facades, &member, &[], Some(receiver), &[], *line);
+            }
+            expression(code, facades, receiver)?;
             code.insn(Insn::Method(
                 op::INVOKESTATIC,
                 facade.clone(),
                 getter,
-                format!("({receiver_descriptor}){descriptor}"),
+                method_descriptor,
                 false,
             ));
             Ok(descriptor)
@@ -6795,6 +6894,17 @@ fn expression_inner<'a>(
     }
 }
 
+/// A constant `String` part of a template (a literal text).
+fn is_literal_part(expr: &Expr<'_>) -> bool {
+    matches!(
+        expr,
+        Expr::Const {
+            value: kt_front::fir::Constant::String(_),
+            ..
+        }
+    )
+}
+
 /// A string template. A single value is `String.valueOf`; otherwise a `StringBuilder` gets each
 /// part: a one-character text as a `char`, other text as a `String`, and values by their type.
 fn template<'a>(
@@ -6808,15 +6918,28 @@ fn template<'a>(
         code.insn(Insn::Ldc(Constant::String(text)));
         return Ok("Ljava/lang/String;".to_owned());
     }
+    // A value class part is appended as its `toString()` (`W(x=ab)`), which is not lowered yet: refused
+    // rather than appended as its underlying value, which prints other bytes at run time.
+    if let Some(part) = parts.iter().find(|part| {
+        !is_literal_part(part)
+            && matches!(part.ty(), Type::Class { id, .. } if VALUE_CLASSES.with(|table| table.borrow().contains_key(&id.internal_name())))
+    }) {
+        return Err(format!(
+            "line {}: a value class in a string template: its toString() is not lowered yet (row 15u5c2)",
+            part.line()
+        ));
+    }
     if let [single] = parts {
         code.template_part = std::ptr::from_ref(*single) as usize;
         let descriptor = expression_keeping_wrapper(code, facades, single);
         code.template_part = 0;
         let descriptor = descriptor?;
-        let parameter = if descriptor == "I" {
-            "I"
-        } else {
-            "Ljava/lang/Object;"
+        // Kotlin: compiler/ir/backend.jvm/lower/src/org/jetbrains/kotlin/backend/jvm/lower/JvmStringConcatenationLowering.kt:normalizeArgument
+        // and callToString: a Byte or Short is widened to Int (`valueOf(I)`); a primitive is its own `valueOf`.
+        let parameter = match descriptor.as_str() {
+            "B" | "S" | "I" => "I".to_owned(),
+            "C" | "J" | "F" | "D" | "Z" => descriptor,
+            _ => "Ljava/lang/Object;".to_owned(),
         };
         code.insn(Insn::Method(
             op::INVOKESTATIC,
@@ -6841,15 +6964,7 @@ fn template<'a>(
     // at a time, each chain's result dropped.
     // Kotlin: compiler/ir/backend.jvm/lower/src/org/jetbrains/kotlin/backend/jvm/lower/JvmStringConcatenationLowering.kt:lowerConcatenationPlain
     const MAX_STRING_CONCAT_DEPTH: usize = 23;
-    let is_literal = |expr: &Expr<'_>| {
-        matches!(
-            expr,
-            Expr::Const {
-                value: kt_front::fir::Constant::String(_),
-                ..
-            }
-        )
-    };
+    let is_literal = is_literal_part;
     let units = parts
         .iter()
         .enumerate()
@@ -6926,7 +7041,10 @@ fn template<'a>(
                     code.insn(Insn::Type(op::CHECKCAST, "java/lang/String".to_owned()));
                     descriptor = "Ljava/lang/String;".to_owned();
                 }
+                // Kotlin: compiler/ir/backend.jvm/lower/src/org/jetbrains/kotlin/backend/jvm/lower/JvmStringConcatenationLowering.kt:normalizeArgument
+                // A Byte or Short is widened to Int and appended as `append(I)`.
                 match descriptor.as_str() {
+                    "B" | "S" => "I".to_owned(),
                     "I" | "Z" | "C" | "J" | "D" | "F" | "Ljava/lang/String;" => descriptor,
                     _ => "Ljava/lang/Object;".to_owned(),
                 }
@@ -7712,6 +7830,36 @@ fn constant_number(expr: &Expr<'_>, facades: &Module<'_>) -> Option<ConstantNumb
 /// `Boolean`. A `NaN` operand is unordered: every comparison of it is false, but `!=`.
 // Kotlin: compiler/ir/ir.interpreter/src/org/jetbrains/kotlin/ir/interpreter/transformer/IrConstTransformer.kt:runConstOptimizations
 // (derived from kotlinc 2.4.21 output: `Double.NaN == Double.NaN` is `iconst_0`, `1.5 < 2.0` is `iconst_1`).
+/// The value of `x != null` or `x == null` on a local of a non-null primitive type (`x` smart cast from
+/// `Int?` after `x!!`): the local holds a value, so the test is a constant (`true` for `!=`). Only a local
+/// read is folded, as it has no side effect. Derived from kotlinc output (`if (n != null)` on a smart-cast
+/// `Int?` local has no test).
+fn primitive_null_test(expr: &Expr<'_>) -> Option<bool> {
+    use kt_front::fir::EqualityOperator as Eq;
+    let Expr::Equality {
+        operator: operator @ (Eq::Equals | Eq::NotEquals),
+        left,
+        right,
+        ..
+    } = expr
+    else {
+        return None;
+    };
+    let operand = match (is_null_constant(left), is_null_constant(right)) {
+        (false, true) => left,
+        (true, false) => right,
+        _ => return None,
+    };
+    let Expr::GetLocal { .. } = unwrap_smart_cast(operand) else {
+        return None;
+    };
+    let primitive = matches!(
+        descriptor(&operand.ty()).ok()?.as_str(),
+        "I" | "J" | "D" | "F" | "Z" | "C" | "B" | "S"
+    ) && !matches!(operand.ty(), Type::Flexible(..));
+    primitive.then_some(matches!(operator, Eq::NotEquals))
+}
+
 fn constant_comparison(expr: &Expr<'_>, facades: &Module<'_>) -> Option<bool> {
     use kt_front::fir::{ComparisonOperator as Cmp, EqualityOperator as Eq};
     use std::cmp::Ordering;
@@ -7889,6 +8037,37 @@ fn array_access<'a>(
                 return Err("an array index of another type is not lowered yet".to_owned());
             }
             code.op(load);
+            // An element of a wrapper type read as its primitive (`Array<Int>`'s `a[i]` is an `Integer`) is
+            // unboxed with the wrapper's accessor, with no cast: the `aaload` already has that type (derived
+            // from kotlinc output, `arrayOf(1, 2)[1]` is `aaload; Integer.intValue`).
+            if !primitive
+                && let Some(TypeArg::Type(_, wanted_type)) = type_args.first()
+                && let Ok(wanted) = descriptor(wanted_type)
+                && matches!(
+                    wanted.as_str(),
+                    "I" | "J" | "D" | "F" | "Z" | "C" | "B" | "S"
+                )
+                && element == crate::lambda::boxed(&wanted)
+            {
+                let (wrapper, method) = match wanted.as_str() {
+                    "I" => ("java/lang/Integer", "intValue"),
+                    "J" => ("java/lang/Long", "longValue"),
+                    "D" => ("java/lang/Double", "doubleValue"),
+                    "F" => ("java/lang/Float", "floatValue"),
+                    "Z" => ("java/lang/Boolean", "booleanValue"),
+                    "C" => ("java/lang/Character", "charValue"),
+                    "B" => ("java/lang/Byte", "byteValue"),
+                    _ => ("java/lang/Short", "shortValue"),
+                };
+                code.insn(Insn::Method(
+                    op::INVOKEVIRTUAL,
+                    wrapper.to_owned(),
+                    method.to_owned(),
+                    format!("(){wanted}"),
+                    false,
+                ));
+                return Ok(Some(wanted));
+            }
             Ok(Some(element))
         }
         ("set", [Argument::Value(index), Argument::Value(value)]) => {
@@ -7904,6 +8083,10 @@ fn array_access<'a>(
             let pushed = expression(code, facades, value)?;
             if primitive && pushed != element {
                 return Err("an array element of another type is not lowered yet".to_owned());
+            }
+            // A primitive value stored in a reference element is boxed (`Integer.valueOf` for `Array<Int>`).
+            if !primitive && !is_reference(&pushed) && pushed != "V" {
+                crate::lambda::box_value(code, &pushed);
             }
             code.op(store);
             Ok(Some("V".to_owned()))
@@ -9481,8 +9664,12 @@ fn get_property<'a>(
         && symbol.name == "size"
         && matches!(&receiver.ty(), Type::Class { id, .. } if matches!(id.internal_name().as_str(), "kotlin/Array" | "kotlin/ByteArray" | "kotlin/IntArray" | "kotlin/LongArray" | "kotlin/ShortArray" | "kotlin/CharArray" | "kotlin/BooleanArray" | "kotlin/FloatArray" | "kotlin/DoubleArray"))
     {
-        // The size of an array is its length.
-        expression(code, facades, receiver)?;
+        // The size of an array is its length. An array of arrays (`Array<IntArray>`) is cast to `Object[]`
+        // first (derived from kotlinc output: `arrayOf(intArrayOf(1)).size` is `checkcast [Object; arraylength`).
+        let pushed = expression(code, facades, receiver)?;
+        if pushed.starts_with("[[") {
+            code.insn(Insn::Type(op::CHECKCAST, "[Ljava/lang/Object;".to_owned()));
+        }
         code.op(op::ARRAYLENGTH);
         return Ok("I".to_owned());
     }
@@ -15640,7 +15827,9 @@ fn jump<'a>(
 ) -> Result<(), String> {
     use kt_front::fir::{ComparisonOperator as Cmp, EqualityOperator as Eq};
     // A comparison of two constants is a constant: kotlinc folds it, so the jump is a `goto` or nothing.
-    if let Some(holds) = constant_comparison(condition, facades) {
+    if let Some(holds) =
+        constant_comparison(condition, facades).or_else(|| primitive_null_test(condition))
+    {
         if holds == when_true {
             code.insn(Insn::Jump(op::GOTO, label));
         }
@@ -17116,6 +17305,19 @@ fn statement_after<'a>(
             // A local of a supertype of the value's class is checked to that type, and has it.
             let descriptor = match code.types.get(id).cloned() {
                 _ if reflect_value => pushed,
+                // A primitive stored in a local of a reference type (`val n: Int? = 5`, `val a: Any = 3`,
+                // `val n: Number = 3.7`) is boxed, and the local has the declared type. `remove_boxed_locals`
+                // takes the box away where every use unboxes it, as kotlinc's boxing optimization does.
+                // Derived from kotlinc output (`val n: Int? = 5` stores `istore`, `val a: Any = 3` boxes).
+                Some(declared)
+                    if matches!(
+                        pushed.as_str(),
+                        "I" | "Z" | "C" | "J" | "D" | "F" | "B" | "S"
+                    ) && descriptor(&declared)?.starts_with('L') =>
+                {
+                    crate::lambda::box_value(code, &pushed);
+                    descriptor(&declared)?
+                }
                 Some(declared)
                     if pushed.starts_with('L') && descriptor(&declared)?.starts_with('L') =>
                 {
@@ -17494,9 +17696,30 @@ fn set_local<'a>(
     {
         pushed = box_for(code, &pushed, &value.ty());
     }
+    // A primitive assigned to a local of a reference type (`var n: Int? = 5; n = 7`, `var a: Any`) is
+    // boxed first, as the declaration is (`Local` statement).
+    // A `null` assigned to a boxed local is stored as it is (`aconst_null; astore`).
+    if matches!(
+        value,
+        Expr::Const {
+            value: kt_front::fir::Constant::Null,
+            ..
+        }
+    ) && descriptor.starts_with('L')
+    {
+        pushed = descriptor.clone();
+    }
+    if matches!(
+        pushed.as_str(),
+        "I" | "Z" | "C" | "J" | "D" | "F" | "B" | "S"
+    ) && descriptor.starts_with('L')
+    {
+        crate::lambda::box_value(code, &pushed);
+        pushed = descriptor.clone();
+    }
     if pushed != descriptor {
         return Err(format!(
-            "an assignment of {pushed} to {descriptor} is not lowered yet"
+            "an assignment of {pushed} to {descriptor} is not lowered yet (row 15u4a)"
         ));
     }
     code.store(&descriptor, slot);
@@ -20902,6 +21125,193 @@ fn primitive_array_type(constructor: &FunctionSymbol<'_>) -> Option<(&'static st
         "kotlin/FloatArray" => Some(("F", op::T_FLOAT)),
         "kotlin/DoubleArray" => Some(("D", op::T_DOUBLE)),
         _ => None,
+    }
+}
+
+/// Whether a constructor makes an array of a size and an `init` lambda: `Array(n) { }` or a primitive
+/// array's `IntArray(n) { }`.
+fn is_array_constructor(constructor: &FunctionSymbol<'_>) -> bool {
+    let Owner::Class(class) = &constructor.owner else {
+        return false;
+    };
+    class.internal_name() == "kotlin/Array" || primitive_array_type(constructor).is_some()
+}
+
+/// The `Array(n) { init }` and `IntArray(n) { init }` constructors, as kotlinc expands them: a counted loop
+/// that stores the value of `init` at each index of a new array. A size that is a constant or a local is
+/// read where it is needed; any other size is stored in a temporary first. The loop's index, the array and
+/// the lambda's parameter (the index copied to a temporary) are temporaries of the expression. The value is
+/// boxed for a reference element. Derived from kotlinc output (`Array(3) { it * 2 }` is `anewarray Integer`,
+/// `iconst_3`, a `while` over `i < 3` with `i` copied to a temporary, and `Integer.valueOf` before `aastore`).
+// Kotlin: compiler/ir/backend.common/src/org/jetbrains/kotlin/backend/common/lower/ArrayConstructorLowering.kt:ArrayConstructorTransformer.visitConstructorCall
+fn array_constructor<'a>(
+    code: &mut Code<'a>,
+    facades: &Module<'a>,
+    args: &[Argument<'a>],
+    ty: &Type,
+    line: u32,
+) -> Result<String, String> {
+    let [Argument::Value(size), Argument::Value(Expr::Lambda(init))] = args else {
+        return Err("an array constructor with a function value (row 15u1a)".to_owned());
+    };
+    let array = descriptor(ty)?;
+    let element = array
+        .strip_prefix('[')
+        .ok_or_else(|| format!("an array constructor of {array} is not lowered yet (row 15u1b)"))?
+        .to_owned();
+    if element == "V" || has_type_parameter(ty) || init.parameters.len() != 1 {
+        return Err(format!(
+            "an array constructor of {array} is not lowered yet (row 15u1b)"
+        ));
+    }
+    code.line(line);
+    let scope = code.open_scope();
+    // The index is `var index = 0`, the first temporary.
+    code.push_int(0);
+    let index = code.temporary("I");
+    code.store("I", index);
+    // The size: a constant is pushed where it is read, a parameter or local is read in place, and any
+    // other size is computed once into a temporary.
+    let size_slot = if constant_int_in(size, Some(facades)).is_some() {
+        None
+    } else if let Expr::GetLocal { id, .. } = size
+        && *id != STACKED
+        && code.slots.contains_key(id)
+        && !code.shared_locals.contains(id)
+        && !code.var_locals.contains(id)
+    {
+        None
+    } else {
+        if expression(code, facades, size)? != "I" {
+            return Err("an array size that is not an Int is not lowered yet".to_owned());
+        }
+        let slot = code.temporary("I");
+        code.store("I", slot);
+        Some(slot)
+    };
+    let push_size = |code: &mut Code<'a>| match (size_slot, size) {
+        (Some(slot), _) => code.load("I", slot),
+        (None, Expr::GetLocal { id, .. }) => {
+            let (slot, _) = code.slot_of(*id);
+            code.load("I", slot);
+        }
+        (None, _) => code.push_int(constant_int_in(size, Some(facades)).unwrap_or(0)),
+    };
+    // The array is created with the size, and kept in a temporary.
+    push_size(code);
+    new_array(code, &element);
+    let result = code.temporary(&array);
+    code.store(&array, result);
+    // `while (index < size) { val i = index; array[i] = init(i); index++ }`
+    let head = code.here();
+    let finish = code.new_label();
+    code.load("I", index);
+    // A bound of `0` is tested with `ifge`, as kotlinc tests `i < 0` (`Array(0) { }`).
+    if constant_int_in(size, Some(facades)) == Some(0) {
+        code.insn(Insn::Jump(op::IFGE, finish));
+    } else {
+        push_size(code);
+        code.insn(Insn::Jump(op::IF_ICMPGE, finish));
+    }
+    let parameter = code.temporary("I");
+    code.load("I", index);
+    code.store("I", parameter);
+    code.alias(init.parameters[0], parameter, "I");
+    code.load(&array, result);
+    code.load("I", parameter);
+    let pushed = expression(code, facades, &init.body)?;
+    if pushed == "V" {
+        return Err(format!(
+            "an array constructor of {array} whose init returns Unit is not lowered yet (row 15u1b)"
+        ));
+    }
+    if is_reference(&element) {
+        // A primitive value is boxed into the reference element (`Integer.valueOf`).
+        if !is_reference(&pushed) {
+            crate::lambda::box_value(code, &pushed);
+        }
+    } else if pushed != element {
+        return Err(format!(
+            "an array constructor of {array} whose init returns {pushed} is not lowered yet (row 15u1b)"
+        ));
+    }
+    code.op(array_store_opcode(&element));
+    code.insn(Insn::Iinc(i32::from(index), 1));
+    code.insn(Insn::Jump(op::GOTO, head));
+    code.mark(finish);
+    code.load(&array, result);
+    code.close_scope(scope, finish);
+    Ok(array)
+}
+
+/// Whether an array's element type is a type parameter (`Array<T>`), whose erasure is not the element
+/// kotlinc creates.
+fn has_type_parameter(ty: &Type) -> bool {
+    matches!(ty, Type::Class { args, .. } if args.iter().any(|argument| matches!(argument, TypeArg::Type(_, Type::Param { .. }))))
+}
+
+/// Creates an array of `element` (a descriptor) with the size on the stack: `newarray` of a primitive,
+/// `anewarray` of a class or an array descriptor.
+fn new_array(code: &mut Code<'_>, element: &str) {
+    let atype = match element {
+        "Z" => op::T_BOOLEAN,
+        "C" => op::T_CHAR,
+        "F" => op::T_FLOAT,
+        "D" => op::T_DOUBLE,
+        "B" => op::T_BYTE,
+        "S" => op::T_SHORT,
+        "I" => op::T_INT,
+        "J" => op::T_LONG,
+        _ => {
+            let class = element
+                .strip_prefix('L')
+                .and_then(|name| name.strip_suffix(';'))
+                .unwrap_or(element)
+                .to_owned();
+            code.insn(Insn::Type(op::ANEWARRAY, class));
+            return;
+        }
+    };
+    code.insn(Insn::IntOp(op::NEWARRAY, atype));
+}
+
+/// `arrayOfNulls<T>(size)`: an array of `size` nulls of the element type of its result (`anewarray`, derived
+/// from kotlinc output: `anewarray String` for `arrayOfNulls<String>(3)`).
+// Kotlin: compiler/ir/backend.jvm/codegen/src/org/jetbrains/kotlin/backend/jvm/intrinsics/IrIntrinsicMethods.kt:arrayOfNulls
+fn array_of_nulls<'a>(
+    code: &mut Code<'a>,
+    facades: &Module<'a>,
+    size: &Expr<'a>,
+    ty: &Type,
+) -> Result<String, String> {
+    let array = descriptor(ty)?;
+    let element = array
+        .strip_prefix('[')
+        .ok_or_else(|| format!("arrayOfNulls of {array} is not lowered yet (row 15u1b)"))?
+        .to_owned();
+    if has_type_parameter(ty) || element == "V" {
+        return Err(format!(
+            "arrayOfNulls of {array} is not lowered yet (row 15u1b)"
+        ));
+    }
+    if expression(code, facades, size)? != "I" {
+        return Err("an array size that is not an Int is not lowered yet".to_owned());
+    }
+    new_array(code, &element);
+    Ok(array)
+}
+
+/// The store of an array element: `iastore` for `int`, `aastore` for a reference (derived from the element).
+fn array_store_opcode(element: &str) -> i32 {
+    match element {
+        "Z" | "B" => op::BASTORE,
+        "C" => op::CASTORE,
+        "S" => op::SASTORE,
+        "I" => op::IASTORE,
+        "J" => op::LASTORE,
+        "F" => op::FASTORE,
+        "D" => op::DASTORE,
+        _ => op::AASTORE,
     }
 }
 

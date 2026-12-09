@@ -1786,7 +1786,21 @@ impl<'a> Module<'a> {
             .classpath
             .class_file(part)?
             .ok_or_else(|| format!("the class {part} of an inline function is not found"))?;
-        let method = Rc::new(library::load(&bytes, part, name, descriptor)?);
+        let mut method = library::load(&bytes, part, name, descriptor)?;
+        // The `@InlineOnly` of a property's getter is on its synthetic `getX$annotations(P)V` method, not on
+        // the getter (derived from the stdlib's `MathJVM.kt` `absoluteValue`), so the getter is inline-only too.
+        if !method.inline_only
+            && let Some(close) = descriptor.find(')')
+            && let Ok(annotations) = library::load(
+                &bytes,
+                part,
+                &format!("{name}$annotations"),
+                &format!("{}V", &descriptor[..=close]),
+            )
+        {
+            method.inline_only = annotations.inline_only;
+        }
+        let method = Rc::new(method);
         self.libraries.borrow_mut().insert(key, Rc::clone(&method));
         Ok(method)
     }
