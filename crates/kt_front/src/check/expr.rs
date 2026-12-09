@@ -1593,6 +1593,20 @@ impl<'s, 'a> Checker<'s, 'a> {
         line: u32,
     ) -> Result<Expr<'a>, String> {
         let target = self.expr(operand, None)?;
+        // kotlinc refuses an increment of a `val`, a parameter or a nullable value, as an error.
+        let reassignable = match &target {
+            Expr::GetLocal { id, .. } => self.locals[*id as usize].kind == LocalKind::Var,
+            Expr::GetProperty {
+                property: PropertyTarget::Property(property),
+                ..
+            } => property.is_var,
+            _ => true,
+        };
+        if !reassignable || target.ty().is_marked_nullable() {
+            return Err(format!(
+                "line {line}: increment of a val, a parameter or a nullable value (kotlinc refuses it too)"
+            ));
+        }
         let name = if operator == "++" { "inc" } else { "dec" };
         let call = self.operator_call(target.clone(), name, Vec::new(), None, line)?;
         let Expr::Call { function, ty, .. } = call else {
@@ -3191,6 +3205,15 @@ impl<'s, 'a> Checker<'s, 'a> {
         self.branch_depth = saved_branch_depth;
         self.lambda_depth -= 1;
         let mut body = block_result?;
+        // An increment that is the lambda's result is lowered by kotlinc with a temporary that rmt does not
+        // reproduce (`run { x++ }`, row 15r44c), so it stays refused.
+        if let Expr::Block { statements, .. } = &body
+            && let Some(Statement::Expr(Expr::IncDec { line, .. })) = statements.last()
+        {
+            return Err(format!(
+                "line {line}: an increment as the result of a lambda is not lowered yet (row 15r44c)"
+            ));
+        }
         if let Expr::Block { statements, .. } = &mut body {
             statements.splice(0..0, destructured);
         }

@@ -674,6 +674,18 @@ pub fn lambda<'a>(
     facades: &Module<'a>,
     lambda: &Lambda<'a>,
 ) -> Result<String, String> {
+    lambda_with(code, facades, lambda, false)
+}
+
+/// `boxed_inputs`: the lambda is the function value of a wrapper (`sam_via_function`), whose primitive
+/// parameters are their wrappers in its method (`Integer` for the `V = Int` of `HashMap<String, Int>`),
+/// each use unboxing them (derived from kotlinc output, `mapint15s4i9`).
+fn lambda_with<'a>(
+    code: &mut Code<'a>,
+    facades: &Module<'a>,
+    lambda: &Lambda<'a>,
+    boxed_inputs: bool,
+) -> Result<String, String> {
     // A lambda is on the line of the call around it, or on its own line outside a call (and as a SAM
     // conversion), marked before its captured values are loaded.
     // Kotlin: compiler/ir/backend.jvm/lower/src/org/jetbrains/kotlin/backend/jvm/lower/PatchLambdaOffsetsLowering.kt:visitRichFunctionReference
@@ -694,7 +706,7 @@ pub fn lambda<'a>(
         plain.sam = None;
         plain.sam_via_function = false;
         // The function value's parameter types are the front end's (`check/call.rs`, the SAM conversion of an argument).
-        let function = self::lambda(code, facades, &plain)?;
+        let function = lambda_with(code, facades, &plain, true)?;
         let result = if returns_type_parameter(&sam.return_type) {
             let (_, ret) = function_types(&lambda.ty)?;
             Some(boxed(&code::descriptor(&ret)?))
@@ -756,8 +768,11 @@ pub fn lambda<'a>(
                 && code.frames.is_empty()
                 && let Some(pre) = lambda.lambda_ordinal
             {
-                facades.reserve_lambda(&code.owner, &code.function_name, pre);
-                pre
+                // A wrapper of a function value before this lambda took an ordinal too (`collectToMap$lambda$1`
+                // is the wrapper, the lambda after it is `$lambda$2`; derived from kotlinc output, `gensam15s4i6b2`).
+                let ordinal = pre + code.function_value_wrappers;
+                facades.reserve_lambda(&code.owner, &code.function_name, ordinal);
+                ordinal
             } else {
                 code.next_lambda_index(facades)
             };
@@ -897,7 +912,11 @@ pub fn lambda<'a>(
         &params[..]
     };
     for (id, ty) in lambda.parameters.iter().zip(declared) {
-        let descriptor = code::descriptor(ty)?;
+        let mut descriptor = code::descriptor(ty)?;
+        if boxed_inputs && boxed(&descriptor) != descriptor {
+            descriptor = boxed(&descriptor);
+            body.boxed_locals.insert(*id);
+        }
         if body.names.get(id).map(String::as_str) == Some("_") {
             body.unnamed_parameter(*id, &descriptor);
         } else {
@@ -1114,6 +1133,7 @@ fn sam_wrapper<'a>(
     line: u32,
 ) -> Result<String, String> {
     let ordinal = code.next_lambda_index(facades);
+    code.function_value_wrappers += 1;
     let name = if code.is_lambda {
         format!("{}${ordinal}", code.function_name)
     } else {

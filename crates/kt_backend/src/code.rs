@@ -536,9 +536,15 @@ pub struct Code<'a> {
     pub(crate) initializer_value: bool,
     /// Whether the next call is the value of a statement (set by the statement, taken by the call).
     pub(crate) statement_call: bool,
+    /// The address of the expression statement being lowered, when it is a call (`statement_after`),
+    /// so that a Java generic call that is a statement is recognised at its own lowering.
+    pub(crate) discarded_java_call: usize,
     /// Whether the increment lowered next is a statement (its value is discarded): a postfix `count++`
     /// then loads no value after its store (`increment_property`).
     pub(crate) statement_increment: bool,
+    /// The locals that a lambda body takes as captured parameters (by value): an increment of one is
+    /// refused, since its write would not reach the enclosing function (row 15r44b).
+    pub(crate) captured_parameters: std::collections::HashSet<LocalId>,
     /// Whether the call being lowered is a branch's value of an `if` statement that is a wide inline result
     /// (`use { it.available().toLong() }`): kotlinc boxes it and stores the box, with nothing loaded.
     pub(crate) boxed_branch: bool,
@@ -557,6 +563,9 @@ pub struct Code<'a> {
     /// The parameters of a lambda converted to a Java SAM method, which are platform types though the
     /// front end gives them a non-null type (`check_platform_local`).
     pub(crate) platform_parameters: HashSet<LocalId>,
+    /// The primitive parameters of a function value (a lambda given through a wrapper) that are
+    /// `Integer`-like in its method: each load unboxes them (`load_local`).
+    pub(crate) boxed_locals: HashSet<LocalId>,
     /// The `var` locals (a platform `var` given for a primitive parameter is refused, row 15r35aq16).
     pub(crate) var_locals: HashSet<LocalId>,
     /// The end of the parameter slots of the inlined lambda lowered last, which an expansion that keeps
@@ -723,6 +732,9 @@ pub struct Code<'a> {
     /// How many references with a class the body being lowered has made, in order: the ordinal of the
     /// next one, which names it in the body of a public inline function (`Module::inline_reference`).
     pub(crate) reference_ordinal: u32,
+    /// The wrapper methods of function values made in this method so far: each takes a lambda ordinal, which
+    /// the lambdas after it count on from (`lambda.rs:lambda_with`).
+    pub(crate) function_value_wrappers: u32,
     /// Whether the safe access being lowered fuses with its elvis: its value is never null, so it
     /// needs no temporary of its own (`IfNullExpressionsFusionLowering`).
     pub(crate) safe_fused: bool,
@@ -2224,6 +2236,7 @@ impl<'a> Code<'a> {
         start: usize,
     ) -> u16 {
         let slot = self.skip_holes();
+        self.captured_parameters.insert(id);
         self.slots.insert(id, (slot, descriptor.to_owned()));
         self.parameters.push(LocalVariableNode {
             name,
@@ -4106,6 +4119,15 @@ fn expression_value<'a>(
     {
         let wanted = descriptor(&expr.ty())?;
         if matches!(wanted.as_str(), "I" | "Z" | "C" | "J" | "D" | "F") {
+            // The result of a Java generic member that is a statement is popped as the `Object` it is: kotlinc
+            // neither checks nor unboxes it (`map.put(k, 1)`, `map.merge(..) { }` on `Int` values; derived from
+            // kotlinc output, `mapint15s4i9`).
+            if code.discarded_java_call == std::ptr::from_ref(expr) as usize
+                && let Expr::Call { function, .. } = expr
+                && matches!(function.origin, Origin::Java)
+            {
+                return Ok(OBJECT_DESCRIPTOR.to_owned());
+            }
             // The line written after an inline call's expansion stays at the unboxing's cast
             // (derived from kotlinc output: `?.let(check) == true`).
             let inline = function.flags.inline && function.flags.body_class.is_some();
@@ -6427,6 +6449,9 @@ fn expression_inner<'a>(
             ..
         } => {
             let discarded = std::mem::take(&mut code.statement_increment);
+            if let Expr::GetLocal { id, .. } = &**target {
+                return increment_local(code, *id, &function.name, *prefix, discarded, *line);
+            }
             increment_property(code, facades, target, &function.name, *prefix, discarded, *line)
         }
         other => Err(format!("unsupported expression at line {}", other.line())),
@@ -8195,7 +8220,9 @@ fn increment_property<'a>(
         ..
     } = target
     else {
-        return Err(format!("unsupported expression at line {line}"));
+        return Err(format!(
+            "line {line}: increment of a member or other target is not lowered yet (row 15r44a)"
+        ));
     };
     let refused = || {
         format!(
@@ -8322,6 +8349,127 @@ fn increment_property<'a>(
     code.load("I", slot);
     code.free_temporaries(saved);
     Ok("I".to_owned())
+}
+
+/// `x++`, `++x`, `x--`, `--x` on a local of a primitive type (row 15r44). Derived from kotlinc output
+/// (fixtures `incdec15r44`, scratch probes `int`, `prim`):
+/// - `Int`: `iinc` for a statement (postfix or prefix), `iinc; iload` for a prefix value, `iload; iinc`
+///   for a postfix value. No temporary.
+/// - `Long`, `Double`, `Float`, `Short`, `Byte`, `Char`: a postfix keeps the old value in a temporary,
+///   `tmp = x; x = tmp + d; tmp` (a statement loads nothing after the store, a value loads `tmp`); a prefix
+///   is `x = x + d; x` (a statement loads nothing). The constant is `lconst_1` or `ldc2_w -1` for `Long`,
+///   `dconst_1` or `ldc -1.0` for `Double`, `fconst_1` or `ldc -1.0` for `Float`, and `iconst_1` or `iconst_m1`
+///   for the int stack; `Short`, `Byte`, `Char` narrow with `i2s`, `i2b`, `i2c`.
+///
+/// A temporary's slot is free after its last load (`free_temporaries`), as in `increment_property`.
+/// Captured locals stay refused (row 15r44b), other types (user `inc`) stay refused (row 15r44e).
+fn increment_local<'a>(
+    code: &mut Code<'a>,
+    id: LocalId,
+    function: &str,
+    prefix: bool,
+    discarded: bool,
+    line: u32,
+) -> Result<String, String> {
+    let refused =
+        || format!("line {line}: increment of this local is not lowered yet (row 15r44e)");
+    let Some((slot, descriptor)) = code.slots.get(&id).cloned() else {
+        return Err(format!(
+            "line {line}: increment of a captured local is not lowered yet (row 15r44b)"
+        ));
+    };
+    if code.captured_parameters.contains(&id) {
+        return Err(format!(
+            "line {line}: increment of a captured local is not lowered yet (row 15r44b)"
+        ));
+    }
+    if !matches!(
+        code.types.get(&id),
+        Some(Type::Class {
+            nullable: false,
+            ..
+        })
+    ) {
+        return Err(refused());
+    }
+    if code
+        .backing_field
+        .as_ref()
+        .is_some_and(|field| field.local == id)
+    {
+        return Err(refused());
+    }
+    let delta: i32 = if function == "inc" { 1 } else { -1 };
+    let narrow = match descriptor.as_str() {
+        "I" => None,
+        "J" | "D" | "F" => None,
+        "S" => Some(op::I2S),
+        "B" => Some(op::I2B),
+        "C" => Some(op::I2C),
+        _ => return Err(refused()),
+    };
+    let add_delta = |code: &mut Code<'a>| match descriptor.as_str() {
+        "J" => {
+            push_constant(code, &Constant::Long(i64::from(delta)), "J");
+            code.op(op::LADD);
+        }
+        "D" => {
+            push_constant(code, &Constant::Double(f64::from(delta)), "D");
+            code.op(op::DADD);
+        }
+        "F" => {
+            push_constant(code, &Constant::Float(delta as f32), "F");
+            code.op(op::FADD);
+        }
+        _ => {
+            code.push_int(delta);
+            code.op(op::IADD);
+            if let Some(narrowing) = narrow {
+                code.op(narrowing);
+            }
+        }
+    };
+    if descriptor == "I" {
+        if discarded {
+            code.insn(Insn::Iinc(i32::from(slot), delta));
+            return Ok("V".to_owned());
+        }
+        if prefix {
+            code.insn(Insn::Iinc(i32::from(slot), delta));
+            code.load("I", slot);
+        } else {
+            // The postfix value is the old value, loaded before the `iinc`.
+            code.load("I", slot);
+            code.insn(Insn::Iinc(i32::from(slot), delta));
+        }
+        return Ok("I".to_owned());
+    }
+    let saved = code.save_slots();
+    if prefix {
+        code.load(&descriptor, slot);
+        add_delta(code);
+        code.store(&descriptor, slot);
+        if discarded {
+            code.free_temporaries(saved);
+            return Ok("V".to_owned());
+        }
+        code.load(&descriptor, slot);
+        code.free_temporaries(saved);
+        return Ok(descriptor);
+    }
+    code.load(&descriptor, slot);
+    let temp = code.temporary(&descriptor);
+    code.store(&descriptor, temp);
+    code.load(&descriptor, temp);
+    add_delta(code);
+    code.store(&descriptor, slot);
+    if discarded {
+        code.free_temporaries(saved);
+        return Ok("V".to_owned());
+    }
+    code.load(&descriptor, temp);
+    code.free_temporaries(saved);
+    Ok(descriptor)
 }
 
 /// An assignment to a Java property that has a setter `setX`, called on the receiver's class.
@@ -9146,6 +9294,28 @@ pub(crate) fn expr_start_line(expr: &Expr<'_>) -> u32 {
             if inner != 0 { inner } else { expr.line() }
         }
         _ => expr.line(),
+    }
+}
+
+/// kotlinc marks the call's line again when an inline receiver's expansion ended the line and no
+/// entry was written since (`xs.apply { add(1) }.flatten()`, `xs.apply { add(1) }.isEmpty()`), as
+/// after the getter's inline receiver (`Expr::Call` in `getter`). Only for calls without arguments:
+/// with one, kotlinc marks before the argument that is not a local load, and a boxed argument moves
+/// the mark (`indexOf(1)`, `plusElement(v())`), which is not derived yet (row 15s7g4).
+// Kotlin: compiler/ir/backend.jvm/codegen/src/org/jetbrains/kotlin/backend/jvm/codegen/LineNumberMapper.kt:markLineNumberAfterInlineIfNeeded
+fn mark_after_inline_receiver(
+    code: &mut Code<'_>,
+    receiver: &Expr<'_>,
+    args: &[Argument<'_>],
+    call_line: u32,
+) {
+    if call_line != 0
+        && args.is_empty()
+        && matches!(receiver, Expr::Call { function, .. } if function.flags.inline)
+        && code.line_reset_at == Some(code.line_count())
+    {
+        let mapped = code.map_line(call_line);
+        code.line_mark(mapped);
     }
 }
 
@@ -11313,6 +11483,7 @@ fn call_member<'a>(
         code.line(call_line);
     }
     let mask = arguments_with_lines(code, facades, function, args, call_line, true, true)?;
+    mark_after_inline_receiver(code, receiver, args, call_line);
     // The `invoke` of a class that implements a function type returns the boxed result.
     let boxed_invoke = function.name == "invoke"
         && matches!(&function.owner, Owner::Class(declaring)
@@ -11681,12 +11852,14 @@ fn call_static_member<'a>(
     let return_part = &descriptor[close + 1..];
     let owner = declaring.internal_name();
     if mask == 0 {
+        // A static method of a Java interface is an `InterfaceMethod` (`Comparator.comparing`, `Stream.of`).
+        let interface = owner_is_interface(facades, declaring);
         code.insn(Insn::Method(
             op::INVOKESTATIC,
             owner,
             method_name(function),
             descriptor.clone(),
-            false,
+            interface,
         ));
     } else {
         code.push_int(mask as i32);
@@ -11790,6 +11963,7 @@ fn call_static_extension<'a>(
         code.line(call_line);
     }
     let mask = arguments_with_lines(code, facades, function, args, call_line, true, true)?;
+    mark_after_inline_receiver(code, receiver, args, call_line);
     let descriptor = function_descriptor(function)?;
     let return_part = descriptor[descriptor
         .rfind(')')
@@ -12012,12 +12186,14 @@ fn call_static<'a>(
     let mask = arguments_with_lines(code, facades, function, args, call_line, true, true)?;
     no_defaults(mask, &function.name)?;
     let descriptor = java_member_descriptor(function)?;
+    // A static method of a Java interface is an `InterfaceMethod` (`Comparator.comparing`).
+    let interface = facades.is_interface(owner);
     code.insn(Insn::Method(
         op::INVOKESTATIC,
         owner.to_owned(),
         method_name(function),
         descriptor.clone(),
-        false,
+        interface,
     ));
     Ok(descriptor[descriptor
         .rfind(')')
@@ -15641,6 +15817,7 @@ fn statement_after<'a>(
             let saved = code.save_slots();
             // The value of a call that is a statement is discarded, which its expansion does not load.
             code.statement_call = matches!(expr, Expr::Call { .. });
+            code.discarded_java_call = std::ptr::from_ref(expr) as usize;
             code.statement_increment = matches!(expr, Expr::IncDec { .. });
             // A safe inline call is nullable, so a wide value of its lambda is boxed (`body?.use { it.copyTo(o) }`).
             code.boxed_branch |=
@@ -15648,13 +15825,27 @@ fn statement_after<'a>(
             code.elvis_statement = matches!(expr, Expr::Elvis { .. });
             let pushed = expression(code, facades, expr);
             code.statement_call = false;
+            code.discarded_java_call = 0;
             code.statement_increment = false;
             code.boxed_branch = false;
             code.elvis_statement = false;
             let pushed = pushed?;
-            if matches!(expr, Expr::Call { function, .. } if !function.flags.inline) {
+            let pushed = if matches!(expr, Expr::Call { function, .. } if !function.flags.inline) {
+                // The discarded result of a function value's `invoke` is popped as its erased `Object`:
+                // kotlinc does not unbox it (`f()` with `val f = { 5 }`, `g()` with `g: () -> Int`,
+                // `h(1)`, `prop()`, `f.invoke()`; derived from kotlinc output, row 15r19q4).
+                let unboxed = !pushed.starts_with(['L', '['])
+                    && is_function_invoke(expr)
+                    && code.drop_unbox();
                 code.drop_discarded_result_cast();
-            }
+                if unboxed {
+                    "Ljava/lang/Object;".to_owned()
+                } else {
+                    pushed
+                }
+            } else {
+                pushed
+            };
             // A safe call whose `Unit` value is discarded pushes nothing on either path.
             let pushed = if matches!(expr, Expr::Call { safe: true, .. })
                 && pushed == "Lkotlin/Unit;"
@@ -15794,10 +15985,17 @@ fn statement_after<'a>(
             }
             // A reordered argument's temporary of a non-null type checks a platform value (`named =
             // Duration.between(..)`), as kotlinc's temporary holds it with its not-null cast.
-            if code
-                .names
-                .get(id)
-                .is_some_and(|name| name.starts_with("<tmp>"))
+            // A JDK member's enhanced non-null result (`Optional.of`) stored in a local is checked as well, under
+            // its text (derived from kotlinc output, `optsam15s4i6`); an ordinary platform value is not.
+            let enhanced_value = matches!(
+                value.ty(),
+                Type::Class { nullable: false, ref meta, .. } if meta.is_enhanced()
+            );
+            if (enhanced_value
+                || code
+                    .names
+                    .get(id)
+                    .is_some_and(|name| name.starts_with("<tmp>")))
                 && matches!(
                     code.types.get(id),
                     Some(Type::Class {
@@ -18628,6 +18826,28 @@ pub fn load_local<'a>(code: &mut Code<'a>, id: LocalId) -> Result<String, String
     }
     if let Some((slot, descriptor)) = code.slots.get(&id).cloned() {
         code.load(&descriptor, slot);
+        if code.boxed_locals.contains(&id) {
+            // Unboxed at each use, as kotlinc reads a boxed parameter (`Integer.intValue`).
+            let (method, primitive) = match descriptor.as_str() {
+                "Ljava/lang/Integer;" => ("intValue", "I"),
+                "Ljava/lang/Long;" => ("longValue", "J"),
+                "Ljava/lang/Double;" => ("doubleValue", "D"),
+                "Ljava/lang/Float;" => ("floatValue", "F"),
+                "Ljava/lang/Byte;" => ("byteValue", "B"),
+                "Ljava/lang/Short;" => ("shortValue", "S"),
+                "Ljava/lang/Boolean;" => ("booleanValue", "Z"),
+                "Ljava/lang/Character;" => ("charValue", "C"),
+                other => return Ok(other.to_owned()),
+            };
+            code.insn(Insn::Method(
+                op::INVOKEVIRTUAL,
+                descriptor[1..descriptor.len() - 1].to_owned(),
+                method.to_owned(),
+                format!("(){primitive}"),
+                false,
+            ));
+            return Ok(primitive.to_owned());
+        }
         return Ok(descriptor);
     }
     let (name, descriptor) = code

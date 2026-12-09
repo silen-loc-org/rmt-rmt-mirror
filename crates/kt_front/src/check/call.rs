@@ -2184,7 +2184,27 @@ impl<'s, 'a> Checker<'s, 'a> {
                             // override of one (`MutableSet.removeIf`, `ConcurrentHashMap.computeIfAbsent`),
                             // takes the lambda as a function value that is then converted (derived
                             // from kotlinc output, `samcheck15s4i`, `mapsam15s4i5`).
-                            converted.sam_via_function = mapped_interface.is_some();
+                            // A Java SAM whose type has an `in` projection (`Predicate<? super T>`, `Function<?
+                            // super T, ..>`, `Consumer<? super T>`) is not an indy SAM conversion for kotlinc: a
+                            // non-invariant projection is an ABI hazard, so the lambda is a function value that a
+                            // wrapper adapts. A `? extends` and a `? super Any` are not projections there (derived
+                            // from kotlinc output, `optsam15s4i6`, `gensam15s4i6`, `anysam15s4i6`).
+                            // Kotlin: compiler/ir/backend.jvm/lower/src/org/jetbrains/kotlin/backend/jvm/lower/indy/LambdaMetafactoryArguments.kt:getLambdaMetafactoryArguments
+                            let java_in_projection = candidate.function.origin == Origin::Java
+                                && converted.sam.as_ref().is_some_and(|(_, sam)| sam.origin == Origin::Java)
+                                && matches!(
+                                    match &target {
+                                        Type::Flexible(lower, _) => lower.as_ref(),
+                                        other => other,
+                                    },
+                                    Type::Class { args, .. }
+                                        if args.iter().any(|arg| matches!(
+                                            arg,
+                                            TypeArg::Type(Variance::In, bound)
+                                                if !is_non_null_any(bound)
+                                        ))
+                                );
+                            converted.sam_via_function = mapped_interface.is_some() || java_in_projection;
                             if let Some(function) = self.sam_function_type(&target)? {
                                 converted.ty = function;
                             }
@@ -2234,8 +2254,24 @@ impl<'s, 'a> Checker<'s, 'a> {
                                             None => false,
                                         }
                                     }
-                                    None => false,
+                                    // A JDK member that is not a mapped one has platform parameters on any
+                                    // receiver (a static Java method has none to check, `Wild.r1`).
+                                    None => mapped_interface.is_none(),
                                 };
+                                // `Optional.ifPresent`: a Unit-valued function on an instance of a Java class
+                                // checks its non-null inputs in kotlinc, while `Optional.map`, `filter` and
+                                // `Stream.map` do not (derived from kotlinc output, `optifpresent15s4i6`). The rule
+                                // for the Unit case is not found: refused (row 15s4i11).
+                                if mapped_interface.is_none()
+                                    && candidate.dispatch.is_some()
+                                    && result.is_class(&kotlin("Unit"))
+                                    && inputs.iter().any(|input| matches!(input, Type::Class { nullable: false, .. }))
+                                {
+                                    return Err(format!(
+                                        "a lambda given to `{}` (a Unit-valued Java SAM on an instance) is not supported yet: its input checks are not known (row 15s4i11)",
+                                        candidate.function.name
+                                    ));
+                                }
                                 let inputs = inputs
                                     .into_iter()
                                     .enumerate()
@@ -2855,4 +2891,15 @@ fn without_platform_args(ty: &Type) -> Type {
 /// Whether a candidate is generic (its function has type parameters).
 fn a_types_generic(candidate: &Applicable<'_, '_>) -> bool {
     !candidate.candidate.function.type_params.is_empty()
+}
+
+/// Whether a type is `Any` (nullable or not): a `? super Any` of a Java SAM type is not a projection for
+/// kotlinc (`Optional<Any>.map` and `Optional<Any?>.map` are indy SAM conversions; `Optional<String?>.map`
+/// is not), derived from kotlinc output, `gensam15s4i6e`, `gensam15s4i6f`.
+fn is_non_null_any(ty: &Type) -> bool {
+    match ty {
+        Type::Flexible(lower, _) => is_non_null_any(lower),
+        Type::Class { id, .. } => *id == kotlin("Any"),
+        _ => false,
+    }
 }
