@@ -10127,9 +10127,12 @@ fn call_static_extension<'a>(
     }
     let pushed = pushed?;
     check_platform_local(code, receiver, receiver_type);
+    // A type-parameter receiver is not checked (`Duration.between(..).coerceAtLeast(..)`); derived from
+    // kotlinc output (probe `genrecv15s8s`), the upstream rule was not fetched.
     if let Some(text) = platform_text(receiver)
         && (pushed.starts_with('L') || pushed.starts_with('['))
         && !is_nullable(receiver_type)
+        && !matches!(receiver_type, Type::Param { .. })
     {
         code.op(op::DUP);
         code.insn(Insn::Ldc(Constant::String(text)));
@@ -15258,8 +15261,18 @@ fn safe_access_link<'a>(
             code.op(op::NOP);
             code.call_line_marked = true;
         }
+        // The temporary's load of an inline receiver (`it.p.takeIf { }?.let { }`) is on the line where the
+        // receiver starts, not on the call's line (derived from kotlinc output, `takelet15s5d`: `line 4`
+        // at the `aload` of the unboxed `let` parameter).
+        // Kotlin: compiler/ir/backend.jvm/codegen/src/org/jetbrains/kotlin/backend/jvm/codegen/ExpressionCodegen.kt:visitVariable
         if marks {
-            code.line(receiver_line);
+            let inline_receiver = matches!(link, Expr::Call { function, .. } if function.flags.inline)
+                && receiver_start != 0;
+            code.line(if inline_receiver {
+                receiver_start
+            } else {
+                receiver_line
+            });
         }
         code.load(&receiver_descriptor, slot);
         // The access marks its own line at its first instruction; an extension call whose receiver
