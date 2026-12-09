@@ -7954,6 +7954,79 @@ pub(crate) fn function_bridge_named(
     ))
 }
 
+/// The bridge of a SAM conversion's class: the erased abstract method (`run(Object, String)Object`) calls the
+/// method with the declared parameter types. Each parameter whose erased type differs from the target's gets a
+/// `checkcast` (`String` for `Object`), and the parameters keep the declared names (`a`, `b`), as kotlinc writes them.
+// Kotlin: compiler/backend/src/org/jetbrains/kotlin/codegen/inline/AnonymousObjectTransformer.kt:doTransform (derived from kotlinc output, fixture inlclass15g6fb2)
+pub(crate) fn sam_bridge(
+    class: &str,
+    line: u32,
+    erased: &str,
+    (target_name, target): (&str, &str),
+    names: &[String],
+) -> Result<MethodNode, String> {
+    let erased_params =
+        crate::lambda::split_descriptor_params(&erased[1..erased.rfind(')').unwrap_or(0)]);
+    let target_params =
+        crate::lambda::split_descriptor_params(&target[1..target.rfind(')').unwrap_or(0)]);
+    let target_return = &target[target.rfind(')').unwrap_or(0) + 1..];
+    let erased_return = &erased[erased.rfind(')').unwrap_or(0) + 1..];
+    let mut code = Code::default();
+    let start = code.new_label();
+    code.mark(start);
+    code.this_local(class, start);
+    code.line(line);
+    let mut slots = Vec::new();
+    for (index, descriptor) in erased_params.iter().enumerate() {
+        let name = names
+            .get(index)
+            .cloned()
+            .unwrap_or_else(|| format!("p{}", index + 1));
+        slots.push(code.anonymous_parameter(&name, descriptor, start));
+    }
+    code.insn(Insn::Var(op::ALOAD, 0));
+    for (index, slot) in slots.iter().enumerate() {
+        code.insn(Insn::Var(op::ALOAD, i32::from(*slot)));
+        let (erased_param, target_param) = (&erased_params[index], &target_params[index]);
+        if erased_param == target_param {
+            continue;
+        }
+        if let Some(internal) = target_param
+            .strip_prefix('L')
+            .and_then(|rest| rest.strip_suffix(';'))
+            && internal != "java/lang/Object"
+        {
+            code.insn(Insn::Type(op::CHECKCAST, internal.to_owned()));
+        }
+    }
+    code.insn(Insn::Method(
+        op::INVOKEVIRTUAL,
+        class.to_owned(),
+        target_name.to_owned(),
+        target.to_owned(),
+        false,
+    ));
+    // A reference result is returned as it is (no cast in the bridge); a primitive one is boxed.
+    if !target_return.starts_with('L')
+        && !target_return.starts_with('[')
+        && erased_return != target_return
+    {
+        crate::lambda::box_value(&mut code, target_return);
+    }
+    code.return_value(erased_return);
+    let end = code.new_label();
+    code.mark(end);
+    Ok(method(
+        op::ACC_PUBLIC | op::ACC_BRIDGE | op::ACC_SYNTHETIC,
+        target_name,
+        erased.to_owned(),
+        code,
+        end,
+        Vec::new(),
+        Vec::new(),
+    ))
+}
+
 /// The `@JvmOverloads` constructors of a primary constructor with defaults, as kotlinc's
 /// `JvmOverloadsAnnotationLowering` writes them: for `keep` from the count of defaulted parameters down to 0,
 /// a constructor with the parameters without a default and the first `keep` defaulted ones. It checks the

@@ -3290,6 +3290,18 @@ fn expand_call<'a>(
                         }
                         saved
                     });
+                    // kotlinc marks the call's line before the first argument that is not a plain
+                    // parameter load (`maxOf(x, 0)`: before the constant), so the body's start entry
+                    // moves there.
+                    if library.inline_only
+                        && !code.in_reference
+                        && !defer_call_line
+                        && index > 0
+                        && matches!(value, Expr::Const { .. })
+                        && !code.inside_condition
+                    {
+                        code.line_before_non_load(call_line);
+                    }
                     let pushed = expression(code, facades, value);
                     if let Some(saved) = late_frame {
                         let now = code.save_slots();
@@ -6729,8 +6741,16 @@ fn inline_lambda_body<'a>(
         }
         usize::from(popped)
     } else {
-        // A reference of another type (a generic getter's `Object`) is cast to the result.
-        crate::lambda::checkcast_result(code, &pushed, &result)?;
+        // A reference of another type (a generic getter's `Object`) is cast to the result. A primitive
+        // result read from an `Object` (`let`'s `R` is `Int`, `it.second`) is unboxed through `Number`, as
+        // kotlinc has it (derived from kotlinc output, `pairsafe15s1k`: `getSecond; checkcast Number; intValue`).
+        if pushed == "Ljava/lang/Object;"
+            && matches!(result.as_str(), "I" | "Z" | "C" | "J" | "D" | "F")
+        {
+            crate::lambda::unbox_result(code, &result)?;
+        } else {
+            crate::lambda::checkcast_result(code, &pushed, &result)?;
+        }
         let mut consumed = match unboxing(&result, following) {
             Some(()) => 2,
             None => 0,

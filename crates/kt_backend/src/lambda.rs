@@ -203,6 +203,32 @@ pub(crate) fn function_interface(ty: &Type) -> Result<String, String> {
     code::descriptor(ty)
 }
 
+/// The interface that a lambda's value implements: its function type's, or the functional interface it is
+/// converted to (`Get { }`).
+pub(crate) fn lambda_interface(lambda: &Lambda<'_>, ty: &Type) -> Result<String, String> {
+    match &lambda.sam {
+        Some((owner, _)) => Ok(format!("L{};", code::jvm_name(&owner.internal_name()))),
+        None => function_interface(ty),
+    }
+}
+
+/// The method of a lambda's class: `invoke`, or the abstract method of the functional interface.
+pub(crate) fn lambda_method(lambda: &Lambda<'_>) -> String {
+    match &lambda.sam {
+        Some((_, sam)) => code::method_name(sam),
+        None => "invoke".to_owned(),
+    }
+}
+
+/// The erased descriptor of a lambda's method, which its bridge has: `(Object, ...)Object` for a function
+/// type, the abstract method's erasure for a SAM conversion.
+pub(crate) fn lambda_erased(lambda: &Lambda<'_>, arity: usize) -> Result<String, String> {
+    match &lambda.sam {
+        Some((_, sam)) => code::function_descriptor(sam),
+        None => Ok(format!("({})Ljava/lang/Object;", OBJECT.repeat(arity))),
+    }
+}
+
 /// The return descriptor of a lambda: a `Unit` result is the `Unit` object, not `void`.
 pub(crate) fn lambda_return(ty: &Type) -> Result<String, String> {
     match ty {
@@ -647,9 +673,10 @@ pub fn lambda<'a>(
             .captures
             .iter()
             .all(|capture| matches!(capture, Capture::Local { .. }));
-    // A lambda of a public inline body may also capture the class's `this` or the extension receiver.
+    // A lambda of a public inline body may also capture the class's `this` or the extension receiver. A SAM
+    // conversion is a class of the body too, which implements the functional interface (`MainKt$inlSam$1`).
+    // Kotlin: compiler/ir/backend.jvm/lower/src/org/jetbrains/kotlin/backend/jvm/lower/FunctionReferenceLowering.kt
     let public_class_form = code.lambda_scope.is_empty()
-        && lambda.sam.is_none()
         && lambda.captures.iter().all(|capture| {
             matches!(
                 capture,
@@ -902,13 +929,14 @@ pub fn lambda<'a>(
     // The lambdas inside this one are methods of the class too, before this one, as kotlinc has them.
     let nested = std::mem::take(&mut body.lambdas);
     code.lambdas.extend(nested);
+    let jvm_name = code::lambda_method_name(&code.owner, &name);
     code.lambdas.push(MethodNode {
         access: if facades.is_interface(&code.owner) {
             op::ACC_PRIVATE | op::ACC_STATIC
         } else {
             op::ACC_PRIVATE | op::ACC_STATIC | op::ACC_FINAL
         },
-        name: name.clone(),
+        name: jvm_name.clone(),
         descriptor: method_descriptor.clone(),
         signature: None,
         exceptions: Vec::new(),
@@ -943,18 +971,11 @@ pub fn lambda<'a>(
     }
     // A lambda converted to a functional interface implements its abstract method, with its own
     // descriptor; a function type's lambda implements `invoke` of `FunctionN`, erased to `Object`.
-    let (interface, method, erased) = match &lambda.sam {
-        Some((owner, sam)) => (
-            format!("L{};", code::jvm_name(&owner.internal_name())),
-            code::method_name(sam),
-            code::function_descriptor(sam)?,
-        ),
-        None => (
-            function_interface(&lambda.ty)?,
-            "invoke".to_owned(),
-            format!("({})Ljava/lang/Object;", OBJECT.repeat(params.len())),
-        ),
-    };
+    let (interface, method, erased) = (
+        lambda_interface(lambda, &lambda.ty)?,
+        lambda_method(lambda),
+        lambda_erased(lambda, params.len())?,
+    );
     let instantiated = if lambda.sam.is_some() {
         let erased_close = erased.rfind(')').unwrap_or(0);
         let erased_params = split_descriptor_params(&erased[1..erased_close]);
@@ -985,7 +1006,7 @@ pub fn lambda<'a>(
     let implementation = Handle {
         tag: op::H_INVOKESTATIC,
         owner: code.owner.clone(),
-        name,
+        name: jvm_name,
         descriptor: method_descriptor,
         is_interface: facades.is_interface(&code.owner),
     };
@@ -1123,7 +1144,7 @@ fn sam_wrapper<'a>(
     Ok(interface)
 }
 
-fn split_descriptor_params(mut rest: &str) -> Vec<String> {
+pub(crate) fn split_descriptor_params(mut rest: &str) -> Vec<String> {
     let mut params = Vec::new();
     while !rest.is_empty() {
         let mut len = 0;

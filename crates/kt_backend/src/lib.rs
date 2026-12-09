@@ -102,6 +102,19 @@ fn compile_pass<'a>(
         })
         .collect();
     code::set_module_suffix(module.unwrap_or("main").replace('-', "_"));
+    code::set_multifile_parts(
+        files
+            .iter()
+            .enumerate()
+            .filter(|(_, file)| file.is_multifile())
+            .map(|(index, file)| (index, file.multifile_part_simple_name()))
+            .collect(),
+        files
+            .iter()
+            .filter(|file| file.is_multifile())
+            .map(|file| facade::facade_name(&file.package(), &file.multifile_part_simple_name()))
+            .collect(),
+    );
     let shared = module::Module::new(facades, &names, &lines, check, classpath, module);
     let seeded = seed.is_some();
     if let Some(records) = seed {
@@ -381,9 +394,15 @@ fn compile_pass<'a>(
     // The facade of each multifile class, with the stubs of its parts, in the order of the parts.
     let mut multifile_facades: Vec<(String, usize, Vec<String>, Vec<kt_asm::tree::MethodNode>)> =
         Vec::new();
+    // The facade of each part, by the part's internal name: calls to a part's public functions go to
+    // the facade, from every class.
+    let part_facades: std::collections::HashMap<String, String> = multifile_parts
+        .iter()
+        .map(|(part, (facade, _))| (part.clone(), facade.clone()))
+        .collect();
     for (index, mut class) in pending {
+        facade::multifile_calls_to_facade(&mut class, &part_facades);
         if let Some((facade, file_index)) = multifile_parts.get(&class.name) {
-            facade::multifile_calls_to_facade(&mut class, facade);
             let stubs = facade::multifile_stubs(&class);
             match multifile_facades
                 .iter_mut()
@@ -417,7 +436,9 @@ fn compile_pass<'a>(
     }
     for (facade_name, file_index, mut parts, methods) in multifile_facades {
         parts.sort();
-        let class = facade::multifile_facade(&facade_name, &names[file_index], &parts, methods);
+        // kotlinc writes the facade's `SourceFile` only for one part file; with several it has none.
+        let source_file = (parts.len() == 1).then(|| names[file_index].as_str());
+        let class = facade::multifile_facade(&facade_name, source_file, &parts, methods);
         outputs.push(Output {
             path: format!("{facade_name}.class"),
             bytes: class.to_bytes(),

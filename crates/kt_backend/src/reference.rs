@@ -18,7 +18,9 @@ use kt_metadata::METADATA_VERSION;
 use crate::code::{self, Code};
 use crate::data::method;
 use crate::facade::JAVA_8_MAJOR_VERSION;
-use crate::lambda::{boxed, function_interface, function_types, lambda_return};
+use crate::lambda::{
+    boxed, function_types, lambda_erased, lambda_interface, lambda_method, lambda_return,
+};
 use crate::module::Module;
 use kt_front::fir::{Capture, Lambda};
 
@@ -2068,7 +2070,7 @@ fn build_lambda_class<'a>(
     let header = copy_of.as_ref().map(|(_, header)| header.clone());
     let (parameters, ret) = function_types(&lambda.ty)?;
     let (generic_parameters_ty, generic_ret) = function_types(&lambda_ty)?;
-    let interface = function_interface(&lambda_ty)?;
+    let interface = lambda_interface(lambda, &lambda_ty)?;
     let interface_name = interface[1..interface.len() - 1].to_owned();
     let descriptors = parameters
         .iter()
@@ -2076,7 +2078,7 @@ fn build_lambda_class<'a>(
         .collect::<Result<Vec<_>, _>>()?;
     let return_descriptor = lambda_return(&ret)?;
     let method_descriptor = format!("({}){return_descriptor}", descriptors.concat());
-    let erased = format!("({})Ljava/lang/Object;", OBJECT.repeat(parameters.len()));
+    let erased = lambda_erased(lambda, parameters.len())?;
 
     let mut captured = Vec::new();
     // The generic signatures of the captured values: the field's, and the constructor parameter's with
@@ -2252,13 +2254,29 @@ fn build_lambda_class<'a>(
     } else {
         methods.push(invoke);
         if erased != method_descriptor {
-            methods.push(crate::class::function_bridge(
-                &name,
-                code.current_call_line.unwrap_or(lambda.line),
-                &erased,
-                &method_descriptor,
-                &descriptors,
-            )?);
+            let bridge_line = code.current_call_line.unwrap_or(lambda.line);
+            match &lambda.sam {
+                // A SAM conversion's bridge is on the conversion's own line, also in a copy (kotlinc: `line 7: 0`).
+                Some((_, sam)) => methods.push(crate::class::sam_bridge(
+                    &name,
+                    lambda.line,
+                    &erased,
+                    (&lambda_method(lambda), &method_descriptor),
+                    &sam.params
+                        .iter()
+                        .map(|p| p.name.clone())
+                        .collect::<Vec<_>>(),
+                )?),
+                None => methods.push(crate::class::function_bridge_named(
+                    &name,
+                    bridge_line,
+                    &erased,
+                    ("invoke", &method_descriptor),
+                    &descriptors,
+                    &[],
+                    None,
+                )?),
+            }
         }
     }
 
@@ -2378,10 +2396,16 @@ fn build_lambda_class<'a>(
         name: name.clone(),
         signature: (public || value)
             .then(|| {
-                Ok::<_, String>(format!(
-                    "Ljava/lang/Object;{}",
-                    code::supertype_generic(&lambda_ty, &code.type_names, Some(facades))?
-                ))
+                let supertype = match &lambda.sam {
+                    Some((owner, _)) => {
+                        sam_supertype(facades, &owner.internal_name(), &interface_name)
+                    }
+                    None => format!(
+                        "Ljava/lang/Object;{}",
+                        code::supertype_generic(&lambda_ty, &code.type_names, Some(facades))?
+                    ),
+                };
+                Ok::<_, String>(supertype)
             })
             .transpose()?,
         super_name: Some("java/lang/Object".to_owned()),
@@ -2512,6 +2536,24 @@ fn build_lambda_class<'a>(
         interface[1..interface.len() - 1].to_owned(),
     ));
     Ok(interface)
+}
+
+/// The generic signature of the supertype of a SAM conversion's class: the functional interface, raw, under the
+/// type parameters of the SAM constructor, which are the interface's own (`<A:Ljava/lang/Object;B:...>` for
+/// `Get<A, B>`, derived from kotlinc output, fixture `inlclass15g6fb2`).
+// Kotlin: compiler/backend/src/org/jetbrains/kotlin/codegen/inline/AnonymousObjectTransformer.kt:doTransform (derived from kotlinc output)
+fn sam_supertype(facades: &Module<'_>, owner: &str, interface: &str) -> String {
+    let parameters: String = facades
+        .class_type_scope(owner)
+        .iter()
+        .map(|(_, param)| format!("{param}:Ljava/lang/Object;"))
+        .collect();
+    let parameters = if parameters.is_empty() {
+        String::new()
+    } else {
+        format!("<{parameters}>")
+    };
+    format!("{parameters}Ljava/lang/Object;L{interface};")
 }
 
 /// The `invoke` of a lambda class: its body, lowered in the class (with the captured fields of its own
@@ -2682,7 +2724,7 @@ fn lower_lambda_invoke<'a>(
     let methods = std::mem::take(&mut body.lambdas);
     let mut invoke = method(
         op::ACC_PUBLIC | op::ACC_FINAL,
-        "invoke",
+        &lambda_method(lambda),
         method_descriptor.to_owned(),
         body,
         end,
@@ -2756,7 +2798,7 @@ pub fn inline_lambda_instance<'a>(
         return lambda_copy(code, facades, lambda, &owner_class, ordinal).map(Some);
     }
     let name = owner_class;
-    let interface = function_interface(&lambda.ty)?;
+    let interface = lambda_interface(lambda, &lambda.ty)?;
     let mut captured = Vec::new();
     for capture in &lambda.captures {
         let Capture::Local { id, .. } = capture else {

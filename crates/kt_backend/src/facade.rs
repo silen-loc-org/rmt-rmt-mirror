@@ -818,14 +818,31 @@ fn property_initializer<'a>(
         let Some(initializer) = &property.initializer else {
             continue;
         };
-        // A `null` initializer is what the field holds already, so kotlinc leaves it out.
-        if matches!(
-            initializer,
+        // A `null` initializer is what the field holds already, and so is a primitive field's `0`,
+        // `false` or `0.0`: kotlinc leaves those out (checked with kotlinc 2.4.21 on `Int`, `Boolean`,
+        // `Long`, `Double`, `Char`, `Float`, `Short`, `String?`). A boxed `Int?` field stores its `0`.
+        let default = match initializer {
             Expr::Const {
                 value: kt_front::fir::Constant::Null,
                 ..
+            } => true,
+            Expr::Const { value, .. } => {
+                code::descriptor(&property.symbol.ty)?.len() == 1
+                    && match value {
+                        kt_front::fir::Constant::Boolean(value) => !value,
+                        kt_front::fir::Constant::Int(value) => *value == 0,
+                        kt_front::fir::Constant::Long(value) => *value == 0,
+                        kt_front::fir::Constant::Short(value) => *value == 0,
+                        kt_front::fir::Constant::Byte(value) => *value == 0,
+                        kt_front::fir::Constant::Char(value) => *value == 0,
+                        kt_front::fir::Constant::Double(value) => value.to_bits() == 0,
+                        kt_front::fir::Constant::Float(value) => value.to_bits() == 0,
+                        _ => false,
+                    }
             }
-        ) {
+            _ => false,
+        };
+        if default {
             continue;
         }
         code::mark_field_line(&mut code, initializer);
@@ -3006,8 +3023,9 @@ pub fn multifile_stubs(part: &ClassNode) -> Vec<MethodNode> {
                 exceptions: Vec::new(),
                 visible_annotations: Vec::new(),
                 invisible_annotations: method.invisible_annotations.clone(),
-                visible_parameter_annotations: Vec::new(),
-                invisible_parameter_annotations: Vec::new(),
+                // The parameters keep the part's annotations (`@NotNull` / `@Nullable` on a `String`).
+                visible_parameter_annotations: method.visible_parameter_annotations.clone(),
+                invisible_parameter_annotations: method.invisible_parameter_annotations.clone(),
                 code: Some(CodeNode {
                     label_count: 2,
                     insns,
@@ -3020,23 +3038,26 @@ pub fn multifile_stubs(part: &ClassNode) -> Vec<MethodNode> {
         .collect()
 }
 
-/// Calls of the part's functions go to the facade, as kotlinc has them (`invokestatic p/q/Util.greet`).
-/// The part's own lambdas stay on the part.
-// Kotlin: compiler/ir/backend.jvm/lower/src/org/jetbrains/kotlin/backend/jvm/lower/GenerateMultifileFacades.kt:visitCall
-// (calls in a part are retargeted to the facade). Derived from kotlinc output: `main()` and the part's entry
-// point call `p/q/Util.greet` and `p/q/Util.main`.
-pub fn multifile_calls_to_facade(class: &mut ClassNode, facade: &str) {
-    let part = class.name.clone();
+/// Calls of a part's public functions go to its facade, from any class of the module, as kotlinc has
+/// them (`invokestatic p/q/Util.greet`, also from the other parts). A part's private functions and
+/// lambdas, whose names carry a `$`, stay on the part.
+// Kotlin: compiler/ir/backend.jvm/lower/src/org/jetbrains/kotlin/backend/jvm/lower/GenerateMultifileFacades.kt:UpdateFunctionCallSites.visitCall
+// (a call to a function with a delegate in the facade is redirected to it, in any file). Derived from kotlinc
+// output: `main()` and the part's entry point call `p/q/Util.greet` and `p/q/Util.main`.
+pub fn multifile_calls_to_facade(
+    class: &mut ClassNode,
+    parts: &std::collections::HashMap<String, String>,
+) {
     for method in &mut class.methods {
         let Some(code) = &mut method.code else {
             continue;
         };
         for insn in &mut code.insns {
             if let Insn::Method(op::INVOKESTATIC, owner, name, _, _) = insn
-                && *owner == part
+                && let Some(facade) = parts.get(owner.as_str())
                 && !name.contains('$')
             {
-                *owner = facade.to_owned();
+                *owner = facade.clone();
             }
         }
     }
@@ -3097,7 +3118,7 @@ fn return_opcode(descriptor: &str) -> i32 {
 // Derived from kotlinc output: `p/q/Util` has flags `0x0031`, `k=4`, `xi=48`, `d1=["p/q/Util__MainKt"]`.
 pub fn multifile_facade(
     facade: &str,
-    source_file: &str,
+    source_file: Option<&str>,
     parts: &[String],
     methods: Vec<MethodNode>,
 ) -> ClassNode {
@@ -3128,7 +3149,7 @@ pub fn multifile_facade(
         signature: None,
         super_name: Some("java/lang/Object".to_owned()),
         interfaces: Vec::new(),
-        source_file: Some(source_file.to_owned()),
+        source_file: source_file.map(str::to_owned),
         source_debug: None,
         outer: None,
         copy_order: false,

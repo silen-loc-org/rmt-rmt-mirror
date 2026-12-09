@@ -1343,6 +1343,45 @@ impl<'a> Code<'a> {
         }
     }
 
+    /// Moves the method's first line entry (the expression body's return line, at offset 0) to the
+    /// current position, writing `line` there, when only plain local loads were emitted since it and
+    /// the entry is on `line`. kotlinc marks an `@InlineOnly` call's line before the first argument
+    /// that is not a plain parameter load: `fun f(x: Int): Int = maxOf(x, 0)` has `line 1: 1` at
+    /// `iconst_0` (pc 1) and no entry at pc 0. Returns whether it moved.
+    // Kotlin: compiler/ir/backend.jvm/codegen/src/org/jetbrains/kotlin/backend/jvm/codegen/IrInlineCodegen.kt:genValueAndPut
+    pub fn line_before_non_load(&mut self, line: u32) -> bool {
+        let mapped = self.map_line(line);
+        let Some(&(label, last)) = self.lines.last() else {
+            return false;
+        };
+        if last != mapped {
+            return false;
+        }
+        let Some(at) = self
+            .insns
+            .iter()
+            .rposition(|insn| matches!(insn, Insn::Label(found) if *found == label))
+        else {
+            return false;
+        };
+        let only_loads = self.insns[at + 1..].iter().all(|insn| {
+            matches!(insn, Insn::Label(_))
+                || matches!(insn, Insn::Var(op, _) if matches!(*op, op::ILOAD | op::LLOAD | op::FLOAD | op::DLOAD | op::ALOAD))
+        });
+        // Only the method's first entry: the expression body's return line at offset 0.
+        let at_start = self.insns[..at]
+            .iter()
+            .all(|insn| matches!(insn, Insn::Label(_)));
+        if !only_loads || !at_start || self.insns.len() == at + 1 {
+            return false;
+        }
+        // Written again even when the entry before it has the same line.
+        self.lines.pop();
+        let label = self.here();
+        self.lines.push((label, mapped));
+        true
+    }
+
     pub fn last_line(&self) -> Option<u32> {
         self.lines.last().map(|&(_, line)| line)
     }
@@ -3264,6 +3303,40 @@ pub fn set_module_suffix(suffix: String) {
     MODULE_SUFFIX.with(|cell| *cell.borrow_mut() = suffix);
 }
 
+thread_local! {
+    /// The part class of each multifile file, by file index (`Util__MainKt`), for the private
+    /// top-level functions of the parts.
+    static MULTIFILE_PARTS: std::cell::RefCell<std::collections::HashMap<usize, String>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
+thread_local! {
+    /// The internal names of the part classes of the module (`p/q/Util__MainKt`).
+    static MULTIFILE_PART_CLASSES: std::cell::RefCell<std::collections::HashSet<String>> =
+        std::cell::RefCell::new(std::collections::HashSet::new());
+}
+
+/// Sets the part class of each multifile file, by file index, and the internal names of the parts.
+pub fn set_multifile_parts(
+    parts: std::collections::HashMap<usize, String>,
+    classes: std::collections::HashSet<String>,
+) {
+    MULTIFILE_PARTS.with(|cell| *cell.borrow_mut() = parts);
+    MULTIFILE_PART_CLASSES.with(|cell| *cell.borrow_mut() = classes);
+}
+
+/// The JVM name of a lambda's method in `owner`: a multifile part's lambda methods are private, so
+/// they take the part's simple name as suffix (`apply3$lambda$0$Util__MainKt`).
+// Kotlin: compiler/ir/backend.jvm/src/org/jetbrains/kotlin/backend/jvm/mapping/MethodSignatureMapper.kt:mangleMemberNameIfRequired
+// (`isInvisibleInMultifilePart`: a private member of a part, lambda bodies included).
+pub fn lambda_method_name(owner: &str, name: &str) -> String {
+    let part = MULTIFILE_PART_CLASSES.with(|classes| classes.borrow().contains(owner));
+    match owner.rsplit('/').next() {
+        Some(simple) if part => format!("{name}${simple}"),
+        _ => name.to_owned(),
+    }
+}
+
 /// The JVM name of a function: its name, with the mangling suffix when a parameter is a value class
 /// (`show-75PUH38`, see `mangle`) or when it is an `internal` member of a source class (`foo$mod`).
 pub fn method_name(function: &FunctionSymbol<'_>) -> String {
@@ -3288,6 +3361,16 @@ pub fn method_name(function: &FunctionSymbol<'_>) -> String {
         Some(suffix) => format!("{}-{suffix}", function.name),
         None => function.name.clone(),
     };
+    // A private top-level function of a multifile part is named `name$Part` (`hidden$Util__MainKt`).
+    // Kotlin: compiler/ir/backend.jvm/src/org/jetbrains/kotlin/backend/jvm/mapping/MethodSignatureMapper.kt:mangleMemberNameIfRequired
+    // (`isInvisibleInMultifilePart`: a private top-level function of a part, with the part's simple name as suffix).
+    if let Origin::Source { file } = function.origin
+        && !matches!(function.owner, Owner::Class(_))
+        && function.visibility == kt_front::symbols::Visibility::Private
+        && let Some(part) = MULTIFILE_PARTS.with(|parts| parts.borrow().get(&file).cloned())
+    {
+        name = format!("{name}${part}");
+    }
     if matches!(function.origin, Origin::Source { .. })
         && matches!(function.owner, Owner::Class(_))
         && function.visibility == kt_front::symbols::Visibility::Internal
@@ -3698,6 +3781,20 @@ fn expression_value<'a>(
         && crate::lambda::boxed(&wanted) == pushed
     {
         pushed = unbox_wrapper(code, &wanted);
+    }
+    // A `value!!` of a primitive whose wrapper was pushed (`p?.second!!` of a `Pair<String, Int>`) is
+    // unboxed after its `checkNotNull`, with the wrapper's accessor and no cast (derived from kotlinc
+    // output, `pairsafe15s1k`: `dup; checkNotNull; intValue`).
+    if let Expr::NotNull { .. } = expr
+        && let Ok(wanted) = descriptor(&expr.ty())
+        && !wanted.starts_with('L')
+        && pushed == crate::lambda::boxed(&wanted)
+        && pushed.starts_with('L')
+    {
+        let length = code.insns.len();
+        unbox_wrapper(code, &wanted);
+        code.insns.remove(length);
+        pushed = wanted;
     }
     // A local of a platform type of a primitive wrapper (`AtomicReference<Boolean>.get()`) is
     // stored as the wrapper, checked to it, and unboxed at each use (`booleanValue`), as kotlinc has it.
@@ -6607,7 +6704,20 @@ fn int_operation<'a>(
     let [Argument::Value(argument)] = args else {
         return Err("an Int operator takes one argument".to_owned());
     };
-    if expression(code, facades, receiver)? != "I" {
+    let mut left = expression(code, facades, receiver)?;
+    // An `Int` read from an erased generic (`it.second` of a `Pair<String, Int>`) is unboxed before the
+    // operator: through `Number` from an `Object`, as kotlinc has it (derived from kotlinc output,
+    // `pairsafe15s1k`: `getSecond; checkcast Number; intValue; iconst_1; iadd`).
+    if left != "I" && descriptor(&receiver.ty()).is_ok_and(|d| d == "I") {
+        left = if left == OBJECT_DESCRIPTOR {
+            crate::lambda::unbox_result(code, "I")?
+        } else if left == crate::lambda::boxed("I") {
+            unbox_wrapper(code, "I")
+        } else {
+            left
+        };
+    }
+    if left != "I" {
         return Err("an Int operator over other types is not lowered yet".to_owned());
     }
     if line != 0 && expands_inline(receiver) {
