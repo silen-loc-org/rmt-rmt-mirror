@@ -495,6 +495,8 @@ fn expand_with<'a>(
     if !with_lambda && !defer_call_line {
         code.line_again(call_line);
     }
+    // Kotlin: compiler/ir/backend.jvm/codegen/src/org/jetbrains/kotlin/backend/jvm/codegen/LineNumberMapper.kt:markLineNumberAfterInlineIfNeeded
+    code.source_reset_at = (with_lambda && !unit).then(|| code.line_count());
     let end = code.here();
     code.close_scope(scope, end);
     Ok(value)
@@ -750,6 +752,15 @@ pub fn invoke_lambda<'a>(
         let wanted = code::descriptor(&lambda_return)?;
         if matches!(wanted.as_str(), "I" | "Z" | "C" | "J" | "D" | "F") {
             value = crate::lambda::unbox_result(code, &wanted)?;
+        } else if wanted.starts_with('L') && wanted != "Ljava/lang/Object;" {
+            // A class return type (`{ it.first }` returning `String`) casts the erased value inside
+            // the body, as the lambda's function materializes its return value at its type
+            // (derived from kotlinc output: `prefname15s1e`, `lamcast15s1e`).
+            code.insn(Insn::Type(
+                op::CHECKCAST,
+                wanted[1..wanted.len() - 1].to_owned(),
+            ));
+            value = wanted;
         }
     }
     if receiver {

@@ -1229,6 +1229,12 @@ pub fn invoke<'a>(
     code.operands.truncate(operands_before);
     if moved && call_line != 0 {
         code.line(call_line);
+    } else if call_line != 0 && code.source_reset_at == Some(code.line_count()) {
+        // An argument that is an inline call with a lambda (`m(pick(p) { it.first })`) resets the
+        // line, so the invoke marks the call's line again.
+        // Kotlin: compiler/ir/backend.jvm/codegen/src/org/jetbrains/kotlin/backend/jvm/codegen/ExpressionCodegen.kt:markLineNumberAfterInlineIfNeeded
+        let mapped = code.map_line(call_line);
+        code.line_mark(mapped);
     }
     code.insn(Insn::Method(
         op::INVOKEINTERFACE,

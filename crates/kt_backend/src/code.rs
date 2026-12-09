@@ -408,6 +408,9 @@ pub struct Code<'a> {
     /// Set when the last line entry is the line an inline call's expansion ends on: a `checkcast` of
     /// its value that follows is still on the expansion's last line, before the entry.
     pub(crate) line_after_expansion: bool,
+    /// The number of line entries when a source inline function's value expansion with a lambda
+    /// ended: kotlinc's last line is reset, so a constant or a getter call after it marks its line.
+    pub(crate) source_reset_at: Option<usize>,
     /// The line written again after a merged primitive value of an inline call is unboxed.
     pub(crate) unbox_line: Option<u32>,
     /// The number of line entries when the last inline expansion ended: kotlinc forgets its last
@@ -3719,7 +3722,16 @@ fn expression_inner<'a>(
         } if int_range_contains(&function.name, range, args).is_some() => {
             condition_value(code, facades, expr)
         }
-        Expr::Const { value, .. } => constant(code, value),
+        Expr::Const { value, line, .. } => {
+            // A constant marks its line (`visitConst`): after an inline call, whose expansion resets
+            // kotlinc's last line, it writes the line again (`pick(p) { .. } + 1`).
+            // Kotlin: compiler/ir/backend.jvm/codegen/src/org/jetbrains/kotlin/backend/jvm/codegen/ExpressionCodegen.kt:visitConst
+            if *line != 0 && code.source_reset_at == Some(code.line_count()) {
+                let mapped = code.map_line(*line);
+                code.line_mark(mapped);
+            }
+            constant(code, value)
+        }
         Expr::GetLocal { id, .. } => load_local(code, *id),
         Expr::Call {
             function,
@@ -7462,6 +7474,12 @@ fn get_property<'a>(
         }
         if own_line {
             code.line(line);
+        } else if line != 0 && code.source_reset_at == Some(code.line_count()) {
+            // After an inline call with a lambda, the getter's call marks its line again
+            // (`pick(p) { it.first }.length`), as `visitCall` does after the line reset.
+            // Kotlin: compiler/ir/backend.jvm/codegen/src/org/jetbrains/kotlin/backend/jvm/codegen/ExpressionCodegen.kt:markLineNumberAfterInlineIfNeeded
+            let mapped = code.map_line(line);
+            code.line_mark(mapped);
         }
         let (owner, name) = if java_name != named.internal_name()
             && matches!(symbol.origin, Origin::Builtin)
@@ -11600,6 +11618,32 @@ fn when_expression<'a>(
         }
         code.free_temporaries(saved);
         return Ok(pushed);
+    }
+    // kotlinc stores an unnamed subject in a temporary (`tmp0_subject`) that its temporary-value
+    // elimination removes when the subject is read in place (a local, or an `Int` value switched on
+    // from the stack); the slot stays reserved while the branches are generated, and is dropped by
+    // `removeUnusedLocalVariables` only when nothing else of the method uses it (a later local
+    // takes the next slot: `when (s) { 0 -> 0; else -> { val u = 7; u } }` after an inline call
+    // that put its marker in that slot).
+    // Kotlin: compiler/ir/backend.jvm/codegen/src/org/jetbrains/kotlin/backend/jvm/codegen/ExpressionCodegen.kt:visitVariable
+    // Kotlin: compiler/backend/src/org/jetbrains/kotlin/codegen/optimization/common/Util.kt:removeUnusedLocalVariables
+    let condition_count: usize = branches.iter().map(|branch| branch.conditions.len()).sum();
+    if named_subject.is_none()
+        && (slot == u16::MAX
+            || (local
+                && (descriptor == "I"
+                    || (descriptor.starts_with('L')
+                        && descriptor != "Ljava/lang/String;"
+                        && enum_class.is_none()
+                        && condition_count < 2))))
+    {
+        let phantom = if slot == u16::MAX {
+            "I"
+        } else {
+            descriptor.as_str()
+        };
+        let phantom = phantom.to_owned();
+        code.temporary(&phantom);
     }
     if descriptor == "I" {
         int_when(code, facades, *temporary, slot, branches, result)?;

@@ -1112,9 +1112,14 @@ impl<'a> Module<'a> {
             .set(self.lambda_depth.get().saturating_sub(1));
         let mut files = self.files.borrow_mut();
         let lines = &mut files[file];
-        let (own, rest): (Vec<InlineRange>, Vec<InlineRange>) = std::mem::take(&mut lines.ranges)
-            .into_iter()
-            .partition(|range| range.virt >= base && range.virt < base + PROVISIONAL_SPAN);
+        let (mut own, rest): (Vec<InlineRange>, Vec<InlineRange>) =
+            std::mem::take(&mut lines.ranges)
+                .into_iter()
+                .partition(|range| range.virt >= base && range.virt < base + PROVISIONAL_SPAN);
+        // The ranges are kept in the order of their provisional lines, which is the order kotlinc's
+        // mapper of the method made them in (a source inline function's lines are recorded when its
+        // body ends, after the library ranges inside it).
+        own.sort_by_key(|range| range.virt);
         lines.ranges = rest;
         lines.next.set(next);
         lines.scopes = scopes;
