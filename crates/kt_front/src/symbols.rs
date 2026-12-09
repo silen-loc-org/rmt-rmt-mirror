@@ -111,6 +111,8 @@ pub struct FunctionFlags {
     pub jvm_static: bool,
     /// `@JvmOverloads`: the JVM overloads that leave out the trailing defaulted parameters.
     pub jvm_overloads: bool,
+    /// `@JvmSynthetic`: the JVM method is `ACC_SYNTHETIC` and kotlinc writes no nullability annotation.
+    pub jvm_synthetic: bool,
     /// `@Synchronized`: the JVM method is `synchronized`.
     pub synchronized: bool,
     pub is_override: bool,

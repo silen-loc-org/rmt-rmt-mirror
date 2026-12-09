@@ -377,6 +377,13 @@ pub struct Code<'a> {
     /// The nested classes that the code of a source inline function's expansion names, which the
     /// expansion's end hands to the module (`Module::note_inlined_reference`).
     pub(crate) inlined_names: Vec<String>,
+    /// The names of the caller's locals, for a lambda body of a call-site copy (`lower_lambda_invoke`): the
+    /// call-site lambda's parameters and locals are in the caller's id space, which collides with the copy's
+    /// own ids, so they are swapped in while the lambda's body runs (`swap_names_with_caller`).
+    pub(crate) caller_names: Option<HashMap<LocalId, String>>,
+    /// The counter of each base's markers numbered at the method's top level (`number_marker`). A call-site
+    /// copy starts from its caller's and gives them back, since the copies made in one method share them.
+    pub(crate) top_marker_counts: HashMap<String, u32>,
     /// The index of a line entry that a later line at the same offset does not replace: a field
     /// initializer's line, which kotlinc marks at the field access's start and keeps when the value's
     /// first mark (a vararg's line) lands at the same offset (`line 151: 11`, `line 152: 11` for
@@ -779,6 +786,7 @@ impl<'a> Code<'a> {
     /// code of the caller is lowered in the middle of an expansion (a lambda's body).
     pub fn swap_with_caller(&mut self) {
         let Some(frame) = self.frames.last_mut() else {
+            self.swap_names_with_caller();
             return;
         };
         std::mem::swap(&mut self.slots, &mut frame.slots);
@@ -786,6 +794,14 @@ impl<'a> Code<'a> {
         std::mem::swap(&mut self.line_map, &mut frame.line_map);
         std::mem::swap(&mut self.body_lines, &mut frame.body_lines);
         std::mem::swap(&mut self.params, &mut frame.params);
+    }
+
+    /// Exchanges the names with the caller's names of a lambda body of a call-site copy, which has no frame:
+    /// its own names keep their ids, and the caller's names are in `caller_names`.
+    fn swap_names_with_caller(&mut self) {
+        if let Some(names) = self.caller_names.as_mut() {
+            std::mem::swap(&mut self.names, names);
+        }
     }
 
     /// A line entry written even when it repeats the line before it: the implicit return of a lambda
@@ -1965,9 +1981,16 @@ impl<'a> Code<'a> {
         if pending.top {
             // The method's counter and the counter of its base are one: a `forEach` marker opened in the
             // body of an inline function named as the method takes the number before its lambda's.
-            let base_count = self.marker_counts.get(&pending.base).copied().unwrap_or(0);
+            let base_count = self
+                .marker_counts
+                .get(&pending.base)
+                .or_else(|| self.top_marker_counts.get(&pending.base))
+                .copied()
+                .unwrap_or(0);
             self.method_markers = self.method_markers.max(base_count) + 1;
             self.marker_counts
+                .insert(pending.base.clone(), self.method_markers);
+            self.top_marker_counts
                 .insert(pending.base.clone(), self.method_markers);
             return (
                 format!("{}${}", pending.base, self.method_markers),
@@ -8369,6 +8392,28 @@ fn platform_java_field<'a>(value: &'a Expr<'_>) -> Option<&'a str> {
     }
 }
 
+/// The elements of a `vararg` with the elements of its spread `arrayOf(...)` calls in place of the
+/// calls: `listOf(*arrayOf("x"), y)` stores `"x"` and `y` in one array, with no `SpreadBuilder`. An
+/// empty `arrayOf()` adds nothing.
+// Kotlin: compiler/ir/backend.jvm/lower/src/org/jetbrains/kotlin/backend/jvm/lower/VarargLowering.kt:addVararg
+fn flatten_array_of_spreads<'s, 'a>(
+    elements: &'s [(bool, Expr<'a>)],
+    out: &mut Vec<&'s (bool, Expr<'a>)>,
+) {
+    for item in elements {
+        if item.0
+            && let Expr::Call { function, args, .. } = &item.1
+            && matches!(function.origin, Origin::Builtin)
+            && function.name == "arrayOf"
+            && let [Argument::Vararg(inner, _)] = args.as_slice()
+        {
+            flatten_array_of_spreads(inner, out);
+        } else {
+            out.push(item);
+        }
+    }
+}
+
 /// The array of a `vararg` parameter: an empty one is `anewarray` of no elements; otherwise the
 /// array is kept in a temporary while each element is stored, as kotlinc does. Reference elements
 /// only; spread arguments (`*array`) are not lowered yet.
@@ -8379,6 +8424,9 @@ pub(crate) fn vararg_array<'a>(
     elements: &[(bool, Expr<'a>)],
     inferred: Option<&Type>,
 ) -> Result<(), String> {
+    let mut flat = Vec::with_capacity(elements.len());
+    flatten_array_of_spreads(elements, &mut flat);
+    let elements = flat.as_slice();
     let parameter = function
         .params
         .iter()
@@ -8526,7 +8574,7 @@ pub(crate) fn vararg_array<'a>(
 fn spread_array<'a>(
     code: &mut Code<'a>,
     facades: &Module<'a>,
-    elements: &[(bool, Expr<'a>)],
+    elements: &[&(bool, Expr<'a>)],
     element_descriptor: &str,
     array: &str,
 ) -> Result<(), String> {

@@ -47,6 +47,16 @@ pub fn compile<'a>(
     }
 }
 
+/// A multifile facade being built: its internal name, the index of its first file, its parts'
+/// internal names, the stubs and the `const val` fields moved from the parts.
+type MultifileFacade = (
+    String,
+    usize,
+    Vec<String>,
+    Vec<kt_asm::tree::MethodNode>,
+    Vec<kt_asm::tree::FieldNode>,
+);
+
 /// One lowering of the module, from the inline records of a first pass when there is one; the
 /// records to compile again with when a call needed a class of a file lowered after it.
 fn compile_pass<'a>(
@@ -392,8 +402,7 @@ fn compile_pass<'a>(
         })
         .collect();
     // The facade of each multifile class, with the stubs of its parts, in the order of the parts.
-    let mut multifile_facades: Vec<(String, usize, Vec<String>, Vec<kt_asm::tree::MethodNode>)> =
-        Vec::new();
+    let mut multifile_facades: Vec<MultifileFacade> = Vec::new();
     // The facade of each part, by the part's internal name: calls to a part's public functions go to
     // the facade, from every class.
     let part_facades: std::collections::HashMap<String, String> = multifile_parts
@@ -404,6 +413,12 @@ fn compile_pass<'a>(
         facade::multifile_calls_to_facade(&mut class, &part_facades);
         if let Some((facade, file_index)) = multifile_parts.get(&class.name) {
             let stubs = facade::multifile_stubs(&class);
+            // A `const val` of a part is a field of the facade, not of the part
+            // (`GenerateMultifileFacades.kt:moveFieldsOfConstProperties`).
+            let (constants, fields): (Vec<_>, Vec<_>) = std::mem::take(&mut class.fields)
+                .into_iter()
+                .partition(|field| field.constant.is_some());
+            class.fields = fields;
             match multifile_facades
                 .iter_mut()
                 .find(|entry| entry.0 == *facade)
@@ -411,12 +426,14 @@ fn compile_pass<'a>(
                 Some(entry) => {
                     entry.2.push(class.name.clone());
                     entry.3.extend(stubs);
+                    entry.4.extend(constants);
                 }
                 None => multifile_facades.push((
                     facade.clone(),
                     *file_index,
                     vec![class.name.clone()],
                     stubs,
+                    constants,
                 )),
             }
         }
@@ -434,11 +451,11 @@ fn compile_pass<'a>(
         sort_inner_classes(&mut class, &shared);
         outputs[index].bytes = class.to_bytes();
     }
-    for (facade_name, file_index, mut parts, methods) in multifile_facades {
+    for (facade_name, file_index, mut parts, methods, fields) in multifile_facades {
         parts.sort();
         // kotlinc writes the facade's `SourceFile` only for one part file; with several it has none.
         let source_file = (parts.len() == 1).then(|| names[file_index].as_str());
-        let class = facade::multifile_facade(&facade_name, source_file, &parts, methods);
+        let class = facade::multifile_facade(&facade_name, source_file, &parts, methods, fields);
         outputs.push(Output {
             path: format!("{facade_name}.class"),
             bytes: class.to_bytes(),

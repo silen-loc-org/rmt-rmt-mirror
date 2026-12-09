@@ -2596,17 +2596,14 @@ fn lower_lambda_invoke<'a>(
         ));
         // The copy's markers name the inline function it is copied from, and its locals the caller's names.
         body.callee = code.callee.clone();
-        // The lambda's own parameters keep their names: the caller's names may share their ids.
-        let own: Vec<(kt_front::fir::LocalId, String)> = lambda
-            .parameters
-            .iter()
-            .filter_map(|id| body.names.get(id).map(|name| (*id, name.clone())))
-            .collect();
-        if let Some(frame) = code.frames.last() {
-            body.names
-                .extend(frame.names.iter().map(|(id, name)| (*id, name.clone())));
-        }
-        body.names.extend(own);
+        // The caller's names are kept apart from the copy's own: the two functions' ids collide (`_` of the
+        // SAM lambda and `it` of the call site share an id), so the call-site lambda's body swaps them in
+        // (`Code::swap_names_with_caller`).
+        // Kotlin: compiler/backend/src/org/jetbrains/kotlin/codegen/inline/AnonymousObjectTransformer.kt:doTransform (derived from kotlinc output)
+        body.caller_names = code.frames.last().map(|frame| frame.names.clone());
+        // The copies made in one caller method number their top-level markers from one counter (`$i$a$-inl-MainKt$useIt$1`,
+        // then `$i$a$-inlSam-MainKt$useIt$2`), so the copy starts from the caller's counters and gives them back.
+        // Kotlin: compiler/backend/src/org/jetbrains/kotlin/codegen/inline/AnonymousObjectTransformer.kt:doTransform (derived from kotlinc output)
     }
     // The inline lambda parameters the lambda captures are called in its body as the call passes them.
     for capture in &lambda.captures {
@@ -2631,6 +2628,16 @@ fn lower_lambda_invoke<'a>(
     };
     body.owner = owner;
     body.function_name = format!("{function}$lambda${}", number.saturating_sub(1));
+    // The counters of the copy's own base (its markers, numbered in its body) are its own, not the caller's.
+    let own_base = body.marker_base();
+    if copy_source.is_some() {
+        body.top_marker_counts = code
+            .top_marker_counts
+            .iter()
+            .filter(|(base, _)| **base != own_base)
+            .map(|(base, count)| (base.clone(), *count))
+            .collect();
+    }
     let start = body.new_label();
     body.mark(start);
     body.this_local(name, start);
@@ -2702,6 +2709,14 @@ fn lower_lambda_invoke<'a>(
         return_descriptor,
         lambda.line,
     )?;
+    // The method's counters go back to the caller, which numbers the next copy after them.
+    if copy_source.is_some() {
+        for (base, count) in std::mem::take(&mut body.top_marker_counts) {
+            if base != own_base {
+                code.top_marker_counts.insert(base, count);
+            }
+        }
+    }
     // The call-site lines of the copy are committed to the copy's file, as an expansion commits its lines.
     if let Some(lines) = body.copied_lines.take() {
         let mut runs = lines.into_runs();

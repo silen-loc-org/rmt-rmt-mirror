@@ -2524,7 +2524,10 @@ pub fn lower_function<'a>(
     let annotated = !instance.is_some_and(|class| facades.is_anonymous(class));
     // A function with a reified type parameter is synthetic, and kotlinc does not annotate it.
     let reified = symbol.type_params.iter().any(|id| facades.is_reified(*id));
-    if !annotated || reified {
+    // Kotlin: compiler/ir/backend.jvm/codegen/src/org/jetbrains/kotlin/backend/jvm/codegen/FunctionCodegen.kt:calculateMethodFlags
+    // (`@JvmSynthetic` gives `ACC_SYNTHETIC`; derived from kotlinc output: `hidden()` has `0x1019` and no `@NotNull`).
+    let synthetic = reified || symbol.flags.jvm_synthetic;
+    if !annotated || synthetic {
         parameter_annotations.clear();
     }
     // A boxed result of an override of a generic member is never null.
@@ -2532,7 +2535,7 @@ pub fn lower_function<'a>(
         .or(boxed_result.then_some(NOT_NULL))
         .filter(|_| annotated)
         .filter(|_| !private)
-        .filter(|_| !reified)
+        .filter(|_| !synthetic)
         .map(annotation)
         .into_iter()
         .collect();
@@ -2627,7 +2630,7 @@ pub fn lower_function<'a>(
             } else {
                 0
             }
-            | if reified { op::ACC_SYNTHETIC } else { 0 }
+            | if synthetic { op::ACC_SYNTHETIC } else { 0 }
             | if abstract_member {
                 op::ACC_PUBLIC | op::ACC_ABSTRACT
             } else if is_static {
@@ -3121,6 +3124,7 @@ pub fn multifile_facade(
     source_file: Option<&str>,
     parts: &[String],
     methods: Vec<MethodNode>,
+    fields: Vec<FieldNode>,
 ) -> ClassNode {
     let metadata = AnnotationNode {
         descriptor: "Lkotlin/Metadata;".to_owned(),
@@ -3157,7 +3161,7 @@ pub fn multifile_facade(
         inner_classes: Vec::new(),
         visible_annotations: vec![metadata],
         invisible_annotations: Vec::new(),
-        fields: Vec::new(),
+        fields,
         methods,
     }
 }
