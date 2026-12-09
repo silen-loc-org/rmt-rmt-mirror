@@ -6878,9 +6878,10 @@ fn override_bridge(
 struct SpecialDefault {
     value: SpecialValue,
     checked: usize,
-    /// The checked argument is a `MutableList`: its check is `TypeIntrinsics.isMutableList`, not
-    /// `instanceof` (`contains(Object)` of `Holder : List<MutableList<out Any>>`).
-    mutable_list: bool,
+    /// The checked argument is a mutable collection: its check is the `TypeIntrinsics` method
+    /// (`isMutableList`, `isMutableSet`, ...), not `instanceof` (`contains(Object)` of
+    /// `Holder : List<MutableList<out Any>>`).
+    mutable_check: Option<&'static str>,
 }
 
 #[derive(Clone, Copy)]
@@ -7009,11 +7010,11 @@ fn special_bridges(
                 }
                 let checked = code.new_label();
                 code.insn(Insn::Var(op::ALOAD, i32::from(*slot)));
-                if default.mutable_list {
+                if let Some(check) = default.mutable_check {
                     code.insn(Insn::Method(
                         op::INVOKESTATIC,
                         "kotlin/jvm/internal/TypeIntrinsics".to_owned(),
-                        "isMutableList".to_owned(),
+                        check.to_owned(),
                         "(Ljava/lang/Object;)Z".to_owned(),
                         false,
                     ));
@@ -7140,7 +7141,7 @@ fn java_collection_bridges(
                     let default = SpecialDefault {
                         value,
                         checked: checked_count,
-                        mutable_list: false,
+                        mutable_check: None,
                     };
                     (
                         member.java_name.clone(),
@@ -7252,7 +7253,8 @@ fn java_collection_bridges(
 /// The members of a read-only `List` that an abstract class implementing it declares abstract
 /// (`lookup::abstract_list_members`): for each, the abstract method of its signature (`contains(String)`,
 /// `getSize()`), then its special bridges (`special_bridges`): the final `contains(Object)`, which
-/// checks its argument with `instanceof` (`TypeIntrinsics.isMutableList` for a `MutableList`) and
+/// checks its argument with `instanceof` (`TypeIntrinsics.isMutableList` for a `MutableList`,
+/// `isMutableSet`, `isMutableMap`, `isMutableCollection`) and
 /// returns `false` (`-1` for `indexOf`) if it fails, and `size()`, which calls `getSize()`.
 // Kotlin: compiler/ir/backend.jvm/lower/src/org/jetbrains/kotlin/backend/jvm/lower/BridgeLowering.kt:createBridges
 // (`parameterTypeCheck`: `irIs` of the parameter's type, which codegen writes as
@@ -7278,14 +7280,16 @@ fn abstract_list_bridges(
                 let signature =
                     member_generic_signature(&symbol, &descriptor, class_scope, facades)?;
                 let names: Vec<String> = symbol.params.iter().map(|p| p.name.clone()).collect();
-                let mutable_list = matches!(
-                    &symbol.params[0].ty,
-                    Type::Class { id, .. } if id.internal_name() == "kotlin/collections/MutableList"
-                );
+                let mutable_check = match &symbol.params[0].ty {
+                    Type::Class { id, .. } => {
+                        kt_front::check::lookup::mutable_type_check(&id.internal_name())
+                    }
+                    _ => None,
+                };
                 let default = SpecialDefault {
                     value: SpecialValue::Constant(opcode),
                     checked: 1,
-                    mutable_list,
+                    mutable_check,
                 };
                 let mut parameters = descriptor_parameters(&descriptor);
                 OBJECT_DESCRIPTOR.clone_into(&mut parameters[0]);
@@ -8253,7 +8257,7 @@ fn delegation_members(
                         Some(SpecialDefault {
                             value: SpecialValue::Constant(default),
                             checked: 1,
-                            mutable_list: false,
+                            mutable_check: None,
                         }),
                     )?);
                     continue;

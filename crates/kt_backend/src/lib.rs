@@ -56,20 +56,39 @@ fn compile_pass<'a>(
     classpath: &'a kt_front::Classpath,
     seed: Option<module::InlineRecords>,
 ) -> Result<(Vec<Output>, Option<module::InlineRecords>), String> {
-    // A multifile class (facade and `Name__PartKt` parts, fields 3 and 4 of a `.kotlin_module`
-    // part) and a `@JvmPackageName` are not written yet (row 15r43b).
+    // `@JvmPackageName` and `@JvmSynthetic` are not written yet (row 15r43b).
     for file in files {
         for annotation in &file.file.annotations {
-            if let Some(name @ ("JvmMultifileClass" | "JvmPackageName" | "JvmSynthetic")) =
-                annotation.simple_name()
-            {
+            if let Some(name @ ("JvmPackageName" | "JvmSynthetic")) = annotation.simple_name() {
                 return Err(format!("{}: @file:{name} is not supported", file.path));
             }
         }
     }
+    // A multifile file's class is a part, `Name__PartKt`; its facade `Name` gets the stubs.
     let facades: Vec<String> = files
         .iter()
-        .map(|file| facade::facade_name(&file.package(), &file.facade_simple_name()))
+        .map(|file| {
+            if file.is_multifile() {
+                facade::facade_name(&file.package(), &file.multifile_part_simple_name())
+            } else {
+                facade::facade_name(&file.package(), &file.facade_simple_name())
+            }
+        })
+        .collect();
+    // The part of each multifile class, by its internal name: its facade and its file's index.
+    let multifile_parts: std::collections::HashMap<String, (String, usize)> = files
+        .iter()
+        .enumerate()
+        .filter(|(_, file)| file.is_multifile())
+        .map(|(index, file)| {
+            (
+                facades[index].clone(),
+                (
+                    facade::facade_name(&file.package(), &file.facade_simple_name()),
+                    index,
+                ),
+            )
+        })
         .collect();
     let lines: Vec<u32> = files.iter().map(|file| file.lines).collect();
     let names: Vec<String> = files
@@ -302,7 +321,12 @@ fn compile_pass<'a>(
         // `@file:JvmName` is kept on the facade (BINARY retention), before `kotlin.Metadata`.
         // Derived from kotlinc output (`@file:JvmName("Solo")`: `RuntimeInvisibleAnnotations`
         // with `kotlin.jvm.JvmName(name="Solo")`, its pool entries after the methods').
-        if let Some(name) = files[index].jvm_name() {
+        if files[index].is_multifile() {
+            facade::multifile_part(
+                &mut class,
+                &facade::facade_name(&file.package(), &file.facade_simple_name()),
+            );
+        } else if let Some(name) = files[index].jvm_name() {
             class.invisible_annotations.insert(
                 0,
                 kt_asm::tree::AnnotationNode {
@@ -354,7 +378,29 @@ fn compile_pass<'a>(
             Some((class.name.clone(), init.descriptor.clone()))
         })
         .collect();
+    // The facade of each multifile class, with the stubs of its parts, in the order of the parts.
+    let mut multifile_facades: Vec<(String, usize, Vec<String>, Vec<kt_asm::tree::MethodNode>)> =
+        Vec::new();
     for (index, mut class) in pending {
+        if let Some((facade, file_index)) = multifile_parts.get(&class.name) {
+            facade::multifile_calls_to_facade(&mut class, facade);
+            let stubs = facade::multifile_stubs(&class);
+            match multifile_facades
+                .iter_mut()
+                .find(|entry| entry.0 == *facade)
+            {
+                Some(entry) => {
+                    entry.2.push(class.name.clone());
+                    entry.3.extend(stubs);
+                }
+                None => multifile_facades.push((
+                    facade.clone(),
+                    *file_index,
+                    vec![class.name.clone()],
+                    stubs,
+                )),
+            }
+        }
         if let Some((owner, Some((_, descriptor)))) = &mut class.outer
             && descriptor.is_empty()
             && let Some(init) = constructors.get(owner.as_str())
@@ -369,7 +415,15 @@ fn compile_pass<'a>(
         sort_inner_classes(&mut class, &shared);
         outputs[index].bytes = class.to_bytes();
     }
-    let mut parts: Vec<(String, Vec<String>)> = Vec::new();
+    for (facade_name, file_index, mut parts, methods) in multifile_facades {
+        parts.sort();
+        let class = facade::multifile_facade(&facade_name, &names[file_index], &parts, methods);
+        outputs.push(Output {
+            path: format!("{facade_name}.class"),
+            bytes: class.to_bytes(),
+        });
+    }
+    let mut parts: Vec<(String, Vec<kt_metadata::ModulePart>)> = Vec::new();
     for (index, file) in files.iter().enumerate() {
         if check.functions[index].is_empty()
             && check.properties[index].is_empty()
@@ -383,15 +437,16 @@ fn compile_pass<'a>(
             .next()
             .unwrap_or_default()
             .to_owned();
+        let member = kt_metadata::ModulePart {
+            short_name: short,
+            facade: file.is_multifile().then(|| file.facade_simple_name()),
+        };
         match parts.iter_mut().find(|(name, _)| *name == package) {
-            Some((_, names)) => names.push(short),
-            None => parts.push((package, vec![short])),
+            Some((_, members)) => members.push(member),
+            None => parts.push((package, vec![member])),
         }
     }
     parts.sort_by(|a, b| a.0.cmp(&b.0));
-    for (_, names) in &mut parts {
-        names.sort();
-    }
     outputs.push(Output {
         path: format!("META-INF/{}.kotlin_module", module.unwrap_or("main")),
         bytes: kt_metadata::serialize_module(&parts),

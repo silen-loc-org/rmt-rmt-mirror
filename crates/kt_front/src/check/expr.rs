@@ -3667,6 +3667,48 @@ impl<'s, 'a> Checker<'s, 'a> {
                     local_path: String::new(),
                 });
             }
+            // An extension property of the receiver's type (`User::upper`, `user::upper`), not generic:
+            // its reference takes the receiver first, or is bound to it. Kotlin: compiler/fir (a property
+            // reference to an extension).
+            if candidates.is_empty() {
+                for kind in lookup::IMPORT_KINDS.iter().rev() {
+                    let found =
+                        lookup::importing_scope_callables(self.session, self.file, *kind, name)?;
+                    for property in found.properties {
+                        let Some(receiver) = property.receiver.clone() else {
+                            continue;
+                        };
+                        if !property.type_params.is_empty()
+                            || !self.session.is_subtype(ty, &receiver)?
+                        {
+                            continue;
+                        }
+                        let property_type = self.property_type(&property)?;
+                        let ty = if bound.is_some() {
+                            Type::class(
+                                ClassId::new("kotlin.reflect", "KProperty0"),
+                                vec![TypeArg::Type(Variance::Out, property_type)],
+                            )
+                        } else {
+                            Type::class(
+                                ClassId::new("kotlin.reflect", "KProperty1"),
+                                vec![
+                                    TypeArg::Type(Variance::Invariant, ty.clone()),
+                                    TypeArg::Type(Variance::Out, property_type),
+                                ],
+                            )
+                        };
+                        return Ok(Expr::CallableReference {
+                            target: crate::fir::CallableTarget::Property(property),
+                            bound,
+                            ty,
+                            line,
+                            local_number: 0,
+                            local_path: String::new(),
+                        });
+                    }
+                }
+            }
         } else {
             for scope in self.scopes.iter().rev() {
                 if let Some(found) = scope.functions.get(name) {
@@ -3789,6 +3831,31 @@ impl<'s, 'a> Checker<'s, 'a> {
                         local_number: 0,
                         local_path: String::new(),
                     });
+                }
+            }
+            // A top-level property (`::greeting`) is a `KProperty0` of its type; with no function of
+            // the name, the property is the reference. Kotlin: compiler/fir (a property reference).
+            if candidates.is_empty() {
+                for kind in lookup::IMPORT_KINDS.iter().rev() {
+                    let found =
+                        lookup::importing_scope_callables(self.session, self.file, *kind, name)?;
+                    if let Some(property) =
+                        found.properties.into_iter().find(|p| p.receiver.is_none())
+                    {
+                        let property_type = self.property_type(&property)?;
+                        let ty = Type::class(
+                            ClassId::new("kotlin.reflect", "KProperty0"),
+                            vec![TypeArg::Type(Variance::Out, property_type)],
+                        );
+                        return Ok(Expr::CallableReference {
+                            target: crate::fir::CallableTarget::Property(property),
+                            bound: None,
+                            ty,
+                            line,
+                            local_number: 0,
+                            local_path: String::new(),
+                        });
+                    }
                 }
             }
         }

@@ -25,6 +25,7 @@ use kt_front::fir::{Capture, Lambda};
 const SUPER: &str = "kotlin/jvm/internal/FunctionReferenceImpl";
 const ADAPTED_SUPER: &str = "kotlin/jvm/internal/AdaptedFunctionReference";
 const PROPERTY_SUPER: &str = "kotlin/jvm/internal/PropertyReference1Impl";
+const PROPERTY0_SUPER: &str = "kotlin/jvm/internal/PropertyReference0Impl";
 const MUTABLE_PROPERTY_SUPER: &str = "kotlin/jvm/internal/MutablePropertyReference1Impl";
 /// The capture of the class's `this` among the captured locals of a lambda class.
 const THIS_CAPTURE: kt_front::fir::LocalId = kt_front::fir::LocalId::MAX - 1;
@@ -181,6 +182,35 @@ pub fn is_member_property(property: &PropertySymbol<'_>) -> bool {
         && code::descriptor(&property.ty).is_ok()
 }
 
+/// Whether an unbound reference to a top-level property of a source file, or to an extension property of
+/// one, is a class of its own: a read-only public property with no type parameters, read through its
+/// static getter in the file's facade. Other properties of a file are lambdas.
+pub fn is_plain_file_property(property: &PropertySymbol<'_>) -> bool {
+    matches!(property.owner, Owner::Package { .. })
+        && matches!(property.origin, kt_front::symbols::Origin::Source { .. })
+        && !property.is_var
+        && !property.is_const
+        && !property.is_static
+        && !property.java_field
+        && property.visibility == kt_front::symbols::Visibility::Public
+        && property.type_params.is_empty()
+        && property.getter_jvm.as_ref().is_none_or(|(name, _)| {
+            name.as_deref()
+                .is_none_or(|name| name == code::getter_name(&property.name))
+        })
+        && code::descriptor(&property.ty).is_ok()
+        && property
+            .receiver
+            .as_ref()
+            .is_none_or(|receiver| code::descriptor(receiver).is_ok())
+}
+
+/// Whether a reference to a member property bound to a receiver (`user::name`) is a class of its own
+/// that takes the receiver: a read-only member property, as an unbound one is.
+pub fn is_bound_member_property(property: &PropertySymbol<'_>) -> bool {
+    is_member_property(property) && !property.is_var
+}
+
 /// Whether a reference to a `var` is a mutable one whose class this lowering writes: a public source
 /// property whose setter is the plain `setX` with no visibility of its own and no `@JvmName`.
 /// Kotlin: compiler/ir/backend.jvm/lower/src/org/jetbrains/kotlin/backend/jvm/lower/PropertyReferenceLowering.kt:propertyReferenceClassFor
@@ -323,42 +353,104 @@ fn record_inline_instance(code: &Code<'_>, facades: &Module<'_>, ordinal: u32, n
         facades.record_inline_reference(&code.owner, &code.function_name, ordinal, name);
     }
 }
-
-/// The value of an unbound reference to a member property (`TraceId::value`): an instance of a
-/// synthetic class that extends `PropertyReference1Impl`. Its constructor gives the owner, the name and
-/// the getter, and its `get` calls the getter; it is named and enclosed as a function reference is.
+/// The value of an unbound reference to a member property (`TraceId::value`), a top-level property
+/// (`::greeting`) or an extension property (`User::upper`): an instance of a synthetic class that
+/// extends `PropertyReference1Impl` (a member or an extension) or `PropertyReference0Impl` (a top-level
+/// property). Its constructor gives the owner, the name and the getter, and its `get` calls the getter;
+/// it is named and enclosed as a function reference is.
+/// Kotlin: compiler/ir/backend.jvm/lower/src/org/jetbrains/kotlin/backend/jvm/lower/PropertyReferenceLowering.kt:propertyReferenceClassFor
 pub fn property_instance<'a>(
     code: &mut Code<'a>,
     facades: &Module<'a>,
     property: &Rc<kt_front::symbols::PropertySymbol<'a>>,
     line: u32,
 ) -> Result<String, String> {
-    let Owner::Class(owner_id) = &property.owner else {
+    property_value(code, facades, property, line, None)
+}
+
+/// The value of a reference to a member property bound to a receiver (`user::name`): an instance of a
+/// synthetic class that extends `PropertyReference0Impl`, whose constructor takes the receiver first and
+/// passes it on. The receiver is kept in the `receiver` field, which the `get` reads. The class has no
+/// `INSTANCE`: the reference is made where it is written.
+/// Kotlin: compiler/ir/backend.jvm/lower/src/org/jetbrains/kotlin/backend/jvm/lower/PropertyReferenceLowering.kt:propertyReferenceClassFor
+pub fn bound_property_instance<'a>(
+    code: &mut Code<'a>,
+    facades: &Module<'a>,
+    property: &Rc<kt_front::symbols::PropertySymbol<'a>>,
+    receiver: &kt_front::fir::Expr<'a>,
+    line: u32,
+) -> Result<String, String> {
+    property_value(code, facades, property, line, Some(receiver))
+}
+
+fn property_value<'a>(
+    code: &mut Code<'a>,
+    facades: &Module<'a>,
+    property: &Rc<kt_front::symbols::PropertySymbol<'a>>,
+    line: u32,
+    bound: Option<&kt_front::fir::Expr<'a>>,
+) -> Result<String, String> {
+    // A member's owner is its class. A top-level property's owner is the facade of its file, which
+    // holds the static getter (`MainKt.getGreeting()`).
+    let builtin = matches!(property.origin, kt_front::symbols::Origin::Builtin);
+    let (owner, owner_id) = match &property.owner {
+        Owner::Class(owner_id) => {
+            let owner = if builtin {
+                code::jvm_name(&owner_id.internal_name())
+            } else {
+                owner_id.internal_name()
+            };
+            (owner, Some(owner_id.clone()))
+        }
+        Owner::Package { .. } => match &property.origin {
+            kt_front::symbols::Origin::Source { file } => {
+                (facades.facade_of(*file).to_owned(), None)
+            }
+            _ => {
+                return Err(format!(
+                    "{}: a reference to a property of a library file is not lowered yet",
+                    property.name
+                ));
+            }
+        },
+        Owner::Local(_) => {
+            return Err(format!(
+                "{}: a reference to a property of a local is not lowered yet",
+                property.name
+            ));
+        }
+    };
+    // A member is read with one parameter (its receiver) unless it is bound; a top-level property
+    // without a receiver is read with none, and an extension takes its receiver as the parameter.
+    let arity_one = bound.is_none() && (owner_id.is_some() || property.receiver.is_some());
+    if property.is_var && (bound.is_some() || owner_id.is_none() || property.receiver.is_some()) {
         return Err(format!(
-            "{}: a reference to a property of a file is not lowered yet",
+            "{}: a reference to a `var` of a file or bound to a receiver is not lowered yet",
             property.name
         ));
-    };
+    }
     let reflect = std::mem::take(&mut code.reference_reflect);
     let ordinal = std::mem::take(&mut code.reference_ordinal);
     code.reference_ordinal = ordinal + 1;
-    if let Some(instance) = inline_instance(code, facades, ordinal) {
+    if bound.is_none()
+        && let Some(instance) = inline_instance(code, facades, ordinal)
+    {
         return Ok(instance);
     }
-    // A property of a built-in class is the member of its JVM class, named as the Java member (`name()`).
-    let builtin = matches!(property.origin, kt_front::symbols::Origin::Builtin);
-    let owner = if builtin {
-        code::jvm_name(&owner_id.internal_name())
-    } else {
-        owner_id.internal_name()
-    };
     let descriptor = code::descriptor(&property.ty)?;
     let getter = if builtin {
         property.name.clone()
     } else {
         code::getter_name(&property.name)
     };
-    let getter_descriptor = format!("(){descriptor}");
+    let receiver_descriptor = match &property.receiver {
+        Some(ty) => Some(code::descriptor(ty)?),
+        None => None,
+    };
+    let getter_descriptor = match &receiver_descriptor {
+        Some(receiver) => format!("({receiver}){descriptor}"),
+        None => format!("(){descriptor}"),
+    };
     let plain_scope = !code.is_lambda
         && code.reference_local.is_none()
         && code.reference_scope.is_none()
@@ -395,27 +487,48 @@ pub fn property_instance<'a>(
 
     // A `var` is a `KMutableProperty1`: its class extends `MutablePropertyReference1Impl` and also
     // overrides `set`. Kotlin: compiler/ir/backend.jvm/lower/src/org/jetbrains/kotlin/backend/jvm/lower/PropertyReferenceLowering.kt:createKPropertySubclass
-    let super_name = if property.is_var {
-        MUTABLE_PROPERTY_SUPER
+    // The superclass is chosen by the count of unbound receivers (`PropertyReference0Impl` when none).
+    // Kotlin: compiler/ir/backend.jvm/lower/src/org/jetbrains/kotlin/backend/jvm/lower/PropertyReferenceLowering.kt:propertyReferenceClassFor
+    let super_name = match (arity_one, property.is_var) {
+        (true, true) => MUTABLE_PROPERTY_SUPER,
+        (true, false) => PROPERTY_SUPER,
+        (false, _) => PROPERTY0_SUPER,
+    };
+    // The constructor of a bound reference takes the receiver first, named `receiver`.
+    // Kotlin: compiler/ir/backend.jvm/lower/src/org/jetbrains/kotlin/backend/jvm/lower/PropertyReferenceLowering.kt:addConstructor
+    let bound_constructor = bound.is_some();
+    let constructor_descriptor = if bound_constructor {
+        format!("({OBJECT})V")
     } else {
-        PROPERTY_SUPER
+        "()V".to_owned()
+    };
+    let super_descriptor = if bound_constructor {
+        format!("({OBJECT}Ljava/lang/Class;Ljava/lang/String;Ljava/lang/String;I)V")
+    } else {
+        "(Ljava/lang/Class;Ljava/lang/String;Ljava/lang/String;I)V".to_owned()
     };
     let mut init = Code::default();
     let start = init.new_label();
     init.mark(start);
     init.this_local(&name, start);
     init.insn(Insn::Var(op::ALOAD, 0));
+    if bound_constructor {
+        let receiver = init.anonymous_parameter("receiver", OBJECT, start);
+        init.insn(Insn::Var(op::ALOAD, i32::from(receiver)));
+    }
     init.insn(Insn::Ldc(Constant::Class(owner.clone())));
     init.insn(Insn::Ldc(Constant::String(property.name.clone())));
     init.insn(Insn::Ldc(Constant::String(format!(
         "{getter}{getter_descriptor}"
     ))));
-    init.push_int(0);
+    // The flags: 1 for a property of a file, 0 for a member.
+    // Kotlin: compiler/ir/backend.jvm/lower/src/org/jetbrains/kotlin/backend/jvm/lower/PropertyReferenceLowering.kt:fillReflectedPropertyArguments
+    init.push_int(i32::from(owner_id.is_none()));
     init.insn(Insn::Method(
         op::INVOKESPECIAL,
         super_name.to_owned(),
         "<init>".to_owned(),
-        "(Ljava/lang/Class;Ljava/lang/String;Ljava/lang/String;I)V".to_owned(),
+        super_descriptor,
         false,
     ));
     init.op(op::RETURN);
@@ -429,7 +542,7 @@ pub fn property_instance<'a>(
     let constructor = method(
         public,
         "<init>",
-        "()V".to_owned(),
+        constructor_descriptor,
         init,
         end,
         Vec::new(),
@@ -440,24 +553,75 @@ pub fn property_instance<'a>(
     let start = get.new_label();
     get.mark(start);
     get.this_local(&name, start);
-    let receiver = get.anonymous_parameter("receiver0", OBJECT, start);
+    let receiver = arity_one.then(|| get.anonymous_parameter("receiver0", OBJECT, start));
     get.line(line);
-    get.insn(Insn::Var(op::ALOAD, i32::from(receiver)));
-    get.insn(Insn::Type(op::CHECKCAST, owner.clone()));
     // The underlying property of a value class is read from a boxed value with `unbox-impl`.
     let underlying = property.constructor_parameter.is_some()
-        && code::value_class_underlying(owner_id).is_some_and(|u| u == descriptor);
-    get.insn(Insn::Method(
-        op::INVOKEVIRTUAL,
-        owner.clone(),
-        if underlying {
-            "unbox-impl".to_owned()
-        } else {
-            getter.clone()
-        },
-        getter_descriptor.clone(),
-        false,
-    ));
+        && owner_id
+            .as_ref()
+            .and_then(code::value_class_underlying)
+            .is_some_and(|u| u == descriptor);
+    match (owner_id.is_some(), receiver) {
+        // A member is read through its getter on the receiver (`this.receiver`, when bound).
+        (true, slot) => {
+            match slot {
+                Some(slot) => get.insn(Insn::Var(op::ALOAD, i32::from(slot))),
+                None => {
+                    get.insn(Insn::Var(op::ALOAD, 0));
+                    get.insn(Insn::Field(
+                        op::GETFIELD,
+                        name.clone(),
+                        "receiver".to_owned(),
+                        OBJECT.to_owned(),
+                    ));
+                }
+            }
+            get.insn(Insn::Type(op::CHECKCAST, owner.clone()));
+            get.insn(Insn::Method(
+                op::INVOKEVIRTUAL,
+                owner.clone(),
+                if underlying {
+                    "unbox-impl".to_owned()
+                } else {
+                    getter.clone()
+                },
+                getter_descriptor.clone(),
+                false,
+            ));
+        }
+        // A top-level extension is read through its static getter, which takes the receiver checked to
+        // its class.
+        (false, Some(slot)) => {
+            let receiver_class = receiver_descriptor
+                .as_deref()
+                .and_then(|d| d.strip_prefix('L'))
+                .and_then(|d| d.strip_suffix(';'))
+                .ok_or_else(|| {
+                    format!(
+                        "{}: a receiver that is not a class is not lowered yet",
+                        property.name
+                    )
+                })?
+                .to_owned();
+            get.insn(Insn::Var(op::ALOAD, i32::from(slot)));
+            get.insn(Insn::Type(op::CHECKCAST, receiver_class));
+            get.insn(Insn::Method(
+                op::INVOKESTATIC,
+                owner.clone(),
+                getter.clone(),
+                getter_descriptor.clone(),
+                false,
+            ));
+        }
+        // A top-level property is read through its static getter.
+        (false, None) => get.insn(Insn::Method(
+            op::INVOKESTATIC,
+            owner.clone(),
+            getter.clone(),
+            getter_descriptor.clone(),
+            false,
+        )),
+    }
     let returned = if is_reference(&descriptor) {
         OBJECT.to_owned()
     } else {
@@ -469,7 +633,11 @@ pub fn property_instance<'a>(
     let get_method = method(
         op::ACC_PUBLIC,
         "get",
-        format!("({OBJECT}){OBJECT}"),
+        if arity_one {
+            format!("({OBJECT}){OBJECT}")
+        } else {
+            format!("(){OBJECT}")
+        },
         get,
         end,
         Vec::new(),
@@ -584,20 +752,25 @@ pub fn property_instance<'a>(
                 }]
             })
             .unwrap_or_default(),
-        fields: vec![FieldNode {
-            access: op::ACC_PUBLIC | op::ACC_STATIC | op::ACC_FINAL,
-            name: "INSTANCE".to_owned(),
-            descriptor: format!("L{name};"),
-            signature: None,
-            constant: None,
-            visible_annotations: Vec::new(),
-            invisible_annotations: Vec::new(),
-        }],
+        // A bound reference has no singleton: its class is not given an `INSTANCE` or an initializer.
+        fields: if bound_constructor {
+            Vec::new()
+        } else {
+            vec![FieldNode {
+                access: op::ACC_PUBLIC | op::ACC_STATIC | op::ACC_FINAL,
+                name: "INSTANCE".to_owned(),
+                descriptor: format!("L{name};"),
+                signature: None,
+                constant: None,
+                visible_annotations: Vec::new(),
+                invisible_annotations: Vec::new(),
+            }]
+        },
         methods: [
             Some(constructor),
             Some(get_method),
             set_method,
-            Some(initializer),
+            (!bound_constructor).then_some(initializer),
         ]
         .into_iter()
         .flatten()
@@ -605,20 +778,34 @@ pub fn property_instance<'a>(
     };
     facades.add_synthetic(class);
     record_lambda_outer(code, facades, &name);
-    code.insn(Insn::Field(
-        op::GETSTATIC,
-        name.clone(),
-        "INSTANCE".to_owned(),
-        format!("L{name};"),
-    ));
+    match bound {
+        None => code.insn(Insn::Field(
+            op::GETSTATIC,
+            name.clone(),
+            "INSTANCE".to_owned(),
+            format!("L{name};"),
+        )),
+        Some(receiver) => {
+            code.insn(Insn::Type(op::NEW, name.clone()));
+            code.op(op::DUP);
+            code::expression(code, facades, receiver)?;
+            code.insn(Insn::Method(
+                op::INVOKESPECIAL,
+                name.clone(),
+                "<init>".to_owned(),
+                format!("({OBJECT})V"),
+                false,
+            ));
+        }
+    }
     // A reference that initializes a local without a declared type is typed `KProperty1` (or
     // `KMutableProperty1`) there, and is cast to it. Derived from kotlinc output (fixture
     // `propref15r19c`: `val f = User::name` is `checkcast kotlin/reflect/KProperty1`).
     if reflect {
-        let interface = if property.is_var {
-            "kotlin/reflect/KMutableProperty1"
-        } else {
-            "kotlin/reflect/KProperty1"
+        let interface = match (arity_one, property.is_var) {
+            (true, true) => "kotlin/reflect/KMutableProperty1",
+            (true, false) => "kotlin/reflect/KProperty1",
+            (false, _) => "kotlin/reflect/KProperty0",
         };
         code.insn(Insn::Type(op::CHECKCAST, interface.to_owned()));
         return Ok(format!("L{interface};"));

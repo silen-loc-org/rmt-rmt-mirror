@@ -4695,6 +4695,41 @@ fn expression_inner<'a>(
             code.reference_path.clear();
             res
         }
+        // A top-level property (`::greeting`) or an extension property (`User::upper`) is a class of its
+        // own, which reads its getter in the file's facade.
+        Expr::CallableReference {
+            target: kt_front::fir::CallableTarget::Property(property),
+            bound: None,
+            line,
+            local_number,
+            local_path,
+            ..
+        } if crate::reference::is_plain_file_property(property) => {
+            code.reference_number = (*local_number != 0).then_some(*local_number);
+            code.reference_path = local_path.clone();
+            let res = crate::reference::property_instance(code, facades, property, *line);
+            code.reference_number = None;
+            code.reference_path.clear();
+            res
+        }
+        // A member property bound to a receiver (`user::name`) is a class that takes the receiver.
+        Expr::CallableReference {
+            target: kt_front::fir::CallableTarget::Property(property),
+            bound: Some(receiver),
+            line,
+            local_number,
+            local_path,
+            ..
+        } if crate::reference::is_bound_member_property(property) => {
+            code.reference_number = (*local_number != 0).then_some(*local_number);
+            code.reference_path = local_path.clone();
+            let res = crate::reference::bound_property_instance(
+                code, facades, property, receiver, *line,
+            );
+            code.reference_number = None;
+            code.reference_path.clear();
+            res
+        }
         // A reference to a member property, as a function value, is the lambda that reads it.
         Expr::CallableReference {
             target: kt_front::fir::CallableTarget::Property(property),

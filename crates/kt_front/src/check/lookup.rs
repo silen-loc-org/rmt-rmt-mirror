@@ -1658,6 +1658,18 @@ pub struct AbstractListMember<'a> {
     pub substitution: Substitution,
 }
 
+/// The `TypeIntrinsics` method that checks `is` of a mutable collection type, or `None` for a type
+/// that has none here. Derived from kotlinc output (`abstractlist15r42a`, `abstractlist15r42c`).
+pub fn mutable_type_check(internal: &str) -> Option<&'static str> {
+    match internal {
+        "kotlin/collections/MutableList" => Some("isMutableList"),
+        "kotlin/collections/MutableSet" => Some("isMutableSet"),
+        "kotlin/collections/MutableMap" => Some("isMutableMap"),
+        "kotlin/collections/MutableCollection" => Some("isMutableCollection"),
+        _ => None,
+    }
+}
+
 /// The members of a read-only `List` that an abstract class implementing `List<E>` declares
 /// abstract, in kotlinc's order: `contains`, `indexOf`, `lastIndexOf`, then `size`. A member the
 /// class declares itself is not listed. Only a class whose element type is not a mutable collection
@@ -1726,12 +1738,16 @@ pub fn abstract_list_members<'a>(
         else {
             continue;
         };
-        // A mutable element type other than `MutableList` has a check kotlinc writes differently.
+        // A mutable element type without a `TypeIntrinsics` check (`MutableIterable`, `MutableMap.MutableEntry`)
+        // is not handled yet.
         let element = substitute(&function.params[0].ty, &substitution);
-        if matches!(&element, Type::Class { id, .. } if id.internal_name().starts_with("kotlin/collections/Mutable")
-            && id.internal_name() != "kotlin/collections/MutableList")
-        {
-            continue;
+        if let Type::Class { id, .. } = &element {
+            let name = id.internal_name();
+            let mutable = name.starts_with("kotlin/collections/Mutable")
+                || name == "kotlin/collections/MutableMap$MutableEntry";
+            if mutable && mutable_type_check(&name).is_none() {
+                continue;
+            }
         }
         out.push(AbstractListMember {
             function: Some(Rc::clone(function)),

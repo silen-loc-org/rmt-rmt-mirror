@@ -44,14 +44,27 @@ impl SourceFile {
         }
     }
 
+    /// Whether the file is annotated `@file:JvmMultifileClass`: its declarations go to a part class,
+    /// and its facade (the `@file:JvmName` class) holds a delegate for each.
+    pub fn is_multifile(&self) -> bool {
+        self.file
+            .annotations
+            .iter()
+            .any(|annotation| annotation.simple_name() == Some("JvmMultifileClass"))
+    }
+
     /// The simple name of the file facade: the `@file:JvmName` name, or `MainKt` for `main.kt`.
     // Kotlin: compiler/frontend.common.jvm/src/org/jetbrains/kotlin/fileClasses/JvmFileClassUtil.kt:getFileClassInfoNoResolve
     // (the `@JvmName` argument, when it is a valid identifier, over the file's part name).
-    // `@file:JvmMultifileClass` is refused by the backend (row 15r43b).
     pub fn facade_simple_name(&self) -> String {
         if let Some(name) = self.jvm_name() {
             return name;
         }
+        self.default_facade_simple_name()
+    }
+
+    /// The simple name of the file's own facade, from the file name, ignoring `@file:JvmName`: `MainKt`.
+    pub fn default_facade_simple_name(&self) -> String {
         let source = std::path::Path::new(&self.path)
             .file_name()
             .and_then(|name| name.to_str())
@@ -64,6 +77,17 @@ impl SourceFile {
         };
         name.push_str("Kt");
         name
+    }
+
+    /// The simple name of a multifile part: the facade name, `__`, and the file's own facade name
+    /// (`Util__MainKt` for `@file:JvmName("Util")` in `main.kt`).
+    // Derived from kotlinc output (`p/q/Util__MainKt` for `main.kt` with `@file:JvmName("Util")`).
+    pub fn multifile_part_simple_name(&self) -> String {
+        format!(
+            "{}__{}",
+            self.facade_simple_name(),
+            self.default_facade_simple_name()
+        )
     }
 }
 

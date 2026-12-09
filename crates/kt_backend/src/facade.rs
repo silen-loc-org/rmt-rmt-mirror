@@ -2923,6 +2923,224 @@ fn entry_point(facade: &str) -> MethodNode {
     }
 }
 
+/// `k` of `kotlin.Metadata` for the facade of a multifile class, which holds the names of its parts.
+const MULTIFILE_FACADE_KIND: i32 = 4;
+/// `k` of `kotlin.Metadata` for a multifile part: a file's declarations, with the facade in `xs`.
+const MULTIFILE_PART_KIND: i32 = 5;
+
+/// Makes `class` a part of the multifile class `facade`: final, super and synthetic, its metadata
+/// kind 5 with the facade's internal name in `xs`.
+// Kotlin: compiler/ir/backend.jvm/lower/src/org/jetbrains/kotlin/backend/jvm/lower/GenerateMultifileFacades.kt:generateMultifileFacades
+// (the part keeps its class, flagged synthetic; the facade is `JVM_MULTIFILE_CLASS`). Shape derived from kotlinc
+// output: `p/q/Util__MainKt` has `k=5`, `xs="p/q/Util"` after `d2`, and flags `0x1030`.
+pub fn multifile_part(class: &mut ClassNode, facade: &str) {
+    class.access = op::ACC_FINAL | op::ACC_SUPER | op::ACC_SYNTHETIC;
+    if let Some(metadata) = class.visible_annotations.first_mut() {
+        for (name, value) in &mut metadata.values {
+            if name == "k" {
+                *value = AnnotationValue::Int(MULTIFILE_PART_KIND);
+            }
+        }
+        metadata
+            .values
+            .push(("xs".to_owned(), AnnotationValue::String(facade.to_owned())));
+    }
+}
+
+/// The stubs of a multifile facade for a part: each public static method of the part, with the
+/// part's descriptor and annotations, that calls the part's method with its parameters and returns
+/// its value. The stubs are on line 1, the file's first line.
+// Kotlin: compiler/ir/backend.jvm/lower/src/org/jetbrains/kotlin/backend/jvm/lower/GenerateMultifileFacades.kt:createMultifileDelegateIfNeeded
+// (a public member of a part gets a delegate in the facade; derived from kotlinc output for `greet()`,
+// `public static final` with `invokestatic p/q/Util__MainKt.greet`, `@NotNull` kept, line 1).
+pub fn multifile_stubs(part: &ClassNode) -> Vec<MethodNode> {
+    part.methods
+        .iter()
+        .filter(|method| {
+            method.access & op::ACC_PUBLIC != 0
+                && method.access & op::ACC_STATIC != 0
+                && !method.name.contains('$')
+                && method.name != "<clinit>"
+        })
+        .map(|method| {
+            let mut insns = vec![Insn::Label(0)];
+            let (mut slot, ret) = (0, return_opcode(&method.descriptor));
+            let mut locals = Vec::new();
+            for kind in parameter_loads(&method.descriptor) {
+                insns.push(Insn::Var(kind, slot));
+                // The parameters keep the part's names, over the whole stub.
+                if let Some(local) = method
+                    .code
+                    .as_ref()
+                    .and_then(|code| code.locals.iter().find(|local| local.index == slot))
+                {
+                    locals.push(LocalVariableNode {
+                        name: local.name.clone(),
+                        descriptor: local.descriptor.clone(),
+                        signature: local.signature.clone(),
+                        start: 0,
+                        end: 1,
+                        index: slot,
+                    });
+                }
+                slot += if kind == op::LLOAD || kind == op::DLOAD {
+                    2
+                } else {
+                    1
+                };
+            }
+            insns.push(Insn::Method(
+                op::INVOKESTATIC,
+                part.name.clone(),
+                method.name.clone(),
+                method.descriptor.clone(),
+                false,
+            ));
+            insns.push(Insn::Op(ret));
+            insns.push(Insn::Label(1));
+            MethodNode {
+                access: method.access,
+                name: method.name.clone(),
+                descriptor: method.descriptor.clone(),
+                signature: None,
+                exceptions: Vec::new(),
+                visible_annotations: Vec::new(),
+                invisible_annotations: method.invisible_annotations.clone(),
+                visible_parameter_annotations: Vec::new(),
+                invisible_parameter_annotations: Vec::new(),
+                code: Some(CodeNode {
+                    label_count: 2,
+                    insns,
+                    handlers: Vec::new(),
+                    lines: vec![(0, 1)],
+                    locals,
+                }),
+            }
+        })
+        .collect()
+}
+
+/// Calls of the part's functions go to the facade, as kotlinc has them (`invokestatic p/q/Util.greet`).
+/// The part's own lambdas stay on the part.
+// Kotlin: compiler/ir/backend.jvm/lower/src/org/jetbrains/kotlin/backend/jvm/lower/GenerateMultifileFacades.kt:visitCall
+// (calls in a part are retargeted to the facade). Derived from kotlinc output: `main()` and the part's entry
+// point call `p/q/Util.greet` and `p/q/Util.main`.
+pub fn multifile_calls_to_facade(class: &mut ClassNode, facade: &str) {
+    let part = class.name.clone();
+    for method in &mut class.methods {
+        let Some(code) = &mut method.code else {
+            continue;
+        };
+        for insn in &mut code.insns {
+            if let Insn::Method(op::INVOKESTATIC, owner, name, _, _) = insn
+                && *owner == part
+                && !name.contains('$')
+            {
+                *owner = facade.to_owned();
+            }
+        }
+    }
+}
+
+/// The load instruction of each parameter of a method descriptor, in order.
+fn parameter_loads(descriptor: &str) -> Vec<i32> {
+    let bytes = descriptor.as_bytes();
+    let mut loads = Vec::new();
+    let mut index = 1;
+    while index < bytes.len() && bytes[index] != b')' {
+        let mut array = false;
+        while bytes[index] == b'[' {
+            array = true;
+            index += 1;
+        }
+        let load = if array {
+            op::ALOAD
+        } else {
+            match bytes[index] {
+                b'J' => op::LLOAD,
+                b'F' => op::FLOAD,
+                b'D' => op::DLOAD,
+                b'L' => op::ALOAD,
+                _ => op::ILOAD,
+            }
+        };
+        if bytes[index] == b'L' {
+            while bytes[index] != b';' {
+                index += 1;
+            }
+        }
+        loads.push(load);
+        index += 1;
+    }
+    loads
+}
+
+/// The return instruction of a method descriptor.
+fn return_opcode(descriptor: &str) -> i32 {
+    match descriptor
+        .rsplit(')')
+        .next()
+        .and_then(|ret| ret.bytes().next())
+    {
+        Some(b'V') => op::RETURN,
+        Some(b'J') => op::LRETURN,
+        Some(b'F') => op::FRETURN,
+        Some(b'D') => op::DRETURN,
+        Some(b'L' | b'[') => op::ARETURN,
+        _ => op::IRETURN,
+    }
+}
+
+/// The facade of a multifile class: public final, holding the stubs, and its `kotlin.Metadata`
+/// with the parts (`k=4`, `d1` the parts' internal names, no `d2`).
+// Kotlin: compiler/ir/backend.jvm/lower/src/org/jetbrains/kotlin/backend/jvm/lower/GenerateMultifileFacades.kt:generateMultifileFacades
+// Derived from kotlinc output: `p/q/Util` has flags `0x0031`, `k=4`, `xi=48`, `d1=["p/q/Util__MainKt"]`.
+pub fn multifile_facade(
+    facade: &str,
+    source_file: &str,
+    parts: &[String],
+    methods: Vec<MethodNode>,
+) -> ClassNode {
+    let metadata = AnnotationNode {
+        descriptor: "Lkotlin/Metadata;".to_owned(),
+        values: vec![
+            (
+                "mv".to_owned(),
+                AnnotationValue::Array(
+                    METADATA_VERSION
+                        .iter()
+                        .map(|v| AnnotationValue::Int(*v))
+                        .collect(),
+                ),
+            ),
+            ("k".to_owned(), AnnotationValue::Int(MULTIFILE_FACADE_KIND)),
+            (
+                "xi".to_owned(),
+                AnnotationValue::Int(FILE_FACADE_EXTRA_FLAGS),
+            ),
+            ("d1".to_owned(), strings(parts.to_vec())),
+        ],
+    };
+    ClassNode {
+        version: JAVA_8_MAJOR_VERSION,
+        access: op::ACC_PUBLIC | op::ACC_FINAL | op::ACC_SUPER,
+        name: facade.to_owned(),
+        signature: None,
+        super_name: Some("java/lang/Object".to_owned()),
+        interfaces: Vec::new(),
+        source_file: Some(source_file.to_owned()),
+        source_debug: None,
+        outer: None,
+        copy_order: false,
+        header_outer: None,
+        inner_classes: Vec::new(),
+        visible_annotations: vec![metadata],
+        invisible_annotations: Vec::new(),
+        fields: Vec::new(),
+        methods,
+    }
+}
+
 /// The metadata flags of a visibility: the default, `DEFAULT_FLAGS`, is public. Internal is 0 and
 /// private is 2, as the old codegen writes them.
 fn visibility_flags(visibility: Visibility) -> i32 {

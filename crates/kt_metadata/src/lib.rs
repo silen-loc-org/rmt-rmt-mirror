@@ -13,7 +13,7 @@ pub use class::{
     FUN_INTERFACE, INTERFACE_JVM_FLAGS, INTERFACE_KIND, OBJECT_KIND, PRIVATE_VISIBILITY,
     PROTECTED_VISIBILITY, PropertySignature, SEALED_MODALITY, encode_class,
 };
-pub use module::serialize_module;
+pub use module::{ModulePart, serialize_module};
 pub use package::{
     AliasRef, DATA_CLASS, DECLARES_DEFAULT_VALUE, DEFAULT_FLAGS, DELEGATION_MEMBER,
     FunctionSignature, INFIX_FUNCTION, METADATA_VERSION, MetaAnnotation, MetaValue, OPEN_MODALITY,
