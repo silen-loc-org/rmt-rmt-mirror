@@ -1499,8 +1499,14 @@ impl<'a> Code<'a> {
                         return false;
                     };
                     match &self.insns[before] {
+                        // A value stored after its own `dup; ifnull` is known not null only in the
+                        // method's own code: inside an inlined lambda's body (`m.let { raw?.let { r -> r }
+                        // ?: path }`) kotlinc keeps the elvis's `dup; ifnonnull` (derived from kotlinc
+                        // output, `flatspill15s7c` and the `w4`..`w14` probes of round 15s7c-5).
+                        // Kotlin: compiler/backend/src/org/jetbrains/kotlin/codegen/optimization/nullCheck/RedundantNullCheckMethodTransformer.kt:injectAssumptionsForNullCheck
                         Insn::Jump(op::IFNULL, _) => {
-                            return before > 0
+                            return self.lambda_scope.is_empty()
+                                && before > 0
                                 && matches!(self.insns[before - 1], Insn::Op(op::DUP));
                         }
                         Insn::Var(op::ALOAD, _) => end = before,
@@ -4162,7 +4168,15 @@ fn expression_inner<'a>(
                 Owner::Class(class),
             ) = (dispatch, &function.origin, &function.owner)
             {
-                return call_member(
+                // An `Any` member called on an `Any` value is no type operator, so the position of the
+                // last one lowered inside the value stays (derived from kotlinc output, `curltemp15g6ec`:
+                // `body.toString()` of a `body: Any` argument leaves the line of the chain's `append`).
+                // Kotlin: compiler/ir/backend.jvm/lower/src/org/jetbrains/kotlin/backend/jvm/lower/TypeOperatorLowering.kt:visitTypeOperator
+                let any_member_on_any = class.internal_name() == "kotlin/Any"
+                    && matches!(function.name.as_str(), "toString" | "hashCode" | "equals")
+                    && descriptor(&receiver.ty()).is_ok_and(|d| d == "Ljava/lang/Object;");
+                let outer_type_op = code.type_op_line;
+                let pushed = call_member(
                     code,
                     facades,
                     receiver,
@@ -4170,7 +4184,11 @@ fn expression_inner<'a>(
                     &class.internal_name(),
                     args,
                     *line,
-                );
+                )?;
+                if any_member_on_any {
+                    code.type_op_line = outer_type_op;
+                }
+                return Ok(pushed);
             }
             if let (None, Origin::Java, Owner::Class(class)) =
                 (dispatch, &function.origin, &function.owner)

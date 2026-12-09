@@ -313,6 +313,14 @@ impl<'s, 'a> Inference<'s, 'a> {
         substitute(&self.apply(ty), &map)
     }
 
+    /// The lower bounds of a variable, as far as they are known (unfixed variables are kept as they are).
+    pub fn lower_bounds(&self, variable: TypeParamId) -> Vec<Type> {
+        self.variables
+            .get(&variable)
+            .map(|state| state.lower.iter().map(|ty| self.apply(ty)).collect())
+            .unwrap_or_default()
+    }
+
     /// The upper bound of a variable that has no other bound yet, when it names no open variable.
     pub fn proper_upper_bound(&self, variable: TypeParamId) -> Option<Type> {
         let state = self.variables.get(&variable)?;
@@ -345,7 +353,14 @@ impl<'s, 'a> Inference<'s, 'a> {
         let result = if let Some(first) = equal.first() {
             first.clone()
         } else if !lower.is_empty() {
-            let common = self.session.common_supertype(&lower)?;
+            // Several least common supertypes, all interfaces: kotlinc's intersection, which erases to
+            // `Object`; rmt has no intersection types, so `Any` stands for it.
+            let common = if self.session.is_interface_intersection(&lower)? {
+                Type::simple(crate::types::kotlin("Any"))
+                    .with_nullable(lower.iter().any(|ty| ty.is_marked_nullable()))
+            } else {
+                self.session.common_supertype(&lower)?
+            };
             // The common supertype of the lower bounds may be a class that no upper bound allows (`String`
             // and `StringBuilder` have `Comparable<*>` and `CharSequence` in common, and an expected
             // `List<CharSequence>` is the upper bound): an upper bound that every lower bound fits is the

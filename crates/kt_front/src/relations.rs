@@ -201,6 +201,86 @@ impl Session<'_> {
         self.common_supertype_at(types, 0)
     }
 
+    /// Whether the common supertypes of class types have several least ones, all interfaces. kotlinc
+    /// infers an intersection type for them (`listOf("a", 1)` is `List<Comparable<*> & Serializable>`),
+    /// which erases to `Object` when no class is among them. rmt has no intersection types, so the
+    /// caller uses `Any` for that case.
+    /// Kotlin: compiler/fir/resolve/src/org/jetbrains/kotlin/fir/resolve/inference/ConeTypeIntersector.kt:intersectTypes
+    pub fn is_interface_intersection(&self, types: &[Type]) -> Result<bool, String> {
+        let mut plain: Vec<Type> = Vec::new();
+        for ty in types {
+            if is_nothing(ty) {
+                continue;
+            }
+            match ty {
+                Type::Class { .. } => {
+                    let stripped = ty.clone().with_nullable(false);
+                    if !plain.contains(&stripped) {
+                        plain.push(stripped);
+                    }
+                }
+                _ => return Ok(false),
+            }
+        }
+        if plain.len() < 2 {
+            return Ok(false);
+        }
+        // Classes reached from the first type that every other type is a subtype of.
+        let mut candidates: Vec<Type> = Vec::new();
+        let mut queue = vec![plain[0].clone()];
+        let mut index = 0;
+        while index < queue.len() && index < 256 {
+            let current = queue[index].clone();
+            index += 1;
+            if let Type::Class { id, .. } = &current
+                && id != &kotlin("Any")
+                && !candidates
+                    .iter()
+                    .any(|c| matches!(c, Type::Class { id: other, .. } if other == id))
+            {
+                let mut all = true;
+                for other in &plain[1..] {
+                    if self.supertype_of_class(other, id)?.is_none() {
+                        all = false;
+                        break;
+                    }
+                }
+                if all {
+                    candidates.push(current.clone());
+                }
+            }
+            queue.extend(self.direct_supertypes(&current)?);
+        }
+        // The least ones: no other candidate is a subtype of them.
+        let mut least = 0;
+        for candidate in &candidates {
+            let Type::Class { id, .. } = candidate else {
+                continue;
+            };
+            let mut below = false;
+            for other in &candidates {
+                if let Type::Class { id: other_id, .. } = other
+                    && other_id != id
+                    && self.supertype_of_class(other, id)?.is_some()
+                {
+                    below = true;
+                    break;
+                }
+            }
+            if below {
+                continue;
+            }
+            let Some(class) = self.class(id)? else {
+                return Ok(false);
+            };
+            if class.kind != crate::symbols::ClassKind::Interface {
+                return Ok(false);
+            }
+            least += 1;
+        }
+        Ok(least > 1)
+    }
+
     /// The common supertype at a depth of type arguments; past the limit, differing arguments
     /// become `*` (NewCommonSuperTypeCalculator's depth limit), so recursive types terminate.
     fn common_supertype_at(&self, types: &[Type], depth: usize) -> Result<Type, String> {

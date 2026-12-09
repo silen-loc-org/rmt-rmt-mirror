@@ -1762,6 +1762,17 @@ impl<'s, 'a> Checker<'s, 'a> {
                 match &args[index].value {
                     PreValue::Checked(value) => checked[index] = Some(value.clone()),
                     PreValue::Integer(value) | PreValue::Generic(value, _) => {
+                        // An integer literal against a variable that another argument bounds to a type the
+                        // literal does not fit adds its `Int` as a lower bound too (`listOf("a", 1)`).
+                        if matches!(args[index].value, PreValue::Integer(_))
+                            && let Some(variable) = inference.is_variable(&target)
+                            && inference
+                                .lower_bounds(variable)
+                                .iter()
+                                .any(|ty| !integer_fits(ty))
+                        {
+                            inference.add_subtype(&Type::simple(kotlin("Int")), &target)?;
+                        }
                         // The variables of the parameter's type that the call already constrains
                         // (by other arguments or the expected type) are fixed first.
                         let mut variables = Vec::new();

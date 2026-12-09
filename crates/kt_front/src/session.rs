@@ -97,6 +97,27 @@ struct MetaScope {
     by_name: Vec<(String, TypeParamId)>,
 }
 
+/// Whether a builtin class's Java class is `java.io.Serializable`, so the JVM builtins add it as a
+/// supertype (`String`, the primitive types and `Number`): an intersection of `Comparable` and
+/// `Serializable` in `listOf("a", 1)` needs it. Enum and Throwable are left out.
+/// Kotlin: core/compiler.common.jvm/src/org/jetbrains/kotlin/builtins/jvm/JvmBuiltInsSettings.kt:getSupertypes (derived from kotlinc output; the pinned source is not checked here)
+fn serializable_in_java(id: &ClassId) -> bool {
+    id.package == "kotlin"
+        && matches!(
+            id.relative.as_str(),
+            "String"
+                | "Char"
+                | "Boolean"
+                | "Number"
+                | "Byte"
+                | "Short"
+                | "Int"
+                | "Long"
+                | "Float"
+                | "Double"
+        )
+}
+
 impl<'a> Session<'a> {
     pub fn new(module: &'a SourceModule<'a>, classpath: &'a Classpath) -> Self {
         Session {
@@ -882,7 +903,13 @@ impl<'a> Session<'a> {
         } else if let Some(class) = self.synthetic_function_class(id) {
             Some(Rc::new(class))
         } else if let Some(builtin) = self.classpath.builtin_class(id) {
-            Some(Rc::new(self.metadata_class(id, &builtin, Origin::Builtin)))
+            let mut class = self.metadata_class(id, &builtin, Origin::Builtin);
+            if serializable_in_java(id) {
+                class
+                    .supertypes
+                    .push(Type::simple(ClassId::new("java.io", "Serializable")));
+            }
+            Some(Rc::new(class))
         } else if let Some(java) = self.classpath.java_source(&id.internal_name()) {
             Some(Rc::new(self.java_class(id, java)?))
         } else {

@@ -1598,6 +1598,30 @@ impl<'s, 'a> Checker<'s, 'a> {
             "==" | "!=" | "===" | "!==" => {
                 let left = self.expr(left, None)?;
                 let right = self.expr(right, None)?;
+                // `null`-initialized `val` compared with `null` with `==`/`!=`: a constant
+                // (`meta15r42`, kotlinc output).
+                if matches!(operator, "==" | "!=") {
+                    let is_null = |e: &Expr<'a>| {
+                        matches!(
+                            e,
+                            Expr::Const {
+                                value: Constant::Null,
+                                ..
+                            }
+                        )
+                    };
+                    let known_null = |e: &Expr<'a>, other: &Expr<'a>| {
+                        matches!(e, Expr::GetLocal { id, .. } if self.null_vals.contains(id))
+                            && is_null(other)
+                    };
+                    if known_null(&left, &right) || known_null(&right, &left) {
+                        return Ok(Expr::Const {
+                            value: Constant::Boolean(operator == "=="),
+                            ty: Type::boolean(),
+                            line,
+                        });
+                    }
+                }
                 Expr::Equality {
                     operator: match operator {
                         "==" => EqualityOperator::Equals,
@@ -2387,6 +2411,19 @@ impl<'s, 'a> Checker<'s, 'a> {
                     },
                     property.line,
                 );
+                // A `val` initialized with `null` is known to be `null` after its store: kotlinc folds a
+                // `== null` test of it (`val h: Holder? = null; h == null` is `iconst_1`). Derived from
+                // kotlinc output (`meta15r42`); the local itself is still stored.
+                if matches!(
+                    value,
+                    Some(Expr::Const {
+                        value: Constant::Null,
+                        ..
+                    })
+                ) && matches!(self.locals[id as usize].kind, LocalKind::Val)
+                {
+                    self.null_vals.insert(id);
+                }
                 // A `val` initialized with a smart-cast value keeps the cast type.
                 Statement::Local {
                     id,
