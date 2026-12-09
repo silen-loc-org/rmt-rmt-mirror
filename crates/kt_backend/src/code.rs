@@ -1091,6 +1091,11 @@ impl<'a> Code<'a> {
         self.trailing_inline_only_nop = self.trailing_inline_only_nop.map(shift);
     }
 
+    /// Replaces the instruction at `index` (an emitted instruction, not a label).
+    pub(crate) fn replace_insn(&mut self, index: usize, insn: Insn) {
+        self.insns[index] = insn;
+    }
+
     /// Removes the last instruction.
     pub(crate) fn pop_insn(&mut self) -> Option<Insn> {
         self.insns.pop()
@@ -13537,7 +13542,8 @@ fn jump<'a>(
                     expression(code, facades, &call)?;
                 }
                 _ => {
-                    expression(code, facades, left)?;
+                    let operand = expression(code, facades, left)?;
+                    unbox_erased_operand(code, left, operand)?;
                     // The comparison is a call that kotlinc marks at its jump, after an operand that
                     // expanded inline (`if (c.code > 0)` has `line 9: 1` at the `ifle`).
                     if *line != 0 && expands_inline(left) {
@@ -13561,7 +13567,8 @@ fn jump<'a>(
             right,
             ..
         } if is_int_zero(right) && is_int_typed(left) => {
-            expression(code, facades, left)?;
+            let operand = expression(code, facades, left)?;
+            unbox_erased_operand(code, left, operand)?;
             let equal = matches!(operator, Eq::Equals | Eq::Identity);
             let jump_when_zero = equal == when_true;
             code.insn(Insn::Jump(
@@ -14009,6 +14016,7 @@ fn operands<'a>(
     right: &Expr<'a>,
 ) -> Result<String, String> {
     let first = expression(code, facades, left)?;
+    let first = unbox_erased_operand(code, left, first)?;
     // A `Long` compared with an `Int` literal (`seconds >= 0`): kotlinc makes the literal a `Long`
     // constant (`lconst_0`, `lcmp`).
     if first == "J"
@@ -14034,10 +14042,38 @@ fn operands<'a>(
         code.line_mark(*line);
     }
     let second = expression(code, facades, right)?;
+    let second = unbox_erased_operand(code, right, second)?;
     if first != second || !matches!(first.as_str(), "I" | "Z" | "C" | "J" | "F" | "D") {
         return Err("a comparison of other types is not lowered yet".to_owned());
     }
     Ok(first)
+}
+
+/// An operand of a comparison read from an erased generic (`p.first` of a `Pair<Int, String?>`,
+/// whose value is an `Object`, or a boxed wrapper): unboxed to its primitive type, as kotlinc does
+/// before the compare. kotlinc writes `getFirst; checkcast Number; intValue` for an `Int`, and
+/// `checkcast Long; longValue` for a boxed `Long`. Derived from kotlinc output (`paireq15s4bt`); the
+/// same unboxing as `int_operation`. The primitive `==` takes its operands at their primitive types
+/// (`materializedAt`), so the erased read is unboxed before the compare.
+// Kotlin: compiler/ir/backend.jvm/codegen/src/org/jetbrains/kotlin/backend/jvm/intrinsics/Equals.kt:invoke
+fn unbox_erased_operand<'a>(
+    code: &mut Code<'a>,
+    expr: &Expr<'a>,
+    operand: String,
+) -> Result<String, String> {
+    let Ok(wanted) = descriptor(&expr.ty()) else {
+        return Ok(operand);
+    };
+    if !matches!(wanted.as_str(), "I" | "Z" | "C" | "J" | "F" | "D") {
+        return Ok(operand);
+    }
+    if operand == OBJECT_DESCRIPTOR {
+        crate::lambda::unbox_result(code, &wanted)
+    } else if operand == crate::lambda::boxed(&wanted) {
+        Ok(unbox_wrapper(code, &wanted))
+    } else {
+        Ok(operand)
+    }
 }
 
 /// The compare instruction of two `long`, `float` or `double` operands, which leaves an `int` for

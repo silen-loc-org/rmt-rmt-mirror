@@ -932,10 +932,11 @@ impl<'s, 'a> Checker<'s, 'a> {
                 }
                 match self.qualifier_of_name(name)? {
                     Some(qualifier) => Ok(qualifier),
-                    None => {
-                        self.error(*line, format!("unresolved name `{name}`"));
-                        Ok(Qualifier::Value(Checker::error_expr(*line)))
-                    }
+                    // Derived from kotlinc output (tri15g6gc, qualname15g6gc): a receiver name
+                    // that is no class, property or local starts a package path
+                    // (`java.lang.String.valueOf(1)`); the member step walks the segments and
+                    // reports an unknown one there.
+                    None => Ok(Qualifier::Package(name.clone())),
                 }
             }
             ast::Expr::Member {

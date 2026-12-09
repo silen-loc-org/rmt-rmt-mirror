@@ -15,6 +15,8 @@ const FIELD_PROPERTY_RETURN_TYPE: u32 = 3;
 const FIELD_PROPERTY_RECEIVER_TYPE: u32 = 5;
 const FIELD_PROPERTY_FLAGS: u32 = 11;
 const FIELD_PROPERTY_GETTER_FLAGS: u32 = 7;
+const FIELD_PROPERTY_SETTER_FLAGS: u32 = 8;
+const FIELD_PROPERTY_SETTER_PARAMETER: u32 = 6;
 const FIELD_PROPERTY_JVM_SIGNATURE: u32 = 100;
 const FIELD_PROPERTY_JVM_FIELD: u32 = 1;
 const FIELD_PROPERTY_JVM_GETTER: u32 = 3;
@@ -750,8 +752,14 @@ pub struct PackagePropertySignature {
     pub internal: bool,
     /// Whether the property is a `var`, which has a setter (`IS_VAR` and `HAS_SETTER`).
     pub mutable: bool,
-    /// The setter of a public `var`, its name and descriptor.
+    /// The setter of a `var` that has one (not a `private set`), its name and descriptor.
     pub setter: Option<(String, String)>,
+    /// The flags of a setter that is not the default (`private set` of a wider property): `66` for a
+    /// private one, else 0.
+    pub setter_flags: i32,
+    /// Whether the setter is not the default, so its `value` parameter (named `value`, with the
+    /// property's type) is written (kotlinc `DescriptorSerializer.propertyProto`).
+    pub setter_parameter: bool,
     /// The source line of the property's declaration, which orders its strings among the members'.
     pub declared: u32,
     pub getter: Option<(String, String)>,
@@ -864,6 +872,19 @@ fn facade_property_message(
     property: &PackagePropertySignature,
 ) -> Message {
     let mut message = Message::new();
+    // The setter's `value` parameter is numbered before the name, as the class's setter is.
+    if property.setter_parameter {
+        let mut value = Message::new();
+        value.int32(FIELD_VALUE_PARAMETER_NAME, strings.string_index("value"));
+        value.message(
+            FIELD_VALUE_PARAMETER_TYPE,
+            match &property.flexible {
+                Some(flexible) => argument_type_message(strings, flexible, false),
+                None => value_type_message(strings, &property.ty),
+            },
+        );
+        message.message(FIELD_PROPERTY_SETTER_PARAMETER, value);
+    }
     message.int32(FIELD_PROPERTY_NAME, strings.string_index(&property.name));
     message.message(
         FIELD_PROPERTY_RETURN_TYPE,
@@ -901,6 +922,9 @@ fn facade_property_message(
     // A written getter is not the default: its flags are `0x40` and its visibility (`70` for a public one).
     if property.getter_flags != 0 {
         message.int32(FIELD_PROPERTY_GETTER_FLAGS, property.getter_flags);
+    }
+    if property.setter_flags != 0 {
+        message.int32(FIELD_PROPERTY_SETTER_FLAGS, property.setter_flags);
     }
     // The getter's names are numbered before the delegate field's, as kotlinc numbers them.
     let getter = property

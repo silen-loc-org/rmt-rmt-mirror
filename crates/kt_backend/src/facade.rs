@@ -260,7 +260,8 @@ pub fn class<'a>(
             let (getter, getter_lambdas) = property_getter(facade, property, &descriptor, facades)?;
             lambda_groups.push((line, getter_lambdas));
             let mut group = vec![getter];
-            if property.symbol.is_var {
+            // A `private set` has no setter method (kotlinc writes none for a default private setter).
+            if property.symbol.is_var && !code::private_setter(&property.symbol) {
                 group.push(property_setter(facade, property, &descriptor));
             }
             members.push((line, group));
@@ -386,6 +387,16 @@ pub fn class<'a>(
                 },
                 receiver,
                 private,
+                // A `private set` of a wider property: the not-default flags and the `value` parameter
+                // (kotlinc `DescriptorSerializer.propertyProto`, as for a member, `class.rs`).
+                setter_flags: match code::setter_visibility(&property.symbol) {
+                    Some(visibility) if visibility != property.symbol.visibility => {
+                        0x40 | (crate::class::visibility_bits(visibility) << 1)
+                    }
+                    _ => 0,
+                },
+                setter_parameter: code::setter_visibility(&property.symbol)
+                    .is_some_and(|visibility| visibility != property.symbol.visibility),
                 declared: property
                     .symbol
                     .declaration
@@ -394,7 +405,10 @@ pub fn class<'a>(
                 is_const,
                 internal: property.symbol.visibility == Visibility::Internal,
                 mutable: property.symbol.is_var,
-                setter: (property.symbol.is_var && !private).then(|| {
+                setter: (property.symbol.is_var
+                    && !private
+                    && !code::private_setter(&property.symbol))
+                .then(|| {
                     (
                         code::setter_name(&property.symbol.name),
                         format!("({descriptor})V"),

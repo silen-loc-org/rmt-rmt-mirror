@@ -4143,6 +4143,9 @@ fn expand_call<'a>(
         .map(str::to_owned);
     let erased_line = generic_result && erased_result;
     let mut value_dropped = false;
+    // The receiver the body returns as a discarded `Unit` expansion's value: its load is written, then
+    // becomes a `nop` after the expansion (`discarded_unit_receiver`).
+    let mut discarded_receiver_load = false;
     let mut boxed_result_slot: Option<u32> = None;
     let mut line_after_reload = false;
     let mut pending_nop = false;
@@ -4911,9 +4914,27 @@ fn expand_call<'a>(
                 if discarded_result {
                     value_dropped = true;
                 }
+                // The receiver that a `Unit` expansion (`apply { println(n) }`) returns as a statement is loaded,
+                // then popped: a pure push under a pop becomes `nop`. Kotlin:
+                // compiler/backend/src/org/jetbrains/kotlin/codegen/optimization/boxing/PopBackwardPropagationTransformer.kt:combineWithPop
+                // (`isPurePush` -> REPLACE_WITH_NOP); derived from kotlinc output: `stmtapply15g6hw` at pc 28.
+                let discarded_unit_receiver = *opcode == op::ALOAD
+                    && unit_expansion
+                    && call_discarded
+                    && !code.in_reference
+                    && matches!(
+                        insns[index + 1..]
+                            .iter()
+                            .find(|insn| !matches!(insn, Insn::Label(_))),
+                        Some(Insn::Op(op::ARETURN))
+                    );
                 // The boxed result of a branch's inline call is stored and not loaded (`boxed_result_slot`).
                 let boxed_result_loaded =
                     *opcode == op::ALOAD && boxed_result_slot == Some(*slot as u32);
+                if discarded_unit_receiver {
+                    value_dropped = true;
+                    discarded_receiver_load = true;
+                }
                 if ((op::ILOAD..=op::ALOAD).contains(opcode) && skip_loads.remove(&(*slot as u32)))
                     || unit_result_dropped
                     || discarded_result
@@ -5316,6 +5337,18 @@ fn expand_call<'a>(
         code.slots.remove(&id);
     }
     code.expansion_inline_only = library.inline_only && !value_nop;
+    // The load that ends a discarded `Unit` expansion becomes a `nop`: kotlinc loads it and pops it, and
+    // the pop becomes a `nop` (Kotlin: compiler/backend/.../boxing/PopBackwardPropagationTransformer.kt:combineWithPop).
+    // Done after the emitted code is final, so the lambda's receiver-copy decisions still read the load.
+    if discarded_receiver_load
+        && let Some(index) = code
+            .insns()
+            .iter()
+            .rposition(|insn| !matches!(insn, Insn::Label(_)))
+        && matches!(code.insns()[index], Insn::Var(op::ALOAD, _))
+    {
+        code.replace_insn(index, Insn::Op(op::NOP));
+    }
     // A jumping expansion whose result is cast (generic) leaves its line to the return (kotlinc writes
     // no line again there); a non-generic one writes its return line (derived from kotlinc output:
     // `cap`/`capLambda` in `replacefirst15s4c` vs `getOrPut` in `sortedmap15s1b`).
