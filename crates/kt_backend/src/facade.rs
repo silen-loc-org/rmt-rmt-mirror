@@ -2136,6 +2136,13 @@ fn erases_type_parameter(
     scope: &[(kt_front::types::TypeParamId, String)],
 ) -> bool {
     let array = |ty: &kt_front::types::Type| matches!(ty, kt_front::types::Type::Class { id, .. } if id.internal_name() == "kotlin/Array");
+    // The `Array<out Int>` of a primitive `vararg` is an `IntArray` on the JVM, which needs no signature.
+    let primitive_vararg = |value: &kt_front::symbols::ValueParam| {
+        value
+            .vararg_element
+            .as_ref()
+            .is_some_and(|element| code::descriptor(element).is_ok_and(|d| d.len() == 1))
+    };
     // A platform type's class is its lower bound's (kotlinc's `classId` of a flexible type).
     // Kotlin: compiler/fir/fir2ir/jvm-backend/src/org/jetbrains/kotlin/fir/backend/jvm/FirJvmSerializerExtension.kt:requiresFunctionSignature
     let lower = |ty: &kt_front::types::Type| match ty {
@@ -2149,7 +2156,8 @@ fn erases_type_parameter(
             code::scoped_type_parameter(receiver, scope).is_some() || array(receiver)
         })
         || symbol.params.iter().any(|value| {
-            code::scoped_type_parameter(&value.ty, scope).is_some() || array(&value.ty)
+            code::scoped_type_parameter(&value.ty, scope).is_some()
+                || (array(&value.ty) && !primitive_vararg(value))
         })
 }
 
@@ -2360,8 +2368,10 @@ pub fn lower_function<'a>(
                 local_captures: captures.clone(),
                 ..Fields::default()
             };
-            let (method, produced, _) = lower_function(&checked, facades, None, &fields)?;
+            // Registered before its body is lowered, so that a call of the local inside its own
+            // body (a recursive local function) finds the method.
             facades.register_local(key, &owner, &name, captures.clone());
+            let (method, produced, _) = lower_function(&checked, facades, None, &fields)?;
             // kotlinc writes the local functions before the body's lambdas, and their lambdas after.
             local_methods.push(method);
             local_lambdas.extend(produced);
@@ -2415,9 +2425,17 @@ pub fn lower_function<'a>(
         } = capture
         {
             // A shared local's parameter is its `Ref` cell, read and written through its `element`.
-            // A shared local's cell parameter is named as the local (`c`); another captured value is `$c`.
+            // A shared local's cell parameter is named as the local (`c`). A captured parameter of
+            // the enclosing function is `$p`; a captured `val` or `var` keeps its name (`memo`),
+            // as kotlinc names them (probes `m`, `n`, `o`, `i`, `e` of row 15u31: `main$g(int, int)`
+            // reads `k`, its lambda `main$g$lambda$0` reads `$k`).
             let descriptor = code::captured_descriptor(ty, *shared)?;
-            let parameter = if *shared {
+            let captured_parameter = function
+                .body
+                .locals
+                .get(*id as usize)
+                .is_some_and(|local| local.kind == kt_front::fir::LocalKind::Parameter);
+            let parameter = if *shared || !captured_parameter {
                 name.clone()
             } else {
                 format!("${name}")
@@ -2774,10 +2792,15 @@ pub fn lower_function<'a>(
     } else {
         0
     };
-    let has_vararg = symbol
-        .params
-        .iter()
-        .any(|value| value.vararg_element.is_some());
+    // A `vararg` of a reference element has a signature in the metadata; a primitive one (`IntArray`) does not,
+    // as kotlinc's `requiresFunctionSignature` leaves it out (derived from kotlinc output: `forvararg15u7a`, `spreadprim15u30`).
+    let has_vararg = symbol.params.iter().any(|value| {
+        value.vararg_element.is_some()
+            && !value
+                .vararg_element
+                .as_ref()
+                .is_some_and(|element| code::descriptor(element).is_ok_and(|d| d.len() == 1))
+    });
     let jvm_descriptor = descriptor.clone();
     let jvm_method_name = code::method_name(symbol);
     let explicit_jvm_name = symbol.jvm_name.clone();

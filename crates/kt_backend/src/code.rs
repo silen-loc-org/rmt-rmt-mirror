@@ -5648,6 +5648,23 @@ fn expression_inner<'a>(
         // (`Period::parse`) is the lambda that calls it.
         // A reference to a Kotlin function given to a Java functional interface is an indy of a bridge method
         // (`Thread(::run2)`).
+        // A reference that is a function value for a wrapper (a mapped JDK member's `Map.merge(k, v, ::add)`, or an
+        // `in` projection whose parameters are not all `Any?`) is the `FunctionN` it is, adapted by a wrapper.
+        Expr::CallableReference {
+            target: kt_front::fir::CallableTarget::Function(function),
+            line,
+            sam: Some((interface, method, projected)),
+            via_function,
+            ..
+        } if *via_function
+            || (*projected
+                && !function
+                    .params
+                    .iter()
+                    .all(|value| descriptor(&value.ty).is_ok_and(|d| d == OBJECT_DESCRIPTOR))) =>
+        {
+            crate::lambda::reference_via_function(code, facades, expr, interface, method, *line)
+        }
         Expr::CallableReference {
             target: kt_front::fir::CallableTarget::Function(function),
             bound,
@@ -6267,6 +6284,13 @@ fn expression_inner<'a>(
             // `value!!`: the value is checked with `Intrinsics.checkNotNull`, which keeps it on the
             // stack.
             let pushed = expression(code, facades, operand)?;
+            // An operand already read as a primitive (an `Int?` local smart cast to `Int` after
+            // `y = 4`) is not null: kotlinc writes no check there (derived from kotlinc output of
+            // `var y: Int? = null; y = 4; run { println(y!! + 1) }`, sweep `s15u12c`; kotlinc reads it
+            // with `checkcast Number; intValue`, row 15u12c).
+            if !pushed.starts_with('L') && !pushed.starts_with('[') {
+                return Ok(pushed);
+            }
             code.op(op::DUP);
             code.insn(Insn::Method(
                 op::INVOKESTATIC,
@@ -7066,6 +7090,13 @@ fn expression_inner<'a>(
             let discarded = std::mem::take(&mut code.statement_increment);
             if let Expr::GetLocal { id, .. } = &**target {
                 return increment_local(code, *id, &function.name, *prefix, discarded, *line);
+            }
+            // A smart-cast target (`x++` on an `Int?` local known to be an `Int`) is not lowered yet: kotlinc
+            // reads it with `intValue` and stores the result boxed (row 15u12a).
+            if let Expr::TypeOp { .. } = &**target {
+                return Err(format!(
+                    "line {line}: increment of a smart-cast value is not lowered yet (row 15u12a)"
+                ));
             }
             increment_property(code, facades, target, &function.name, *prefix, discarded, *line)
         }
@@ -9282,7 +9313,7 @@ fn increment_property<'a>(
     } = target
     else {
         return Err(format!(
-            "line {line}: increment of a Java or library property is not lowered yet (row 15r44a1)"
+            "line {line}: increment of a Java or library property is not lowered yet (row 15r44a1b)"
         ));
     };
     match dispatch {
@@ -9352,38 +9383,47 @@ fn increment_member<'a>(
         )
     };
     let Owner::Class(owner) = &symbol.owner else {
-        return Err(refused("15r44a1"));
+        return Err(refused("15r44a1b"));
     };
     let Origin::Source { .. } = symbol.origin else {
-        return Err(refused("15r44a1"));
+        return Err(refused("15r44a1b"));
     };
     let owner_name = owner.internal_name();
     let descriptor = descriptor(&symbol.ty)?;
     if !is_numeric_primitive(&descriptor) {
         return Err(refused("15r44e"));
     }
+    if facades.companion_of(&owner_name).is_some() {
+        return Err(refused("15r44a5"));
+    }
+    // The own code of an object reads and writes its static field (`increment_object`).
+    if is_object_class(&owner_name)
+        && code.this_class.as_deref() == Some(owner_name.as_str())
+        && !code.public_inline
+        && !code.foreign_this
+    {
+        return increment_object(
+            code,
+            symbol,
+            receiver,
+            &owner_name,
+            &descriptor,
+            function,
+            prefix,
+            discarded,
+        );
+    }
+    // A delegated property has no field: its getter and setter (the delegate calls) are called.
     let delegated = symbol
         .declaration
         .is_some_and(|declaration| declaration.delegate.is_some());
-    let overriding = symbol
-        .declaration
-        .is_some_and(|d| d.modifiers.has("override"))
-        || symbol
-            .constructor_parameter
-            .is_some_and(|p| p.modifiers.has("override"));
     let has_field = !owner_is_interface(facades, owner)
         && !delegated
         && (symbol.constructor_parameter.is_some()
             || !symbol.declaration.is_some_and(|declaration| {
                 declaration.getter.is_some() && declaration.initializer.is_none()
             }));
-    if delegated
-        || overriding
-        || symbol.is_lateinit
-        || !has_field
-        || facades.companion_of(&owner_name).is_some()
-        || is_object_class(&owner_name) && code.this_class.as_deref() == Some(owner_name.as_str())
-    {
+    if symbol.is_lateinit || (!has_field && !delegated) {
         return Err(refused("15r44a1"));
     }
     // The receiver is a `this` of the current class, a local, or an object; any other receiver needs a
@@ -9401,16 +9441,15 @@ fn increment_member<'a>(
         } => {}
         _ => return Err(refused("15r44a2")),
     }
-    // Inside the class, only a final property is read and written through its field.
+    // Inside the class, only a final property is read and written through its field; a custom getter
+    // is called (`getN`) and a custom setter is called (`setN`), as kotlinc does.
     let final_here = own_this
         && owner_name.as_str() == code.this_class.as_deref().unwrap_or_default()
         && symbol.modality == kt_front::symbols::Modality::Final;
-    if final_here && has_custom_getter(symbol) {
-        return Err(refused("15r44a1"));
-    }
     // A private property has no accessor to call from another value, so it is only reached in its class.
+    // A private one with a custom getter is not lowered yet (row 15r44a1).
     let private = symbol.visibility == kt_front::symbols::Visibility::Private;
-    if private && (!final_here || has_custom_setter(symbol)) {
+    if private && (!final_here || has_custom_getter(symbol)) {
         return Err(refused("15r44a1"));
     }
     // A value of the class read through another variable of it is a field read too (not lowered yet).
@@ -9420,8 +9459,10 @@ fn increment_member<'a>(
     {
         return Err(refused("15r44a1"));
     }
-    let read_field = final_here && !has_custom_getter(symbol);
-    let write_field = final_here && !has_custom_setter(symbol);
+    let read_field = final_here && has_field && !has_custom_getter(symbol);
+    let write_field = final_here && has_field && !has_custom_setter(symbol);
+    // A private setter is called without virtual dispatch (`invokespecial`), as the assignment path does.
+    let private_call = private || private_setter(symbol);
     // The accessors are called on the receiver's class, which may be a subclass of the declaring class.
     let accessor_owner =
         receiver_class(receiver).map_or_else(|| owner_name.clone(), |class| class.internal_name());
@@ -9459,6 +9500,14 @@ fn increment_member<'a>(
                 name.clone(),
                 descriptor.clone(),
             ));
+        } else if private_call {
+            code.insn(Insn::Method(
+                op::INVOKESPECIAL,
+                owner_name.clone(),
+                setter_name(&name),
+                format!("({descriptor})V"),
+                false,
+            ));
         } else {
             code.insn(Insn::Method(
                 op::INVOKEVIRTUAL,
@@ -9494,6 +9543,97 @@ fn increment_member<'a>(
     code.load(&descriptor, temporary);
     code.free_temporaries(saved);
     Ok(descriptor)
+}
+
+/// `n++`, `++n`, `n += 1` in an object's own code on its property (row 15r44a1, sweep `s23`). The backing
+/// field of an object's property is static, so the object's own code reads and writes it with `getstatic`
+/// and `putstatic`, and loads no receiver: the object's own `this` is discarded with no code
+/// (`object_field_receiver`). The postfix form keeps the old value in a temporary; a statement ends at
+/// the `putstatic`. Derived from kotlinc output (probe `objinc`: `fun next() = ++n` is `getstatic; iconst_1;
+/// iadd; putstatic; getstatic`; `n++` as a statement is `getstatic; istore tmp; iload tmp; iconst_1; iadd;
+/// putstatic`). Custom accessors and delegates of an object's property are not lowered yet (row 15r44a1a).
+/// Kotlin: compiler/ir/backend.jvm/lower/src/org/jetbrains/kotlin/backend/jvm/lower/JvmPropertiesLowering.kt:patchReceiver
+#[allow(clippy::too_many_arguments)]
+fn increment_object<'a>(
+    code: &mut Code<'a>,
+    symbol: &kt_front::symbols::PropertySymbol<'a>,
+    receiver: &Expr<'a>,
+    owner_name: &str,
+    descriptor: &str,
+    function: &str,
+    prefix: bool,
+    discarded: bool,
+) -> Result<String, String> {
+    let refused = |row: &str| {
+        format!(
+            "{}: increment of this property is not lowered yet (row {row})",
+            symbol.name
+        )
+    };
+    let delegated = symbol
+        .declaration
+        .is_some_and(|declaration| declaration.delegate.is_some());
+    if delegated || has_custom_getter(symbol) || has_custom_setter(symbol) {
+        return Err(refused("15r44a1a"));
+    }
+    // Only the object's own `this` (or its implicit receiver) has no code, as `object_field_receiver` needs.
+    let own = match receiver {
+        Expr::This {
+            target: kt_front::fir::ThisTarget::Class(class),
+            ..
+        }
+        | Expr::Object {
+            class,
+            implicit: true,
+            companion_of: None,
+            ..
+        } => class.internal_name() == owner_name,
+        _ => false,
+    };
+    if !own || code.this_slot.is_none() || code.foreign_this {
+        return Err(refused("15r44a2"));
+    }
+    let delta: i32 = if function == "inc" { 1 } else { -1 };
+    let name = symbol.name.clone();
+    let owner = owner_name.to_owned();
+    let get = |code: &mut Code<'a>| {
+        code.insn(Insn::Field(
+            op::GETSTATIC,
+            owner.clone(),
+            name.clone(),
+            descriptor.to_owned(),
+        ));
+    };
+    let put = |code: &mut Code<'a>| {
+        code.insn(Insn::Field(
+            op::PUTSTATIC,
+            owner.clone(),
+            name.clone(),
+            descriptor.to_owned(),
+        ));
+    };
+    if prefix {
+        get(code);
+        add_increment(code, descriptor, delta);
+        put(code);
+        get(code);
+        return Ok(descriptor.to_owned());
+    }
+    // The old value is kept in a temporary, which the increment reads back (as `increment_member`).
+    let saved = code.save_slots();
+    get(code);
+    let temporary = code.temporary(descriptor);
+    code.store(descriptor, temporary);
+    code.load(descriptor, temporary);
+    add_increment(code, descriptor, delta);
+    put(code);
+    if discarded {
+        code.free_temporaries(saved);
+        return Ok("V".to_owned());
+    }
+    code.load(descriptor, temporary);
+    code.free_temporaries(saved);
+    Ok(descriptor.to_owned())
 }
 
 /// `count++` and the like on a top-level `var` of a file (rows 15r19q3, 15r44a). In its own facade the
@@ -10466,6 +10606,20 @@ pub fn push_argument<'a>(
             function.name
         ));
     }
+    // A function value that is not a lambda or a reference (a local `val f: (Int, Int) -> Int`) given to a Java
+    // functional interface is a SAM conversion of the value, which is not lowered yet: it was checkcast to the
+    // interface (a `ClassCastException` at run time).
+    if let Some(parameter) = function.params.get(index)
+        && !matches!(value, Expr::Lambda(_))
+        && crate::lambda::is_function_type(&value.ty())
+        && descriptor(&parameter.ty)
+            .is_ok_and(|d| d.starts_with("Ljava/") && d != OBJECT_DESCRIPTOR)
+    {
+        return Err(format!(
+            "a function value given to the Java interface method {} is not lowered yet (row 15s4i16h)",
+            function.name
+        ));
+    }
     let check_slots = function
         .params
         .get(index)
@@ -11033,7 +11187,18 @@ fn flatten_array_of_spreads<'s, 'a>(
         if item.0
             && let Expr::Call { function, args, .. } = &item.1
             && matches!(function.origin, Origin::Builtin)
-            && function.name == "arrayOf"
+            && matches!(
+                function.name.as_str(),
+                "arrayOf"
+                    | "intArrayOf"
+                    | "longArrayOf"
+                    | "charArrayOf"
+                    | "booleanArrayOf"
+                    | "byteArrayOf"
+                    | "shortArrayOf"
+                    | "doubleArrayOf"
+                    | "floatArrayOf"
+            )
             && let [Argument::Vararg(inner, _)] = args.as_slice()
         {
             flatten_array_of_spreads(inner, out);
@@ -11222,8 +11387,10 @@ fn spread_array<'a>(
     element_descriptor: &str,
     array: &str,
 ) -> Result<(), String> {
-    if !element_descriptor.starts_with('L') {
-        return Err("a spread of a primitive array is not lowered yet".to_owned());
+    // A primitive element (`I`, `J`, ...) has a `kotlin/jvm/internal/<Type>SpreadBuilder` and a primitive array.
+    let primitive = element_descriptor.len() == 1;
+    if !primitive && !element_descriptor.starts_with('L') {
+        return Err("a spread of an array of arrays is not lowered yet".to_owned());
     }
     if let [(true, value)] = elements {
         // An array made by `arrayOf(...)` is fresh, so it is passed as it is.
@@ -11250,6 +11417,18 @@ fn spread_array<'a>(
             code.load(&pushed, slot);
         }
         code.op(op::ARRAYLENGTH);
+        // A primitive array is copied by its own `copyOf` (`([II)[I`), which returns its type, so it has no `checkcast`.
+        // Derived from kotlinc 2.4.21 output (`total(*a)`, `a: IntArray`), upstream path not read.
+        if primitive {
+            code.insn(Insn::Method(
+                op::INVOKESTATIC,
+                "java/util/Arrays".to_owned(),
+                "copyOf".to_owned(),
+                format!("([{element_descriptor}I){array}"),
+                false,
+            ));
+            return Ok(());
+        }
         code.insn(Insn::Method(
             op::INVOKESTATIC,
             "java/util/Arrays".to_owned(),
@@ -11259,6 +11438,9 @@ fn spread_array<'a>(
         ));
         code.insn(Insn::Type(op::CHECKCAST, array.to_owned()));
         return Ok(());
+    }
+    if primitive {
+        return primitive_spread_builder(code, facades, elements, element_descriptor, array);
     }
     const BUILDER: &str = "kotlin/jvm/internal/SpreadBuilder";
     let builder = format!("L{BUILDER};");
@@ -11304,6 +11486,69 @@ fn spread_array<'a>(
         false,
     ));
     code.insn(Insn::Type(op::CHECKCAST, array.to_owned()));
+    Ok(())
+}
+
+/// A `vararg` of a primitive with spread arguments and other values (`total(1, *a, 2)`): a
+/// `kotlin/jvm/internal/<Type>SpreadBuilder` adds each value (`add`) and each spread array
+/// (`addSpread`), then makes the array (`toArray`). Unlike the reference builder, it is not loaded
+/// for a size and makes no `anewarray` or `checkcast`. Derived from kotlinc 2.4.21 output
+/// (`IntSpreadBuilder`, `LongSpreadBuilder`, `CharSpreadBuilder`); upstream path not read.
+fn primitive_spread_builder<'a>(
+    code: &mut Code<'a>,
+    facades: &Module<'a>,
+    elements: &[&(bool, Expr<'a>)],
+    element_descriptor: &str,
+    array: &str,
+) -> Result<(), String> {
+    let name = match element_descriptor {
+        "I" => "Int",
+        "J" => "Long",
+        "C" => "Char",
+        "Z" => "Boolean",
+        "B" => "Byte",
+        "S" => "Short",
+        "D" => "Double",
+        _ => "Float",
+    };
+    let builder = format!("kotlin/jvm/internal/{name}SpreadBuilder");
+    let descriptor = format!("L{builder};");
+    let slot = code.temporary(&descriptor);
+    code.insn(Insn::Type(op::NEW, builder.clone()));
+    code.op(op::DUP);
+    code.push_int(i32::try_from(elements.len()).expect("too many arguments"));
+    code.insn(Insn::Method(
+        op::INVOKESPECIAL,
+        builder.clone(),
+        "<init>".to_owned(),
+        "(I)V".to_owned(),
+        false,
+    ));
+    code.store(&descriptor, slot);
+    for (spread, value) in elements {
+        code.load(&descriptor, slot);
+        expression(code, facades, value)?;
+        let (method, wanted) = if *spread {
+            ("addSpread", OBJECT_DESCRIPTOR.to_owned())
+        } else {
+            ("add", element_descriptor.to_owned())
+        };
+        code.insn(Insn::Method(
+            op::INVOKEVIRTUAL,
+            builder.clone(),
+            method.to_owned(),
+            format!("({wanted})V"),
+            false,
+        ));
+    }
+    code.load(&descriptor, slot);
+    code.insn(Insn::Method(
+        op::INVOKEVIRTUAL,
+        builder,
+        "toArray".to_owned(),
+        format!("(){array}"),
+        false,
+    ));
     Ok(())
 }
 
@@ -13604,6 +13849,23 @@ fn call_local<'a>(
             function.name
         )
     })?;
+    // A recursive call of the local function with a computed argument, inside an inlined lambda
+    // (`memo.getOrPut(n) { f(n - 1) }` in `f`): kotlinc keeps the lambda's marker slot occupied,
+    // so the next local takes the slot after it, and rmt frees it. Derived from kotlinc output
+    // (probes `q3`, `r3`; a constant argument, `f(1)`, and a call of another function, `base(n - 1)`,
+    // keep the slot free as rmt does). Refused until row 15u31a.
+    if name == code.function_name
+        && !code.lambda_scope.is_empty()
+        && args.iter().any(|argument| match argument {
+            Argument::Value(value) => !matches!(value, Expr::Const { .. }),
+            _ => true,
+        })
+    {
+        return Err(format!(
+            "{}: a recursive call of a local function with an argument inside an inlined lambda is refused (row 15u31a)",
+            function.name
+        ));
+    }
     for capture in &captures {
         match capture {
             Capture::Local { id, .. } => {

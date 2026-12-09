@@ -1130,7 +1130,7 @@ fn lambda_with<'a>(
 /// function (`$tmp0`) and the interface method's parameters (`p0`, ..), calls `invoke`, and returns
 /// its value as the interface method's result; an `invokedynamic` makes the interface value of it.
 // Kotlin: compiler/ir/backend.jvm/lower/src/org/jetbrains/kotlin/backend/jvm/lower/indy/LambdaMetafactoryArguments.kt
-fn sam_wrapper<'a>(
+pub(crate) fn sam_wrapper<'a>(
     code: &mut Code<'a>,
     facades: &Module<'a>,
     owner: &kt_front::names::ClassId,
@@ -1247,6 +1247,84 @@ fn sam_wrapper<'a>(
         ],
     ));
     Ok(interface)
+}
+
+/// A callable reference to a Kotlin function given to a mapped JDK interface method (`Map.merge(k, 1, ::add)`)
+/// or to a Java SAM with an `in` projection whose parameters are not `Any?`: the reference is its function
+/// value (`FunctionN`, cast to it as kotlinc does), which `sam_wrapper` adapts to the interface. Derived from
+/// kotlinc 2.4.21 output (`mergeAdd` of `samref15s4i16`, `mergeAdd$lambda$0(Function2, Object, Object)Integer`);
+/// the function value is the reference's own class, lowered as a value.
+// Kotlin: compiler/ir/backend.jvm/lower/src/org/jetbrains/kotlin/backend/jvm/lower/indy/LambdaMetafactoryArguments.kt:getLambdaMetafactoryArguments
+pub(crate) fn reference_via_function<'a>(
+    code: &mut Code<'a>,
+    facades: &Module<'a>,
+    reference: &Expr<'a>,
+    interface: &kt_front::names::ClassId,
+    method: &FunctionSymbol<'a>,
+    line: u32,
+) -> Result<String, String> {
+    // Only a Kotlin function's reference is a function value here: a Java member's (`Integer::sum`) is a class
+    // of its own, not lowered yet.
+    if !matches!(
+        reference,
+        Expr::CallableReference {
+            target: kt_front::fir::CallableTarget::Function(function),
+            ..
+        } if matches!(function.origin, Origin::Source { .. })
+    ) {
+        return Err(format!(
+            "a callable reference given to the Java interface method {} is a Java or library member, not lowered yet (row 15s4i16g)",
+            method.name
+        ));
+    }
+    let mut plain = reference.clone();
+    if let Expr::CallableReference {
+        sam, via_function, ..
+    } = &mut plain
+    {
+        *sam = None;
+        *via_function = false;
+    }
+    // A reference's type is a `KFunctionN` (`kotlin.reflect`) of the same type arguments as its `FunctionN`.
+    let Type::Class { args, .. } = reference.ty() else {
+        return Err(
+            "a callable reference of a Java functional interface is not lowered yet (row 15s4i16g)"
+                .to_owned(),
+        );
+    };
+    let mut types = args
+        .iter()
+        .map(|argument| match argument {
+            TypeArg::Type(_, argument) => Ok(argument.clone()),
+            TypeArg::Star => Err("a star-projected function type is not lowered yet".to_owned()),
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+    let result = types
+        .pop()
+        .ok_or_else(|| "a callable reference has no result type".to_owned())?;
+    let inputs = types;
+    let function = format!("Lkotlin/jvm/functions/Function{};", inputs.len());
+    let pushed = expression(code, facades, &plain)?;
+    if pushed != function {
+        code.insn(Insn::Type(
+            op::CHECKCAST,
+            function[1..function.len() - 1].to_owned(),
+        ));
+    }
+    let boxed_result = if returns_type_parameter(&method.return_type) {
+        Some(boxed(&code::descriptor(&result)?))
+    } else {
+        None
+    };
+    sam_wrapper(
+        code,
+        facades,
+        interface,
+        method,
+        &function,
+        boxed_result.as_deref(),
+        line,
+    )
 }
 
 /// A callable reference to a Kotlin function given to a Java functional interface (`Thread(::run2)`,

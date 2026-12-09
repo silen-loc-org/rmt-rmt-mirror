@@ -120,13 +120,18 @@ pub fn class<'a>(
     // A private class is package-private in the class file (no `public`), with the private
     // visibility in its metadata.
     let private = symbol.visibility == Visibility::Private;
+    // An inner class keeps its outer instance in `this$0` (row 15u20a, not lowered yet).
+    if symbol.is_inner {
+        return Err(format!(
+            "class {name}: an inner class is not lowered yet (row 15u20a)"
+        ));
+    }
     if !matches!(symbol.kind, ClassKind::Class | ClassKind::Object)
         || !(symbol.modality == Modality::Final || open || abstract_class)
         || !(symbol.visibility == Visibility::Public
             || symbol.visibility == Visibility::Internal
             || private)
         || !symbol.enum_entries.is_empty()
-        || symbol.is_inner
         || (superclass.is_some() && !matches!(checked.super_call, Some(Expr::New { .. })))
     {
         return Err(format!(

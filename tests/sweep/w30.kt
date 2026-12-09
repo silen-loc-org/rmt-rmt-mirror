@@ -1,0 +1,1 @@
+fun main() { val words = "one two three two one two".split(" "); val freq = words.groupingBy { it }.eachCount(); println(freq.toList().sortedByDescending { it.second }.first()); println(words.toSet().size) }

@@ -405,6 +405,9 @@ pub enum Expr<'a> {
         /// The Java functional interface and its abstract method, when the reference is given to a Java SAM
         /// parameter (`Thread(::run2)`), and whether the parameter type has an `in` projection (`Predicate<? super T>`).
         sam: Option<(ClassId, Rc<FunctionSymbol<'a>>, bool)>,
+        /// Whether the reference given to that interface is a function value that a wrapper adapts (a
+        /// mapped JDK member such as `Map.merge`), as a lambda is (`Lambda::sam_via_function`).
+        via_function: bool,
     },
     /// `T::class`: the class, or the class of a bound value. `reified` is the name of a reified type
     /// parameter, whose class is the type argument of the call.

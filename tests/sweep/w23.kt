@@ -1,0 +1,1 @@
+fun main() { val xs = listOf(3, 1, 4, 1, 5, 9, 2, 6); println(xs.distinct()); println(xs.take(3)); println(xs.drop(5)); println(xs.chunked(3)); println(xs.indexOf(5)); println(xs.sum() / xs.size.toDouble()) }

@@ -49,7 +49,7 @@ impl<'s, 'a> Checker<'s, 'a> {
             line,
         };
         match self.narrowed(&FlowKey::Local(id)) {
-            Some(narrowed) if narrowed != declared => Expr::TypeOp {
+            Some(narrowed) if narrowed != declared && !is_nothing(&narrowed) => Expr::TypeOp {
                 operator: TypeOperator::SmartCast,
                 operand: Box::new(read),
                 target: narrowed.clone(),
@@ -66,7 +66,7 @@ impl<'s, 'a> Checker<'s, 'a> {
             return read;
         };
         match self.narrowed(&key) {
-            Some(narrowed) if narrowed != read.ty() => {
+            Some(narrowed) if narrowed != read.ty() && !is_nothing(&narrowed) => {
                 let line = read.line();
                 Expr::TypeOp {
                     operator: TypeOperator::SmartCast,
@@ -1492,6 +1492,19 @@ impl<'s, 'a> Checker<'s, 'a> {
         if let Some(entry) = self.static_member(class, name, line)? {
             return self.resolve_invoke(entry, arguments, trailing, expected, line);
         }
+        // An inner class constructed through an outer instance (`Outer(4).In()`, `this.In()`) is
+        // not resolved yet (row 15u20).
+        if let Some(nested_class) = self.session.class(&class.nested(name))?
+            && nested_class.is_inner
+        {
+            self.error(
+                line,
+                format!(
+                    "`{name}`: an inner class constructed through its outer instance is not resolved yet (row 15u20)"
+                ),
+            );
+            return Ok(Checker::error_expr(line));
+        }
         self.error(line, format!("unresolved call `{name}` on {class}"));
         Ok(Checker::error_expr(line))
     }
@@ -1745,6 +1758,21 @@ impl<'s, 'a> Checker<'s, 'a> {
                     expected.or(Some(&left_type.clone().with_nullable(false))),
                 )?;
                 let right_type = right.ty();
+                // kotlinc folds `x ?: y` on a local whose value is known: `y` after `x = null`, `x` after
+                // `x = 5` (derived from kotlinc output, fixtures `nullsmart15u12`: no `ifnull` in either).
+                if let Some(FlowKey::Local(id)) = flow_key(self.session, &left)
+                    && let Some(known) = self.narrowed(&FlowKey::Local(id))
+                    && is_nothing(&known)
+                {
+                    return Ok(right);
+                }
+                if let Some(FlowKey::Local(id)) = flow_key(self.session, &left)
+                    && let Some(known) = self.narrowed(&FlowKey::Local(id))
+                    && !known.is_marked_nullable()
+                    && !is_nothing(&known)
+                {
+                    return Ok(left);
+                }
                 let ty = if is_nothing(&right_type) && !right_type.is_marked_nullable() {
                     if let Some(key) = flow_key(self.session, &left) {
                         self.set_flow(key, left_type.clone().with_nullable(false));
@@ -2509,6 +2537,13 @@ impl<'s, 'a> Checker<'s, 'a> {
                 {
                     self.null_vals.insert(id);
                 }
+                // A `var` initialized with `null` is known to be `null` until it is assigned (`x ?: y` folds to `y`).
+                if property.mutable
+                    && let Some(initial) = &value
+                    && assigned_null(&self.local_type(id), initial)
+                {
+                    self.set_flow(FlowKey::Local(id), Type::nothing().with_nullable(true));
+                }
                 // A `val` initialized with a smart-cast value keeps the cast type.
                 Statement::Local {
                     id,
@@ -2990,7 +3025,21 @@ impl<'s, 'a> Checker<'s, 'a> {
         match target {
             ast::Expr::Name { name, line } => {
                 if let Some(id) = self.lookup_local(name) {
+                    // A local known to be `null` (`var x: Int? = null`, then `x = null`) is assigned an `Int`:
+                    // after it, `x` is smart cast to that `Int`, read with `intValue` (row 15u12). Any other
+                    // local keeps its declared type.
+                    let known_null = self
+                        .narrowed(&FlowKey::Local(id))
+                        .is_some_and(|known| is_nothing(&known));
                     self.forget_flow(&FlowKey::Local(id));
+                    if let Some(assigned) = assigned_int(&self.local_type(id), &value)
+                        && known_null
+                    {
+                        self.set_flow(FlowKey::Local(id), assigned);
+                    } else if assigned_null(&self.local_type(id), &value) {
+                        // After `x = null` the value is known to be `null`, which folds `x ?: y` to `y`.
+                        self.set_flow(FlowKey::Local(id), Type::nothing().with_nullable(true));
+                    }
                     return Ok(Expr::SetLocal {
                         id,
                         value: Box::new(value),
@@ -3813,6 +3862,7 @@ impl<'s, 'a> Checker<'s, 'a> {
                     local_number: 0,
                     local_path: String::new(),
                     sam: None,
+                    via_function: false,
                 });
             }
             // An extension property of the receiver's type (`User::upper`, `user::upper`), not generic:
@@ -3854,6 +3904,7 @@ impl<'s, 'a> Checker<'s, 'a> {
                             local_number: 0,
                             local_path: String::new(),
                             sam: None,
+                            via_function: false,
                         });
                     }
                 }
@@ -3980,6 +4031,7 @@ impl<'s, 'a> Checker<'s, 'a> {
                         local_number: 0,
                         local_path: String::new(),
                         sam: None,
+                        via_function: false,
                     });
                 }
             }
@@ -4014,6 +4066,7 @@ impl<'s, 'a> Checker<'s, 'a> {
                             local_number: 0,
                             local_path: String::new(),
                             sam: None,
+                            via_function: false,
                         });
                     }
                 }
@@ -4144,6 +4197,7 @@ impl<'s, 'a> Checker<'s, 'a> {
             local_number: 0,
             local_path: String::new(),
             sam: None,
+            via_function: false,
         })
     }
 }
@@ -4188,6 +4242,33 @@ fn adapts_to(params: &[crate::symbols::ValueParam], wanted: usize) -> bool {
 
 /// The smart-cast key of an expression: a local, `this`, or a stable property of a stable value
 /// (through casts).
+/// The type a `var` of type `Int?` is smart cast to by an assignment of a non-null `Int` (`x = 5`,
+/// `x = x ?: 4`), `None` for any other declared or assigned type. Derived from kotlinc output
+/// (fixture `nullsmart15u12`: `aconst_null; astore; iconst_5; Integer.valueOf; astore; aload;
+/// Integer.intValue`).
+fn assigned_int(declared: &Type, value: &Expr<'_>) -> Option<Type> {
+    let int_id = |ty: &Type| match ty {
+        Type::Class { id, nullable, .. } if id.internal_name() == "kotlin/Int" => Some(*nullable),
+        _ => None,
+    };
+    let (Some(true), Some(false)) = (int_id(declared), int_id(&value.ty())) else {
+        return None;
+    };
+    Some(value.ty())
+}
+
+/// Whether an assignment makes a `var` of nullable type known to be `null` (`x = null`).
+fn assigned_null(declared: &Type, value: &Expr<'_>) -> bool {
+    declared.is_marked_nullable()
+        && matches!(
+            value,
+            Expr::Const {
+                value: Constant::Null,
+                ..
+            }
+        )
+}
+
 pub fn flow_key(session: &Session<'_>, expr: &Expr<'_>) -> Option<FlowKey> {
     match expr {
         Expr::GetLocal { id, .. } => Some(FlowKey::Local(*id)),

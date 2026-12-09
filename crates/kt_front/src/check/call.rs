@@ -1179,7 +1179,27 @@ impl<'s, 'a> Checker<'s, 'a> {
             }
             Explicit::None => String::new(),
         };
-        self.error(line, format!("unresolved call `{name}`{receiver}"));
+        // An inner class constructed through an outer instance (`Outer(4).In()`, `this.In()`) is
+        // not resolved yet (row 15u20).
+        let inner = match &explicit {
+            Explicit::Value { value, .. } => value.ty().class_id().cloned(),
+            _ => None,
+        }
+        .map(|outer| outer.nested(name))
+        .map(|nested| self.session.class(&nested))
+        .transpose()?
+        .flatten()
+        .is_some_and(|symbol| symbol.is_inner);
+        if inner {
+            self.error(
+                line,
+                format!(
+                    "`{name}`: an inner class constructed through its outer instance is not resolved yet (row 15u20)"
+                ),
+            );
+        } else {
+            self.error(line, format!("unresolved call `{name}`{receiver}"));
+        }
         // Check the deferred arguments anyway, for their own errors.
         for arg in args {
             match arg.value {
@@ -2318,11 +2338,10 @@ impl<'s, 'a> Checker<'s, 'a> {
                     }
                     // A callable reference given to a Java functional interface (`Thread(::run2)`,
                     // `Optional.filter("abc"::equals)`) is an indy of the interface's method. A
-                    // mapped JDK member's table (`Map.merge`) is left to the function-value path.
-                    if is_unset_reference(&value)
-                        && param.vararg_element.is_none()
-                        && self.mapped_functional_interface(&candidate.function)?.is_none()
-                    {
+                    // mapped JDK member's table (`Map.merge`) takes it as a function value that a
+                    // wrapper adapts, as it takes a lambda (`via_function`).
+                    if is_unset_reference(&value) && param.vararg_element.is_none() {
+                        let mapped = self.mapped_functional_interface(&candidate.function)?.is_some();
                         let target = inference.apply(&param.ty);
                         if let Some(id) = target.class_id().cloned()
                             && self
@@ -2331,7 +2350,11 @@ impl<'s, 'a> Checker<'s, 'a> {
                                 .is_some_and(|class| class.origin == Origin::Java)
                             && let Some(method) = self.sam_method(&target)?
                         {
-                            set_reference_sam(&mut value, (id, method, has_in_projection(&target)));
+                            set_reference_sam(
+                                &mut value,
+                                (id, method, has_in_projection(&target)),
+                                mapped,
+                            );
                         }
                     }
                     if param.vararg_element.is_some() {
@@ -2932,14 +2955,22 @@ fn is_unset_reference(value: &Expr<'_>) -> bool {
 fn set_reference_sam<'a>(
     value: &mut Expr<'a>,
     sam: (crate::names::ClassId, Rc<FunctionSymbol<'a>>, bool),
+    via: bool,
 ) {
     match value {
-        Expr::CallableReference { sam: slot, .. } => *slot = Some(sam),
+        Expr::CallableReference {
+            sam: slot,
+            via_function,
+            ..
+        } => {
+            *slot = Some(sam);
+            *via_function = via;
+        }
         Expr::TypeOp {
             operator: crate::fir::TypeOperator::SmartCast,
             operand,
             ..
-        } => set_reference_sam(operand, sam),
+        } => set_reference_sam(operand, sam, via),
         _ => {}
     }
 }
