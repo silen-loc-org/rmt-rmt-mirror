@@ -2366,8 +2366,13 @@ impl<'a> Session<'a> {
                     .push(Rc::new(symbol));
             }
         }
-        for facade in self.classpath.facades(package)?.iter() {
+        let facades = self.classpath.facades(package)?;
+        let renamed = renamed_visible_signatures(&facades);
+        for facade in facades.iter() {
             for function in &facade.members.functions {
+                if facade_function_hidden(facade, function, &renamed) {
+                    continue;
+                }
                 let mut symbol = self.meta_function(
                     function,
                     owner(Some(facade.facade.clone())),
@@ -2685,4 +2690,65 @@ fn mark_supertype_aliases(ty: Type) -> Type {
 /// The class a declaration name refers to: `Companion` for an unnamed companion object.
 pub fn declared_class_name(declaration: &ClassDeclaration) -> &str {
     class_name(declaration)
+}
+
+/// The signatures (name, receiver, arity) of the library functions that a `@JvmName` renames and
+/// whose JVM method is not synthetic: the common `maxBy` of `_Collections.kt` is `maxByOrThrow`.
+fn renamed_visible_signatures(
+    facades: &[crate::classpath::Facade],
+) -> std::collections::HashSet<(String, bool, usize)> {
+    let mut signatures = std::collections::HashSet::new();
+    for facade in facades {
+        for function in &facade.members.functions {
+            let Some(jvm_name) = function.jvm.as_ref().and_then(|jvm| jvm.name.as_deref()) else {
+                continue;
+            };
+            // An inline class's mangled name (`toTypedArray-GBYM_sE`) is not a `@JvmName`.
+            let mangled = jvm_name.starts_with(&format!("{}-", function.name));
+            if jvm_name != function.name
+                && !mangled
+                && facade
+                    .methods
+                    .iter()
+                    .any(|(n, _, synthetic)| n == jvm_name && !synthetic)
+            {
+                signatures.insert((
+                    function.name.clone(),
+                    function.receiver.is_some(),
+                    function.value_parameters.len(),
+                ));
+            }
+        }
+    }
+    signatures
+}
+
+/// Whether a library function of a facade is hidden: its JVM method is synthetic, and a visible
+/// function of the same name and signature is renamed by `@JvmName` (kotlinc does not resolve the
+/// `hiddenSince` overload of `maxBy` next to `maxByOrThrow`). `@InlineOnly` functions are synthetic
+/// too, and stay visible (`filterIsInstance`).
+fn facade_function_hidden(
+    facade: &crate::classpath::Facade,
+    function: &MFunction,
+    renamed: &std::collections::HashSet<(String, bool, usize)>,
+) -> bool {
+    let name = function
+        .jvm
+        .as_ref()
+        .and_then(|jvm| jvm.name.as_deref())
+        .unwrap_or(&function.name);
+    let key = (
+        function.name.clone(),
+        function.receiver.is_some(),
+        function.value_parameters.len(),
+    );
+    if !renamed.contains(&key) {
+        return false;
+    }
+    let same_name: Vec<_> = facade
+        .methods
+        .iter()
+        .filter(|(n, _, _)| n == name)
+        .collect();
+    !same_name.is_empty() && same_name.iter().all(|(_, _, synthetic)| *synthetic)
 }

@@ -12,6 +12,8 @@ use kt_metadata::model::{MClass, MPackage, read_builtins_fragment, read_package_
 
 use crate::names::ClassId;
 
+const ACC_SYNTHETIC: u16 = 0x1000;
+
 /// The members of one facade or multifile part: its JVM facade class and what it declares.
 pub struct Facade {
     /// The class that holds the members at run time: the file facade, or the multifile facade of a
@@ -20,6 +22,10 @@ pub struct Facade {
     /// The class file the metadata was read from.
     pub part: String,
     pub members: MPackage,
+    /// The methods of `part` as `(name, descriptor, synthetic)`. kotlinc makes a declaration
+    /// deprecated with `hiddenSince` (`maxBy` of `_CollectionsJvm.kt`, hidden since 1.6) a synthetic
+    /// JVM method, and resolution does not see it; its metadata still lists it.
+    pub methods: Vec<(String, String, bool)>,
 }
 
 pub struct Classpath {
@@ -247,10 +253,23 @@ impl Classpath {
             };
             let members = read_package_metadata(&metadata.data1, &metadata.data2)
                 .map_err(|error| format!("{class}: {error}"))?;
+            // Derived from kotlinc output: a declaration deprecated with `hiddenSince` is an `ACC_SYNTHETIC`
+            // JVM method in the stdlib (`CollectionsKt___CollectionsJvmKt.maxBy`, hidden since 1.6), and
+            // `@InlineOnly` functions are synthetic too (`filterIsInstance`).
+            let methods = kt_classfile::read_java_class(&bytes)
+                .map_err(|error| format!("{class}: {error}"))?
+                .methods
+                .into_iter()
+                .map(|method| {
+                    let synthetic = method.access & ACC_SYNTHETIC != 0;
+                    (method.name, method.descriptor, synthetic)
+                })
+                .collect();
             facades.push(Facade {
                 facade,
                 part: class.clone(),
                 members,
+                methods,
             });
         }
         let facades = Rc::new(facades);

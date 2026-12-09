@@ -274,6 +274,9 @@ pub struct Code<'a> {
     /// Whether the previous statement of the block is an expression of type `Unit`: kotlinc then
     /// numbers the next statement even when it is on the line of that one.
     after_unit: bool,
+    /// Whether the previous statement is a call-like expression of type `Unit` (not an assignment
+    /// or an increment): a `for` loop after it on the same line writes its line again.
+    after_call_statement: bool,
     /// The JVM slot and descriptor of each local of the body.
     pub(crate) slots: HashMap<LocalId, (u16, String)>,
     /// The source name of each local of the body, for the `LocalVariableTable`.
@@ -5177,7 +5180,7 @@ fn expression_inner<'a>(
             if let (Some(receiver), "toString", []) = (dispatch, function.name.as_str(), args.as_slice())
                 && platform_wrapper_primitive(receiver).is_some()
             {
-                let pushed = expression_keeping_wrapper(code, facades, receiver)?;
+                let pushed = platform_wrapper_operand(code, facades, receiver)?;
                 if !pushed.starts_with('L') {
                     box_for(code, &pushed, &receiver.ty());
                 }
@@ -5194,7 +5197,7 @@ fn expression_inner<'a>(
             if let (Some(receiver), "hashCode", []) = (dispatch, function.name.as_str(), args.as_slice())
                 && platform_wrapper_primitive(receiver).is_some()
             {
-                let pushed = expression_keeping_wrapper(code, facades, receiver)?;
+                let pushed = platform_wrapper_operand(code, facades, receiver)?;
                 if !pushed.starts_with('L') {
                     box_for(code, &pushed, &receiver.ty());
                 }
@@ -5268,7 +5271,7 @@ fn expression_inner<'a>(
                 && let Ok(prim) = descriptor(&receiver.ty())
                 && matches!(prim.as_str(), "I" | "J")
             {
-                let pushed = expression(code, facades, receiver)?;
+                let pushed = platform_receiver(code, facades, receiver, &prim)?;
                 unbox_platform_operand(code, pushed, receiver, &prim, false)?;
                 let pushed = expression(code, facades, other)?;
                 unbox_platform_operand(code, pushed, other, &prim, true)?;
@@ -5368,7 +5371,7 @@ fn expression_inner<'a>(
                 // A platform `Int!` call (`a()` of `fun a() = Integer.valueOf(3)`) is read with its wrapper's
                 // accessor, `intValue`, with no null check, as kotlinc has it (derived from kotlinc output,
                 // row 15r35aq7: `invokestatic a; intValue; ineg`).
-                let mut pushed = expression(code, facades, receiver)?;
+                let mut pushed = platform_receiver(code, facades, receiver, "I")?;
                 if pushed == crate::lambda::boxed("I") {
                     unbox_wrapper(code, "I");
                     pushed = "I".to_owned();
@@ -5389,7 +5392,7 @@ fn expression_inner<'a>(
             ) && class.internal_name() == "kotlin/Long"
                 && platform_wrapper_primitive(receiver) == Some("J")
             {
-                let pushed = expression(code, facades, receiver)?;
+                let pushed = platform_receiver(code, facades, receiver, "J")?;
                 if unbox_platform_operand(code, pushed, receiver, "J", false)? != "J" {
                     return Err("a `unaryMinus` of a platform `Long!` is not lowered yet".to_owned());
                 }
@@ -5634,7 +5637,7 @@ fn expression_inner<'a>(
                         _ => {}
                     }
                 }
-                let pushed = expression(code, facades, receiver)?;
+                let pushed = platform_receiver(code, facades, receiver, &source)?;
                 let pushed = unbox_platform_operand(code, pushed, receiver, &source, false)?;
                 convert_primitive(code, &pushed, target);
                 return Ok(target.to_owned());
@@ -7077,11 +7080,16 @@ fn expression_inner<'a>(
             && matches!(&receiver.ty(), Type::Class { id, .. } if id.internal_name() == "kotlin/Char") =>
         {
             expression(code, facades, receiver)?;
-            // kotlinc expands the `@InlineOnly` getter, and the expansion resets its last line, so the
-            // next line mark of the same line is written again (`LineNumberMapper`).
-            // Kotlin: compiler/ir/backend.jvm/codegen/src/org/jetbrains/kotlin/backend/jvm/codegen/LineNumberMapper.kt:markLineNumberAfterInlineIfNeeded
-            code.line_reset_at = Some(code.line_count());
-            code.char_code_reset_at = Some(code.line_count());
+            // A `Char.code` of a constant (a literal, `Char.MAX_VALUE`, a `const val`) is folded by kotlinc
+            // before any expansion, so it resets nothing (derived from kotlinc output: `println(1)` then
+            // `println(Char.MAX_VALUE.code)`, probe `c1`).
+            if !is_constant_char_expr(receiver) {
+                // kotlinc expands the `@InlineOnly` getter, and the expansion resets its last line, so the
+                // next line mark of the same line is written again (`LineNumberMapper`).
+                // Kotlin: compiler/ir/backend.jvm/codegen/src/org/jetbrains/kotlin/backend/jvm/codegen/LineNumberMapper.kt:markLineNumberAfterInlineIfNeeded
+                code.line_reset_at = Some(code.line_count());
+                code.char_code_reset_at = Some(code.line_count());
+            }
             Ok("I".to_owned())
         }
         // `value.javaClass` is the `getClass()` of the value, as kotlinc calls it on `Object`; a safe
@@ -8827,6 +8835,19 @@ fn folded_compare(expr: &Expr<'_>, lookup: ConstLookup<'_>) -> Option<i32> {
     }
 }
 
+/// A `Char` literal or a constant `Char` property (`Char.MAX_VALUE`, a `const val`): kotlinc folds its `code`.
+fn is_constant_char_expr(expr: &Expr<'_>) -> bool {
+    match expr {
+        Expr::Const { ty, .. } => descriptor(ty).is_ok_and(|d| d == "C"),
+        Expr::GetProperty {
+            property: kt_front::fir::PropertyTarget::Property(symbol),
+            extension: None,
+            ..
+        } => is_const_property(symbol) || primitive_companion_constant(symbol).is_some(),
+        _ => false,
+    }
+}
+
 /// The `Char` code of a constant expression of type `Char`: a literal, `Char.MIN_VALUE` or `Char.MAX_VALUE`, or a `const val`.
 fn constant_char(expr: &Expr<'_>, lookup: ConstLookup<'_>) -> Option<u16> {
     if descriptor(&expr.ty()).ok()?.as_str() != "C" {
@@ -9532,7 +9553,7 @@ fn long_operation<'a>(
         return Err("a Long operator takes one argument".to_owned());
     };
     // A platform `Long!` receiver is read with `longValue`, with no check (kotlinc: `invokestatic; longValue`).
-    let pushed = expression(code, facades, receiver)?;
+    let pushed = platform_receiver(code, facades, receiver, "J")?;
     if unbox_platform_operand(code, pushed, receiver, "J", false)? != "J" {
         return Err("a Long operator over a boxed Long is not lowered yet".to_owned());
     }
@@ -9745,7 +9766,13 @@ fn int_operation<'a>(
     let [Argument::Value(argument)] = args else {
         return Err("an Int operator takes one argument".to_owned());
     };
-    let mut left = expression(code, facades, receiver)?;
+    // A platform `Int!` Java call as the left operand is read with `intValue` and no check (kotlinc:
+    // `invokestatic getInteger; invokevirtual intValue; iconst_1; iadd`; derived from kotlinc output, probe a3 of
+    // row 15r35aq17). The right operand is checked (below), and a Kotlin call's wrapper is already unchecked.
+    let mut left = platform_receiver(code, facades, receiver, "I")?;
+    if platform_wrapper_primitive(receiver) == Some("I") && left == crate::lambda::boxed("I") {
+        left = unbox_platform_operand(code, left, receiver, "I", false)?;
+    }
     // An `Int` read from an erased generic (`it.second` of a `Pair<String, Int>`) is unboxed before the
     // operator: through `Number` from an `Object`, as kotlinc has it (derived from kotlinc output,
     // `pairsafe15s1k`: `getSecond; checkcast Number; intValue; iconst_1; iadd`).
@@ -17144,7 +17171,10 @@ fn platform_when<'a>(
 ) -> Result<String, String> {
     let refused =
         "a `when` over a platform `Int!`/`Long!` of this shape is not lowered yet (row 15r35aq13)";
-    if !matches!(value, Expr::Call { .. }) {
+    // A platform local is read as its wrapper (row 15r35aq13a): kotlinc reads `aload_0` as the subject.
+    let local = matches!(value, Expr::GetLocal { id, .. }
+        if matches!(code.types.get(id), Some(Type::Flexible(..))));
+    if !matches!(value, Expr::Call { .. }) && !local {
         return Err(refused.to_owned());
     }
     let mut checks = 0;
@@ -17175,7 +17205,7 @@ fn platform_when<'a>(
         return Err(refused.to_owned());
     }
     let saved = code.save_slots();
-    let pushed = expression(code, facades, value)?;
+    let pushed = platform_wrapper_operand(code, facades, value)?;
     let subject_ty = value.ty();
     if pushed != crate::lambda::boxed(&descriptor(&subject_ty)?) {
         return Err(refused.to_owned());
@@ -18800,6 +18830,16 @@ fn jump<'a>(
             code.insn(Insn::Jump(operator, label));
             Ok(())
         }
+        // `x == null` on a platform `Int!`/`Long!` local or Java call tests the wrapper as it is (row 15r35aq15c).
+        Expr::Equality {
+            operator,
+            left,
+            right,
+            ..
+        } if is_null_null_test(left, right) => {
+            let operand = if is_null_constant(left) { right } else { left };
+            platform_null_test(code, facades, *operator, operand, label, when_true)
+        }
         Expr::Equality {
             operator,
             left,
@@ -18845,6 +18885,24 @@ fn jump<'a>(
             right,
             ..
         } => {
+            // A platform local smart cast to non-null (`x == null || x == 3`) is compared under a temporary that
+            // kotlinc keeps with no null test; this lowering has no such shape, so it is refused (row 15r35aq15c).
+            if matches!(operator, Eq::Equals | Eq::NotEquals)
+                && matches!(
+                    &**left,
+                    Expr::TypeOp {
+                        operator: kt_front::fir::TypeOperator::SmartCast,
+                        ..
+                    }
+                )
+                && matches!(unwrap_smart_cast(left), Expr::GetLocal { id, .. }
+                    if matches!(code.types.get(id), Some(Type::Flexible(..))))
+            {
+                return Err(
+                    "a platform local smart cast to non-null compared with `==` is not lowered yet (row 15r35aq15c)"
+                        .to_owned(),
+                );
+            }
             let first = expression(code, facades, left)?;
             // A platform local (`val a = ai(n)`) is typed as its primitive but stored as its wrapper: it is
             // tested for `null` and unboxed, as kotlinc has it (fixture platop15r35aq8). A smart cast is not one.
@@ -18919,6 +18977,14 @@ fn jump<'a>(
         {
             jump(code, facades, operand, label, !when_true)
         }
+        Expr::And { left, right, .. } if null_test_then_compare(left, right, true) => Err(
+            "a platform local compared after its own null test is not lowered yet (row 15r35aq15c)"
+                .to_owned(),
+        ),
+        Expr::Or { left, right, .. } if null_test_then_compare(left, right, false) => Err(
+            "a platform local compared after its own null test is not lowered yet (row 15r35aq15c)"
+                .to_owned(),
+        ),
         Expr::And { left, right, .. } if !when_true => {
             jump(code, facades, left, label, false)?;
             mark_operand_read(code, right);
@@ -19218,6 +19284,25 @@ fn is_null_constant(expr: &Expr<'_>) -> bool {
     )
 }
 
+/// A platform `Int!`/`Long!` receiver of a member of `Any` (`toString`, `hashCode`), pushed as its wrapper with no
+/// check and no unboxing. A local is read as its wrapper; a Java call is not checked (`boxed_store`). Derived
+/// from kotlinc output: `Integer.getInteger("p").toString()` is `invokestatic getInteger; invokestatic
+/// String.valueOf(Object)` (row 15s4i17b; rmt had unboxed it, so a `null` threw a `NullPointerException`).
+// Kotlin: compiler/ir/backend.jvm/codegen/src/org/jetbrains/kotlin/backend/jvm/intrinsics/Equals.kt (value kept as its type)
+fn platform_wrapper_operand<'a>(
+    code: &mut Code<'a>,
+    facades: &Module<'a>,
+    receiver: &Expr<'a>,
+) -> Result<String, String> {
+    code.keep_platform_wrapper = matches!(receiver, Expr::GetLocal { .. });
+    code.boxed_store = matches!(receiver, Expr::Call { function, .. }
+        if matches!(function.origin, Origin::Java) && function.name != "valueOf");
+    let pushed = expression(code, facades, receiver);
+    code.keep_platform_wrapper = false;
+    code.boxed_store = false;
+    pushed
+}
+
 /// An expression pushed as a platform local's wrapper when it is one (a template part, a `toString()`
 /// receiver): kotlinc does not unbox a platform local there, so `"$x"` appends the `Object`.
 fn expression_keeping_wrapper<'a>(
@@ -19310,6 +19395,128 @@ fn platform_wrapper_primitive(expr: &Expr<'_>) -> Option<&'static str> {
         "J" => Some("J"),
         _ => None,
     }
+}
+
+/// `x == null && x != 3` (or `||`) on a platform `Int!`/`Long!` local: kotlinc compiles the `==` right operand under
+/// the left's null test with no test of its own (kotlinc output of probe t6, row 15r35aq15c), which this
+/// lowering does not reproduce, so the pair is refused.
+fn null_test_then_compare(left: &Expr<'_>, right: &Expr<'_>, and: bool) -> bool {
+    let Expr::Equality {
+        left: test_left,
+        right: test_right,
+        ..
+    } = left
+    else {
+        return false;
+    };
+    if !is_null_null_test(test_left, test_right) {
+        return false;
+    }
+    let tested = if is_null_constant(test_left) {
+        test_right
+    } else {
+        test_left
+    };
+    let (Expr::GetLocal { id: tested, .. }, compared) = (&**tested, right) else {
+        return false;
+    };
+    // `x == null && x > 0` is a compile error in kotlinc (`x` is `Nothing?`); `||` with `x > 0` is identical
+    // (fixture-free probe s22), so only `==` and a `&&` comparison are refused.
+    let compared_left = match compared {
+        Expr::Equality { left, .. } => left,
+        Expr::Comparison { left, .. } if and => left,
+        _ => return false,
+    };
+    matches!(unwrap_smart_cast(compared_left), Expr::GetLocal { id, .. } if id == tested)
+}
+
+/// Whether an equality compares a platform `Int!`/`Long!` operand with the `null` constant (either side).
+/// The operator is any of `==`, `!=`, `===`, `!==`.
+fn is_null_null_test(left: &Expr<'_>, right: &Expr<'_>) -> bool {
+    is_null_constant(left) != is_null_constant(right)
+        && platform_wrapper_primitive(if is_null_constant(left) { right } else { left }).is_some()
+}
+
+/// `x == null`, `x != null`, `x === null` and `x !== null` (either side) on a platform `Int!`/`Long!` local
+/// or Java call: the operand is pushed as its wrapper, with no check and no unboxing, and tested with
+/// `ifnull`/`ifnonnull`. A local stored as a primitive (`val x = Integer.valueOf(n)`) is never null: its
+/// read is dropped and the test is the constant `false` (`!=`: `true`). Other operands are refused.
+// Kotlin: compiler/ir/backend.jvm/codegen/src/org/jetbrains/kotlin/backend/jvm/intrinsics/Equals.kt:Equals.invoke
+// (`BooleanNullCheck` tests the value's own type, and a primitive value is `BooleanConstant(false)`;
+// derived from kotlinc output too: probes s1-s12, s16 of row 15r35aq15c, `aload_0; ifnonnull`, `invokestatic
+// getInteger; ifnonnull`).
+#[allow(clippy::too_many_arguments)]
+fn platform_null_test<'a>(
+    code: &mut Code<'a>,
+    facades: &Module<'a>,
+    operator: kt_front::fir::EqualityOperator,
+    operand: &Expr<'a>,
+    label: usize,
+    when_true: bool,
+) -> Result<(), String> {
+    use kt_front::fir::EqualityOperator as Eq;
+    let refused =
+        || "a platform null test of this shape is not lowered yet (row 15r35aq15c)".to_owned();
+    let start = code.insns.len();
+    match operand {
+        Expr::GetLocal { .. } => code.keep_platform_wrapper = true,
+        // A Kotlin function returning a platform wrapper (`fun ai(n: Int) = Integer.valueOf(n)`) is tested as
+        // it returns (derived from kotlinc output, fixture platop15r35aq8x: `invokestatic ai; ifnonnull`).
+        Expr::Call { function, .. } if !matches!(function.origin, Origin::Java) => {}
+        // A Java call keeps its wrapper unchecked; `Integer.valueOf` is known non-null, so it is not tested here.
+        Expr::Call { function, .. } if function.name != "valueOf" => {
+            code.boxed_store = true;
+        }
+        _ => return Err(refused()),
+    }
+    let pushed = expression(code, facades, operand);
+    code.keep_platform_wrapper = false;
+    code.boxed_store = false;
+    let pushed = pushed?;
+    let equal = matches!(operator, Eq::Equals | Eq::Identity);
+    if !pushed.starts_with('L') {
+        if matches!(operand, Expr::GetLocal { .. }) && matches!(pushed.as_str(), "I" | "J") {
+            code.insns.truncate(start);
+            if !equal == when_true {
+                code.insn(Insn::Jump(op::GOTO, label));
+            }
+            return Ok(());
+        }
+        return Err(refused());
+    }
+    let jump_when_null = equal == when_true;
+    code.insn(Insn::Jump(
+        if jump_when_null {
+            op::IFNULL
+        } else {
+            op::IFNONNULL
+        },
+        label,
+    ));
+    Ok(())
+}
+
+/// The value of a receiver read as the primitive `wanted`: a platform `Int!`/`Long!` Java call (not `valueOf`)
+/// is pushed as its wrapper, unchecked, and the caller unboxes it with `unbox_platform_operand`, as kotlinc
+/// reads it (`invokestatic getInteger; invokevirtual intValue; iconst_1; iadd`). Other receivers are pushed as
+/// `expression` pushes them. Derived from kotlinc output, probes a3, a7 and l1-l7 of row 15r35aq17.
+fn platform_receiver<'a>(
+    code: &mut Code<'a>,
+    facades: &Module<'a>,
+    receiver: &Expr<'a>,
+    wanted: &str,
+) -> Result<String, String> {
+    let java_wrapper = matches!(receiver, Expr::Call { function, .. }
+        if matches!(function.origin, Origin::Java) && function.name != "valueOf")
+        && platform_wrapper_primitive(receiver) == Some(wanted);
+    code.boxed_store = java_wrapper;
+    let pushed = expression(code, facades, receiver);
+    code.boxed_store = false;
+    let pushed = pushed?;
+    if java_wrapper && pushed == crate::lambda::boxed(wanted) {
+        return unbox_platform_operand(code, pushed, receiver, wanted, false);
+    }
+    Ok(pushed)
 }
 
 /// The primitive of an `==`/`!=` with a platform wrapper on one side and a primitive of its type on the
@@ -19737,7 +19944,12 @@ fn operands<'a>(
         }
         return Ok(kind);
     }
-    let first = expression(code, facades, left)?;
+    let first = match descriptor(&left.ty()) {
+        Ok(kind) if matches!(kind.as_str(), "I" | "J") => {
+            platform_receiver(code, facades, left, &kind)?
+        }
+        _ => expression(code, facades, left)?,
+    };
     operands_after(code, facades, left, first, right)
 }
 
@@ -19874,6 +20086,7 @@ where
     'a: 'b,
 {
     code.after_unit = false;
+    code.after_call_statement = false;
     for statement_ in list {
         self::statement(code, facades, statement_)?;
     }
@@ -19888,6 +20101,11 @@ pub fn statement<'a>(
     let after_unit = std::mem::take(&mut code.after_unit);
     let result = statement_after(code, facades, statement, after_unit);
     code.after_unit = matches!(statement, Statement::Expr(expr) if is_unit(&expr.ty()));
+    code.after_call_statement = matches!(
+        statement,
+        Statement::Expr(expr) if is_unit(&expr.ty())
+            && !matches!(expr, Expr::SetLocal { .. } | Expr::SetProperty { .. } | Expr::IncDec { .. })
+    );
     result
 }
 
@@ -20198,15 +20416,30 @@ fn statement_after<'a>(
                         matches!(value, Expr::Call { function, .. } if function.flags.inline);
                     code.initializer_expansion = code.stored_expansion;
                     code.boxed_store = matches!(value, Expr::Call { function, .. }
-                        if !function.flags.inline
-                            && matches!(function.origin, Origin::Java)
-                            && matches!(code.types.get(id), Some(Type::Flexible(lower, _))
-                                if descriptor(lower).is_ok_and(|d| crate::lambda::boxed(&d) != d)));
+                    if !function.flags.inline
+                        && matches!(function.origin, Origin::Java)
+                        && (matches!(code.types.get(id), Some(Type::Flexible(lower, _))
+                            if descriptor(lower).is_ok_and(|d| crate::lambda::boxed(&d) != d))
+                            // A platform `Int!`/`Long!` Java call stored in a nullable `Int?`/`Long?` local
+                            // is stored as its wrapper, unchecked (row 15r35aq15c; derived from kotlinc
+                            // output: `val x: Int? = Integer.getInteger("p")` is `invokestatic; astore_0`).
+                            || (matches!(value.ty(), Type::Flexible(..))
+                                && platform_wrapper_primitive(value).is_some_and(|prim| {
+                                    code.types.get(id).is_some_and(|ty| {
+                                        descriptor(ty).is_ok_and(|d| d == crate::lambda::boxed(prim))
+                                    })
+                                }))));
+                    // A platform local copied into another platform local (`val y = x`) keeps its wrapper, as
+                    // kotlinc stores it (row 15r35aq15c; derived from kotlinc output: `aload_0; astore_1`).
+                    code.keep_platform_wrapper = matches!(value, Expr::GetLocal { .. })
+                        && matches!(code.types.get(id), Some(Type::Flexible(..)))
+                        && platform_wrapper_primitive(value).is_some();
                     let pushed = if array_call {
                         expression_value(code, facades, value)
                     } else {
                         expression(code, facades, value)
                     };
+                    code.keep_platform_wrapper = false;
                     code.stored_expansion = false;
                     code.boxed_store = false;
                     code.initializer_expansion = false;
@@ -22363,7 +22596,13 @@ fn progression_loop<'a>(
         }
         return reversed_step_loop(code, facades, loop_key, variable, progression, body, line);
     }
-    code.line(line);
+    // A loop after a call on its line writes the line again, as kotlinc does; after a declaration or an
+    // assignment on its line it does not (derived from kotlinc output: probes `f4`, `f8`, `g1`, `h1`).
+    if code.after_call_statement {
+        code.line_again(line);
+    } else {
+        code.line(line);
+    }
     let scope = code.open_scope();
     let elem = progression.elem;
     let kind = progression.kind;

@@ -1587,6 +1587,17 @@ fn is_parameter_check(insns: &[Insn], index: usize) -> bool {
     )
 }
 
+/// Whether the local of a library body at `index` is a marker of a function inlined inside an
+/// `@InlineOnly` body, which kotlinc's inliner drops (`find`'s `$i$f$firstOrNull`).
+fn dropped_marker(library: &LibraryMethod, function: &FunctionSymbol<'_>, index: u32) -> bool {
+    library.inline_only
+        && library.code.locals.iter().any(|local| {
+            local.index as u32 == index
+                && local.name.starts_with("$i$f$")
+                && local.name != format!("$i$f${}", function.name)
+        })
+}
+
 /// Whether a library inline function is `@InlineOnly`, which kotlinc expands without markers.
 pub(crate) fn is_inline_only(facades: &Module<'_>, function: &FunctionSymbol<'_>) -> bool {
     let Some(part) = function.flags.body_class.as_deref() else {
@@ -4386,6 +4397,25 @@ fn expand_call<'a>(
     // parameter. Derived from kotlinc output (`letlongslot15s7`: `it` in slot 5, the marker in 7).
     let stacked_primitive_let = primitive_let_receiver
         && matches!(receiver, Some(Expr::GetLocal { id, .. }) if *id == crate::code::STACKED);
+    // An `@InlineOnly` body (`find`, whose `firstOrNull` is inlined in it) keeps no marker of a function
+    // inlined inside it: kotlinc's inliner drops the store, so the marker takes no slot and the body's
+    // later locals are one slot lower. A body that is not `@InlineOnly` keeps them (`groupBy` keeps
+    // `$i$f$groupByTo`). Derived from kotlinc output (`inlslots15u13a1`: `find` has no marker, its
+    // iterator is in slot 3).
+    // A `this` receiver (`find { }` in a companion extension, `compslot15s4`) already frees the slot that the
+    // dropped marker would take: the rule does not apply to it (derived from kotlinc output, both fixtures).
+    let this_receiver = matches!(passed.first(), Some(Passed::Value(Expr::This { .. })));
+    for local in &library.code.locals {
+        if !this_receiver
+            && dropped_marker(&library, function, local.index as u32)
+            && !passed
+                .iter()
+                .enumerate()
+                .any(|(index, _)| slot_of[index] == local.index as u32)
+        {
+            remapped.entry(local.index as u32).or_insert(1);
+        }
+    }
     let block = if stacked_primitive_let && crate::code::STACKED_LOCAL_LINK.with(|flag| flag.get())
     {
         0
@@ -4508,7 +4538,11 @@ fn expand_call<'a>(
         .code
         .locals
         .iter()
-        .filter(|local| local.name.starts_with("$i$f$") || local.name.starts_with("$i$a$"))
+        .filter(|local| {
+            local.name.starts_with("$i$a$")
+                || (local.name.starts_with("$i$f$")
+                    && !dropped_marker(&library, function, local.index as u32))
+        })
         .map(|local| local.index as u32 + 1)
         .max()
         .unwrap_or(0);
