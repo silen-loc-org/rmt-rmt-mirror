@@ -788,12 +788,20 @@ pub struct Code<'a> {
     /// `return@label` to it names, the label after its value where such a return jumps with its
     /// value, the value's descriptor, and whether a return jumped there.
     pub(crate) lambda_returns: Vec<(u32, usize, String, bool)>,
-    /// The number of `try` bodies (with a `finally`) that the code being lowered is in, outside the
-    /// copies of their `finally` blocks. A jump out of one needs the `finally` copied before it, which is
-    /// not lowered yet (row 15u22f), so it is refused.
-    pub(crate) finally_open: u32,
-    /// The `finally_open` depth at each loop, by key: a `break` or `continue` deeper than its loop is refused.
-    loop_finally: HashMap<u32, u32>,
+    /// The `try`s (with a `catch` or a `finally`) that the code being lowered is in, innermost last, outside
+    /// the copies of their `finally` blocks. A jump out of one with a `finally` copies it before the jump
+    /// (`unwind_finally`, row 15u22f).
+    pub(crate) try_frames: Vec<TryFrame<'a>>,
+    /// The gaps of each `try` in `try_frames` by its id: the `finally` copies and the jumps that end
+    /// with them (kotlinc's `TryInfo.gaps`), which its exception ranges leave out.
+    pub(crate) try_gaps: HashMap<u32, Vec<(usize, usize)>>,
+    /// The number of `try`s that were started, which gives each one its id.
+    try_seq: u32,
+    /// The `try_frames` depth at each loop, by key: a jump to the loop unwinds the `try`s above it.
+    loop_depth: HashMap<u32, usize>,
+    /// The gaps of the `finally` copies in each local variable's scope, by its slot and start label:
+    /// kotlinc splits the variable's range around the copy (`splitLocalVariableRangesByFinallyBlocks`).
+    local_gaps: HashMap<(i32, usize), Vec<(usize, usize)>>,
     /// The number of `try` bodies (with a `catch`) that the code being lowered is in.
     pub(crate) try_bodies: u32,
     /// The safe-call chain whose last link is being lowered started with an inline call's value.
@@ -2679,21 +2687,30 @@ impl<'a> Code<'a> {
 
     pub fn set_loop(&mut self, key: u32, continue_label: usize, break_label: usize) {
         self.loops.insert(key, (continue_label, break_label));
-        self.loop_finally.insert(key, self.finally_open);
+        self.loop_depth.insert(key, self.try_frames.len());
     }
 
-    /// Refuses a jump out of a `try` with a `finally` (the `finally` is not copied before the jump yet).
-    fn refuse_jump_out_of_finally(&self, what: &str, key: Option<u32>) -> Result<(), String> {
-        let depth = match key {
-            Some(key) => self.loop_finally.get(&key).copied().unwrap_or(0),
-            None => 0,
-        };
-        if self.finally_open > depth {
-            return Err(format!(
-                "a {what} out of a try with a finally is not lowered yet (row 15u22f)"
-            ));
+    /// Whether a `try` with a `finally` is open above the `depth` of `try_frames`.
+    pub(crate) fn finally_above(&self, depth: usize) -> bool {
+        self.try_frames[depth.min(self.try_frames.len())..]
+            .iter()
+            .any(|frame| frame.finally.is_some())
+    }
+
+    /// The `try_frames` depth of a loop, for a jump to it.
+    pub(crate) fn loop_depth_of(&self, key: u32) -> usize {
+        self.loop_depth.get(&key).copied().unwrap_or(0)
+    }
+
+    /// Splits the local variables in scope above the `try` of `base` (the open locals when it began) around
+    /// a copy of its `finally` block, which runs from `start` to `restart`.
+    fn split_locals_at_copy(&mut self, base: usize, start: usize, restart: usize) {
+        for node in &self.open[base.min(self.open.len())..] {
+            self.local_gaps
+                .entry((node.index, node.start))
+                .or_default()
+                .push((start, restart));
         }
-        Ok(())
     }
 
     pub fn loop_labels(&self, key: u32) -> Result<(usize, usize), String> {
@@ -2992,11 +3009,18 @@ impl<'a> Code<'a> {
         self.insns.push(Insn::Op(OPTIONAL_NOP));
     }
 
-    pub fn finish(self, end: usize) -> CodeNode {
-        let mut locals = self.closed;
-        for mut node in self.open.into_iter().chain(self.parameters) {
+    pub fn finish(mut self, end: usize) -> CodeNode {
+        let gaps = std::mem::take(&mut self.local_gaps);
+        let mut locals = Vec::new();
+        for node in std::mem::take(&mut self.closed) {
+            locals.extend(split_local(node, &gaps));
+        }
+        for mut node in std::mem::take(&mut self.open)
+            .into_iter()
+            .chain(std::mem::take(&mut self.parameters))
+        {
             node.end = end;
-            locals.push(node);
+            locals.extend(split_local(node, &gaps));
         }
         let inline_refs = self.inline_refs.clone();
 
@@ -3191,6 +3215,9 @@ impl<'a> Code<'a> {
                 self.parameter_end,
             )
         };
+        // A range with no instruction in it is not written: the class writer leaves out the exception
+        // table entries of empty ranges, which a `finally` copy between two gaps leaves (`r4`).
+        let handlers = drop_empty_handlers(&insns, handlers);
         CodeNode {
             label_count: self.label_count,
             insns,
@@ -3905,6 +3932,62 @@ fn remove_unused_local_variables(
         local.index = remapping[local.index as usize];
     }
     (insns, locals)
+}
+
+/// The exception handlers whose range has an instruction in it (kotlinc's class writer drops the others).
+fn drop_empty_handlers(insns: &[Insn], handlers: Vec<TryCatchNode>) -> Vec<TryCatchNode> {
+    let mut position: HashMap<usize, usize> = HashMap::new();
+    for (index, insn) in insns.iter().enumerate() {
+        if let Insn::Label(label) = insn {
+            position.insert(*label, index);
+        }
+    }
+    handlers
+        .into_iter()
+        .filter(
+            |handler| match (position.get(&handler.start), position.get(&handler.end)) {
+                (Some(&start), Some(&end)) => {
+                    start >= end
+                        || insns[start..end]
+                            .iter()
+                            .any(|insn| !matches!(insn, Insn::Label(_)))
+                }
+                _ => true,
+            },
+        )
+        .collect()
+}
+
+/// A local variable's table entries: its range split around the `finally` copies in it (`gaps`, by its slot
+/// and start label), as kotlinc writes one entry per range between the copies.
+fn split_local(
+    node: LocalVariableNode,
+    gaps: &HashMap<(i32, usize), Vec<(usize, usize)>>,
+) -> Vec<LocalVariableNode> {
+    let Some(parts) = gaps.get(&(node.index, node.start)) else {
+        return vec![node];
+    };
+    let mut out = Vec::new();
+    let mut start = node.start;
+    for &(gap_start, gap_end) in parts {
+        out.push(LocalVariableNode {
+            start,
+            end: gap_start,
+            ..node.clone()
+        });
+        start = gap_end;
+    }
+    out.push(LocalVariableNode { start, ..node });
+    out
+}
+
+/// A `try` that the code being lowered is in: its id, its `finally` block (copied before a jump out of
+/// it) and the number of open locals when it began.
+#[derive(Clone)]
+pub(crate) struct TryFrame<'a> {
+    id: u32,
+    finally: Option<Expr<'a>>,
+    open_base: usize,
 }
 
 /// The state that a scope restores when it closes.
@@ -6798,6 +6881,7 @@ fn expression_inner<'a>(
                 result: &descriptor(ty)?,
                 line: *line,
                 copy_line: false,
+                nothing: is_nothing(ty),
             },
         ),
         Expr::GetProperty {
@@ -6881,7 +6965,7 @@ fn expression_inner<'a>(
             code.elvis_end = None;
             let mut descriptor = descriptor?;
             if !descriptor.starts_with('L') {
-                return Err("an elvis of a primitive value is not lowered yet".to_owned());
+                return Err("an elvis of a primitive value is not lowered yet (row 15r35aq15f)".to_owned());
             }
             // A generic call on the LHS (`labels[key] ?: "UNMAPPED"`) erased to `Object` is cast
             // to its class before `dup; ifnonnull`, so the merge stack frame carries that class.
@@ -7543,15 +7627,15 @@ fn expression_inner<'a>(
             Ok("V".to_owned())
         }
         Expr::Break { loop_key, .. } => {
-            code.refuse_jump_out_of_finally("break", Some(*loop_key))?;
+            let depth = code.loop_depth_of(*loop_key);
             let (_, end) = code.loop_labels(*loop_key)?;
-            code.insn(Insn::Jump(op::GOTO, end));
+            jump_out_of_try(code, facades, depth, end)?;
             Ok("V".to_owned())
         }
         Expr::Continue { loop_key, .. } => {
-            code.refuse_jump_out_of_finally("continue", Some(*loop_key))?;
+            let depth = code.loop_depth_of(*loop_key);
             let (next, _) = code.loop_labels(*loop_key)?;
-            code.insn(Insn::Jump(op::GOTO, next));
+            jump_out_of_try(code, facades, depth, next)?;
             Ok("V".to_owned())
         }
         Expr::If {
@@ -7656,6 +7740,11 @@ fn expression_inner<'a>(
                 .iter()
                 .any(|frame| frame.return_key == Some(*target)) =>
         {
+            if code.finally_above(0) {
+                return Err(format!(
+                    "a return out of an inline function in a try with a finally is not lowered yet (line {line}, row 15u22f1)"
+                ));
+            }
             code.returns += 1;
             let frame = code
                 .frames
@@ -7683,7 +7772,15 @@ fn expression_inner<'a>(
             Ok("V".to_owned())
         }
         Expr::Return { value, line, .. } => {
-            code.refuse_jump_out_of_finally("return", None)?;
+            // A return out of an inlined lambda leaves the `finally`s of the `try`s around it too: not
+            // lowered yet (row 15u22f1).
+            if code.finally_above(0)
+                && (!code.frames.is_empty() || code.inline_lambda_depth > 0 || code.library_depth > 0)
+            {
+                return Err(format!(
+                    "a return out of an inlined lambda in a try with a finally is not lowered yet (line {line}, row 15u22f1)"
+                ));
+            }
             code.returns += 1;
             // A `return Unit` of a function that returns `void` is a plain `return`: the `Unit` object is
             // not loaded (derived from kotlinc output, row 15r19q5).
@@ -7825,6 +7922,44 @@ fn expression_inner<'a>(
                         code.insn(Insn::Type(op::CHECKCAST, wanted[1..wanted.len() - 1].to_owned()));
                         descriptor = wanted;
                     }
+                    // The value of a return out of a `try` with a `finally` is held in a temporary while the
+                    // `finally` blocks are copied, then loaded (`generateFinallyBlocksIfNeeded`). A cast or a box
+                    // after the load is not lowered yet with it.
+                    let returned_to = match wanted_result_descriptor(code) {
+                        Some(wanted) => wanted,
+                        None => descriptor.clone(),
+                    };
+                    let unwinding = code.finally_above(0);
+                    if unwinding {
+                        let declared_cast = descriptor.starts_with('L')
+                            && returned_to.starts_with('L')
+                            && descriptor != returned_to
+                            && returned_to != OBJECT_DESCRIPTOR;
+                        let boxed_result = !descriptor.starts_with('L')
+                            && returned_to.starts_with('L')
+                            && crate::lambda::boxed(&descriptor) == returned_to;
+                        if descriptor == "V" || descriptor != returned_to || declared_cast || boxed_result {
+                            return Err(format!(
+                                "a return of {descriptor} out of a try with a finally is not lowered yet (line {line}, row 15u22f2)"
+                            ));
+                        }
+                    }
+                    let saved_temporaries = code.save_slots();
+                    let return_end = unwinding.then(|| code.new_label());
+                    if let Some(end) = return_end {
+                        let temp = code.temporary(&descriptor);
+                        // The value's temporary is stored without the line an expansion left for its value
+                        // (as `store_value` does for a `try`).
+                        if std::mem::take(&mut code.line_after_expansion)
+                            && let Some(last) = code.last_line()
+                        {
+                            code.drop_line_at_end(last);
+                        }
+                        code.store(&descriptor, temp);
+                        unwind_finally(code, facades, 0, end)?;
+                        code.load(&descriptor, temp);
+                    }
+                    code.free_temporaries(saved_temporaries);
                     // The `return` marks its line at the return instruction, which a value on
                     // other lines (`a\n.b()`) has left.
                     // Kotlin: compiler/ir/backend.jvm/codegen/src/org/jetbrains/kotlin/backend/jvm/codegen/ExpressionCodegen.kt:visitReturn
@@ -7877,8 +8012,24 @@ fn expression_inner<'a>(
                         descriptor = wanted;
                     }
                     code.return_value(&descriptor);
+                    if let Some(end) = return_end {
+                        code.mark(end);
+                    }
                 }
-                None => code.op(op::RETURN),
+                None => {
+                    let return_end = code.finally_above(0).then(|| code.new_label());
+                    if let Some(end) = return_end {
+                        unwind_finally(code, facades, 0, end)?;
+                        // The `return` marks its line after the copies (`visitReturn`, `markLineNumber`).
+                        if *line != 0 {
+                            code.line(*line);
+                        }
+                    }
+                    code.op(op::RETURN);
+                    if let Some(end) = return_end {
+                        code.mark(end);
+                    }
+                }
             }
             Ok("V".to_owned())
         }
@@ -16979,6 +17130,8 @@ struct TryParts<'r, 'a> {
     result: &'r str,
     line: u32,
     copy_line: bool,
+    /// Whether the `try` has type `Nothing` (its value is `V`, but kotlinc still takes a slot for it).
+    nothing: bool,
 }
 
 fn try_expression<'a>(
@@ -16986,34 +17139,141 @@ fn try_expression<'a>(
     facades: &Module<'a>,
     parts: TryParts<'_, 'a>,
 ) -> Result<String, String> {
-    let outer = code.finally_open;
-    if parts.finally.is_some() {
-        code.finally_open += 1;
-    }
-    let lowered = try_expression_lowered(code, facades, parts, outer);
-    code.finally_open = outer;
+    let own = code.try_frames.len();
+    code.try_seq += 1;
+    let id = code.try_seq;
+    code.try_frames.push(TryFrame {
+        id,
+        finally: parts.finally.cloned(),
+        open_base: code.open.len(),
+    });
+    code.try_gaps.insert(id, Vec::new());
+    let lowered = try_expression_lowered(code, facades, parts, id, own);
+    code.try_frames.truncate(own);
+    code.try_gaps.remove(&id);
     lowered
 }
 
 /// A `finally` block copied outside the `try` it belongs to (after its body, or at a handler's end):
-/// a `return` or a jump in it is not inside that `try`, so the depth is the one outside it.
+/// a `return` or a jump in it is not inside that `try`, so the `try`s from its own frame up are hidden
+/// while it is copied (kotlinc's `handleBlock` pops the `try`'s info).
 fn finally_copy_outside<'a>(
     code: &mut Code<'a>,
     facades: &Module<'a>,
     finally: &Expr<'a>,
-    outer: u32,
+    own: usize,
 ) -> Result<(), String> {
-    let inner = std::mem::replace(&mut code.finally_open, outer);
+    let hidden = code.try_frames.split_off(own);
     let copied = finally_copy(code, facades, finally);
-    code.finally_open = inner;
+    code.try_frames.extend(hidden);
     copied
+}
+
+/// The exception ranges of a handler over `start..end` that leave out the `gaps` (kotlinc's
+/// `genTryCatchCover`): one range per part between two gaps, in order.
+fn cover_handler(
+    code: &mut Code<'_>,
+    handler: usize,
+    start: usize,
+    end: usize,
+    gaps: &[(usize, usize)],
+    catch_type: Option<String>,
+) {
+    let mut from = start;
+    for &(gap_start, gap_end) in gaps {
+        code.handlers.push(TryCatchNode {
+            start: from,
+            end: gap_start,
+            handler,
+            catch_type: catch_type.clone(),
+        });
+        from = gap_end;
+    }
+    code.handlers.push(TryCatchNode {
+        start: from,
+        end,
+        handler,
+        catch_type,
+    });
+}
+
+/// The descriptor that the function returns, if it is a function's (not a lambda's) result.
+fn wanted_result_descriptor(code: &Code<'_>) -> Option<String> {
+    if code.is_lambda || !code.frames.is_empty() {
+        return None;
+    }
+    code.function_descriptor
+        .rfind(')')
+        .map(|close| code.function_descriptor[close + 1..].to_owned())
+}
+
+/// A `break` or a `continue` to the loop at `depth` of `try_frames`: the `finally` blocks of the `try`s it
+/// leaves are copied before the jump, which ends at the label after it.
+fn jump_out_of_try<'a>(
+    code: &mut Code<'a>,
+    facades: &Module<'a>,
+    depth: usize,
+    target: usize,
+) -> Result<(), String> {
+    if !code.finally_above(depth) {
+        code.insn(Insn::Jump(op::GOTO, target));
+        return Ok(());
+    }
+    let after = code.new_label();
+    unwind_finally(code, facades, depth, after)?;
+    code.insn(Insn::Jump(op::GOTO, target));
+    code.mark(after);
+    Ok(())
+}
+
+/// The `finally` blocks that a jump out of the `try`s above `depth` of `try_frames` runs, innermost first,
+/// copied before the jump (kotlinc's `unwindBlockStack` and `genFinallyBlock`). Each copy's gap ends at `end`,
+// Kotlin: compiler/ir/backend.jvm/codegen/src/org/jetbrains/kotlin/backend/jvm/codegen/ExpressionCodegen.kt:unwindBlockStack
+/// the label after the jump, in its `try` and in the `try`s without a `finally` that the jump leaves before
+/// the copy (`nestedTryWithoutFinally`). The local variables in scope split around each copy.
+// Kotlin: compiler/ir/backend.jvm/codegen/src/org/jetbrains/kotlin/backend/jvm/codegen/ExpressionCodegen.kt:genFinallyBlock
+fn unwind_finally<'a>(
+    code: &mut Code<'a>,
+    facades: &Module<'a>,
+    depth: usize,
+    end: usize,
+) -> Result<(), String> {
+    let frames = code.try_frames.clone();
+    let mut pending: Vec<u32> = Vec::new();
+    let mut result = Ok(());
+    for index in (depth.min(frames.len())..frames.len()).rev() {
+        let frame = &frames[index];
+        let Some(finally) = frame.finally.clone() else {
+            pending.push(frame.id);
+            continue;
+        };
+        let start = code.here();
+        code.try_gaps
+            .entry(frame.id)
+            .or_default()
+            .push((start, end));
+        for id in pending.drain(..) {
+            code.try_gaps.entry(id).or_default().push((start, end));
+        }
+        code.try_frames.truncate(index);
+        let copied = finally_copy(code, facades, &finally);
+        let restart = code.here();
+        code.split_locals_at_copy(frame.open_base, start, restart);
+        if let Err(error) = copied {
+            result = Err(error);
+            break;
+        }
+    }
+    code.try_frames = frames;
+    result
 }
 
 fn try_expression_lowered<'a>(
     code: &mut Code<'a>,
     facades: &Module<'a>,
     parts: TryParts<'_, 'a>,
-    outer: u32,
+    id: u32,
+    own: usize,
 ) -> Result<String, String> {
     let TryParts {
         body,
@@ -17022,6 +17282,7 @@ fn try_expression_lowered<'a>(
         result,
         line,
         copy_line,
+        nothing,
     } = parts;
     let start = code.new_label();
     code.mark(start);
@@ -17088,33 +17349,47 @@ fn try_expression_lowered<'a>(
     if result != "V" && value_slot.is_none() {
         value_slot = Some(code.temporary(result));
     }
+    // A `try` of type `Nothing` (its body and handlers all leave) takes a slot for its value too, after its
+    // body, as kotlinc's `visitTryWithInfo` does (`frameMap.enterTemp(tryAsmType)`), so the handlers' locals
+    // come after it (derived from kotlinc output, probe `r3`: `e` in slot 2 after the body's return temporary).
+    if nothing && result == "V" && value_slot.is_none() {
+        value_slot = Some(code.temporary("Ljava/lang/Void;"));
+    }
     store_value(code, body, &value, result, value_slot)?;
     let body_end = code.new_label();
     code.mark(body_end);
     if let Some(scope) = body_scope {
         code.close_scope(scope, body_end);
     }
+    // The gaps of the body's jumps out of its `finally`s: the catch clauses leave them out (kotlinc's
+    // `tryBlockGaps`, taken before the normal exit's copy).
+    let body_gaps = code.try_gaps.get(&id).cloned().unwrap_or_default();
     let end = code.new_label();
     if let Some(finally) = finally {
-        finally_copy_outside(code, facades, finally, outer)?;
+        finally_copy_outside(code, facades, finally, own)?;
         code.line_mark_again(finally_end(finally));
     }
     // A body that returns leaves no path to the end, so kotlinc writes no jump there.
     if finally.is_some() || !ends_with_return(body) {
         code.insn(Insn::Jump(op::GOTO, end));
     }
-    let mut handler_ranges = Vec::new();
+    if finally.is_some() {
+        let after = code.here();
+        code.try_gaps.entry(id).or_default().push((body_end, after));
+    }
     for (index, catch) in catches.iter().enumerate() {
         let handler = code.new_label();
         code.mark(handler);
         code.line_mark_again(catch.line);
         let exception = descriptor(&catch.ty)?;
-        code.handlers.push(TryCatchNode {
-            start,
-            end: body_end,
+        cover_handler(
+            code,
             handler,
-            catch_type: Some(class_internal_name(&catch.ty)?),
-        });
+            start,
+            body_end,
+            &body_gaps,
+            Some(class_internal_name(&catch.ty)?),
+        );
         let scope = code.open_scope();
         let caught = code.next_slot();
         code.store(&exception, caught);
@@ -17124,47 +17399,38 @@ fn try_expression_lowered<'a>(
         store_value(code, &catch.body, &value, result, value_slot)?;
         let catch_end = code.new_label();
         code.mark(catch_end);
-        handler_ranges.push((handler, catch_end));
         let close = code.here();
         code.close_scope(scope, close);
         if let Some(finally) = finally {
-            finally_copy_outside(code, facades, finally, outer)?;
+            finally_copy_outside(code, facades, finally, own)?;
             code.line_mark_again(finally_end(finally));
         }
         if finally.is_some() || (index + 1 < catches.len() && !ends_with_return(&catch.body)) {
             code.insn(Insn::Jump(op::GOTO, end));
         }
+        if finally.is_some() {
+            let after = code.here();
+            code.try_gaps.entry(id).or_default().push((close, after));
+        }
     }
     if let Some(finally) = finally {
+        // The catch-all covers the body and the handlers, leaving out every gap so far (kotlinc's
+        // `finallyGaps`, taken before the copy of its own `finally`).
+        let all_gaps = code.try_gaps.get(&id).cloned().unwrap_or_default();
         let any = code.new_label();
-        code.handlers.push(TryCatchNode {
-            start,
-            end: body_end,
-            handler: any,
-            catch_type: None,
-        });
-        for (handler, catch_end) in &handler_ranges {
-            code.handlers.push(TryCatchNode {
-                start: *handler,
-                end: *catch_end,
-                handler: any,
-                catch_type: None,
-            });
-        }
         code.mark(any);
         code.line(finally_line(finally));
+        // The exception is held in a temporary during the copy, which is freed after its load (kotlinc's
+        // `enterTemp` and `leaveTemp` of `savedException`).
+        let saved = code.save_slots();
         let caught = code.temporary("Ljava/lang/Throwable;");
         code.store("Ljava/lang/Throwable;", caught);
         let self_end = code.new_label();
         code.mark(self_end);
-        code.handlers.push(TryCatchNode {
-            start: any,
-            end: self_end,
-            handler: any,
-            catch_type: None,
-        });
-        finally_copy_outside(code, facades, finally, outer)?;
+        cover_handler(code, any, start, self_end, &all_gaps, None);
+        finally_copy_outside(code, facades, finally, own)?;
         code.load("Ljava/lang/Throwable;", caught);
+        code.free_temporaries(saved);
         code.op(op::ATHROW);
     }
     code.mark(end);
@@ -17172,7 +17438,9 @@ fn try_expression_lowered<'a>(
         if copy_line {
             code.line_mark_again(line);
         }
-        code.load(result, slot);
+        if result != "V" {
+            code.load(result, slot);
+        }
     }
     Ok(result.to_owned())
 }
@@ -20937,6 +21205,7 @@ fn statement_after<'a>(
             body,
             catches,
             finally,
+            ty,
             line,
             ..
         }) => try_expression(
@@ -20949,6 +21218,7 @@ fn statement_after<'a>(
                 result: "V",
                 line: *line,
                 copy_line: false,
+                nothing: is_nothing(ty),
             },
         )
         .map(|_| ()),
@@ -21239,6 +21509,7 @@ fn statement_after<'a>(
                         result: &descriptor(ty)?,
                         line: *line,
                         copy_line: true,
+                        nothing: false,
                     },
                 )?,
                 _ => {
@@ -25519,8 +25790,11 @@ fn generic_text(
         Type::Class { id, args, .. } if !args.is_empty() => {
             // A function type of reflection is `KFunction` of its result, as kotlinc writes it.
             let reflect = is_reflect_function(id);
+            // A non-null `Result` is its `Object` where it is erased, but its generic form keeps its class.
             let name = if reflect {
                 "kotlin/reflect/KFunction".to_owned()
+            } else if id.internal_name() == "kotlin/Result" {
+                "kotlin/Result".to_owned()
             } else {
                 class_internal_name(ty)?
             };
@@ -25582,8 +25856,10 @@ fn generic_argument(
 ) -> Result<String, String> {
     match ty {
         Type::Class { id, .. } if id.internal_name() == "kotlin/Unit" => Ok(UNIT_OBJECT.to_owned()),
-        // A value class is a type argument as its class, which is boxed, not as its underlying type.
-        Type::Class { id, .. } if value_class_underlying(id).is_some() => {
+        // A value class is a type argument as its class, which is boxed, not as its underlying type. A value
+        // class with type arguments (`Result<Int>`) keeps them in its generic form (derived from kotlinc output,
+        // probe `g1`: `List<Result<Int>>` is `Ljava/util/List<Lkotlin/Result<Ljava/lang/Integer;>;>;`).
+        Type::Class { id, args, .. } if args.is_empty() && value_class_underlying(id).is_some() => {
             Ok(format!("L{};", jvm_name(&id.internal_name())))
         }
         other => {

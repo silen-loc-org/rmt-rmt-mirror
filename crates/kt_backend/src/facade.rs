@@ -1792,7 +1792,9 @@ pub fn overload_methods<'a>(
             let parameter_descriptor = code::parameter_descriptor(value)?;
             let slot = code.anonymous_parameter(&value.name, &parameter_descriptor, start);
             kept_descriptor.push_str(&parameter_descriptor);
-            if nullability(&value.ty) == Some(NOT_NULL) {
+            // A non-null `kotlin.Result` parameter is checked by no `Intrinsics` call (its underlying type is `Any?`),
+            // though it keeps its `@NotNull` (derived from kotlinc output, probe `h1`).
+            if nullability(&value.ty) == Some(NOT_NULL) && !unboxed_result(&value.ty) {
                 checks.push((slot, value.name.clone()));
             }
             slots.push((index, slot, parameter_descriptor));
@@ -2221,14 +2223,18 @@ fn erases_type_parameter(
         other => other.clone(),
     };
     let return_type = lower(&symbol.return_type);
+    // A non-null `Result` is its `Object` on the JVM, which the Kotlin type does not say (derived from kotlinc
+    // output, probe `h1`: `g(r: Result<Int>)` has the signature `(Ljava/lang/Object;)I` in the metadata).
     code::scoped_type_parameter(&return_type, scope).is_some()
         || array(&return_type)
+        || unboxed_result(&return_type)
         || symbol.receiver.as_ref().is_some_and(|receiver| {
             code::scoped_type_parameter(receiver, scope).is_some() || array(receiver)
         })
         || symbol.params.iter().any(|value| {
             code::scoped_type_parameter(&value.ty, scope).is_some()
                 || (array(&value.ty) && !primitive_vararg(value))
+                || unboxed_result(&value.ty)
         })
 }
 
@@ -2601,7 +2607,7 @@ pub fn lower_function<'a>(
         .zip(&function.body.parameters)
         .filter(|_| !abstract_member && !private)
     {
-        if nullability(&value.ty) == Some(NOT_NULL) {
+        if nullability(&value.ty) == Some(NOT_NULL) && !unboxed_result(&value.ty) {
             let (slot, _) = code.slot_of(*id);
             code.insn(Insn::Var(op::ALOAD, i32::from(slot)));
             code.insn(Insn::Ldc(Constant::String(value.name.clone())));

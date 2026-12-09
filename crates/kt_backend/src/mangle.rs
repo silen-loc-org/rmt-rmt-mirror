@@ -126,6 +126,14 @@ pub fn is_value(ty: &Type) -> bool {
     matches!(ty, Type::Class { id, .. } if crate::code::value_class_underlying(id).is_some())
 }
 
+/// Whether a value of the type mangles the name of a function that takes or returns it. `kotlin.Result` is a
+/// value class that kotlinc does not mangle, in either nullability (`getRequiresMangling`; derived from kotlinc
+/// output, probe `h2`: `fun n(x: Result<Int>?)` is `n`, `fun r(): Result<Int>` is `r`, while `fun w(x: W)` with
+/// `value class W(val x: Any?)` is `w-Wa-kRSU`).
+pub fn is_mangled(ty: &Type) -> bool {
+    is_value(ty) && !matches!(ty, Type::Class { id, .. } if id.internal_name() == "kotlin/Result")
+}
+
 /// Whether a primary constructor is marked by a value class parameter. kotlinc makes such a constructor
 /// private and adds a synthetic public constructor that takes a `DefaultConstructorMarker` after the
 /// parameters (`Directives(Duration, DefaultConstructorMarker)`), which the other classes call with `null`.
@@ -145,8 +153,8 @@ pub fn suffix<'a>(
     returns: &Type,
 ) -> Option<String> {
     let parameters: Vec<&Type> = parameters.into_iter().collect();
-    let mangled_parameters = parameters.iter().any(|ty| is_value(ty));
-    let returned = is_value(returns).then_some(returns);
+    let mangled_parameters = parameters.iter().any(|ty| is_mangled(ty));
+    let returned = is_mangled(returns).then_some(returns);
     if !mangled_parameters && returned.is_none() {
         return None;
     }
