@@ -9035,7 +9035,19 @@ fn lambda_body_value<'a>(
             // of a local there is lowered as a statement, and no value is loaded (derived from kotlinc output, row 15r44c).
             let discarded_tail = code.lambda_discarded
                 && matches!(value, Expr::IncDec { target, .. } if matches!(target.as_ref(), Expr::GetLocal { .. }));
+            // A wide last `x++` (`Long`, `Double`) is a value the call discards: it is returned, and the call pops it
+            // (`pop2`), with no `nop` after it, as kotlinc has it (derived from kotlinc output, probes `c4l`, `c4dt`, `c4lp`).
+            let wide_tail = discarded_tail
+                && matches!(value, Expr::IncDec { target, .. } if matches!(target.as_ref(), Expr::GetLocal { id, .. }
+                    if code.types.get(id).is_some_and(|ty| matches!(crate::code::descriptor(ty).as_deref(), Ok("J" | "D")))));
             block_statements(code, facades, rest)?;
+            if wide_tail {
+                code.line(value.line());
+                code.inline_tail_increment = true;
+                let pushed = expression(code, facades, value);
+                code.inline_tail_increment = false;
+                return pushed;
+            }
             if discarded_tail {
                 code.statement_increment = true;
                 code.inline_tail_increment = true;

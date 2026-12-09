@@ -547,33 +547,31 @@ pub fn refuse_shared_writes_accessor(locals: &mut [Local], expr: &Expr<'_>) -> R
     scan.check(locals)
 }
 
-/// The `Ref` cell that a captured `var` of this type is kept in: `IntRef` for `Int`, `ObjectRef`
-/// for a reference type. `None` for the other kinds, not lowered yet (row 15r44g1).
+/// The `Ref` cell that a captured `var` of this type is kept in: `IntRef`, `LongRef`, ... for a
+/// primitive (`JvmSharedVariablesManager.kt:declareSharedVariable`, one cell per primitive type), and
+/// `ObjectRef` for a reference type, a nullable primitive (boxed in its cell) and a type parameter.
+/// `None` for `Unit` and `Nothing`, not lowered (row 15r44g1).
 pub fn ref_cell(ty: &Type) -> Option<&'static str> {
     match ty {
-        Type::Class {
-            id,
-            nullable: false,
-            ..
-        } if id.package == "kotlin" && id.relative == "Int" => Some("IntRef"),
-        Type::Class { id, .. } => {
-            // A nullable primitive (`Int?`) is boxed in its cell: not lowered yet (row 15r44g1).
-            let primitive = id.package == "kotlin"
-                && matches!(
-                    id.relative.as_str(),
-                    "Int"
-                        | "Long"
-                        | "Short"
-                        | "Byte"
-                        | "Char"
-                        | "Double"
-                        | "Float"
-                        | "Boolean"
-                        | "Unit"
-                        | "Nothing"
-                );
-            (!primitive).then_some("ObjectRef")
+        Type::Class { id, nullable, .. } => {
+            if id.package == "kotlin" && matches!(id.relative.as_str(), "Unit" | "Nothing") {
+                return None;
+            }
+            let primitive = id.package == "kotlin" && !*nullable;
+            Some(match id.relative.as_str() {
+                "Int" if primitive => "IntRef",
+                "Long" if primitive => "LongRef",
+                "Short" if primitive => "ShortRef",
+                "Byte" if primitive => "ByteRef",
+                "Char" if primitive => "CharRef",
+                "Double" if primitive => "DoubleRef",
+                "Float" if primitive => "FloatRef",
+                "Boolean" if primitive => "BooleanRef",
+                _ => "ObjectRef",
+            })
         }
+        // A type parameter's cell holds the value boxed (`ObjectRef`, `Object` element; row 15r44g1).
+        Type::Param { .. } => Some("ObjectRef"),
         _ => None,
     }
 }
