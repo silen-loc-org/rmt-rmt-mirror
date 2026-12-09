@@ -34,10 +34,49 @@ impl<'s, 'a> Checker<'s, 'a> {
     }
 
     pub fn narrowed(&self, key: &FlowKey) -> Option<Type> {
-        self.flow
+        let (index, found) = self
+            .flow
             .iter()
+            .enumerate()
             .rev()
-            .find_map(|level| level.get(key).cloned())
+            .find_map(|(index, level)| level.get(key).map(|found| (index, found.clone())))?;
+        if let FlowKey::Local(id) = key {
+            for frame in self.loop_flows.borrow_mut().iter_mut() {
+                if index < frame.depth && !frame.stored.contains(id) && !frame.early.contains(id) {
+                    frame.early.push(*id);
+                }
+            }
+        }
+        Some(found)
+    }
+
+    /// Records that a local is stored (or declared) in every loop being checked.
+    pub fn note_store(&self, id: LocalId) {
+        for frame in self.loop_flows.borrow_mut().iter_mut() {
+            frame.stored.insert(id);
+        }
+    }
+
+    /// Starts the flow record of a loop: the flow levels pushed so far are those from before the loop.
+    pub fn enter_loop_flow(&self) {
+        self.loop_flows.borrow_mut().push(super::LoopFlow {
+            depth: self.flow.len(),
+            ..super::LoopFlow::default()
+        });
+    }
+
+    /// Ends the flow record of a loop. A local the loop stores, read before the store with a flow from before the
+    /// loop, is read with a value the back edge changes: kotlinc merges it at the loop head, rmt does not yet.
+    // Derived from kotlinc output (probes `c1`, `c3`: `var acc: Int? = null` then `acc = (acc ?: 0) + 3` in a loop is
+    // `aload; dup; ifnull` at each iteration, rmt folded the first read to `0`).
+    pub fn leave_loop_flow(&self, line: u32) -> Result<(), String> {
+        let frame = self.loop_flows.borrow_mut().pop();
+        match frame {
+            Some(frame) if frame.early.iter().any(|id| frame.stored.contains(id)) => Err(format!(
+                "line {line}: a local that the loop assigns is read before the assignment with a value from before the loop (the back edge is not merged; not lowered yet, row 15u36b)"
+            )),
+            _ => Ok(()),
+        }
     }
 
     /// A read of a local, with its smart cast if it has one.
@@ -1688,6 +1727,9 @@ impl<'s, 'a> Checker<'s, 'a> {
             return Ok(call);
         };
         if let Some(key) = flow_key(self.session, &target) {
+            if let FlowKey::Local(id) = key {
+                self.note_store(id);
+            }
             self.forget_flow(&key);
             // `x++` on a local smart cast to `Int` stores an `Int`, so the smart cast holds after it: kotlinc
             // still reads `x` with `intValue` and passes it to `println(I)` (fixture `nullsmart15u12a`).
@@ -2952,9 +2994,12 @@ impl<'s, 'a> Checker<'s, 'a> {
                     }
                 };
                 self.loops.push((loop_key, label));
+                self.enter_loop_flow();
                 let body = self.branch(body, None);
                 self.loops.pop();
+                let flow = self.leave_loop_flow(*line);
                 self.scopes.pop();
+                flow?;
                 Statement::For {
                     loop_key,
                     variable: variable_id,
@@ -2974,7 +3019,14 @@ impl<'s, 'a> Checker<'s, 'a> {
                 line,
                 ..
             } => {
-                let condition = self.expr(condition, Some(&Type::boolean()))?;
+                self.enter_loop_flow();
+                let condition = match self.expr(condition, Some(&Type::boolean())) {
+                    Ok(condition) => condition,
+                    Err(error) => {
+                        self.loop_flows.borrow_mut().pop();
+                        return Err(error);
+                    }
+                };
                 let loop_key = self.key();
                 self.loops.push((loop_key, label));
                 let (on_true, _) = self.condition_info(&condition);
@@ -2982,6 +3034,8 @@ impl<'s, 'a> Checker<'s, 'a> {
                 let body = self.branch(body, None);
                 self.flow.pop();
                 self.loops.pop();
+                let flow = self.leave_loop_flow(*line);
+                flow?;
                 Statement::While {
                     loop_key,
                     condition,
@@ -2997,6 +3051,7 @@ impl<'s, 'a> Checker<'s, 'a> {
             } => {
                 let loop_key = self.key();
                 self.loops.push((loop_key, label));
+                self.enter_loop_flow();
                 // The body's locals stay in scope in the condition, as kotlinc allows.
                 let block_body = matches!(&**body, ast::Expr::Block(_));
                 let body = match &**body {
@@ -3018,7 +3073,9 @@ impl<'s, 'a> Checker<'s, 'a> {
                 if block_body {
                     self.scopes.pop();
                 }
+                let flow = self.leave_loop_flow(*line);
                 let (body, condition) = checked?;
+                flow?;
                 Statement::DoWhile {
                     loop_key,
                     body,
@@ -3212,6 +3269,7 @@ impl<'s, 'a> Checker<'s, 'a> {
                     // A local known to be `null` (`var x: Int? = null`, then `x = null`) is assigned an `Int`:
                     // after it, `x` is smart cast to that `Int`, read with `intValue` (row 15u12). Any other
                     // local keeps its declared type.
+                    self.note_store(id);
                     let prior = self.narrowed(&FlowKey::Local(id));
                     let known_null = prior.as_ref().is_some_and(is_nothing);
                     self.forget_flow(&FlowKey::Local(id));

@@ -741,6 +741,7 @@ fn custom_property_setter<'a>(
         name: property.symbol.name.clone(),
         descriptor: descriptor.to_owned(),
         is_static: true,
+        companion_outer: None,
     });
     let pushed = code::expression(&mut code, facades, &setter.body)?;
     if pushed != "V" {
@@ -844,6 +845,7 @@ fn property_getter<'a>(
                 name: property.symbol.name.clone(),
                 descriptor: descriptor.to_owned(),
                 is_static: true,
+                companion_outer: None,
             });
             let lowered = code::block_statements(&mut code, facades, statements);
             code.backing_field = None;
@@ -868,6 +870,7 @@ fn property_getter<'a>(
                 name: property.symbol.name.clone(),
                 descriptor: descriptor.to_owned(),
                 is_static: true,
+                companion_outer: None,
             });
             let pushed = code::expression(&mut code, facades, getter)?;
             code.backing_field = None;
@@ -1049,6 +1052,12 @@ fn property_initializer<'a>(
             code.function_name = function;
             let pushed = pushed?;
             if pushed != LAZY {
+                if pushed == "Lkotlin/properties/ReadWriteProperty;" {
+                    return Err(format!(
+                        "{}: a top-level `Delegates` property is not lowered yet (row 15r44a1a2d)",
+                        property.symbol.name
+                    ));
+                }
                 return Err(format!(
                     "{}: the delegate does not have the type of the delegate field",
                     property.symbol.name

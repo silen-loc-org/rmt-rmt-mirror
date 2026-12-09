@@ -267,6 +267,9 @@ pub(crate) struct BackingField {
     pub descriptor: String,
     /// A top-level property's field is static; a member's is an instance field.
     pub is_static: bool,
+    /// A companion property's field is a static field of its outer class: a custom accessor of the companion
+    /// reads and writes it through the outer class's `access$getX$cp` and `access$setX$cp` (row 15r44a5a).
+    pub companion_outer: Option<String>,
 }
 
 /// The instructions of a method under construction.
@@ -411,6 +414,10 @@ pub struct Code<'a> {
     /// Whether the code is the arguments of a superclass call, whose references are named after the
     /// class alone (`Outer$1`), while its lambdas are named after the constructor.
     pub reference_unnamed: bool,
+    /// Set by a copy of a library class while its lambda is inlined: the unused (`_`) reference parameters
+    /// that are not loaded, since kotlinc removes their `aload; pop` (derived from kotlinc output,
+    /// `observable`'s copy: `vetoable { _, _, new -> }` loads only `old` and `new`).
+    pub elide_unused_reference: Vec<bool>,
     /// When lowering an instance property initializer inside `<init>`, the JVM enclosing method
     /// (`<init>`) differs from `function_name` (the property name used for synthetic class naming).
     pub enclosing_method: Option<String>,
@@ -10536,10 +10543,15 @@ fn array_access<'a>(
     let Some(element) = array.strip_prefix('[').map(str::to_owned) else {
         return Ok(None);
     };
+    // An `Array<T>` of a type parameter is an `Object[]`: its elements are read with `aaload`, as kotlinc does
+    // (derived from kotlinc output, probe `b3`: `fun <T> firstOf(xs: Array<T>): T = xs[0]` is `aaload`).
     if !primitive
-        && type_args
-            .iter()
-            .any(|argument| !matches!(argument, TypeArg::Type(_, Type::Class { .. })))
+        && type_args.iter().any(|argument| {
+            !matches!(
+                argument,
+                TypeArg::Type(_, Type::Class { .. } | Type::Param { .. })
+            )
+        })
     {
         return Ok(None);
     }
@@ -11433,6 +11445,54 @@ fn set_source_property<'a>(
         ));
         return Ok(());
     }
+    // The companion of an interface owns its field: its own code stores it with `putstatic`, with no receiver
+    // (derived from kotlinc output, probe `e`-based fixture `compiface15r44a5e`).
+    if !has_custom_setter(symbol)
+        && !is_jvm_field(symbol)
+        && code.this_class.as_deref() == Some(owner_name.as_str())
+        && facades
+            .companion_of(&owner_name)
+            .is_some_and(|(outer, _)| facades.is_interface(&outer))
+        && !private_setter(symbol)
+    {
+        let pushed = expression(code, facades, value)?;
+        checkcast_parameter(code, value, &pushed, &symbol.ty)?;
+        code.insn(Insn::Field(
+            op::PUTSTATIC,
+            owner_name,
+            symbol.name.clone(),
+            descriptor,
+        ));
+        return Ok(());
+    }
+    // A companion's `private set` is stored by the outer class's `access$setX$cp` from the companion, with no
+    // receiver (derived from kotlinc output, probe `a`: `p = 5` is `iconst_5; invokestatic access$setP$cp`).
+    if private_setter(symbol)
+        && !has_custom_setter(symbol)
+        && (inside || code.this_class.as_deref() == Some(owner_name.as_str()))
+        && let Some((outer, _)) = facades.companion_of(&owner_name)
+        && !facades.is_interface(&outer)
+    {
+        let pushed = expression(code, facades, value)?;
+        checkcast_parameter(code, value, &pushed, &symbol.ty)?;
+        facades.request_member_at(
+            &outer,
+            crate::access::Synthetic::CompanionFieldSet {
+                field: symbol.name.clone(),
+                descriptor: descriptor.clone(),
+            },
+            code.last_line().unwrap_or(u32::MAX),
+            code.static_initializer,
+        );
+        code.insn(Insn::Method(
+            op::INVOKESTATIC,
+            outer.clone(),
+            crate::access::companion_field_setter_accessor(&symbol.name),
+            format!("({descriptor})V"),
+            false,
+        ));
+        return Ok(());
+    }
     // The backing field of an object's property is static: code of the object (its methods and the
     // lambdas they hold) stores it with `putstatic`, after the receiver's discarded value. An inline
     // function keeps the setter.
@@ -11470,9 +11530,10 @@ fn set_source_property<'a>(
     // A companion's `var` is a static field of its outer class (row 15r44a5): the outer class's own code
     // stores it with `putstatic` (the companion is not loaded); a private one is stored by the outer class's
     // static setter `access$setX$cp` from the companion. Any other store calls the companion's setter.
+    // A custom setter is called from the outer class too (`Companion.setN(v)`, probe `compset15r44a5a`).
     if let Some((outer, _)) = facades.companion_of(&owner_name)
         && !facades.is_interface(&outer)
-        && (code.owner == outer
+        && (code.owner == outer && !has_custom_setter(symbol)
             || symbol.visibility == kt_front::symbols::Visibility::Private
             || is_jvm_field(symbol))
     {
@@ -12089,7 +12150,16 @@ fn increment_companion<'a>(
     if jvm_field && code.owner != outer && !in_companion && prefix {
         return Err(refused("15r44a5h"));
     }
-    let direct = code.owner == outer || jvm_field;
+    // The companion of an interface owns its field: its own code reads and writes it directly, on the companion
+    // (derived from kotlinc output, probe `e`-based fixture `compiface15r44a5e`: `n++` is `getstatic I$Companion.n`).
+    let interface_outer = facades.is_interface(outer);
+    let direct =
+        code.owner == outer && !interface_outer || jvm_field || interface_outer && in_companion;
+    let field_owner = if interface_outer {
+        companion.to_owned()
+    } else {
+        outer.to_owned()
+    };
     let through_accessors = !direct && private;
     let delta: i32 = if function == "inc" { 1 } else { -1 };
     let saved = code.save_slots();
@@ -12111,7 +12181,7 @@ fn increment_companion<'a>(
         if direct {
             code.insn(Insn::Field(
                 op::GETSTATIC,
-                outer.to_owned(),
+                field_owner.clone(),
                 name.clone(),
                 descriptor.clone(),
             ));
@@ -12143,15 +12213,19 @@ fn increment_companion<'a>(
         }
         Ok(())
     };
+    // A `private set` has no setter method: the companion stores through the outer class's `access$setX$cp`
+    // with no receiver (derived from kotlinc output, probe `a`: `p++` is `aload_0; getP; istore; iload; iconst_1;
+    // iadd; invokestatic access$setP$cp`), while it reads with `getP`.
+    let private_set = private_setter(symbol) && !has_custom_setter(symbol);
     let write = |code: &mut Code<'a>, facades: &Module<'a>| {
         if direct {
             code.insn(Insn::Field(
                 op::PUTSTATIC,
-                outer.to_owned(),
+                field_owner.clone(),
                 name.clone(),
                 descriptor.clone(),
             ));
-        } else if through_accessors {
+        } else if through_accessors || private_set {
             facades.request_member_at(
                 outer,
                 crate::access::Synthetic::CompanionFieldSet {
@@ -12191,7 +12265,9 @@ fn increment_companion<'a>(
     read(code, facades)?;
     let temporary = code.temporary(&descriptor);
     code.store(&descriptor, temporary);
-    load_receiver(code, facades)?;
+    if !private_set {
+        load_receiver(code, facades)?;
+    }
     code.load(&descriptor, temporary);
     add_increment(code, &descriptor, delta);
     write(code, facades);
@@ -13167,9 +13243,11 @@ fn get_property<'a>(
                 .map(|(outer, _)| outer)
         })
         .flatten();
+    // The outer class reads a companion property with a custom getter through the getter (`Companion.getBase()`,
+    // probe of fixture `compgetinit15r44a5c`); a plain one is read from its field.
     if let Some(outer) = companion_outer
         .as_ref()
-        .filter(|outer| code.owner == **outer)
+        .filter(|outer| code.owner == **outer && !has_custom_getter(symbol))
     {
         code.insn(Insn::Field(
             op::GETSTATIC,
@@ -13179,8 +13257,29 @@ fn get_property<'a>(
         ));
         return Ok(descriptor);
     }
-    let private_companion_outer =
-        companion_outer.filter(|_| symbol.visibility == kt_front::symbols::Visibility::Private);
+    // A private companion property with a custom getter is read through that getter (`invokespecial`), as kotlinc does
+    // (derived from kotlinc output, probe `compgetinit15r44a5c`: `show()` calls `getZ`).
+    // The companion of an interface owns its field, which its own code reads with `getstatic` (kotlinc,
+    // probe `e`: `fun f() = n` is `getstatic n`), as an object's own code does.
+    if has_field
+        && !has_custom_getter(symbol)
+        && !is_jvm_field(symbol)
+        && code.this_class.as_deref() == Some(owner.as_str())
+        && facades
+            .companion_of(&owner)
+            .is_some_and(|(outer, _)| facades.is_interface(&outer))
+    {
+        code.insn(Insn::Field(
+            op::GETSTATIC,
+            owner.clone(),
+            symbol.name.clone(),
+            descriptor.clone(),
+        ));
+        return Ok(descriptor);
+    }
+    let private_companion_outer = companion_outer.filter(|_| {
+        symbol.visibility == kt_front::symbols::Visibility::Private && !has_custom_getter(symbol)
+    });
     if let Some(outer) = private_companion_outer {
         facades.request_member_at(
             &outer,
@@ -13347,8 +13446,11 @@ fn get_property<'a>(
             (java_name, getter)
         };
         let interface = owner_is_interface(facades, &named);
-        // A private getter is called with `invokespecial`, as kotlinc calls private members.
-        let private = symbol.visibility == kt_front::symbols::Visibility::Private;
+        // A private getter is called with `invokespecial`, as kotlinc calls private members. So is the getter of
+        // `super.p` (`override val label get() = "B:" + super.label`): virtual dispatch would call the override
+        // again, a StackOverflowError (sweep `z20`; probe `s1`: kotlinc `invokespecial W.getLabel`).
+        let private = symbol.visibility == kt_front::symbols::Visibility::Private
+            || matches!(receiver, Expr::Super { .. });
         code.insn(Insn::Method(
             if private {
                 op::INVOKESPECIAL
@@ -16772,6 +16874,20 @@ fn call_value_member<'a>(
         ));
     };
     let class_name = class.internal_name();
+    // An unsigned member that is `inline` (`UInt.plus`, `ULong.times`) is `@InlineOnly`: kotlinc expands its body,
+    // and the static method is private in the class file, so a call to it is an IllegalAccessError here (sweep
+    // `z35`, probe `uns`: `u * 2u` with `u: UInt`). The expansion is not lowered yet (row 15u36c).
+    if function.flags.inline
+        && matches!(
+            class_name.as_str(),
+            "kotlin/UInt" | "kotlin/ULong" | "kotlin/UByte" | "kotlin/UShort"
+        )
+    {
+        return Err(format!(
+            "{}: an inline member of the unsigned class {class_name} is not expanded yet: its static method is private (row 15u36c)",
+            function.name
+        ));
+    }
     let underlying = value_class_underlying(class).ok_or_else(|| {
         format!(
             "{}: the underlying type of the value class is unknown",
@@ -22995,6 +23111,16 @@ fn statement_after<'a>(
 /// Reads a custom setter's backing field: `aload_0; getfield` for a member, `getstatic` for a top-level
 /// property (kotlinc: `getfield; istore_2` for a `field` read into a temporary).
 fn backing_field_load<'a>(code: &mut Code<'a>, field: &BackingField) -> Result<String, String> {
+    if let Some(outer) = &field.companion_outer {
+        code.insn(Insn::Method(
+            op::INVOKESTATIC,
+            outer.clone(),
+            crate::access::companion_field_accessor(&field.name),
+            format!("(){}", field.descriptor),
+            false,
+        ));
+        return Ok(field.descriptor.clone());
+    }
     if !field.is_static {
         code.insn(Insn::Var(op::ALOAD, 0));
     }
@@ -23019,6 +23145,25 @@ fn backing_field_store<'a>(
     field: &BackingField,
     value: &Expr<'a>,
 ) -> Result<(), String> {
+    if let Some(outer) = &field.companion_outer {
+        let pushed = expression(code, facades, value)?;
+        if pushed != field.descriptor
+            && !(pushed.starts_with('L') && field.descriptor.starts_with('L'))
+        {
+            return Err(format!(
+                "the value of the backing field {} does not have its type",
+                field.name
+            ));
+        }
+        code.insn(Insn::Method(
+            op::INVOKESTATIC,
+            outer.clone(),
+            crate::access::companion_field_setter_accessor(&field.name),
+            format!("({})V", field.descriptor),
+            false,
+        ));
+        return Ok(());
+    }
     if !field.is_static {
         code.insn(Insn::Var(op::ALOAD, 0));
     }

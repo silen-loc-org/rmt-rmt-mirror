@@ -358,6 +358,8 @@ pub struct Checker<'s, 'a> {
     pub flow: Vec<HashMap<FlowKey, Type>>,
     pub targets: Vec<ReturnTarget>,
     pub loops: Vec<(u32, Option<String>)>,
+    /// The loops being checked, innermost last (see `LoopFlow`).
+    pub loop_flows: std::cell::RefCell<Vec<LoopFlow>>,
     pub next_key: u32,
     pub errors: Vec<CheckError>,
     /// The keys of lambdas, whose bodies a plain `return` does not leave.
@@ -459,6 +461,9 @@ pub struct DelegateAccessors<'a> {
     pub value: Type,
     pub set: Option<Rc<FunctionSymbol<'a>>>,
     pub map: bool,
+    /// A `ReadWriteProperty` of `Delegates.observable` or `vetoable`: its `getValue` and `setValue`
+    /// are interface calls with the erased `Any?` value (row 15r44a1a2).
+    pub interface: bool,
 }
 
 /// A top-level property after checking: its symbol, its line and its initializer, which the file
@@ -616,6 +621,7 @@ impl<'s, 'a> Checker<'s, 'a> {
             flow: vec![HashMap::new()],
             targets: Vec::new(),
             loops: Vec::new(),
+            loop_flows: std::cell::RefCell::new(Vec::new()),
             next_key: 1,
             errors: Vec::new(),
             lambda_keys: Vec::new(),
@@ -654,6 +660,7 @@ impl<'s, 'a> Checker<'s, 'a> {
     /// A local that no scope names (a delegate's hidden `name$delegate`), with its id.
     pub fn push_local(&mut self, name: &str, ty: Type, kind: LocalKind, line: u32) -> LocalId {
         let id = LocalId::try_from(self.locals.len()).expect("too many locals");
+        self.note_store(id);
         self.locals.push(Local {
             name: name.to_owned(),
             ty,
@@ -2375,8 +2382,13 @@ impl<'s, 'a> Checker<'s, 'a> {
             let mut checked = self.expr(delegate, None)?;
             self.assign_property_numbers(symbol, &mut checked, true);
             let delegate_type = checked.ty();
-            let (value, accessors) =
-                self.member_delegate(&delegate_type, symbol.is_var, declaration.line)?;
+            let inline_delegate = is_delegates_inline(&checked);
+            let (value, accessors) = self.member_delegate(
+                &delegate_type,
+                symbol.is_var,
+                declaration.line,
+                inline_delegate,
+            )?;
             if !declared {
                 ty = value;
             }
@@ -2633,6 +2645,7 @@ impl<'s, 'a> Checker<'s, 'a> {
         delegate: &Type,
         is_var: bool,
         line: u32,
+        inline_delegate: bool,
     ) -> Result<(Type, Option<DelegateAccessors<'a>>), String> {
         if delegate
             .class_id()
@@ -2673,6 +2686,27 @@ impl<'s, 'a> Checker<'s, 'a> {
                     value,
                     set: None,
                     map: true,
+                    interface: false,
+                }),
+            ));
+        }
+        // `Delegates.observable` and `vetoable` (inline functions whose object is copied into the class,
+        // derived from kotlinc output, fixture `observable15r44a1a2`): a `var` whose value is the second
+        // type argument of the `ReadWriteProperty`.
+        if inline_delegate
+            && is_var
+            && id.package == "kotlin.properties"
+            && id.relative == "ReadWriteProperty"
+            && let Some(TypeArg::Type(_, value)) = delegate.args().get(1)
+        {
+            return Ok((
+                value.clone(),
+                Some(DelegateAccessors {
+                    get: None,
+                    value: value.clone(),
+                    set: None,
+                    map: false,
+                    interface: true,
                 }),
             ));
         }
@@ -2724,6 +2758,7 @@ impl<'s, 'a> Checker<'s, 'a> {
                         value,
                         set,
                         map: false,
+                        interface: false,
                     }),
                 ))
             }
@@ -2976,4 +3011,27 @@ fn binary_class_annotations(modifiers: &kt_parse::ast::Modifiers) -> Vec<String>
             _ => None,
         })
         .collect()
+}
+
+/// A loop being checked. `depth` is the number of flow levels below the loop: a flow in a lower level comes from before
+/// the loop. `stored` are the locals the loop stores (or declares), so far; `early` are the locals read with a flow from
+/// before the loop, before they were stored. A loop's back edge merges a local's value at its head, so a local that is
+/// in both is read with a value the loop changes, which kotlinc does not fold or smart cast (row 15u36b).
+#[derive(Debug, Default)]
+pub struct LoopFlow {
+    pub depth: usize,
+    pub stored: std::collections::HashSet<LocalId>,
+    pub early: Vec<LocalId>,
+}
+
+/// Whether a delegate expression is a call of `Delegates.observable` or `Delegates.vetoable`, the inline
+/// functions that kotlinc copies into the class (row 15r44a1a2).
+fn is_delegates_inline(delegate: &Expr<'_>) -> bool {
+    matches!(
+        delegate,
+        Expr::Call { function, .. }
+            if (function.name == "observable" || function.name == "vetoable")
+                && matches!(&function.owner, Owner::Class(owner)
+                    if owner.package == "kotlin.properties" && owner.relative == "Delegates")
+    )
 }

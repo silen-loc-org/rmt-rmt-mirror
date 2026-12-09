@@ -2872,13 +2872,16 @@ fn original_param_type(applicable: &Applicable<'_, '_>, index: usize) -> Type {
 }
 
 /// The preference between integer types for an integer literal: `Int` first, then `Long`, then
-/// `Short` and `Byte`. Overloads that differ only in these are ordered by it.
+/// `Short` and `Byte`. The unsigned literal (`2u`) is ordered the same way: `UInt` first (its default
+/// type, so `times(UInt)` wins over `times(UByte)` for `u * 2u`), then `ULong`, then `UShort` and `UByte`.
+/// Overloads that differ only in these are ordered by it.
+// Derived from kotlinc output, probe `uns` (`u * 2u` with `u: UInt` calls `UInt.times(UInt)`).
 fn integer_rank(ty: &Type) -> Option<u8> {
     match ty {
         Type::Class { id, .. } if id.package == "kotlin" => match id.relative.as_str() {
-            "Int" => Some(0),
-            "Long" => Some(1),
-            "Short" | "Byte" => Some(2),
+            "Int" | "UInt" => Some(0),
+            "Long" | "ULong" => Some(1),
+            "Short" | "Byte" | "UShort" | "UByte" => Some(2),
             _ => None,
         },
         _ => None,
