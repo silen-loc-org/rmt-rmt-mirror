@@ -1613,8 +1613,9 @@ fn secondary_constructor<'a>(
                 for statement in statements {
                     code::statement(&mut code, facades, statement)?;
                 }
-                // The return is on the closing brace's line, as a function's is.
-                code.line(*end_line);
+                // The return is on the closing brace's line, as a function's is; on the delegation's
+                // line too, where kotlinc writes it again (`Second(int)`, `line 21: 49`).
+                code.line_mark_again(*end_line);
             }
             _ => {
                 return Err(format!(
@@ -4578,7 +4579,10 @@ fn companion_statics<'a>(
             .initializer_copy
             .replace(("special".to_owned(), "<clinit>".to_owned()));
         let descriptor_before = std::mem::replace(&mut code.function_descriptor, "()V".to_owned());
+        code.stored_expansion =
+            matches!(initializer, Expr::Call { function, .. } if function.flags.inline);
         let pushed = code::expression(&mut code, facades, initializer);
+        code.stored_expansion = false;
         code.function_descriptor = descriptor_before;
         code.initializer_copy = copy;
         code.function_name = function;

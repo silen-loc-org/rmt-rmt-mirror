@@ -221,6 +221,20 @@ fn compile_pass<'a>(
             let mut class = lowered?;
             // The subclass of an enum entry with a body has the entry's constructor (`Op$PLUS(String, int)`).
             if let Some(enum_name) = class::enum_entry_super(checked, &shared) {
+                // The constructor above replaces the subclass's own `<init>`, which is where its property
+                // initializers and `init` blocks are written: such a body would read the defaults (`a0` for
+                // `private val z = 5`, kotlinc `a5`). Refused, not lowered (row 15u14b15c).
+                if !checked.init_blocks.is_empty()
+                    || checked
+                        .property_initializers
+                        .iter()
+                        .any(|p| p.initializer.is_some())
+                {
+                    return Err(format!(
+                        "{}: an enum entry body with a property initializer or an init block is not lowered yet (row 15u14b15c)",
+                        checked.symbol.id.internal_name()
+                    ));
+                }
                 class::enum_entry_constructor(&mut class, &enum_name, checked.line);
             }
             shared.add_enum_mappings(&class.name);

@@ -2495,7 +2495,10 @@ impl<'s, 'a> Checker<'s, 'a> {
         {
             return Ok(value.clone());
         }
-        self.error(line, "a property delegate other than `lazy`");
+        self.error(
+            line,
+            "a property delegate other than `lazy` is not lowered yet (row 15r44a1a)",
+        );
         Ok(Type::Error)
     }
 

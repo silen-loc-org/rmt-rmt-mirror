@@ -1046,7 +1046,12 @@ fn property_initializer<'a>(
         // Its classes are named after the property (`MainKt$x$1`) and enclosed by the facade alone.
         code.class_scope = Some(property.symbol.name.clone());
         code.scope_enclosing = Some(None);
+        // An inline call stored in a top-level property is marked with its line again after the
+        // expansion's return, as a field of a class is (`code.stored_expansion`).
+        code.stored_expansion =
+            matches!(initializer, Expr::Call { function, .. } if function.flags.inline);
         let pushed = code::expression(&mut code, facades, initializer);
+        code.stored_expansion = false;
         code.class_scope = None;
         code.scope_enclosing = None;
         code.initializer_copy = copy;

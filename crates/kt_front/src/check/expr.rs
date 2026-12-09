@@ -1568,7 +1568,8 @@ impl<'s, 'a> Checker<'s, 'a> {
             .collect();
         // The synthesized arguments live as long as the session's arena of checked bodies.
         let arguments: &'a [ast::Argument] = Box::leak(arguments.into_boxed_slice());
-        self.resolve_call(
+        let nullable_receiver = receiver.ty().is_marked_nullable();
+        let call = self.resolve_call(
             name,
             Explicit::Value {
                 value: receiver,
@@ -1579,7 +1580,22 @@ impl<'s, 'a> Checker<'s, 'a> {
             &[],
             expected,
             line,
-        )
+        )?;
+        // kotlinc refuses a member operator on a nullable receiver (`g * 2.0` with `g: Double?`, `operator
+        // call is prohibited on a nullable receiver`). `kotlin.String.plus` is the exception: its member is
+        // not applicable to a nullable receiver, and kotlinc calls the stdlib's `String?.plus`. Refused, not
+        // compiled (row 15u12d2).
+        if let Expr::Call { function, .. } = &call
+            && nullable_receiver
+            && function.receiver.is_none()
+            && !(name == "plus"
+                && matches!(&function.owner, Owner::Class(id) if id.internal_name() == "kotlin/String"))
+        {
+            return Err(format!(
+                "operator call `{name}` on a nullable receiver is prohibited (row 15u12d2)"
+            ));
+        }
+        Ok(call)
     }
 
     fn prefix(
@@ -1628,7 +1644,7 @@ impl<'s, 'a> Checker<'s, 'a> {
         };
         if !reassignable || target.ty().is_marked_nullable() {
             return Err(format!(
-                "line {line}: increment of a val, a parameter or a nullable value (kotlinc refuses it too)"
+                "line {line}: increment of a val, a parameter or a nullable value (kotlinc refuses a val, a parameter or a nullable var; a safe call `c?.n++` is kotlinc-valid, not lowered yet, row 15r44a2a)"
             ));
         }
         let name = if operator == "++" { "inc" } else { "dec" };

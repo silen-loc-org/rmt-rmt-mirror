@@ -669,7 +669,7 @@ pub fn inlined_class<'a>(
                             param_sources: Vec::new(),
                             expected: None,
                             alias: None,
-                            box_in_scope: true,
+                            box_in_scope: false,
                             erased_return: false,
                             accumulator: false,
                             call_line: None,
@@ -8088,7 +8088,9 @@ fn inline_lambda_body<'a>(
         .map(code::descriptor)
         .collect::<Result<Vec<_>, _>>()?;
     if descriptors.iter().any(|d| !d.starts_with('L')) && lambda.receiver.is_some() {
-        return Err("a primitive receiver of an inlined lambda is not lowered yet".to_owned());
+        return Err(
+            "a primitive receiver of an inlined lambda is not lowered yet (row 15u22c5)".to_owned(),
+        );
     }
     // A lambda that throws has no value: its result is the call's type when its own type is `Nothing`.
     let diverges = lambda_diverges(lambda);
@@ -8812,7 +8814,13 @@ fn inline_lambda_body<'a>(
                     || code.last_line() != Some(end_line)
                     || code.line_is_at_end())
             {
-                raw_line(code, end_line);
+                // In a copy of a library's method the value's line is the copy's mapped line (`4132`).
+                let mapped = if code.line_map.is_some() {
+                    code.map_line(end_line)
+                } else {
+                    end_line
+                };
+                raw_line(code, mapped);
                 code.optional_nop();
             }
         }

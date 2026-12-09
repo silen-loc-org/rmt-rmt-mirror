@@ -2388,7 +2388,15 @@ impl<'a> Code<'a> {
                 let name = name
                     .strip_prefix("_init_")
                     .map_or(name.as_str(), |rest| rest.trim_start_matches('$'));
-                let owner = self.owner.rsplit('/').next().unwrap_or_default();
+                // A companion's initializers name their markers after the companion
+                // (`WithCompanion$Companion$c1$1`), see `naming_owner`.
+                let owner = self
+                    .naming_owner
+                    .as_ref()
+                    .unwrap_or(&self.owner)
+                    .rsplit('/')
+                    .next()
+                    .unwrap_or_default();
                 if name.is_empty() {
                     owner.to_owned()
                 } else {
@@ -4968,7 +4976,10 @@ fn expression_inner<'a>(
         }
         .to_owned());
     }
-    if let Expr::Call { .. } = expr
+    if let Expr::Call { .. }
+    | Expr::GetProperty {
+        extension: Some(_), ..
+    } = expr
         && let Some(value) = folded_call(expr, facades)
     {
         return Ok(match &value {
@@ -4977,6 +4988,8 @@ fn expression_inner<'a>(
                 match descriptor(&expr.ty())?.as_str() {
                     "B" => "B",
                     "S" => "S",
+                    // A folded `Char` operator (`'a' + 1`) is its code, typed as `Char` for `println(C)`.
+                    "C" => "C",
                     _ => "I",
                 }
             }
@@ -5083,6 +5096,24 @@ fn expression_inner<'a>(
             {
                 code.line(*line);
                 return array_of_nulls(code, facades, size, &expr.ty());
+            }
+            // `emptyArray<T>()` is an array of size 0 of the reified element type (`iconst_0; anewarray`,
+            // derived from kotlinc output: `anewarray String` for `emptyArray<String>()`).
+            if dispatch.is_none()
+                && function.name == "emptyArray"
+                && matches!(function.origin, Origin::Builtin)
+                && args.is_empty()
+                && !has_type_parameter(&expr.ty())
+            {
+                code.line(*line);
+                let array = descriptor(&expr.ty())?;
+                let element = array
+                    .strip_prefix('[')
+                    .ok_or_else(|| format!("emptyArray of {array} is not lowered yet (row 15u24d)"))?
+                    .to_owned();
+                code.push_int(0);
+                new_array(code, &element);
+                return Ok(array);
             }
             // `print` of a kotlin.io overload is `System.out.print(message)`, the same inline shape as `println`
             // (`libraries/stdlib/jvm/src/kotlin/io/Console.kt:print`, every overload `@InlineOnly`, 9180ce6a), so it is
@@ -6887,6 +6918,14 @@ fn expression_inner<'a>(
             // `value!!`: the value is checked with `Intrinsics.checkNotNull`, which keeps it on the
             // stack.
             let pushed = expression(code, facades, operand)?;
+            // A platform `Int!` value is read as its primitive with the call's own `checkNotNullExpressionValue`
+            // (its message is the call's text), so the `!!` has no check of its own here. kotlinc checks the
+            // `Integer` with `checkNotNull(Object)` and no message (probe `b1`, found by row 15r35aq17a): refused.
+            if matches!(operand.ty(), Type::Flexible(..)) && !pushed.starts_with('L') {
+                return Err(
+                    "`!!` of a platform value read as a primitive is not lowered yet (row 15r35aq17a)".to_owned(),
+                );
+            }
             // An operand already read as a primitive (an `Int?` local smart cast to `Int` after
             // `y = 4`) is not null: kotlinc writes no check there (derived from kotlinc output of
             // `var y: Int? = null; y = 4; run { println(y!! + 1) }`, sweep `s15u12c`; kotlinc reads it
@@ -8694,6 +8733,9 @@ fn folded_unary(name: &str, ty: &str, operand: (&str, &Constant)) -> Option<Cons
 /// operands (`2.5 + 2`, `-(2.5 + 1)`, `2.5.toInt()`, `1L shl 3`). `None` otherwise, and for an `Int` or `Long`
 /// division by zero.
 fn folded_number(expr: &Expr<'_>, lookup: ConstLookup<'_>) -> Option<Constant> {
+    if let Some(value) = folded_char_operator(expr, lookup) {
+        return Some(Constant::Int(value));
+    }
     let ty = descriptor(&expr.ty()).ok()?;
     let result = number_kind(&ty)?;
     if let Some(sign) = folded_compare(expr, lookup) {
@@ -8787,6 +8829,54 @@ fn folded_number(expr: &Expr<'_>, lookup: ConstLookup<'_>) -> Option<Constant> {
     cast_number(&value, result)
 }
 
+/// The value of a `Char` operator on constants: `'a' + 1` is `'b'` (`Char.plus(Int)`, narrowed with `i2c`),
+/// `'z' - 'a'` is `25` (`Char.minus(Char)`, an `Int`), `'z' - 1` is `'y'` (`Char.minus(Int)`). The `Char` result
+/// is kept as its code, which is pushed like an `Int` constant (`bipush 98`). Derived from kotlinc output (probe
+/// `p9`, row 15r44a1e); not more shapes are folded.
+fn folded_char_operator(expr: &Expr<'_>, lookup: ConstLookup<'_>) -> Option<i32> {
+    let Expr::Call {
+        function,
+        dispatch: Some(receiver),
+        extension: None,
+        args,
+        safe: false,
+        ..
+    } = expr
+    else {
+        return None;
+    };
+    let Owner::Class(class) = &function.owner else {
+        return None;
+    };
+    if class.internal_name() != "kotlin/Char" {
+        return None;
+    }
+    let [Argument::Value(argument)] = args.as_slice() else {
+        return None;
+    };
+    let left = i32::from(constant_char(receiver, lookup)?);
+    match (
+        function.name.as_str(),
+        descriptor(&argument.ty()).ok()?.as_str(),
+    ) {
+        ("plus", "I" | "S" | "B") => {
+            let right = folded_number(argument, lookup)?;
+            let Constant::Int(right) = right else {
+                return None;
+            };
+            Some(i32::from((left.wrapping_add(right)) as u16))
+        }
+        ("minus", "C") => Some(left - i32::from(constant_char(argument, lookup)?)),
+        ("minus", "I" | "S" | "B") => {
+            let Constant::Int(right) = folded_number(argument, lookup)? else {
+                return None;
+            };
+            Some(i32::from((left.wrapping_sub(right)) as u16))
+        }
+        _ => None,
+    }
+}
+
 /// The `Int` value of `compareTo` on two constant `String`s or two constant `Char`s: `"b".compareTo("a")` is `1`,
 /// `"a".compareTo("z")` is `-25`, `'a'.compareTo('z')` is `-1`. A `String` result is Java's `String.compareTo` (the
 /// difference of the first two different UTF-16 units, else of the lengths); a `Char` result is the sign. The
@@ -8852,6 +8942,10 @@ fn is_constant_char_expr(expr: &Expr<'_>) -> bool {
 fn constant_char(expr: &Expr<'_>, lookup: ConstLookup<'_>) -> Option<u16> {
     if descriptor(&expr.ty()).ok()?.as_str() != "C" {
         return None;
+    }
+    // A folded `Char` operator (`'a' + 1`) is a constant `Char` too (`('a' + 1).code`).
+    if let Expr::Call { .. } = expr {
+        return u16::try_from(folded_char_operator(expr, lookup)?).ok();
     }
     match const_property_value_in(expr, lookup)? {
         Constant::Int(n) => u16::try_from(n).ok(),
@@ -9199,6 +9293,14 @@ fn mixed_arithmetic<'a>(
     );
     if same_kind || int_argument {
         return Ok(None);
+    }
+    // A platform `Int!` wrapper mixed with another kind (`Integer.getInteger(p) + 1L`): kotlinc unboxes it with
+    // `intValue` on the `Integer` and no null check, so its null message differs from the checked unboxing rmt
+    // writes (probe `r44f2`, found by row 15r44f2). Refused until that unboxing is measured.
+    if matches!(receiver.ty(), Type::Flexible(..)) || matches!(argument.ty(), Type::Flexible(..)) {
+        return Err(format!(
+            "`{name}` of a platform boxed operand mixed with another kind is not lowered yet (row 15r44f2)"
+        ));
     }
     let opcode = match kind {
         "I" => int_operator(name),
@@ -12313,10 +12415,10 @@ pub fn push_argument<'a>(
             // A value class is boxed by its own `box-impl`, as its type is the argument's.
             // The boxed value is cast to the erasure of a type parameter with a bound (`Comparable`), as
             // kotlinc does (derived from kotlinc output, `pick(1, 2)` of `T : Comparable<T>`).
+            // A boxed value of a superclass parameter (`narrow(3)` for `Number`) is cast to it too, as a
+            // subclass value is (derived from kotlinc output: `iconst_3; valueOf; checkcast Number`, probe `3b`).
             let boxed = box_for(code, &pushed, &value.ty());
-            if matches!(parameter.ty, Type::Param { .. }) {
-                checkcast_parameter(code, value, &boxed, &parameter.ty)?;
-            }
+            checkcast_parameter(code, value, &boxed, &parameter.ty)?;
             return Ok(false);
         }
         checkcast_parameter(code, value, &pushed, &parameter.ty)?;
@@ -15723,8 +15825,22 @@ fn call_source_function<'a>(
     let facade = facades
         .get(file)
         .ok_or_else(|| format!("{}: the file of the function is unknown", function.name))?;
+    // The line that the call's statement wrote where its first argument, an empty `vararg` array, starts is
+    // left out: kotlinc's line of the statement starts at the call (`println(sumVararg())`, probe `forvararg15u7a`).
+    let empty_first = starts_with_empty_vararg(args);
+    let array_start = code.insns.len();
     let mask = arguments_with_lines(code, facades, function, args, line, true, true)?;
-    if starts_with_empty_vararg(args) {
+    if empty_first {
+        // The statement's entry is at the array's start when only labels lie between it and the array.
+        if let Some(&(label, _)) = code.lines.last()
+            && code.insns[..array_start]
+                .iter()
+                .rev()
+                .take_while(|insn| matches!(insn, Insn::Label(_)))
+                .any(|insn| matches!(insn, Insn::Label(found) if *found == label))
+        {
+            code.lines.pop();
+        }
         // An empty `vararg` array emits no line of its own, so the call's line is set at the call.
         code.line(line);
     }
@@ -17004,7 +17120,21 @@ fn when_expression<'a>(
         matches!(condition, Expr::Call { function, dispatch: Some(range), args, .. }
             if int_range_contains(function.name.as_ref(), range, args).is_some())
     });
-    if (descriptor == "I" || descriptor == "C" || (descriptor == "J" && long_ranges_only))
+    // A `Long` subject with constant conditions (`1L, 2L -> ..`) is tested the same way: `lload_0; lstore_2`, then
+    // `lload_2; lconst_1; lcmp; ifeq` per constant, the last of a branch `ifne` to the next check. Derived from
+    // kotlinc output (probe `34f`: `when (x) { 1L, 2L -> .. 3L -> .. else -> .. }`).
+    let long_equalities_only = conditions().all(|condition| {
+        or_leaves(condition).iter().all(|leaf| {
+            matches!(leaf, Expr::Equality {
+                operator: kt_front::fir::EqualityOperator::Equals,
+                right,
+                ..
+            } if matches!(&**right, Expr::Const { value: kt_front::fir::Constant::Long(_), .. }))
+        })
+    });
+    if (descriptor == "I"
+        || descriptor == "C"
+        || (descriptor == "J" && (long_ranges_only || long_equalities_only)))
         && local
         && named_subject.is_none()
         && slot != u16::MAX
@@ -18585,15 +18715,16 @@ fn int_range_value<'a>(
                 value: kt_front::fir::Constant::Long(bound),
                 ..
             } => {
-                // `bound + 1` is kotlinc's constant; `-1` (a test of `>= 0`) and `Long.MAX_VALUE` are not measured.
-                if *bound == i64::MAX || *bound == -1 {
-                    return Err(
-                        "a `when` range check of a Long with this bound is not lowered yet (row 15u34b)"
-                            .to_owned(),
-                    );
+                // `bound + 1` is kotlinc's constant (`-1` gives `lconst_0; lcmp; ifge`); a `Long.MAX_VALUE` bound
+                // cannot take one more, so it is compared as it is (`lload; ldc2_w 9223372036854775807; lcmp; ifgt`).
+                // Derived from kotlinc output: probes `34b1` (`in 1L..-1L`) and `34b2` (`in 0L..Long.MAX_VALUE`).
+                if *bound == i64::MAX {
+                    push_constant(code, &Constant::Long(*bound), "J");
+                    compare_and_jump(code, elem, op::IF_ICMPGT, above);
+                } else {
+                    push_constant(code, &Constant::Long(bound + 1), "J");
+                    compare_and_jump(code, elem, op::IF_ICMPGE, above);
                 }
-                push_constant(code, &Constant::Long(bound + 1), "J");
-                compare_and_jump(code, elem, op::IF_ICMPGE, above);
             }
             _ => {
                 expression(code, facades, high)?;
@@ -19068,7 +19199,10 @@ fn instance_test<'a>(
 ) -> Result<(), String> {
     let pushed = expression(code, facades, operand)?;
     if !pushed.starts_with('L') {
-        return Err("a type check of a primitive value is not lowered yet".to_owned());
+        // kotlinc folds a constant's type check (`1 is Number`), which is not lowered (row 15u14a7d1).
+        return Err(
+            "a type check of a primitive value is not lowered yet (row 15u14a7d1)".to_owned(),
+        );
     }
     // A call's erased result is tested as it is: kotlinc does not cast it to the call's type first
     // (`f(it) is Matched` on a `Function1.invoke` result).
@@ -23115,6 +23249,17 @@ fn element_loop<'a>(
     if let Some(receiver) = with_index_receiver(iterable, destructured) {
         return with_index_loop(code, facades, loop_key, receiver, destructured, body, line);
     }
+    // A destructured `withIndex()` over anything but a `List` (an array, a `CharSequence`, a `Sequence`)
+    // has another loop shape in kotlinc, not checked (row 15u11a).
+    if !destructured.is_empty()
+        && matches!(iterable, Expr::Call { function, .. } if function.name == "withIndex"
+            && matches!(&function.owner, Owner::Package { package, .. } if package == "kotlin.collections"))
+    {
+        return Err(
+            "a destructured withIndex loop over a receiver that is not a List is not lowered yet (row 15u11a)"
+                .to_owned(),
+        );
+    }
     if !destructured.is_empty() {
         let array = descriptor(&iterable.ty()).is_ok_and(|d| {
             primitive_array_element(&d).is_some() || d.starts_with("[L") || d.starts_with("[[")
@@ -26232,15 +26377,25 @@ fn is_array_constructor(constructor: &FunctionSymbol<'_>) -> bool {
 }
 
 /// The `init` argument of an array constructor: a lambda literal (its body is inlined), a reference to a top-level
-/// function of one `Int` (called directly), or a local function value of `Function1` (`invoke`).
+/// function of one `Int` or an `Int` extension (called directly), a bound reference to a member (its receiver read in
+/// place), or a function value of `Function1` (`invoke`): a local read in place, or a call result computed once.
 enum ArrayInit<'a, 'b> {
     Lambda(&'b Lambda<'a>),
-    Function(&'b FunctionSymbol<'a>, usize),
+    /// A top-level function of one `Int` (`::f`) or an extension of `Int` without parameters (`Int::f`); the flag is
+    /// whether it is the extension.
+    Function(Rc<FunctionSymbol<'a>>, bool),
+    /// A bound reference `bx::f` to a member of a `val` local with a non-null type: the receiver is read in place on
+    /// each index (derived from kotlinc output, `aload_0; iload; invokevirtual Box.f`).
+    Bound(Rc<FunctionSymbol<'a>>, Box<Expr<'a>>),
     Value(&'b Expr<'a>),
 }
 
-/// Reads the `init` of an array constructor. A reference to a library, private, inline or extension function,
-/// a function value that is not a stable local, and a `Function1` that is nullable are refused.
+/// The local that the argument of a bound reference reads: an alias of the index of the array constructor's loop.
+const ARRAY_INIT_ARGUMENT: LocalId = LocalId::MAX - 1;
+
+/// Reads the `init` of an array constructor. A reference to a library or `inline` function, a bound reference whose
+/// receiver is not a stable non-null local, a `var` function value, a nullable or captured `Function1` are refused,
+/// with the row each belongs to.
 fn array_init<'a, 'b>(
     argument: &'b Argument<'a>,
     code: &Code<'a>,
@@ -26253,22 +26408,34 @@ fn array_init<'a, 'b>(
             sam: None,
             ..
         }) => {
-            let function: &FunctionSymbol<'a> = function;
-            let Origin::Source { file } = function.origin else {
-                return Err(format!(
-                    "an array constructor with a reference to {} is not lowered yet (row 15u1a1)",
-                    function.name
-                ));
+            let function: &Rc<FunctionSymbol<'a>> = function;
+            let is_int = |ty: &Type| -> Result<bool, String> { Ok(descriptor(ty)? == "I") };
+            let extension = match &function.receiver {
+                Some(receiver) => is_int(receiver)? && function.params.is_empty(),
+                None => false,
             };
+            // A library function and an `inline` one are inlined by kotlinc with their own line numbers and SMAP, not
+            // lowered yet (row 15u1a1, probes `a1a` `abs` and `a1c` `inline fun`).
             let direct = matches!(function.owner, Owner::Package { .. })
-                && function.receiver.is_none()
+                && matches!(function.origin, Origin::Source { .. })
                 && !function.flags.inline
-                && function.visibility != kt_front::symbols::Visibility::Private
-                && function.params.len() == 1
-                && descriptor(&function.params[0].ty)? == "I";
+                && function.type_params.is_empty()
+                && (extension
+                    || (function.receiver.is_none()
+                        && function.params.len() == 1
+                        && is_int(&function.params[0].ty)?));
             if !direct {
+                // A library function is inlined by kotlinc with its own increment line (row 15u1a1a); an `inline`
+                // function with its SMAP and body line (row 15u1a1b).
+                let row = if !matches!(function.origin, Origin::Source { .. }) {
+                    "15u1a1a"
+                } else if function.flags.inline {
+                    "15u1a1b"
+                } else {
+                    "15u1a1"
+                };
                 return Err(format!(
-                    "an array constructor with a reference to {} is not lowered yet (row 15u1a1)",
+                    "an array constructor with a reference to {} is not lowered yet (row {row})",
                     function.name
                 ));
             }
@@ -26279,7 +26446,7 @@ fn array_init<'a, 'b>(
                     function.name
                 ));
             }
-            Ok(ArrayInit::Function(function, file))
+            Ok(ArrayInit::Function(Rc::clone(function), extension))
         }
         Argument::Value(
             value @ Expr::GetLocal {
@@ -26300,10 +26467,48 @@ fn array_init<'a, 'b>(
             Ok(ArrayInit::Value(value))
         }
         // A bound reference (`bx::f`) is a member call on its receiver, read in place (derived from kotlinc output,
-        // `aload_0; iload; invokevirtual Box.f`); not lowered yet.
+        // `aload_0; iload; invokevirtual Box.f`). A receiver that is not a stable non-null local is not lowered yet.
+        Argument::Value(Expr::CallableReference {
+            target: kt_front::fir::CallableTarget::Function(function),
+            bound: Some(receiver),
+            sam: None,
+            ..
+        }) if matches!(
+            &**receiver,
+            Expr::GetLocal { id, ty: Type::Class { nullable: false, .. }, .. }
+                if *id != STACKED
+                    && code.slots.contains_key(id)
+                    && !code.shared_locals.contains(id)
+                    && !code.var_locals.contains(id)
+        ) && matches!(function.owner, Owner::Class(_))
+            && matches!(function.origin, Origin::Source { .. })
+            && !function.flags.inline
+            && function.type_params.is_empty()
+            && function.receiver.is_none()
+            && function.params.len() == 1
+            && descriptor(&function.params[0].ty)? == "I" =>
+        {
+            Ok(ArrayInit::Bound(Rc::clone(function), receiver.clone()))
+        }
+        // A bound reference whose receiver is computed, a `var` or nullable, or whose member is not a plain one.
         Argument::Value(Expr::CallableReference { bound: Some(_), .. }) => Err(
-            "an array constructor with a bound reference is not lowered yet (row 15u1a3)".to_owned(),
+            "an array constructor with a bound reference is not lowered yet (row 15u1a3a)".to_owned(),
         ),
+        // A `var` function value: kotlinc copies it to a temporary, and a function reference stored in a `var` is a
+        // generated class (`A2bKt$main$f$1`), not made here (row 15u1a2a).
+        Argument::Value(Expr::GetLocal { id, .. }) if code.var_locals.contains(id) => Err(
+            "an array constructor with a `var` function value is not lowered yet (row 15u1a2a)".to_owned(),
+        ),
+        // A function value that is not a local is computed once, before the loop (derived from kotlinc output,
+        // `Array(3, makeF())` is `invokestatic makeF; astore` after the array is created).
+        Argument::Value(value)
+            if !matches!(
+                value,
+                Expr::GetLocal { .. } | Expr::Lambda(_) | Expr::CallableReference { .. }
+            ) && matches!(value.ty(), Type::Class { id, nullable: false, .. } if id.internal_name() == "kotlin/Function1") =>
+        {
+            Ok(ArrayInit::Value(value))
+        }
         _ => Err(
             "an array constructor with a function value that is not a local is not lowered yet (row 15u1a2)"
                 .to_owned(),
@@ -26391,6 +26596,16 @@ fn array_constructor<'a>(
     new_array(code, &element);
     let result = code.temporary(&array);
     code.store(&array, result);
+    // A function value that is not a local is computed once, into a temporary, before the loop.
+    let function_slot = match &init {
+        ArrayInit::Value(value) if !matches!(value, Expr::GetLocal { .. }) => {
+            let descriptor = expression(code, facades, value)?;
+            let slot = code.temporary(&descriptor);
+            code.store(&descriptor, slot);
+            Some((slot, descriptor))
+        }
+        _ => None,
+    };
     // `while (index < size) { val i = index; array[i] = init(i); index++ }`
     let head = code.here();
     let finish = code.new_label();
@@ -26414,38 +26629,68 @@ fn array_constructor<'a>(
     // `println` forgets its line (derived from kotlinc output: `Array(3) { println(it) }` has `line 5: 0` and
     // `line 5: 27` at the `iinc`; a call that is not `println`, `foo(it)`, and a `Unit` literal are not marked).
     let mut mark_increment = false;
+    let print = |function: &FunctionSymbol<'a>| {
+        is_println(function)
+            || (function.name == "print"
+                && matches!(&function.owner, Owner::Package { package, .. } if package == "kotlin.io"))
+    };
     let pushed = match &init {
         ArrayInit::Lambda(lambda) => {
-            let pushed = expression(code, facades, &lambda.body)?;
+            // A `Unit` body of statements that are all `println` or `print` calls: kotlinc marks the line again before
+            // a statement that follows a `println`, as `println` forgets its line (derived from kotlinc output,
+            // `println(it); println(it)` has `line 2: 23` before the second call and `line 2: 34` at the increment).
+            // Any other block of several statements (a local declared in it) is not lowered yet (row 15u1b2).
+            let pushed = match &*lambda.body {
+                Expr::Block { statements, .. }
+                    if element == "Lkotlin/Unit;" && statements.len() > 1 =>
+                {
+                    let mut calls = Vec::new();
+                    for statement in statements {
+                        match statement {
+                            Statement::Expr(
+                                call @ Expr::Call {
+                                    function,
+                                    dispatch: None,
+                                    ..
+                                },
+                            ) if print(function) => calls.push(call),
+                            _ => {
+                                return Err(format!(
+                                    "an array constructor of {array} whose init is a block of several statements that are not all `println` or `print` is not lowered yet (row 15u1b2a)"
+                                ));
+                            }
+                        }
+                    }
+                    for (at, call) in calls.iter().enumerate() {
+                        if at > 0 {
+                            let mapped = code.map_line(line);
+                            code.line_forced(mapped);
+                        }
+                        if expression(code, facades, call)? != "V" {
+                            return Err(format!(
+                                "an array constructor of {array} whose init returns Unit is not lowered yet (row 15u1b)"
+                            ));
+                        }
+                    }
+                    "V".to_owned()
+                }
+                _ => expression(code, facades, &lambda.body)?,
+            };
             if pushed != "V" {
                 pushed
             } else if element == "Lkotlin/Unit;" {
-                let print = |function: &FunctionSymbol<'a>| {
-                    is_println(function)
-                        || (function.name == "print"
-                            && matches!(&function.owner, Owner::Package { package, .. } if package == "kotlin.io"))
-                };
                 mark_increment = match &*lambda.body {
                     Expr::Call {
                         function,
                         dispatch: None,
                         ..
                     } => print(function),
-                    Expr::Block { statements, .. } => match statements.as_slice() {
-                        [
-                            Statement::Expr(Expr::Call {
-                                function,
-                                dispatch: None,
-                                ..
-                            }),
-                        ] => print(function),
-                        // Several statements of a `Unit` body mark more lines (derived from kotlinc output, `val y = it;
-                        // println(y)` and `println(it); println(it)`); not lowered yet.
-                        _ if statements.len() > 1 => {
-                            return Err(format!(
-                                "an array constructor of {array} whose init is a block of several statements is not lowered yet (row 15u1b2)"
-                            ));
-                        }
+                    Expr::Block { statements, .. } => match statements.last() {
+                        Some(Statement::Expr(Expr::Call {
+                            function,
+                            dispatch: None,
+                            ..
+                        })) => print(function),
                         _ => false,
                     },
                     _ => false,
@@ -26468,32 +26713,71 @@ fn array_constructor<'a>(
         // `init` is `::f` of a top-level `f(Int)`: `f(i)` is called on the index, as kotlinc inlines the reference
         // (derived from kotlinc output, `Array(3, ::sq)` is `aload; iload; iload; invokestatic sq; Integer.valueOf;
         // aastore`, with no line of its own).
-        ArrayInit::Function(function, file) => {
+        ArrayInit::Function(function, extension) => {
+            // The index is pushed, then the call reads it as its only argument, or as its receiver for an extension,
+            // so `f(i)` / `i.f()` is lowered as a call is (derived from kotlinc output, `Array(3, ::sq)` is
+            // `aload; iload; iload; invokestatic sq; Integer.valueOf; aastore`, with no line of its own).
             code.load("I", parameter);
-            let facade = facades
-                .get(*file)
-                .ok_or_else(|| format!("{}: the file of the function is unknown", function.name))?
-                .clone();
-            let descriptor = function_descriptor(function)?;
-            code.insn(Insn::Method(
-                op::INVOKESTATIC,
-                facade,
-                method_name(function),
-                descriptor.clone(),
-                false,
-            ));
-            descriptor[descriptor
-                .rfind(')')
-                .expect("a descriptor has a closing parenthesis")
-                + 1..]
-                .to_owned()
+            code.stacked = Some("I".to_owned());
+            let stacked = |ty: Type| Expr::GetLocal {
+                id: STACKED,
+                ty,
+                line,
+            };
+            let (args, extension_arg) = if *extension {
+                let receiver = function.receiver.clone().ok_or_else(|| {
+                    format!("{}: an extension has a receiver type", function.name)
+                })?;
+                (Vec::new(), Some(Box::new(stacked(receiver))))
+            } else {
+                (
+                    vec![Argument::Value(stacked(function.params[0].ty.clone()))],
+                    None,
+                )
+            };
+            let call = Expr::Call {
+                function: Rc::clone(function),
+                dispatch: None,
+                extension: extension_arg,
+                type_args: Vec::new(),
+                args,
+                safe: false,
+                ty: function.return_type.clone(),
+                line,
+                end_line: line,
+            };
+            expression(code, facades, &call)?
         }
         // `init` is a function value `f` (`Function1`): `f.invoke(i)` with the boxed index, and a primitive
         // element is read from the `Number` it returns (derived from kotlinc output, `IntArray(3, f)`:
         // `aload; iload; aload_0; iload; Integer.valueOf; invokeinterface Function1.invoke; checkcast Number;
         // intValue; iastore`; a reference element stores the `Object` as it is, with no checkcast).
+        ArrayInit::Bound(function, receiver) => {
+            code.alias(ARRAY_INIT_ARGUMENT, parameter, "I");
+            let call = Expr::Call {
+                function: Rc::clone(function),
+                dispatch: Some(receiver.clone()),
+                extension: None,
+                type_args: Vec::new(),
+                args: vec![Argument::Value(Expr::GetLocal {
+                    id: ARRAY_INIT_ARGUMENT,
+                    ty: function.params[0].ty.clone(),
+                    line,
+                })],
+                safe: false,
+                ty: function.return_type.clone(),
+                line,
+                end_line: line,
+            };
+            expression(code, facades, &call)?
+        }
         ArrayInit::Value(value) => {
-            expression(code, facades, value)?;
+            match &function_slot {
+                Some((slot, descriptor)) => code.load(descriptor, *slot),
+                None => {
+                    expression(code, facades, value)?;
+                }
+            }
             code.load("I", parameter);
             crate::lambda::box_value(code, "I");
             code.insn(Insn::Method(
