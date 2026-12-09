@@ -4183,7 +4183,20 @@ fn expand_call<'a>(
         let pushed = expression(code, facades, value);
         code.no_return_line = false;
         code.defer_call_line = false;
-        let pushed = pushed?;
+        let mut pushed = pushed?;
+        // An `Array<IntArray>` receiver of an `Array<out T>` extension is cast to its erasure, `Object[]`, first
+        // (derived from kotlinc output, `sweep y08`: `cells.any { row -> v in row }` reads `checkcast [Object;`, while
+        // `Array<String>.any` reads the field with no cast).
+        if receiver.is_some()
+            && pushed.starts_with("[[")
+            && function
+                .receiver
+                .as_ref()
+                .is_some_and(|ty| code::descriptor(ty).is_ok_and(|d| d == "[Ljava/lang/Object;"))
+        {
+            code.insn(Insn::Type(op::CHECKCAST, "[Ljava/lang/Object;".to_owned()));
+            pushed = "[Ljava/lang/Object;".to_owned();
+        }
         // A platform-typed local given for a non-null receiver that is stored is checked with
         // `checkNotNull` (`(k, v) -> v.map { }` with `v: (Mutable)List<String!>!`, derived from
         // kotlinc output, `HttpExchangeHandler.toRequest`).
@@ -8716,6 +8729,20 @@ fn inline_lambda_body<'a>(
         let boxes = consumed == 0
             && !result.starts_with('L')
             && (expected != Some(result.as_str()) || read_erased);
+        // A `kotlin.Result` value passed to the generic `T` of `Result.constructor-impl` is boxed by its
+        // `box-impl` first (`runCatching { h() }` is a `Result<Result<Int>>`: kotlinc writes `invokestatic
+        // Result.box-impl` before the outer `constructor-impl`). The same lambda's value returned as `R`
+        // (`run { h() }`) is not boxed. Derived from kotlinc output (probes `target/s22/m3.kt`, `m7.kt`).
+        let into_generic = matches!(
+            following.first(),
+            Some(Insn::Method(op::INVOKESTATIC, owner, name, _, _))
+                if owner == "kotlin/Result" && name == "constructor-impl"
+        );
+        let boxes = boxes
+            || consumed == 0
+                && into_generic
+                && result == "Ljava/lang/Object;"
+                && matches!(&return_type, Type::Class { id, nullable: false, .. } if id.internal_name() == "kotlin/Result");
         // A value class result is boxed by its `box-impl`, as kotlinc boxes it (`map { it.toUInt() }`).
         if boxes && box_in_scope {
             code::box_for(code, &result, &return_type);

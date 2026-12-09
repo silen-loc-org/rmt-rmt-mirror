@@ -2889,7 +2889,14 @@ fn named_array_argument(arg: &PreArg<'_>) -> bool {
         && !arg.spread
         && match &arg.value {
             PreValue::Checked(value) | PreValue::Generic(_, value) => {
-                matches!(value.ty(), Type::Class { id, .. } if id.internal_name() == "kotlin/Array")
+                // A primitive array (`IntArray` for `vararg xs: Int`) is the parameter itself too (row 15u35i1,
+                // kotlinc: `newarray int` passed as the `int[]` of `clampAll$default`).
+                matches!(value.ty(), Type::Class { id, .. } if matches!(
+                    id.internal_name().as_str(),
+                    "kotlin/Array" | "kotlin/IntArray" | "kotlin/LongArray" | "kotlin/ShortArray"
+                        | "kotlin/ByteArray" | "kotlin/CharArray" | "kotlin/BooleanArray"
+                        | "kotlin/FloatArray" | "kotlin/DoubleArray"
+                ))
             }
             _ => false,
         }

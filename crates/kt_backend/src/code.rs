@@ -788,6 +788,12 @@ pub struct Code<'a> {
     /// `return@label` to it names, the label after its value where such a return jumps with its
     /// value, the value's descriptor, and whether a return jumped there.
     pub(crate) lambda_returns: Vec<(u32, usize, String, bool)>,
+    /// The number of `try` bodies (with a `finally`) that the code being lowered is in, outside the
+    /// copies of their `finally` blocks. A jump out of one needs the `finally` copied before it, which is
+    /// not lowered yet (row 15u22f), so it is refused.
+    pub(crate) finally_open: u32,
+    /// The `finally_open` depth at each loop, by key: a `break` or `continue` deeper than its loop is refused.
+    loop_finally: HashMap<u32, u32>,
     /// The number of `try` bodies (with a `catch`) that the code being lowered is in.
     pub(crate) try_bodies: u32,
     /// The safe-call chain whose last link is being lowered started with an inline call's value.
@@ -1008,6 +1014,10 @@ impl<'a> Code<'a> {
         };
         std::mem::swap(&mut self.slots, &mut frame.slots);
         std::mem::swap(&mut self.names, &mut frame.names);
+        // A captured `var` of the caller that the inlined lambda reads is a `Ref` cell in the caller's frame, and
+        // its type is the caller's (row 15u35h2, `inlinecap15u35h`: `counter += 4` in the lambda of `withLog`).
+        std::mem::swap(&mut self.shared_locals, &mut frame.shared_locals);
+        std::mem::swap(&mut self.types, &mut frame.types);
         std::mem::swap(&mut self.line_map, &mut frame.line_map);
         std::mem::swap(&mut self.body_lines, &mut frame.body_lines);
         std::mem::swap(&mut self.params, &mut frame.params);
@@ -2669,6 +2679,21 @@ impl<'a> Code<'a> {
 
     pub fn set_loop(&mut self, key: u32, continue_label: usize, break_label: usize) {
         self.loops.insert(key, (continue_label, break_label));
+        self.loop_finally.insert(key, self.finally_open);
+    }
+
+    /// Refuses a jump out of a `try` with a `finally` (the `finally` is not copied before the jump yet).
+    fn refuse_jump_out_of_finally(&self, what: &str, key: Option<u32>) -> Result<(), String> {
+        let depth = match key {
+            Some(key) => self.loop_finally.get(&key).copied().unwrap_or(0),
+            None => 0,
+        };
+        if self.finally_open > depth {
+            return Err(format!(
+                "a {what} out of a try with a finally is not lowered yet (row 15u22f)"
+            ));
+        }
+        Ok(())
     }
 
     pub fn loop_labels(&self, key: u32) -> Result<(usize, usize), String> {
@@ -4572,6 +4597,7 @@ fn expression_value<'a>(
         dispatch: Some(receiver),
         function,
         args,
+        line,
         ..
     } = expr
         && is_value_class_type(&receiver.ty())
@@ -4630,7 +4656,7 @@ fn expression_value<'a>(
                 );
             }
         }
-        return call_value_member(code, facades, receiver, function, args);
+        return call_value_member(code, facades, receiver, function, args, *line);
     }
     // An inline member of a library class (`MatchResult.Destructured.component1()`, `@InlineOnly`) is
     // expanded from the class's own method, whose `this` (slot 0) takes the receiver, as an
@@ -5009,6 +5035,12 @@ fn expression_inner<'a>(
     // `2.5f * 2` to `ldc 5.0f` and `2.5.toInt()` to `iconst_2` (`folded_number`).
     // A constant `String` member is one value too: `"ab"[1]` is `bipush 98`, `"x".plus("y").length` is `iconst_2`
     // (`folded_string_member`; the `Char` and `Boolean` results keep their descriptor).
+    // `(-1).toUInt()` is the `Int` constant of the unsigned value: the `UInt` constructor is const-evaluable, so
+    // kotlinc writes `iconst_m1` and boxes it (`box-impl`), with no `constructor-impl` call (`sweep y31`).
+    if let Some(value) = folded_unsigned_conversion(expr, facades) {
+        code.push_int(value);
+        return Ok("I".to_owned());
+    }
     if let Expr::Call { .. } | Expr::GetProperty { .. } = expr
         && let Some(value) = folded_string_call(expr, facades)
     {
@@ -7511,11 +7543,13 @@ fn expression_inner<'a>(
             Ok("V".to_owned())
         }
         Expr::Break { loop_key, .. } => {
+            code.refuse_jump_out_of_finally("break", Some(*loop_key))?;
             let (_, end) = code.loop_labels(*loop_key)?;
             code.insn(Insn::Jump(op::GOTO, end));
             Ok("V".to_owned())
         }
         Expr::Continue { loop_key, .. } => {
+            code.refuse_jump_out_of_finally("continue", Some(*loop_key))?;
             let (next, _) = code.loop_labels(*loop_key)?;
             code.insn(Insn::Jump(op::GOTO, next));
             Ok("V".to_owned())
@@ -7649,6 +7683,7 @@ fn expression_inner<'a>(
             Ok("V".to_owned())
         }
         Expr::Return { value, line, .. } => {
+            code.refuse_jump_out_of_finally("return", None)?;
             code.returns += 1;
             // A `return Unit` of a function that returns `void` is a plain `return`: the `Unit` object is
             // not loaded (derived from kotlinc output, row 15r19q5).
@@ -8896,9 +8931,17 @@ fn folded_number(expr: &Expr<'_>, lookup: ConstLookup<'_>) -> Option<Constant> {
         Expr::GetProperty {
             property: kt_front::fir::PropertyTarget::Property(symbol),
             extension: None,
+            dispatch,
             ..
         } => primitive_companion_constant(symbol)
-            .or_else(|| is_const_property(symbol).then(|| lookup(symbol)).flatten())?,
+            .or_else(|| is_const_property(symbol).then(|| lookup(symbol)).flatten())
+            .or_else(|| {
+                // A Java `static final` primitive with a `ConstantValue` is a constant too
+                // (`java.lang.Long.MAX_VALUE / 2` is folded, `sweep y24`).
+                (symbol.origin == Origin::Java && dispatch.is_none())
+                    .then(|| lookup(symbol))
+                    .flatten()
+            })?,
         Expr::Call {
             function,
             dispatch: Some(receiver),
@@ -9120,6 +9163,12 @@ fn java_compare_f32(a: f32, b: f32) -> i32 {
 /// The value of a folded numeric expression read through a symbol lookup of the module's constants.
 fn folded_call(expr: &Expr<'_>, facades: &Module<'_>) -> Option<Constant> {
     let lookup = |symbol: &kt_front::symbols::PropertySymbol<'_>| {
+        if symbol.origin == Origin::Java {
+            let Owner::Class(class) = &symbol.owner else {
+                return None;
+            };
+            return facades.java_const_value(&class.internal_name(), &symbol.name);
+        }
         let (owner, name) = const_key(symbol, &|file| facades[file].clone())?;
         facades.const_value(&owner, &name)
     };
@@ -9133,6 +9182,41 @@ fn folded_string_call(expr: &Expr<'_>, facades: &Module<'_>) -> Option<Constant>
         facades.const_value(&owner, &name)
     };
     folded_string_member(expr, &lookup)
+}
+
+/// The underlying `Int` of `x.toUInt()` on an `Int` constant `x` (`kotlin/UIntKt.toUInt`, an `@InlineOnly`
+/// `UInt(this)` whose constructor is `@IntrinsicConstEvaluation`). Derived from kotlinc output (probe `y31`:
+/// `(-1).toUInt()` is `iconst_m1; box-impl`, `300.toUInt()` would be `sipush 300`).
+// Kotlin: libraries/stdlib/unsigned/src/kotlin/UInt.kt:Int.toUInt (`UInt(this)`) and UInt.kt:UInt (`@IntrinsicConstEvaluation`)
+fn folded_unsigned_conversion(expr: &Expr<'_>, facades: &Module<'_>) -> Option<i32> {
+    let Expr::Call {
+        function,
+        dispatch: None,
+        extension: Some(receiver),
+        args,
+        safe: false,
+        ..
+    } = expr
+    else {
+        return None;
+    };
+    let from_unsigned_file = matches!(&function.owner, Owner::Package { facade: Some(facade), .. } if facade == "kotlin/UIntKt");
+    if !from_unsigned_file || function.name != "toUInt" || !args.is_empty() {
+        return None;
+    }
+    // `Long.toUInt()` is `UInt(this.toInt())`: the `Long` constant is narrowed (`3L.toUInt()` is `iconst_3`).
+    let lookup = |symbol: &kt_front::symbols::PropertySymbol<'_>| {
+        let (owner, name) = const_key(symbol, &|file| facades[file].clone())?;
+        facades.const_value(&owner, &name)
+    };
+    match (
+        descriptor(&receiver.ty()).ok()?.as_str(),
+        folded_number(receiver, &lookup)?,
+    ) {
+        ("I" | "S" | "B", Constant::Int(n)) => Some(n),
+        ("J", Constant::Long(n)) => Some(n as i32),
+        _ => None,
+    }
 }
 
 /// The `Int` value of a constant expression whose `const val`s are resolved by `lookup`.
@@ -9546,12 +9630,65 @@ fn constant_strings(
     Some((text(left)?, text(right)?))
 }
 
+/// The text of `toString()` of a primitive constant receiver (`Boolean`, `Char`, `Byte`, `Short`, `Int`, `Long`,
+/// `Float`, `Double`), which kotlinc folds to the string conversion of the value: `('a' + 2).toString()` is `"c"`,
+/// `5.toString()` is `"5"`. Derived from kotlinc output (probe `x2`) and the `@IntrinsicConstEvaluation` `toString` of each
+/// primitive class at 9180ce6a (`analysis/stubs/testData/builtins/stubs/kotlin.kotlin_builtins.decompiled.text.kt`).
+fn primitive_to_string_text(expr: &Expr<'_>, lookup: ConstLookup<'_>) -> Option<String> {
+    let Expr::Call {
+        function,
+        dispatch: Some(receiver),
+        extension: None,
+        args,
+        safe: false,
+        ..
+    } = expr
+    else {
+        return None;
+    };
+    let Owner::Class(class) = &function.owner else {
+        return None;
+    };
+    let primitive = matches!(
+        class.internal_name().as_str(),
+        "kotlin/Boolean"
+            | "kotlin/Char"
+            | "kotlin/Byte"
+            | "kotlin/Short"
+            | "kotlin/Int"
+            | "kotlin/Long"
+            | "kotlin/Float"
+            | "kotlin/Double"
+    );
+    if !primitive || function.name != "toString" || !args.is_empty() {
+        return None;
+    }
+    primitive_text(receiver, lookup)
+}
+
+/// The string conversion of a constant of a primitive type: a literal, a `Char` operator, or a folded numeric expression.
+fn primitive_text(expr: &Expr<'_>, lookup: ConstLookup<'_>) -> Option<String> {
+    let ty = descriptor(&expr.ty()).ok()?;
+    if let Expr::Const { value, .. } = expr {
+        return literal_text(value);
+    }
+    match ty.as_str() {
+        "C" => constant_value_text(&Constant::Int(folded_char_operator(expr, lookup)?), "C"),
+        // A `Boolean` comparison (`(3 > 2).toString()`) is not folded yet: `open` row 15u35x2.
+        "Z" => None,
+        number => constant_value_text(&folded_number(expr, lookup)?, number),
+    }
+}
+
 /// The text of a constant `String` expression: a literal, a template or `const val` (`const_property_value_in`), or
 /// a `String` member that kotlinc folds (`toString()` and `plus(x)` of constants, see `folded_string_member`).
 // Kotlin: analysis/stubs/testData/builtins/stubs/kotlin.kotlin_builtins.decompiled.text.kt (`String.plus`, `toString`,
 // `get`, `equals`, `length` are `@IntrinsicConstEvaluation` at 9180ce6a); evaluated by
 // compiler/ir/ir.interpreter/src/org/jetbrains/kotlin/ir/interpreter/checker/EvaluationMode.kt:OnlyIntrinsicConst.
 fn constant_string_text(expr: &Expr<'_>, lookup: ConstLookup<'_>) -> Option<String> {
+    if let Some(text) = primitive_to_string_text(expr, lookup) {
+        return Some(text);
+    }
     if let Expr::Call {
         function,
         dispatch: Some(receiver),
@@ -9566,8 +9703,12 @@ fn constant_string_text(expr: &Expr<'_>, lookup: ConstLookup<'_>) -> Option<Stri
         return match (function.name.as_str(), args.as_slice()) {
             ("toString", []) => Some(text),
             ("plus", [Argument::Value(argument)]) => {
-                let value = const_property_value_in(argument, lookup)?;
                 let ty = descriptor(&argument.ty()).ok()?;
+                // A `String` operand may itself fold (`"k" + 'a'.toString()`).
+                if ty == "Ljava/lang/String;" {
+                    return Some(format!("{text}{}", constant_string_text(argument, lookup)?));
+                }
+                let value = const_property_value_in(argument, lookup)?;
                 Some(format!("{text}{}", constant_value_text(&value, &ty)?))
             }
             _ => None,
@@ -9588,6 +9729,10 @@ fn constant_string_text(expr: &Expr<'_>, lookup: ConstLookup<'_>) -> Option<Stri
 // is `iconst_0`, `"ab".equals(null)` is `iconst_0`, `"x".plus("y").length` is `iconst_2`, `"x".plus(1).toString()` is `ldc "x1"`).
 fn folded_string_member(expr: &Expr<'_>, lookup: ConstLookup<'_>) -> Option<Constant> {
     match expr {
+        // `toString()` of a primitive constant (`('a' + 2).toString()`, `5.toString()`) is folded to its text.
+        Expr::Call { .. } if primitive_to_string_text(expr, lookup).is_some() => {
+            primitive_to_string_text(expr, lookup).map(Constant::String)
+        }
         Expr::Call {
             function,
             dispatch: Some(receiver),
@@ -15758,6 +15903,7 @@ fn call_value_member<'a>(
     receiver: &Expr<'a>,
     function: &FunctionSymbol<'a>,
     args: &[Argument<'a>],
+    call_line: u32,
 ) -> Result<String, String> {
     let Owner::Class(class) = &function.owner else {
         return Err(format!(
@@ -15766,15 +15912,6 @@ fn call_value_member<'a>(
         ));
     };
     let class_name = class.internal_name();
-    // `kotlin.Result` is erased to `Object` in a local or a generic position, and its `unbox-impl`
-    // is an `invokevirtual` on that `Object`, which fails verification (`runCatching { }
-    // .exceptionOrNull()`). Refused until the cast kotlinc uses is derived.
-    if class_name == "kotlin/Result" {
-        return Err(format!(
-            "{}: a member call on a kotlin.Result value is not lowered yet (row 15u35c)",
-            function.name
-        ));
-    }
     let underlying = value_class_underlying(class).ok_or_else(|| {
         format!(
             "{}: the underlying type of the value class is unknown",
@@ -15782,7 +15919,12 @@ fn call_value_member<'a>(
         )
     })?;
     let pushed = expression(code, facades, receiver)?;
-    if pushed.starts_with('L') {
+    // `kotlin.Result` is a value class over `Object` and is not a wrapper object: its value is the
+    // underlying `Object` itself, so there is no `unbox-impl` to call (an `invokevirtual` on the
+    // erased `Object` fails verification). kotlinc passes the value straight to the static
+    // `-impl` member, with no cast (derived from kotlinc output: `runCatching { }.exceptionOrNull()`,
+    // probe `target/s22/m1.kt`, `M1Kt.main`: `invokestatic kotlin/Result.exceptionOrNull-impl`).
+    if pushed.starts_with('L') && class_name != "kotlin/Result" {
         code.insn(Insn::Method(
             op::INVOKEVIRTUAL,
             class_name.clone(),
@@ -15798,10 +15940,24 @@ fn call_value_member<'a>(
         parameters.push_str(&parameter_descriptor(parameter)?);
     }
     let returned = descriptor(&function.return_type)?;
+    // After the receiver's inline expansion the last line is reset, and the static call writes its
+    // line again (as `call_static_member` does; derived from kotlinc output: `runCatching { h() }
+    // .exceptionOrNull()` has `line 5` at the `exceptionOrNull-impl` call, probe `target/s22/m3.kt`).
+    if call_line != 0 && code.line_reset_at == Some(code.line_count()) {
+        let mapped = code.map_line(call_line);
+        code.line_mark(mapped);
+    }
+    // A member of `kotlin.Result` has no mangled name (its parameters are not value classes), so
+    // its static is `<name>-impl` (kotlinc: `Result.exceptionOrNull-impl`).
+    let name = if class_name == "kotlin/Result" {
+        format!("{}-impl", function.name)
+    } else {
+        method_name(function)
+    };
     code.insn(Insn::Method(
         op::INVOKESTATIC,
         class_name,
-        method_name(function),
+        name,
         format!("({underlying}{parameters}){returned}"),
         false,
     ));
@@ -16514,11 +16670,15 @@ fn println<'a>(
     };
     // A value of a function of the module that is inlined ends with a `nop` (its expansion has a nested one or a
     // lambda), and kotlinc keeps such a value in a temporary too.
+    // A folded unsigned conversion (`(-1).toUInt()`) is a constant, not an inline expansion.
+    // An inline call with no lambda (`s?.uppercase()`) expands without a marker, so it has no `nop` and is
+    // a computed value on the stack (`getstatic; swap`), as kotlinc writes it (derived from kotlinc output, `sweep y12`).
     let inlined_value = matches!(
         value,
-        Expr::Call { function, .. }
+        Expr::Call { function, safe, args, .. }
             if function.flags.inline
-    );
+                && !(*safe && !args.iter().any(|argument| matches!(argument, Argument::Value(Expr::Lambda { .. }))))
+    ) && folded_unsigned_conversion(value, facades).is_none();
     // A value class local boxed for the call: kotlinc writes the line of the call where the inline body
     // starts (at `getstatic`), not at the statement's start, since the box writes no line of its own. The
     // statement's entry, written before the argument, is replaced (derived from kotlinc output, fixture uprint15u13f1).
@@ -16826,6 +16986,35 @@ fn try_expression<'a>(
     facades: &Module<'a>,
     parts: TryParts<'_, 'a>,
 ) -> Result<String, String> {
+    let outer = code.finally_open;
+    if parts.finally.is_some() {
+        code.finally_open += 1;
+    }
+    let lowered = try_expression_lowered(code, facades, parts, outer);
+    code.finally_open = outer;
+    lowered
+}
+
+/// A `finally` block copied outside the `try` it belongs to (after its body, or at a handler's end):
+/// a `return` or a jump in it is not inside that `try`, so the depth is the one outside it.
+fn finally_copy_outside<'a>(
+    code: &mut Code<'a>,
+    facades: &Module<'a>,
+    finally: &Expr<'a>,
+    outer: u32,
+) -> Result<(), String> {
+    let inner = std::mem::replace(&mut code.finally_open, outer);
+    let copied = finally_copy(code, facades, finally);
+    code.finally_open = inner;
+    copied
+}
+
+fn try_expression_lowered<'a>(
+    code: &mut Code<'a>,
+    facades: &Module<'a>,
+    parts: TryParts<'_, 'a>,
+    outer: u32,
+) -> Result<String, String> {
     let TryParts {
         body,
         catches,
@@ -16907,7 +17096,7 @@ fn try_expression<'a>(
     }
     let end = code.new_label();
     if let Some(finally) = finally {
-        finally_copy(code, facades, finally)?;
+        finally_copy_outside(code, facades, finally, outer)?;
         code.line_mark_again(finally_end(finally));
     }
     // A body that returns leaves no path to the end, so kotlinc writes no jump there.
@@ -16939,7 +17128,7 @@ fn try_expression<'a>(
         let close = code.here();
         code.close_scope(scope, close);
         if let Some(finally) = finally {
-            finally_copy(code, facades, finally)?;
+            finally_copy_outside(code, facades, finally, outer)?;
             code.line_mark_again(finally_end(finally));
         }
         if finally.is_some() || (index + 1 < catches.len() && !ends_with_return(&catch.body)) {
@@ -16974,7 +17163,7 @@ fn try_expression<'a>(
             handler: any,
             catch_type: None,
         });
-        finally_copy(code, facades, finally)?;
+        finally_copy_outside(code, facades, finally, outer)?;
         code.load("Ljava/lang/Throwable;", caught);
         code.op(op::ATHROW);
     }
@@ -21824,6 +22013,8 @@ enum ValueSource<'e, 'a> {
     SteppedBy(&'e Expr<'a>, &'e Expr<'a>),
     /// The non-constant step of a `Kind::StepBy` progression.
     StepBy(&'e Expr<'a>),
+    /// A call whose `IntRange` value is stored in a temporary before the loop (`for (i in f())`, probe v6).
+    Computed(&'e Expr<'a>),
 }
 
 enum Bound<'e, 'a> {
@@ -21974,13 +22165,28 @@ fn reversed_char_or_long<'e, 'a>(
                 value: None,
             })
         }
+        // A non-stable `start` (`(f()..'e').reversed()`, `(g()..n).reversed()`) is stored in a temporary before the counter
+        // (`Bound::Early`), as on `Int` (fixture forrev15r45a1a1; probes v1, v2: `invokestatic f; istore_0`, the counter
+        // `bipush 101`, `iload_0; iload_1; if_icmpgt` at the head).
+        None if !stable_bound(facades, start)
+            && (matches!(end, Expr::GetLocal { .. }) || elem_constant_in(end, facades, elem).is_some()) =>
+        {
+            Ok(Progression {
+                kind: Kind::Down,
+                elem,
+                first: Some(end),
+                last: Bound::Early(start),
+                value: None,
+            })
+        }
+        // Both bounds non-stable (`(f()..h()).reversed()`) is not measured (row 15r45a1a3a2 for Char, 15r45a1a3b2 for Long).
         None if elem == "C" => Err(
-            "a for loop over a reversed Char progression whose first element is not a constant is not lowered yet (row 15r45a1a3a1)"
+            "a for loop over a reversed Char progression whose bounds are not locals or constants is not lowered yet (row 15r45a1a3a2)"
                 .to_owned(),
         ),
         // A `Long` constant outside the `Int` range is refused with the same row (its constant is not stored as an `int`).
         None => Err(
-            "a for loop over a reversed Long progression whose first element is not a constant of Int range is not lowered yet (row 15r45a1a3b1)"
+            "a for loop over a reversed Long progression whose bounds are not locals or constants is not lowered yet (row 15r45a1a3b2)"
                 .to_owned(),
         ),
     }
@@ -21991,6 +22197,13 @@ fn reversed_char_or_long<'e, 'a>(
 /// measure (row 15r45a1a1a).
 fn stable_bound(facades: &Module<'_>, expr: &Expr<'_>) -> bool {
     matches!(expr, Expr::GetLocal { .. }) || constant_int_in(expr, Some(facades)).is_some()
+}
+
+/// The last of an ascending `Char` or `Long` progression that `step` reads in place: a local or a constant of `elem`
+/// (`'a'..k step 2`, `0L..n step 2`, probes s3, s5: `getProgressionLastElement(first, last, step)` reads the local).
+// Kotlin: compiler/ir/backend.common/src/org/jetbrains/kotlin/backend/common/lower/loops/handlers/StepHandler.kt:StepHandler
+fn stable_last_bound(facades: &Module<'_>, expr: &Expr<'_>, elem: &str) -> bool {
+    matches!(expr, Expr::GetLocal { .. }) || elem_constant_in(expr, facades, elem).is_some()
 }
 
 fn not_reversed_bounds() -> String {
@@ -22066,6 +22279,33 @@ fn progression<'e, 'a>(
     facades: &Module<'a>,
     iterable: &'e Expr<'a>,
 ) -> Result<Option<Progression<'e, 'a>>, String> {
+    if let Some(progression) = progression_header(code, facades, iterable)? {
+        return Ok(Some(progression));
+    }
+    // `for (i in f())` with `f(): IntRange`: kotlinc stores the value in a temporary, then reads `getFirst`, `getLast`
+    // (probe v6). A local is read in place (`progression_header`); other types are not measured.
+    // Kotlin: compiler/ir/backend.common/src/org/jetbrains/kotlin/backend/common/lower/loops/handlers/DefaultProgressionHandler.kt:DefaultProgressionHandler
+    if !matches!(iterable, Expr::GetLocal { .. })
+        && descriptor(&iterable.ty()).is_ok_and(|d| d == "Lkotlin/ranges/IntRange;")
+    {
+        return Ok(Some(Progression {
+            kind: Kind::Value { range: true },
+            elem: "I",
+            first: None,
+            last: Bound::Expr(iterable),
+            value: Some(ValueSource::Computed(iterable)),
+        }));
+    }
+    Ok(None)
+}
+
+/// The progression shape of a `for` iterable that is a `..`, `until`, `downTo`, `step`, `reversed()`, `indices` or a
+/// progression local. `None` for other iterables.
+fn progression_header<'e, 'a>(
+    code: &Code<'a>,
+    facades: &Module<'a>,
+    iterable: &'e Expr<'a>,
+) -> Result<Option<Progression<'e, 'a>>, String> {
     match iterable {
         Expr::Call {
             function,
@@ -22113,10 +22353,13 @@ fn progression<'e, 'a>(
                             value: None,
                         }))
                     }
-                    Some(inner) if inner.kind == Kind::Until && inner.elem == "I" => {
+                    // `(0L until n).reversed()`: the same value, a `LongProgression` (probe v4).
+                    Some(inner)
+                        if inner.kind == Kind::Until && matches!(inner.elem, "I" | "J") =>
+                    {
                         Ok(Some(Progression {
                             kind: Kind::Value { range: false },
-                            elem: "I",
+                            elem: inner.elem,
                             first: None,
                             last: Bound::Expr(iterable),
                             value: Some(ValueSource::Reversed(receiver)),
@@ -22129,6 +22372,26 @@ fn progression<'e, 'a>(
                         last: Bound::Expr(end),
                         ..
                     }) if elem != "I" => reversed_char_or_long(facades, elem, start, end).map(Some),
+                    // `('e' downTo 'a').reversed()`: the ascending `Char` header from `'a'` to `'e'`, last-inclusive with a
+                    // constant last (`Kind::Inclusive`, the same loop as `'a'..'e' step 1`; probe v3).
+                    Some(Progression {
+                        kind: Kind::Down,
+                        elem: "C",
+                        first: Some(start),
+                        last: Bound::Expr(end),
+                        ..
+                    }) if elem_constant_in(start, facades, "C").is_some()
+                        && elem_constant_in(end, facades, "C").is_some() =>
+                    {
+                        let last = elem_constant_in(start, facades, "C").unwrap_or_default();
+                        Ok(Some(Progression {
+                            kind: Kind::Inclusive(last),
+                            elem: "C",
+                            first: Some(end),
+                            last: Bound::Expr(start),
+                            value: None,
+                        }))
+                    }
                     // `(a..b).reversed()`: `b` down to `a`, last-inclusive (`asReversed`). A constant `a` is the
                     // reversed last, `canOverflow` false (`Kind::Reversed`). A non-constant `a` makes `canOverflow`
                     // true: the reversed header is a `downTo` from `b` to `a` with a bound (`Kind::Down`).
@@ -22329,7 +22592,7 @@ fn progression<'e, 'a>(
                                 && inner.first.is_some_and(|first| {
                                     elem_constant_in(first, facades, "C").is_some()
                                 })
-                                && matches!(inner.last, Bound::Expr(end) if elem_constant_in(end, facades, "C").is_some()) =>
+                                && matches!(inner.last, Bound::Expr(end) if stable_last_bound(facades, end, "C")) =>
                         {
                             inner
                         }
@@ -22340,7 +22603,7 @@ fn progression<'e, 'a>(
                                 && inner.first.is_some_and(|first| {
                                     elem_constant_in(first, facades, "J").is_some()
                                 })
-                                && matches!(inner.last, Bound::Expr(end) if elem_constant_in(end, facades, "J").is_some()) =>
+                                && matches!(inner.last, Bound::Expr(end) if stable_last_bound(facades, end, "J")) =>
                         {
                             inner
                         }
@@ -22395,25 +22658,35 @@ fn progression<'e, 'a>(
                             }
                             .filter(|step| *step >= 1);
                             let Some(step) = step else {
-                                // A non-constant `Int` step, or a constant one below 1, is `RangesKt.step(until, k)` as a
-                                // positive constant one is (probes s1, s3: the stdlib throws for a step below 1).
-                                if inner.elem == "I"
-                                    && constant_int_in(last, Some(facades))
-                                        .is_none_or(|step| step < 1)
-                                    && descriptor(&last.ty())? == "I"
-                                {
+                                // A non-constant step, or a constant one below 1, is `RangesKt.step(until, k)` as a
+                                // positive constant one is (probes s1, s3: the stdlib throws for a step below 1). The
+                                // step is an `int` for `Int` and `Char`, a `long` for `Long` (row 15r45a4c1, probe s1:
+                                // `RangesKt.step(CharProgression, I)`; probe s2: `RangesKt.step(LongProgression, J)`).
+                                // A constant step below 1 on `Char` or `Long` throws at run time: not measured (row 15r45a4c2).
+                                let by_descriptor = if inner.elem == "J" { "J" } else { "I" };
+                                let constant_below_one = inner.elem != "I"
+                                    && (if inner.elem == "J" {
+                                        elem_constant_in(last, facades, "J")
+                                    } else {
+                                        constant_int_in(last, Some(facades))
+                                    })
+                                    .is_some();
+                                if descriptor(&last.ty())? == by_descriptor && !constant_below_one {
                                     return Ok(Some(Progression {
                                         kind: Kind::Value { range: false },
-                                        elem: "I",
+                                        elem: inner.elem,
                                         first: None,
                                         last: Bound::Expr(iterable),
                                         value: Some(ValueSource::SteppedBy(receiver, last)),
                                     }));
                                 }
-                                return Err(
+                                return Err(if constant_below_one {
+                                    "`step` of an `until` progression with a constant step below 1 is not lowered yet (row 15r45a4c2)"
+                                        .to_owned()
+                                } else {
                                     "`step` of an `until` progression with a step that is not a positive constant is not lowered yet (row 15r45a4c1)"
-                                        .to_owned(),
-                                );
+                                        .to_owned()
+                                });
                             };
                             return Ok(Some(Progression {
                                 kind: Kind::Value { range: false },
@@ -22462,16 +22735,30 @@ fn progression<'e, 'a>(
                     } else {
                         constant_int_in(last, Some(facades))
                     }
-                    .filter(|step| (1..=127).contains(step));
+                    // An ascending `Int` step may be any positive constant: kotlinc adds it with `iadd` above 127 (probes
+                    // p3, p7: `sipush 200`, `iload; sipush 128; iadd`). A `downTo` keeps 1 to 127.
+                    .filter(|step| {
+                        if inner.elem == "I" && inner.kind == Kind::Up {
+                            *step >= 1
+                        } else {
+                            (1..=127).contains(step)
+                        }
+                    });
                     let Some(step) = step else {
-                        // `0..n step s` with a constant first and a local last, `s` a local (probe t1): `StepBy`.
+                        if constant_int_in(last, Some(facades)).is_some_and(|step| step < 1) {
+                            return Err(
+                                "`step` with a constant step below 1 is not lowered yet (row 15r45b1a)"
+                                    .to_owned(),
+                            );
+                        }
+                        // `0..n step s` and `s..n step s` with a local or constant first and a local step `s` (probes t1, p1):
+                        // `StepBy`. The last is read in place when it is stable, else stored before the step check (probe p2).
                         if inner.elem == "I"
                             && inner.kind == Kind::Up
                             && matches!(last, Expr::GetLocal { .. })
                             && descriptor(&last.ty())? == "I"
                             && let (Some(first), Bound::Expr(end)) = (inner.first, &inner.last)
-                            && constant_int_in(first, Some(facades)).is_some()
-                            && matches!(end, Expr::GetLocal { .. })
+                            && stable_bound(facades, first)
                         {
                             return Ok(Some(Progression {
                                 kind: Kind::StepBy,
@@ -22503,6 +22790,17 @@ fn progression<'e, 'a>(
                                 last: inner.last,
                                 value: None,
                             }));
+                        }
+                        // `0L..n step 1` with a constant first and a local last: kotlinc's `StepHandler` returns the nested
+                        // `..`, so the class is the one of `0L..n` (probes u4, u5: the same bytes, `lcmp; ifgt` guard, `lconst_1;
+                        // ladd`). A `Char` `'a'..n` is not measured without the step (probes u1, u3: a do-while with no guard).
+                        if inner.elem == "J"
+                            && inner.kind == Kind::Up
+                            && let (Some(first), Bound::Expr(end)) = (inner.first, &inner.last)
+                            && elem_constant_in(first, facades, "J").is_some()
+                            && matches!(end, Expr::GetLocal { .. })
+                        {
+                            return Ok(Some(inner));
                         }
                         return Err(
                             "a `step` of 1 on a Char or Long progression is not lowered yet (row 15r45a1a3d1)"
@@ -22561,9 +22859,10 @@ fn progression<'e, 'a>(
                         );
                     }
                     let descending = inner.kind == Kind::Down;
+                    // An ascending first may be a local too (`s..n step 4`, probe p4); a `downTo` needs a constant.
                     let first_constant = inner
                         .first
-                        .is_some_and(|first| constant_int_in(first, Some(facades)).is_some());
+                        .is_some_and(|first| stable_bound(facades, first));
                     if !descending && !first_constant {
                         return Err(
                             "`step` with a non-constant first element is not lowered yet (row 15r45b1)"
@@ -22792,7 +23091,14 @@ fn step_counter(code: &mut Code<'_>, elem: &str, counter: u16, by: i32) {
             code.op(op::LADD);
             code.store("J", counter);
         }
-        _ => code.insn(Insn::Iinc(i32::from(counter), by)),
+        // `iinc` takes a byte; a larger step is `iload; sipush 200; iadd; istore` (probe p3).
+        _ if (-128..=127).contains(&by) => code.insn(Insn::Iinc(i32::from(counter), by)),
+        _ => {
+            code.load("I", counter);
+            code.push_int(by);
+            code.op(op::IADD);
+            code.store("I", counter);
+        }
     }
 }
 
@@ -22860,21 +23166,25 @@ fn value_loop<'a>(
         }
         Some(ValueSource::Reversed(until)) => {
             let slot = code.temporary(value_descriptor);
-            if expression(code, facades, until)? != "Lkotlin/ranges/IntRange;" {
+            // The `until` of the element and its progression: `IntRange` and `IntProgression`, or `LongRange` and
+            // `LongProgression` (`RangesKt.reversed(LongProgression)`, probe v4).
+            let (until_descriptor, progression_class) = if elem == "J" {
+                ("Lkotlin/ranges/LongRange;", "kotlin/ranges/LongProgression")
+            } else {
+                ("Lkotlin/ranges/IntRange;", "kotlin/ranges/IntProgression")
+            };
+            if expression(code, facades, until)? != until_descriptor {
                 return Err(
                     "a for loop over a progression of another type is not lowered yet (row 15r45c1)"
                         .to_owned(),
                 );
             }
-            code.insn(Insn::Type(
-                op::CHECKCAST,
-                "kotlin/ranges/IntProgression".to_owned(),
-            ));
+            code.insn(Insn::Type(op::CHECKCAST, progression_class.to_owned()));
             code.insn(Insn::Method(
                 op::INVOKESTATIC,
                 "kotlin/ranges/RangesKt".to_owned(),
                 "reversed".to_owned(),
-                "(Lkotlin/ranges/IntProgression;)Lkotlin/ranges/IntProgression;".to_owned(),
+                format!("(L{progression_class};)L{progression_class};"),
                 false,
             ));
             code.store(value_descriptor, slot);
@@ -22884,14 +23194,21 @@ fn value_loop<'a>(
         // `RangesKt.step`, derived from kotlinc output: `until; checkcast IntProgression; iconst_2; step; astore`).
         Some(ValueSource::SteppedBy(until, by)) => {
             let slot = code.temporary(value_descriptor);
-            if expression(code, facades, until)? != "Lkotlin/ranges/IntRange;" {
+            // The `until` of the element: `IntRange`, `CharRange` or `LongRange` (row 15r45a4c1).
+            let until_descriptor = match elem {
+                "J" => "Lkotlin/ranges/LongRange;",
+                "C" => "Lkotlin/ranges/CharRange;",
+                _ => "Lkotlin/ranges/IntRange;",
+            };
+            if expression(code, facades, until)? != until_descriptor {
                 return Err(
                     "a for loop over a progression of another type is not lowered yet (row 15r45c1)"
                         .to_owned(),
                 );
             }
             code.insn(Insn::Type(op::CHECKCAST, class.to_owned()));
-            if expression(code, facades, by)? != "I" {
+            let step_descriptor = if elem == "J" { "J" } else { "I" };
+            if expression(code, facades, by)? != step_descriptor {
                 return Err(
                     "a for loop over a progression of another type is not lowered yet (row 15r45c1)"
                         .to_owned(),
@@ -22901,7 +23218,7 @@ fn value_loop<'a>(
                 op::INVOKESTATIC,
                 "kotlin/ranges/RangesKt".to_owned(),
                 "step".to_owned(),
-                format!("({value_descriptor}I){value_descriptor}"),
+                format!("({value_descriptor}{step_descriptor}){value_descriptor}"),
                 false,
             ));
             code.store(value_descriptor, slot);
@@ -22936,6 +23253,17 @@ fn value_loop<'a>(
         }
         Some(ValueSource::StepBy(_)) => {
             unreachable!("a `StepBy` progression is lowered by `step_by_loop`")
+        }
+        Some(ValueSource::Computed(source)) => {
+            let slot = code.temporary(value_descriptor);
+            if expression(code, facades, source)? != "Lkotlin/ranges/IntRange;" {
+                return Err(
+                    "a for loop over a progression of another type is not lowered yet (row 15r45c1)"
+                        .to_owned(),
+                );
+            }
+            code.store(value_descriptor, slot);
+            slot
         }
         None => return Err("a for loop over this progression is not lowered yet".to_owned()),
     };
@@ -23069,11 +23397,12 @@ fn counted_inclusive_loop<'a>(
         code.op(op::NOP);
         return Ok(());
     }
-    // An empty constant ascending `Int` loop (`5..4 step 1`, `5..4`): the same, kotlinc writes only a `nop` on the loop's
-    // line (probes e1, e2: `line 1: 9` with `nop` after a `print` on the line, `line 1: 0` with `nop` alone).
+    // An empty constant ascending `Int` or `Char` loop (`5..4 step 1`, `'e'..'a' step 1`): the same, kotlinc writes only
+    // a `nop` on the loop's line (probes e1, e2: `line 1: 9` with `nop` after a `print` on the line, `line 1: 0` with
+    // `nop` alone). The `Char` form (row 15r45a6c1, probe a6/c7) folds its guard the same way; a `Long` one keeps it.
     // Derived from kotlinc output.
     if let Kind::Inclusive(last) = progression.kind
-        && elem == "I"
+        && matches!(elem, "I" | "C")
         && let Some(first) = progression
             .first
             .and_then(|first| elem_constant_in(first, facades, elem))
@@ -23395,6 +23724,22 @@ fn step_by_loop<'a>(
                 .to_owned(),
         );
     }
+    // A last that is not a local or a constant (`0..n * 2 step k`) is computed into a temporary before the step check,
+    // as kotlinc's `StepHandler` stores `nestedLast` first (derived from kotlinc output, probe p2: `iload_0; iconst_2;
+    // imul; istore_2`, then `iload_1; ifgt`).
+    let end_slot = if stable_bound(facades, end) {
+        None
+    } else {
+        let slot = code.temporary("I");
+        if expression(code, facades, end)? != "I" {
+            return Err(
+                "a for loop over a progression of another type is not lowered yet (row 15r45c1)"
+                    .to_owned(),
+            );
+        }
+        code.store("I", slot);
+        Some(slot)
+    };
     let ok = code.new_label();
     expression(code, facades, step)?;
     code.insn(Insn::Jump(op::IFGT, ok));
@@ -23467,11 +23812,16 @@ fn step_by_loop<'a>(
     code.declare(variable, "I", after_init, false);
     let last = code.temporary("I");
     expression(code, facades, first)?;
-    if expression(code, facades, end)? != "I" {
-        return Err(
-            "a for loop over a progression of another type is not lowered yet (row 15r45c1)"
-                .to_owned(),
-        );
+    match end_slot {
+        Some(slot) => code.load("I", slot),
+        None => {
+            if expression(code, facades, end)? != "I" {
+                return Err(
+                    "a for loop over a progression of another type is not lowered yet (row 15r45c1)"
+                        .to_owned(),
+                );
+            }
+        }
     }
     expression(code, facades, step)?;
     code.insn(Insn::Method(
@@ -23726,6 +24076,16 @@ fn progression_loop<'a>(
                 .to_owned(),
         );
     }
+    // A `Char` `..` or `until` with a non-constant last (`'a'..n`, `'a' until n`) is not measured as a counted loop: kotlinc
+    // writes an unguarded do-while for `'a'..n` (probe u1), `'a' until n` is not measured (row 15r45c1a).
+    if matches!((elem, kind), ("C", Kind::Up | Kind::Until))
+        && !matches!(&progression.last, Bound::Expr(last) if elem_constant_in(last, facades, "C").is_some())
+    {
+        return Err(
+            "a for loop over a Char progression with a last that is not a constant is not lowered yet (row 15r45c1a)"
+                .to_owned(),
+        );
+    }
     // The constant bound: a `Char` literal, or an `Int` constant (`0 until 10`, `0..9`).
     let constant = match &progression.last {
         Bound::Expr(last) => match (elem, last) {
@@ -23750,14 +24110,16 @@ fn progression_loop<'a>(
     let unmeasured = match (elem, kind) {
         ("C", Kind::Up | Kind::Until) => constant.is_none(),
         // `'e' downTo 'a'`: the constant last is tested at the head (`bipush 96; iload_0; if_icmpge`).
+        // A non-stable reversed `start` is `Bound::Early` (`(f()..'e').reversed()`, probe v1).
         ("C", Kind::Down) => {
             constant.is_none()
                 && !matches!(&progression.last, Bound::Expr(last) if matches!(last, Expr::GetLocal { .. }))
+                && !matches!(&progression.last, Bound::Early(_))
         }
         // `'a'..'e' step 2`: constant first and last (`progression`), ascending.
         ("C", Kind::Step(by)) => {
             by == 0
-                || constant.is_none()
+                || !matches!(&progression.last, Bound::Expr(last) if matches!(last, Expr::GetLocal { .. }) || constant.is_some())
                 || !progression
                     .first
                     .is_some_and(|first| elem_constant_in(first, facades, "C").is_some())
@@ -23769,7 +24131,7 @@ fn progression_loop<'a>(
             !(progression
                 .first
                 .is_some_and(|first| elem_constant_in(first, facades, "J").is_some())
-                && matches!(&progression.last, Bound::Expr(last) if elem_constant_in(last, facades, "J").is_some()))
+                && matches!(&progression.last, Bound::Expr(last) if stable_last_bound(facades, last, "J")))
         }
         ("J", Kind::Step(by)) => {
             by >= 0
@@ -23778,6 +24140,7 @@ fn progression_loop<'a>(
         // `n downTo 0L` (a constant last, probe g5) and `n downTo k` (a local, probe g9).
         ("J", Kind::Down) => {
             !matches!(&progression.last, Bound::Expr(last) if matches!(last, Expr::GetLocal { .. }) || elem_constant_in(last, facades, "J").is_some())
+                && !matches!(&progression.last, Bound::Early(_))
         }
         _ => false,
     };
@@ -24210,6 +24573,74 @@ fn destructure_element<'a>(
     Ok(())
 }
 
+/// The element type of the `Iterable` supertype of a source class (`class Span : Iterable<Int>`), walking
+/// its direct supertypes. An element that mentions a type parameter is not found (`None`).
+/// Derived from kotlinc output (row 15u35j1, `for (x in span)` over a user `Iterable<Int>`: `Span.iterator()`,
+/// then `next()` unboxed as its element).
+fn source_iterable_element<'a>(facades: &Module<'a>, class: &ClassId) -> Option<Type> {
+    let mut queue = vec![class.internal_name()];
+    let mut seen = HashSet::new();
+    while let Some(name) = queue.pop() {
+        if !seen.insert(name.clone()) {
+            continue;
+        }
+        for supertype in facades.direct_supertypes(&name)? {
+            let Type::Class { id, args, .. } = supertype else {
+                continue;
+            };
+            if id.internal_name() == "kotlin/collections/Iterable" {
+                return match args.first() {
+                    Some(TypeArg::Type(_, element)) if !mentions_param(element) => {
+                        Some(element.clone())
+                    }
+                    _ => None,
+                };
+            }
+            if facades.direct_supertypes(&id.internal_name()).is_some() {
+                queue.push(id.internal_name());
+            }
+        }
+    }
+    None
+}
+
+/// Whether a source class has the class `target` among its supertypes, directly or through source supertypes.
+fn source_has_supertype<'a>(facades: &Module<'a>, class: &ClassId, target: &str) -> bool {
+    let mut queue = vec![class.internal_name()];
+    let mut seen = HashSet::new();
+    while let Some(name) = queue.pop() {
+        if !seen.insert(name.clone()) {
+            continue;
+        }
+        let Some(supertypes) = facades.direct_supertypes(&name) else {
+            continue;
+        };
+        for supertype in supertypes {
+            let Type::Class { id, .. } = supertype else {
+                continue;
+            };
+            if id.internal_name() == target {
+                return true;
+            }
+            queue.push(id.internal_name());
+        }
+    }
+    false
+}
+
+/// Whether a type mentions a type parameter anywhere in its arguments.
+fn mentions_param(ty: &Type) -> bool {
+    match ty {
+        Type::Param { .. } => true,
+        Type::Class { args, .. } => args.iter().any(|arg| match arg {
+            TypeArg::Type(_, inner) => mentions_param(inner),
+            TypeArg::Star => false,
+        }),
+        Type::Flexible(lower, _) => mentions_param(lower),
+        _ => false,
+    }
+}
+
 /// A `for` over an `Iterable`, which calls its iterator, or over an array of references, which indexes
 /// it, as kotlinc compiles them. The loop variable is the element, cast to its class.
 #[allow(clippy::too_many_arguments)]
@@ -24271,6 +24702,14 @@ fn element_loop<'a>(
         || matches!(&ty, Type::Class { id, .. } if id.internal_name() == "kotlin/Array");
     let element = match (&primitive, &ty) {
         (Some((_, element)), _) => element.clone(),
+        // A source class with no type arguments of its own (`class Span : Iterable<Int>`) iterates the
+        // element of its `Iterable` supertype.
+        (None, Type::Class { id, args, .. })
+            if args.is_empty() && facades.direct_supertypes(&id.internal_name()).is_some() =>
+        {
+            source_iterable_element(facades, id)
+                .unwrap_or_else(|| Type::simple(kt_front::names::ClassId::new("kotlin", "Any")))
+        }
         (None, Type::Class { args, .. }) => match args.first() {
             Some(TypeArg::Type(Variance::In, _)) | None => {
                 Type::simple(kt_front::names::ClassId::new("kotlin", "Any"))
@@ -24377,13 +24816,28 @@ fn element_loop<'a>(
         .then(|| class.internal_name())
         {
             return Err(format!(
-                "a for loop over a {name} value is not lowered yet (row 15r45a2b1)"
+                "a for loop over a {name} value is not lowered yet (row 15r45a2b2)"
             ));
         }
         // The loop's iterator is a variable of the lowered loop (`val tmp0_iterator =
         // iterable.iterator()`), whose slot is taken before its initializer is generated: the
         // iterable's temporaries (the `vararg` array of `listOf("a", "b")`) come after it.
         // Kotlin: compiler/ir/backend.jvm/codegen/src/org/jetbrains/kotlin/backend/jvm/codegen/ExpressionCodegen.kt:visitVariable
+        // A value that is an `Iterator` is its own iterator: `Iterator<T>.iterator()` is an inline `this` in the
+        // stdlib, so kotlinc calls nothing (derived from kotlinc output, `for (v in it)` over an `Iterator` local).
+        // Kotlin: libraries/stdlib/src/kotlin/collections/Iterators.kt:iterator
+        let own_iterator = matches!(
+            class.internal_name().as_str(),
+            "kotlin/collections/Iterator" | "kotlin/collections/MutableIterator"
+        );
+        if !own_iterator && source_has_supertype(facades, &class, "kotlin/collections/Iterator") {
+            // A source class that is an `Iterator` (not an `Iterable`) is iterated as kotlinc iterates it, with a
+            // `checkcast` and its own `next` (row 15u35j1b), not lowered yet.
+            return Err(
+                "a for loop over a class that is an Iterator is not lowered yet (row 15u35j1b)"
+                    .to_owned(),
+            );
+        }
         let iterator = code.temporary("Ljava/util/Iterator;");
         if expression(code, facades, iterable)? != iterable_descriptor {
             return Err(
@@ -24391,7 +24845,11 @@ fn element_loop<'a>(
             );
         }
         code.free_temporaries(iterator + 1);
-        if map {
+        if own_iterator {
+            // No call: the iterable's value is the iterator, stored on the `for` line again (kotlinc's `line 3` at
+            // the `astore`).
+            code.line_again(line);
+        } else if map {
             code.insn(Insn::Method(
                 op::INVOKEINTERFACE,
                 "java/util/Map".to_owned(),

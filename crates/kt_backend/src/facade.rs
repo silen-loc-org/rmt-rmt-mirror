@@ -2035,6 +2035,24 @@ fn mentions_nothing_argument(ty: &kt_front::types::Type) -> bool {
     }
 }
 
+/// Whether a type is a non-null `kotlin.Result`, which is passed unboxed as its `Object`.
+fn unboxed_result(ty: &kt_front::types::Type) -> bool {
+    matches!(ty, kt_front::types::Type::Class { id, nullable: false, .. } if id.internal_name() == "kotlin/Result")
+}
+
+/// A parameter, receiver or return type of a signature: a non-null `Result` is its `Object`.
+fn top_level_signature<'a>(
+    scope: &[(kt_front::types::TypeParamId, String)],
+    ty: &kt_front::types::Type,
+    parameter: bool,
+    module: &Module<'a>,
+) -> Result<String, String> {
+    if unboxed_result(ty) {
+        return Ok("Ljava/lang/Object;".to_owned());
+    }
+    generic_type(scope, ty, parameter, module)
+}
+
 fn generic_signature<'a>(
     symbol: &FunctionSymbol<'a>,
     names: &[String],
@@ -2042,8 +2060,11 @@ fn generic_signature<'a>(
     captured: &[(kt_front::types::Type, bool)],
     module: &Module<'a>,
 ) -> Result<Option<String>, String> {
+    // A non-null `kotlin.Result` is passed as its underlying `Object`, so its type arguments are not in
+    // the signature (derived from kotlinc output: `fun h(): Result<Int>` has no `Signature`).
     let generic = |ty: &kt_front::types::Type| {
-        code::has_type_arguments(ty) || code::scoped_type_parameter(ty, scope).is_some()
+        !unboxed_result(ty)
+            && (code::has_type_arguments(ty) || code::scoped_type_parameter(ty, scope).is_some())
     };
     // A shared local's `Ref$ObjectRef<T>` cell has a type argument; `Ref$IntRef` has none (row 15r44g3).
     let captured_generic = |(ty, shared): &(kt_front::types::Type, bool)| {
@@ -2098,7 +2119,7 @@ fn generic_signature<'a>(
         }
     }
     if let Some(receiver) = &symbol.receiver {
-        text.push_str(&generic_type(scope, receiver, true, module)?);
+        text.push_str(&top_level_signature(scope, receiver, true, module)?);
     }
     for value in &symbol.params {
         text.push_str(&match &value.vararg_element {
@@ -2106,11 +2127,16 @@ fn generic_signature<'a>(
                 format!("[{}", generic_type(scope, element, true, module)?)
             }
             Some(_) => code::parameter_descriptor(value)?,
-            None => generic_type(scope, &value.ty, true, module)?,
+            None => top_level_signature(scope, &value.ty, true, module)?,
         });
     }
     text.push(')');
-    text.push_str(&generic_type(scope, &symbol.return_type, false, module)?);
+    text.push_str(&top_level_signature(
+        scope,
+        &symbol.return_type,
+        false,
+        module,
+    )?);
     Ok(Some(text))
 }
 
@@ -3032,7 +3058,13 @@ pub fn lower_function<'a>(
             }
             | if synthetic { op::ACC_SYNTHETIC } else { 0 }
             | if abstract_member {
-                op::ACC_PUBLIC | op::ACC_ABSTRACT
+                // Kotlin: the abstract member keeps its visibility (`protected abstract fun` is
+                // `ACC_PROTECTED | ACC_ABSTRACT`, derived from kotlinc output: `sweep y34`).
+                (if effective_visibility == Visibility::Protected {
+                    op::ACC_PROTECTED
+                } else {
+                    op::ACC_PUBLIC
+                }) | op::ACC_ABSTRACT
             } else if is_static {
                 if private {
                     op::ACC_PRIVATE | op::ACC_STATIC | op::ACC_FINAL

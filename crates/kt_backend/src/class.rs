@@ -622,6 +622,9 @@ pub fn class<'a>(
         Vec::new();
     let mut delegate_inits: Vec<(String, String, &kt_front::check::CheckedDelegate<'_>)> =
         Vec::new();
+    // The `$$delegate_N` fields come before the class's other instance fields (derived from kotlinc output: `Square`
+    // of `: Shape by Rect(..)` with `val label`, `sweep y02`), so they are collected apart and put below.
+    let mut delegate_fields: Vec<FieldNode> = Vec::new();
     for (idx, delegate) in checked.delegates.iter().enumerate() {
         let reused = if let Expr::GetLocal { id, .. } = &delegate.expr {
             checked.super_locals.get(*id as usize).and_then(|local| {
@@ -668,7 +671,7 @@ pub fn class<'a>(
                     (d, sig)
                 }
             };
-            fields.push(FieldNode {
+            delegate_fields.push(FieldNode {
                 access: op::ACC_PRIVATE | op::ACC_FINAL | op::ACC_SYNTHETIC,
                 name: field_name.clone(),
                 descriptor: field_desc.clone(),
@@ -681,6 +684,13 @@ pub fn class<'a>(
             delegate_bindings.push((field_name, field_desc, delegate));
         }
     }
+    // After the leading static fields (an object's `INSTANCE`, derived from kotlinc output: `StdErrEvents`
+    // of `events.kt` has `INSTANCE` then `$$delegate_0`).
+    let delegate_at = fields
+        .iter()
+        .take_while(|field| field.access & op::ACC_STATIC != 0)
+        .count();
+    fields.splice(delegate_at..delegate_at, delegate_fields);
     let constructor_initializers: &[kt_front::check::CheckedProperty<'_>] = if object {
         &[]
     } else {
@@ -6665,14 +6675,6 @@ fn anonymous_class<'a>(
             continue;
         }
         let property = &initialized.symbol;
-        // kotlinc writes a `setX` for a non-private `var` of an anonymous object; rmt writes only the
-        // getter, so a write through the object (`pt.x = 5`) would call a missing method at run time.
-        if property.is_var && property.visibility != Visibility::Private && !overrides(property) {
-            return Err(format!(
-                "{}: a non-private `var` of an anonymous object is not lowered yet (row 15u35l1)",
-                property.name
-            ));
-        }
         let descriptor = code::descriptor(&property.ty)?;
         property_fields.push(FieldNode {
             access: if property.is_var {
@@ -6709,7 +6711,12 @@ fn anonymous_class<'a>(
             field_descriptor: anonymous_class_type(&property.ty).then(|| descriptor.clone()),
             // A `val` with a literal initializer sets `HAS_CONSTANT` (as a named class's does, `has_constant_initializer`).
             flags: (if private {
-                514
+                // A private `var` sets `IS_VAR` and `HAS_SETTER` too (no setter method is written).
+                514 | if property.is_var {
+                    IS_VAR_BIT | HAS_SETTER_BIT
+                } else {
+                    0
+                }
             } else if overriding {
                 (518 | OPEN_BITS)
                     | if property.is_var {
@@ -6719,6 +6726,15 @@ fn anonymous_class<'a>(
                     }
             } else if property.is_var {
                 518 | IS_VAR_BIT | HAS_SETTER_BIT
+            } else if !property.is_var && is_constant_initializer(initialized.initializer.as_ref())
+            {
+                // A `val` with a constant initializer carries its visibility bits with `HAS_CONSTANT`
+                // (as `const`-like named properties do, `class.rs` named class properties).
+                match property.visibility {
+                    Visibility::Protected => 516,
+                    Visibility::Internal => 512,
+                    _ => 518,
+                }
             } else {
                 0
             }) | if !property.is_var
@@ -6748,8 +6764,17 @@ fn anonymous_class<'a>(
             } else {
                 format!("(){descriptor}")
             },
-            setter_name: String::new(),
-            setter_descriptor: String::new(),
+            // A non-private `var` has a `setX` (kotlinc writes it; `setter_method`), named in the signature.
+            setter_name: if property.is_var && !private {
+                crate::code::setter_name(&property.name)
+            } else {
+                String::new()
+            },
+            setter_descriptor: if property.is_var && !private {
+                format!("({descriptor})V")
+            } else {
+                String::new()
+            },
         });
     }
     // The delegates of `I by expr` are private fields, set by the constructor (`$$delegate_N`).
@@ -6838,6 +6863,13 @@ fn anonymous_class<'a>(
         method.signature = generic_property_signature(&property.ty, &enclosing_scope, facades)?
             .map(|signature| format!("(){signature}"));
         methods.push(method);
+        // A non-private `var` has its `setX` after its getter, as a named class's (`class.rs:setter_method`).
+        if property.is_var {
+            let mut setter = setter_method(&name, line, property, &descriptor, facades);
+            setter.signature = generic_property_signature(&property.ty, &enclosing_scope, facades)?
+                .map(|signature| format!("({signature})V"));
+            methods.push(setter);
+        }
     }
     let mut signatures = Vec::new();
     let mut lambdas = constructor_lambdas;
@@ -9276,6 +9308,7 @@ pub fn enum_entry_constructor<'a>(
         .iter()
         .position(|name| name == entry)
         .ok_or_else(|| format!("enum {enum_name}: entry {entry} is not found"))?;
+    let mut entry_lambdas = Vec::new();
     match enum_checked.entry_calls.get(index).and_then(Option::as_ref) {
         Some(Expr::New {
             constructor, args, ..
@@ -9294,6 +9327,9 @@ pub fn enum_entry_constructor<'a>(
                     "enum {enum_name}: default arguments of an entry are not lowered yet (row 15u35d)"
                 ));
             }
+            // A lambda argument is a `private static` method of the entry's subclass, `_init_$lambda$N`, called by
+            // `invokedynamic` from the constructor (derived from kotlinc output, probe `d1`: `Op$MUL` holds `_init_$lambda$0`).
+            entry_lambdas = std::mem::take(&mut code.lambdas);
         }
         _ if parameter_descriptors.is_empty() => {}
         _ => {
@@ -9329,16 +9365,15 @@ pub fn enum_entry_constructor<'a>(
             code: Some(code.finish(end)),
         },
     );
+    class.methods.extend(entry_lambdas);
     Ok(())
 }
 
-/// The arguments of an entry's constructor call that are lowered in the entry's subclass: literals only; a lambda or a
-/// callable reference would be a class of the subclass in kotlinc, not lowered yet (row 15u35d).
+/// The arguments of an entry's constructor call that are lowered in the entry's subclass: a callable reference is
+/// not lowered yet (row 15u35d); a lambda is a method of the subclass.
 fn enum_constructor_arguments_are_lowered(args: &[kt_front::fir::Argument<'_>]) -> bool {
     args.iter().all(|argument| match argument {
-        kt_front::fir::Argument::Value(value) => {
-            !matches!(value, Expr::Lambda(_) | Expr::CallableReference { .. })
-        }
+        kt_front::fir::Argument::Value(value) => !matches!(value, Expr::CallableReference { .. }),
         _ => true,
     })
 }

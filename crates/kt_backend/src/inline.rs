@@ -93,6 +93,17 @@ fn expand_with<'a>(
                 code::checkcast_parameter(code, receiver, &descriptor, declared)?;
                 descriptor = wanted;
             }
+            // An `Array<IntArray>` receiver of an inline `Array<out T>` extension is cast to its erasure first
+            // (derived from kotlinc output, `sweep y08`: `cells.any { row -> v in row }` is `checkcast [Object;`,
+            // as `Array<String>` is not: `Array<String>.any` reads the field with no cast).
+            if extension
+                && descriptor.starts_with("[[")
+                && let Some(declared) = callee.receiver.as_ref()
+                && code::descriptor(declared).is_ok_and(|wanted| wanted == "[Ljava/lang/Object;")
+            {
+                code.insn(Insn::Type(op::CHECKCAST, "[Ljava/lang/Object;".to_owned()));
+                descriptor = "[Ljava/lang/Object;".to_owned();
+            }
             let slot = code.temporary(&descriptor);
             code.store(&descriptor, slot);
             Some((slot, descriptor, code.here()))
@@ -800,11 +811,25 @@ pub fn invoke_lambda<'a>(
     if copied {
         std::mem::swap(&mut code.body_lines, &mut code.copied_lines);
     }
+    // A `return@label` of the lambda leaves its body with its value, to the end of the body (as the library's
+    // inlined lambdas do, `library::inline_lambda_body`). Its descriptor is the lambda's result.
+    let lambda_label = code.new_label();
+    let lambda_result = if unit {
+        "V".to_owned()
+    } else {
+        code::descriptor(&lambda_return).unwrap_or_else(|_| "Ljava/lang/Object;".to_owned())
+    };
+    code.lambda_returns
+        .push((lambda.key, lambda_label, lambda_result.clone(), false));
     let value = if unit {
         lower_discarded(code, facades, &lambda.body).map(|()| "V".to_owned())
     } else {
         lower_value(code, facades, &lambda.body)
     };
+    let (_, _, _, returned_to) = code
+        .lambda_returns
+        .pop()
+        .expect("the lambda's return target is pushed");
     if copied {
         std::mem::swap(&mut code.body_lines, &mut code.copied_lines);
     }
@@ -828,6 +853,22 @@ pub fn invoke_lambda<'a>(
             ));
             value = wanted;
         }
+    }
+    if returned_to {
+        // A `return@label` of a `Unit` lambda of a user inline function is not lowered yet (row 15u35h3).
+        if unit {
+            return Err(format!(
+                "a return@label of an inlined Unit lambda of {} is not lowered yet (row 15u35h3, line {})",
+                code.callee, lambda.line
+            ));
+        }
+        if value != lambda_result {
+            return Err(format!(
+                "a return@label of an inlined lambda of {lambda_result} with a value of {value} is not lowered yet (row 15u35h3, line {})",
+                lambda.line
+            ));
+        }
+        code.mark(lambda_label);
     }
     if receiver {
         code.inline_receivers.remove(&lambda.key);
@@ -880,12 +921,18 @@ pub fn invoke_lambda<'a>(
         code.lambda_anchor = anchor;
         return Ok(value);
     }
-    code.line_forced(lambda_end);
-    code.op(op::NOP);
+    // A lambda with a `return@label` ends at its value, which the jumps reach: kotlinc writes no `nop` there
+    // (derived from kotlinc output, `inlinelabel15u35h3`).
+    if !returned_to {
+        code.line_forced(lambda_end);
+        code.op(op::NOP);
+    }
     let middle = code.here();
     code.close_scope(scope, middle);
     code.line_forced(call_virtual);
-    code.op(op::NOP);
+    if !returned_to {
+        code.op(op::NOP);
+    }
     code.swap_with_caller();
     code.lambda_anchor = anchor;
     Ok(value)
