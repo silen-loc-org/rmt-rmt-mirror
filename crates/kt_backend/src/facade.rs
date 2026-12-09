@@ -683,7 +683,7 @@ fn custom_property_setter<'a>(
             property.symbol.name
         ));
     }
-    code::setter_end_line(&mut code, &setter.body);
+    code::setter_end_line(&mut code, &setter.body, setter.expression);
     code.return_value("V");
     code.backing_field = None;
     let end = code.new_label();

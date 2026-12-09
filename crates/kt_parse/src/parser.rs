@@ -820,19 +820,29 @@ impl Parser {
         let mut getter = None;
         let mut setter = None;
         if !local {
-            for _ in 0..2 {
-                if self.at_op(";")
-                    && matches!(&self.look(1).tok, Tok::Ident(n) if n == "get" || n == "set")
-                {
-                    self.advance();
-                }
-                let Some(accessor) = self.attempt(|p| p.accessor()) else {
-                    break;
-                };
-                match accessor {
-                    (true, accessor) if getter.is_none() => getter = Some(accessor),
-                    (false, accessor) if setter.is_none() => setter = Some(accessor),
-                    _ => return Err(self.error("duplicate accessor")),
+            // Kotlin: compiler/psi/parser/src/org/jetbrains/kotlin/parsing/KotlinParsing.java:parseProperty
+            // A `;` followed by a newline ends the property (no accessors). Any other `;` after the
+            // initializer may come before the first accessor (`var y = 0; private set`). After a `= expr`
+            // accessor, a `;` may come before the next one (`parseFunctionBody` and `parsePropertyComponent`);
+            // a block body takes none (`get() { } ; set(v) { }` is refused). A `;` no accessor follows is
+            // left for the caller's end of statement.
+            if !(self.at_op(";") && self.look(1).newline_before) {
+                let mut semicolon_allowed = true;
+                for _ in 0..2 {
+                    let before = self.pos;
+                    if semicolon_allowed && self.at_op(";") {
+                        self.advance();
+                    }
+                    let Some((is_getter, accessor)) = self.attempt(|p| p.accessor()) else {
+                        self.pos = before;
+                        break;
+                    };
+                    semicolon_allowed = matches!(accessor.body, Some(FunctionBody::Expression(_)));
+                    match (is_getter, accessor) {
+                        (true, accessor) if getter.is_none() => getter = Some(accessor),
+                        (false, accessor) if setter.is_none() => setter = Some(accessor),
+                        _ => return Err(self.error("duplicate accessor")),
+                    }
                 }
             }
         }

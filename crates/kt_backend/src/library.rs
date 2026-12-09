@@ -5366,10 +5366,12 @@ fn expand_call<'a>(
         }
         index += 1;
     }
-    // An `int` that the expansion leaves in a local and the caller reads (`iload`) is no `Number`: the caller's
-    // unboxing (`checkcast Number; intValue`) after it goes. Derived from kotlinc output (probe `inlpair15u23`,
-    // `xs.sumBy { it * 2 }`: the lambda's `Int` result is stored and loaded with no unboxing). The pattern is
-    // invalid bytecode whatever the box scan does, so it is removed before the scan.
+    // A primitive that the expansion leaves in a local and the caller reads (`iload`, `lload`, `dload`) is no
+    // `Number`: the caller's unboxing (`checkcast Number; intValue`, `longValue`, `doubleValue`) after it goes.
+    // Derived from kotlinc output (probe `inlpair15u23`, `xs.sumBy { it * 2 }`: the lambda's `Int` result is
+    // stored and loaded with no unboxing; `s28`, `xs.sumOf { it.area() }` with a `Double` result: kotlinc
+    // reads `dload 8; dload 10; dadd` with no unboxing). The pattern is invalid bytecode whatever the box scan
+    // does, so it is removed before the scan.
     {
         let mut removed_flags: Option<Vec<bool>> = None;
         code.rewrite_insns_from(emit_start, |region| {
@@ -5386,15 +5388,30 @@ fn expand_call<'a>(
                     continue;
                 }
                 out.push(region[index].clone());
-                if let Insn::Var(op::ILOAD, _) = &region[index]
+                // The accessor of a primitive that the instruction leaves on the stack (`iload` reads `intValue`,
+                // `i2d` `doubleValue`): the cast of a primitive is invalid bytecode, so the pair goes.
+                let produced = match &region[index] {
+                    Insn::Var(op::ILOAD, _) => Some('I'),
+                    Insn::Var(op::LLOAD, _) => Some('J'),
+                    Insn::Var(op::DLOAD, _) => Some('D'),
+                    Insn::Op(opcode) => primitive_of_opcode(*opcode),
+                    _ => None,
+                };
+                let accessor = match produced {
+                    Some('I') => Some(("intValue", "()I")),
+                    Some('J') => Some(("longValue", "()J")),
+                    Some('D') => Some(("doubleValue", "()D")),
+                    _ => None,
+                };
+                if let Some((accessor, accessor_desc)) = accessor
                     && let Some(cast) = next(index)
                     && let Some(call) = next(cast)
                     && let Insn::Type(op::CHECKCAST, class) = &region[cast]
                     && let Insn::Method(op::INVOKEVIRTUAL, owner, name, desc, _) = &region[call]
                     && class == "java/lang/Number"
                     && owner == "java/lang/Number"
-                    && name == "intValue"
-                    && desc == "()I"
+                    && name == accessor
+                    && desc == accessor_desc
                 {
                     removed[cast] = true;
                     removed[call] = true;
@@ -7486,4 +7503,30 @@ fn discarded_value(lambda: &Lambda<'_>, value: &Expr<'_>) -> bool {
         && !matches!(&value.ty(), Type::Class { id, .. } if id.internal_name() == "kotlin/Unit")
         && matches!(value, Expr::Call { function, .. }
             if function.flags.inline && function.flags.body_class.is_some())
+}
+
+/// The primitive (`I`, `J` or `D`) that an opcode leaves on the stack, for the constants, the `int`,
+/// `long` and `double` arithmetic and the conversions to these three; `None` for any other opcode.
+/// The values are JVM opcodes (`kt_asm::opcodes`), grouped as the JVM orders them.
+fn primitive_of_opcode(opcode: i32) -> Option<char> {
+    match opcode {
+        // `iconst_0..iconst_5`, `lconst_0`, `lconst_1`, `dconst_0`, `dconst_1`
+        op::ICONST_0..=op::ICONST_5 => Some('I'),
+        op::LCONST_0 | op::LCONST_1 => Some('J'),
+        op::DCONST_0 | op::DCONST_1 => Some('D'),
+        // `iadd`..`dneg`: four types per operation, `int`, `long`, `float`, `double`
+        96..=119 => match (opcode - 96) % 4 {
+            0 => Some('I'),
+            1 => Some('J'),
+            3 => Some('D'),
+            _ => None,
+        },
+        // `i2l`, `i2d`, `l2i`, `l2d`, `f2l`, `f2d`, `d2i`, `d2l`, `i2b`, `i2c`, `i2s` (the `float` results aside)
+        op::I2L | op::I2D | op::L2D | op::D2L | op::F2L | op::F2D => match opcode {
+            op::I2L | op::D2L | op::F2L => Some('J'),
+            _ => Some('D'),
+        },
+        op::L2I | op::D2I | op::F2I | op::I2B | op::I2C | op::I2S => Some('I'),
+        _ => None,
+    }
 }

@@ -433,6 +433,8 @@ pub struct CheckedSetter<'a> {
     pub body: Expr<'a>,
     pub value: LocalId,
     pub field: LocalId,
+    /// Written as `set(v) = expr` (its block is synthetic), not as a `{ }` block.
+    pub expression: bool,
 }
 
 /// Checks every body of the module.
@@ -2340,6 +2342,7 @@ impl<'s, 'a> Checker<'s, 'a> {
                             },
                             value: value_local,
                             field,
+                            expression: true,
                         });
                     }
                 } else if let FunctionBody::Block(block) = written
@@ -2373,6 +2376,7 @@ impl<'s, 'a> Checker<'s, 'a> {
                             body: checked,
                             value,
                             field,
+                            expression: false,
                         });
                     }
                 }

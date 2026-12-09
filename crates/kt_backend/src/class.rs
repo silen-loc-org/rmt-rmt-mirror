@@ -1957,7 +1957,7 @@ fn custom_setter_method<'a>(
             property.name
         ));
     }
-    code::setter_end_line(&mut code, &setter.body);
+    code::setter_end_line(&mut code, &setter.body, setter.expression);
     code.return_value("V");
     code.backing_field = None;
     let end = code.new_label();
