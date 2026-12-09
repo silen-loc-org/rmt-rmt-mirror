@@ -2851,6 +2851,10 @@ fn expand_call<'a>(
             && const_receiver.is_some_and(|expr| {
                 matches!(expr, Expr::Call { .. }) && expr.line() != 0 && expr.line() < call_line
             }))
+        // An entry that repeats the line before it (the line written again after an inline call's
+        // cast) stays where it is: moved, it would be the last line again and not be written
+        // (`C(it.elementAt(0), it.elementAt(1))`, `eltcast15s4e`).
+        && !code.end_line_repeats()
         && code.take_line_at_end(call_line))
     .then_some(call_line)
     .or(field_receiver_line.map(|_| call_line));
@@ -5049,17 +5053,28 @@ fn expand_call<'a>(
     let merged_primitive =
         merges_values && result == OBJECT && expected.as_ref().is_some_and(|e| e.len() == 1);
     let mut line_before_cast = false;
+    // An `@InlineOnly` body without a lambda whose merged value is cast: its line is written after
+    // the cast only, and that entry is kotlinc's next mark (no reset is left behind).
+    let cast_line_only = merges_values
+        && library.inline_only
+        && lambda_invokes.is_empty()
+        && result_cast.is_some()
+        && receiver_cast.is_none()
+        && !merged_primitive;
     // A body with lines of its own (not `@InlineOnly`) ends on its own line: the call's line is
     // written after the cast only, at the next mark (derived from kotlinc output: `= m.getOrPut(k)
     // { N(k) }` has the line at the `areturn`); an `@InlineOnly` body's lines are the call's, so
-    // the line is before the cast and again after it (`Status(code, values.getOrElse(2) { "" })`).
+    // the line after its lambda is before the cast and again after it (`Status(code,
+    // values.getOrElse(2) { "" })`). Without a lambda, there is no line before the cast
+    // (`C(it.elementAt(0), ..)`, `eltcast15s4e`): kotlinc only resets its last line.
+    // Kotlin: compiler/backend/src/org/jetbrains/kotlin/codegen/inline/MethodInliner.kt:doInline
     if merges_values
         && !defer_call_line
         && !unit_expansion
         && !code.in_reference
         && (result_cast.is_some() || merged_primitive)
         && receiver_cast.is_none()
-        && (library.inline_only || merged_primitive)
+        && ((library.inline_only && !lambda_invokes.is_empty()) || merged_primitive)
     {
         code.line_again(call_line);
         if merged_primitive {
@@ -5138,7 +5153,8 @@ fn expand_call<'a>(
     // An initializer's line, marked before the cast, is kotlinc's last line again: no reset then
     // (derived from kotlinc output: `xs.find { }?.second` has no line on its null path).
     // So is the line written before the cast of a stored expansion (a constructor's argument).
-    code.line_reset_at = (!initializer_line && !line_before_cast).then(|| code.line_count());
+    code.line_reset_at =
+        (!initializer_line && !line_before_cast && !cast_line_only).then(|| code.line_count());
     if !defer_call_line && !unit_expansion {
         // Inside a condition (an elvis's left side), kotlinc writes the line at once.
         // Kotlin: compiler/ir/backend.jvm/codegen/src/org/jetbrains/kotlin/backend/jvm/codegen/ExpressionCodegen.kt:markLineNumberAfterInlineIfNeeded

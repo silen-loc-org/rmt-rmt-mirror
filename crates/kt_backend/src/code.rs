@@ -1031,6 +1031,12 @@ impl<'a> Code<'a> {
             .any(|insn| matches!(insn, Insn::Label(found) if *found == label))
     }
 
+    /// Whether the last line entry repeats the line of the entry before it.
+    pub fn end_line_repeats(&self) -> bool {
+        let count = self.lines.len();
+        count >= 2 && self.lines[count - 1].1 == self.lines[count - 2].1
+    }
+
     /// Removes the line entry of `line` that is at the end of the code, and reports whether it did.
     pub fn take_line_at_end(&mut self, line: u32) -> bool {
         let before = self.lines.len();
