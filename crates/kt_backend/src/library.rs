@@ -677,6 +677,7 @@ pub fn inlined_class<'a>(
                             inline_only: false,
                             extension: false,
                             body_start: false,
+                            body_same_line: true,
                             reused: Vec::new(),
                         },
                     )?;
@@ -759,6 +760,7 @@ pub fn inlined_class<'a>(
                                     inline_only: false,
                                     extension: false,
                                     body_start: false,
+                                    body_same_line: true,
                                     reused: Vec::new(),
                                 },
                             )?;
@@ -6190,6 +6192,7 @@ fn expand_call<'a>(
                     extension: function.receiver.is_some(),
                     fake_line: (library.inline_only && same_line_lambda)
                         .then(|| fake_line(facades, code.file, call_line)),
+                    body_same_line: same_line_lambda,
                     inline_only: library.inline_only,
                     // The library runs nothing before the `invoke` but loads (`run`, not the `nop`
                     // and `Result.Companion` of `runCatching`'s `try`, nor `require`'s test).
@@ -7591,19 +7594,12 @@ fn lambda_ends_with_assignment(lambda: &Lambda<'_>) -> bool {
     matches!(&*lambda.body, Expr::Block { statements, .. } if matches!(statements.last(), Some(Statement::Expr(Expr::SetLocal { .. }))))
 }
 
-fn lambda_unit_try_end(lambda: &Lambda<'_>) -> Option<u32> {
+fn lambda_unit_end(lambda: &Lambda<'_>) -> Option<u32> {
     if !is_unit_result(lambda) {
         return None;
     }
     match &*lambda.body {
-        Expr::Block {
-            statements,
-            end_line,
-            ..
-        } if *end_line != 0 => match statements.last() {
-            Some(Statement::Expr(Expr::Try { .. })) => Some(*end_line),
-            _ => None,
-        },
+        Expr::Block { end_line, .. } if *end_line != 0 => Some(*end_line),
         _ => None,
     }
 }
@@ -8004,6 +8000,8 @@ struct LambdaHints<'h> {
     inline_only: bool,
     /// Whether the called library function is an extension (it has a receiver).
     extension: bool,
+    /// Whether the lambda's body starts on the call's line (`run { x }` on one line).
+    body_same_line: bool,
     /// Whether the library's `invoke` is the first thing its body runs (only loads before it).
     body_start: bool,
     /// For each parameter, a slot of an earlier lambda's frame that kotlinc's `LocalVariablesSorter`
@@ -8065,6 +8063,7 @@ fn inline_lambda_body<'a>(
         inline_only,
         extension,
         body_start,
+        body_same_line,
         reused,
         declared_result,
     } = hints;
@@ -8322,6 +8321,7 @@ fn inline_lambda_body<'a>(
     // `runCatching { }`, whose `try` runs `Result.Companion` before the `invoke`, has none either).
     if inline_only
         && body_start
+        && body_same_line
         && lambda_parameters.is_empty()
         && !receiver
         && !extension
@@ -8628,15 +8628,22 @@ fn inline_lambda_body<'a>(
             // A body that ends with a `try` statement ends on the lambda's closing `}` line, not the
             // call's (`with(x) { try { .. } catch .. finally { .. } }`, derived from kotlinc output,
             // `handlelines15s7h`).
-            if let Some(line) = lambda_unit_try_end(lambda).or(call_line) {
+            // A body that ends with an assignment has its locals end before its one `nop` (derived from
+            // kotlinc output, probes `c6`, `c1a`: `$i$a$-run` is `iload; iadd; istore` only).
+            let assignment = lambda_ends_with_assignment(lambda);
+            if assignment {
+                let body_end = code.here();
+                code.close_lambda_scope(scope, body_end, parameter_start);
+            }
+            if let Some(line) = lambda_unit_end(lambda).or(call_line) {
                 raw_line(code, line);
             }
             code.op(op::NOP);
             // The locals end before the second `nop`, which has the call's line again, and the return
             // (`goto`) too.
-            let body_end = code.here();
-            code.close_lambda_scope(scope, body_end, parameter_start);
-            if !lambda_ends_with_assignment(lambda) {
+            if !assignment {
+                let body_end = code.here();
+                code.close_lambda_scope(scope, body_end, parameter_start);
                 if let Some(line) = call_line {
                     raw_line(code, line);
                 }

@@ -504,6 +504,16 @@ fn descriptor_of(text: &str, is_result: bool) -> Option<String> {
         "String" | "java.lang.String" => "Ljava/lang/String;",
         "CharSequence" | "java.lang.CharSequence" => "Ljava/lang/CharSequence;",
         "Object" | "java.lang.Object" => "Ljava/lang/Object;",
+        // The boxed primitives (`Integer ai(int)`): a reference to the wrapper class, read as a platform `Int!`
+        // (derived from kotlinc output, probe `j1`, row 15r35aq10a).
+        "Integer" | "java.lang.Integer" => "Ljava/lang/Integer;",
+        "Long" | "java.lang.Long" => "Ljava/lang/Long;",
+        "Double" | "java.lang.Double" => "Ljava/lang/Double;",
+        "Float" | "java.lang.Float" => "Ljava/lang/Float;",
+        "Short" | "java.lang.Short" => "Ljava/lang/Short;",
+        "Byte" | "java.lang.Byte" => "Ljava/lang/Byte;",
+        "Character" | "java.lang.Character" => "Ljava/lang/Character;",
+        "Boolean" | "java.lang.Boolean" => "Ljava/lang/Boolean;",
         _ => return None,
     };
     Some(descriptor.to_owned())

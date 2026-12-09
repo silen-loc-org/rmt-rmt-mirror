@@ -2590,7 +2590,8 @@ pub fn lower_function<'a>(
     // with the call's value: it returns that value, where a block body ends with its `return`.
     let value_block = return_descriptor != "V"
         && matches!(&function.body.body, Some(Expr::Block { statements, .. })
-            if matches!(statements.last(), Some(Statement::Expr(value)) if !code::is_nothing(&value.ty())));
+            if matches!(statements.last(), Some(Statement::Expr(value))
+                if !code::is_nothing(&value.ty()) && !code::ends_with_finally_return(value)));
     // A `tailrec` function's body starts at a loop head, which its tail calls jump to after storing
     // their arguments into the parameters (kotlinc's `TailrecLowering`; `tailrec.rs`).
     if let Some(body) = function.body.body.as_ref().filter(|_| symbol.flags.tailrec) {
@@ -2879,7 +2880,9 @@ pub fn lower_function<'a>(
     let code_node = code.finish(end);
 
     // kotlinc writes no nullability annotations on the members of an anonymous object.
-    let annotated = !instance.is_some_and(|class| facades.is_anonymous(class));
+    // (derived from kotlinc output: an enum entry's body is annotated, `E$A.toString` of probe `en1`.)
+    let annotated = !instance
+        .is_some_and(|class| facades.is_anonymous(class) && !facades.is_enum_entry_body(class));
     // A function with a reified type parameter is synthetic, and kotlinc does not annotate it.
     let reified = symbol.type_params.iter().any(|id| facades.is_reified(*id));
     // Kotlin: compiler/ir/backend.jvm/codegen/src/org/jetbrains/kotlin/backend/jvm/codegen/FunctionCodegen.kt:calculateMethodFlags

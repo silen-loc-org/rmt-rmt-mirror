@@ -3316,11 +3316,10 @@ fn enum_class<'a>(
     let enum_constructor_descriptor = format!("(Ljava/lang/String;I{parameter_descriptors})V");
     let entries = &symbol.enum_entries;
     // An enum with an entry body, or with an abstract member, is abstract: its entries are subclasses.
-    let abstract_enum = !symbol.enum_entry_bodies.is_empty()
-        || checked
-            .functions
-            .iter()
-            .any(|function| function.symbol.modality == Modality::Abstract);
+    let abstract_enum = checked
+        .functions
+        .iter()
+        .any(|function| function.symbol.modality == Modality::Abstract);
     let companion_info = match (&symbol.companion, companion) {
         (None, _) => None,
         (Some(_), Some(companion))
@@ -3585,7 +3584,8 @@ fn enum_class<'a>(
         },
     )?;
     methods.extend(lambdas);
-    if abstract_enum {
+    // The synthetic constructor with the `DefaultConstructorMarker` is the superclass call of an entry's body.
+    if abstract_enum || !symbol.enum_entry_bodies.is_empty() {
         methods.push(enum_marker_constructor(
             &name,
             &enum_constructor_descriptor,
@@ -3720,8 +3720,12 @@ fn enum_class<'a>(
         access: if private { 0 } else { op::ACC_PUBLIC }
             | if abstract_enum {
                 op::ACC_ABSTRACT
-            } else {
+            } else if symbol.enum_entry_bodies.is_empty() {
+                // An enum whose entries have bodies is open, not final (derived from kotlinc output: `public class E`
+                // of probe `en1`, `enumbody15u14b15b` is final).
                 op::ACC_FINAL
+            } else {
+                0
             }
             | op::ACC_SUPER
             | op::ACC_ENUM,
@@ -6668,6 +6672,18 @@ fn anonymous_class<'a>(
     let public_inline = checked.enclosing.as_ref().is_some_and(|function| {
         function.flags.inline && function.visibility == kt_front::symbols::Visibility::Public
     });
+    // An enum entry's body with initializers or `init` blocks: its constructor takes the name and the ordinal (see
+    // `anonymous_constructor`). Entries with captured values or delegates are not lowered this way.
+    let entry_body = !checked.init_blocks.is_empty()
+        || checked
+            .property_initializers
+            .iter()
+            .any(|initialized| initialized.initializer.is_some());
+    let enum_entry = if entry_body && captured_values.is_empty() && delegate_inits.is_empty() {
+        enum_entry_super(checked, facades)
+    } else {
+        None
+    };
     let (constructor, constructor_lambdas) = anonymous_constructor(
         &name,
         match symbol.origin {
@@ -6685,6 +6701,7 @@ fn anonymous_class<'a>(
         }),
         &checked.property_initializers,
         &checked.init_blocks,
+        enum_entry.as_deref(),
         facades,
     )?;
     let mut methods = vec![constructor];
@@ -7278,6 +7295,7 @@ fn anonymous_constructor<'a>(
     super_call: Option<&Expr<'a>>,
     initializers: &[kt_front::check::CheckedProperty<'a>],
     init_blocks: &[(u32, u32, kt_front::fir::Body<'a>)],
+    enum_entry: Option<&str>,
     facades: &Module<'a>,
 ) -> Result<(MethodNode, Vec<MethodNode>), String> {
     let mut code = Code::default();
@@ -7293,6 +7311,14 @@ fn anonymous_constructor<'a>(
             code.anonymous_parameter(&parameter.parameter, &parameter.descriptor, start)
         })
         .collect();
+    // An enum entry's body with initializers takes the entry's name and ordinal, and calls the enum's constructor
+    // with them (derived from kotlinc output, `E$A.<init>(String, int)` of probe `en1`, fixture `enumbody15u14b15d`).
+    let enum_slots = enum_entry.map(|_| {
+        (
+            code.anonymous_parameter("$enum$name", "Ljava/lang/String;", start),
+            code.anonymous_parameter("$enum$ordinal", "I", start),
+        )
+    });
     let signature = captured
         .iter()
         .any(|parameter| parameter.generic.is_some())
@@ -7326,7 +7352,22 @@ fn anonymous_constructor<'a>(
         }
     }
     code.line(line);
-    super_constructor_call(&mut code, line, super_call, &[], facades)?;
+    match (enum_entry, enum_slots) {
+        (Some(enum_name), Some((name_slot, ordinal_slot))) => {
+            code.insn(Insn::Var(op::ALOAD, 0));
+            code.load("Ljava/lang/String;", name_slot);
+            code.load("I", ordinal_slot);
+            code.op(op::ACONST_NULL);
+            code.insn(Insn::Method(
+                op::INVOKESPECIAL,
+                enum_name.to_owned(),
+                "<init>".to_owned(),
+                "(Ljava/lang/String;ILkotlin/jvm/internal/DefaultConstructorMarker;)V".to_owned(),
+                false,
+            ));
+        }
+        _ => super_constructor_call(&mut code, line, super_call, &[], facades)?,
+    }
     // A delegate is evaluated from the captured values, and stored in its field.
     for (field_name, field_desc, delegate) in delegate_inits {
         let receiver = captured
@@ -7377,7 +7418,11 @@ fn anonymous_constructor<'a>(
     let end = code.new_label();
     code.mark(end);
     let lambdas = std::mem::take(&mut code.lambdas);
-    let descriptor: String = captured.iter().map(|p| p.descriptor.as_str()).collect();
+    let descriptor: String = if enum_entry.is_some() {
+        "Ljava/lang/String;I".to_owned()
+    } else {
+        captured.iter().map(|p| p.descriptor.as_str()).collect()
+    };
     let constructor = MethodNode {
         access: if public_inline { op::ACC_PUBLIC } else { 0 },
         name: "<init>".to_owned(),
@@ -9048,6 +9093,19 @@ pub fn enum_entry_constructor(class: &mut ClassNode, enum_name: &str, line: u32)
             code: Some(code.finish(end)),
         },
     );
+}
+
+/// The constructor of an enum entry's body with initializers (`anonymous_constructor` in `enum_entry` mode) is
+/// package-private, with the `()V` signature, and the class is final (derived from kotlinc output, `en1`).
+pub fn enum_entry_body_constructor(class: &mut ClassNode) {
+    class.access = op::ACC_FINAL | op::ACC_SUPER;
+    for method in class
+        .methods
+        .iter_mut()
+        .filter(|method| method.name == "<init>")
+    {
+        method.signature = Some("()V".to_owned());
+    }
 }
 
 /// The enum and the entry name of an enum entry's subclass, read from its supertype and its name (`Op$PLUS`).

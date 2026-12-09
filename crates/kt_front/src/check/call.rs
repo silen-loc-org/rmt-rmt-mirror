@@ -150,6 +150,18 @@ impl<'s, 'a> Checker<'s, 'a> {
             {
                 PreValue::Integer(value)
             }
+            // An integer literal expression (`f(1 + 2)`) is an integer literal type, which takes a `Long` parameter
+            // (derived from kotlinc output, probe `l1`).
+            ast::Expr::Binary { .. }
+                if super::expr::integer_literal_expression(value).is_some() =>
+            {
+                PreValue::Integer(value)
+            }
+            ast::Expr::If { .. } | ast::Expr::When { .. }
+                if super::expr::integer_literal_choice(value) =>
+            {
+                PreValue::Integer(value)
+            }
             ast::Expr::CallableReference { .. } | ast::Expr::AnonymousFunction(_) => {
                 PreValue::Deferred(value)
             }

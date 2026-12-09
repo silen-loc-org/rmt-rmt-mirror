@@ -277,7 +277,15 @@ impl<'s, 'a> Checker<'s, 'a> {
                 left,
                 right,
                 line,
-            } => self.binary(operator, left, right, expected, *line)?,
+            } => match long_literal_arithmetic(expr, expected) {
+                // An integer literal expression of an expected `Long` is a `Long` constant (kotlinc's integer literal type).
+                Some(value) => Expr::Const {
+                    value: Constant::Long(value as i64),
+                    ty: Type::simple(kotlin("Long")),
+                    line: *line,
+                },
+                None => self.binary(operator, left, right, expected, *line)?,
+            },
             ast::Expr::Is {
                 value,
                 negated,
@@ -4471,6 +4479,92 @@ fn has_final_type(session: &Session<'_>, ty: &Type) -> bool {
             .any(|bound| has_final_type(session, bound)),
         Type::Error => false,
     }
+}
+
+/// The value of an integer literal expression of an expected `Long` (`val x: Long = 1 + 2`, a `Long` parameter):
+/// kotlinc types such an expression as an integer literal type, which takes the expected type, so its value is a
+/// `Long` constant. `None` when the expected type is not `Long`, the expression is not made of unsuffixed literals
+/// (`+ - * / %`, parentheses, a prefix sign), it divides by zero, or its value leaves the `Long` range.
+/// Derived from kotlinc output, probes `m1` and `l1`.
+pub(crate) fn long_literal_arithmetic(expr: &ast::Expr, expected: Option<&Type>) -> Option<i128> {
+    let is_long = expected
+        .and_then(|t| t.class_id())
+        .is_some_and(|id| id.internal_name() == "kotlin/Long");
+    if !is_long {
+        return None;
+    }
+    let value = integer_literal_expression(expr)?;
+    (i128::from(i64::MIN)..=i128::from(i64::MAX))
+        .contains(&value)
+        .then_some(value)
+}
+
+/// The value of an expression of unsuffixed integer literals and arithmetic on them, with no overflow of `i128`.
+pub(crate) fn integer_literal_expression(expr: &ast::Expr) -> Option<i128> {
+    match expr {
+        ast::Expr::Integer { text, .. } if !text.ends_with(['L', 'u', 'U']) => {
+            let clean = text.replace('_', "");
+            if let Some(hex) = clean
+                .strip_prefix("0x")
+                .or_else(|| clean.strip_prefix("0X"))
+            {
+                i128::from_str_radix(hex, 16).ok()
+            } else if let Some(binary) = clean
+                .strip_prefix("0b")
+                .or_else(|| clean.strip_prefix("0B"))
+            {
+                i128::from_str_radix(binary, 2).ok()
+            } else {
+                clean.parse().ok()
+            }
+        }
+        ast::Expr::Parenthesized(inner) => integer_literal_expression(inner),
+        ast::Expr::Prefix {
+            operator, operand, ..
+        } if operator == "-" => integer_literal_expression(operand).map(|value| -value),
+        ast::Expr::Binary {
+            operator,
+            left,
+            right,
+            ..
+        } => {
+            let left = integer_literal_expression(left)?;
+            let right = integer_literal_expression(right)?;
+            match operator.as_str() {
+                "+" => left.checked_add(right),
+                "-" => left.checked_sub(right),
+                "*" => left.checked_mul(right),
+                "/" => left.checked_div(right),
+                "%" => left.checked_rem(right),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Whether an `if` or `when` expression whose every result is an integer literal expression (`if (c) 1 else 2`)
+/// is an integer literal type, which takes the type its context expects (`f(if (c) 1 else 2)` of a `Long`
+/// parameter). Derived from kotlinc output, probe `n3`.
+pub(crate) fn integer_literal_choice(expr: &ast::Expr) -> bool {
+    match expr {
+        ast::Expr::If {
+            then,
+            otherwise: Some(otherwise),
+            ..
+        } => integer_literal_choice_branch(then) && integer_literal_choice_branch(otherwise),
+        ast::Expr::When { entries, .. } => {
+            entries.iter().any(|entry| entry.conditions.is_empty())
+                && entries
+                    .iter()
+                    .all(|entry| integer_literal_choice_branch(&entry.body))
+        }
+        _ => false,
+    }
+}
+
+fn integer_literal_choice_branch(expr: &ast::Expr) -> bool {
+    integer_literal_expression(expr).is_some() || integer_literal_choice(expr)
 }
 
 /// An integer literal, typed by its suffix and by the type its context expects.

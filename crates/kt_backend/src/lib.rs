@@ -221,21 +221,30 @@ fn compile_pass<'a>(
             let mut class = lowered?;
             // The subclass of an enum entry with a body has the entry's constructor (`Op$PLUS(String, int)`).
             if let Some(enum_name) = class::enum_entry_super(checked, &shared) {
-                // The constructor above replaces the subclass's own `<init>`, which is where its property
-                // initializers and `init` blocks are written: such a body would read the defaults (`a0` for
-                // `private val z = 5`, kotlinc `a5`). Refused, not lowered (row 15u14b15c).
+                // An entry body with property initializers or `init` blocks has its own `<init>`, which takes the name and
+                // the ordinal and calls the enum's constructor with them (`class::anonymous_constructor`; derived from
+                // kotlinc output, probe `en1`). Other bodies get the constructor `enum_entry_constructor` writes.
                 if !checked.init_blocks.is_empty()
                     || checked
                         .property_initializers
                         .iter()
                         .any(|p| p.initializer.is_some())
                 {
-                    return Err(format!(
-                        "{}: an enum entry body with a property initializer or an init block is not lowered yet (row 15u14b15c)",
-                        checked.symbol.id.internal_name()
-                    ));
+                    // A public property with an initializer in an entry body writes other metadata bytes than kotlinc's
+                    // (`X\u0086D` against `X\u0080@` in `d1`, probe `v2`): refused until measured (row 15u14b15d1).
+                    if checked.property_initializers.iter().any(|p| {
+                        p.initializer.is_some()
+                            && p.symbol.visibility != kt_front::symbols::Visibility::Private
+                    }) {
+                        return Err(format!(
+                            "{}: a public property with an initializer in an enum entry body is not lowered yet (row 15u14b15d1)",
+                            checked.symbol.id.internal_name()
+                        ));
+                    }
+                    class::enum_entry_body_constructor(&mut class);
+                } else {
+                    class::enum_entry_constructor(&mut class, &enum_name, checked.line);
                 }
-                class::enum_entry_constructor(&mut class, &enum_name, checked.line);
             }
             shared.add_enum_mappings(&class.name);
             attach_source_map(&mut class, smap);

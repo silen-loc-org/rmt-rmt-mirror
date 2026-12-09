@@ -225,6 +225,9 @@ pub struct Module<'a> {
     class_members: HashMap<String, std::collections::HashSet<(String, String)>>,
     /// The internal names of the anonymous objects of the module.
     anonymous: std::collections::HashSet<String>,
+    /// The subclasses of enum entries with a body. They are local classes, and kotlinc annotates their members
+    /// (`E$A.toString` has `@NotNull`), unlike an anonymous object's.
+    enum_entry_bodies: HashSet<String>,
     /// The synthetic classes of the callable references lowered so far, written with their file.
     synthetic: RefCell<Vec<kt_asm::tree::ClassNode>>,
     /// The order in which the synthetic classes were added, by name.
@@ -419,6 +422,13 @@ impl<'a> Module<'a> {
             .iter()
             .flatten()
             .filter(|class| class.symbol.visibility == kt_front::symbols::Visibility::Local)
+            .map(|class| class.symbol.id.internal_name())
+            .collect();
+        let enum_entry_bodies = check
+            .classes
+            .iter()
+            .flatten()
+            .filter(|class| crate::class::enum_entry_of_symbol(&class.symbol).is_some())
             .map(|class| class.symbol.id.internal_name())
             .collect();
         let interface_defaults = check
@@ -719,6 +729,7 @@ impl<'a> Module<'a> {
             interface_defaults,
             class_members,
             anonymous,
+            enum_entry_bodies,
             synthetic: RefCell::new(Vec::new()),
             creations: RefCell::new(HashMap::new()),
             outers: RefCell::new(HashMap::new()),
@@ -1091,6 +1102,11 @@ impl<'a> Module<'a> {
     /// Whether a class is an anonymous object of the module.
     pub fn is_anonymous(&self, internal: &str) -> bool {
         self.anonymous.contains(internal)
+    }
+
+    /// Whether a class is the subclass of an enum entry with a body.
+    pub fn is_enum_entry_body(&self, internal: &str) -> bool {
+        self.enum_entry_bodies.contains(internal)
     }
 
     /// The default methods of an interface of the module: name and descriptor.

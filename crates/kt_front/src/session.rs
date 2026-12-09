@@ -1573,6 +1573,34 @@ impl<'a> Session<'a> {
             // The result of an overriding member takes the `Map` entry (`ConcurrentHashMap.merge`); its parameters do not.
             let result_entry = entry
                 .or_else(|| self.overridden_map_entry(class, &method.name, &method.descriptor));
+            // A Java varargs method (`ACC_VARARGS`) takes its last parameter as a `vararg` of the array's element
+            // type: `int...` is `vararg Int`, `T...` is `vararg T` (derived from kotlinc output, probes `s1`, `s11`).
+            let java_vararg_element = |index: usize| -> Option<Type> {
+                const ACC_VARARGS: u16 = 0x0080;
+                if method.access & ACC_VARARGS == 0 || index + 1 != parsed.params.len() {
+                    return None;
+                }
+                let JType::Array(element) = &parsed.params[index] else {
+                    return None;
+                };
+                Some(match element.as_ref() {
+                    JType::Primitive(code) => Type::simple(kotlin(match code {
+                        'B' => "Byte",
+                        'C' => "Char",
+                        'D' => "Double",
+                        'F' => "Float",
+                        'I' => "Int",
+                        'J' => "Long",
+                        'S' => "Short",
+                        _ => "Boolean",
+                    })),
+                    other => match self.java_type(other, &method_scope) {
+                        // The element of a platform array is its lower bound (`T!` is `T` for the element).
+                        Type::Flexible(lower, _) => *lower,
+                        ty => ty,
+                    },
+                })
+            };
             let params: Vec<ValueParam> = parsed
                 .params
                 .iter()
@@ -1583,7 +1611,7 @@ impl<'a> Session<'a> {
                         self.java_type(ty, &method_scope),
                         entry.and_then(|entry| entry.parameters.get(index).copied()),
                     ),
-                    vararg_element: None,
+                    vararg_element: java_vararg_element(index),
                     has_default: false,
                     crossinline: false,
                     noinline: false,
