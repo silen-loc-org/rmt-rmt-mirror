@@ -6155,6 +6155,19 @@ fn inline_lambda_body<'a>(
             slots[index] = offset;
             offset += if kind.wide() { 2 } else { 1 };
         }
+    } else if placeholder {
+        // Numbered on the lambda's node by `renumber_lambda_bodies`: the slots here take nothing from
+        // the frame (the body's locals skip none), and are used only if the body keeps its numbers.
+        let mut at = code.next_slot();
+        let order: Vec<usize> = if marker_first {
+            (0..below.len()).collect()
+        } else {
+            (0..below.len()).rev().collect()
+        };
+        for index in order {
+            slots[index] = at;
+            at += if below[index].wide() { 2 } else { 1 };
+        }
     } else if marker_first {
         for (index, kind) in below.iter().enumerate() {
             slots[index] = code.spill_temporary(kind.descriptor());
@@ -6543,7 +6556,7 @@ fn inline_lambda_body<'a>(
         if !discarded_unit {
             let body_end = code.here();
             code.close_lambda_scope(scope, body_end, parameter_start);
-            if !top_level && code.library_depth > 0 {
+            if !top_level && !placeholder && code.library_depth > 0 {
                 for (slot, kind) in &spills {
                     code.reserve_spilled(*slot, if kind.wide() { 2 } else { 1 });
                 }
@@ -6724,7 +6737,7 @@ fn inline_lambda_body<'a>(
         }
         let body_end = code.here();
         code.close_lambda_scope(scope, body_end, parameter_start);
-        if !top_level && code.library_depth > 0 {
+        if !top_level && !placeholder && code.library_depth > 0 {
             for (slot, kind) in &spills {
                 code.reserve_spilled(*slot, if kind.wide() { 2 } else { 1 });
             }

@@ -2613,6 +2613,52 @@ fn renumber_lambda_bodies(
                 }
                 numbered.remove(&index);
             }
+            // The body keeps its numbers: a spill then holds its slot from its store on, and the
+            // locals stored after it at or above that slot move up by its width, as if it had been
+            // reserved when it was made.
+            let placed: HashSet<usize> = eager.iter().map(|&(index, _)| index).collect();
+            let mut stores: Vec<(usize, i32, i32)> = eager
+                .iter()
+                .filter_map(|&(index, slot)| match insns[index] {
+                    Insn::Var(opcode, _) if is_store(opcode) => {
+                        Some((index, slot, if wide(opcode) { 2 } else { 1 }))
+                    }
+                    _ => None,
+                })
+                .collect();
+            stores.sort();
+            // A later spill in a slot already held takes it again (`Code::spill_temporary`).
+            let mut held: HashSet<i32> = HashSet::new();
+            stores.retain(|&(_, slot, _)| held.insert(slot));
+            let mut shifts: HashMap<usize, i32> = HashMap::new();
+            let mut local_shifts: HashMap<usize, i32> = HashMap::new();
+            for &(store, slot, size) in &stores {
+                for (index, insn) in insns.iter().enumerate().take(to).skip(store + 1) {
+                    if placed.contains(&index) {
+                        continue;
+                    }
+                    if let Insn::Var(_, at) | Insn::Iinc(at, _) = insn
+                        && *at >= slot
+                    {
+                        *shifts.entry(index).or_default() += size;
+                    }
+                }
+                for (at, local) in locals.iter().enumerate() {
+                    if local.index >= slot
+                        && position(&insns, local.start).is_some_and(|p| p > store && p < to)
+                    {
+                        *local_shifts.entry(at).or_default() += size;
+                    }
+                }
+            }
+            for (index, shift) in shifts {
+                if let Insn::Var(_, at) | Insn::Iinc(at, _) = &mut insns[index] {
+                    *at += shift;
+                }
+            }
+            for (at, shift) in local_shifts {
+                locals[at].index += shift;
+            }
             continue;
         }
         for (index, insn) in insns.iter_mut().enumerate().take(to).skip(from) {
