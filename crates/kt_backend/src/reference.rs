@@ -992,7 +992,18 @@ fn reference_value_of<'a>(
         None
     };
     let is_static = (is_static_reference(function) || library) && bound.is_none() && !constructor;
-    let facade = match (&function.owner, &function.origin, is_static) {
+    // A bound extension of a top-level function (`s::startsWith`) is called as a static method of its
+    // facade with the bound value as its receiver, so it has no declaring class.
+    // Kotlin: compiler/ir/backend.jvm/lower/src/org/jetbrains/kotlin/backend/jvm/lower/FunctionReferenceLowering.kt:FunctionReferenceBuilder.superClass
+    let bound_extension = bound.is_some()
+        && !constructor
+        && matches!(function.owner, Owner::Package { .. })
+        && function.receiver.is_some();
+    let facade = match (
+        &function.owner,
+        &function.origin,
+        is_static || bound_extension,
+    ) {
         (
             Owner::Package {
                 facade: Some(facade),
@@ -1000,7 +1011,7 @@ fn reference_value_of<'a>(
             },
             _,
             true,
-        ) if library => Some(facade.clone()),
+        ) if library || bound_extension => Some(facade.clone()),
         (_, kt_front::symbols::Origin::Source { file }, true) => Some(
             facades
                 .get(*file)
@@ -1011,7 +1022,7 @@ fn reference_value_of<'a>(
     };
     let declaring = match &function.owner {
         Owner::Class(declaring) => Some(declaring),
-        _ if is_static => None,
+        _ if is_static || bound_extension => None,
         _ => {
             return Err(format!(
                 "{}: a reference to a function that is not a member of a class is not lowered yet",
@@ -1020,7 +1031,19 @@ fn reference_value_of<'a>(
         }
     };
     // A `@JvmStatic` member of a companion is called on the companion, as a bound reference does.
-    if (function.receiver.is_some() && !is_library_reference(function))
+    // A bound extension takes the defaults of its parameters through `$default`, as a member does, so it is
+    // not `is_library_reference` (which refuses a default), but its receiver and parameters are references.
+    let bound_extension_ok = bound_extension
+        && function
+            .receiver
+            .as_ref()
+            .is_some_and(|receiver| code::descriptor(receiver).is_ok_and(|d| is_reference(&d)))
+        && function.params.iter().all(|parameter| {
+            parameter.vararg_element.is_none()
+                && (parameter.has_default
+                    || code::parameter_descriptor(parameter).is_ok_and(|d| is_reference(&d)))
+        });
+    if (function.receiver.is_some() && !is_library_reference(function) && !bound_extension_ok)
         || (function.flags.jvm_static && bound.is_none())
     {
         return Err(format!(
@@ -1406,6 +1429,10 @@ fn reference_class<'a>(
 ) -> Result<ClassNode, String> {
     let name = class.name;
     let function = class.function;
+    // A bound extension of a top-level function: a static method of its facade, bound to the receiver.
+    let bound_extension = class.bound
+        && matches!(function.owner, Owner::Package { .. })
+        && function.receiver.is_some();
     let jvm_name = if class.constructor {
         "<init>".to_owned()
     } else {
@@ -1731,7 +1758,14 @@ fn reference_class<'a>(
                 "receiver".to_owned(),
                 OBJECT.to_owned(),
             ));
-            invoke.insn(Insn::Type(op::CHECKCAST, class.owner.to_owned()));
+            // A bound extension's receiver is cast to the extension's receiver class, not to its facade.
+            let receiver_class = match (&function.owner, &function.receiver) {
+                (Owner::Package { .. }, Some(Type::Class { id, .. })) => {
+                    code::jvm_name(&id.internal_name())
+                }
+                _ => class.owner.to_owned(),
+            };
+            invoke.insn(Insn::Type(op::CHECKCAST, receiver_class));
             invoke.line(class.line);
         }
         for (slot, (parameter, _)) in slots.iter().zip(&parameters) {
@@ -1744,7 +1778,35 @@ fn reference_class<'a>(
             code::placeholder(&mut invoke, &code::descriptor(&parameter.ty)?)?;
             mask |= 1 << index;
         }
-        if let Some((_, prim_desc)) = primitive_receiver
+        if bound_extension {
+            // A bound extension is a static method of its facade, whose parameters are the receiver and
+            // the function type's, and its defaults are the `$default` method with the `mask` (no owner
+            // parameter, as a static method has none).
+            if mask == 0 {
+                invoke.insn(Insn::Method(
+                    op::INVOKESTATIC,
+                    class.owner.to_owned(),
+                    jvm_name.clone(),
+                    descriptor.to_owned(),
+                    false,
+                ));
+            } else {
+                invoke.push_int(mask);
+                invoke.op(op::ACONST_NULL);
+                invoke.insn(Insn::Method(
+                    op::INVOKESTATIC,
+                    class.owner.to_owned(),
+                    format!("{jvm_name}$default"),
+                    format!(
+                        "({}I{OBJECT}){member_return}",
+                        &descriptor[1..descriptor
+                            .rfind(')')
+                            .expect("a descriptor has a closing parenthesis")]
+                    ),
+                    false,
+                ));
+            }
+        } else if let Some((_, prim_desc)) = primitive_receiver
             && jvm_name == "toString"
             && descriptor == "()Ljava/lang/String;"
         {

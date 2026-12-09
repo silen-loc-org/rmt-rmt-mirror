@@ -1242,9 +1242,30 @@ fn movable_argument(facades: &Module<'_>, expr: &Expr<'_>) -> Option<bool> {
     }
 }
 
+/// The length of an in-place body's leading `new; dup` (a constructor's), after labels and parameter
+/// checks: kotlinc evaluates the arguments after it (`String(bytes, Charsets.UTF_8)`).
+// Kotlin: compiler/ir/backend.jvm/codegen/src/org/jetbrains/kotlin/backend/jvm/codegen/IrInlineCodegen.kt:genValueAndPut
+fn in_place_prefix_len(insns: &[Insn]) -> usize {
+    let mut at = 0;
+    let mut end = 0;
+    while at < insns.len() {
+        match &insns[at] {
+            Insn::Label(_) => at += 1,
+            Insn::Var(op::ALOAD, _) if is_parameter_check(insns, at) => at += 3,
+            Insn::Type(op::NEW, _) | Insn::Op(op::DUP) => {
+                at += 1;
+                end = at;
+            }
+            _ => break,
+        }
+    }
+    end
+}
+
 /// Whether the body starts (after labels and parameter checks) with the loads of its arguments, in
 /// order, one after the other.
-fn starts_with_argument_loads(code: &CodeNode, slot_of: &[u32]) -> bool {
+// With `after_new`, a constructor's `new; dup` may come before the loads.
+fn starts_with_argument_loads(code: &CodeNode, slot_of: &[u32], after_new: bool) -> bool {
     let insns = &code.insns;
     let mut index = 0;
     let mut next = 0;
@@ -1252,6 +1273,10 @@ fn starts_with_argument_loads(code: &CodeNode, slot_of: &[u32]) -> bool {
         match &insns[index] {
             Insn::Label(_) => index += 1,
             Insn::Var(op::ALOAD, _) if is_parameter_check(insns, index) => index += 3,
+            // A constructor's `new; dup` before its arguments: kotlinc allows instructions before a load
+            // (`String(bytes, Charsets.UTF_8)` is `new; dup; aload_0; getstatic; invokespecial`).
+            // Kotlin: compiler/backend/src/org/jetbrains/kotlin/codegen/inline/inlineArgumentsInPlace.kt:canInlineArgumentsInPlace
+            Insn::Type(op::NEW, _) | Insn::Op(op::DUP) if after_new && next == 0 => index += 1,
             Insn::Var(opcode, slot)
                 if (op::ILOAD..=op::ALOAD).contains(opcode) && *slot as u32 == slot_of[next] =>
             {
@@ -2737,7 +2762,8 @@ fn expand_call<'a>(
                 if !code::is_nullable(ty) && code::platform_text(value).is_some())
         })
         && can_inline_arguments_in_place(&library.code, &descriptors)
-        && starts_with_argument_loads(&library.code, &slot_of)
+        // A single argument is an alias or a constant receiver (`pattern.toRegex()`), not moved here.
+        && starts_with_argument_loads(&library.code, &slot_of, passed.len() > 1)
         && !requires_empty_stack(&library.code);
     let mut pushed_receiver: Option<String> = None;
     let mut deferred_call_line = false;
@@ -3191,6 +3217,21 @@ fn expand_call<'a>(
     // The descriptor of the value stored in each parameter's local, which a cast of the body to
     // the same class after its load leaves redundant.
     let mut stored_parameter_types: HashMap<u32, String> = HashMap::new();
+    // An in-place body's leading `new; dup` (a constructor's) is written before the arguments, which
+    // are evaluated after it (`String(bytes, Charsets.UTF_8)`: `new; dup; aload_0; getstatic;
+    // invokespecial`). The body starts after it.
+    // Kotlin: compiler/ir/backend.jvm/codegen/src/org/jetbrains/kotlin/backend/jvm/codegen/IrInlineCodegen.kt:genValueAndPut
+    let in_place_prefix_end = if in_place {
+        in_place_prefix_len(&library.code.insns)
+    } else {
+        0
+    };
+    for insn in library.code.insns[..in_place_prefix_end]
+        .iter()
+        .filter(|insn| matches!(insn, Insn::Type(..) | Insn::Op(_)))
+    {
+        code.insn(insn.clone());
+    }
     for (index, parameter) in passed.iter().enumerate() {
         if index == 0 && const_receiver.is_some() {
             continue;
@@ -3299,14 +3340,30 @@ fn expand_call<'a>(
                     // kotlinc marks the call's line before the first argument that is not a plain
                     // parameter load (`maxOf(x, 0)`: before the constant), so the body's start entry
                     // moves there.
+                    // An in-place argument after plain parameter loads is the first that is not one
+                    // (`String(this, Charsets.UTF_8)`: before the `getstatic`, derived from kotlinc output).
+                    // Kotlin: compiler/ir/backend.jvm/codegen/src/org/jetbrains/kotlin/backend/jvm/codegen/IrInlineCodegen.kt:genValueAndPut
+                    let first_non_plain_in_place = in_place
+                        && in_place_prefix_end > 0
+                        && !matches!(value, Expr::GetLocal { .. } | Expr::This { .. })
+                        && passed[..index].iter().all(|earlier| {
+                            matches!(
+                                earlier,
+                                Passed::Value(Expr::GetLocal { .. } | Expr::This { .. })
+                            )
+                        });
                     if library.inline_only
                         && !code.in_reference
                         && !defer_call_line
                         && index > 0
-                        && matches!(value, Expr::Const { .. })
+                        && (matches!(value, Expr::Const { .. }) || first_non_plain_in_place)
                         && !code.inside_condition
                     {
-                        code.line_before_non_load(call_line);
+                        if first_non_plain_in_place {
+                            code.line_before_in_place_argument(call_line);
+                        } else {
+                            code.line_before_non_load(call_line);
+                        }
                     }
                     let pushed = expression(code, facades, value);
                     if let Some(saved) = late_frame {
@@ -4169,7 +4226,11 @@ fn expand_call<'a>(
     {
         code.line_again(call_line);
     }
-    let mut index = 0;
+    let mut index = if in_place {
+        in_place_prefix_len(insns)
+    } else {
+        0
+    };
     while index < insns.len() {
         // kotlinc drops the `InlineMarker.finallyStart(1)` and `finallyEnd(1)` calls of a body's
         // `finally` when it splices the body (they only mark the copies of the `finally` block).

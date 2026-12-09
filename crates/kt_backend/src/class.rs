@@ -432,7 +432,8 @@ pub fn class<'a>(
             flexible: code::flexible_type_ref(&class_scope, &class_scope, &property.ty)?,
             backing_field_annotations: Vec::new(),
             jvm_flags: 0,
-            getter_name: if private || is_const {
+            // A private property's getter is in the metadata only when it has a body (kotlinc, fixture `privget15r19k`).
+            getter_name: if (private && !code::has_custom_getter(property)) || is_const {
                 String::new()
             } else {
                 getter.clone()
@@ -440,7 +441,7 @@ pub fn class<'a>(
             getter_descriptor: format!("(){descriptor}"),
             // A `var` has a setter, unless it is private (then its field is written directly).
             setter_name: if property.is_var
-                && !private
+                && (!private || code::has_custom_setter(property))
                 && (!code::private_setter(property) || code::has_custom_setter(property))
             {
                 setter_mangled
@@ -448,7 +449,7 @@ pub fn class<'a>(
                 String::new()
             },
             setter_descriptor: if property.is_var
-                && !private
+                && (!private || code::has_custom_setter(property))
                 && (!code::private_setter(property) || code::has_custom_setter(property))
             {
                 format!("({descriptor})V")
@@ -469,7 +470,11 @@ pub fn class<'a>(
             };
             signature.flags = flags | MUST_USE_PROPERTY;
         }
-        if property.visibility != Visibility::Private && !is_const {
+        // A private property has no getter method, unless it has a custom getter: then the getter is written,
+        // private (fixture `privget15r19k`).
+        if (property.visibility != Visibility::Private || code::has_custom_getter(property))
+            && !is_const
+        {
             getters.push((property.clone(), getter, descriptor));
         }
     }
@@ -644,6 +649,11 @@ pub fn class<'a>(
             .iter()
             .find(|initialized| initialized.symbol.name == property.name)
             .and_then(|initialized| initialized.getter.as_ref());
+        let getter_field = checked
+            .property_initializers
+            .iter()
+            .find(|initialized| initialized.symbol.name == property.name)
+            .and_then(|initialized| initialized.getter_field);
         let mut method = if property.modality == Modality::Abstract {
             MethodNode {
                 access: op::ACC_PUBLIC | op::ACC_ABSTRACT,
@@ -675,26 +685,27 @@ pub fn class<'a>(
                 object,
             )?
         } else {
-            getter_method(&name, line, property, getter, descriptor, body, facades)?
+            getter_method(
+                &name,
+                line,
+                property,
+                getter,
+                descriptor,
+                body,
+                getter_field,
+                facades,
+            )?
         };
         method.signature = generic_property_signature(&property.ty, &class_scope, facades)?
             .map(|signature| format!("(){signature}"));
         property_groups.insert(property.name.clone(), groups.len());
         groups.push((line, vec![method]));
     }
-    if let Some(property) = symbol
-        .properties
-        .iter()
-        .find(|p| p.is_var && p.visibility == Visibility::Private && code::has_custom_setter(p))
-    {
-        return Err(format!(
-            "{}: a custom setter of a private property is not lowered yet (row 15r19j)",
-            property.name
-        ));
-    }
+    // A private property has no setter method, unless it has a custom setter: then the setter is
+    // written, private (kotlinc, fixture `privset15r19k`).
     for property in symbol.properties.iter().filter(|p| {
         p.is_var
-            && p.visibility != Visibility::Private
+            && (p.visibility != Visibility::Private || code::has_custom_setter(p))
             && (!code::private_setter(p) || code::has_custom_setter(p))
     }) {
         let descriptor = code::descriptor(&property.ty)?;
@@ -711,13 +722,8 @@ pub fn class<'a>(
                     .map(|s| (s, &initialized.locals))
             });
         let mut method = match custom {
+            // An object's setter is an instance method that stores the static backing field (fixture `objset15r19k`).
             Some((setter, locals)) => {
-                if code::is_object_class(&name) {
-                    return Err(format!(
-                        "{}: a custom setter of an object is not lowered yet (row 15r19j)",
-                        property.name
-                    ));
-                }
                 custom_setter_method(&name, property, &descriptor, setter, locals, facades)?
             }
             None => setter_method(&name, line, property, &descriptor, facades),
@@ -1924,7 +1930,7 @@ fn custom_setter_method<'a>(
         owner: class.to_owned(),
         name: property.name.clone(),
         descriptor: descriptor.to_owned(),
-        is_static: false,
+        is_static: code::is_object_class(class),
     });
     let pushed = code::expression(&mut code, facades, &setter.body)?;
     if pushed != "V" {
@@ -1933,7 +1939,7 @@ fn custom_setter_method<'a>(
             property.name
         ));
     }
-    code::block_end_line(&mut code, &setter.body);
+    code::setter_end_line(&mut code, &setter.body);
     code.return_value("V");
     code.backing_field = None;
     let end = code.new_label();
@@ -1942,7 +1948,7 @@ fn custom_setter_method<'a>(
     if property.visibility == Visibility::Internal {
         name = format!("{name}${}", facades.module_suffix());
     }
-    let access = if code::private_setter(property) {
+    let access = if code::private_setter(property) || property.visibility == Visibility::Private {
         op::ACC_PRIVATE | op::ACC_FINAL
     } else if code::setter_visibility(property) == Some(Visibility::Protected) {
         op::ACC_PROTECTED
@@ -2076,6 +2082,7 @@ fn overridden_getter_descriptor(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn getter_method<'a>(
     class: &str,
     line: u32,
@@ -2083,6 +2090,7 @@ fn getter_method<'a>(
     getter: &str,
     descriptor: &str,
     body: Option<&Expr<'a>>,
+    getter_field: Option<kt_front::fir::LocalId>,
     facades: &Module<'a>,
 ) -> Result<MethodNode, String> {
     let mut code = Code::default();
@@ -2090,10 +2098,20 @@ fn getter_method<'a>(
     code.mark(start);
     code.this_local(class, start);
     match body {
-        // A getter written as `get() = expr` returns the expression.
+        // A getter written as `get() = expr` returns the expression. Its `field` is the member's backing
+        // field, static in an object (fixture `getblock15r19k`).
         Some(expr) => {
-            code.line(line);
+            // A getter's body is on the line of its expression or `return` (kotlinc, fixture `getblock15r19k`).
+            code.line(expr.line());
+            code.backing_field = getter_field.map(|local| code::BackingField {
+                local,
+                owner: class.to_owned(),
+                name: property.name.clone(),
+                descriptor: descriptor.to_owned(),
+                is_static: code::is_object_class(class),
+            });
             let mut pushed = code::expression(&mut code, facades, expr)?;
+            code.backing_field = None;
             // A primitive value returned from a getter whose descriptor is the boxed type (an override of
             // a `Long?` getter) is boxed, as kotlinc does.
             if pushed.len() == 1
@@ -3145,6 +3163,7 @@ fn enum_class<'a>(
             property,
             &crate::mangle::getter_name(&property.name, &property.ty),
             &descriptor,
+            None,
             None,
             facades,
         )?;
@@ -6066,7 +6085,16 @@ fn anonymous_class<'a>(
         let descriptor = code::descriptor(&property.ty)?;
         let getter = crate::mangle::getter_name(&property.name, &property.ty);
         let line = property.declaration.map_or(initialized.line, |d| d.line);
-        let mut method = getter_method(&name, line, property, &getter, &descriptor, None, facades)?;
+        let mut method = getter_method(
+            &name,
+            line,
+            property,
+            &getter,
+            &descriptor,
+            None,
+            None,
+            facades,
+        )?;
         method.invisible_annotations.clear();
         method.signature = generic_property_signature(&property.ty, &enclosing_scope, facades)?
             .map(|signature| format!("(){signature}"));

@@ -178,13 +178,6 @@ pub fn class<'a>(
     // `handler$lambda$0`, `second$lambda$0`).
     let mut lambda_groups: Vec<(u32, Vec<MethodNode>)> = Vec::new();
     for property in properties {
-        // A private property's accessors are not written, so a custom setter of one is not lowered yet.
-        if property.setter.is_some() && property.symbol.visibility == Visibility::Private {
-            return Err(format!(
-                "{}: a custom setter of a private property is not lowered yet (row 15r19j)",
-                property.symbol.name
-            ));
-        }
         let descriptor = code::descriptor(&property.symbol.ty)?;
         let line = property
             .symbol
@@ -263,13 +256,21 @@ pub fn class<'a>(
                     .collect(),
             });
         }
-        if property.symbol.visibility != Visibility::Private || computed {
+        // A private property has no getter; with a custom setter it has the setter alone, private
+        // (kotlinc, fixture `privset15r19k`).
+        // A private property with a custom getter has the getter as well (kotlinc, derived from kotlinc output,
+        // probe of `private var top = 3 get() = field * 2`).
+        if property.symbol.visibility != Visibility::Private
+            || computed
+            || code::has_custom_getter(&property.symbol)
+        {
             let (getter, getter_lambdas) = property_getter(facade, property, &descriptor, facades)?;
             lambda_groups.push((line, getter_lambdas));
             let mut group = vec![getter];
             // A `private set` has no setter method (kotlinc writes none for a default private setter).
             // A setter written with a body is a method even when private (row 15r19j).
             if property.symbol.is_var
+                && (property.symbol.visibility != Visibility::Private || property.setter.is_some())
                 && (!code::private_setter(&property.symbol) || property.setter.is_some())
             {
                 group.push(match &property.setter {
@@ -279,6 +280,15 @@ pub fn class<'a>(
                     None => property_setter(facade, property, &descriptor),
                 });
             }
+            members.push((line, group));
+        } else if let Some(setter) = &property.setter {
+            let group = vec![custom_property_setter(
+                facade,
+                property,
+                setter,
+                &descriptor,
+                facades,
+            )?];
             members.push((line, group));
         }
     }
@@ -415,7 +425,7 @@ pub fn class<'a>(
                 internal: property.symbol.visibility == Visibility::Internal,
                 mutable: property.symbol.is_var,
                 setter: (property.symbol.is_var
-                    && !private
+                    && (!private || code::has_custom_setter(&property.symbol))
                     && (!code::private_setter(&property.symbol)
                         || code::has_custom_setter(&property.symbol)))
                 .then(|| {
@@ -425,20 +435,19 @@ pub fn class<'a>(
                     )
                 }),
                 has_field: !(property.getter.is_some() && property.initializer.is_none()),
-                getter_flags: if (property.getter.is_some() && property.initializer.is_none())
-                    || property.delegate.is_some()
-                {
+                getter_flags: if property.getter.is_some() || property.delegate.is_some() {
                     0x40 | (crate::class::visibility_bits(property.symbol.visibility) << 1)
                 } else {
                     0
                 },
                 delegated: property.delegate.is_some(),
-                getter: (!private && !is_const).then(|| {
-                    (
-                        crate::mangle::getter_name(&property.symbol.name, &property.symbol.ty),
-                        getter_descriptor,
-                    )
-                }),
+                getter: ((!private || code::has_custom_getter(&property.symbol)) && !is_const)
+                    .then(|| {
+                        (
+                            crate::mangle::getter_name(&property.symbol.name, &property.symbol.ty),
+                            getter_descriptor,
+                        )
+                    }),
             })
         })
         .collect::<Result<Vec<_>, String>>()?;
@@ -664,12 +673,13 @@ fn custom_property_setter<'a>(
             property.symbol.name
         ));
     }
-    code::block_end_line(&mut code, &setter.body);
+    code::setter_end_line(&mut code, &setter.body);
     code.return_value("V");
     code.backing_field = None;
     let end = code.new_label();
     code.mark(end);
-    let private = code::private_setter(&property.symbol);
+    let private =
+        code::private_setter(&property.symbol) || property.symbol.visibility == Visibility::Private;
     Ok(MethodNode {
         access: if private {
             op::ACC_PRIVATE | op::ACC_STATIC | op::ACC_FINAL
@@ -736,7 +746,8 @@ fn property_getter<'a>(
         }
     }
     match &property.getter {
-        Some(getter) if property.initializer.is_none() => {
+        // A getter written as an expression reads the file's static field as `field` (fixture `topget15r19k`).
+        Some(getter) => {
             code.owner = facade.to_owned();
             code.function_name = format!("_get_{}_", property.symbol.name);
             code.enclosing_method = Some(name.clone());
@@ -747,7 +758,15 @@ fn property_getter<'a>(
             code.set_names(&property.locals);
             code.initializer_copy = Some(("special".to_owned(), name.clone()));
             code.line(getter.line());
+            code.backing_field = property.getter_field.map(|local| code::BackingField {
+                local,
+                owner: facade.to_owned(),
+                name: property.symbol.name.clone(),
+                descriptor: descriptor.to_owned(),
+                is_static: true,
+            });
             let pushed = code::expression(&mut code, facades, getter)?;
+            code.backing_field = None;
             if pushed != descriptor && !(pushed.starts_with('L') && descriptor.starts_with('L')) {
                 return Err(format!(
                     "{}: the getter does not have the type of the property",

@@ -1446,6 +1446,17 @@ impl<'a> Code<'a> {
     /// `iconst_0` (pc 1) and no entry at pc 0. Returns whether it moved.
     // Kotlin: compiler/ir/backend.jvm/codegen/src/org/jetbrains/kotlin/backend/jvm/codegen/IrInlineCodegen.kt:genValueAndPut
     pub fn line_before_non_load(&mut self, line: u32) -> bool {
+        self.move_line_before_loads(line, false)
+    }
+
+    /// `line_before_non_load` for an in-place argument: the body's `new; dup` and its parameter checks
+    /// may come before the entry (`String(this, Charsets.UTF_8)`: `line 1: 11` at the `getstatic`).
+    // Kotlin: compiler/ir/backend.jvm/codegen/src/org/jetbrains/kotlin/backend/jvm/codegen/IrInlineCodegen.kt:genValueAndPut
+    pub fn line_before_in_place_argument(&mut self, line: u32) -> bool {
+        self.move_line_before_loads(line, true)
+    }
+
+    fn move_line_before_loads(&mut self, line: u32, in_place: bool) -> bool {
         let mapped = self.map_line(line);
         let Some(&(label, last)) = self.lines.last() else {
             return false;
@@ -1462,12 +1473,21 @@ impl<'a> Code<'a> {
         };
         let only_loads = self.insns[at + 1..].iter().all(|insn| {
             matches!(insn, Insn::Label(_))
+                || (in_place && matches!(insn, Insn::Type(op::NEW, _) | Insn::Op(op::DUP)))
                 || matches!(insn, Insn::Var(op, _) if matches!(*op, op::ILOAD | op::LLOAD | op::FLOAD | op::DLOAD | op::ALOAD))
         });
         // Only the method's first entry: the expression body's return line at offset 0.
-        let at_start = self.insns[..at]
-            .iter()
-            .all(|insn| matches!(insn, Insn::Label(_)));
+        let at_start = self.insns[..at].iter().all(|insn| match insn {
+            Insn::Label(_) => true,
+            // A parameter check before it (`this`'s `checkNotNullParameter`) is not a statement.
+            Insn::Var(op::ALOAD, _) | Insn::Ldc(_) => in_place,
+            Insn::Method(op::INVOKESTATIC, owner, name, _, _) => {
+                in_place
+                    && owner == "kotlin/jvm/internal/Intrinsics"
+                    && name == "checkNotNullParameter"
+            }
+            _ => false,
+        });
         if !only_loads || !at_start || self.insns.len() == at + 1 {
             return false;
         }
@@ -7332,8 +7352,10 @@ fn package_property<'a>(
         .declaration
         .is_some_and(|declaration| declaration.delegate.is_some());
     // A property written with `get() = expr` and no initializer has no field: it is read through its getter.
+    // A getter written with a body is called too, with or without an initializer (kotlinc, fixture `topget15r19k`).
     let computed = symbol.declaration.is_some_and(|declaration| {
-        declaration.getter.is_some() && declaration.initializer.is_none()
+        has_custom_getter(symbol)
+            || (declaration.getter.is_some() && declaration.initializer.is_none())
     });
     if delegated && symbol.visibility == kt_front::symbols::Visibility::Private {
         // A private delegated property has no getter: its `Lazy` field is read, and its value unwrapped.
@@ -7502,9 +7524,12 @@ fn set_source_property<'a>(
     let owner_name = owner.internal_name();
     let inside = matches!(receiver, Expr::This { .. })
         && code.this_class.as_deref() == Some(owner_name.as_str());
+    // An object's own code with no receiver written (`n = 3`) is inside it too (fixture `objset15r19k`).
+    let in_object =
+        is_object_class(&owner_name) && code.this_class.as_deref() == Some(owner_name.as_str());
     // A property with a custom setter is assigned through the setter, from inside its class too; a
     // private one is called without virtual dispatch (`invokespecial`, fixture `setbody15r19j`).
-    if has_custom_setter(symbol) && inside {
+    if has_custom_setter(symbol) && (inside || in_object) {
         load_this(code, owner)?;
         let pushed = expression(code, facades, value)?;
         checkcast_parameter(code, value, &pushed, &symbol.ty)?;
@@ -7914,10 +7939,13 @@ fn get_property<'a>(
             }));
     // A public inline function's body reads its class's properties through their getters, as kotlinc does,
     // since its code is copied into other classes.
-    let through_getter = code.public_inline
+    // A property with a custom getter is read through it, inside its class too, private or not: a private
+    // getter with `invokespecial` (kotlinc, derived from kotlinc output, probes of `show() = y + 1`).
+    let through_getter = (code.public_inline
         && symbol.visibility != kt_front::symbols::Visibility::Private
         && matches!(receiver, Expr::This { .. })
-        && code.this_class.as_deref() == Some(owner.as_str());
+        && code.this_class.as_deref() == Some(owner.as_str()))
+        || has_custom_getter(symbol);
     let overriding = symbol
         .declaration
         .is_some_and(|d| d.modifiers.has("override"))
@@ -14697,6 +14725,18 @@ pub fn block_end_line<'a>(code: &mut Code<'a>, body: &Expr<'a>) {
     }
 }
 
+/// The line that ends a custom setter. A setter written as `set(v) = expr` is a block of one line: the
+/// return is on that line again, an entry of its own (kotlinc, fixture `setexpr15r19k`).
+pub fn setter_end_line<'a>(code: &mut Code<'a>, body: &Expr<'a>) {
+    if let Expr::Block { line, end_line, .. } = body
+        && line == end_line
+    {
+        code.line_forced(*end_line);
+    } else {
+        block_end_line(code, body);
+    }
+}
+
 /// The `setter_flags` of a property whose setter is not the default: `0x40`, with the setter's visibility bits
 /// (`66` for a `private set`). A setter with a body is not the default whatever its visibility
 /// (kotlinc `DescriptorSerializer.propertyProto`, derived from kotlinc output, fixtures `cvar15r19f`, `setbody15r19j`).
@@ -14727,6 +14767,15 @@ pub fn setter_parameter_name(property: &kt_front::symbols::PropertySymbol<'_>) -
     setter_visibility(property)
         .filter(|visibility| *visibility != property.visibility)
         .map(|_| "value".to_owned())
+}
+
+/// Whether a property's getter is written with a body (`get() { .. }` or `get() = expr`), which the getter
+/// method runs.
+pub fn has_custom_getter(property: &kt_front::symbols::PropertySymbol<'_>) -> bool {
+    property
+        .declaration
+        .and_then(|declaration| declaration.getter.as_ref())
+        .is_some_and(|getter| getter.body.is_some())
 }
 
 /// Whether a property's setter is written with a body (`set(v) { .. }`), which the setter method runs.
