@@ -2526,6 +2526,13 @@ impl<'s, 'a> Checker<'s, 'a> {
                         Some(checked?)
                     }
                     (None, Some(delegate)) => {
+                        // A local delegated property reads through the delegate's `getValue` on
+                        // each use; storing the delegate object as the value is wrong (a
+                        // `ClassCastException` at run time for `val n by lazy { .. }`).
+                        self.error(
+                            property.line,
+                            "a local delegated property is not lowered yet (row 15u35a)",
+                        );
                         let checked = self.expr(delegate, None)?;
                         let value_type = self.delegate_value_type(&checked.ty(), property.line)?;
                         let id = self.declare_local(
@@ -3385,7 +3392,7 @@ impl<'s, 'a> Checker<'s, 'a> {
         self.lambda_depth -= 1;
         let mut body = block_result?;
         // An increment of a local that is the lambda's result is lowered as kotlinc does (row 15r44c). An
-        // increment of a property as the result is not lowered yet.
+        // increment of a property as the result is not lowered yet (row 15r44c8: the receiver lambda's slot base differs).
         if let Expr::Block { statements, .. } = &body
             && let Some(Statement::Expr(Expr::IncDec { target, line, .. })) = statements.last()
             && !matches!(target.as_ref(), Expr::GetLocal { .. })

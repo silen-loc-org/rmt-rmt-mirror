@@ -59,6 +59,9 @@ pub struct MethodWriter {
     last_block: Option<usize>,
     current_block: Option<usize>,
     last_bytecode_offset: i32,
+    /// The first inconsistency found while the code is visited (row 15r44c7c): the reason, which
+    /// `visit_maxs` reports with the method's name. Later visits do not run the frame computation.
+    error: Option<String>,
 }
 
 /// A local variable's entry: its name, descriptor and optional generic signature, the labels that
@@ -137,6 +140,7 @@ impl MethodWriter {
             last_block: None,
             current_block: None,
             last_bytecode_offset: 0,
+            error: None,
         };
         let first = writer.new_label();
         writer.first_block = first;
@@ -174,6 +178,11 @@ impl MethodWriter {
         self.labels[block].frame.expect("a block has a frame")
     }
 
+    /// Records the first error of the method (row 15r44c7c); later errors are not kept.
+    fn fail(&mut self, reason: String) {
+        self.error.get_or_insert(reason);
+    }
+
     /// Runs `frame.execute` on the current block's frame.
     fn execute(
         &mut self,
@@ -182,12 +191,17 @@ impl MethodWriter {
         arg: i32,
         symbol: Option<&Symbol>,
     ) {
+        if self.error.is_some() {
+            return;
+        }
         let frame = self.current_frame_index();
         let mut cx = Context {
             symbols,
             labels: &mut self.labels,
         };
-        self.frames[frame].execute(&mut cx, opcode, arg, symbol);
+        if let Err(reason) = self.frames[frame].execute(&mut cx, opcode, arg, symbol) {
+            self.fail(reason);
+        }
     }
 
     fn add_successor(&mut self, info: i32, successor: usize) {
@@ -336,7 +350,8 @@ impl MethodWriter {
         if self.labels[label].is_resolved()
             && self.labels[label].bytecode_offset - self.offset() < i32::from(i16::MIN)
         {
-            panic!("a backward jump beyond 32 KiB is not supported yet");
+            self.fail("a backward jump beyond 32 KiB is not supported yet".to_owned());
+            return;
         }
         self.code.push(opcode as u8);
         let source = self.code.len() as i32 - 1;
@@ -366,8 +381,11 @@ impl MethodWriter {
     pub fn visit_label(&mut self, label: usize) {
         let offset = self.offset();
         let mut code = std::mem::take(&mut self.code);
-        self.labels[label].resolve(&mut code, &mut self.stack_map.data, offset);
+        let resolved = self.labels[label].resolve(&mut code, &mut self.stack_map.data, offset);
         self.code = code;
+        if let Err(reason) = resolved {
+            self.fail(reason);
+        }
         if let Some(current) = self.current_block {
             if self.labels[label].bytecode_offset == self.labels[current].bytecode_offset {
                 let flags = self.labels[label].flags & FLAG_JUMP_TARGET;
@@ -586,11 +604,24 @@ impl MethodWriter {
     }
 
     /// `visitMaxs`: the flow graph is complete; the frames and the maximum stack are computed.
-    pub fn visit_maxs(&mut self, symbols: &mut SymbolTable) {
-        self.compute_all_frames(symbols);
+    /// An inconsistency of the code (a stack depth that differs between paths, a bad slot, a
+    /// jump the writer cannot encode) is an error naming the method and the row (row 15r44c7c).
+    pub fn visit_maxs(&mut self, symbols: &mut SymbolTable) -> Result<(), String> {
+        let result = match self.error.take() {
+            Some(reason) => Err(reason),
+            None => self.compute_all_frames(symbols),
+        };
+        result.map_err(|reason| {
+            format!(
+                "cannot write method {}.{}{}: {reason} (row 15r44c7c)",
+                symbols.class_name(),
+                self.name,
+                self.descriptor
+            )
+        })
     }
 
-    fn compute_all_frames(&mut self, symbols: &mut SymbolTable) {
+    fn compute_all_frames(&mut self, symbols: &mut SymbolTable) -> frame::FrameResult<()> {
         for index in 0..self.handlers.len() {
             let handler = self.handlers[index].clone();
             let catch_name = handler
@@ -626,8 +657,8 @@ impl MethodWriter {
             access,
             &descriptor,
             max_locals,
-        );
-        self.accept_frame(symbols, first_frame);
+        )?;
+        self.accept_frame(symbols, first_frame)?;
         let mut list = first;
         self.labels[first].next_list_element = Some(EMPTY_LIST);
         let mut max_stack = 0;
@@ -655,7 +686,7 @@ impl MethodWriter {
                     .expect("a successor has a frame");
                 let source = self.frames[block_frame].clone();
                 let changed =
-                    source.merge_into(symbols, &mut self.frames[successor_frame], edge.info);
+                    source.merge_into(symbols, &mut self.frames[successor_frame], edge.info)?;
                 if changed && self.labels[successor].next_list_element.is_none() {
                     self.labels[successor].next_list_element = Some(list);
                     list = successor;
@@ -667,7 +698,7 @@ impl MethodWriter {
             let flags = self.labels[current].flags;
             if flags & (FLAG_JUMP_TARGET | FLAG_REACHABLE) == (FLAG_JUMP_TARGET | FLAG_REACHABLE) {
                 let frame_index = self.labels[current].frame.expect("a block has a frame");
-                self.accept_frame(symbols, frame_index);
+                self.accept_frame(symbols, frame_index)?;
             }
             if flags & FLAG_REACHABLE == 0 {
                 let next = self.labels[current].next_basic_block;
@@ -691,6 +722,7 @@ impl MethodWriter {
             block = self.labels[current].next_basic_block;
         }
         self.max_stack = max_stack;
+        Ok(())
     }
 
     /// `Handler.removeRange`: drops the part of each handler that lies in a dead block.
@@ -741,8 +773,16 @@ impl MethodWriter {
     }
 
     /// `Frame.accept`: writes a frame of the table.
-    fn accept_frame(&mut self, symbols: &mut SymbolTable, frame_index: usize) {
+    fn accept_frame(
+        &mut self,
+        symbols: &mut SymbolTable,
+        frame_index: usize,
+    ) -> frame::FrameResult<()> {
         let (offset, locals, stack) = self.frames[frame_index].abstract_frame(&self.labels);
+        // The types are checked before they are written, so that writing them cannot fail.
+        for &abstract_type in locals.iter().chain(&stack) {
+            frame::check_abstract_type(symbols, abstract_type)?;
+        }
         let frame_start = self.visit_frame_start(offset, locals.len() as i32, stack.len() as i32);
         for (k, value) in locals.iter().enumerate() {
             self.current_frame[frame_start + k] = *value;
@@ -751,6 +791,7 @@ impl MethodWriter {
             self.current_frame[frame_start + locals.len() + k] = *value;
         }
         self.visit_frame_end(symbols);
+        Ok(())
     }
 
     fn visit_frame_start(&mut self, offset: i32, locals: i32, stack: i32) -> usize {
@@ -860,8 +901,11 @@ impl MethodWriter {
         self.labels[next].frame = Some(frame_index);
         let mut code = std::mem::take(&mut self.code);
         let offset = code.len() as i32;
-        self.labels[next].resolve(&mut code, &mut self.stack_map.data, offset);
+        let resolved = self.labels[next].resolve(&mut code, &mut self.stack_map.data, offset);
         self.code = code;
+        if let Err(reason) = resolved {
+            self.fail(reason);
+        }
         let last = self.last_block.expect("a last block");
         self.labels[last].next_basic_block = Some(next);
         self.last_block = Some(next);

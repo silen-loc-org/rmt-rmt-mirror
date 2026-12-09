@@ -545,6 +545,9 @@ pub struct Code<'a> {
     /// Set by `platform_equality` for a local of a platform type compared with a primitive: the local is
     /// read as its wrapper, without the unboxing a read does (the `null` test needs the wrapper).
     pub(crate) keep_platform_wrapper: bool,
+    /// The address of the generic Java call an `==` keeps as its wrapper (`platform_equality`), so that the call
+    /// is read without its unboxing; only that call, not a receiver or argument of it.
+    pub(crate) keep_generic_wrapper: Option<usize>,
     /// Whether the inline call being lowered is such an argument (`library::expand`).
     pub(crate) erased_result: bool,
     /// Whether the inline call being lowered is the value of `println` (`erased_result` there writes no
@@ -4749,6 +4752,7 @@ fn expression_value<'a>(
         && pushed.starts_with('L')
         && crate::lambda::boxed(&wanted) == pushed
         && !(boxed_store && function.name != "valueOf" && matches!(expr.ty(), Type::Flexible(..)))
+        && code.keep_generic_wrapper != Some(std::ptr::from_ref(expr) as usize)
     {
         if function.name == "valueOf" {
             pushed = unbox_wrapper(code, &wanted);
@@ -4789,7 +4793,7 @@ fn expression_value<'a>(
         && (matches!(function.return_type, Type::Param { .. })
             || descriptor(&function.return_type).is_ok_and(|erased| erased == OBJECT_DESCRIPTOR))
         && pushed == OBJECT_DESCRIPTOR
-        && boxed_store
+        && (boxed_store || code.keep_generic_wrapper == Some(std::ptr::from_ref(expr) as usize))
         && matches!(function.origin, Origin::Java)
         && let Ok(wanted) = descriptor(&expr.ty())
         && !wanted.starts_with('L')
@@ -4814,6 +4818,23 @@ fn expression_value<'a>(
                     matches!(wanted.as_str(), "I" | "Z" | "C" | "J" | "D" | "F")
                 })))
     {
+        // A generic call kept as the wrapper of an `==` (`platform_equality`) is cast to it and not unboxed: the
+        // `==` tests the wrapper for `null` (derived from kotlinc output, probe e2: `it.next() == 2` is
+        // `checkcast Integer; iconst_2; istore; dup; ifnonnull`).
+        if code.keep_generic_wrapper == Some(std::ptr::from_ref(expr) as usize)
+            && matches!(expr.ty(), Type::Flexible(..))
+            && let Ok(prim) = descriptor(&expr.ty())
+            && matches!(prim.as_str(), "I" | "J")
+        {
+            let boxed = crate::lambda::boxed(&prim);
+            if pushed == OBJECT_DESCRIPTOR {
+                code.insn(Insn::Type(
+                    op::CHECKCAST,
+                    boxed[1..boxed.len() - 1].to_owned(),
+                ));
+            }
+            return Ok(boxed);
+        }
         // A value class result of an erased generic call is not a `Number`: `println` takes the `Object` as it
         // is (kotlinc: `first(); getstatic; swap; println(Object)`, derived from kotlinc output, fixture
         // uprint15u13f1 `println(listOf(5u).first())`); any other use reads it as `checkcast UInt; unbox-impl`.
@@ -4868,6 +4889,7 @@ fn expression_value<'a>(
             // derived from kotlinc output, probe `platprint15s4i12`).
             if let Expr::Call { function, .. } = expr
                 && code.template_part != std::ptr::from_ref(expr) as usize
+                && code.keep_generic_wrapper != Some(std::ptr::from_ref(expr) as usize)
                 && (matches!(function.origin, Origin::Java)
                     // A generic Kotlin call whose platform result is returned as a primitive is checked under
                     // its text too (`fun idcall(n: Int): Int = id(ai(n))`: `dup; ldc "id(...)";
@@ -10863,6 +10885,86 @@ fn add_increment<'a>(code: &mut Code<'a>, descriptor: &str, delta: i32) {
     }
 }
 
+/// `p.x++` on a public instance field of a Java class (`java.awt.Point.x`, row 15r44a1b): kotlinc reads and writes
+/// the field itself, with `getfield` and `putfield` on the receiver and no accessor. The postfix form keeps the old
+/// value in a temporary, the prefix form reads again after the write, as the accessor form does (`increment_member`).
+/// Derived from kotlinc output (probe `a1c`: a statement is `aload_0; getfield; istore_1; aload_0; iload_1; iconst_1;
+/// iadd; putfield`). Only a local or `this` receiver is lowered: any other needs a temporary, not measured.
+#[allow(clippy::too_many_arguments)]
+fn increment_java_field<'a>(
+    code: &mut Code<'a>,
+    facades: &Module<'a>,
+    symbol: &kt_front::symbols::PropertySymbol<'a>,
+    class: &ClassId,
+    receiver: &Expr<'a>,
+    function: &str,
+    prefix: bool,
+    discarded: bool,
+) -> Result<String, String> {
+    if !matches!(receiver, Expr::This { .. } | Expr::GetLocal { .. }) {
+        return Err(format!(
+            "{}: increment of this property is not lowered yet (row 15r44a1b)",
+            symbol.name
+        ));
+    }
+    let descriptor = descriptor(&symbol.ty)?;
+    if !is_numeric_primitive(&descriptor) {
+        return Err(format!(
+            "{}: increment of this property is not lowered yet (row 15r44e)",
+            symbol.name
+        ));
+    }
+    let owner = jvm_name(
+        &receiver_class(receiver)
+            .unwrap_or_else(|| class.clone())
+            .internal_name(),
+    );
+    let name = symbol.name.clone();
+    let delta: i32 = if function == "inc" { 1 } else { -1 };
+    let saved = code.save_slots();
+    let read = |code: &mut Code<'a>, facades: &Module<'a>| -> Result<(), String> {
+        expression(code, facades, receiver)?;
+        code.insn(Insn::Field(
+            op::GETFIELD,
+            owner.clone(),
+            name.clone(),
+            descriptor.clone(),
+        ));
+        Ok(())
+    };
+    let write = |code: &mut Code<'a>| {
+        code.insn(Insn::Field(
+            op::PUTFIELD,
+            owner.clone(),
+            name.clone(),
+            descriptor.clone(),
+        ));
+    };
+    if prefix {
+        expression(code, facades, receiver)?;
+        read(code, facades)?;
+        add_increment(code, &descriptor, delta);
+        write(code);
+        read(code, facades)?;
+        code.free_temporaries(saved);
+        return Ok(descriptor);
+    }
+    read(code, facades)?;
+    let temporary = code.temporary(&descriptor);
+    code.store(&descriptor, temporary);
+    expression(code, facades, receiver)?;
+    code.load(&descriptor, temporary);
+    add_increment(code, &descriptor, delta);
+    write(code);
+    if discarded {
+        code.free_temporaries(saved);
+        return Ok("V".to_owned());
+    }
+    code.load(&descriptor, temporary);
+    code.free_temporaries(saved);
+    Ok(descriptor)
+}
+
 /// `o.n++`, `this.n++`, `n++` in a member of its class, on a property of a class (row 15r44a). Inside
 /// the class, a final property with a default getter is read from its field, and one with a default
 /// setter is written to it. Otherwise the getter and setter are called on the receiver (`invokevirtual`),
@@ -10889,6 +10991,13 @@ fn increment_member<'a>(
     let Owner::Class(owner) = &symbol.owner else {
         return Err(refused("15r44a1b"));
     };
+    // A public instance field of a Java class (`p.x` of `java.awt.Point`) is read and written with `getfield` and
+    // `putfield` on the receiver, with no accessor.
+    if symbol.origin == Origin::Java && symbol.java_field && !symbol.is_static {
+        return increment_java_field(
+            code, facades, symbol, owner, receiver, function, prefix, discarded,
+        );
+    }
     let Origin::Source { .. } = symbol.origin else {
         return Err(refused("15r44a1b"));
     };
@@ -12860,6 +12969,19 @@ fn is_java_override_value(value: &Expr<'_>) -> bool {
         && matches!(&symbol.owner, Owner::Class(class) if special_builtin_getter(class, &symbol.name).is_some()))
 }
 
+/// Whether a type names a type parameter, itself or as an argument (`E`, `Iterator<E>`).
+fn mentions_type_param(ty: &Type) -> bool {
+    match ty {
+        Type::Param { .. } => true,
+        Type::Class { args, .. } => args.iter().any(|arg| match arg {
+            kt_front::types::TypeArg::Type(_, inner) => mentions_type_param(inner),
+            kt_front::types::TypeArg::Star => false,
+        }),
+        Type::Flexible(lower, upper) => mentions_type_param(lower) || mentions_type_param(upper),
+        Type::Error => false,
+    }
+}
+
 pub(crate) fn platform_text(value: &Expr<'_>) -> Option<String> {
     // A built-in `Map` property read on a Java class (`ConcurrentHashMap.values`) is a platform
     // value. Only those of `special_builtin_getter` are handled.
@@ -12914,6 +13036,21 @@ pub(crate) fn platform_text(value: &Expr<'_>) -> Option<String> {
         && !is_nullable(&value.ty())
     {
         return Some("getOrDefault(...)".to_owned());
+    }
+    // `ArrayList.removeAt(i)` is a built-in `MutableList` member of a Java receiver, whose result kotlinc
+    // checks as a platform value under its text (derived from kotlinc output, probes v2, v8; row 15u3b1).
+    if let Expr::Call {
+        function,
+        dispatch: Some(receiver),
+        ..
+    } = value
+        && matches!(function.origin, Origin::Builtin)
+        && function.name == "removeAt"
+        && receiver_class(receiver)
+            .is_some_and(|class| class.internal_name() == "java/util/ArrayList")
+        && !is_nullable(&value.ty())
+    {
+        return Some("removeAt(...)".to_owned());
     }
     if !matches!(value.ty(), Type::Flexible(..)) {
         return None;
@@ -15177,11 +15314,18 @@ fn call_member<'a>(
     };
     // A `super` call is not virtual; any other call goes to the receiver's static class, as kotlinc
     // names it even for a member inherited from a superclass.
+    // A `super` call to an interface's default method (`super.greet()` in a class that implements
+    // `Named`) names the interface with an `InterfaceMethodref`.
+    // Derived from kotlinc output (`invokespecial Named.greet` with `InterfaceMethodref`).
+    let mut super_of_interface = false;
     let (mut opcode, mut owner) = match receiver {
         Expr::Super {
             ty: Type::Class { id, .. },
             ..
-        } => (op::INVOKESPECIAL, id.internal_name()),
+        } => {
+            super_of_interface = owner_is_interface(facades, id);
+            (op::INVOKESPECIAL, id.internal_name())
+        }
         other => match erased_class(&other.ty()) {
             Some(id)
                 if owner_is_interface(facades, &id)
@@ -15287,7 +15431,7 @@ fn call_member<'a>(
         owner,
         name,
         descriptor.clone(),
-        opcode == op::INVOKEINTERFACE,
+        opcode == op::INVOKEINTERFACE || super_of_interface,
     ));
     let returned = descriptor[descriptor
         .rfind(')')
@@ -15478,6 +15622,15 @@ fn call_value_member<'a>(
         ));
     };
     let class_name = class.internal_name();
+    // `kotlin.Result` is erased to `Object` in a local or a generic position, and its `unbox-impl`
+    // is an `invokevirtual` on that `Object`, which fails verification (`runCatching { }
+    // .exceptionOrNull()`). Refused until the cast kotlinc uses is derived.
+    if class_name == "kotlin/Result" {
+        return Err(format!(
+            "{}: a member call on a kotlin.Result value is not lowered yet (row 15u35c)",
+            function.name
+        ));
+    }
     let underlying = value_class_underlying(class).ok_or_else(|| {
         format!(
             "{}: the underlying type of the value class is unknown",
@@ -16098,7 +16251,9 @@ fn println<'a>(
             && !code.defaulted_locals.contains(id)
             && !code.backing_field.as_ref().is_some_and(|field| field.local == *id)))
         && !(matches!(value.ty(), Type::Flexible(..))
-            && descriptor(&value.ty()).is_ok_and(|d| !d.starts_with('L')))
+            && descriptor(&value.ty()).is_ok_and(|d| !d.starts_with('L'))
+            // A local a generic member's result made non-null (`val g = al.get(1)`) is an `int`, not a platform value.
+            && !matches!(value, Expr::GetLocal { id, .. } if matches!(code.types.get(id), Some(Type::Class { nullable: false, .. }))))
         // A boxed parameter of a primitive type (`Optional<Int>.ifPresent { n -> println(n) }`, the `Integer`
         // slot of `Int`) is unboxed into a temporary, as a computed value is (derived from kotlinc output,
         // probe `oi` of row 15s4i11: `aload_0; intValue; istore_1; getstatic; iload_1`).
@@ -18668,7 +18823,8 @@ fn branch<'a>(code: &mut Code<'a>, facades: &Module<'a>, expr: &Expr<'a>) -> Res
         other => {
             let boxed = is_wide_inline_call(other);
             // A branch that is an inline call of a lambda whose last statement is an increment: kotlinc writes the
-            // branch without its value and a `nop` (not measured, row 15r44c5).
+            // branch without its value and a `nop` (not measured, row 15r44c5). Measured: a `then` branch `run { x++ }`
+            // differs only in one line entry (the `goto`'s line, probe `c5`), an `else` one in its `nop`s (probe `c5b`).
             if inline_lambda_increment(other) {
                 return Err(format!(
                     "line {}: an increment as the result of an inlined lambda in a branch is not lowered yet (row 15r44c5)",
@@ -19828,9 +19984,17 @@ fn platform_equality<'a>(
     let prim = platform_equality_primitive(left, right).ok_or_else(|| {
         "a platform equality of this shape is not lowered yet (row 15r35aq8)".to_owned()
     })?;
+    // A generic Java member's wrapper (`it.next()` of a `ListIterator<Int>`) is kept, not unboxed, so the
+    // `==` tests it for `null` (`dup; ifnonnull`) with no check of the call's text, as kotlinc does: an
+    // `==` operand is not a not-null expected type (derived from kotlinc output, rows 15u3b1; probe e2).
+    let generic_wrapper = matches!(left, Expr::Call { function, .. }
+        if matches!(function.origin, Origin::Java | Origin::Builtin) && mentions_type_param(&function.return_type))
+        && matches!(left.ty(), Type::Flexible(..));
     code.keep_platform_wrapper = matches!(left, Expr::GetLocal { .. });
+    code.keep_generic_wrapper = generic_wrapper.then(|| std::ptr::from_ref(left) as usize);
     let pushed = expression(code, facades, left);
     code.keep_platform_wrapper = false;
+    code.keep_generic_wrapper = None;
     let pushed = pushed?;
     if platform_wrapper_primitive(left).is_some() {
         return platform_left_tail(
@@ -20512,6 +20676,35 @@ fn statement_after<'a>(
             // `val r: IntProgression = 0..n`: the declared type is wider than the initializer's `IntRange`, which
             // kotlinc iterates through (`DefaultProgressionHandler` takes the initializer's type). Not lowered yet.
             // Kotlin: compiler/ir/backend.common/src/org/jetbrains/kotlin/backend/common/lower/loops/handlers/DefaultProgressionHandler.kt:DefaultProgressionHandler
+            // A member of a generic Java class whose declared result has a type parameter (`ArrayList.get`,
+            // `removeAt`, `iterator`, `listIterator`, `subList`) is checked when stored in a local, an inferred
+            // one too, whose type is then its non-null bound (`val g = al.get(1)`): the local is an `int` for an
+            // `Int` member, not a wrapper. A Java member whose result has no type parameter (`Properties.getProperty`,
+            // `String.valueOf`) keeps its platform type when inferred. Derived from kotlinc output (rows 15u3b1,
+            // 15u30b1; probes a1, v2, v3, v4, v5, w1, v7).
+            // Kotlin: compiler/ir/backend.jvm/lower/src/org/jetbrains/kotlin/backend/jvm/lower/TypeOperatorLowering.kt:visitTypeOperator (IMPLICIT_NOTNULL)
+            let generic_member = matches!(value, Expr::Call { function, dispatch: Some(receiver), .. }
+                if matches!(function.origin, Origin::Java | Origin::Builtin)
+                    && mentions_type_param(&function.return_type)
+                    && receiver_class(receiver).is_some_and(|class| class.internal_name() == "java/util/ArrayList"))
+                // A `keys` (or `values`, `entries`) read of a `HashMap` is a platform value of a generic type
+                // (`val ks = hm.keys` is `<get-keys>(...)` checked, then a non-null `MutableSet`; probe w2).
+                || matches!(value, Expr::GetProperty { property: kt_front::fir::PropertyTarget::Property(symbol), dispatch: Some(receiver), .. }
+                if matches!(symbol.origin, Origin::Builtin)
+                    && mentions_type_param(&symbol.ty)
+                    && receiver_class(receiver).is_some_and(|class| class.internal_name() == "java/util/HashMap"));
+            if generic_member
+                && let Some(Type::Flexible(lower, _)) = code.types.get(id).cloned()
+                && matches!(
+                    lower.as_ref(),
+                    Type::Class {
+                        nullable: false,
+                        ..
+                    }
+                )
+            {
+                code.types.insert(*id, *lower);
+            }
             if let Some(declared) = code.types.get(id).and_then(|ty| descriptor(ty).ok())
                 && let Some(initial) = descriptor(&value.ty()).ok()
                 && WIDENED_PROGRESSIONS.contains(&(declared.as_str(), initial.as_str()))
@@ -20735,11 +20928,24 @@ fn statement_after<'a>(
                 value.ty(),
                 Type::Class { nullable: false, ref meta, .. } if meta.is_enhanced()
             );
+            // A Java call stored in a declared non-null reference local is checked too (`val s: IntStream =
+            // IntStream.of(1)`, `val s: String = String.valueOf(1)`; derived from kotlinc output, row 15u30b1).
+            let java_call = !is_java_to_string(value)
+                && matches!(value, Expr::Call { function, .. }
+                    if matches!(function.origin, Origin::Java) && function.name != "toString");
+            let declared_reference = code
+                .types
+                .get(id)
+                .and_then(|ty| descriptor(ty).ok())
+                .is_some_and(|d| d.starts_with('L') || d.starts_with('['));
             if (enhanced_value
+                || generic_member
+                || java_call
                 || code
                     .names
                     .get(id)
                     .is_some_and(|name| name.starts_with("<tmp>")))
+                && declared_reference
                 && matches!(
                     code.types.get(id),
                     Some(Type::Class {

@@ -4,7 +4,9 @@
 use crate::reader::read_class;
 
 fn round_trip(bytes: &[u8]) -> Vec<u8> {
-    read_class(bytes).to_bytes()
+    read_class(bytes)
+        .to_bytes()
+        .expect("a read class writes back")
 }
 
 #[test]
@@ -137,5 +139,83 @@ fn a_built_tree_writes_a_class_that_reads_back_as_the_same_tree() {
             }),
         }],
     };
-    assert_eq!(read_class(&class.to_bytes()), class);
+    let bytes = class.to_bytes().expect("the built class is consistent");
+    assert_eq!(read_class(&bytes), class);
+}
+
+/// A class with one static method `f()V` made of `insns`, for the frame computation tests.
+fn class_with_code(insns: Vec<crate::tree::Insn>) -> crate::tree::ClassNode {
+    use crate::opcodes as op;
+    use crate::tree::{ClassNode, CodeNode, MethodNode};
+
+    ClassNode {
+        version: 52,
+        access: op::ACC_PUBLIC | op::ACC_SUPER,
+        name: "Broken".to_owned(),
+        signature: None,
+        super_name: Some("java/lang/Object".to_owned()),
+        interfaces: Vec::new(),
+        source_file: None,
+        source_debug: None,
+        outer: None,
+        copy_order: false,
+        header_outer: None,
+        inner_classes: Vec::new(),
+        visible_annotations: Vec::new(),
+        invisible_annotations: Vec::new(),
+        fields: Vec::new(),
+        methods: vec![MethodNode {
+            access: op::ACC_PUBLIC | op::ACC_STATIC,
+            name: "f".to_owned(),
+            descriptor: "()V".to_owned(),
+            signature: None,
+            exceptions: Vec::new(),
+            visible_annotations: Vec::new(),
+            invisible_annotations: Vec::new(),
+            visible_parameter_annotations: Vec::new(),
+            invisible_parameter_annotations: Vec::new(),
+            code: Some(CodeNode {
+                label_count: 1,
+                insns,
+                ..CodeNode::default()
+            }),
+        }],
+    }
+}
+
+/// Row 15r44c7c: two paths reach label 0 with stack depths 0 (the jump) and 1 (the fall-through).
+/// The frame computation reports the method and the row instead of panicking.
+#[test]
+fn a_stack_depth_mismatch_is_an_error_not_a_panic() {
+    use crate::opcodes as op;
+    use crate::tree::Insn;
+
+    let class = class_with_code(vec![
+        Insn::Op(op::ICONST_0),
+        Insn::Jump(op::IFEQ, 0),
+        Insn::Op(op::ICONST_1),
+        Insn::Label(0),
+        Insn::Op(op::RETURN),
+    ]);
+    let error = class.to_bytes().expect_err("the depths differ");
+    assert!(error.contains("Broken.f()V"), "names the method: {error}");
+    assert!(error.contains("15r44c7c"), "names the row: {error}");
+}
+
+/// Row 15r44c7c: a pop below the method's empty input stack, on a path that falls through to a
+/// label, is an underflow error.
+#[test]
+fn a_stack_underflow_is_an_error_not_a_panic() {
+    use crate::opcodes as op;
+    use crate::tree::Insn;
+
+    let class = class_with_code(vec![
+        Insn::Op(op::POP),
+        Insn::Op(op::POP),
+        Insn::Label(0),
+        Insn::Op(op::RETURN),
+    ]);
+    let error = class.to_bytes().expect_err("the stack underflows");
+    assert!(error.contains("underflow"), "says what is wrong: {error}");
+    assert!(error.contains("15r44c7c"), "names the row: {error}");
 }

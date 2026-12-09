@@ -160,7 +160,9 @@ impl ClassNode {
     /// The order of the visits is kotlinc's: methods, then fields, then the class annotations in
     /// three groups (other annotations, `kotlin.Metadata`, and the source debug annotation after the
     /// source file), with the enclosing class and the inner classes between them.
-    pub fn to_bytes(&self) -> Vec<u8> {
+    ///
+    /// Fails when a method's code is inconsistent (row 15r44c7c): the error names the method.
+    pub fn to_bytes(&self) -> Result<Vec<u8>, String> {
         let mut writer = ClassWriter::new();
         let interfaces: Vec<&str> = self.interfaces.iter().map(String::as_str).collect();
         writer.visit(
@@ -174,21 +176,21 @@ impl ClassNode {
         if self.copy_order {
             self.visit_header(&mut writer);
             self.visit_fields(&mut writer);
-            self.visit_methods(&mut writer);
+            self.visit_methods(&mut writer)?;
             self.visit_inner(&mut writer);
             self.visit_annotations(&mut writer);
             self.visit_outer(&mut writer);
             self.visit_source(&mut writer);
         } else {
             self.visit_header(&mut writer);
-            self.visit_methods(&mut writer);
+            self.visit_methods(&mut writer)?;
             self.visit_fields(&mut writer);
             self.visit_annotations(&mut writer);
             self.visit_outer(&mut writer);
             self.visit_inner(&mut writer);
             self.visit_source(&mut writer);
         }
-        writer.to_bytes()
+        Ok(writer.to_bytes())
     }
 }
 
@@ -202,10 +204,11 @@ impl ClassNode {
         }
     }
 
-    fn visit_methods(&self, writer: &mut ClassWriter) {
+    fn visit_methods(&self, writer: &mut ClassWriter) -> Result<(), String> {
         for method in &self.methods {
-            method.accept(writer);
+            method.accept(writer)?;
         }
+        Ok(())
     }
 
     fn visit_fields(&self, writer: &mut ClassWriter) {
@@ -307,7 +310,7 @@ impl ClassNode {
 
 impl MethodNode {
     /// Visits the method: its annotations, then its code, and adds it to the class.
-    fn accept(&self, writer: &mut ClassWriter) {
+    fn accept(&self, writer: &mut ClassWriter) -> Result<(), String> {
         let exceptions: Vec<&str> = self.exceptions.iter().map(String::as_str).collect();
         let mut method = MethodWriter::new(
             &mut writer.symbols,
@@ -356,9 +359,10 @@ impl MethodNode {
             }
         }
         if let Some(code) = &self.code {
-            code.accept(writer, &mut method);
+            code.accept(writer, &mut method)?;
         }
         writer.add_method(method);
+        Ok(())
     }
 }
 
@@ -421,7 +425,7 @@ impl CodeNode {
         redirected
     }
 
-    fn accept(&self, writer: &mut ClassWriter, method: &mut MethodWriter) {
+    fn accept(&self, writer: &mut ClassWriter, method: &mut MethodWriter) -> Result<(), String> {
         let redirected = self.redirected_jumps();
         let labels: Vec<usize> = (0..self.label_count).map(|_| method.new_label()).collect();
         for handler in &self.handlers {
@@ -492,7 +496,7 @@ impl CodeNode {
                 },
             );
         }
-        method.visit_maxs(&mut writer.symbols);
+        method.visit_maxs(&mut writer.symbols)
     }
 }
 

@@ -86,7 +86,12 @@ impl Label {
     }
 
     /// `resolve`: sets the offset and patches the references made before it.
-    pub fn resolve(&mut self, code: &mut [u8], stack_map: &mut [u8], offset: i32) {
+    pub fn resolve(
+        &mut self,
+        code: &mut [u8],
+        stack_map: &mut [u8],
+        offset: i32,
+    ) -> Result<(), String> {
         self.flags |= FLAG_RESOLVED;
         self.bytecode_offset = offset;
         let mut i = 0;
@@ -98,11 +103,11 @@ impl Label {
             let mut handle = (reference & FORWARD_REFERENCE_HANDLE_MASK) as usize;
             if reference & FORWARD_REFERENCE_TYPE_MASK == FORWARD_REFERENCE_TYPE_SHORT {
                 if relative < i32::from(i16::MIN) || relative > i32::from(i16::MAX) {
-                    let opcode = i32::from(code[source as usize]);
                     // ASM's ASM_GOTO_W style opcodes are only needed for jumps beyond 32 KiB.
-                    panic!(
+                    let opcode = code.get(source as usize).copied().unwrap_or(0);
+                    return Err(format!(
                         "jump of {relative} bytes at {source}: long jumps are not supported yet (opcode {opcode})"
-                    );
+                    ));
                 }
                 code[handle] = (relative >> 8) as u8;
                 handle += 1;
@@ -117,5 +122,6 @@ impl Label {
                 stack_map[handle] = offset as u8;
             }
         }
+        Ok(())
     }
 }

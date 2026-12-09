@@ -529,6 +529,13 @@ impl SymbolTable {
         &self.types[usize::try_from(index).expect("a type index")]
     }
 
+    /// The type at `index`, if the table has one there.
+    pub fn try_type_entry(&self, index: i32) -> Option<&TypeEntry> {
+        usize::try_from(index)
+            .ok()
+            .and_then(|index| self.types.get(index))
+    }
+
     pub fn add_type(&mut self, value: &str) -> i32 {
         if let Some(&found) = self.type_index.get(value) {
             return found;

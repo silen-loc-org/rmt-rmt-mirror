@@ -8630,7 +8630,10 @@ fn inline_lambda_body<'a>(
             // `handlelines15s7h`).
             // A body that ends with an assignment has its locals end before its one `nop` (derived from
             // kotlinc output, probes `c6`, `c1a`: `$i$a$-run` is `iload; iadd; istore` only).
-            let assignment = lambda_ends_with_assignment(lambda);
+            // A multi-line body ends on its closing `}` line: its `nop` is inside the locals, and the call's
+            // line gets the second one after them (derived from kotlinc output, probes `h2`, `h2b`).
+            let assignment = lambda_ends_with_assignment(lambda)
+                && lambda_unit_end(lambda).is_none_or(|end| Some(end) == call_line);
             if assignment {
                 let body_end = code.here();
                 code.close_lambda_scope(scope, body_end, parameter_start);
@@ -9091,7 +9094,10 @@ fn lambda_body_value<'a>(
                 block_statements(
                     code,
                     facades,
-                    std::slice::from_ref(statements.last().unwrap()),
+                    std::slice::from_ref(statements.last().ok_or_else(|| {
+                        "an inline lambda with a discarded tail has no statement (row 15r44c7c)"
+                            .to_owned()
+                    })?),
                 )?;
                 code.statement_increment = false;
                 code.inline_tail_increment = false;
@@ -9105,7 +9111,10 @@ fn lambda_body_value<'a>(
                 block_statements(
                     code,
                     facades,
-                    std::slice::from_ref(statements.last().unwrap()),
+                    std::slice::from_ref(statements.last().ok_or_else(|| {
+                        "an inline lambda with a discarded tail has no statement (row 15r44c7c)"
+                            .to_owned()
+                    })?),
                 )?;
                 return Ok("V".to_owned());
             }

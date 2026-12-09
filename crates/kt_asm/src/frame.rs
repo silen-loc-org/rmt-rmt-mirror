@@ -61,6 +61,9 @@ pub const DOUBLE: i32 = CONSTANT_KIND | 3;
 pub const NULL: i32 = CONSTANT_KIND | 5;
 pub const UNINITIALIZED_THIS: i32 = CONSTANT_KIND | 6;
 
+/// A frame computation error: a message without the method, which `MethodWriter` adds (row 15r44c7c).
+pub type FrameResult<T> = Result<T, String>;
+
 /// The symbol table and the labels a frame update touches.
 pub struct Context<'a> {
     pub symbols: &'a mut SymbolTable,
@@ -82,24 +85,43 @@ pub struct Frame {
     pub initializations: Vec<i32>,
 }
 
-fn abstract_from_descriptor(symbols: &mut SymbolTable, buffer: &str, offset: usize) -> i32 {
+/// The internal name between `start` and the `;` that ends the descriptor fragment.
+fn class_name_fragment(buffer: &str, start: usize) -> FrameResult<&str> {
+    buffer
+        .get(start..buffer.len().saturating_sub(1))
+        .ok_or_else(|| format!("malformed class descriptor `{buffer}`"))
+}
+
+/// `Frame.getAbstractTypeFromDescriptor`: the abstract type of the descriptor fragment at `offset`.
+/// A malformed fragment is an error, not a panic (row 15r44c7c).
+fn abstract_from_descriptor(
+    symbols: &mut SymbolTable,
+    buffer: &str,
+    offset: usize,
+) -> FrameResult<i32> {
     let bytes = buffer.as_bytes();
-    match bytes[offset] {
+    let Some(&first) = bytes.get(offset) else {
+        return Err(format!("empty descriptor `{buffer}`"));
+    };
+    Ok(match first {
         b'V' => 0,
         b'Z' | b'C' | b'B' | b'S' | b'I' => INTEGER,
         b'F' => FLOAT,
         b'J' => LONG,
         b'D' => DOUBLE,
         b'L' => {
-            let internal = &buffer[offset + 1..buffer.len() - 1];
+            let internal = class_name_fragment(buffer, offset + 1)?;
             REFERENCE_KIND | symbols.add_type(internal)
         }
         b'[' => {
             let mut element = offset + 1;
-            while bytes[element] == b'[' {
+            while bytes.get(element) == Some(&b'[') {
                 element += 1;
             }
-            let type_value = match bytes[element] {
+            let Some(&fragment) = bytes.get(element) else {
+                return Err(format!("array descriptor without element type `{buffer}`"));
+            };
+            let type_value = match fragment {
                 b'Z' => BOOLEAN,
                 b'C' => CHAR,
                 b'B' => BYTE,
@@ -109,15 +131,15 @@ fn abstract_from_descriptor(symbols: &mut SymbolTable, buffer: &str, offset: usi
                 b'J' => LONG,
                 b'D' => DOUBLE,
                 b'L' => {
-                    let internal = &buffer[element + 1..buffer.len() - 1];
+                    let internal = class_name_fragment(buffer, element + 1)?;
                     REFERENCE_KIND | symbols.add_type(internal)
                 }
-                other => panic!("invalid descriptor fragment `{}`", other as char),
+                other => return Err(format!("invalid descriptor fragment `{}`", other as char)),
             };
             (((element - offset) as i32) << DIM_SHIFT) | type_value
         }
-        other => panic!("invalid descriptor `{}`", other as char),
-    }
+        other => return Err(format!("invalid descriptor `{}`", other as char)),
+    })
 }
 
 pub fn abstract_from_internal_name(symbols: &mut SymbolTable, internal: &str) -> i32 {
@@ -139,7 +161,7 @@ impl Frame {
         access: i32,
         descriptor: &str,
         max_locals: usize,
-    ) {
+    ) -> FrameResult<()> {
         let mut locals = vec![0; max_locals];
         let mut index = 0;
         if access & op::ACC_STATIC == 0 {
@@ -152,10 +174,20 @@ impl Frame {
             index += 1;
         }
         for argument in descriptor::argument_types(descriptor) {
-            let abstract_type = abstract_from_descriptor(symbols, argument, 0);
+            let abstract_type = abstract_from_descriptor(symbols, argument, 0)?;
+            if index >= max_locals {
+                return Err(format!(
+                    "descriptor `{descriptor}` needs more than {max_locals} locals"
+                ));
+            }
             locals[index] = abstract_type;
             index += 1;
             if abstract_type == LONG || abstract_type == DOUBLE {
+                if index >= max_locals {
+                    return Err(format!(
+                        "descriptor `{descriptor}` needs more than {max_locals} locals"
+                    ));
+                }
                 locals[index] = TOP;
                 index += 1;
             }
@@ -166,6 +198,7 @@ impl Frame {
         }
         self.input_locals = Some(locals);
         self.input_stack = Some(Vec::new());
+        Ok(())
     }
 
     fn input_locals(&self) -> &[i32] {
@@ -215,24 +248,30 @@ impl Frame {
         }
     }
 
-    fn push_descriptor(&mut self, cx: &mut Context<'_>, descriptor: &str, offset: usize) {
-        let abstract_type = abstract_from_descriptor(cx.symbols, descriptor, offset);
+    fn push_descriptor(
+        &mut self,
+        cx: &mut Context<'_>,
+        descriptor: &str,
+        offset: usize,
+    ) -> FrameResult<()> {
+        let abstract_type = abstract_from_descriptor(cx.symbols, descriptor, offset)?;
         if abstract_type != 0 {
             self.push(cx, abstract_type);
             if abstract_type == LONG || abstract_type == DOUBLE {
                 self.push(cx, TOP);
             }
         }
+        Ok(())
     }
 
     /// `push(symbolTable, descriptor)` for a field or a method's return type.
-    fn push_value_descriptor(&mut self, cx: &mut Context<'_>, descriptor: &str) {
+    fn push_value_descriptor(&mut self, cx: &mut Context<'_>, descriptor: &str) -> FrameResult<()> {
         let offset = if descriptor.starts_with('(') {
             descriptor::return_type_offset(descriptor)
         } else {
             0
         };
-        self.push_descriptor(cx, descriptor, offset);
+        self.push_descriptor(cx, descriptor, offset)
     }
 
     fn pop(&mut self) -> i32 {
@@ -269,7 +308,11 @@ impl Frame {
         self.initializations.push(abstract_type);
     }
 
-    fn get_initialized_type(&self, symbols: &mut SymbolTable, abstract_type: i32) -> i32 {
+    fn get_initialized_type(
+        &self,
+        symbols: &mut SymbolTable,
+        abstract_type: i32,
+    ) -> FrameResult<i32> {
         if abstract_type == UNINITIALIZED_THIS
             || (abstract_type & (DIM_MASK | KIND_MASK)) == UNINITIALIZED_KIND
             || (abstract_type & (DIM_MASK | KIND_MASK)) == FORWARD_UNINITIALIZED_KIND
@@ -277,25 +320,25 @@ impl Frame {
             for &initialized in &self.initializations {
                 let dim = initialized & DIM_MASK;
                 let kind = initialized & KIND_MASK;
-                let value = (initialized & VALUE_MASK) as usize;
+                let value = initialized & VALUE_MASK;
                 let mut resolved = initialized;
                 if kind == LOCAL_KIND {
-                    resolved = dim + self.input_locals()[value];
+                    resolved = dim + slot(self.input_locals(), value, "local")?;
                 } else if kind == STACK_KIND {
                     let stack = self.input_stack();
-                    resolved = dim + stack[stack.len() - value];
+                    resolved = dim + stack_slot(stack, value)?;
                 }
                 if abstract_type == resolved {
                     if abstract_type == UNINITIALIZED_THIS {
                         let class = symbols.class_name().to_owned();
-                        return REFERENCE_KIND | symbols.add_type(&class);
+                        return Ok(REFERENCE_KIND | symbols.add_type(&class));
                     }
                     let internal = symbols.type_value(abstract_type & VALUE_MASK).to_owned();
-                    return REFERENCE_KIND | symbols.add_type(&internal);
+                    return Ok(REFERENCE_KIND | symbols.add_type(&internal));
                 }
             }
         }
-        abstract_type
+        Ok(abstract_type)
     }
 
     /// `execute`: the effect of one instruction on the frame. `arg` is the instruction's operand
@@ -306,7 +349,7 @@ impl Frame {
         opcode: i32,
         arg: i32,
         symbol: Option<&Symbol>,
-    ) {
+    ) -> FrameResult<()> {
         match opcode {
             op::NOP
             | op::INEG
@@ -368,7 +411,7 @@ impl Frame {
                             REFERENCE_KIND | cx.symbols.add_type("java/lang/invoke/MethodHandle");
                         self.push(cx, t)
                     }
-                    other => panic!("unexpected constant tag {other}"),
+                    other => return Err(format!("unexpected constant tag {other}")),
                 }
             }
             op::ALOAD => {
@@ -580,7 +623,7 @@ impl Frame {
             }
             op::GETSTATIC => {
                 let symbol = symbol.expect("a field");
-                self.push_value_descriptor(cx, &symbol.value.clone());
+                self.push_value_descriptor(cx, &symbol.value.clone())?;
             }
             op::PUTSTATIC => {
                 let symbol = symbol.expect("a field");
@@ -589,7 +632,7 @@ impl Frame {
             op::GETFIELD => {
                 let symbol = symbol.expect("a field");
                 self.pop_n(1);
-                self.push_value_descriptor(cx, &symbol.value.clone());
+                self.push_value_descriptor(cx, &symbol.value.clone())?;
             }
             op::PUTFIELD => {
                 let symbol = symbol.expect("a field");
@@ -606,13 +649,13 @@ impl Frame {
                         self.add_initialized_type(receiver);
                     }
                 }
-                self.push_value_descriptor(cx, &descriptor);
+                self.push_value_descriptor(cx, &descriptor)?;
             }
             op::INVOKEDYNAMIC => {
                 let symbol = symbol.expect("an invokedynamic");
                 let descriptor = symbol.value.clone();
                 self.pop_descriptor(&descriptor);
-                self.push_value_descriptor(cx, &descriptor);
+                self.push_value_descriptor(cx, &descriptor)?;
             }
             op::NEW => {
                 let symbol = symbol.expect("a class");
@@ -631,7 +674,7 @@ impl Frame {
                     op::T_FLOAT => FLOAT,
                     op::T_DOUBLE => DOUBLE,
                     op::T_LONG => LONG,
-                    other => panic!("invalid array type {other}"),
+                    other => return Err(format!("invalid array type {other}")),
                 };
                 self.push(cx, ARRAY_OF | element);
             }
@@ -641,7 +684,7 @@ impl Frame {
                 self.pop();
                 if element.starts_with('[') {
                     let descriptor = format!("[{element}");
-                    self.push_value_descriptor(cx, &descriptor);
+                    self.push_value_descriptor(cx, &descriptor)?;
                 } else {
                     let t = ARRAY_OF | REFERENCE_KIND | cx.symbols.add_type(&element);
                     self.push(cx, t);
@@ -652,7 +695,7 @@ impl Frame {
                 let cast = symbol.value.clone();
                 self.pop();
                 if cast.starts_with('[') {
-                    self.push_value_descriptor(cx, &cast);
+                    self.push_value_descriptor(cx, &cast)?;
                 } else {
                     let t = REFERENCE_KIND | cx.symbols.add_type(&cast);
                     self.push(cx, t);
@@ -662,10 +705,11 @@ impl Frame {
                 let symbol = symbol.expect("a class");
                 self.pop_n(arg);
                 let descriptor = symbol.value.clone();
-                self.push_value_descriptor(cx, &descriptor);
+                self.push_value_descriptor(cx, &descriptor)?;
             }
-            other => panic!("unsupported opcode {other} in frame computation"),
+            other => return Err(format!("unsupported opcode {other} in frame computation")),
         }
+        Ok(())
     }
 
     /// The `setLocal(arg - 1, ...)` step after a store: a long or double before the stored local
@@ -679,45 +723,53 @@ impl Frame {
         }
     }
 
-    fn concrete_output_type(&self, abstract_type: i32, num_stack: usize) -> i32 {
+    fn concrete_output_type(&self, abstract_type: i32) -> FrameResult<i32> {
         let dim = abstract_type & DIM_MASK;
         let kind = abstract_type & KIND_MASK;
         if kind == LOCAL_KIND {
-            let mut concrete = dim + self.input_locals()[(abstract_type & VALUE_MASK) as usize];
+            let mut concrete =
+                dim + slot(self.input_locals(), abstract_type & VALUE_MASK, "local")?;
             if abstract_type & TOP_IF_LONG_OR_DOUBLE_FLAG != 0
                 && (concrete == LONG || concrete == DOUBLE)
             {
                 concrete = TOP;
             }
-            concrete
+            Ok(concrete)
         } else if kind == STACK_KIND {
             let stack = self.input_stack();
-            let mut concrete = dim + stack[num_stack - (abstract_type & VALUE_MASK) as usize];
+            let mut concrete = dim + stack_slot(stack, abstract_type & VALUE_MASK)?;
             if abstract_type & TOP_IF_LONG_OR_DOUBLE_FLAG != 0
                 && (concrete == LONG || concrete == DOUBLE)
             {
                 concrete = TOP;
             }
-            concrete
+            Ok(concrete)
         } else {
-            abstract_type
+            Ok(abstract_type)
         }
     }
 
     /// `merge(symbolTable, dstFrame, catchTypeIndex)`: merges this frame's outgoing types into the
-    /// successor's input frame; returns whether the successor changed.
+    /// successor's input frame; returns whether the successor changed. A successor whose frame
+    /// has another size (a stack depth or a local count that differs between two paths) is an
+    /// error (row 15r44c7c).
     pub fn merge_into(
         &self,
         symbols: &mut SymbolTable,
         dst: &mut Frame,
         catch_type_index: i32,
-    ) -> bool {
+    ) -> FrameResult<bool> {
         let mut changed = false;
         let num_local = self.input_locals().len();
-        let num_stack = self.input_stack().len();
         if dst.input_locals.is_none() {
             dst.input_locals = Some(vec![0; num_local]);
             changed = true;
+        }
+        if dst.input_locals().len() != num_local {
+            return Err(format!(
+                "locals of {num_local} slots merge into a frame of {} slots",
+                dst.input_locals().len()
+            ));
         }
         for i in 0..num_local {
             let mut concrete = if i < self.output_locals.len() {
@@ -725,64 +777,90 @@ impl Frame {
                 if abstract_type == 0 {
                     self.input_locals()[i]
                 } else {
-                    self.concrete_output_type(abstract_type, num_stack)
+                    self.concrete_output_type(abstract_type)?
                 }
             } else {
                 self.input_locals()[i]
             };
             if !self.initializations.is_empty() {
-                concrete = self.get_initialized_type(symbols, concrete);
+                concrete = self.get_initialized_type(symbols, concrete)?;
             }
             changed |= merge_type(
                 symbols,
                 concrete,
                 dst.input_locals.as_mut().expect("set above"),
                 i,
-            );
+            )?;
         }
         if catch_type_index > 0 {
             for i in 0..num_local {
                 let source = self.input_locals()[i];
-                changed |= merge_type(symbols, source, dst.input_locals.as_mut().expect("set"), i);
+                changed |= merge_type(
+                    symbols,
+                    source,
+                    dst.input_locals.as_mut().expect("set above"),
+                    i,
+                )?;
             }
             if dst.input_stack.is_none() {
                 dst.input_stack = Some(vec![0; 1]);
                 changed = true;
+            }
+            if dst.input_stack().len() != 1 {
+                return Err(format!(
+                    "a handler's exception merges into a frame of {} stack items",
+                    dst.input_stack().len()
+                ));
             }
             changed |= merge_type(
                 symbols,
                 catch_type_index,
                 dst.input_stack.as_mut().expect("set"),
                 0,
-            );
-            return changed;
+            )?;
+            return Ok(changed);
         }
-        let num_input_stack = (self.input_stack().len() as i32 + self.output_stack_start) as usize;
+        let num_input_stack = self.input_stack().len() as i32 + self.output_stack_start;
+        if num_input_stack < 0 {
+            return Err(format!(
+                "stack underflow: {} pops from a {}-item input stack",
+                -self.output_stack_start,
+                self.input_stack().len()
+            ));
+        }
+        let num_input_stack = num_input_stack as usize;
+        let expected = num_input_stack + self.output_stack_top as usize;
         if dst.input_stack.is_none() {
-            dst.input_stack = Some(vec![0; num_input_stack + self.output_stack_top as usize]);
+            dst.input_stack = Some(vec![0; expected]);
             changed = true;
+        }
+        if dst.input_stack().len() != expected {
+            return Err(format!(
+                "stack depth {expected} merges into a frame of depth {}",
+                dst.input_stack().len()
+            ));
         }
         for i in 0..num_input_stack {
             let mut concrete = self.input_stack()[i];
             if !self.initializations.is_empty() {
-                concrete = self.get_initialized_type(symbols, concrete);
+                concrete = self.get_initialized_type(symbols, concrete)?;
             }
-            changed |= merge_type(symbols, concrete, dst.input_stack.as_mut().expect("set"), i);
+            changed |= merge_type(symbols, concrete, dst.input_stack.as_mut().expect("set"), i)?;
         }
         for i in 0..self.output_stack_top as usize {
             let abstract_type = self.output_stack[i];
-            let mut concrete = self.concrete_output_type(abstract_type, num_stack);
+            let mut concrete = self.concrete_output_type(abstract_type)?;
             if !self.initializations.is_empty() {
-                concrete = self.get_initialized_type(symbols, concrete);
+                concrete = self.get_initialized_type(symbols, concrete)?;
             }
             changed |= merge_type(
                 symbols,
                 concrete,
                 dst.input_stack.as_mut().expect("set"),
                 num_input_stack + i,
-            );
+            )?;
         }
-        changed
+        Ok(changed)
     }
 
     /// `accept`: hands the frame's locals and stack, with trailing `TOP`s dropped, to `write`.
@@ -818,32 +896,60 @@ impl Frame {
     }
 }
 
+/// The local `index` of a frame's locals; past the end is an error (row 15r44c7c).
+fn slot(types: &[i32], index: i32, what: &str) -> FrameResult<i32> {
+    usize::try_from(index)
+        .ok()
+        .and_then(|index| types.get(index).copied())
+        .ok_or_else(|| format!("{what} slot {index} is not in its {} slots", types.len()))
+}
+
+/// The stack item `value` places below the top of an input stack of `stack.len()` items; an item
+/// that is not there is an error (row 15r44c7c).
+fn stack_slot(stack: &[i32], value: i32) -> FrameResult<i32> {
+    usize::try_from(value)
+        .ok()
+        .and_then(|value| stack.len().checked_sub(value))
+        .and_then(|index| stack.get(index).copied())
+        .ok_or_else(|| {
+            format!(
+                "stack item {value} is not in its {}-item input stack",
+                stack.len()
+            )
+        })
+}
+
 /// `merge(symbolTable, sourceType, dstTypes, dstIndex)`: the type a slot holds after a merge.
 fn merge_type(
     symbols: &mut SymbolTable,
     source: i32,
     dst_types: &mut [i32],
     dst_index: usize,
-) -> bool {
-    let dst = dst_types[dst_index];
+) -> FrameResult<bool> {
+    let Some(&dst) = dst_types.get(dst_index) else {
+        return Err(format!(
+            "frame slot {dst_index} is past its {} slots",
+            dst_types.len()
+        ));
+    };
     if dst == source {
-        return false;
+        return Ok(false);
     }
     let mut src = source;
     if (source & !DIM_MASK) == NULL {
         if dst == NULL {
-            return false;
+            return Ok(false);
         }
         src = NULL;
     }
     if dst == 0 {
         dst_types[dst_index] = src;
-        return true;
+        return Ok(true);
     }
     let merged;
     if (dst & DIM_MASK) != 0 || (dst & KIND_MASK) == REFERENCE_KIND {
         if src == NULL {
-            return false;
+            return Ok(false);
         } else if (src & (DIM_MASK | KIND_MASK)) == (dst & (DIM_MASK | KIND_MASK)) {
             if (dst & KIND_MASK) == REFERENCE_KIND {
                 merged = (src & DIM_MASK)
@@ -877,12 +983,48 @@ fn merge_type(
     }
     if merged != dst {
         dst_types[dst_index] = merged;
-        return true;
+        return Ok(true);
     }
-    false
+    Ok(false)
 }
 
-/// The `StackMapTable` bytes of one abstract type (`Frame.putAbstractType`).
+/// Checks that `put_abstract_type` can write `abstract_type` (row 15r44c7c): a frame type whose
+/// kind or element the writer does not know, or a type-table index that is not there, is an error.
+pub fn check_abstract_type(symbols: &SymbolTable, abstract_type: i32) -> FrameResult<()> {
+    let dimensions = (abstract_type & DIM_MASK) >> DIM_SHIFT;
+    let value = abstract_type & VALUE_MASK;
+    let kind = abstract_type & KIND_MASK;
+    if dimensions == 0 {
+        match kind {
+            CONSTANT_KIND => Ok(()),
+            REFERENCE_KIND => check_type_index(symbols, value),
+            UNINITIALIZED_KIND => match symbols.try_type_entry(value) {
+                Some(TypeEntry::Uninitialized(..)) => Ok(()),
+                _ => Err(format!("uninitialized frame type {value} is not a `new`")),
+            },
+            other => Err(format!("unexpected frame type kind {other:#x}")),
+        }
+    } else if kind == REFERENCE_KIND {
+        check_type_index(symbols, value)
+    } else {
+        match value {
+            ITEM_ASM_BOOLEAN | ITEM_ASM_BYTE | ITEM_ASM_CHAR | ITEM_ASM_SHORT | 1 | 2 | 3 | 4 => {
+                Ok(())
+            }
+            other => Err(format!("unexpected array element {other}")),
+        }
+    }
+}
+
+fn check_type_index(symbols: &SymbolTable, index: i32) -> FrameResult<()> {
+    match symbols.try_type_entry(index) {
+        Some(_) => Ok(()),
+        None => Err(format!("frame type {index} is not in the type table")),
+    }
+}
+
+/// The `StackMapTable` bytes of one abstract type (`Frame.putAbstractType`). The caller has
+/// checked the type with `check_abstract_type`, so the panics below cannot be reached.
 pub fn put_abstract_type(symbols: &mut SymbolTable, abstract_type: i32, output: &mut ByteVector) {
     let dimensions = (abstract_type & DIM_MASK) >> DIM_SHIFT;
     if dimensions == 0 {

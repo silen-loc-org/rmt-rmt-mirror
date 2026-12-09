@@ -324,11 +324,11 @@ fn compile_pass<'a>(
                 sort_inner_classes(&mut impls, &shared);
                 outputs.push(Output {
                     path: format!("{}.class", impls.name),
-                    bytes: impls.to_bytes(),
+                    bytes: impls.to_bytes()?,
                 });
             }
         }
-        push_synthetic(&shared, &mut outputs, &source_file, &nested);
+        push_synthetic(&shared, &mut outputs, &source_file, &nested)?;
         push_inlined(&shared, &mut outputs, &nested)?;
         let functions = &check.functions[index];
         let properties = &check.properties[index];
@@ -418,7 +418,7 @@ fn compile_pass<'a>(
             bytes: Vec::new(),
         });
         pending.push((outputs.len() - 1, class));
-        push_synthetic(&shared, &mut outputs, &source_file, &nested);
+        push_synthetic(&shared, &mut outputs, &source_file, &nested)?;
         push_inlined(&shared, &mut outputs, &nested)?;
     }
     // The members that other classes use of a class's private members are added once every class
@@ -483,7 +483,7 @@ fn compile_pass<'a>(
             access::add_members(&mut class, &members, line);
         }
         sort_inner_classes(&mut class, &shared);
-        outputs[index].bytes = class.to_bytes();
+        outputs[index].bytes = class.to_bytes()?;
     }
     for (facade_name, file_index, mut parts, methods, fields) in multifile_facades {
         parts.sort();
@@ -492,7 +492,7 @@ fn compile_pass<'a>(
         let class = facade::multifile_facade(&facade_name, source_file, &parts, methods, fields);
         outputs.push(Output {
             path: format!("{facade_name}.class"),
-            bytes: class.to_bytes(),
+            bytes: class.to_bytes()?,
         });
     }
     let mut parts: Vec<(String, Vec<kt_metadata::ModulePart>)> = Vec::new();
@@ -1027,7 +1027,7 @@ fn push_inlined(
             sort_inner_classes(&mut class, shared);
             outputs.push(Output {
                 path: format!("{}.class", class.name),
-                bytes: class.to_bytes(),
+                bytes: class.to_bytes()?,
             });
         }
         for copy in &copies {
@@ -1042,7 +1042,7 @@ fn push_inlined(
             sort_inner_classes(&mut class, shared);
             outputs.push(Output {
                 path: format!("{}.class", class.name),
-                bytes: class.to_bytes(),
+                bytes: class.to_bytes()?,
             });
         }
     }
@@ -1053,7 +1053,7 @@ fn push_synthetic(
     outputs: &mut Vec<Output>,
     source_file: &str,
     nested: &[kt_asm::tree::InnerClassNode],
-) {
+) -> Result<(), String> {
     for mut class in shared.take_synthetic() {
         // A copy of a function in another file keeps that file as its source.
         class
@@ -1070,7 +1070,8 @@ fn push_synthetic(
         sort_inner_classes(&mut class, shared);
         outputs.push(Output {
             path: format!("{}.class", class.name),
-            bytes: class.to_bytes(),
+            bytes: class.to_bytes()?,
         });
     }
+    Ok(())
 }
