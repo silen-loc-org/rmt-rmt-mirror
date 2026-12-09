@@ -14,6 +14,8 @@ use kt_asm::opcodes as op;
 use kt_asm::symbols::Constant;
 use kt_asm::tree::{Insn, LocalVariableNode, TryCatchNode};
 
+use crate::box_null_tests::is_box_call;
+
 const OBJECT: &str = "Ljava/lang/Object;";
 
 /// A value of the operand stack or a local. `Null` is kotlinc's `NULL_VALUE`, `Uninit` its
@@ -23,6 +25,10 @@ enum Value {
     Uninit,
     Null,
     Ty(String),
+    /// A reference that is not null (kotlinc's `NotNullBasicValue`), only in the nullability analysis:
+    /// a `new`, a box, a `ldc` of a reference, an array made by `newarray`. A merge with a value that
+    /// may be null, or of another class, is a plain `Ty`.
+    NotNull(String),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -42,7 +48,9 @@ fn is_int_like(descriptor: &str) -> bool {
 fn is_reference(value: &Value) -> bool {
     match value {
         Value::Null => true,
-        Value::Ty(descriptor) => descriptor.starts_with('L') || descriptor.starts_with('['),
+        Value::Ty(descriptor) | Value::NotNull(descriptor) => {
+            descriptor.starts_with('L') || descriptor.starts_with('[')
+        }
         Value::Uninit => false,
     }
 }
@@ -78,6 +86,22 @@ fn merge_value(v: &Value, w: &Value) -> Value {
     }
     if *v == Value::Uninit || *w == Value::Uninit {
         return Value::Uninit;
+    }
+    // kotlinc's `NullabilityInterpreter.merge`: two not-null values stay not null when their types
+    // agree, and `Object` otherwise; any other merge with a not-null value is a nullable `Ty`.
+    if matches!(v, Value::NotNull(_)) || matches!(w, Value::NotNull(_)) {
+        if let (Value::NotNull(a), Value::NotNull(b)) = (v, w) {
+            return if a == b {
+                v.clone()
+            } else {
+                Value::NotNull(OBJECT.to_owned())
+            };
+        }
+        let nullable = |value: &Value| match value {
+            Value::NotNull(descriptor) => Value::Ty(descriptor.clone()),
+            other => other.clone(),
+        };
+        return merge_value(&nullable(v), &nullable(w));
     }
     if is_reference(v) && is_reference(w) {
         return match (v, w) {
@@ -133,6 +157,9 @@ fn pushed(descriptor: &str) -> Option<Value> {
 
 struct Analysis<'a> {
     insns: &'a [Insn],
+    /// The nullability analysis (`NullabilityInterpreter`): `new`, boxes and `ldc` are not null, and a
+    /// `checkcast` keeps its operand's value. Off, the analysis is the cast one, with no `NotNull`.
+    nullability: bool,
     label_pos: HashMap<usize, usize>,
     /// The type of each `aload` that only an exception edge reaches, from the local's declared type.
     aload_types: HashMap<usize, String>,
@@ -213,10 +240,19 @@ fn push(stack: &mut Vec<Value>, descriptor: &str) {
     stack.push(Value::Ty(descriptor.to_owned()));
 }
 
+/// A reference made by an instruction that the nullability analysis knows is not null.
+fn fresh(analysis: &Analysis<'_>, descriptor: &str) -> Value {
+    if analysis.nullability {
+        Value::NotNull(descriptor.to_owned())
+    } else {
+        Value::Ty(descriptor.to_owned())
+    }
+}
+
 /// The `aaload` of an array: its element type, or `null` for a value that is not an array.
 fn element_of(array: &Value) -> Value {
     match array {
-        Value::Ty(descriptor) if descriptor.starts_with('[') => {
+        Value::Ty(descriptor) | Value::NotNull(descriptor) if descriptor.starts_with('[') => {
             Value::Ty(descriptor[1..].to_owned())
         }
         _ => Value::Null,
@@ -424,15 +460,17 @@ fn execute(analysis: &Analysis<'_>, index: usize, frame: &mut Frame) -> Result<(
             *locals.get_mut(*slot as usize).ok_or(Unsupported)? = Value::Ty("I".to_owned());
         }
         Insn::Type(opcode, class) => match *opcode {
-            op::NEW => push(stack, &object_descriptor(class)),
+            op::NEW => stack.push(fresh(analysis, &object_descriptor(class))),
             op::ANEWARRAY => {
                 pop(stack)?;
-                push(stack, &format!("[{}", object_descriptor(class)));
+                stack.push(fresh(analysis, &format!("[{}", object_descriptor(class))));
             }
             op::CHECKCAST => {
                 let value = pop(stack)?;
                 stack.push(if value == Value::Null {
                     Value::Null
+                } else if analysis.nullability {
+                    value
                 } else {
                     Value::Ty(object_descriptor(class))
                 });
@@ -458,7 +496,7 @@ fn execute(analysis: &Analysis<'_>, index: usize, frame: &mut Frame) -> Result<(
                     op::T_LONG => "J",
                     _ => return Err(Unsupported),
                 };
-                push(stack, &format!("[{element}"));
+                stack.push(fresh(analysis, &format!("[{element}")));
             }
             _ => return Err(Unsupported),
         },
@@ -467,12 +505,20 @@ fn execute(analysis: &Analysis<'_>, index: usize, frame: &mut Frame) -> Result<(
             Constant::Float(_) => push(stack, "F"),
             Constant::Long(_) => push(stack, "J"),
             Constant::Double(_) => push(stack, "D"),
-            Constant::String(_) => push(stack, "Ljava/lang/String;"),
-            Constant::Class(_) => push(stack, "Ljava/lang/Class;"),
-            Constant::MethodType(_) => push(stack, "Ljava/lang/invoke/MethodType;"),
-            Constant::Handle(_) => push(stack, "Ljava/lang/invoke/MethodHandle;"),
+            Constant::String(_) => stack.push(fresh(analysis, "Ljava/lang/String;")),
+            Constant::Class(_) => stack.push(fresh(analysis, "Ljava/lang/Class;")),
+            Constant::MethodType(_) => {
+                stack.push(fresh(analysis, "Ljava/lang/invoke/MethodType;"));
+            }
+            Constant::Handle(_) => stack.push(fresh(analysis, "Ljava/lang/invoke/MethodHandle;")),
         },
-        Insn::Field(opcode, _, _, descriptor) => match *opcode {
+        Insn::Field(opcode, owner, name, descriptor) => match *opcode {
+            // kotlinc's `isUnitInstance`: `Unit.INSTANCE` is not null.
+            op::GETSTATIC
+                if analysis.nullability && owner == "kotlin/Unit" && name == "INSTANCE" =>
+            {
+                stack.push(Value::NotNull(descriptor.clone()));
+            }
             op::GETSTATIC => push(stack, descriptor),
             op::PUTSTATIC => {
                 pop(stack)?;
@@ -495,7 +541,10 @@ fn execute(analysis: &Analysis<'_>, index: usize, frame: &mut Frame) -> Result<(
             if *opcode != op::INVOKESTATIC {
                 pop(stack)?;
             }
-            if let Some(value) = pushed(ret) {
+            // kotlinc's `isBoxing`: a box is not null.
+            if analysis.nullability && is_box_call(&analysis.insns[index]) {
+                stack.push(Value::NotNull(ret.to_owned()));
+            } else if let Some(value) = pushed(ret) {
                 stack.push(value);
             }
         }
@@ -571,6 +620,41 @@ fn redundant_checkcasts(
     {
         return Some(HashSet::new());
     }
+    let frames = data_flow(insns, locals, handlers, lines, parameter_end, false)?;
+    // A `checkcast` whose operand is `null` or of the cast's own class goes; multi-dimensional
+    // array casts stay (kotlinc keeps them, as dex does not read them).
+    let mut removed = HashSet::new();
+    for (index, insn) in insns.iter().enumerate() {
+        let Insn::Type(op::CHECKCAST, class) = insn else {
+            continue;
+        };
+        let Some(frame) = &frames[index] else {
+            continue;
+        };
+        let Some(top) = frame.stack.last() else {
+            continue;
+        };
+        let target = object_descriptor(class);
+        if target.starts_with("[[") {
+            continue;
+        }
+        if *top == Value::Null || *top == Value::Ty(target) {
+            removed.insert(index);
+        }
+    }
+    Some(removed)
+}
+
+/// The frame before each instruction (`None` when no path reaches it), from the forward data-flow of
+/// the method. `nullability` runs kotlinc's `NullabilityInterpreter` instead of the cast one.
+fn data_flow(
+    insns: &[Insn],
+    locals: &[LocalVariableNode],
+    handlers: &[TryCatchNode],
+    lines: &[(usize, u32)],
+    parameter_end: u16,
+    nullability: bool,
+) -> Option<Vec<Option<Frame>>> {
     let label_pos: HashMap<usize, usize> = insns
         .iter()
         .enumerate()
@@ -581,6 +665,7 @@ fn redundant_checkcasts(
         .collect();
     let mut analysis = Analysis {
         insns,
+        nullability,
         label_pos,
         aload_types: HashMap::new(),
         handler_edges: vec![Vec::new(); insns.len()],
@@ -669,7 +754,7 @@ fn redundant_checkcasts(
     }
     let mut frames: Vec<Option<Frame>> = vec![None; n];
     if n == 0 {
-        return Some(HashSet::new());
+        return Some(Vec::new());
     }
     frames[0] = Some(Frame {
         locals: initial,
@@ -715,27 +800,75 @@ fn redundant_checkcasts(
             }
         }
     }
+    Some(frames)
+}
 
-    // A `checkcast` whose operand is `null` or of the cast's own class goes; multi-dimensional
-    // array casts stay (kotlinc keeps them, as dex does not read them).
-    let mut removed = HashSet::new();
+/// kotlinc's `RedundantNullCheckMethodTransformer.transformInstanceOf` for a value that is not null:
+/// `instanceof C` on a not-null value of exact type `C` is `iconst_1`. The value's instruction goes with
+/// the test when it is an `aload`, a `dup` or `aconst_null` (`popReferenceValueBefore`); otherwise a `pop`
+/// takes it. The analysis is `data_flow` in nullability mode; a method it does not model keeps its bytes.
+/// A method with a reified marker is not passed here (the caller checks it).
+// Kotlin: compiler/backend/src/org/jetbrains/kotlin/codegen/optimization/nullCheck/RedundantNullCheckMethodTransformer.kt:transformInstanceOf
+// Kotlin: compiler/backend/src/org/jetbrains/kotlin/codegen/optimization/nullCheck/RedundantNullCheckMethodTransformer.kt:popReferenceValueBefore
+pub(crate) fn remove_not_null_instanceofs(
+    insns: Vec<Insn>,
+    locals: &[LocalVariableNode],
+    handlers: &[TryCatchNode],
+    lines: &[(usize, u32)],
+    parameter_end: u16,
+) -> Vec<Insn> {
+    if !insns
+        .iter()
+        .any(|insn| matches!(insn, Insn::Type(op::INSTANCEOF, _)))
+    {
+        return insns;
+    }
+    let Some(frames) = data_flow(&insns, locals, handlers, lines, parameter_end, true) else {
+        return insns;
+    };
+    let mut folds: HashSet<usize> = HashSet::new();
     for (index, insn) in insns.iter().enumerate() {
-        let Insn::Type(op::CHECKCAST, class) = insn else {
+        let Insn::Type(op::INSTANCEOF, class) = insn else {
             continue;
         };
         let Some(frame) = &frames[index] else {
             continue;
         };
-        let Some(top) = frame.stack.last() else {
-            continue;
-        };
-        let target = object_descriptor(class);
-        if target.starts_with("[[") {
-            continue;
-        }
-        if *top == Value::Null || *top == Value::Ty(target) {
-            removed.insert(index);
+        if let Some(Value::NotNull(descriptor)) = frame.stack.last()
+            && *descriptor == object_descriptor(class)
+        {
+            folds.insert(index);
         }
     }
-    Some(removed)
+    if folds.is_empty() {
+        return insns;
+    }
+    // The instruction before a folded `instanceof` that pushes its operand: removed, or a `pop` in its place.
+    let mut dropped: HashSet<usize> = HashSet::new();
+    let mut popped: HashSet<usize> = HashSet::new();
+    for &index in &folds {
+        match index.checked_sub(1).map(|previous| &insns[previous]) {
+            Some(Insn::Var(op::ALOAD, _)) | Some(Insn::Op(op::DUP | op::ACONST_NULL)) => {
+                dropped.insert(index - 1);
+            }
+            _ => {
+                popped.insert(index);
+            }
+        }
+    }
+    let mut out = Vec::with_capacity(insns.len() + popped.len());
+    for (index, insn) in insns.into_iter().enumerate() {
+        if dropped.contains(&index) {
+            continue;
+        }
+        if popped.contains(&index) {
+            out.push(Insn::Op(op::POP));
+        }
+        out.push(if folds.contains(&index) {
+            Insn::Op(op::ICONST_1)
+        } else {
+            insn
+        });
+    }
+    out
 }

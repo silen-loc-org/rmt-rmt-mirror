@@ -2756,6 +2756,27 @@ fn progression_next_calls(insns: &[Insn], receivers: &[(u32, char)]) -> HashMap<
         .map(|(slot, kind)| (*slot as i32, *kind))
         .collect();
     let mut converged = false;
+    // The backward jumps of the expansion, as the instruction index of the jump and of its label: a loop is
+    // `[label, jump]`.
+    let label_index: HashMap<usize, usize> = insns
+        .iter()
+        .enumerate()
+        .filter_map(|(index, insn)| match insn {
+            Insn::Label(id) => Some((*id, index)),
+            _ => None,
+        })
+        .collect();
+    let loops: Vec<(usize, usize)> = insns
+        .iter()
+        .enumerate()
+        .filter_map(|(index, insn)| match insn {
+            Insn::Jump(_, target) => label_index
+                .get(target)
+                .filter(|&&label| label <= index)
+                .map(|&label| (label, index)),
+            _ => None,
+        })
+        .collect();
     for _ in 0..8 {
         let mut next = ranges.clone();
         for (index, insn) in insns.iter().enumerate() {
@@ -2772,6 +2793,7 @@ fn progression_next_calls(insns: &[Insn], receivers: &[(u32, char)]) -> HashMap<
                 && !(*opcode == op::ASTORE
                     && index > 0
                     && range_value_kind(insns, index - 1, &ranges).is_some())
+                && range_store_seen(insns, index, *slot, &ranges, &loops)
             {
                 next.remove(slot);
             }
@@ -2852,6 +2874,39 @@ struct BoxScan {
     replaced: Vec<Option<Vec<Insn>>>,
     boxes: usize,
     unboxed: HashMap<i32, char>,
+}
+
+/// Whether a store of a non-range value to `slot` at `store` can reach a read of the range that the slot holds:
+/// a range read (an `aload` of the slot that copies it, casts it or calls `iterator()` on it) after the store, or in
+/// a loop that holds the store. A later read that only passes the slot's value on (`aload` for an argument) is not a
+/// range read, so the store that reuses the slot (the inlined `destination` parameter of `mapTo`) does not end the range.
+// Derived from kotlinc output, not from the pinned sources: `println((2 until 6).map { it + 1 })` (probe `m2`,
+// sweep `s15u14b13a1c`), where slot 0 holds the range and then the inlined `destination` list.
+fn range_store_seen(
+    insns: &[Insn],
+    store: usize,
+    slot: i32,
+    ranges: &HashMap<i32, char>,
+    loops: &[(usize, usize)],
+) -> bool {
+    let range_read = |index: usize| {
+        matches!(insns[index], Insn::Var(op::ALOAD, loaded) if loaded == slot)
+            && ranges.contains_key(&slot)
+            && next_real(insns, index).is_some_and(|consumer| match &insns[consumer] {
+                Insn::Var(op::ASTORE, _) | Insn::Type(op::CHECKCAST, _) => true,
+                Insn::Method(op::INVOKEINTERFACE, owner, name, _, _) => {
+                    owner == "java/lang/Iterable" && name == "iterator"
+                }
+                _ => false,
+            })
+    };
+    let reads: Vec<usize> = (0..insns.len())
+        .filter(|&index| range_read(index))
+        .collect();
+    reads.iter().any(|&read| read > store)
+        || loops.iter().any(|&(start, end)| {
+            start <= store && store <= end && reads.iter().any(|&read| start <= read && read <= end)
+        })
 }
 
 /// The primitive a box holds, from its `valueOf` (`Integer.valueOf(I)`, `Long.valueOf(J)`,
@@ -4361,9 +4416,33 @@ fn expand_call<'a>(
     // So does one at the end of a safe-call chain that starts with an inline call
     // (`cookies().firstOrNull { }?.value\n?.let { }`; derived from kotlinc output).
     let chain_from_inline = std::mem::take(&mut code.chain_from_inline);
-    if (receiver_is_inline_call || (chain_from_inline && !primitive_let_receiver))
+    // A discarded `@InlineOnly` call that returns its type parameter `R` (`let`, `run`, `with`) reserves the slot
+    // under its first value: kotlinc stores that value in a temporary there, and temporary elimination drops the
+    // store, so the slot is freed only when no other local or temporary of the method uses it
+    // (`removeUnusedLocalVariables` renumbers unused slots away). `also`, `apply` and `takeIf` return their
+    // receiver's `T`, which stays used, so they reserve nothing.
+    // Kotlin: compiler/backend/src/org/jetbrains/kotlin/codegen/optimization/temporaryVals/TemporaryVariablesEliminationTransformer.kt
+    // Kotlin: compiler/backend/src/org/jetbrains/kotlin/codegen/optimization/common/Util.kt:removeUnusedLocalVariables
+    let returns_type_param = matches!(
+        (&function.return_type, &function.receiver),
+        (Type::Param { id: returned, .. }, receiver)
+            if !matches!(receiver, Some(Type::Param { id, .. }) if id == returned)
+    );
+    // The first value argument (the receiver, or `with`'s receiver parameter) is stored in a temporary unless it is
+    // a local read in place (`xs.minOf { }`). A body with exception handlers (`use`) keeps that temporary, which its
+    // `finally` reads, so it is not eliminated. Only a statement is covered: a value-used call (`val r = with { }`,
+    // `println(with { })`) and a safe-call link have other slots (rows 15u14a3d, 15u14a3e).
+    let temporary_first = matches!(passed.first(), Some(Passed::Value(value)) if !matches!(value, Expr::GetLocal { .. }));
+    let temporary_let_receiver = returns_type_param
+        && function.flags.inline
+        && call_discarded
+        && temporary_first
+        && library.code.handlers.is_empty();
+    if (receiver_is_inline_call
+        || (chain_from_inline && !primitive_let_receiver)
+        || temporary_let_receiver)
         && library.inline_only
-        && receiver.is_some()
+        && (receiver.is_some() || temporary_let_receiver)
         && !lambda_slots.is_empty()
     {
         code.reserve(1);

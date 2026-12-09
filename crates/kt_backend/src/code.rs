@@ -1633,6 +1633,35 @@ impl<'a> Code<'a> {
         if self.lines.is_empty() {
             return;
         }
+        // The line entry of a lambda's return `nop` (the `$i$a$` scope of the lambda ends after it) stays on the
+        // `nop`, which the cleanup keeps only on its line; the value's `valueOf` gets its own mark after it.
+        // Derived from kotlinc output: `runCatching { "x".toInt() }` (`main`, fixture `runcatchnop15u22e`) has
+        // `line 2` at the `nop` between `parseInt` and `valueOf`, and again at the `constructor-impl` after it.
+        if let Some(&(at, line)) = self.lines.last()
+            && let Some(start) = self
+                .insns
+                .iter()
+                .position(|insn| matches!(insn, Insn::Label(found) if *found == at))
+            && let Some(valueof) = self.insns.len().checked_sub(1)
+            && valueof > start
+            && self.insns[start + 1..valueof]
+                .iter()
+                .all(|insn| matches!(insn, Insn::Label(_) | Insn::Op(op::NOP | OPTIONAL_NOP)))
+            && self.insns[start + 1..valueof]
+                .iter()
+                .any(|insn| matches!(insn, Insn::Op(OPTIONAL_NOP)))
+            // The `nop` ends the scope of a lambda's locals, its `$i$a$` entry ends after it (its scope's label is
+            // right after the `nop`, before the `valueOf`); the cleanup keeps the `nop` only on its line.
+            && self.closed.iter().any(|node| {
+                self.insns[start + 1..valueof]
+                    .iter()
+                    .any(|insn| matches!(insn, Insn::Label(end) if *end == node.end))
+            })
+        {
+            let label = self.here();
+            self.lines.push((label, line));
+            return;
+        }
         let label = self.here();
         if let Some(last) = self.lines.last_mut() {
             last.0 = label;
@@ -3031,6 +3060,19 @@ impl<'a> Code<'a> {
         // The spill sites are instruction indices, so the `nop`s go after they are rewritten.
         // kotlinc's redundant null check elimination runs first: a null test of a box is decided.
         let insns = crate::box_null_tests::remove_box_null_tests(insns, self.parameter_end);
+        // kotlinc's nullability analysis (`NullabilityInterpreter`) decides an `instanceof` of a not-null
+        // value of its own class; a method with a reified marker keeps them (as the casts do).
+        let insns = if self.reified_marker {
+            insns
+        } else {
+            crate::redundant_cast::remove_not_null_instanceofs(
+                insns,
+                &locals,
+                &self.handlers,
+                &self.lines,
+                self.parameter_end,
+            )
+        };
         // kotlinc's constant condition elimination runs before its redundant boxing elimination: a boxed
         // literal is not a constant to it.
         let insns = crate::constant_condition::fold_constant_conditions(insns, &self.handlers);
@@ -3041,7 +3083,8 @@ impl<'a> Code<'a> {
         let insns = optimize_temporary_vals(insns, &locals, &self.handlers, self.parameter_end);
         let insns = remove_new_object_null_tests(insns, &locals);
         let (insns, locals) = remove_unused_local_variables(insns, locals, self.parameter_end);
-        let (insns, lines, handlers) = eliminate_dead_code(insns, self.lines, self.handlers);
+        let (insns, lines, handlers) =
+            eliminate_dead_code(insns, self.lines, self.handlers, &locals);
         // The `break` of a `tailrec` body's loop is a `goto` that kotlinc keeps (`TailrecLowering`).
         let kept: HashSet<usize> = self
             .tailrec
@@ -3049,7 +3092,7 @@ impl<'a> Code<'a> {
             .map(|tail| tail.breaks.iter().copied().collect())
             .unwrap_or_default();
         let insns = remove_redundant_gotos(insns, &lines, &kept);
-        let (insns, lines, handlers) = eliminate_dead_code(insns, lines, handlers);
+        let (insns, lines, handlers) = eliminate_dead_code(insns, lines, handlers, &locals);
         let lines = drop_duplicate_lines(&insns, lines);
         let insns = remove_redundant_nops(insns, &lines, &locals, &handlers);
         let insns = negate_jumps_over_gotos(insns);
@@ -13257,6 +13300,39 @@ fn descriptor_of_wrapper(wrapper: &str) -> String {
     format!("L{wrapper};")
 }
 
+/// The unboxing call `Number.intValue()I` (or `longValue`, `floatValue`, `doubleValue`, of the wrapper or
+/// `Number`) on a box of `primitive`: `Some(None)` when it is that primitive's own, `Some(Some(op))` for the
+/// conversion of kotlinc's `cast` of the unboxed value (`d2i`, `i2l`, ...), `None` for any other call.
+// Kotlin: compiler/backend/src/org/jetbrains/kotlin/codegen/optimization/boxing/RedundantBoxingMethodTransformer.kt:adaptCastInstruction
+fn number_conversion(primitive: &str, method: &str, unboxed: &str) -> Option<Option<i32>> {
+    let target = match (method, unboxed) {
+        ("intValue", "()I") => "I",
+        ("longValue", "()J") => "J",
+        ("floatValue", "()F") => "F",
+        ("doubleValue", "()D") => "D",
+        _ => return None,
+    };
+    if target == primitive {
+        return Some(None);
+    }
+    let conversion = match (primitive, target) {
+        ("I", "J") => op::I2L,
+        ("I", "F") => op::I2F,
+        ("I", "D") => op::I2D,
+        ("J", "I") => op::L2I,
+        ("J", "F") => op::L2F,
+        ("J", "D") => op::L2D,
+        ("F", "I") => op::F2I,
+        ("F", "J") => op::F2L,
+        ("F", "D") => op::F2D,
+        ("D", "I") => op::D2I,
+        ("D", "J") => op::D2L,
+        ("D", "F") => op::D2F,
+        _ => return None,
+    };
+    Some(Some(conversion))
+}
+
 fn remove_boxed_locals(
     insns: Vec<Insn>,
     locals: Vec<LocalVariableNode>,
@@ -13374,6 +13450,8 @@ fn remove_boxed_locals_once(
         }
         // Each load and how many instructions after it its unboxing takes.
         let mut loads: Vec<(usize, Vec<usize>)> = Vec::new();
+        // The unboxing calls that become a conversion of the primitive (`Number.intValue` of a `Double` box: `d2i`).
+        let mut converted: Vec<(usize, i32)> = Vec::new();
         let mut ok = true;
         for (at, insn) in insns.iter().enumerate().take(end).skip(index + 1) {
             match insn {
@@ -13396,6 +13474,20 @@ fn remove_boxed_locals_once(
                                 && *unboxed == format!("(){primitive}") =>
                         {
                             loads.push((at, vec![next]));
+                        }
+                        Some(Insn::Method(op::INVOKEVIRTUAL, owner, method, unboxed, _))
+                            if (*owner == wrapper || owner == "java/lang/Number")
+                                && matches!(
+                                    number_conversion(&primitive, method, unboxed),
+                                    Some(Some(_))
+                                ) =>
+                        {
+                            if let Some(Some(conversion)) =
+                                number_conversion(&primitive, method, unboxed)
+                            {
+                                converted.push((next, conversion));
+                            }
+                            loads.push((at, Vec::new()));
                         }
                         _ => match insns[next..]
                             .iter()
@@ -13437,6 +13529,9 @@ fn remove_boxed_locals_once(
             insns[at] = Insn::Var(load, slot);
             remove.extend(unboxing);
         }
+        for (call, conversion) in converted {
+            insns[call] = Insn::Op(conversion);
+        }
         if wide {
             for (at, insn) in insns.iter_mut().enumerate() {
                 if at == store_at {
@@ -13457,7 +13552,8 @@ fn remove_boxed_locals_once(
         let boxed_descriptor = format!("L{wrapper};");
         for local in &mut locals {
             if local.index == slot
-                && local.descriptor == boxed_descriptor
+                && (local.descriptor == boxed_descriptor
+                    || local.descriptor == "Ljava/lang/Number;")
                 && label_at.get(&local.start).is_none_or(|start| *start < end)
                 && label_at.get(&local.end).is_none_or(|stop| *stop > index)
             {
@@ -13844,12 +13940,29 @@ fn eliminate_dead_code(
     insns: Vec<Insn>,
     lines: Vec<(usize, u32)>,
     handlers: Vec<TryCatchNode>,
+    locals: &[LocalVariableNode],
 ) -> (Vec<Insn>, Vec<(usize, u32)>, Vec<TryCatchNode>) {
     let mut position: HashMap<usize, usize> = HashMap::new();
     for (index, insn) in insns.iter().enumerate() {
         if let Insn::Label(label) = insn {
             position.insert(*label, index);
         }
+    }
+    // kotlinc's `InstructionLivenessAnalyzer` keeps a label that is not reached only when a local
+    // variable or a try block names it, or when it is the last instruction of the method.
+    // Kotlin: compiler/backend/src/org/jetbrains/kotlin/codegen/optimization/common/InstructionLivenessAnalyzer.kt:analyze
+    let mut named: HashSet<usize> = HashSet::new();
+    for local in locals {
+        named.insert(local.start);
+        named.insert(local.end);
+    }
+    for handler in &handlers {
+        named.insert(handler.start);
+        named.insert(handler.end);
+        named.insert(handler.handler);
+    }
+    if let Some(Insn::Label(last)) = insns.last() {
+        named.insert(*last);
     }
     let at = |label: &usize| position.get(label).copied();
     let mut live = vec![false; insns.len()];
@@ -13903,58 +14016,14 @@ fn eliminate_dead_code(
             break;
         }
     }
-    let dead = |index: usize| !live[index] && !matches!(insns[index], Insn::Label(_));
-    if !(0..insns.len()).any(dead) {
+    // A label that nothing reaches goes unless a kept line entry is at it: kotlinc removes the label and
+    // keeps the line entry at the next instruction, which here is the same position.
+    let unreached_label = |index: usize| {
+        !live[index] && matches!(insns[index], Insn::Label(label) if !named.contains(&label))
+    };
+    let dead_insn = |index: usize| !live[index] && !matches!(insns[index], Insn::Label(_));
+    if !(0..insns.len()).any(|index| dead_insn(index) || unreached_label(index)) {
         return (insns, lines, handlers);
-    }
-    // Whether each position is reached: a label is when the code before it falls into it or a live
-    // jump or a live handler targets it.
-    let mut targets: HashSet<usize> = HashSet::new();
-    for (index, insn) in insns.iter().enumerate() {
-        if !live[index] {
-            continue;
-        }
-        match insn {
-            Insn::Jump(_, target) => {
-                targets.insert(*target);
-            }
-            Insn::TableSwitch {
-                default, labels, ..
-            }
-            | Insn::LookupSwitch {
-                default, labels, ..
-            } => {
-                targets.insert(*default);
-                targets.extend(labels.iter().copied());
-            }
-            _ => {}
-        }
-    }
-    for (index, handler) in handlers.iter().enumerate() {
-        if handler_done[index] {
-            targets.insert(handler.handler);
-        }
-    }
-    let mut reached = vec![false; insns.len()];
-    let mut falls = true;
-    for (index, insn) in insns.iter().enumerate() {
-        match insn {
-            Insn::Label(label) => {
-                falls |= targets.contains(label);
-                reached[index] = falls;
-            }
-            _ => {
-                reached[index] = live[index];
-                falls = live[index]
-                    && !matches!(
-                        insn,
-                        Insn::Jump(op::GOTO, _)
-                            | Insn::Op(op::IRETURN..=op::RETURN | op::ATHROW)
-                            | Insn::TableSwitch { .. }
-                            | Insn::LookupSwitch { .. }
-                    );
-            }
-        }
     }
     // A line entry is dead when its run (to the next entry of another line) has dead instructions only.
     let mut line_at: HashMap<usize, Vec<u32>> = HashMap::new();
@@ -13963,14 +14032,17 @@ fn eliminate_dead_code(
             line_at.entry(index).or_default().push(*line);
         }
     }
-    let line_dead = |label: usize, line: u32| -> bool {
+    // The entries after this one at the same label are line nodes that follow it directly: a line of
+    // another number there ends the run before any instruction, so this entry has no instruction of its own.
+    let line_dead = |label: usize, line: u32, later: &[(usize, u32)]| -> bool {
         let Some(start) = at(&label) else {
             return false;
         };
-        // A line entry whose own position is not reached (no live instruction falls into it and no
-        // live jump targets a label of it) has no frame in kotlinc's analysis, and goes.
-        // Kotlin: compiler/backend/src/org/jetbrains/kotlin/codegen/optimization/DeadCodeEliminationMethodTransformer.kt:transform
-        if !reached[start] {
+        if later
+            .iter()
+            .take_while(|(other_label, _)| *other_label == label)
+            .any(|(_, other)| *other != line)
+        {
             return true;
         }
         let mut has_dead = false;
@@ -13988,10 +14060,31 @@ fn eliminate_dead_code(
         }
         true
     };
-    let lines: Vec<(usize, u32)> = lines
+    // A line entry at a label that nothing reaches has no frame in kotlinc's analysis, and goes, unless
+    // a reached label follows it with no instruction in between: the entry is at that label then.
+    // Kotlin: compiler/backend/src/org/jetbrains/kotlin/codegen/optimization/ConstantConditionEliminationMethodTransformer.kt:transform
+    let anchored: Vec<(usize, u32)> = lines
         .into_iter()
-        .filter(|(label, line)| !line_dead(*label, *line))
+        .filter_map(|(label, line)| {
+            let start = at(&label)?;
+            if live[start] {
+                return Some((label, line));
+            }
+            for index in start + 1..insns.len() {
+                match insns[index] {
+                    Insn::Label(next) if live[index] => return Some((next, line)),
+                    Insn::Label(_) => {}
+                    _ => return None,
+                }
+            }
+            None
+        })
         .collect();
+    let lines: Vec<(usize, u32)> = (0..anchored.len())
+        .filter(|&i| !line_dead(anchored[i].0, anchored[i].1, &anchored[i + 1..]))
+        .map(|i| anchored[i])
+        .collect();
+    let line_labels: HashSet<usize> = lines.iter().map(|(label, _)| *label).collect();
     let handlers: Vec<TryCatchNode> = handlers
         .into_iter()
         .filter(|handler| {
@@ -14004,7 +14097,10 @@ fn eliminate_dead_code(
     let insns = insns
         .into_iter()
         .enumerate()
-        .filter(|(index, insn)| live[*index] || matches!(insn, Insn::Label(_)))
+        .filter(|(index, insn)| {
+            live[*index]
+                || matches!(insn, Insn::Label(label) if named.contains(label) || line_labels.contains(label))
+        })
         .map(|(_, insn)| insn)
         .collect();
     (insns, lines, handlers)

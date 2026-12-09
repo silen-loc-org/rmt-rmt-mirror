@@ -76,6 +76,53 @@ fn mapped_visible(
     super::mapped::is_visible(&class.jvm_name, &function.name, descriptor, mutable)
 }
 
+/// The Java superinterfaces of the mapped Java classes of a hierarchy that are not mapped
+/// themselves: `java.util.SequencedCollection` (JDK 21) is a superinterface of `java.util.List`, and
+/// its `reversed()`, `getFirst()`, ... are not members of `kotlin.collections.List`. kotlinc's
+/// `JvmMappedScope` takes only the members that the mapped Java class declares itself
+/// (`isDeclaredInMappedJavaClass`); the others belong to their own class, which is not mapped.
+// Kotlin: compiler/fir/fir-jvm/src/org/jetbrains/kotlin/fir/scopes/jvm/JvmMappedScope.kt:processFunctionsByName
+// (`isDeclaredInMappedJavaClass`, `javaMappedClassUseSiteScope`); derived from kotlinc output for
+// `listOf(1).reversed()` (`CollectionsKt.reversed`) and `listOf(1).getFirst()` (unresolved).
+fn outside_mapped_scope(
+    session: &Session<'_>,
+    classes: &[(ClassId, Substitution)],
+) -> Result<HashSet<ClassId>, String> {
+    let mut outside = HashSet::new();
+    let mut pending: Vec<ClassId> = Vec::new();
+    for (id, _) in classes {
+        if let Some(class) = session.class(id)?
+            && is_mapped_java(&class)
+        {
+            pending.push(id.clone());
+        }
+    }
+    let mut seen: HashSet<ClassId> = pending.iter().cloned().collect();
+    while let Some(id) = pending.pop() {
+        let Some(class) = session.class(&id)? else {
+            continue;
+        };
+        for sup in class
+            .supertypes
+            .iter()
+            .filter_map(|t| t.class_id().cloned())
+        {
+            if !seen.insert(sup.clone()) {
+                continue;
+            }
+            if let Some(class) = session.class(&sup)?
+                && class.origin == Origin::Java
+                && class.kind == ClassKind::Interface
+                && !is_mapped_java(&class)
+            {
+                outside.insert(sup.clone());
+            }
+            pending.push(sup);
+        }
+    }
+    Ok(outside)
+}
+
 /// Whether a hierarchy is that of a mutable Kotlin collection (`MutableList`, ...).
 fn is_mutable_collection(classes: &[(ClassId, Substitution)]) -> bool {
     classes
@@ -238,11 +285,13 @@ pub fn member_functions<'a>(
     let mut signatures: HashMap<String, usize> = HashMap::new();
     let classes = hierarchy(session, ty)?;
     let mutable = is_mutable_collection(&classes);
+    let outside_scope = outside_mapped_scope(session, &classes)?;
     for (id, map) in classes {
         let Some(class) = session.class(&id)? else {
             continue;
         };
         let mapped = is_mapped_java(&class);
+        let outside = outside_scope.contains(&id);
         // Functions declared in the same class are overloads, never overrides of each other; only
         // record their keys into `signatures` after scanning the class so superclass methods with
         // the same erased signature are hidden while same-class overloads are kept.
@@ -251,6 +300,7 @@ pub fn member_functions<'a>(
             .functions
             .iter()
             .filter(|f| f.name == name && !f.flags.is_static)
+            .filter(|_| !outside)
             .filter(|f| !mapped || mapped_visible(&class, f, mutable))
         {
             let key = signature_key(session, function, &map);
@@ -420,6 +470,7 @@ pub fn java_accessor<'a>(
     let getter_names = [format!("get{capitalized}"), format!("is{capitalized}")];
     let classes = hierarchy(session, ty)?;
     let mutable = is_mutable_collection(&classes);
+    let outside_scope = outside_mapped_scope(session, &classes)?;
     for (id, map) in classes {
         let Some(class) = session.class(&id)? else {
             continue;
@@ -428,8 +479,10 @@ pub fn java_accessor<'a>(
             continue;
         }
         let mapped = is_mapped_java(&class);
+        let outside = outside_scope.contains(&id);
         let getter = class.functions.iter().find(|f| {
-            (!mapped || mapped_visible(&class, f, mutable))
+            !outside
+                && (!mapped || mapped_visible(&class, f, mutable))
                 && !f.flags.is_static
                 && f.params.is_empty()
                 && f.type_params.is_empty()

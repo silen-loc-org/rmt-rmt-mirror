@@ -29,7 +29,7 @@ const WRAPPERS: [(&str, &str); 8] = [
 ];
 
 /// A `valueOf` of a wrapper class on its own primitive: `Integer.valueOf(I)Ljava/lang/Integer;`.
-fn is_box_call(insn: &Insn) -> bool {
+pub(crate) fn is_box_call(insn: &Insn) -> bool {
     let Insn::Method(op::INVOKESTATIC, owner, name, descriptor, false) = insn else {
         return false;
     };
