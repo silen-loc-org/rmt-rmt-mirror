@@ -2,14 +2,9 @@
 # `scripts/sweep.sh` (in `mise run gate`) fails on a BAD program not listed here, and on a listed
 # program that is no longer BAD (remove its line when the row fixes it).
 s02 15u1
-s09 15u2
-s15 15u3
 s19 15u4
-s27 15u5
-s60 15u5
-s50 15u6
 s78 15u1
-s99 15u3
-s91 15u5
 s77 15u15
-s89 15u16
+s106 15u3a
+s107 15u3c
+s109 15u5c

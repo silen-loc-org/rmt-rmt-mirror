@@ -534,6 +534,9 @@ pub struct Code<'a> {
     pub(crate) keep_platform_wrapper: bool,
     /// Whether the inline call being lowered is such an argument (`library::expand`).
     pub(crate) erased_result: bool,
+    /// Whether the inline call being lowered is the value of `println` (`erased_result` there writes no
+    /// line again after the expansion: kotlinc has the line already).
+    pub(crate) erased_println_result: bool,
     /// Whether the value being lowered is part of a condition that kotlinc generates as one (an
     /// elvis's left side), after which an inline call's line is written at once.
     pub(crate) inside_condition: bool,
@@ -3575,6 +3578,34 @@ pub fn lambda_method_name(owner: &str, name: &str) -> String {
     }
 }
 
+/// The JVM name of a built-in member whose name on the JVM differs from its Kotlin name: `removeAt(index)` of
+/// a `List` is `remove(int)` (on a Java list, too), `CharSequence.get(index)` is `charAt`, and `Number.toInt()`
+/// is `intValue()` (`toByte`, `toShort`, `toLong`, `toFloat` and `toDouble` alike).
+// Kotlin: core/compiler.common.jvm/src/org/jetbrains/kotlin/load/java/SpecialGenericSignatures.kt:SIGNATURE_TO_JVM_REPRESENTATION_NAME
+// (`NAME_AND_SIGNATURE_TO_JVM_REPRESENTATION_NAME_MAP`: `REMOVE_AT_NAME_AND_SIGNATURE` to `remove`, `CharSequence.get(I)C`
+// to `charAt`, the `Number` conversions to their `xValue`)
+fn renamed_builtin_method(function: &FunctionSymbol<'_>) -> Option<&'static str> {
+    if function.name == "removeAt" && matches!(function.origin, Origin::Builtin | Origin::Java) {
+        return Some("remove");
+    }
+    let Owner::Class(owner) = &function.owner else {
+        return None;
+    };
+    if !matches!(function.origin, Origin::Builtin) {
+        return None;
+    }
+    match (owner.internal_name().as_str(), function.name.as_str()) {
+        ("kotlin/CharSequence", "get") => Some("charAt"),
+        ("kotlin/Number", "toByte") => Some("byteValue"),
+        ("kotlin/Number", "toShort") => Some("shortValue"),
+        ("kotlin/Number", "toInt") => Some("intValue"),
+        ("kotlin/Number", "toLong") => Some("longValue"),
+        ("kotlin/Number", "toFloat") => Some("floatValue"),
+        ("kotlin/Number", "toDouble") => Some("doubleValue"),
+        _ => None,
+    }
+}
+
 /// The JVM name of a function: its name, with the mangling suffix when a parameter is a value class
 /// (`show-75PUH38`, see `mangle`) or when it is an `internal` member of a source class (`foo$mod`).
 pub fn method_name(function: &FunctionSymbol<'_>) -> String {
@@ -3588,6 +3619,9 @@ pub fn method_name(function: &FunctionSymbol<'_>) -> String {
         && matches!(&function.owner, Owner::Class(class) if class.internal_name() == "kotlin/String")
     {
         return "charAt".to_owned();
+    }
+    if let Some(renamed) = renamed_builtin_method(function) {
+        return renamed.to_owned();
     }
     let mut name = match crate::mangle::suffix(
         function
@@ -4024,6 +4058,7 @@ fn expression_value<'a>(
     };
     code.erased_result =
         std::mem::take(&mut code.erased_argument) && matches!(expr, Expr::Call { .. });
+    code.erased_println_result = code.println_call == std::ptr::from_ref(expr) as usize;
     let erased_result = code.erased_result;
     code.call_discarded =
         std::mem::take(&mut code.statement_call) && matches!(expr, Expr::Call { .. });
@@ -6134,6 +6169,19 @@ fn expression_inner<'a>(
             Ok(descriptor)
         }
         Expr::Super { class, .. } => load_this(code, class),
+        // `Int.MAX_VALUE` and the other primitive companion constants are inlined as their values.
+        Expr::GetProperty {
+            property: kt_front::fir::PropertyTarget::Property(symbol),
+            extension: None,
+            ..
+        } if primitive_companion_constant(symbol).is_some() => {
+            let Some(constant) = primitive_companion_constant(symbol) else {
+                return Err(format!("{}: no primitive companion constant", symbol.name));
+            };
+            let desc = descriptor(&symbol.ty)?;
+            push_constant(code, &constant, &desc);
+            Ok(desc)
+        }
         // A `const val` property read is inlined as its compile-time constant value.
         Expr::GetProperty {
             property: kt_front::fir::PropertyTarget::Property(symbol),
@@ -6994,6 +7042,62 @@ pub fn is_const_property(property: &kt_front::symbols::PropertySymbol<'_>) -> bo
         .is_some_and(|declaration| declaration.modifiers.has("const"))
 }
 
+/// The value of a `const val` of a primitive companion (`Int.MAX_VALUE`, `Double.NaN`, `Char.SIZE_BITS`),
+/// or `None` for any other property. The companion's class file has only the getters, and `kotlin/Int`
+/// has no class file at all, so the frontend reads the constant from the builtins: kotlinc folds every
+/// read to its value (`ldc`, `iconst`, `ldc2_w`). The values are the `const val` initializers.
+// Kotlin: libraries/stdlib/src/kotlin/Primitives.kt:Byte.Companion, Short.Companion, Int.Companion,
+// Long.Companion, Float.Companion, Double.Companion (the `const val` initializers, at 9180ce6a)
+// Kotlin: libraries/stdlib/src/kotlin/Char.kt:Char.Companion (MIN_VALUE, MAX_VALUE, SIZE_BYTES, SIZE_BITS)
+pub fn primitive_companion_constant(
+    property: &kt_front::symbols::PropertySymbol<'_>,
+) -> Option<Constant> {
+    let Owner::Class(class) = &property.owner else {
+        return None;
+    };
+    let owner = class.internal_name();
+    let primitive = owner.strip_prefix("kotlin/")?.strip_suffix("$Companion")?;
+    Some(match (primitive, property.name.as_str()) {
+        ("Byte", "MIN_VALUE") => Constant::Int(-128),
+        ("Byte", "MAX_VALUE") => Constant::Int(127),
+        ("Short", "MIN_VALUE") => Constant::Int(-32768),
+        ("Short", "MAX_VALUE") => Constant::Int(32767),
+        ("Char", "MIN_VALUE") => Constant::Int(0),
+        ("Char", "MAX_VALUE") => Constant::Int(0xFFFF),
+        ("Int", "MIN_VALUE") => Constant::Int(i32::MIN),
+        ("Int", "MAX_VALUE") => Constant::Int(i32::MAX),
+        ("Long", "MIN_VALUE") => Constant::Long(i64::MIN),
+        ("Long", "MAX_VALUE") => Constant::Long(i64::MAX),
+        ("Float", "MIN_VALUE") => Constant::Float(f32::from_bits(1)),
+        ("Float", "MAX_VALUE") => Constant::Float(f32::MAX),
+        ("Float", "POSITIVE_INFINITY") => Constant::Float(f32::INFINITY),
+        ("Float", "NEGATIVE_INFINITY") => Constant::Float(f32::NEG_INFINITY),
+        // `-(0.0F/0.0F)` is written as the canonical NaN, 0x7fc00000 (derived from kotlinc 2.4.21 output).
+        ("Float", "NaN") => Constant::Float(f32::from_bits(0x7FC0_0000)),
+        ("Double", "MIN_VALUE") => Constant::Double(f64::from_bits(1)),
+        ("Double", "MAX_VALUE") => Constant::Double(f64::MAX),
+        ("Double", "POSITIVE_INFINITY") => Constant::Double(f64::INFINITY),
+        ("Double", "NEGATIVE_INFINITY") => Constant::Double(f64::NEG_INFINITY),
+        // `-(0.0/0.0)` is written as the canonical NaN, 0x7ff8000000000000 (derived from kotlinc 2.4.21 output).
+        ("Double", "NaN") => Constant::Double(f64::from_bits(0x7FF8_0000_0000_0000)),
+        (_, "SIZE_BYTES") => Constant::Int(match primitive {
+            "Byte" => 1,
+            "Short" | "Char" => 2,
+            "Int" | "Float" => 4,
+            "Long" | "Double" => 8,
+            _ => return None,
+        }),
+        (_, "SIZE_BITS") => Constant::Int(match primitive {
+            "Byte" => 8,
+            "Short" | "Char" => 16,
+            "Int" | "Float" => 32,
+            "Long" | "Double" => 64,
+            _ => return None,
+        }),
+        _ => return None,
+    })
+}
+
 /// The text of a string template whose parts are all compile-time constants (literals, `const val`
 /// references, constant `Int` expressions), which kotlinc folds into one `ldc`.
 /// Kotlin: compiler/ir/ir.interpreter/src/org/jetbrains/kotlin/ir/interpreter/transformer/IrConstTransformer.kt:runConstOptimizations
@@ -7020,6 +7124,14 @@ fn constant_part_in(part: &Expr<'_>, lookup: ConstLookup<'_>) -> Option<String> 
         } if is_const_property(symbol) => {
             constant_value_text(&lookup(symbol)?, &descriptor(&symbol.ty).ok()?)
         }
+        Expr::GetProperty {
+            property: kt_front::fir::PropertyTarget::Property(symbol),
+            extension: None,
+            ..
+        } if primitive_companion_constant(symbol).is_some() => constant_value_text(
+            &primitive_companion_constant(symbol)?,
+            &descriptor(&symbol.ty).ok()?,
+        ),
         // An `Int` expression of constants (`B + 1`), folded like `Int` literals.
         Expr::Call { .. } => constant_int_with(part, lookup).map(|n| n.to_string()),
         _ => None,
@@ -7234,6 +7346,11 @@ pub fn const_property_value_in(expr: &Expr<'_>, lookup: ConstLookup<'_>) -> Opti
             extension: None,
             ..
         } if is_const_property(symbol) => lookup(symbol),
+        Expr::GetProperty {
+            property: kt_front::fir::PropertyTarget::Property(symbol),
+            extension: None,
+            ..
+        } if primitive_companion_constant(symbol).is_some() => primitive_companion_constant(symbol),
         _ => constant_int_with(expr, lookup).map(Constant::Int),
     }
 }
@@ -7253,6 +7370,16 @@ fn constant_int_with(expr: &Expr<'_>, lookup: ConstLookup<'_>) -> Option<i32> {
             Constant::Int(n) => Some(n),
             _ => None,
         },
+        Expr::GetProperty {
+            property: kt_front::fir::PropertyTarget::Property(symbol),
+            extension: None,
+            ..
+        } if primitive_companion_constant(symbol).is_some() => {
+            match primitive_companion_constant(symbol)? {
+                Constant::Int(n) => Some(n),
+                _ => None,
+            }
+        }
         Expr::Call {
             function,
             dispatch: Some(left),
@@ -7339,6 +7466,15 @@ fn constant_int_in(expr: &Expr<'_>, facades: Option<&Module<'_>>) -> Option<i32>
         {
             return Some(n);
         }
+    }
+    if let Expr::GetProperty {
+        property: kt_front::fir::PropertyTarget::Property(symbol),
+        extension: None,
+        ..
+    } = expr
+        && let Some(Constant::Int(n)) = primitive_companion_constant(symbol)
+    {
+        return Some(n);
     }
     // A Java `static final int` field with a `ConstantValue` (`Deflater.DEFLATED`) is a compile-time
     // constant too: `Deflater.DEFLATED.toByte()` is `bipush 8` in kotlinc 2.4.21 output (derived).
@@ -7524,6 +7660,96 @@ fn mixed_arithmetic<'a>(
 /// The kind a `compareTo` of two primitives compares as: `I` (`Intrinsics.compare(II)I`), `J`
 /// (`Intrinsics.compare(JJ)I`), `F` (`Float.compare(FF)I`) or `D` (`Double.compare(DD)I`). `Short`, `Byte` and
 /// `Char` are `int`s; a `Char` is compared with a `Char` only.
+/// A numeric constant of a comparison: an `Int` or `Long` by its value, or a `Float` or `Double`.
+#[derive(Clone, Copy)]
+enum ConstantNumber {
+    Integral(i64),
+    Floating(f64),
+}
+
+/// The numeric value of a constant operand of type `Int`, `Long`, `Float` or `Double`: a literal, a
+/// primitive companion constant (`Double.NaN`) or a `const val`.
+fn constant_number(expr: &Expr<'_>, facades: &Module<'_>) -> Option<ConstantNumber> {
+    let value = match expr {
+        Expr::Const { value, .. } => match value {
+            kt_front::fir::Constant::Int(n) => Constant::Int(*n),
+            kt_front::fir::Constant::Long(n) => Constant::Long(*n),
+            kt_front::fir::Constant::Float(f) => Constant::Float(*f),
+            kt_front::fir::Constant::Double(d) => Constant::Double(*d),
+            _ => return None,
+        },
+        Expr::GetProperty {
+            property: kt_front::fir::PropertyTarget::Property(symbol),
+            extension: None,
+            ..
+        } => match primitive_companion_constant(symbol) {
+            Some(value) => value,
+            None if is_const_property(symbol) => {
+                let owner = match (&symbol.owner, &symbol.origin) {
+                    (Owner::Class(class), _) => class.internal_name(),
+                    (Owner::Package { .. }, Origin::Source { file }) => facades[*file].clone(),
+                    _ => return None,
+                };
+                facades.const_value(&owner, &symbol.name)?
+            }
+            None => return None,
+        },
+        _ => return None,
+    };
+    if !matches!(descriptor(&expr.ty()).as_deref(), Ok("I" | "J" | "F" | "D")) {
+        return None;
+    }
+    match value {
+        Constant::Int(n) => Some(ConstantNumber::Integral(i64::from(n))),
+        Constant::Long(n) => Some(ConstantNumber::Integral(n)),
+        Constant::Float(f) => Some(ConstantNumber::Floating(f64::from(f))),
+        Constant::Double(d) => Some(ConstantNumber::Floating(d)),
+        _ => None,
+    }
+}
+
+/// The value of a comparison (`==`, `!=`, `<`, ...) of two numeric constants, which kotlinc folds to a
+/// `Boolean`. A `NaN` operand is unordered: every comparison of it is false, but `!=`.
+// Kotlin: compiler/ir/ir.interpreter/src/org/jetbrains/kotlin/ir/interpreter/transformer/IrConstTransformer.kt:runConstOptimizations
+// (derived from kotlinc 2.4.21 output: `Double.NaN == Double.NaN` is `iconst_0`, `1.5 < 2.0` is `iconst_1`).
+fn constant_comparison(expr: &Expr<'_>, facades: &Module<'_>) -> Option<bool> {
+    use kt_front::fir::{ComparisonOperator as Cmp, EqualityOperator as Eq};
+    use std::cmp::Ordering;
+    let (left, right) = match expr {
+        Expr::Equality {
+            operator: Eq::Equals | Eq::NotEquals,
+            left,
+            right,
+            ..
+        }
+        | Expr::Comparison { left, right, .. } => (left, right),
+        _ => return None,
+    };
+    let ordering = match (
+        constant_number(left, facades)?,
+        constant_number(right, facades)?,
+    ) {
+        (ConstantNumber::Integral(a), ConstantNumber::Integral(b)) => Some(a.cmp(&b)),
+        (ConstantNumber::Floating(a), ConstantNumber::Floating(b)) => a.partial_cmp(&b),
+        (ConstantNumber::Integral(a), ConstantNumber::Floating(b)) => (a as f64).partial_cmp(&b),
+        (ConstantNumber::Floating(a), ConstantNumber::Integral(b)) => a.partial_cmp(&(b as f64)),
+    };
+    Some(match expr {
+        Expr::Equality {
+            operator: Eq::Equals,
+            ..
+        } => ordering == Some(Ordering::Equal),
+        Expr::Equality { .. } => ordering != Some(Ordering::Equal),
+        Expr::Comparison { operator, .. } => match operator {
+            Cmp::Less => ordering == Some(Ordering::Less),
+            Cmp::Greater => ordering == Some(Ordering::Greater),
+            Cmp::LessOrEqual => matches!(ordering, Some(Ordering::Less | Ordering::Equal)),
+            Cmp::GreaterOrEqual => matches!(ordering, Some(Ordering::Greater | Ordering::Equal)),
+        },
+        _ => return None,
+    })
+}
+
 fn compare_kind(left: &str, right: &str) -> Option<&'static str> {
     match (left, right) {
         ("C", "C") => Some("I"),
@@ -9638,15 +9864,17 @@ fn get_property<'a>(
             let mapped = code.map_line(line);
             code.line_mark(mapped);
         }
-        let (owner, name) = if java_name != named.internal_name()
-            && matches!(symbol.origin, Origin::Builtin)
+        // `Map.keys`, `values` and `entries` are `keySet()`, `values()` and `entrySet()`, even where the Java class
+        // has a method of the same name (`ConcurrentHashMap.keys()` is an `Enumeration`).
+        // Kotlin: core/compiler.common.jvm/src/org/jetbrains/kotlin/load/java/BuiltinSpecialProperties.kt
+        let (owner, name) = if let Some(special) = special_builtin_getter(class, &symbol.name) {
+            (java_name, special.to_owned())
+        // A built-in property that the Java class has as a method of its own name (`StringBuilder.length()`,
+        // `CharSequence.length`) is that method: the class's name is the Java one, so no rename is needed.
+        } else if matches!(symbol.origin, Origin::Builtin)
             && facades.has_nullary_method(&java_name, &symbol.name)
         {
             (java_name, symbol.name.clone())
-        } else if let Some(special) = special_builtin_getter(class, &symbol.name) {
-            // `Map.keys`, `values` and `entries` are `keySet()`, `values()` and `entrySet()`.
-            // Kotlin: core/compiler.common.jvm/src/org/jetbrains/kotlin/load/java/BuiltinSpecialProperties.kt
-            (java_name, special.to_owned())
         } else if class.internal_name() == "kotlin/Enum"
             || (class.internal_name().starts_with("kotlin/collections/") && symbol.name == "size")
         {
@@ -9819,9 +10047,10 @@ pub fn push_argument<'a>(
     // A generic value given to an erased parameter is passed as the `Object` it is: kotlinc
     // coerces a call's value to the parameter's JVM type only (derived from kotlinc output:
     // `l.elementAt(0) to l.elementAtOrNull(1)` has no `checkcast`, `ParametersKt.toParameter`).
+    // An `Any` parameter (`println(message: Any?)`) is the `Object` too: kotlinc passes the value as is
+    // (derived from kotlinc output, `println(xs.maxByOrNull { it.length })`: no `checkcast String`).
     code.erased_argument = function.params.get(index).is_some_and(|parameter| {
-        matches!(parameter.ty, Type::Param { .. })
-            && parameter_descriptor(parameter).as_deref() == Ok(OBJECT_DESCRIPTOR)
+        parameter_descriptor(parameter).as_deref() == Ok(OBJECT_DESCRIPTOR)
     });
     // A platform local given for a primitive parameter is pushed as its wrapper, so its `checkNotNull` reads the
     // slot (kotlinc: `aload; checkNotNull; aload; intValue`; derived from kotlinc output, row 15r35aq9).
@@ -10965,7 +11194,6 @@ fn remove_boxed_locals(
             || descriptor.len() <= 3
             || !descriptor[2..].starts_with(')')
             || (slot as u16) < parameter_end
-            || locals.iter().any(|local| local.index == slot)
         {
             index += 1;
             continue;
@@ -10976,10 +11204,37 @@ fn remove_boxed_locals(
             index += 1;
             continue;
         };
+        // The box's live range: from its store to the next reference store of the slot, which starts
+        // another value that the slot's earlier or later loads do not read (a reused slot).
+        let end = insns
+            .iter()
+            .enumerate()
+            .skip(index + 2)
+            .find(|(_, insn)| matches!(insn, Insn::Var(op::ASTORE, s) if *s == slot))
+            .map_or(insns.len(), |(at, _)| at);
+        // A local of the slot that is live over the box (its range covers the box's store) is another
+        // value of the slot: the box stays. A local that ends before the box, or starts after the
+        // window, is not.
+        let label_at: HashMap<usize, usize> = insns
+            .iter()
+            .enumerate()
+            .filter_map(|(at, insn)| match insn {
+                Insn::Label(label) => Some((*label, at)),
+                _ => None,
+            })
+            .collect();
+        if locals.iter().any(|local| {
+            local.index == slot
+                && label_at.get(&local.start).is_none_or(|start| *start < end)
+                && label_at.get(&local.end).is_none_or(|stop| *stop > index)
+        }) {
+            index += 1;
+            continue;
+        }
         // Each load and how many instructions after it its unboxing takes.
         let mut loads: Vec<(usize, Vec<usize>)> = Vec::new();
         let mut ok = true;
-        for (at, insn) in insns.iter().enumerate() {
+        for (at, insn) in insns.iter().enumerate().take(end).skip(index + 1) {
             match insn {
                 Insn::Var(op::ASTORE, s) if *s == slot && at == index + 1 => {}
                 Insn::Var(op::ALOAD, s) if *s == slot => {
@@ -11013,6 +11268,9 @@ fn remove_boxed_locals(
                         },
                     }
                 }
+                // The primitive store and load of the unboxed value (`also`'s result, `iload 0; istore 0`)
+                // are accesses of the slot once it holds the primitive.
+                Insn::Var(code, s) if *s == slot && (*code == store || *code == load) => {}
                 Insn::Var(_, s) | Insn::Iinc(s, _) if *s == slot => ok = false,
                 _ => {}
             }
@@ -13051,7 +13309,11 @@ fn println<'a>(
     }
     let saved = code.save_slots();
     code.println_call = std::ptr::from_ref(value) as usize;
+    // The value goes to `println(Object)` as is: an inline call's result is not cast to its class
+    // (derived from kotlinc output, `println(xs.maxByOrNull { it.length })`: no `checkcast String`).
+    code.erased_argument = matches!(value, Expr::Call { .. });
     let pushed = expression(code, facades, value);
+    code.erased_argument = false;
     code.println_call = 0;
     let pushed = pushed?;
     // A call's result is cast to its type for the use of a value, and `println` takes an `Object`.
@@ -15090,6 +15352,10 @@ fn condition_value<'a>(
     expr: &Expr<'a>,
 ) -> Result<String, String> {
     use kt_front::fir::EqualityOperator as Eq;
+    if let Some(holds) = constant_comparison(expr, facades) {
+        code.push_int(i32::from(holds));
+        return Ok("Z".to_owned());
+    }
     if let Expr::Call {
         function,
         dispatch: Some(range),
@@ -15373,6 +15639,13 @@ fn jump<'a>(
     when_true: bool,
 ) -> Result<(), String> {
     use kt_front::fir::{ComparisonOperator as Cmp, EqualityOperator as Eq};
+    // A comparison of two constants is a constant: kotlinc folds it, so the jump is a `goto` or nothing.
+    if let Some(holds) = constant_comparison(condition, facades) {
+        if holds == when_true {
+            code.insn(Insn::Jump(op::GOTO, label));
+        }
+        return Ok(());
+    }
     // An equality or a comparison is a call in kotlinc's IR, which marks the line it starts on
     // (`a &&\n status == other.status` marks the second line).
     // Kotlin: compiler/ir/backend.jvm/codegen/src/org/jetbrains/kotlin/backend/jvm/codegen/ExpressionCodegen.kt:visitCall
@@ -17690,12 +17963,24 @@ fn element_loop<'a>(
     body: &Expr<'a>,
     line: u32,
 ) -> Result<(), String> {
+    // A `String`, `CharSequence` or `StringBuilder` iterable is indexed, not iterated.
+    if let Some(kind) = char_sequence_kind(iterable) {
+        return char_sequence_loop(
+            code, facades, loop_key, variable, iterable, kind, body, line,
+        );
+    }
     code.line(line);
     let scope = code.open_scope();
     let ty = iterable.ty();
-    let is_array = matches!(&ty, Type::Class { id, .. } if id.internal_name() == "kotlin/Array");
-    let element = match &ty {
-        Type::Class { args, .. } => match args.first() {
+    // A primitive array (`IntArray`, and a `vararg xs: Int`, which is an `int[]`) is indexed too.
+    let primitive = descriptor(&ty)
+        .ok()
+        .and_then(|array| primitive_array_element(&array));
+    let is_array = primitive.is_some()
+        || matches!(&ty, Type::Class { id, .. } if id.internal_name() == "kotlin/Array");
+    let element = match (&primitive, &ty) {
+        (Some((_, element)), _) => element.clone(),
+        (None, Type::Class { args, .. }) => match args.first() {
             Some(TypeArg::Type(Variance::In, _)) | None => {
                 Type::simple(kt_front::names::ClassId::new("kotlin", "Any"))
             }
@@ -17710,23 +17995,32 @@ fn element_loop<'a>(
     let finish = code.new_label();
     if is_array {
         let array_descriptor = descriptor(&ty)?;
-        if !array_descriptor.starts_with("[L") && !array_descriptor.starts_with("[[") {
-            return Err("a for loop over an array of primitives is not lowered yet".to_owned());
+        if primitive.is_none()
+            && !array_descriptor.starts_with("[L")
+            && !array_descriptor.starts_with("[[")
+        {
+            return Err("a for loop over this array is not lowered yet".to_owned());
         }
+        // The array is read in place when it is a `val` local or a parameter; a `var`, a smart cast
+        // or any other value goes to a temporary, taken before the value is computed (kotlinc's
+        // `indexedObject`, derived from kotlinc output).
         let array = match iterable {
             Expr::GetLocal { id, .. }
-                if code.slots.contains_key(id) && !code.shared_locals.contains(id) =>
+                if code.slots.contains_key(id)
+                    && !code.shared_locals.contains(id)
+                    && !code.var_locals.contains(id) =>
             {
                 code.slot_of(*id).0
             }
             other => {
+                let array = code.temporary(&array_descriptor);
                 if expression(code, facades, other)? != array_descriptor {
                     return Err(
                         "a for loop over an array of another type is not lowered yet".to_owned(),
                     );
                 }
-                let array = code.temporary(&array_descriptor);
                 code.store(&array_descriptor, array);
+                code.free_temporaries(array + 1);
                 array
             }
         };
@@ -17745,7 +18039,7 @@ fn element_loop<'a>(
         code.insn(Insn::Jump(op::IF_ICMPGE, finish));
         code.load(&array_descriptor, array);
         code.load("I", index);
-        code.op(op::AALOAD);
+        code.op(array_load_opcode(&element_descriptor));
         let inner = code.open_scope();
         let slot = code.next_slot();
         code.store(&element_descriptor, slot);
@@ -17899,6 +18193,209 @@ fn element_loop<'a>(
             code.insn(Insn::Jump(op::GOTO, head));
         }
     }
+    code.mark(finish);
+    code.close_scope(scope, finish);
+    Ok(())
+}
+
+/// The element of a primitive array, from its descriptor: `[I` is an `IntArray` (and a `vararg xs: Int`).
+fn primitive_array_element(array: &str) -> Option<(&'static str, Type)> {
+    let (elem, name) = match array {
+        "[I" => ("I", "Int"),
+        "[J" => ("J", "Long"),
+        "[C" => ("C", "Char"),
+        "[D" => ("D", "Double"),
+        "[F" => ("F", "Float"),
+        "[S" => ("S", "Short"),
+        "[B" => ("B", "Byte"),
+        "[Z" => ("Z", "Boolean"),
+        _ => return None,
+    };
+    Some((
+        elem,
+        Type::simple(kt_front::names::ClassId::new("kotlin", name)),
+    ))
+}
+
+/// The `xALOAD` of an array element of this descriptor (`BALOAD` for a `boolean` or `byte`).
+fn array_load_opcode(element: &str) -> i32 {
+    match element {
+        "I" => op::IALOAD,
+        "J" => op::LALOAD,
+        "F" => op::FALOAD,
+        "D" => op::DALOAD,
+        "C" => op::CALOAD,
+        "S" => op::SALOAD,
+        "B" | "Z" => op::BALOAD,
+        _ => op::AALOAD,
+    }
+}
+
+/// The character sequence a `for` loop indexes: a `String` caches its length, a `CharSequence` reads
+/// `length()` at each test, and a `StringBuilder` is read as a `CharSequence` (a `checkcast` at each use).
+#[derive(Clone, Copy, PartialEq)]
+enum CharSeq {
+    String,
+    Sequence,
+    Builder,
+}
+
+/// The kind of a `for` iterable that is a character sequence, from its static type.
+fn char_sequence_kind(iterable: &Expr<'_>) -> Option<CharSeq> {
+    match erased_class(&iterable.ty())?.internal_name().as_str() {
+        "kotlin/String" => Some(CharSeq::String),
+        "kotlin/CharSequence" => Some(CharSeq::Sequence),
+        "java/lang/StringBuilder" => Some(CharSeq::Builder),
+        _ => None,
+    }
+}
+
+/// Pushes the receiver of a character loop: the slot it was stored in, or its value again (a constant
+/// `ldc`), with the `checkcast` of a `StringBuilder` read as a `CharSequence`.
+fn push_chars<'a>(
+    code: &mut Code<'a>,
+    facades: &Module<'a>,
+    iterable: &Expr<'a>,
+    object: Option<u16>,
+    descriptor: &str,
+    kind: CharSeq,
+) -> Result<(), String> {
+    match object {
+        Some(slot) => code.load(descriptor, slot),
+        None => {
+            expression(code, facades, iterable)?;
+        }
+    }
+    if kind == CharSeq::Builder {
+        code.insn(Insn::Type(
+            op::CHECKCAST,
+            "java/lang/CharSequence".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+/// A `for` over a `String`, `CharSequence` or `StringBuilder`: an indexed loop, as kotlinc's
+/// `CharSequenceIterationHandler` and `StringIterationHandler` lower it. The receiver is a temporary
+/// unless it is a `val` local, a parameter or a constant (`IndexedGetIterationHandler.build`,
+/// `Kotlin: compiler/ir/backend.common/src/org/jetbrains/kotlin/backend/common/lower/loops/handlers/IndexedGetIterationHandlers.kt:IndexedGetIterationHandler.build`).
+/// The `String` length is cached in a temporary (`canCacheLast`), the others read `length()` at each test.
+/// The receiver's slot, the index and the length come in that order, the element after them.
+/// The in-place and constant cases are derived from kotlinc output (`for (c in s)` on a parameter,
+/// `for (c in "ab")`, `for (c in s)` on a `var` or a smart cast: `astore` to a temporary).
+#[allow(clippy::too_many_arguments)]
+fn char_sequence_loop<'a>(
+    code: &mut Code<'a>,
+    facades: &Module<'a>,
+    loop_key: u32,
+    variable: LocalId,
+    iterable: &Expr<'a>,
+    kind: CharSeq,
+    body: &Expr<'a>,
+    line: u32,
+) -> Result<(), String> {
+    code.line(line);
+    let scope = code.open_scope();
+    let object_descriptor = descriptor(&iterable.ty())?;
+    let finish = code.new_label();
+    let object = match iterable {
+        Expr::GetLocal { id, .. }
+            if code.slots.contains_key(id)
+                && !code.shared_locals.contains(id)
+                && !code.var_locals.contains(id)
+                && code.slot_of(*id).1 == object_descriptor =>
+        {
+            Some(code.slot_of(*id).0)
+        }
+        Expr::Const { .. } => None,
+        other => {
+            let slot = code.temporary(&object_descriptor);
+            if expression(code, facades, other)? != object_descriptor {
+                return Err(
+                    "a for loop over a character sequence of another type is not lowered yet"
+                        .to_owned(),
+                );
+            }
+            code.store(&object_descriptor, slot);
+            code.free_temporaries(slot + 1);
+            Some(slot)
+        }
+    };
+    let index = code.temporary("I");
+    code.push_int(0);
+    code.store("I", index);
+    let length = if kind == CharSeq::String {
+        let slot = code.temporary("I");
+        push_chars(code, facades, iterable, object, &object_descriptor, kind)?;
+        code.insn(Insn::Method(
+            op::INVOKEVIRTUAL,
+            "java/lang/String".to_owned(),
+            "length".to_owned(),
+            "()I".to_owned(),
+            false,
+        ));
+        code.store("I", slot);
+        Some(slot)
+    } else {
+        None
+    };
+    let increment = code.new_label();
+    let head = code.here();
+    code.set_loop(loop_key, increment, finish);
+    code.load("I", index);
+    match length {
+        Some(slot) => code.load("I", slot),
+        None => {
+            push_chars(code, facades, iterable, object, &object_descriptor, kind)?;
+            code.insn(Insn::Method(
+                op::INVOKEINTERFACE,
+                "java/lang/CharSequence".to_owned(),
+                "length".to_owned(),
+                "()I".to_owned(),
+                true,
+            ));
+        }
+    }
+    code.insn(Insn::Jump(op::IF_ICMPGE, finish));
+    push_chars(code, facades, iterable, object, &object_descriptor, kind)?;
+    code.load("I", index);
+    if kind == CharSeq::String {
+        code.insn(Insn::Method(
+            op::INVOKEVIRTUAL,
+            "java/lang/String".to_owned(),
+            "charAt".to_owned(),
+            "(I)C".to_owned(),
+            false,
+        ));
+    } else {
+        code.insn(Insn::Method(
+            op::INVOKEINTERFACE,
+            "java/lang/CharSequence".to_owned(),
+            "charAt".to_owned(),
+            "(I)C".to_owned(),
+            true,
+        ));
+    }
+    let inner = code.open_scope();
+    let slot = code.next_slot();
+    code.store("C", slot);
+    let start = code.here();
+    name_inline_local(code, variable);
+    code.declare(variable, "C", start, false);
+    // A body that ends with an `if` jumps past its then-branch to the increment, as kotlinc's does.
+    match tail_if(body) {
+        Some(tail) => {
+            loop_tail_if(code, facades, tail, increment)?;
+        }
+        None => branch(code, facades, body)?,
+    }
+    let end = code.new_label();
+    code.mark(end);
+    code.close_scope(inner, end);
+    code.mark(increment);
+    code.line_at(increment, line);
+    code.insn(Insn::Iinc(i32::from(index), 1));
+    code.insn(Insn::Jump(op::GOTO, head));
     code.mark(finish);
     code.close_scope(scope, finish);
     Ok(())

@@ -2296,6 +2296,7 @@ fn expand_call<'a>(
     let expected = code.call_result.take();
     let erased_argument = std::mem::take(&mut code.erased_inline_argument);
     let erased_result = std::mem::take(&mut code.erased_result);
+    let erased_println = std::mem::take(&mut code.erased_println_result);
     let call_discarded = std::mem::take(&mut code.call_discarded);
     let boxed_branch = std::mem::take(&mut code.boxed_branch);
     // An expansion of a library function is nested in the expansion of the caller's inline function too.
@@ -4318,7 +4319,7 @@ fn expand_call<'a>(
         .as_deref()
         .filter(|_| (generic_result && !erased_result) || array_result)
         .map(str::to_owned);
-    let erased_line = generic_result && erased_result;
+    let erased_line = generic_result && erased_result && !erased_println;
     let mut value_dropped = false;
     // The receiver the body returns as a discarded `Unit` expansion's value: its load is written, then
     // becomes a `nop` after the expansion (`discarded_unit_receiver`).
@@ -4804,7 +4805,21 @@ fn expand_call<'a>(
             index += 1 + consumed;
             after_lambda = true;
             lambda_since_line = !diverges;
-            primitive_result = (!diverges)
+            // A value that the lambda boxed (`Boolean.valueOf` as the erasure of `groupBy`'s `K`) is on
+            // the stack as an object: it is stored as the box, and `remove_boxed_locals` unboxes it when
+            // every load does (`Insn::Method` `valueOf` at the lambda's end, derived from kotlinc output).
+            let boxed_tail = code
+                .insns()
+                .iter()
+                .rev()
+                .find(|insn| !matches!(insn, Insn::Label(_)))
+                .is_some_and(|insn| {
+                    matches!(insn,
+                    Insn::Method(op::INVOKESTATIC, _, name, descriptor, _)
+                        if name == "valueOf" && descriptor.starts_with('(') && descriptor.len() > 3
+                            && descriptor[2..].starts_with(')'))
+                });
+            primitive_result = (!diverges && !boxed_tail)
                 .then(|| crate::code::descriptor(&lambda.return_type).ok())
                 .flatten()
                 .filter(|d| primitive_var_opcode(d, false).is_some());
