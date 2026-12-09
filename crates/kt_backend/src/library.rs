@@ -3069,6 +3069,18 @@ fn expand_call<'a>(
         .count() as u32;
     // An inline `let` on a primitive value: its receiver goes straight into the lambda's parameter, so the
     // library's receiver slot is not taken (kotlinc stores `dup; ifnull; checkcast Number; longValue; lstore`).
+    // A platform `Int!` receiver of `let` is kept as its wrapper by kotlinc (`astore`, read with `intValue`
+    // at each use); rmt unboxes it into the lambda's parameter. Refused until lowered (row 15r35aq12).
+    if function.flags.inline
+        && receiver.is_some_and(|value| matches!(value.ty(), Type::Flexible(..)))
+        && receiver
+            .is_some_and(|value| code::descriptor(&value.ty()).is_ok_and(|d| d == "I" || d == "J"))
+    {
+        return Err(format!(
+            "a platform `Int!` receiver of `{}` is not lowered yet (row 15r35aq12)",
+            function.name
+        ));
+    }
     let primitive_let_receiver = function.name == "let"
         && receiver.is_some()
         && matches!(passed.last(), Some(Passed::Lambda(lambda))
@@ -3591,6 +3603,26 @@ fn expand_call<'a>(
                         false,
                     ));
                 }
+                // A platform `Int!` call given for a primitive parameter is unboxed after its check, as kotlinc
+                // does (`dup; ldc "ai(...)"; checkNotNullExpressionValue; checkcast Number; intValue`; derived
+                // from kotlinc output, fixture platop15r35aq9). A platform wrapper without its check text is
+                // an error, not wrong bytes (row 15r35aq9).
+                let pushed = match code::descriptor(&types[index]) {
+                    Ok(wanted)
+                        if !wanted.starts_with('L')
+                            && pushed == crate::lambda::boxed(&wanted)
+                            && matches!(value.ty(), kt_front::types::Type::Flexible(..)) =>
+                    {
+                        if code::platform_text(value).is_none() {
+                            return Err(
+                                "a platform value of this shape is not lowered yet (row 15r35aq17)"
+                                    .to_owned(),
+                            );
+                        }
+                        crate::lambda::unbox_result(code, &wanted)?
+                    }
+                    _ => pushed,
+                };
                 checkcast_parameter(code, value, &pushed, &types[index])?;
                 descriptors[index].clone()
             };

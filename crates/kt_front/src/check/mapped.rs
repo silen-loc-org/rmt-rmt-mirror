@@ -97,6 +97,13 @@ pub fn is_mutable_only(class: &str, name: &str, descriptor: &str) -> bool {
     MUTABLE.contains(&format!("{class}.{name}{descriptor}").as_str())
 }
 
+/// Whether `name` + `descriptor` of the Java class or interface `class` is listed in either table
+/// (visible or mutable-only): a JDK member of a mapped collection that takes a function is one.
+pub fn is_listed(class: &str, name: &str, descriptor: &str) -> bool {
+    let own = format!("{class}.{name}{descriptor}");
+    VISIBLE.contains(&own.as_str()) || MUTABLE.contains(&own.as_str())
+}
+
 pub fn is_visible(class: &str, name: &str, descriptor: &str, mutable: bool) -> bool {
     let own = format!("{class}.{name}{descriptor}");
     if MUTABLE.contains(&own.as_str()) != mutable {

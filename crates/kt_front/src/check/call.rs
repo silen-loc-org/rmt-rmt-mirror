@@ -919,6 +919,51 @@ impl<'s, 'a> Checker<'s, 'a> {
         Ok(None)
     }
 
+    /// The Kotlin-mapped collection interface whose function member a JDK function is (`Collection`
+    /// for `removeIf`, `Map` for `computeIfAbsent`), if the function is declared by it or by a Java
+    /// class that extends it (`ArrayList.removeIf`, `ConcurrentHashMap.merge`). A lambda given to
+    /// it is a function value first. The member is matched by its JVM signature in the upstream table
+    /// (`core/compiler.common.jvm/src/org/jetbrains/kotlin/builtins/jvm/JvmBuiltInsSignatures.kt`,
+    /// `VISIBLE_METHOD_SIGNATURES`, `MUTABLE_METHOD_SIGNATURES`), which `JvmMappedScope.kt` reads
+    /// (`getJdkMethodStatus`); `ConcurrentHashMap.reduceValues` (not in the table) is not one.
+    fn mapped_functional_interface(
+        &self,
+        function: &FunctionSymbol<'a>,
+    ) -> Result<Option<String>, String> {
+        if function.origin != Origin::Java {
+            return Ok(None);
+        }
+        let (Owner::Class(owner), Some(descriptor)) = (&function.owner, &function.jvm_descriptor)
+        else {
+            return Ok(None);
+        };
+        let (name, descriptor) = (function.name.as_str(), descriptor.as_str());
+        // The owner or one of its supertypes (deep) is the mapped interface.
+        let mut pending = vec![owner.clone()];
+        let mut seen = std::collections::HashSet::new();
+        while let Some(id) = pending.pop() {
+            // A mapped supertype is stored as its Kotlin class (`kotlin/collections/MutableList`).
+            let internal = crate::types::kotlin_to_java(&id)
+                .map(str::to_string)
+                .unwrap_or_else(|| id.internal_name());
+            if super::mapped::is_listed(&internal, name, descriptor) {
+                return Ok(Some(internal));
+            }
+            if !seen.insert(internal) {
+                continue;
+            }
+            if let Some(class) = self.session.class(&id)? {
+                pending.extend(
+                    class
+                        .supertypes
+                        .iter()
+                        .filter_map(|t| t.class_id().cloned()),
+                );
+            }
+        }
+        Ok(None)
+    }
+
     /// The single abstract method of a functional interface (a Kotlin `fun interface`, or a Java
     /// interface with one abstract method), if the type is one.
     pub fn sam_method(&self, ty: &Type) -> Result<Option<Rc<FunctionSymbol<'a>>>, String> {
@@ -2084,7 +2129,7 @@ impl<'s, 'a> Checker<'s, 'a> {
         let return_type = crate::session::Session::flatten_flexible(inference.apply(&return_type));
         let type_args: Vec<Type> = type_args.iter().map(|t| inference.apply(t)).collect();
         let mut call_args = Vec::with_capacity(params.len());
-        for (param, mapped) in params.iter().zip(&mapping) {
+        for (param_index, (param, mapped)) in params.iter().zip(&mapping).enumerate() {
             call_args.push(match mapped {
                 Mapped::Single(index) => {
                     let mut value = checked[*index]
@@ -2096,31 +2141,50 @@ impl<'s, 'a> Checker<'s, 'a> {
                         && lambda.sam.is_none()
                         && param.vararg_element.is_none()
                     {
+                        // A JDK member of a mapped collection (`Map.compute`) has the table's
+                        // nullability for its function type (`V?`), which a Java class's own
+                        // override (`ConcurrentHashMap.compute`) inherits.
+                        let mapped_interface =
+                            self.mapped_functional_interface(&candidate.function)?;
                         let target = inference.apply(&param.ty);
+                        // Which function-type inputs the table makes nullable (`V?` of `Map.compute`).
+                        let table_nullable: Vec<bool> =
+                            match (&mapped_interface, &candidate.function.jvm_descriptor) {
+                                (Some(interface), Some(descriptor)) => {
+                                    let quals = crate::predefined::lookup(
+                                        interface,
+                                        &candidate.function.name,
+                                        descriptor,
+                                    )
+                                    .and_then(|entry| entry.parameters.get(param_index).copied());
+                                    let enhanced =
+                                        crate::predefined::enhance_param(target.clone(), quals);
+                                    match self
+                                        .sam_function_type(&enhanced)?
+                                        .as_ref()
+                                        .and_then(function_type_parts)
+                                    {
+                                        Some((_, inputs, _)) => inputs
+                                            .iter()
+                                            .map(|input| {
+                                                matches!(input, Type::Class { nullable: true, .. })
+                                            })
+                                            .collect(),
+                                        None => Vec::new(),
+                                    }
+                                }
+                                _ => Vec::new(),
+                            };
                         if let Some(method) = self.sam_method(&target)?
                             && let Some(id) = target.class_id().cloned()
                         {
                             let mut converted = (**lambda).clone();
                             converted.sam = Some((id, method));
-                            // A JDK member of a class that Kotlin maps to a built-in collection
-                            // (`MutableSet.removeIf`) takes the lambda as a function value that is
-                            // then converted (derived from kotlinc output).
-                            // `ConcurrentHashMap.computeIfAbsent` is the Java class's own override of the
-                            // mapped `Map` member: the same function value, its parameters checked
-                            // (derived from kotlinc output, `samcheck15s4i`).
-                            let own_mapped_override = matches!(candidate.function.origin, crate::symbols::Origin::Java)
-                                && candidate.function.name == "computeIfAbsent"
-                                && matches!(&candidate.function.owner,
-                                    crate::symbols::Owner::Class(class)
-                                        if class.internal_name().as_str() == "java/util/concurrent/ConcurrentHashMap");
-                            converted.sam_via_function = own_mapped_override
-                                || (matches!(candidate.function.origin, crate::symbols::Origin::Java)
-                                    && matches!(&candidate.function.owner,
-                                        crate::symbols::Owner::Class(class)
-                                            if matches!(class.internal_name().as_str(),
-                                                "java/util/Collection" | "java/util/List"
-                                                    | "java/util/Set" | "java/util/Map"
-                                                    | "java/lang/Iterable" | "java/util/Iterator")));
+                            // A JDK member of a Kotlin-mapped collection interface, or a Java class's
+                            // override of one (`MutableSet.removeIf`, `ConcurrentHashMap.computeIfAbsent`),
+                            // takes the lambda as a function value that is then converted (derived
+                            // from kotlinc output, `samcheck15s4i`, `mapsam15s4i5`).
+                            converted.sam_via_function = mapped_interface.is_some();
                             if let Some(function) = self.sam_function_type(&target)? {
                                 converted.ty = function;
                             }
@@ -2139,8 +2203,19 @@ impl<'s, 'a> Checker<'s, 'a> {
                                 && let Some((fn_receiver, inputs, result)) =
                                     function_type_parts(&converted.ty)
                             {
+                                let checked_receiver = mapped_interface.is_some()
+                                    && candidate.dispatch.as_ref().is_some_and(|receiver| {
+                                        let ty = match receiver.ty() {
+                                            Type::Flexible(lower, _) => *lower,
+                                            other => other,
+                                        };
+                                        ty.class_id().is_some_and(|id| {
+                                            CHECKED_MAPPED_RECEIVERS
+                                                .contains(&id.internal_name().as_str())
+                                        })
+                                    });
                                 let java_receiver = match &candidate.dispatch {
-                                    _ if own_mapped_override => false,
+                                    _ if checked_receiver => false,
                                     Some(receiver) => {
                                         let ty = match receiver.ty() {
                                             Type::Flexible(lower, _) => *lower,
@@ -2163,7 +2238,11 @@ impl<'s, 'a> Checker<'s, 'a> {
                                 };
                                 let inputs = inputs
                                     .into_iter()
-                                    .map(|input| match input {
+                                    .enumerate()
+                                    .map(|(index, input)| match input {
+                                        _ if table_nullable.get(index) == Some(&true) => {
+                                            input.with_nullable(true)
+                                        }
                                         Type::Class { .. } | Type::Flexible(..)
                                             if !java_receiver =>
                                         {
@@ -2453,6 +2532,18 @@ impl<'s, 'a> Checker<'s, 'a> {
 }
 
 type ResolvedClassifier = (ClassId, Option<(Vec<TypeParamId>, Type)>);
+
+/// The JDK classes whose lambda for a mapped member has checked parameters (`removeIf { it }` on
+/// `ArrayList` checks `it`); on the other JDK classes (`Vector`, `Hashtable`, `HashSet`, `LinkedList`,
+/// `ConcurrentHashMap.KeySetView`) the parameters are platform types. Derived from kotlinc output
+/// (`mapsam15s4i5`); the upstream rule for this split is not located, so it is a list (see the row).
+const CHECKED_MAPPED_RECEIVERS: &[&str] = &[
+    "java/util/ArrayList",
+    "java/util/HashMap",
+    "java/util/LinkedHashMap",
+    "java/util/TreeMap",
+    "java/util/concurrent/ConcurrentHashMap",
+];
 
 /// The key under which a call is recorded as unconstrained: the callee's address and the line.
 fn call_key(expr: &Expr<'_>) -> Option<(usize, u32)> {

@@ -2664,6 +2664,20 @@ pub fn lower_function<'a>(
                 crate::lambda::box_value(&mut code, &pushed);
                 code::closing_line_of(&mut code, expression);
                 code.return_value(return_descriptor);
+            } else if !return_descriptor.starts_with('L')
+                && pushed == crate::lambda::boxed(return_descriptor)
+                && matches!(expression.ty(), kt_front::types::Type::Flexible(..))
+            {
+                // A platform `Int!` body is checked and unboxed for a primitive result (row 15r35aq9).
+                code::unbox_platform_operand(
+                    &mut code,
+                    pushed.clone(),
+                    expression,
+                    return_descriptor,
+                    true,
+                )?;
+                code::closing_line_of(&mut code, expression);
+                code.return_value(return_descriptor);
             } else {
                 return Err(format!(
                     "{}: the body does not have the declared type",
