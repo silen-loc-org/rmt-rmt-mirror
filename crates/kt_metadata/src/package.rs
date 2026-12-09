@@ -42,6 +42,8 @@ const FIELD_VALUE_PARAMETER_VARARG_ELEMENT_TYPE: u32 = 4;
 const FIELD_ARGUMENT_PROJECTION: u32 = 1;
 /// The `out` projection of the element type of a `vararg` parameter, which is `Array<out T>`.
 const FIELD_TYPE_CLASS_NAME: u32 = 6;
+/// `Type.outer_type`: the type of the outer class of an inner class.
+const FIELD_TYPE_OUTER_TYPE: u32 = 10;
 pub(crate) const FIELD_TYPE_ARGUMENT: u32 = 2;
 pub(crate) const FIELD_ARGUMENT_TYPE: u32 = 2;
 const FIELD_TYPE_NULLABLE: u32 = 3;
@@ -508,6 +510,9 @@ pub struct FunctionSignature {
     /// A platform return type (`ThreadLocal<String!>!`), written whole in place of the class, its
     /// nullability and its arguments.
     pub return_flexible: Option<TypeArgRef>,
+    /// The outer class of an inner class return type (`Outer` for `Outer.In`), written as the type's
+    /// outer type (field 10).
+    pub return_outer: Option<String>,
     /// The JVM descriptor of a generic function, which the metadata states because it cannot be
     /// derived from the types.
     pub jvm_descriptor: Option<String>,
@@ -675,6 +680,11 @@ pub(crate) fn return_type_message(
                 return_type.message(FIELD_TYPE_ARGUMENT, type_argument);
             }
             return_type.int32(FIELD_TYPE_CLASS_NAME, class_index);
+            if let Some(outer) = &function.return_outer {
+                let mut outer_type = Message::new();
+                outer_type.int32(FIELD_TYPE_CLASS_NAME, strings.class_name_index(outer));
+                return_type.message(FIELD_TYPE_OUTER_TYPE, outer_type);
+            }
             if function.return_extension {
                 return_type.message(
                     FIELD_TYPE_ANNOTATION,
@@ -1230,6 +1240,7 @@ mod tests {
             return_alias: None,
             return_extension: false,
             return_flexible: None,
+            return_outer: None,
             jvm_descriptor: None,
             version_requirement: false,
             definitely_not_null: false,

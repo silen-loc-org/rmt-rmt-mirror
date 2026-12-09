@@ -1271,9 +1271,10 @@ pub(crate) fn reference_via_function<'a>(
             target: kt_front::fir::CallableTarget::Function(function),
             ..
         } if matches!(function.origin, Origin::Source { .. })
+            || crate::reference::is_library_reference(function)
     ) {
         return Err(format!(
-            "a callable reference given to the Java interface method {} is a Java or library member, not lowered yet (row 15s4i16g)",
+            "a callable reference given to the Java interface method {} is a Java or library member, not lowered yet (row 15s4i16g2)",
             method.name
         ));
     }
@@ -1288,7 +1289,7 @@ pub(crate) fn reference_via_function<'a>(
     // A reference's type is a `KFunctionN` (`kotlin.reflect`) of the same type arguments as its `FunctionN`.
     let Type::Class { args, .. } = reference.ty() else {
         return Err(
-            "a callable reference of a Java functional interface is not lowered yet (row 15s4i16g)"
+            "a callable reference of a Java functional interface is not lowered yet (row 15s4i16g3)"
                 .to_owned(),
         );
     };

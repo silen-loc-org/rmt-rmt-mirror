@@ -1638,6 +1638,13 @@ impl<'s, 'a> Checker<'s, 'a> {
         };
         if let Some(key) = flow_key(self.session, &target) {
             self.forget_flow(&key);
+            // `x++` on a local smart cast to `Int` stores an `Int`, so the smart cast holds after it: kotlinc
+            // still reads `x` with `intValue` and passes it to `println(I)` (fixture `nullsmart15u12a`).
+            if let Expr::TypeOp { ty, .. } = &target
+                && matches!(ty, Type::Class { id, nullable: false, .. } if id.internal_name() == "kotlin/Int")
+            {
+                self.set_flow(key, ty.clone());
+            }
         }
         Ok(Expr::IncDec {
             target: Box::new(target),
@@ -3028,13 +3035,23 @@ impl<'s, 'a> Checker<'s, 'a> {
                     // A local known to be `null` (`var x: Int? = null`, then `x = null`) is assigned an `Int`:
                     // after it, `x` is smart cast to that `Int`, read with `intValue` (row 15u12). Any other
                     // local keeps its declared type.
-                    let known_null = self
-                        .narrowed(&FlowKey::Local(id))
-                        .is_some_and(|known| is_nothing(&known));
+                    let prior = self.narrowed(&FlowKey::Local(id));
+                    let known_null = prior.as_ref().is_some_and(is_nothing);
                     self.forget_flow(&FlowKey::Local(id));
-                    if let Some(assigned) = assigned_int(&self.local_type(id), &value)
-                        && known_null
-                    {
+                    if let Some(assigned) = assigned_int(&self.local_type(id), &value) {
+                        // kotlinc keeps a local whose start is `null` boxed (`var x: Int? = null; x = 5; x = 6`), but
+                        // stores one whose start is a non-null `Int` as a primitive (`var x: Int? = 5; x = 6`, derived
+                        // from kotlinc output, row 15u12b). Only the boxed form is lowered: a start known to be
+                        // `null`, or an `Int` assigned before, which is the boxed local's smart cast.
+                        let boxed_start = known_null
+                            || prior.as_ref().is_some_and(|known| {
+                                matches!(known, Type::Class { id, nullable: false, .. } if id.internal_name() == "kotlin/Int")
+                            });
+                        if !boxed_start {
+                            return Err(format!(
+                                "line {line}: assigning a non-null value to a nullable local with a non-null start is not lowered yet (row 15u12b)"
+                            ));
+                        }
                         self.set_flow(FlowKey::Local(id), assigned);
                     } else if assigned_null(&self.local_type(id), &value) {
                         // After `x = null` the value is known to be `null`, which folds `x ?: y` to `y`.
@@ -3519,6 +3536,7 @@ impl<'s, 'a> Checker<'s, 'a> {
             ty,
             line,
             end_line,
+            outer,
         } = call
         else {
             return Ok(call);
@@ -3543,6 +3561,7 @@ impl<'s, 'a> Checker<'s, 'a> {
             ty,
             line,
             end_line,
+            outer,
         })
     }
 
@@ -4242,19 +4261,34 @@ fn adapts_to(params: &[crate::symbols::ValueParam], wanted: usize) -> bool {
 
 /// The smart-cast key of an expression: a local, `this`, or a stable property of a stable value
 /// (through casts).
-/// The type a `var` of type `Int?` is smart cast to by an assignment of a non-null `Int` (`x = 5`,
-/// `x = x ?: 4`), `None` for any other declared or assigned type. Derived from kotlinc output
-/// (fixture `nullsmart15u12`: `aconst_null; astore; iconst_5; Integer.valueOf; astore; aload;
-/// Integer.intValue`).
+/// The type a `var` of a nullable primitive type (`Int?`, `Double?`, `Char?`, ...) is smart cast to by an
+/// assignment of a non-null value of the same primitive (`x = 5`, `x = x ?: 4`), `None` for any other
+/// declared or assigned type. Derived from kotlinc output (fixture `nullsmart15u12`: `aconst_null; astore;
+/// iconst_5; Integer.valueOf; astore; aload; Integer.intValue`; fixture `nullsmart15u12d`: `Double.valueOf;
+/// astore; aload; Double.doubleValue`).
 fn assigned_int(declared: &Type, value: &Expr<'_>) -> Option<Type> {
-    let int_id = |ty: &Type| match ty {
-        Type::Class { id, nullable, .. } if id.internal_name() == "kotlin/Int" => Some(*nullable),
+    const PRIMITIVES: [&str; 8] = [
+        "kotlin/Int",
+        "kotlin/Long",
+        "kotlin/Double",
+        "kotlin/Float",
+        "kotlin/Short",
+        "kotlin/Byte",
+        "kotlin/Char",
+        "kotlin/Boolean",
+    ];
+    let primitive_id = |ty: &Type| match ty {
+        Type::Class { id, nullable, .. } if PRIMITIVES.contains(&id.internal_name().as_str()) => {
+            Some((id.internal_name(), *nullable))
+        }
         _ => None,
     };
-    let (Some(true), Some(false)) = (int_id(declared), int_id(&value.ty())) else {
+    let (Some((declared_id, true)), Some((value_id, false))) =
+        (primitive_id(declared), primitive_id(&value.ty()))
+    else {
         return None;
     };
-    Some(value.ty())
+    (declared_id == value_id).then(|| value.ty())
 }
 
 /// Whether an assignment makes a `var` of nullable type known to be `null` (`x = null`).

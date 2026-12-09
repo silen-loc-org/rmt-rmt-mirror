@@ -484,6 +484,9 @@ pub struct Code<'a> {
     /// The number of line entries when the last inline expansion ended: kotlinc forgets its last
     /// line there, so the next mark of any line writes an entry.
     pub(crate) line_reset_at: Option<usize>,
+    /// The number of line entries when an iterator loop ended: kotlinc marks the line of the statement after it
+    /// again, even when it is the loop's line (`for (x in xs) print(x); println("")` on one line).
+    pub(crate) loop_exit_at: Option<usize>,
     /// Set by a call with an inline receiver just before its arguments are generated; taken by
     /// `arguments_with_lines` (row 15s7g4).
     pub(crate) args_after_inline: bool,
@@ -4531,15 +4534,18 @@ fn expression_inner<'a>(
                 code.line(*line);
                 return array_of_nulls(code, facades, size, &expr.ty());
             }
-            // `print` of a value class is written as `println` is (the box in a temporary, then
-            // `PrintStream.print(Object)`; derived from kotlinc output, `print(u)` of a `UInt` local).
-            let print_value_class = dispatch.is_none()
+            // `print` of a kotlin.io overload is `System.out.print(message)`, the same inline shape as `println`
+            // (`libraries/stdlib/jvm/src/kotlin/io/Console.kt:print`, every overload `@InlineOnly`, 9180ce6a), so it is
+            // lowered as `println` is, with `print` as the method (derived from kotlinc output: `print("a")` is
+            // `ldc; getstatic; swap; print(Object)`, `print(s.uppercase())` keeps its temporary). A value class is
+            // boxed in a temporary as `println` does (`print(u)` of a `UInt` local, fixture uprint15u13f1).
+            let print_call = dispatch.is_none()
                 && function.name == "print"
                 && matches!(&function.owner, Owner::Package { package, .. } if package == "kotlin.io")
-                && matches!(args.as_slice(), [Argument::Value(value)] if is_primitive_value_class(&value.ty()));
-            if dispatch.is_none() && (is_println(function) || print_value_class) {
+                && matches!(args.as_slice(), [Argument::Value(_)]);
+            if dispatch.is_none() && (is_println(function) || print_call) {
                 // `println` is an inline function: kotlinc forgets its last line after it.
-                let method = if print_value_class { "print" } else { "println" };
+                let method = if print_call { "print" } else { "println" };
                 let pushed = println(code, facades, args, *line, method);
                 code.line_reset_at = Some(code.line_count());
                 return pushed;
@@ -5338,8 +5344,9 @@ fn expression_inner<'a>(
             args,
             ty,
             line,
+            outer,
             ..
-        } => new_instance(code, facades, constructor, args, ty, *line),
+        } => new_instance(code, facades, constructor, args, ty, *line, outer.as_deref()),
         Expr::TypeOp {
             operator: kt_front::fir::TypeOperator::SmartCast,
             operand,
@@ -5755,6 +5762,16 @@ fn expression_inner<'a>(
             code.reference_path.clear();
             res
         }
+        // A property reference given to a Java functional interface (`Optional.map(String::length)`) is a class
+        // of its own that kotlinc wraps (`PropertyReference1Impl`); not lowered, and not a function value.
+        Expr::CallableReference {
+            target: kt_front::fir::CallableTarget::Property(_),
+            sam: Some(_),
+            ..
+        } => Err(
+            "a property reference given to a Java functional interface is not lowered yet (row 15s4i16g1)"
+                .to_owned(),
+        ),
         // A reference to a member property, as a function value, is the lambda that reads it.
         Expr::CallableReference {
             target: kt_front::fir::CallableTarget::Property(property),
@@ -7091,11 +7108,19 @@ fn expression_inner<'a>(
             if let Expr::GetLocal { id, .. } = &**target {
                 return increment_local(code, *id, &function.name, *prefix, discarded, *line);
             }
-            // A smart-cast target (`x++` on an `Int?` local known to be an `Int`) is not lowered yet: kotlinc
-            // reads it with `intValue` and stores the result boxed (row 15u12a).
+            // `x++` on an `Int?` local smart cast to `Int`, as a statement: read with `intValue`, the old value
+            // in a temporary, then the sum boxed back into the local (derived from kotlinc output, row 15u12a:
+            // `aload; intValue; istore_1; iload_1; iconst_1; iadd; Integer.valueOf; astore_0`).
+            if let Expr::TypeOp { operand, .. } = &**target
+                && let Expr::GetLocal { id, .. } = &**operand
+                && let Some(result) = increment_boxed_int_local(code, *id, &function.name, *prefix, discarded)
+            {
+                return result;
+            }
+            // Other smart-cast targets are not lowered yet (row 15u12a).
             if let Expr::TypeOp { .. } = &**target {
                 return Err(format!(
-                    "line {line}: increment of a smart-cast value is not lowered yet (row 15u12a)"
+                    "line {line}: increment of a smart-cast value in this form is not lowered yet (row 15u12a)"
                 ));
             }
             increment_property(code, facades, target, &function.name, *prefix, discarded, *line)
@@ -8200,17 +8225,25 @@ fn long_operation<'a>(
     // A shift distance stays an `int`.
     // Kotlin: compiler/ir/backend.jvm/codegen/src/org/jetbrains/kotlin/backend/jvm/intrinsics/BinaryOp.kt:toCallable
     let shift = matches!(opcode, op::LSHL | op::LSHR | op::LUSHR);
-    // An integer literal is typed by the expected `Long` (K2 resolves `x + 1` to `plus(Long)` with the
-    // literal converted), so it is a long constant: `lconst_1`, not `iconst_1; i2l` (derived from kotlinc
-    // output).
+    // An integer literal argument of `Long.plus`, `minus`, `times`, `div` and `rem` is an `Int` (the
+    // overload `plus(Int)`), pushed as an int and widened: `iconst_5; i2l; ladd`, `bipush 6; i2l`, `ldc 40000;
+    // i2l`. Only 0 and 1 are long constants (`lconst_0`, `lconst_1`). `and`, `or` and `xor` take a `Long`, so
+    // their literal is a long constant (`ldc2_w 3l`). Derived from kotlinc output (probes grid15r44a1c: `x + 2`,
+    // `x - -2`, `x * 100000`, `x / 2`, `x % 2`; literals 0, 1, -1, 5, 6, 127, 128, 40000; no upstream rule read).
     // A shift distance literal stays an `int` (below).
+    let widened_int = matches!(opcode, op::LADD | op::LSUB | op::LMUL | op::LDIV | op::LREM);
     if !shift
         && let Expr::Const {
             value: kt_front::fir::Constant::Int(number),
             ..
         } = argument
     {
-        constant(code, &kt_front::fir::Constant::Long(i64::from(*number)))?;
+        if widened_int && !matches!(number, 0 | 1) {
+            constant(code, &kt_front::fir::Constant::Int(*number))?;
+            code.op(op::I2L);
+        } else {
+            constant(code, &kt_front::fir::Constant::Long(i64::from(*number)))?;
+        }
         code.op(opcode);
         return Ok("J".to_owned());
     }
@@ -9923,6 +9956,53 @@ fn increment_local<'a>(
     code.load(&descriptor, temp);
     code.free_temporaries(saved);
     Ok(descriptor)
+}
+
+/// `x++` or `x--` as a statement on a local of type `Int?` that is smart cast to `Int` (its slot holds an
+/// `Integer`): `aload; intValue; istore tmp; iload tmp; iconst_1; iadd; Integer.valueOf; astore` (derived
+/// from kotlinc output, row 15u12a). `None` for any other form, which the caller refuses.
+fn increment_boxed_int_local<'a>(
+    code: &mut Code<'a>,
+    id: LocalId,
+    function: &str,
+    prefix: bool,
+    discarded: bool,
+) -> Option<Result<String, String>> {
+    if prefix
+        || !discarded
+        || code.shared_locals.contains(&id)
+        || code.captured_parameters.contains(&id)
+    {
+        return None;
+    }
+    let (slot, descriptor) = code.slots.get(&id).cloned()?;
+    if descriptor != "Ljava/lang/Integer;" {
+        return None;
+    }
+    let delta: i32 = if function == "inc" { 1 } else { -1 };
+    let saved = code.save_slots();
+    code.load(&descriptor, slot);
+    code.insn(Insn::Method(
+        op::INVOKEVIRTUAL,
+        "java/lang/Integer".to_owned(),
+        "intValue".to_owned(),
+        "()I".to_owned(),
+        false,
+    ));
+    let temp = code.temporary("I");
+    code.store("I", temp);
+    code.load("I", temp);
+    add_increment(code, "I", delta);
+    code.insn(Insn::Method(
+        op::INVOKESTATIC,
+        "java/lang/Integer".to_owned(),
+        "valueOf".to_owned(),
+        "(I)Ljava/lang/Integer;".to_owned(),
+        false,
+    ));
+    code.store(&descriptor, slot);
+    code.free_temporaries(saved);
+    Some(Ok("V".to_owned()))
 }
 
 /// An assignment to a Java property that has a setter `setX`, called on the receiver's class.
@@ -12822,6 +12902,7 @@ fn new_instance<'a>(
     args: &[Argument<'a>],
     ty: &Type,
     call_line: u32,
+    outer: Option<&Expr<'a>>,
 ) -> Result<String, String> {
     let Owner::Class(class) = &constructor.owner else {
         return Err("a constructor of a class is expected".to_owned());
@@ -12857,6 +12938,24 @@ fn new_instance<'a>(
         .rfind(')')
         .expect("a descriptor has a closing parenthesis")
         + 1];
+    // An inner class's constructor takes its outer instance first, after `new; dup` (derived from kotlinc
+    // output, fixture `inner15u20`: `new In; dup; new Outer; dup; bipush 4; invokespecial Outer.<init>;
+    // invokespecial In.<init>(LOuter;)V`). A constructor of an inner class without its outer instance is
+    // not lowered (row 15u20h): the front end gives every inner constructor call its instance.
+    let inner_parameters;
+    let parameters = match outer {
+        Some(_) => {
+            inner_parameters = format!("(L{};{}", outer_class_name(class)?, &parameters[1..]);
+            inner_parameters.as_str()
+        }
+        None if facades.is_inner(&class.internal_name()) => {
+            return Err(format!(
+                "{}: an inner class constructed without its outer instance is not lowered yet (row 15u20h)",
+                constructor.name
+            ));
+        }
+        None => parameters,
+    };
     // A static method of the class (a companion property's lambda, lowered in the class) calls its own
     // private constructor directly, with no accessor (derived from kotlinc output: `MimeTypes`'s
     // `standardTypes` lambda calls `<init>(Map)`).
@@ -13006,6 +13105,9 @@ fn new_instance<'a>(
     }
     code.insn(Insn::Type(op::NEW, owner.clone()));
     code.op(op::DUP);
+    if let Some(outer) = outer {
+        expression(code, facades, outer)?;
+    }
     let mask = arguments_with_lines(code, facades, constructor, args, call_line, true, false)?;
     if private_access {
         // A private constructor called from another class goes through the constructor that the
@@ -13052,6 +13154,48 @@ fn new_instance<'a>(
         ));
     }
     self::descriptor(ty)
+}
+
+/// The outer class of an inner class type, written as the metadata's outer type (`Outer` for `Outer.In`;
+/// derived from kotlinc output, fixture `inner15u20`: field 10 of the return type).
+pub fn metadata_outer(facades: &Module<'_>, ty: &Type) -> Result<Option<String>, String> {
+    match ty {
+        Type::Flexible(lower, _) => metadata_outer(facades, lower),
+        Type::Class { id, .. } if facades.is_inner(&id.internal_name()) => {
+            outer_class_name(id).map(Some)
+        }
+        _ => Ok(None),
+    }
+}
+
+/// Whether a type names an inner class anywhere in it, in its type arguments included. The metadata
+/// of such a type needs its outer type, which is written for a function's return type only (row 15u20j).
+pub fn mentions_inner_class(facades: &Module<'_>, ty: &Type) -> bool {
+    match ty {
+        Type::Flexible(lower, upper) => {
+            mentions_inner_class(facades, lower) || mentions_inner_class(facades, upper)
+        }
+        Type::Class { id, args, .. } => {
+            facades.is_inner(&id.internal_name())
+                || args.iter().any(|arg| match arg {
+                    TypeArg::Type(_, ty) => mentions_inner_class(facades, ty),
+                    TypeArg::Star => false,
+                })
+        }
+        _ => false,
+    }
+}
+
+/// The internal name of the class an inner class is nested in (`Outer` for `Outer$In`), derived from its
+/// id (the class's `relative` name without its last segment).
+pub(crate) fn outer_class_name(class: &kt_front::names::ClassId) -> Result<String, String> {
+    let (outer, _) = class.relative.rsplit_once('.').ok_or_else(|| {
+        format!(
+            "{}: an inner class is nested in a class",
+            class.internal_name()
+        )
+    })?;
+    Ok(kt_front::names::ClassId::new(class.package.clone(), outer).internal_name())
 }
 
 /// A member function of a source class, called on its receiver with `invokevirtual`.
@@ -14054,7 +14198,7 @@ fn println<'a>(
         out(code);
         let pushed = expression(code, facades, value)?;
         let pushed = box_short_byte(code, pushed);
-        print(code, &print_parameter(&pushed)?);
+        print(code, &print_parameter(&pushed, &value.ty())?);
         return Ok("V".to_owned());
     }
     let saved = code.save_slots();
@@ -14167,7 +14311,7 @@ fn println<'a>(
         code.op(op::SWAP);
     }
     let pushed = box_short_byte(code, pushed);
-    print(code, &print_parameter(&pushed)?);
+    print(code, &print_parameter(&pushed, &value.ty())?);
     code.free_temporaries(saved);
     Ok("V".to_owned())
 }
@@ -14675,9 +14819,16 @@ fn width_one(descriptor: &str) -> bool {
 }
 
 /// The parameter type of `println` for a value: its primitive type, or `Object` for references.
-fn print_parameter(descriptor: &str) -> Result<String, String> {
+// Kotlin: libraries/stdlib/jvm/src/kotlin/io/Console.kt:println (the `CharArray` overload, `System.out.println(message)`
+// with a `char[]`, and `print`'s); a nullable `CharArray` is the `Any?` overload (`Object`).
+fn print_parameter(descriptor: &str, ty: &Type) -> Result<String, String> {
+    let non_null_char_array = matches!(
+        ty,
+        Type::Class { id, nullable: false, .. } if id.internal_name() == "kotlin/CharArray"
+    );
     Ok(match descriptor {
         "I" | "Z" | "C" | "J" | "D" | "F" => descriptor.to_owned(),
+        "[C" if non_null_char_array => descriptor.to_owned(),
         "V" => return Err("println of a value without a type".to_owned()),
         _ => "Ljava/lang/Object;".to_owned(),
     })
@@ -16099,6 +16250,10 @@ fn unbox_wrapper<'a>(code: &mut Code<'a>, wanted: &str) -> String {
         "C" => ("java/lang/Character", "charValue"),
         "J" => ("java/lang/Long", "longValue"),
         "D" => ("java/lang/Double", "doubleValue"),
+        // Each primitive has its wrapper's accessor (`Short.shortValue` for a `kotlin/Short?` smart cast, row
+        // 15u12d; derived from kotlinc output, fixture `nullsmart15u12d`).
+        "S" => ("java/lang/Short", "shortValue"),
+        "B" => ("java/lang/Byte", "byteValue"),
         _ => ("java/lang/Float", "floatValue"),
     };
     code.insn(Insn::Type(op::CHECKCAST, wrapper.to_owned()));
@@ -17508,8 +17663,35 @@ fn operands<'a>(
     left: &Expr<'a>,
     right: &Expr<'a>,
 ) -> Result<String, String> {
+    // An `Int` literal left operand of a `Long`, `Float` or `Double` right operand is that kind's constant, as
+    // kotlinc folds it (`2 < x` is `ldc2_w 2l; lload; lcmp`, `2 < d` is `ldc2_w 2.0d; dload; dcmpg`; derived
+    // from kotlinc output, probes grid15r44a1c).
+    if let Expr::Const {
+        value: kt_front::fir::Constant::Int(literal),
+        ..
+    } = left
+        && let Ok(kind) = descriptor(&right.ty())
+        && matches!(kind.as_str(), "J" | "F" | "D")
+    {
+        push_constant(code, &literal_constant(&kind, *literal), &kind);
+        let second = expression(code, facades, right)?;
+        let second = unbox_erased_operand(code, right, second)?;
+        if second != kind {
+            return Err("a comparison of other types is not lowered yet (row 15r44f)".to_owned());
+        }
+        return Ok(kind);
+    }
     let first = expression(code, facades, left)?;
     operands_after(code, facades, left, first, right)
+}
+
+/// The constant of a `kind` (`J`, `F` or `D`) an `Int` literal is folded to in a comparison.
+fn literal_constant(kind: &str, literal: i32) -> kt_asm::symbols::Constant {
+    match kind {
+        "J" => kt_asm::symbols::Constant::Long(i64::from(literal)),
+        "F" => kt_asm::symbols::Constant::Float(literal as f32),
+        _ => kt_asm::symbols::Constant::Double(f64::from(literal)),
+    }
 }
 
 /// The operands of a comparison once its left operand is pushed (`first`), see `operands`.
@@ -17521,19 +17703,15 @@ fn operands_after<'a>(
     right: &Expr<'a>,
 ) -> Result<String, String> {
     let first = unbox_erased_operand(code, left, first)?;
-    // A `Long` compared with an `Int` literal (`seconds >= 0`): kotlinc makes the literal a `Long`
-    // constant (`lconst_0`, `lcmp`).
-    if first == "J"
+    // A `Long`, `Float` or `Double` compared with an `Int` literal (`seconds >= 0`, `x < 2`): kotlinc makes the
+    // literal that kind's constant (`lconst_0`, `lcmp`; `ldc2_w 2.0d`, `dcmpg`), derived from kotlinc output.
+    if matches!(first.as_str(), "J" | "F" | "D")
         && let Expr::Const {
             value: kt_front::fir::Constant::Int(literal),
             ..
         } = right
     {
-        push_constant(
-            code,
-            &kt_asm::symbols::Constant::Long(i64::from(*literal)),
-            "J",
-        );
+        push_constant(code, &literal_constant(&first, *literal), &first);
         return Ok(first);
     }
     // Operands of different numeric kinds are converted to the wider one, the left one before the right is
@@ -17687,7 +17865,14 @@ fn statement_after<'a>(
         Statement::Expr(expr) if is_unit_object(expr) => Ok(()),
         Statement::Expr(expr) => {
             if !is_empty_vararg_call(expr) && !is_unbound_class_return(expr) {
-                if after_unit {
+                // A call after an iterator loop is marked again even on the loop's line (a `return` is not:
+                // derived from kotlinc output, probes ln and forslot15s4l `fun a`).
+                if code.loop_exit_at == Some(code.line_count())
+                    && !matches!(expr, Expr::Return { .. })
+                {
+                    let mapped = code.map_line(expr.line());
+                    code.line_forced(mapped);
+                } else if after_unit {
                     code.statement_line(expr.line());
                 } else {
                     code.line(expr.line());
@@ -19965,6 +20150,10 @@ fn element_loop<'a>(
         }
     }
     code.mark(finish);
+    // The exit of an iterator loop: the statement after it on the same line is marked again (derived from kotlinc
+    // output, probes ln: `for (x in xs) print(x); println("")` on one line has `line 1: 45` at the exit, where a
+    // range loop has none).
+    code.loop_exit_at = Some(code.line_count());
     code.close_scope(scope, finish);
     Ok(())
 }

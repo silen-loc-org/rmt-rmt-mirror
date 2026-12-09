@@ -66,6 +66,8 @@ pub struct Candidate<'a> {
     pub constructor_class: Option<Type>,
     /// A SAM constructor (`Filter { ... }`): the interface type.
     pub sam: Option<Type>,
+    /// The outer instance of an inner class's constructor, when the call names it (`Outer(4).In()`).
+    pub outer: Option<Expr<'a>>,
     /// A call of `invoke` on a value of function type: the value is the dispatch receiver.
     pub invoke: bool,
 }
@@ -267,6 +269,101 @@ impl<'s, 'a> Checker<'s, 'a> {
         }
     }
 
+    /// The constructors of the inner class `name` of the outer instance `outer`, as candidates that
+    /// take `outer` (`Outer(4).In()`). Only an inner class without type parameters is resolved (row
+    /// 15u20c refuses the others when it is lowered).
+    fn inner_constructors(
+        &mut self,
+        outer: &Expr<'a>,
+        name: &str,
+    ) -> Result<Vec<Candidate<'a>>, String> {
+        let Some(outer_id) = outer.ty().class_id().cloned() else {
+            return Ok(Vec::new());
+        };
+        let Some(symbol) = self.session.class(&outer_id.nested(name))? else {
+            return Ok(Vec::new());
+        };
+        if !symbol.is_inner {
+            return Ok(Vec::new());
+        }
+        // An inner class with type parameters is not lowered yet (row 15u20c).
+        if !symbol.type_params.is_empty() {
+            return Err(format!(
+                "`{name}`: an inner class with type parameters is not lowered yet (row 15u20c)"
+            ));
+        }
+        // An inner class of an inner class is not lowered yet (row 15u20d).
+        if self
+            .session
+            .class(&outer_id)?
+            .is_some_and(|outer| outer.is_inner)
+        {
+            return Err(format!(
+                "`{name}`: an inner class of an inner class is not lowered yet (row 15u20d)"
+            ));
+        }
+        Ok(symbol
+            .constructors
+            .iter()
+            .map(|constructor| Candidate {
+                function: Rc::clone(constructor),
+                substitution: HashMap::new(),
+                dispatch: None,
+                extension: None,
+                constructor_class: Some(Type::simple(symbol.id.clone())),
+                sam: None,
+                invoke: false,
+                outer: Some(outer.clone()),
+            })
+            .collect())
+    }
+
+    /// The outer instance of an inner class's constructor: the one the call names, or else the
+    /// innermost implicit receiver of the outer class (`In()` inside `Outer`). Row 15u20.
+    fn outer_instance(
+        &mut self,
+        candidate: &Candidate<'a>,
+        line: u32,
+    ) -> Result<Option<Box<Expr<'a>>>, String> {
+        let Owner::Class(class) = &candidate.function.owner else {
+            return Ok(None);
+        };
+        let Some(symbol) = self.session.class(class)? else {
+            return Ok(None);
+        };
+        if !symbol.is_inner {
+            return Ok(None);
+        }
+        if let Some(outer) = &candidate.outer {
+            return Ok(Some(Box::new(outer.clone())));
+        }
+        let Some((outer_relative, _)) = class.relative.rsplit_once('.') else {
+            return Ok(None);
+        };
+        let outer_id = ClassId::new(class.package.clone(), outer_relative);
+        // An inner class of an inner class is not resolved yet (row 15u20d).
+        if let Some(outer_symbol) = self.session.class(&outer_id)?
+            && outer_symbol.is_inner
+        {
+            return Err(format!(
+                "`{}`: an inner class of an inner class is not resolved yet (row 15u20d)",
+                candidate.function.name
+            ));
+        }
+        let receiver = self
+            .implicit_receivers()
+            .into_iter()
+            .map(|(_, receiver)| receiver)
+            .find(|receiver| receiver.ty.class_id() == Some(&outer_id));
+        match receiver {
+            Some(receiver) => Ok(Some(Box::new(self.receiver_expr(&receiver, line)))),
+            None => Err(format!(
+                "`{}`: an inner class needs an instance of `{outer_relative}` (row 15u20)",
+                candidate.function.name
+            )),
+        }
+    }
+
     /// Candidates for `name(...)` in the levels of the tower, in priority order.
     fn candidate_levels(
         &mut self,
@@ -283,6 +380,7 @@ impl<'s, 'a> Checker<'s, 'a> {
             constructor_class: None,
             sam: None,
             invoke: false,
+            outer: None,
         };
         match explicit {
             Explicit::Super(value) => {
@@ -333,6 +431,8 @@ impl<'s, 'a> Checker<'s, 'a> {
                         })
                         .collect(),
                 );
+                // An inner class constructed through this instance (`Outer(4).In()`, `this.In()`).
+                levels.push(self.inner_constructors(value, name)?);
                 // A member property of function type: `value.property(args)`.
                 let mut invokes = Vec::new();
                 for member in lookup::member_properties(self.session, &receiver_type, name)? {
@@ -741,6 +841,7 @@ impl<'s, 'a> Checker<'s, 'a> {
                     constructor_class: None,
                     sam: Some(sam_type),
                     invoke: false,
+                    outer: None,
                 }]);
             }
             return Ok(Vec::new());
@@ -792,6 +893,7 @@ impl<'s, 'a> Checker<'s, 'a> {
                 constructor_class: Some(constructed.clone()),
                 sam: None,
                 invoke: false,
+                outer: None,
             })
             .collect())
     }
@@ -1072,6 +1174,7 @@ impl<'s, 'a> Checker<'s, 'a> {
                 constructor_class: None,
                 sam: None,
                 invoke: true,
+                outer: None,
             })
             .collect())
     }
@@ -1257,6 +1360,7 @@ impl<'s, 'a> Checker<'s, 'a> {
                 constructor_class: Some(generic.clone()),
                 sam: None,
                 invoke: false,
+                outer: None,
             };
             // A class without type arguments takes its type from the expected type of the call.
             let expected = if class_type.args().is_empty() {
@@ -2386,6 +2490,11 @@ impl<'s, 'a> Checker<'s, 'a> {
         // Named arguments out of the parameters' order are evaluated in source order, into
         // temporaries, before the call.
         // Kotlin: compiler/fir/fir2ir/src/org/jetbrains/kotlin/fir/backend/generators/CallAndReferenceGenerator.kt:applyArgumentsWithReorderingIfNeeded
+        let outer = if candidate.constructor_class.is_some() {
+            self.outer_instance(&candidate, line)?
+        } else {
+            None
+        };
         let mut dispatch_receiver = candidate.dispatch;
         let mut extension_receiver = candidate.extension;
         let mut frozen: Vec<Statement<'a>> = Vec::new();
@@ -2481,6 +2590,7 @@ impl<'s, 'a> Checker<'s, 'a> {
                 ty: return_type,
                 line,
                 end_line: line,
+                outer,
             };
             if fell_back {
                 self.mark_unconstrained(&call);

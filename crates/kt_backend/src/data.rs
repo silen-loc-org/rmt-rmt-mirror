@@ -900,6 +900,7 @@ pub(crate) fn function_named(
         return_alias: None,
         return_extension: false,
         return_flexible: None,
+        return_outer: None,
         type_parameters: Vec::new(),
         name: name.to_owned(),
         parameters,

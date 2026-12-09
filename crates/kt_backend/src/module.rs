@@ -212,6 +212,8 @@ pub struct Module<'a> {
     inlined_names: RefCell<HashMap<String, u32>>,
     /// The internal names of the interfaces declared in the module.
     interfaces: std::collections::HashSet<String>,
+    /// The inner classes of the module (their outer instance is `this$0`).
+    inner_classes: std::collections::HashSet<String>,
     /// Whether each library class named as a supertype is an interface, from its class file.
     library_interfaces: RefCell<HashMap<String, bool>>,
     /// The default methods (with a body) of each interface of the module: name and descriptor.
@@ -400,6 +402,13 @@ impl<'a> Module<'a> {
             .iter()
             .flatten()
             .filter(|class| class.symbol.kind == ClassKind::Interface)
+            .map(|class| class.symbol.id.internal_name())
+            .collect();
+        let inner_classes = check
+            .classes
+            .iter()
+            .flatten()
+            .filter(|class| class.symbol.is_inner)
             .map(|class| class.symbol.id.internal_name())
             .collect();
         let anonymous = check
@@ -693,6 +702,7 @@ impl<'a> Module<'a> {
             inlined: RefCell::new(Vec::new()),
             inlined_names: RefCell::new(HashMap::new()),
             interfaces,
+            inner_classes,
             library_interfaces: RefCell::new(HashMap::new()),
             interface_defaults,
             class_members,
@@ -1666,6 +1676,11 @@ impl<'a> Module<'a> {
             .inner_classes
             .into_iter()
             .find(|entry| entry.name == internal)
+    }
+
+    /// Whether a class of the module is an inner class.
+    pub fn is_inner(&self, internal: &str) -> bool {
+        self.inner_classes.contains(internal)
     }
 
     /// Whether a class is an interface: a class of the module, or a library class whose class file

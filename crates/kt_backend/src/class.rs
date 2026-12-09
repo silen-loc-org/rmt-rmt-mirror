@@ -24,6 +24,8 @@ use crate::code::{self, Code, Fields, TypeScope};
 use crate::data;
 use crate::data::method;
 const OBJECT_DESCRIPTOR: &str = "Ljava/lang/Object;";
+/// `Flags.IS_INNER`: the metadata flag of an inner class (bit 9).
+const INNER_CLASS_FLAG: i32 = 1 << 9;
 use crate::facade::{
     CLASS_KIND, JAVA_8_MAJOR_VERSION, annotation, lower_function, metadata_annotation, nullability,
     nullable_primitive,
@@ -51,8 +53,15 @@ pub fn class<'a>(
     let symbol = &checked.symbol;
     let name = symbol.id.internal_name();
     let class_scope = class_type_scope(symbol)?;
+    // The methods of an inner class read the outer instance from `this$0`.
     let class_fields = Fields {
         type_params: class_scope.clone(),
+        outer: if symbol.is_inner {
+            let outer = code::outer_class_name(&symbol.id)?;
+            Some((outer.clone(), "this$0".to_owned(), format!("L{outer};")))
+        } else {
+            None
+        },
         ..Fields::default()
     };
     let class_names = metadata_type_parameters(symbol, facades, &class_scope)?;
@@ -120,10 +129,60 @@ pub fn class<'a>(
     // A private class is package-private in the class file (no `public`), with the private
     // visibility in its metadata.
     let private = symbol.visibility == Visibility::Private;
-    // An inner class keeps its outer instance in `this$0` (row 15u20a, not lowered yet).
-    if symbol.is_inner {
+    // An inner class keeps its outer instance in `this$0`. Its type parameters, its superclass and its
+    // secondary constructors are not lowered yet (rows 15u20c, 15u20e, 15u20f).
+    let outer_name = if symbol.is_inner {
+        if !symbol.type_params.is_empty() {
+            return Err(format!(
+                "class {name}: an inner class with type parameters is not lowered yet (row 15u20c)"
+            ));
+        }
+        if facades.is_inner(&code::outer_class_name(&symbol.id)?) {
+            return Err(format!(
+                "class {name}: an inner class of an inner class is not lowered yet (row 15u20d)"
+            ));
+        }
+        if superclass.is_some() {
+            return Err(format!(
+                "class {name}: an inner class that extends another class is not lowered yet (row 15u20e)"
+            ));
+        }
+        if !checked.secondary.is_empty() {
+            return Err(format!(
+                "class {name}: an inner class with a secondary constructor is not lowered yet (row 15u20f)"
+            ));
+        }
+        Some(code::outer_class_name(&symbol.id)?)
+    } else {
+        None
+    };
+    // A property, a parameter or a type argument of a return type that names an inner class needs the
+    // outer type in the metadata, which only a return type gets so far (row 15u20j).
+    let inner_types = symbol
+        .properties
+        .iter()
+        .map(|property| &property.ty)
+        .chain(
+            symbol
+                .constructors
+                .iter()
+                .flat_map(|constructor| constructor.params.iter().map(|param| &param.ty)),
+        )
+        .chain(
+            checked
+                .functions
+                .iter()
+                .flat_map(|function| function.symbol.params.iter().map(|param| &param.ty)),
+        )
+        .any(|ty| code::mentions_inner_class(facades, ty));
+    let inner_return_arguments = checked.functions.iter().any(|function| {
+        function.symbol.return_type.args().iter().any(|arg| {
+            matches!(arg, kt_front::types::TypeArg::Type(_, ty) if code::mentions_inner_class(facades, ty))
+        })
+    });
+    if inner_types || inner_return_arguments {
         return Err(format!(
-            "class {name}: an inner class is not lowered yet (row 15u20a)"
+            "class {name}: a type that names an inner class in a member's signature is not lowered yet (row 15u20j)"
         ));
     }
     if !matches!(symbol.kind, ClassKind::Class | ClassKind::Object)
@@ -163,6 +222,12 @@ pub fn class<'a>(
         visibility + OPEN_MODALITY
     } else {
         visibility
+    };
+    // An inner class has the inner flag in its metadata (`Flags.IS_INNER`, bit 9).
+    let class_flags = if symbol.is_inner {
+        class_flags + INNER_CLASS_FLAG
+    } else {
+        class_flags
     };
     // The constructors are the primary one, then the secondary ones in source order.
     if symbol.constructors.len() != checked.secondary.len() + 1 {
@@ -495,8 +560,13 @@ pub fn class<'a>(
         }
     }
 
+    // An inner class's constructor takes its outer instance first (`Outer$In.<init>(LOuter;)V`).
+    let outer_descriptor = outer_name
+        .as_deref()
+        .map(|outer| format!("L{outer};"))
+        .unwrap_or_default();
     let constructor_descriptor = format!(
-        "({})V",
+        "({outer_descriptor}{})V",
         parameters
             .iter()
             .map(|parameter| code::descriptor(&parameter.ty))
@@ -596,6 +666,19 @@ pub fn class<'a>(
     } else {
         constructor_descriptor.clone()
     };
+    // The outer instance is a final synthetic field, after the class's other fields (derived from
+    // kotlinc output: `final Outer this$0;` is last in `Outer$In`).
+    if let Some(outer) = &outer_name {
+        fields.push(FieldNode {
+            access: op::ACC_FINAL | op::ACC_SYNTHETIC,
+            name: "this$0".to_owned(),
+            descriptor: format!("L{outer};"),
+            signature: None,
+            constant: None::<Constant>,
+            visible_annotations: Vec::new(),
+            invisible_annotations: Vec::new(),
+        });
+    }
     let (mut constructor, constructor_lambdas) = constructor_method(
         &name,
         class_file,
@@ -611,6 +694,7 @@ pub fn class<'a>(
         &checked.init_blocks,
         facades,
         private_constructor || mangled_constructor,
+        outer_name.as_deref(),
     )?;
     if parameters
         .iter()
@@ -1273,7 +1357,9 @@ pub fn class<'a>(
     );
     // The class itself when it is nested, then the nested classes of the class in declaration order.
     let mut inner_classes: Vec<InnerClassNode> = Vec::new();
-    if symbol.id.relative.contains('.') {
+    if symbol.is_inner {
+        inner_classes.push(nested_entry(symbol));
+    } else if symbol.id.relative.contains('.') {
         inner_classes.push(inner_class_entry(&symbol.id));
     }
     inner_classes.extend(symbol.nested.iter().map(|nested| {
@@ -1768,6 +1854,7 @@ fn constructor_method<'a>(
     init_blocks: &[(u32, kt_front::fir::Body<'a>)],
     facades: &Module<'a>,
     private: bool,
+    outer: Option<&str>,
 ) -> Result<(MethodNode, Vec<MethodNode>), String> {
     let mut code = Code::default();
     code.owner = class.to_owned();
@@ -1775,6 +1862,9 @@ fn constructor_method<'a>(
     let start = code.new_label();
     code.mark(start);
     code.this_local(class, start);
+    // The outer instance comes first, in its own slot, after `this` (`Outer$In.<init>(LOuter;)V`).
+    let outer_slot =
+        outer.map(|outer| code.anonymous_parameter("this$0", &format!("L{outer};"), start));
     let mut slots = Vec::new();
     let mut parameter_annotations = Vec::new();
     for parameter in parameters {
@@ -1807,6 +1897,18 @@ fn constructor_method<'a>(
     }
     code.line(start_line);
     code.function_descriptor = descriptor.to_owned();
+    // The outer instance is stored before the superclass constructor call (kotlinc's
+    // `aload_0; aload_1; putfield this$0; aload_0; invokespecial Object.<init>`).
+    if let (Some(outer), Some(slot)) = (outer, outer_slot) {
+        code.insn(Insn::Var(op::ALOAD, 0));
+        code.insn(Insn::Var(op::ALOAD, i32::from(slot)));
+        code.insn(Insn::Field(
+            op::PUTFIELD,
+            class.to_owned(),
+            "this$0".to_owned(),
+            format!("L{outer};"),
+        ));
+    }
     super_constructor_call(&mut code, start_line, super_call, super_locals, facades)?;
     for property in properties {
         let slot = parameters
@@ -1872,6 +1974,19 @@ fn constructor_method<'a>(
         || super_call.is_some()
     {
         code.line(line);
+    }
+    // kotlinc's parameter annotations of an inner class's constructor count the Kotlin parameters, not
+    // the outer instance, which `kt_asm` cannot write (it pads the table to the descriptor's count).
+    // Refused until that is written (row 15u20i).
+    if outer.is_some()
+        && parameter_annotations
+            .iter()
+            .any(|annotations: &Vec<_>| !annotations.is_empty())
+    {
+        return Err(
+            "a parameter annotation of an inner class constructor is not lowered yet (row 15u20i)"
+                .to_owned(),
+        );
     }
     code.op(op::RETURN);
     let end = code.new_label();
@@ -4194,8 +4309,10 @@ pub fn nested_entry(symbol: &kt_front::symbols::ClassSymbol) -> InnerClassNode {
     } else {
         0
     };
+    // An inner class is not static: it has its outer instance (`public final`, as kotlinc lists `In`).
+    let static_flag = if symbol.is_inner { 0 } else { op::ACC_STATIC };
     InnerClassNode {
-        access: visibility | op::ACC_STATIC | modality | kind,
+        access: visibility | static_flag | modality | kind,
         ..inner_class_entry(&symbol.id)
     }
 }
@@ -4436,6 +4553,7 @@ fn companion_class<'a>(
             &[],
             facades,
             true,
+            None,
         )?
         .0,
     ];
@@ -8115,6 +8233,7 @@ fn delegated_function_invoke(
         receiver: None,
         parameters: meta_params,
         return_type: code::metadata_class(ret)?,
+        return_outer: code::metadata_outer(facades, ret)?,
         return_nullable: code::is_marked_nullable(ret),
         return_type_parameter: code::type_parameter_reference(class_scope, class_scope, ret),
         return_arguments: code::type_argument_refs(class_scope, class_scope, ret)?,
@@ -9332,6 +9451,7 @@ fn delegated_member_signature(
         return_alias: code::type_alias_ref(class_scope, scope, ret)?,
         return_extension: ret.is_extension_function(),
         return_flexible: code::flexible_type_ref(class_scope, scope, ret)?,
+        return_outer: code::metadata_outer(facades, ret)?,
         // A parameter or result that is one of the member's type parameters erases to its bound,
         // so the metadata states the JVM descriptor, as for a declared generic function.
         jvm_descriptor: member

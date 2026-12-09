@@ -154,11 +154,14 @@ pub fn is_library_reference(function: &FunctionSymbol<'_>) -> bool {
         .receiver
         .as_ref()
         .is_none_or(|receiver| code::descriptor(receiver).is_ok_and(|d| is_reference(&d)));
+    // A Java static method takes primitive parameters too (`Integer::sum`, `(int, int)`), which its class's
+    // `invoke` takes as they are and boxes its result. Derived from kotlinc output, `samref15s4i16g`.
     receiver_ok
         && function.params.iter().all(|parameter| {
             !parameter.has_default
                 && parameter.vararg_element.is_none()
-                && code::parameter_descriptor(parameter).is_ok_and(|d| is_reference(&d))
+                && code::parameter_descriptor(parameter)
+                    .is_ok_and(|d| java_static || is_reference(&d))
         })
 }
 
@@ -1660,21 +1663,17 @@ fn reference_class<'a>(
         parameters.clear();
         for ty in &types {
             let descriptor = code::descriptor(ty)?;
-            if !is_reference(&descriptor) {
-                return Err(format!(
-                    "{}: a reference with a primitive parameter is not lowered yet",
-                    function.name
-                ));
-            }
+            // A primitive parameter of a Java static (`Integer::sum`) is passed as it is, not null-checked.
             parameters.push((
-                descriptor,
-                matches!(
-                    ty,
-                    Type::Class {
-                        nullable: false,
-                        ..
-                    }
-                ),
+                descriptor.clone(),
+                is_reference(&descriptor)
+                    && matches!(
+                        ty,
+                        Type::Class {
+                            nullable: false,
+                            ..
+                        }
+                    ),
             ));
         }
     }

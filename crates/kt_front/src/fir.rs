@@ -272,6 +272,9 @@ pub enum Expr<'a> {
         ty: Type,
         line: u32,
         end_line: u32,
+        /// The outer instance of an inner class (`Outer(4).In()`, `In()` inside `Outer`), passed
+        /// before the arguments (row 15u20).
+        outer: Option<Box<Expr<'a>>>,
     },
     GetProperty {
         property: PropertyTarget<'a>,

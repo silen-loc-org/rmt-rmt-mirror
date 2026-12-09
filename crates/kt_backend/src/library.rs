@@ -1833,6 +1833,7 @@ pub(crate) fn reference_lambda<'a>(
             ty: ret.clone(),
             line,
             end_line: line,
+            outer: None,
         }
     } else {
         let (dispatch, extension) = match (&function.owner, function.receiver.is_some()) {

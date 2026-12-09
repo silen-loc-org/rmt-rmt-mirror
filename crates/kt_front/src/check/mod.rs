@@ -241,6 +241,7 @@ fn without_lifted<'a>(call: &Expr<'a>, lifted: &[(LocalId, Type)]) -> Expr<'a> {
             ty,
             line,
             end_line,
+            outer,
         } => Expr::New {
             constructor: constructor.clone(),
             type_args: type_args.clone(),
@@ -254,6 +255,7 @@ fn without_lifted<'a>(call: &Expr<'a>, lifted: &[(LocalId, Type)]) -> Expr<'a> {
             ty: ty.clone(),
             line: *line,
             end_line: *end_line,
+            outer: outer.as_ref().map(|outer| Box::new(value(outer, lifted))),
         },
         other => other.clone(),
     }
