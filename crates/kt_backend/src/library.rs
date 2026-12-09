@@ -2710,8 +2710,10 @@ fn eliminate_body_temporaries(insns: Vec<Insn>) -> Vec<Insn> {
 
 /// The classes whose value an iterator is taken from for kotlinc's `ProgressionIteratorBasicValue`: a range or
 /// progression cast to `Iterable` keeps its type.
-const PROGRESSION_CASTS: [&str; 5] = [
+const PROGRESSION_CASTS: [&str; 7] = [
     "java/lang/Iterable",
+    "kotlin/ranges/CharProgression",
+    "kotlin/ranges/CharRange",
     "kotlin/ranges/IntProgression",
     "kotlin/ranges/IntRange",
     "kotlin/ranges/LongProgression",
@@ -2859,6 +2861,7 @@ fn box_kind(owner: &str, descriptor: &str) -> Option<char> {
         ("java/lang/Integer", "(I)Ljava/lang/Integer;") => Some('I'),
         ("java/lang/Long", "(J)Ljava/lang/Long;") => Some('J'),
         ("java/lang/Double", "(D)Ljava/lang/Double;") => Some('D'),
+        ("java/lang/Character", "(C)Ljava/lang/Character;") => Some('C'),
         _ => None,
     }
 }
@@ -2868,6 +2871,7 @@ fn unbox_accessor(kind: char) -> (&'static str, &'static str) {
     match kind {
         'J' => ("longValue", "()J"),
         'D' => ("doubleValue", "()D"),
+        'C' => ("charValue", "()C"),
         _ => ("intValue", "()I"),
     }
 }
@@ -3048,9 +3052,14 @@ fn scan_boxes(
                         let (accessor, accessor_desc) = unbox_accessor(kind);
                         // The unboxing of a box (`checkcast Number; intValue`, `longValue`, `doubleValue`):
                         // both go.
-                        let is_unbox = descriptor == "java/lang/Number"
+                        let box_owner = if kind == 'C' {
+                            "java/lang/Character"
+                        } else {
+                            "java/lang/Number"
+                        };
+                        let is_unbox = descriptor == box_owner
                             && matches!(next, Some(Insn::Method(op::INVOKEVIRTUAL, owner, name, desc, _))
-                                if owner == "java/lang/Number" && name == accessor && desc == accessor_desc);
+                                if owner == box_owner && name == accessor && desc == accessor_desc);
                         if is_unbox {
                             scan.removed[index] = true;
                             scan.removed[index + 1] = true;
@@ -3100,6 +3109,7 @@ fn scan_boxes(
                     .find(|insn| !matches!(insn, Insn::Label(_)));
                 let box_of_seed = |kind: char| {
                     kind == 'I'
+                        || kind == 'C'
                         || matches!(next_store, Some(Insn::Var(op::ASTORE, slot))
                             if seeds.iter().any(|(seed, _)| *seed as i32 == *slot))
                 };
@@ -3151,6 +3161,7 @@ fn scan_boxes(
                     // Kotlin: compiler/backend/src/org/jetbrains/kotlin/codegen/optimization/boxing/RedundantBoxingMethodTransformer.kt:transform
                     let (iterator, accessor, desc) = match kind {
                         'J' => ("kotlin/collections/LongIterator", "nextLong", "()J"),
+                        'C' => ("kotlin/collections/CharIterator", "nextChar", "()C"),
                         _ => ("kotlin/collections/IntIterator", "nextInt", "()I"),
                     };
                     take_plain(&mut stack, 1)?;
@@ -5576,6 +5587,8 @@ fn expand_call<'a>(
     let mut discarded_receiver_load = false;
     let mut boxed_result_slot: Option<u32> = None;
     let mut line_after_reload = false;
+    // The line the expansion's return wrote on its call's line, kept as the store's mark (see `line_reset_at`).
+    let mut value_line_marked = false;
     let mut pending_nop = false;
     // Whether the `nop` that a lambda's call value ends the expansion with was written, which an
     // `@InlineOnly` expansion's return does not drop.
@@ -6368,6 +6381,7 @@ fn expand_call<'a>(
                         } else if stack_spills.is_empty() {
                             // A field initializer's receiver expansion ends on the outer call's line.
                             code.line_again(field_receiver_line.unwrap_or(call_line));
+                            value_line_marked = true;
                         } else {
                             line_after_reload = true;
                         }
@@ -6738,6 +6752,9 @@ fn expand_call<'a>(
                 Ok("Lkotlin/ranges/LongRange;" | "Lkotlin/ranges/LongProgression;") => {
                     vec![(u32::from(new_slot(slot_of[0])), 'J')]
                 }
+                Ok("Lkotlin/ranges/CharRange;" | "Lkotlin/ranges/CharProgression;") => {
+                    vec![(u32::from(new_slot(slot_of[0])), 'C')]
+                }
                 _ => Vec::new(),
             },
             None => Vec::new(),
@@ -6781,7 +6798,7 @@ fn expand_call<'a>(
             wide_slots.extend(
                 slots
                     .iter()
-                    .filter(|(_, kind)| **kind != 'I')
+                    .filter(|(_, kind)| !matches!(**kind, 'I' | 'C'))
                     .map(|(slot, _)| *slot),
             );
             // The slots above a wide local move up by one: every slot of the body that is above it.
@@ -6988,8 +7005,15 @@ fn expand_call<'a>(
     // An initializer's line, marked before the cast, is kotlinc's last line again: no reset then
     // (derived from kotlinc output: `xs.find { }?.second` has no line on its null path).
     // So is the line written before the cast of a stored expansion (a constructor's argument).
-    code.line_reset_at =
-        (!initializer_line && !line_before_cast && !cast_line_only).then(|| code.line_count());
+    // A stored expansion whose return line is written here is kotlinc's mark of the store, after its reset: the
+    // reset is consumed and no reset is left behind, so the next mark of the same line is not written again
+    // (`val fs = mutableListOf<() -> Int>()` then `for (i in 1..3) fs.add { .. }` on one line: the loop's increment
+    // has no line, `t17`, derived from kotlinc output).
+    code.line_reset_at = (!initializer_line
+        && !line_before_cast
+        && !cast_line_only
+        && !(value_line_marked && stored_expansion && lambda_invokes.is_empty()))
+    .then(|| code.line_count());
     if !defer_call_line && !unit_expansion {
         // Inside a condition (an elvis's left side), kotlinc writes the line at once.
         // Kotlin: compiler/ir/backend.jvm/codegen/src/org/jetbrains/kotlin/backend/jvm/codegen/ExpressionCodegen.kt:markLineNumberAfterInlineIfNeeded

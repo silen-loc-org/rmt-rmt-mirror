@@ -2643,7 +2643,9 @@ impl<'s, 'a> Checker<'s, 'a> {
     // Kotlin: compiler/ir/ir.tree/src/org/jetbrains/kotlin/ir/util/IrUtils.kt:isUnchanging
     fn unchanging(&self, value: &Expr<'a>) -> bool {
         match value {
-            Expr::Const { .. } | Expr::This { .. } | Expr::Object { .. } => true,
+            // Kotlin: compiler/ir/ir.tree/src/org/jetbrains/kotlin/ir/expressions/IrExpressions.kt:isUnchanging
+            // (`IrFunctionExpression`: a lambda is never frozen into a temporary).
+            Expr::Const { .. } | Expr::This { .. } | Expr::Object { .. } | Expr::Lambda(_) => true,
             Expr::GetLocal { id, .. } => !matches!(self.locals[*id as usize].kind, LocalKind::Var),
             _ => false,
         }
@@ -2844,10 +2846,12 @@ fn integer_fits(target: &Type) -> bool {
 }
 
 /// Whether evaluating a value has no effect (a constant or a read of a local).
+// Kotlin: compiler/ir/ir.tree/src/org/jetbrains/kotlin/ir/expressions/IrExpressions.kt:hasNoSideEffects
+// (`isUnchanging`: a lambda, a constant, a `val` or `this`; a `var` read is `IrGetValue` too).
 fn no_side_effects(value: &Expr<'_>) -> bool {
     matches!(
         value,
-        Expr::Const { .. } | Expr::GetLocal { .. } | Expr::This { .. }
+        Expr::Const { .. } | Expr::GetLocal { .. } | Expr::This { .. } | Expr::Lambda(_)
     )
 }
 

@@ -3029,11 +3029,15 @@ impl<'a> Code<'a> {
             }
         }
         // The spill sites are instruction indices, so the `nop`s go after they are rewritten.
+        // kotlinc's redundant null check elimination runs first: a null test of a box is decided.
+        let insns = crate::box_null_tests::remove_box_null_tests(insns, self.parameter_end);
+        // kotlinc's constant condition elimination runs before its redundant boxing elimination: a boxed
+        // literal is not a constant to it.
+        let insns = crate::constant_condition::fold_constant_conditions(insns, &self.handlers);
         let insns = remove_box_unbox(insns);
         let (insns, locals) = remove_boxed_locals(insns, locals, self.parameter_end);
         let insns = remove_null_casts(insns);
         let insns = simplify_known_safe_call_patterns(insns, &self.lines, &self.handlers);
-        let insns = fold_constant_locals(insns, self.parameter_end, &self.handlers);
         let insns = optimize_temporary_vals(insns, &locals, &self.handlers, self.parameter_end);
         let insns = remove_new_object_null_tests(insns, &locals);
         let (insns, locals) = remove_unused_local_variables(insns, locals, self.parameter_end);
@@ -13133,6 +13137,18 @@ pub fn checkcast_parameter<'a>(
     Ok(())
 }
 
+/// A discarded `removeAt(index)` of a `MutableList<Int>`: its erased `remove(I)Object` value is
+/// popped without the unboxing its `Int` type would give (`xs.removeAt(0)` as a statement;
+/// derived from kotlinc output, `s15`: `invokeinterface List.remove; pop`).
+pub(crate) fn is_generic_discard(value: &Expr<'_>) -> bool {
+    matches!(
+        value,
+        Expr::Call { function, dispatch: Some(_), .. }
+            if function.name == "removeAt"
+                && matches!(function.origin, Origin::Builtin | Origin::Java)
+    )
+}
+
 pub(crate) fn is_function_invoke(value: &Expr<'_>) -> bool {
     matches!(
         value,
@@ -14053,129 +14069,6 @@ fn has_inline_lambda_call(facades: &Module<'_>, expr: &Expr<'_>) -> bool {
         }
         _ => false,
     }
-}
-
-/// kotlinc's constant condition elimination over the whole method: an int local whose every store
-/// is the same constant (a defaulted or literal argument of an inline call, `caseSensitive = true`)
-/// is that constant where it is read, so a jump on it is folded and the branch not taken is dead.
-/// Only locals after the parameters, never incremented, are tracked (a conservative subset of the
-/// constant propagation of kotlinc's interpreter).
-// Kotlin: compiler/backend/src/org/jetbrains/kotlin/codegen/optimization/ConstantConditionEliminationMethodTransformer.kt:transform
-fn fold_constant_locals(
-    insns: Vec<Insn>,
-    parameter_end: u16,
-    handlers: &[TryCatchNode],
-) -> Vec<Insn> {
-    // The labels that control can reach other than by falling through: a value before one of them
-    // is not known. Other labels only mark a position (a line, a scope) and are skipped.
-    let mut targets: HashSet<usize> = handlers.iter().map(|handler| handler.handler).collect();
-    for insn in &insns {
-        match insn {
-            Insn::Jump(_, label) => {
-                targets.insert(*label);
-            }
-            Insn::TableSwitch {
-                default, labels, ..
-            }
-            | Insn::LookupSwitch {
-                default, labels, ..
-            } => {
-                targets.insert(*default);
-                targets.extend(labels.iter().copied());
-            }
-            _ => {}
-        }
-    }
-    // The index of the last instruction before `end` that pushes a value, skipping `nop`s and
-    // labels that are not jump targets.
-    let operand_before = |insns: &[Insn], end: usize| {
-        let index = (0..end).rev().find(|&index| match &insns[index] {
-            Insn::Op(op::NOP | OPTIONAL_NOP) => false,
-            Insn::Label(label) => targets.contains(label),
-            _ => true,
-        })?;
-        (!matches!(insns[index], Insn::Label(_))).then_some(index)
-    };
-    let mut stored: HashMap<u32, Option<i32>> = HashMap::new();
-    for (index, insn) in insns.iter().enumerate() {
-        match insn {
-            Insn::Var(op::ISTORE, slot) => {
-                let value = operand_before(&insns, index)
-                    .and_then(|before| crate::library::int_constant(&insns[before]));
-                let entry = stored.entry(*slot as u32).or_insert(value);
-                if *entry != value {
-                    *entry = None;
-                }
-            }
-            Insn::Iinc(slot, _) => {
-                stored.insert(*slot as u32, None);
-            }
-            _ => {}
-        }
-    }
-    let constants: HashMap<u32, i32> = stored
-        .into_iter()
-        .filter(|(slot, _)| *slot >= u32::from(parameter_end))
-        .filter_map(|(slot, value)| value.map(|value| (slot, value)))
-        .collect();
-    if constants.is_empty() {
-        return insns;
-    }
-    // The value an instruction pushes when it is an int constant or a read of a constant local.
-    let value = |insn: &Insn| match insn {
-        Insn::Var(op::ILOAD, slot) => constants.get(&(*slot as u32)).copied(),
-        Insn::Op(op::ICONST_M1) => Some(-1),
-        _ => crate::library::int_constant(insn),
-    };
-    // The code left unreachable, with its line entries, goes in `eliminate_dead_code`.
-    let mut out: Vec<Insn> = Vec::with_capacity(insns.len());
-    for insn in insns {
-        if let Insn::Jump(opcode, target) = &insn {
-            let opcode = *opcode;
-            // `ifXX` on one constant, and `if_icmpXX` on two: both operands are pushed by the
-            // instructions before the jump, so removing them leaves the stack as it was.
-            if (op::IFEQ..=op::IFLE).contains(&opcode)
-                && let Some(index) = operand_before(out.as_slice(), out.len())
-                && let Some(a) = value(&out[index])
-            {
-                let holds = match opcode {
-                    op::IFEQ => a == 0,
-                    op::IFNE => a != 0,
-                    op::IFLT => a < 0,
-                    op::IFGE => a >= 0,
-                    op::IFGT => a > 0,
-                    _ => a <= 0,
-                };
-                out.remove(index);
-                if holds {
-                    out.push(Insn::Jump(op::GOTO, *target));
-                }
-                continue;
-            }
-            if (op::IF_ICMPEQ..=op::IF_ICMPLE).contains(&opcode)
-                && let Some(second) = operand_before(out.as_slice(), out.len())
-                && let Some(first) = operand_before(out.as_slice(), second)
-                && let (Some(a), Some(b)) = (value(&out[first]), value(&out[second]))
-            {
-                let holds = match opcode {
-                    op::IF_ICMPEQ => a == b,
-                    op::IF_ICMPNE => a != b,
-                    op::IF_ICMPLT => a < b,
-                    op::IF_ICMPGE => a >= b,
-                    op::IF_ICMPGT => a > b,
-                    _ => a <= b,
-                };
-                out.remove(second);
-                out.remove(first);
-                if holds {
-                    out.push(Insn::Jump(op::GOTO, *target));
-                }
-                continue;
-            }
-        }
-        out.push(insn);
-    }
-    out
 }
 
 /// The pseudo-opcode of an optional `nop` (`Code::optional_nop`); none is left after `finish`.
@@ -15634,8 +15527,11 @@ fn println<'a>(
     // goes through a temporary as a computed value does (kotlinc: `iload_0; istore_1; getstatic; iload_1`).
     // A value class is printed as its `box-impl` (`println(Object)`), not as its underlying primitive,
     // so it is never read by this fast path (derived from kotlinc output, fixture uprint15u13f1).
+    // A shared local (`Ref.IntRef`, a captured `var`) is read through its cell, a computed value
+    // (derived from kotlinc output, sweep `s62`: `aload_0; getfield element; istore_2; getstatic; iload_2`).
     if matches!(value, Expr::GetLocal { id, .. }
         if (code.slots.contains_key(id) || !code.captured_fields.contains_key(id))
+            && !code.shared_locals.contains(id)
             && !code.defaulted_locals.contains(id)
             && !code.backing_field.as_ref().is_some_and(|field| field.local == *id))
         && !(matches!(value.ty(), Type::Flexible(..))
@@ -15662,7 +15558,11 @@ fn println<'a>(
     let pushed = pushed?;
     // A call's result is cast to its type for the use of a value, and `println` takes an `Object`.
     // An inline call's value is not cast by its call, so the cast before it is not the call's own.
-    let pushed = if matches!(value, Expr::Call { function, .. } if !function.flags.inline)
+    // A shared reference local is read from its cell's `Object` field, which `println(Object)` takes
+    // as it is (derived from kotlinc output, sweep `s62`: `getfield element; getstatic; swap`, no `checkcast String`).
+    let cell_value = matches!(value, Expr::GetLocal { id, .. } if code.shared_locals.contains(id));
+    let pushed = if (matches!(value, Expr::Call { function, .. } if !function.flags.inline)
+        || cell_value)
         && code.drop_checkcast()
     {
         OBJECT_DESCRIPTOR.to_owned()
@@ -19637,7 +19537,7 @@ fn statement_after<'a>(
                 // kotlinc does not unbox it (`f()` with `val f = { 5 }`, `g()` with `g: () -> Int`,
                 // `h(1)`, `prop()`, `f.invoke()`; derived from kotlinc output, row 15r19q4).
                 let unboxed = !pushed.starts_with(['L', '['])
-                    && is_function_invoke(expr)
+                    && (is_function_invoke(expr) || is_generic_discard(expr))
                     && code.drop_unbox();
                 code.drop_discarded_result_cast();
                 if unboxed {
@@ -24829,7 +24729,9 @@ fn shared_declaration<'a>(
         .ok_or_else(|| "a shared local has no type".to_owned())?;
     let (class, cell, element) = shared_cell(&ty)?;
     if line != 0 {
-        code.line_keeping(line);
+        // A line after an inline expansion (`println`) is written again, as kotlinc marks it
+        // (derived from kotlinc output, sweep `s62`: `println(c); var s = "a"` has the entry at `new ObjectRef`).
+        code.line_mark_again(line);
     }
     code.insn(Insn::Type(op::NEW, class.clone()));
     code.op(op::DUP);
