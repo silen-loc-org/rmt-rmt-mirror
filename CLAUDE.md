@@ -75,7 +75,8 @@ rmt is a Rust port of the Kotlin/JVM compiler, modeled on
   in the git common directory). Byte equality on the fixtures does not show a VerifyError in code
   that no fixture covers; the sweep does. A BAD program must be listed in
   `tests/sweep/known-bad.txt` with its row; remove the line when the row fixes it. Add a sweep
-  program for each new shape you lower, and run your probes with `java` too.
+  program for each new shape you lower, named after your row so parallel branches do not clash
+  (`tests/sweep/s15u1a.kt`, `s15u1b.kt`), and run your probes with `java` too.
 - `mise run gate` runs every check a commit needs in one command; prefer it to running `ci`,
   `corpus-fast` and `project-fast` one by one.
 - Do not run the slow gates (`mise run corpus`, the full `mise run project`) unless the user asks.
