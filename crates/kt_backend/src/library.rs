@@ -663,6 +663,7 @@ pub fn inlined_class<'a>(
                         &below,
                         following,
                         LambdaHints {
+                            declared_result: None,
                             invoke_line: None,
                             source: None,
                             param_sources: Vec::new(),
@@ -744,6 +745,7 @@ pub fn inlined_class<'a>(
                                 &below,
                                 following,
                                 LambdaHints {
+                                    declared_result: None,
                                     invoke_line: None,
                                     source: None,
                                     param_sources: Vec::new(),
@@ -5740,6 +5742,7 @@ fn expand_call<'a>(
                     box_in_scope: false,
                     // A lambda whose library function type returns a type parameter (`minOf`'s `(T) -> R`) is
                     // read as an erased `Object`, so its primitive value is boxed (`minOf { it.p + 1 }`).
+                    declared_result: declared_lambda_result(function),
                     erased_return: function.params.iter().any(|param| {
                         crate::lambda::is_function_type(&param.ty)
                             && crate::lambda::function_types(&param.ty)
@@ -7514,6 +7517,10 @@ struct LambdaHints<'h> {
     /// For each parameter, a slot of an earlier lambda's frame that kotlinc's `LocalVariablesSorter`
     /// maps its key to again, instead of a new slot.
     reused: Vec<Option<u16>>,
+    /// The erasure of the library's declared result of the lambda's function type, when it is a class
+    /// (`flatMap`'s `(T) -> Iterable<R>`): the lambda's value is cast to it, not to the lambda's own
+    /// result type.
+    declared_result: Option<String>,
 }
 
 /// Inlines a lambda literal whose parameter is on the stack: its parameter is stored in a slot, and
@@ -7567,6 +7574,7 @@ fn inline_lambda_body<'a>(
         extension,
         body_start,
         reused,
+        declared_result,
     } = hints;
     let (parameters, return_type) = lambda::function_types(&lambda.ty)?;
     // The one value of a lambda with a receiver is its receiver, which the body reads as `this`;
@@ -7930,7 +7938,7 @@ fn inline_lambda_body<'a>(
     code.node_spills_live.push(0);
     facades.begin_lambda_scope(code.file);
     code.inline_lambda_depth += 1;
-    let pushed = lambda_value(code, facades, lambda);
+    let pushed = lambda_value(code, facades, lambda, declared_result.as_deref());
     code.inline_lambda_depth -= 1;
     let start = *code
         .smap_start
@@ -8166,7 +8174,7 @@ fn inline_lambda_body<'a>(
             && matches!(result.as_str(), "I" | "Z" | "C" | "J" | "D" | "F")
         {
             crate::lambda::unbox_result(code, &result)?;
-        } else {
+        } else if declared_result.as_deref() != Some(pushed.as_str()) {
             crate::lambda::checkcast_result(code, &pushed, &result)?;
         }
         let mut consumed = match unboxing(&result, following) {
@@ -8460,12 +8468,30 @@ fn unboxing(result: &str, following: &[Insn]) -> Option<()> {
     }
 }
 
+/// The erasure of the result that a call's only function-typed parameter declares (`flatMap`'s
+/// `(T) -> Iterable<R>`: `Iterable`), when that result is a class and not a type parameter.
+fn declared_lambda_result(function: &FunctionSymbol<'_>) -> Option<String> {
+    let mut functions = function
+        .params
+        .iter()
+        .filter(|param| crate::lambda::is_function_type(&param.ty));
+    let (Some(param), None) = (functions.next(), functions.next()) else {
+        return None;
+    };
+    let (_, ret) = crate::lambda::function_types(&param.ty).ok()?;
+    if !matches!(ret, Type::Class { .. }) {
+        return None;
+    }
+    code::descriptor(&ret).ok()
+}
+
 /// The value of a lambda's body, in the caller's code: its statements, then its value at its line. A
 /// generic value that the lambda returns as a class is cast to it, as kotlinc casts the result.
 fn lambda_value<'a>(
     code: &mut Code<'a>,
     facades: &Module<'a>,
     lambda: &Lambda<'a>,
+    declared_result: Option<&str>,
 ) -> Result<String, String> {
     let pushed = lambda_body_value(code, facades, lambda)?;
     // A `null` that the lambda returns is not cast: it is the null of the result, as kotlinc has it
@@ -8483,9 +8509,18 @@ fn lambda_value<'a>(
             ..
         }
     );
+    // An erased value is cast to the result the library declares for the lambda (`flatMap`'s `Iterable`), as
+    // kotlinc casts it to the expected type (derived from kotlinc output: `m.flatMap { it.value }` over a
+    // `Map<String, List<Int>>` has one `checkcast Iterable`, where the lambda's own `List` was cast first).
+    let wanted = match declared_result {
+        Some(declared) if declared.starts_with('L') && declared != OBJECT => {
+            Ok(declared.to_owned())
+        }
+        _ => code::descriptor(&lambda.return_type),
+    };
     if pushed == OBJECT
         && !returns_null
-        && let Ok(wanted) = code::descriptor(&lambda.return_type)
+        && let Ok(wanted) = wanted
         && wanted.starts_with('L')
         && wanted != OBJECT
     {

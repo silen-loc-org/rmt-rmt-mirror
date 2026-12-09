@@ -990,6 +990,17 @@ impl<'a> Code<'a> {
         self.line_forced(line);
     }
 
+    /// A line entry as kotlinc's `markLineNumber` writes it: not when the line is the last one's,
+    /// unless an inline expansion has reset the last line since that entry.
+    // Kotlin: compiler/ir/backend.jvm/codegen/src/org/jetbrains/kotlin/backend/jvm/codegen/LineNumberMapper.kt:markLineNumber
+    pub fn line_mark_again(&mut self, line: u32) {
+        let mapped = self.map_line(line);
+        let reset = self.line_reset_at == Some(self.lines.len());
+        if reset || self.lines.last().is_none_or(|&(_, last)| last != mapped) {
+            self.line_again(line);
+        }
+    }
+
     /// A line that starts at an existing label, such as the increment of a loop. A line that is the
     /// same as the one before it is not written again, as kotlinc does.
     /// A line entry at the current position even when the line is the last one, as kotlinc writes
@@ -2888,7 +2899,7 @@ impl<'a> Code<'a> {
         let (insns, locals) = remove_boxed_locals(insns, locals, self.parameter_end);
         let insns = remove_null_casts(insns);
         let insns = simplify_known_safe_call_patterns(insns, &self.lines, &self.handlers);
-        let insns = fold_constant_locals(insns, self.parameter_end);
+        let insns = fold_constant_locals(insns, self.parameter_end, &self.handlers);
         let insns = optimize_temporary_vals(insns, &locals, &self.handlers, self.parameter_end);
         let insns = remove_new_object_null_tests(insns, &locals);
         let (insns, locals) = remove_unused_local_variables(insns, locals, self.parameter_end);
@@ -6794,7 +6805,12 @@ fn expression_inner<'a>(
                 code.call_result = Some(descriptor.clone());
                 return crate::library::expand(code, facades, &member, &[], Some(receiver), &[], *line);
             }
-            expression(code, facades, receiver)?;
+            let pushed = expression(code, facades, receiver)?;
+            // The receiver is cast to the getter's receiver class, as the function call's is (`xs.indices` of a
+            // `List` is `checkcast Collection; getIndices`).
+            if let Some(receiver_type) = &symbol.receiver {
+                checkcast_parameter(code, receiver, &pushed, receiver_type)?;
+            }
             code.insn(Insn::Method(
                 op::INVOKESTATIC,
                 facade.clone(),
@@ -6823,7 +6839,10 @@ fn expression_inner<'a>(
                 Some(ty) => descriptor(ty)?,
                 None => return Err(format!("{}: a property without a receiver", symbol.name)),
             };
-            expression(code, facades, receiver)?;
+            let pushed = expression(code, facades, receiver)?;
+            if pushed != receiver_descriptor {
+                checkcast_parameter(code, receiver, &pushed, symbol.receiver.as_ref().expect("checked above"))?;
+            }
             let descriptor = descriptor(&symbol.ty)?;
             code.insn(Insn::Method(
                 op::INVOKESTATIC,
@@ -13410,13 +13429,46 @@ fn has_inline_lambda_call(facades: &Module<'_>, expr: &Expr<'_>) -> bool {
 /// Only locals after the parameters, never incremented, are tracked (a conservative subset of the
 /// constant propagation of kotlinc's interpreter).
 // Kotlin: compiler/backend/src/org/jetbrains/kotlin/codegen/optimization/ConstantConditionEliminationMethodTransformer.kt:transform
-fn fold_constant_locals(insns: Vec<Insn>, parameter_end: u16) -> Vec<Insn> {
+fn fold_constant_locals(
+    insns: Vec<Insn>,
+    parameter_end: u16,
+    handlers: &[TryCatchNode],
+) -> Vec<Insn> {
+    // The labels that control can reach other than by falling through: a value before one of them
+    // is not known. Other labels only mark a position (a line, a scope) and are skipped.
+    let mut targets: HashSet<usize> = handlers.iter().map(|handler| handler.handler).collect();
+    for insn in &insns {
+        match insn {
+            Insn::Jump(_, label) => {
+                targets.insert(*label);
+            }
+            Insn::TableSwitch {
+                default, labels, ..
+            }
+            | Insn::LookupSwitch {
+                default, labels, ..
+            } => {
+                targets.insert(*default);
+                targets.extend(labels.iter().copied());
+            }
+            _ => {}
+        }
+    }
+    // The index of the last instruction before `end` that pushes a value, skipping `nop`s and
+    // labels that are not jump targets.
+    let operand_before = |insns: &[Insn], end: usize| {
+        let index = (0..end).rev().find(|&index| match &insns[index] {
+            Insn::Op(op::NOP | OPTIONAL_NOP) => false,
+            Insn::Label(label) => targets.contains(label),
+            _ => true,
+        })?;
+        (!matches!(insns[index], Insn::Label(_))).then_some(index)
+    };
     let mut stored: HashMap<u32, Option<i32>> = HashMap::new();
     for (index, insn) in insns.iter().enumerate() {
         match insn {
             Insn::Var(op::ISTORE, slot) => {
-                let value = index
-                    .checked_sub(1)
+                let value = operand_before(&insns, index)
                     .and_then(|before| crate::library::int_constant(&insns[before]));
                 let entry = stored.entry(*slot as u32).or_insert(value);
                 if *entry != value {
@@ -13437,30 +13489,57 @@ fn fold_constant_locals(insns: Vec<Insn>, parameter_end: u16) -> Vec<Insn> {
     if constants.is_empty() {
         return insns;
     }
+    // The value an instruction pushes when it is an int constant or a read of a constant local.
     let value = |insn: &Insn| match insn {
         Insn::Var(op::ILOAD, slot) => constants.get(&(*slot as u32)).copied(),
-        _ => None,
+        Insn::Op(op::ICONST_M1) => Some(-1),
+        _ => crate::library::int_constant(insn),
     };
     // The code left unreachable, with its line entries, goes in `eliminate_dead_code`.
     let mut out: Vec<Insn> = Vec::with_capacity(insns.len());
     for insn in insns {
-        if let Insn::Jump(opcode, target) = &insn
-            && (op::IFEQ..=op::IFLE).contains(opcode)
-            && let Some(a) = out.last().and_then(value)
-        {
-            let holds = match *opcode {
-                op::IFEQ => a == 0,
-                op::IFNE => a != 0,
-                op::IFLT => a < 0,
-                op::IFGE => a >= 0,
-                op::IFGT => a > 0,
-                _ => a <= 0,
-            };
-            out.pop();
-            if holds {
-                out.push(Insn::Jump(op::GOTO, *target));
+        if let Insn::Jump(opcode, target) = &insn {
+            let opcode = *opcode;
+            // `ifXX` on one constant, and `if_icmpXX` on two: both operands are pushed by the
+            // instructions before the jump, so removing them leaves the stack as it was.
+            if (op::IFEQ..=op::IFLE).contains(&opcode)
+                && let Some(index) = operand_before(out.as_slice(), out.len())
+                && let Some(a) = value(&out[index])
+            {
+                let holds = match opcode {
+                    op::IFEQ => a == 0,
+                    op::IFNE => a != 0,
+                    op::IFLT => a < 0,
+                    op::IFGE => a >= 0,
+                    op::IFGT => a > 0,
+                    _ => a <= 0,
+                };
+                out.remove(index);
+                if holds {
+                    out.push(Insn::Jump(op::GOTO, *target));
+                }
+                continue;
             }
-            continue;
+            if (op::IF_ICMPEQ..=op::IF_ICMPLE).contains(&opcode)
+                && let Some(second) = operand_before(out.as_slice(), out.len())
+                && let Some(first) = operand_before(out.as_slice(), second)
+                && let (Some(a), Some(b)) = (value(&out[first]), value(&out[second]))
+            {
+                let holds = match opcode {
+                    op::IF_ICMPEQ => a == b,
+                    op::IF_ICMPNE => a != b,
+                    op::IF_ICMPLT => a < b,
+                    op::IF_ICMPGE => a >= b,
+                    op::IF_ICMPGT => a > b,
+                    _ => a <= b,
+                };
+                out.remove(second);
+                out.remove(first);
+                if holds {
+                    out.push(Insn::Jump(op::GOTO, *target));
+                }
+                continue;
+            }
         }
         out.push(insn);
     }
@@ -14936,6 +15015,7 @@ fn println<'a>(
     // (derived from kotlinc output, `println(xs.maxByOrNull { it.length })`: no `checkcast String`).
     code.erased_argument = matches!(value, Expr::Call { .. });
     let entries_before = code.lines.len();
+    let reset_before = code.line_reset_at;
     let pushed = expression(code, facades, value);
     code.erased_argument = false;
     code.println_call = 0;
@@ -15035,6 +15115,10 @@ fn println<'a>(
             && (matches!(value, Expr::When { .. }) || !pushed.starts_with('L')))
         || (inlined_value && width_one(&pushed))
     {
+        // The value is on the stack, so the argument's own temporaries (the array of a `vararg` argument,
+        // `println(lengths(arrayOf("x", "yz")))`) are free: the printed value's temporary takes their slot.
+        // Derived from kotlinc output (sweep `s111`: `astore_0` of the array, then `istore_0` of the result).
+        code.free_temporaries(saved);
         let temporary = code.temporary(&pushed);
         if inlined_value {
             code.drop_line_at_end(line);
@@ -15046,6 +15130,14 @@ fn println<'a>(
             code.line_again(line);
         } else if is_control_flow(value) || value_class_local {
             code.line(line);
+        } else {
+            // A value that expanded an inline function (`c.code`) reset kotlinc's last line, so the call's line
+            // is written again at `getstatic` (derived from kotlinc output, probe s11 `println(c.code)`).
+            let expanded = matches!(value, Expr::GetProperty { .. })
+                || matches!(value, Expr::Call { function, .. } if function.flags.inline);
+            if expanded && code.line_reset_at != reset_before {
+                code.line_mark_again(line);
+            }
         }
         out(code);
         code.load(&pushed, temporary);
@@ -15295,7 +15387,7 @@ fn try_expression<'a>(
     } = parts;
     let start = code.new_label();
     code.mark(start);
-    code.line(line);
+    code.line_mark_again(line);
     code.op(op::NOP);
     // The body's locals end where its value is computed, and the value's temporary is taken after
     // them, in the first free slot (a local of the body's slot).
@@ -15367,7 +15459,7 @@ fn try_expression<'a>(
     let end = code.new_label();
     if let Some(finally) = finally {
         finally_copy(code, facades, finally)?;
-        code.line(finally_end(finally));
+        code.line_mark_again(finally_end(finally));
     }
     // A body that returns leaves no path to the end, so kotlinc writes no jump there.
     if finally.is_some() || !ends_with_return(body) {
@@ -15377,7 +15469,7 @@ fn try_expression<'a>(
     for (index, catch) in catches.iter().enumerate() {
         let handler = code.new_label();
         code.mark(handler);
-        code.line(catch.line);
+        code.line_mark_again(catch.line);
         let exception = descriptor(&catch.ty)?;
         code.handlers.push(TryCatchNode {
             start,
@@ -15399,7 +15491,7 @@ fn try_expression<'a>(
         code.close_scope(scope, close);
         if let Some(finally) = finally {
             finally_copy(code, facades, finally)?;
-            code.line(finally_end(finally));
+            code.line_mark_again(finally_end(finally));
         }
         if finally.is_some() || (index + 1 < catches.len() && !ends_with_return(&catch.body)) {
             code.insn(Insn::Jump(op::GOTO, end));
@@ -15440,7 +15532,7 @@ fn try_expression<'a>(
     code.mark(end);
     if let Some(slot) = value_slot {
         if copy_line {
-            code.line(line);
+            code.line_mark_again(line);
         }
         code.load(result, slot);
     }
@@ -18940,6 +19032,13 @@ fn statement_after<'a>(
             code.marker_local = None;
             if is_unbound_class(value) {
                 code.line(value.line());
+            } else if matches!(value, Expr::Call { function, .. } if function.flags.inline)
+                && code.source_reset_at != Some(code.line_count())
+                && descriptor(&value.ty()).is_ok_and(|d| d.len() == 1)
+            {
+                // `visitVariable` marks the initializer's line after its value, before the store (kotlinc's
+                // `initializer.markLineNumber`), which an inline expansion of the value has reset.
+                code.line_mark_again(value.line());
             }
             // A reordered argument's temporary of a non-null type checks a platform value (`named =
             // Duration.between(..)`), as kotlinc's temporary holds it with its not-null cast.
@@ -19074,6 +19173,11 @@ fn statement_after<'a>(
                     code.store(&descriptor, slot);
                     let start = code.here();
                     code.declare_at(*id, &descriptor, slot, start);
+                    // The initializer's temporaries (the array a `vararg` builds, `arrayOf(...)`) are
+                    // freed at the store: the next local takes their slot. Derived from kotlinc output
+                    // (`val arr = arrayOf("x", "y"); val ia = IntArray(3)`: `ia` is slot 1, the array's
+                    // temporary slot 1 is free after `astore_0`, sweep `s33`).
+                    code.free_temporaries(slot + width(&descriptor));
                 }
                 (None, None) => {
                     let slot = code.skip_holes();
@@ -20297,17 +20401,6 @@ fn step_counter(code: &mut Code<'_>, elem: &str, counter: u16, by: i32) {
     }
 }
 
-/// The line entry of a loop's increment. kotlinc writes it again, except after an assignment on the loop's
-/// own line, which writes none if the line is the last one (derived from kotlinc output: `for (i in r) t += i`
-/// and `for (j in r) total += j` write no increment entry, `for (i in r) { print(i) }` writes one).
-fn increment_line(code: &mut Code<'_>, line: u32, body: &Expr<'_>) {
-    if matches!(body, Expr::SetLocal { line: body_line, .. } if *body_line == line) {
-        code.line_keeping(line);
-    } else {
-        code.line_again(line);
-    }
-}
-
 /// A `for` over a progression value, as kotlinc's `DefaultProgressionHandler` lowers it: the first
 /// element, the last element and the step are read from the value (`getFirst`, `getLast`, `getStep`),
 /// and the loop variable is the counter. An `IntRange` has step 1 and increases, so its loop has no
@@ -20407,7 +20500,7 @@ fn value_loop<'a>(
         code.set_loop(loop_key, increment, finish);
         branch(code, facades, body)?;
         code.mark(increment);
-        increment_line(code, line, body);
+        code.line_mark_again(line);
         code.load(elem, counter);
         code.load(elem, last);
         compare_and_jump(code, elem, op::IF_ICMPEQ, finish);
@@ -20434,7 +20527,7 @@ fn value_loop<'a>(
         code.set_loop(loop_key, increment, finish);
         branch(code, facades, body)?;
         code.mark(increment);
-        increment_line(code, line, body);
+        code.line_mark_again(line);
         code.load("I", counter);
         code.load("I", last);
         code.insn(Insn::Jump(op::IF_ICMPEQ, finish));
@@ -20557,7 +20650,7 @@ fn counted_inclusive_loop<'a>(
     code.set_loop(loop_key, increment, finish);
     branch(code, facades, body)?;
     code.mark(increment);
-    increment_line(code, line, body);
+    code.line_mark_again(line);
     // The tail test after the step: `if (counter <= last) goto body_start` (ascending), `if (last <= counter)` (descending).
     if ascending {
         code.load(elem, counter);
@@ -20719,7 +20812,7 @@ fn progression_loop<'a>(
         }
         branch(code, facades, body)?;
         code.mark(increment);
-        code.line_again(line);
+        code.line_mark_again(line);
         step_counter(code, elem, counter, if kind == Kind::Down { -1 } else { 1 });
         code.insn(Insn::Jump(op::GOTO, head));
     } else {
@@ -20781,7 +20874,7 @@ fn progression_loop<'a>(
         code.set_loop(loop_key, increment, finish);
         branch(code, facades, body)?;
         code.mark(increment);
-        code.line_again(line);
+        code.line_mark_again(line);
         code.load(elem, counter);
         code.load(elem, bound);
         compare_and_jump(code, elem, op::IF_ICMPEQ, finish);
@@ -21197,7 +21290,7 @@ fn element_loop<'a>(
         code.mark(end);
         code.close_scope(inner, end);
         code.mark(increment);
-        code.line_at(increment, line);
+        code.line_mark_again(line);
         code.insn(Insn::Iinc(i32::from(index), 1));
         code.insn(Insn::Jump(op::GOTO, head));
     } else {
@@ -21330,8 +21423,10 @@ fn element_loop<'a>(
     code.mark(finish);
     // The exit of an iterator loop: the statement after it on the same line is marked again (derived from kotlinc
     // output, probes ln: `for (x in xs) print(x); println("")` on one line has `line 1: 45` at the exit, where a
-    // range loop has none).
-    code.loop_exit_at = Some(code.line_count());
+    // range loop has none). An array loop has no such exit mark (derived from kotlinc output: `for (x in intArrayOf(..))
+    // s += x; println(s)` on one line, sweep s01; and `for (c in Color.values())`, sweep w03, has its mark at the increment).
+    let indexed = descriptor(&iterable.ty()).is_ok_and(|d| d.starts_with('['));
+    code.loop_exit_at = (!indexed).then(|| code.line_count());
     code.close_scope(scope, finish);
     Ok(())
 }
