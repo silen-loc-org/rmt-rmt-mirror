@@ -7,7 +7,9 @@ use std::rc::Rc;
 
 use crate::names::ClassId;
 use crate::session::{Session, substitute};
-use crate::symbols::{ClassKind, ClassSymbol, FunctionSymbol, Origin, Owner, PropertySymbol};
+use crate::symbols::{
+    ClassKind, ClassSymbol, FunctionSymbol, Modality, Origin, Owner, PropertySymbol,
+};
 use crate::types::{Type, TypeArg, TypeParamId, Variance};
 
 /// A member found in a type: the symbol, and the substitution of the class that declares it as
@@ -1638,6 +1640,112 @@ pub fn java_collection_special_members<'a>(
             substitution,
             java_name: (*java_name).to_owned(),
             java_descriptor: java_descriptor.clone(),
+        });
+    }
+    Ok(out)
+}
+
+/// A member of a read-only `List` that an abstract class implementing it does not implement, with
+/// the special bridge of its erasure: `contains`, `indexOf` and `lastIndexOf` of the element type
+/// (`contains(String)` of `List<String>`), or the `size` property (`getSize()`).
+#[derive(Clone)]
+pub struct AbstractListMember<'a> {
+    /// The built-in function (`List.contains`), or `None` for a property.
+    pub function: Option<Rc<FunctionSymbol<'a>>>,
+    /// The built-in property (`List.size`), or `None` for a function.
+    pub property: Option<Rc<PropertySymbol<'a>>>,
+    /// The arguments of `List` as the class sees them (`E` of `List<E>`).
+    pub substitution: Substitution,
+}
+
+/// The members of a read-only `List` that an abstract class implementing `List<E>` declares
+/// abstract, in kotlinc's order: `contains`, `indexOf`, `lastIndexOf`, then `size`. A member the
+/// class declares itself is not listed. Only a class whose element type is not a mutable collection
+/// other than `MutableList` is handled.
+// Kotlin: compiler/ir/backend.jvm/lower/src/org/jetbrains/kotlin/backend/jvm/lower/BridgeLowering.kt:createBridges
+// (the abstract fake overrides of a read-only `List` that have special bridges; derived from kotlinc
+// output: `abstractlist15r42a`, `meta15r42`).
+pub fn abstract_list_members<'a>(
+    session: &Session<'a>,
+    class: &ClassSymbol<'a>,
+) -> Result<Vec<AbstractListMember<'a>>, String> {
+    if class.kind != ClassKind::Class || class.modality != Modality::Abstract {
+        return Ok(Vec::new());
+    }
+    let mut list_args = None;
+    let mut mutable = false;
+    for supertype in &class.supertypes {
+        if let Type::Class { id, .. } = supertype
+            && matches!(session.class(id), Ok(Some(c)) if c.kind == ClassKind::Class && c.origin == Origin::Java)
+        {
+            // A Java superclass has its own members (`java_collection_special_members`).
+            return Ok(Vec::new());
+        }
+        for (id, substitution) in kotlin_hierarchy(session, supertype)? {
+            match id.internal_name().as_str() {
+                "kotlin/collections/List" => {
+                    if let Some(list) = session.class(&id)? {
+                        list_args = list
+                            .type_params
+                            .iter()
+                            .map(|p| substitution.get(p).cloned())
+                            .collect::<Option<Vec<TypeArg>>>();
+                    }
+                }
+                "kotlin/collections/MutableList" => mutable = true,
+                _ => {}
+            }
+        }
+    }
+    let (Some(args), false) = (list_args, mutable) else {
+        return Ok(Vec::new());
+    };
+    let list_id = crate::session::class_id_of_internal_name("kotlin/collections/List");
+    let Some(list) = session.class(&list_id)? else {
+        return Ok(Vec::new());
+    };
+    let substitution: Substitution = list
+        .type_params
+        .iter()
+        .copied()
+        .zip(args.iter().cloned())
+        .collect();
+    let mut out = Vec::new();
+    for name in ["contains", "indexOf", "lastIndexOf"] {
+        if class
+            .functions
+            .iter()
+            .any(|f| f.name == name && f.params.len() == 1)
+        {
+            continue;
+        }
+        let Some(function) = list
+            .functions
+            .iter()
+            .find(|f| f.name == name && f.params.len() == 1 && !f.flags.is_static)
+        else {
+            continue;
+        };
+        // A mutable element type other than `MutableList` has a check kotlinc writes differently.
+        let element = substitute(&function.params[0].ty, &substitution);
+        if matches!(&element, Type::Class { id, .. } if id.internal_name().starts_with("kotlin/collections/Mutable")
+            && id.internal_name() != "kotlin/collections/MutableList")
+        {
+            continue;
+        }
+        out.push(AbstractListMember {
+            function: Some(Rc::clone(function)),
+            property: None,
+            substitution: substitution.clone(),
+        });
+    }
+    if !class.properties.iter().any(|p| p.name == "size")
+        && let Some(size) = list.properties.iter().find(|p| p.name == "size")
+    {
+        out.push(AbstractListMember {
+            function: None,
+            property: Some(Rc::clone(size)),
+            substitution: substitution.clone(),
         });
     }
     Ok(out)

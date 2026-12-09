@@ -3198,9 +3198,25 @@ fn expand_call<'a>(
                 && first_load(&library.code) == Some(slot_of[index])
                 && loads.get(&slot_of[index]) == Some(&1)
             {
-                code.stacked
+                let stacked = code
+                    .stacked
                     .take()
                     .ok_or_else(|| "a receiver on the stack is missing".to_owned())?;
+                // The stacked receiver is cast to the body's receiver class as a value pushed
+                // for it would be (`s?.isEmpty()` of a `String`: `checkcast CharSequence` after
+                // the `ifnull`; derived from kotlinc output).
+                if index == 0
+                    && stacked.starts_with('L')
+                    && let Ok(wanted) = code::descriptor(&types[index])
+                    && wanted.starts_with('L')
+                    && wanted != OBJECT
+                    && wanted != stacked
+                {
+                    code.insn(Insn::Type(
+                        op::CHECKCAST,
+                        wanted[1..wanted.len() - 1].to_owned(),
+                    ));
+                }
                 skip_loads.insert(slot_of[index]);
                 stacked_slots.push(slot_of[index]);
                 continue;

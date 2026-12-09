@@ -168,6 +168,9 @@ pub struct CheckedClass<'a> {
     /// The built-in collection members with special bridges that the class inherits from a Java
     /// superclass (`lookup::java_collection_special_members`).
     pub java_special_members: Vec<lookup::JavaSpecialMember<'a>>,
+    /// The members of a read-only `List` that the class, if abstract, declares abstract
+    /// (`lookup::abstract_list_members`).
+    pub abstract_list_members: Vec<lookup::AbstractListMember<'a>>,
     /// The table of the locals that the superclass call's arguments declare, by id.
     pub super_locals: Vec<Local>,
     /// The captures that only the superclass call of an anonymous object takes: constructor
@@ -1008,10 +1011,12 @@ impl<'s, 'a> Checker<'s, 'a> {
         let property_overrides = self.property_overrides(&class)?;
         let collection_stubs = lookup::collection_stubs(self.session, &class)?;
         let java_special_members = lookup::java_collection_special_members(self.session, &class)?;
+        let abstract_list_members = lookup::abstract_list_members(self.session, &class)?;
         self.classes.push(CheckedClass {
             symbol: class,
             collection_stubs,
             java_special_members,
+            abstract_list_members,
             overrides,
             property_overrides,
             property_owner: None,
@@ -1500,10 +1505,12 @@ impl<'s, 'a> Checker<'s, 'a> {
         let property_overrides = self.property_overrides(&class)?;
         let collection_stubs = lookup::collection_stubs(self.session, &class)?;
         let java_special_members = lookup::java_collection_special_members(self.session, &class)?;
+        let abstract_list_members = lookup::abstract_list_members(self.session, &class)?;
         self.classes.push(CheckedClass {
             symbol: Rc::clone(&class),
             collection_stubs,
             java_special_members,
+            abstract_list_members,
             overrides,
             property_overrides,
             property_owner,

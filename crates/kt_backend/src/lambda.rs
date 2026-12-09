@@ -241,6 +241,10 @@ pub fn box_value<'a>(code: &mut Code<'a>, descriptor: &str) -> String {
         "S" => ("java/lang/Short", "S"),
         _ => return descriptor.to_owned(),
     };
+    let line_expanded = code.line_after_expansion
+        && !code.in_reference
+        && !code.inside_condition
+        && code.expansion_inline_only;
     code.insn(Insn::Method(
         op::INVOKESTATIC,
         owner.to_owned(),
@@ -248,6 +252,12 @@ pub fn box_value<'a>(code: &mut Code<'a>, descriptor: &str) -> String {
         format!("({parameter})L{owner};"),
         false,
     ));
+    // The line an expansion wrote before its value's boxing is kotlinc's next mark, which comes after the
+    // `valueOf` (derived from kotlinc output: `s?.isEmpty()` has no line at its `valueOf`, `s.isEmpty()`
+    // has its line at the `areturn`).
+    if line_expanded {
+        code.move_line_after_box();
+    }
     boxed(descriptor)
 }
 

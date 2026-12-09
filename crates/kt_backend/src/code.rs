@@ -1325,6 +1325,17 @@ impl<'a> Code<'a> {
         &mut self.lines
     }
 
+    /// Moves the last line entry past the instruction just written (a value's `valueOf` in `box_value`).
+    pub(crate) fn move_line_after_box(&mut self) {
+        if self.lines.is_empty() {
+            return;
+        }
+        let label = self.here();
+        if let Some(last) = self.lines.last_mut() {
+            last.0 = label;
+        }
+    }
+
     pub fn last_line(&self) -> Option<u32> {
         self.lines.last().map(|&(_, line)| line)
     }
@@ -2449,6 +2460,7 @@ impl<'a> Code<'a> {
             &line_labels,
             &spill_indices,
             &self.inner_spills,
+            &self.wide_boxes,
         );
         let mut spill_sites = self.spill_sites;
         let mut late_sites = self.late_sites;
@@ -2575,6 +2587,7 @@ fn renumber_lambda_bodies(
     line_labels: &HashSet<usize>,
     spilled: &HashSet<usize>,
     inner_spills: &[(usize, u16)],
+    wide_boxes: &[u16],
 ) -> (Vec<Insn>, Vec<LocalVariableNode>, Vec<usize>) {
     let position = |insns: &[Insn], label: usize| {
         insns
@@ -2631,7 +2644,17 @@ fn renumber_lambda_bodies(
             if spilled.contains(&index) {
                 continue;
             }
+            // A `Long` or `Double` result that kotlinc keeps boxed until the method is optimized
+            // (`RedundantBoxingMethodTransformer`) is one slot wide when the sorter meets it: it takes
+            // the slot of the lambda's parameter it is stored over (`usenested15s7`: the inner `use`'s
+            // result over `it`).
             let (slot, size) = match insn {
+                Insn::Var(opcode, slot)
+                    if wide(*opcode)
+                        && u16::try_from(*slot).is_ok_and(|slot| wide_boxes.contains(&slot)) =>
+                {
+                    (*slot, 1)
+                }
                 Insn::Var(opcode, slot) => (*slot, if wide(*opcode) { 2 } else { 1 }),
                 Insn::Iinc(slot, _) => (*slot, 1),
                 _ => continue,
@@ -2755,7 +2778,8 @@ fn renumber_lambda_bodies(
             }
             match insn {
                 Insn::Var(opcode, slot) => {
-                    let size = if wide(*opcode) { 2 } else { 1 };
+                    let boxed = u16::try_from(*slot).is_ok_and(|slot| wide_boxes.contains(&slot));
+                    let size = if wide(*opcode) && !boxed { 2 } else { 1 };
                     if let Some(new) = mapping.get(&(*slot, size)) {
                         *slot = *new;
                     }
@@ -3957,7 +3981,7 @@ fn expression_inner<'a>(
                     code.push_int(value);
                     return Ok("I".to_owned());
                 }
-                return int_operation(code, facades, receiver, args, opcode);
+                return int_operation(code, facades, receiver, args, opcode, expr.line());
             }
             // `-x` of an `Int` is `ineg`.
             // Kotlin: compiler/ir/backend.jvm/codegen/src/org/jetbrains/kotlin/backend/jvm/intrinsics/IrIntrinsicMethods.kt:unaryFunForPrimitives
@@ -5760,6 +5784,19 @@ fn expression_inner<'a>(
                     // Kotlin: compiler/ir/backend.jvm/codegen/src/org/jetbrains/kotlin/backend/jvm/codegen/ExpressionCodegen.kt:visitReturn
                     if *line != 0 && matches!(value.as_ref(), Expr::GetProperty { .. }) {
                         code.line_return(*line);
+                    } else if *line != 0
+                        && code.line_reset_at == Some(code.line_count())
+                        && matches!(value.as_ref(), Expr::Call { function, args, .. }
+                            if function.flags.inline
+                                && args.iter().any(|a| matches!(a, Argument::Value(Expr::Lambda(_)))))
+                    {
+                        // After an inline call with a lambda, kotlinc has forgotten its last line, so
+                        // the `return` writes its line again even when it is the same (`return
+                        // b.use { it.available() }`; an `@InlineOnly` call without a lambda, `return
+                        // s.isEmpty()`, leaves none; derived from kotlinc output, `useintret15s7`).
+                        // Kotlin: compiler/ir/backend.jvm/codegen/src/org/jetbrains/kotlin/backend/jvm/codegen/ExpressionCodegen.kt:visitReturn
+                        let mapped = code.map_line(*line);
+                        code.line_mark(mapped);
                     } else if *line != 0 {
                         code.line(*line);
                     }
@@ -6496,12 +6533,27 @@ fn int_operator(name: &str) -> Option<i32> {
     })
 }
 
+/// An operand whose expansion resets kotlinc's last line: a `Char.code` read (`@InlineOnly`) or an
+/// inline call.
+fn expands_inline(expr: &Expr<'_>) -> bool {
+    matches!(expr, Expr::Call { function, .. } if function.flags.inline)
+        || matches!(expr, Expr::GetProperty { property: kt_front::fir::PropertyTarget::Property(symbol), dispatch, extension, .. }
+            if symbol.name == "code" && [dispatch, extension].into_iter().flatten().any(|receiver|
+                matches!(&receiver.ty(), Type::Class { id, .. } if id.internal_name() == "kotlin/Char")))
+}
+
+// The operator's line is written again after an operand that expanded inline, as kotlinc's
+// `markLineNumber` does once the expansion reset its last line (derived from kotlinc output:
+// `c.code - d.code` has `line 1: 0, 1: 1, 1: 2`: the `1` after the left `c.code`, the `2` after the
+// right `d.code`). Only an inline operand arms it: after a plain call the reset is spent (`aliasvis15m`).
+// Kotlin: compiler/ir/backend.jvm/codegen/src/org/jetbrains/kotlin/backend/jvm/codegen/LineNumberMapper.kt:markLineNumber
 fn int_operation<'a>(
     code: &mut Code<'a>,
     facades: &Module<'a>,
     receiver: &Expr<'a>,
     args: &[Argument<'a>],
     opcode: i32,
+    line: u32,
 ) -> Result<String, String> {
     let [Argument::Value(argument)] = args else {
         return Err("an Int operator takes one argument".to_owned());
@@ -6509,11 +6561,19 @@ fn int_operation<'a>(
     if expression(code, facades, receiver)? != "I" {
         return Err("an Int operator over other types is not lowered yet".to_owned());
     }
+    if line != 0 && expands_inline(receiver) {
+        let mapped = code.map_line(line);
+        code.line_mark(mapped);
+    }
     code.operands.push("I".to_owned());
     let right = expression(code, facades, argument);
     code.operands.pop();
     if right? != "I" {
         return Err("an Int operator over other types is not lowered yet".to_owned());
+    }
+    if line != 0 && expands_inline(argument) {
+        let mapped = code.map_line(line);
+        code.line_mark(mapped);
     }
     code.op(opcode);
     Ok("I".to_owned())
@@ -14188,11 +14248,17 @@ fn element_loop<'a>(
         let class = erased_class(&ty)
             .ok_or_else(|| "a for loop over this iterable is not lowered yet".to_owned())?;
         let iterable_descriptor = descriptor(&ty)?;
+        // The loop's iterator is a variable of the lowered loop (`val tmp0_iterator =
+        // iterable.iterator()`), whose slot is taken before its initializer is generated: the
+        // iterable's temporaries (the `vararg` array of `listOf("a", "b")`) come after it.
+        // Kotlin: compiler/ir/backend.jvm/codegen/src/org/jetbrains/kotlin/backend/jvm/codegen/ExpressionCodegen.kt:visitVariable
+        let iterator = code.temporary("Ljava/util/Iterator;");
         if expression(code, facades, iterable)? != iterable_descriptor {
             return Err(
                 "a for loop over an iterable of another type is not lowered yet".to_owned(),
             );
         }
+        code.free_temporaries(iterator + 1);
         let (opcode, owner, interface) = if owner_is_interface(facades, &class) {
             (op::INVOKEINTERFACE, jvm_name(&class.internal_name()), true)
         } else {
@@ -14205,7 +14271,6 @@ fn element_loop<'a>(
             "()Ljava/util/Iterator;".to_owned(),
             interface,
         ));
-        let iterator = code.temporary("Ljava/util/Iterator;");
         code.store("Ljava/util/Iterator;", iterator);
         let head = code.here();
         code.set_loop(loop_key, head, finish);
@@ -15702,6 +15767,17 @@ fn safe_access_link<'a>(
         code.insn(Insn::Type(op::CHECKCAST, class_constant_name(&wanted)));
         result = wanted;
     }
+    // An erased property of a type parameter (`Pair<String, Int>.second`) read as a primitive in an elvis
+    // is unboxed from `Number`, as kotlinc does it on the not-null path (derived from kotlinc output,
+    // `safeunbox15s1g`).
+    if result == "Ljava/lang/Object;"
+        && fallback.is_some()
+        && let Ok(wanted) = descriptor(&plain.ty())
+        && matches!(wanted.as_str(), "I" | "J" | "D" | "F" | "Z" | "C")
+        && matches!(&plain, Expr::GetProperty { property: kt_front::fir::PropertyTarget::Property(symbol), .. } if matches!(symbol.ty, Type::Param { .. }))
+    {
+        result = crate::lambda::unbox_result(code, &wanted)?;
+    }
     if chain_null.is_some() && result != "V" {
         let result = crate::lambda::box_value(code, &result);
         // The next link's temporary is stored on this link's line, written again after an inline
@@ -16035,6 +16111,23 @@ fn safe_property_with<'a>(
         && let Type::Class { nullable, .. } = &mut ty
     {
         *nullable = false;
+    }
+    // A property declared with a type parameter (`Pair<String, Int>.second`) is erased to `Object`, and
+    // an elvis of the safe read takes the selector's own primitive type (`Int`), unboxed from `Number`
+    // on the not-null path, with no null test of the value (derived from kotlinc output, `safeunbox15s1g`).
+    let erased_selector = fallback.is_some()
+        && compare.is_none()
+        && matches!(property, kt_front::fir::PropertyTarget::Property(symbol) if matches!(symbol.ty, Type::Param { .. }));
+    if erased_selector && let Type::Class { nullable: true, .. } = &ty {
+        let mut primitive = ty.clone();
+        if let Type::Class { nullable, .. } = &mut primitive {
+            *nullable = false;
+        }
+        if descriptor(&primitive)
+            .is_ok_and(|d| matches!(d.as_str(), "I" | "J" | "D" | "F" | "Z" | "C" | "B" | "S"))
+        {
+            ty = primitive;
+        }
     }
     safe_access(code, facades, receiver, None, fallback, line, |stacked| {
         let access = Expr::GetProperty {

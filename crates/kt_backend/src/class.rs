@@ -903,6 +903,13 @@ pub fn class<'a>(
         facades,
     )?;
     methods.extend(stubs);
+    methods.extend(abstract_list_bridges(
+        &name,
+        checked.start_line,
+        checked,
+        &class_scope,
+        facades,
+    )?);
     delegated_bridges.extend(java_collection_bridges(
         &name,
         superclass.as_deref().unwrap_or("java/lang/Object"),
@@ -6871,6 +6878,9 @@ fn override_bridge(
 struct SpecialDefault {
     value: SpecialValue,
     checked: usize,
+    /// The checked argument is a `MutableList`: its check is `TypeIntrinsics.isMutableList`, not
+    /// `instanceof` (`contains(Object)` of `Holder : List<MutableList<out Any>>`).
+    mutable_list: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -6999,7 +7009,17 @@ fn special_bridges(
                 }
                 let checked = code.new_label();
                 code.insn(Insn::Var(op::ALOAD, i32::from(*slot)));
-                code.insn(Insn::Type(op::INSTANCEOF, internal.to_owned()));
+                if default.mutable_list {
+                    code.insn(Insn::Method(
+                        op::INVOKESTATIC,
+                        "kotlin/jvm/internal/TypeIntrinsics".to_owned(),
+                        "isMutableList".to_owned(),
+                        "(Ljava/lang/Object;)Z".to_owned(),
+                        false,
+                    ));
+                } else {
+                    code.insn(Insn::Type(op::INSTANCEOF, internal.to_owned()));
+                }
                 code.insn(Insn::Jump(op::IFNE, checked));
                 match default.value {
                     SpecialValue::Constant(opcode) => code.op(opcode),
@@ -7046,6 +7066,26 @@ fn special_bridges(
     Ok(out)
 }
 
+/// The arguments of a built-in class as a member's signature takes them: a type parameter's primitive
+/// argument is boxed (`V` = `Long` is `java.lang.Long`), taken as nullable, which maps it to the
+/// boxed class and leaves the generic signature unchanged (derived from kotlinc output).
+fn boxed_substitution(
+    substitution: &kt_front::check::lookup::Substitution,
+) -> kt_front::check::lookup::Substitution {
+    substitution
+        .iter()
+        .map(|(param, arg)| {
+            let arg = match arg {
+                kt_front::types::TypeArg::Type(variance, ty) => {
+                    kt_front::types::TypeArg::Type(*variance, ty.clone().with_nullable(true))
+                }
+                kt_front::types::TypeArg::Star => kt_front::types::TypeArg::Star,
+            };
+            (*param, arg)
+        })
+        .collect()
+}
+
 /// The bridges of the built-in collection members that a class inherits from a Java superclass
 /// (`lookup::java_collection_special_members`, `class C : LinkedHashMap<K, V>()`): for each, a
 /// bridge of the member's signature as the class sees it (`get(Pair)CachedResponse`, `getSize()`)
@@ -7071,19 +7111,7 @@ fn java_collection_bridges(
         // A type parameter's primitive argument is boxed in the signature (`V` = `Long` is
         // `java.lang.Long`): the arguments are taken as nullable, which maps them to the boxed
         // class and leaves the generic signature unchanged (derived from kotlinc output).
-        let substitution: kt_front::check::lookup::Substitution = member
-            .substitution
-            .iter()
-            .map(|(param, arg)| {
-                let arg = match arg {
-                    kt_front::types::TypeArg::Type(variance, ty) => {
-                        kt_front::types::TypeArg::Type(*variance, ty.clone().with_nullable(true))
-                    }
-                    kt_front::types::TypeArg::Star => kt_front::types::TypeArg::Star,
-                };
-                (*param, arg)
-            })
-            .collect();
+        let substitution = boxed_substitution(&member.substitution);
         let (name, descriptor, signature, kotlin_names, default, unsubstituted) =
             match (&member.function, &member.property) {
                 (Some(function), _) => {
@@ -7112,6 +7140,7 @@ fn java_collection_bridges(
                     let default = SpecialDefault {
                         value,
                         checked: checked_count,
+                        mutable_list: false,
                     };
                     (
                         member.java_name.clone(),
@@ -7215,6 +7244,91 @@ fn java_collection_bridges(
                 bridge.signature.clone_from(&signature);
             }
         }
+        out.extend(bridges);
+    }
+    Ok(out)
+}
+
+/// The members of a read-only `List` that an abstract class implementing it declares abstract
+/// (`lookup::abstract_list_members`): for each, the abstract method of its signature (`contains(String)`,
+/// `getSize()`), then its special bridges (`special_bridges`): the final `contains(Object)`, which
+/// checks its argument with `instanceof` (`TypeIntrinsics.isMutableList` for a `MutableList`) and
+/// returns `false` (`-1` for `indexOf`) if it fails, and `size()`, which calls `getSize()`.
+// Kotlin: compiler/ir/backend.jvm/lower/src/org/jetbrains/kotlin/backend/jvm/lower/BridgeLowering.kt:createBridges
+// (`parameterTypeCheck`: `irIs` of the parameter's type, which codegen writes as
+// `TypeIntrinsics.isMutableList` for `MutableList`); the abstract members and the special bridges'
+// flags derived from kotlinc output (`abstractlist15r42a`, `meta15r42`).
+fn abstract_list_bridges(
+    class: &str,
+    line: u32,
+    checked: &CheckedClass<'_>,
+    class_scope: &TypeScope,
+    facades: &Module<'_>,
+) -> Result<Vec<MethodNode>, String> {
+    let mut out = Vec::new();
+    for member in &checked.abstract_list_members {
+        let (name, descriptor, signature, bridges) = match (&member.function, &member.property) {
+            (Some(function), _) => {
+                let Some(opcode) = special_generic_default(function) else {
+                    continue;
+                };
+                let symbol =
+                    substituted_function(function, &boxed_substitution(&member.substitution));
+                let descriptor = code::function_descriptor(&symbol)?;
+                let signature =
+                    member_generic_signature(&symbol, &descriptor, class_scope, facades)?;
+                let names: Vec<String> = symbol.params.iter().map(|p| p.name.clone()).collect();
+                let mutable_list = matches!(
+                    &symbol.params[0].ty,
+                    Type::Class { id, .. } if id.internal_name() == "kotlin/collections/MutableList"
+                );
+                let default = SpecialDefault {
+                    value: SpecialValue::Constant(opcode),
+                    checked: 1,
+                    mutable_list,
+                };
+                let mut parameters = descriptor_parameters(&descriptor);
+                OBJECT_DESCRIPTOR.clone_into(&mut parameters[0]);
+                let special = format!("({}){}", parameters.concat(), result_of(&descriptor));
+                let bridges = special_bridges(
+                    class,
+                    line,
+                    (&function.name, &function.name),
+                    &special,
+                    &descriptor,
+                    &names,
+                    Some(default),
+                )?;
+                (function.name.clone(), descriptor, signature, bridges)
+            }
+            (None, Some(property)) => {
+                let descriptor = format!("(){}", code::descriptor(&property.ty)?);
+                let name = crate::mangle::getter_name(&property.name, &property.ty);
+                let bridges = special_bridges(
+                    class,
+                    line,
+                    (&property.name, &name),
+                    &descriptor,
+                    &descriptor,
+                    &[],
+                    None,
+                )?;
+                (name, descriptor, None, bridges)
+            }
+            (None, None) => continue,
+        };
+        out.push(MethodNode {
+            access: op::ACC_PUBLIC | op::ACC_ABSTRACT,
+            name,
+            descriptor,
+            signature,
+            exceptions: Vec::new(),
+            visible_annotations: Vec::new(),
+            invisible_annotations: Vec::new(),
+            visible_parameter_annotations: Vec::new(),
+            invisible_parameter_annotations: Vec::new(),
+            code: None,
+        });
         out.extend(bridges);
     }
     Ok(out)
@@ -8139,6 +8253,7 @@ fn delegation_members(
                         Some(SpecialDefault {
                             value: SpecialValue::Constant(default),
                             checked: 1,
+                            mutable_list: false,
                         }),
                     )?);
                     continue;
