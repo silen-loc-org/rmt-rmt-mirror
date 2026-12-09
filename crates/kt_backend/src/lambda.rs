@@ -695,7 +695,21 @@ pub fn lambda<'a>(
         plain.sam_via_function = false;
         // The function value's parameter types are the front end's (`check/call.rs`, the SAM conversion of an argument).
         let function = self::lambda(code, facades, &plain)?;
-        return sam_wrapper(code, facades, owner, sam, &function, lambda.line);
+        let result = if returns_type_parameter(&sam.return_type) {
+            let (_, ret) = function_types(&lambda.ty)?;
+            Some(boxed(&code::descriptor(&ret)?))
+        } else {
+            None
+        };
+        return sam_wrapper(
+            code,
+            facades,
+            owner,
+            sam,
+            &function,
+            result.as_deref(),
+            lambda.line,
+        );
     }
     // Every lambda of a body takes the next ordinal of the body, as its class (if it is one) is named by it.
     let ordinal = std::mem::take(&mut code.reference_ordinal);
@@ -1096,6 +1110,7 @@ fn sam_wrapper<'a>(
     owner: &kt_front::names::ClassId,
     sam: &kt_front::symbols::FunctionSymbol<'a>,
     function: &str,
+    result: Option<&str>,
     line: u32,
 ) -> Result<String, String> {
     let ordinal = code.next_lambda_index(facades);
@@ -1108,6 +1123,12 @@ fn sam_wrapper<'a>(
     let close = erased.rfind(')').unwrap_or(0);
     let erased_params = split_descriptor_params(&erased[1..close]);
     let erased_ret = erased[close + 1..].to_owned();
+    // A generic method's wrapper returns the boxed type the lambda gives (`Integer` for `V = Int`), not
+    // `Object`, and casts the call's result to it (derived from kotlinc output, `samcheck15s4i`).
+    let erased_ret = match (erased_ret.as_str(), result) {
+        (OBJECT, Some(boxed)) => boxed.to_owned(),
+        _ => erased_ret,
+    };
     let descriptor = format!("({function}{}){erased_ret}", erased_params.concat());
     let mut body = code.lambda_child(&name);
     let start = body.new_label();
@@ -1192,9 +1213,10 @@ fn sam_wrapper<'a>(
         format!("({function}){interface}"),
         bootstrap,
         vec![
-            Constant::MethodType(erased.clone()),
-            Constant::Handle(implementation),
             Constant::MethodType(erased),
+            Constant::Handle(implementation),
+            // The instantiated type is the wrapper's own signature (`(Object)Integer`).
+            Constant::MethodType(format!("({}){erased_ret}", erased_params.concat())),
         ],
     ));
     Ok(interface)

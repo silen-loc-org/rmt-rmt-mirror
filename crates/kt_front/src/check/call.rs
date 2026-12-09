@@ -2105,14 +2105,22 @@ impl<'s, 'a> Checker<'s, 'a> {
                             // A JDK member of a class that Kotlin maps to a built-in collection
                             // (`MutableSet.removeIf`) takes the lambda as a function value that is
                             // then converted (derived from kotlinc output).
-                            converted.sam_via_function =
-                                matches!(candidate.function.origin, crate::symbols::Origin::Java)
+                            // `ConcurrentHashMap.computeIfAbsent` is the Java class's own override of the
+                            // mapped `Map` member: the same function value, its parameters checked
+                            // (derived from kotlinc output, `samcheck15s4i`).
+                            let own_mapped_override = matches!(candidate.function.origin, crate::symbols::Origin::Java)
+                                && candidate.function.name == "computeIfAbsent"
+                                && matches!(&candidate.function.owner,
+                                    crate::symbols::Owner::Class(class)
+                                        if class.internal_name().as_str() == "java/util/concurrent/ConcurrentHashMap");
+                            converted.sam_via_function = own_mapped_override
+                                || (matches!(candidate.function.origin, crate::symbols::Origin::Java)
                                     && matches!(&candidate.function.owner,
                                         crate::symbols::Owner::Class(class)
                                             if matches!(class.internal_name().as_str(),
                                                 "java/util/Collection" | "java/util/List"
                                                     | "java/util/Set" | "java/util/Map"
-                                                    | "java/lang/Iterable" | "java/util/Iterator"));
+                                                    | "java/lang/Iterable" | "java/util/Iterator")));
                             if let Some(function) = self.sam_function_type(&target)? {
                                 converted.ty = function;
                             }
@@ -2132,6 +2140,7 @@ impl<'s, 'a> Checker<'s, 'a> {
                                     function_type_parts(&converted.ty)
                             {
                                 let java_receiver = match &candidate.dispatch {
+                                    _ if own_mapped_override => false,
                                     Some(receiver) => {
                                         let ty = match receiver.ty() {
                                             Type::Flexible(lower, _) => *lower,

@@ -3282,7 +3282,14 @@ fn expand_call<'a>(
     {
         code.insn(insn.clone());
     }
+    // The code of the first argument (after the receiver's): the box scan (`unbox_erased_locals`) starts
+    // here, so an inline call in the receiver (`xs.apply { add("x" to 2) }.fold(0) { }`) that boxes a value
+    // for its own call does not stop the rewrite of this call's boxes.
+    let mut arg_start: Option<usize> = None;
     for (index, parameter) in passed.iter().enumerate() {
+        if index == usize::from(receiver.is_some()) && arg_start.is_none() {
+            arg_start = Some(code.insn_count());
+        }
         if index == 0 && const_receiver.is_some() {
             continue;
         }
@@ -5250,7 +5257,10 @@ fn expand_call<'a>(
     let mut trailing_unbox = false;
     {
         let mut removed_flags: Option<Vec<bool>> = None;
-        code.rewrite_insns_from(emit_start, |emitted| {
+        // The receiver's code, before the first argument, is kept as it is (see `arg_start`).
+        let head = arg_start.map_or(0, |start| start - emit_start);
+        code.rewrite_insns_from(emit_start, |region| {
+            let (prefix, emitted) = region.split_at(head);
             let (rewritten, slots, removed) = match unbox_erased_locals(emitted, &boxed_slots) {
                 Some(found) => found,
                 None => {
@@ -5285,8 +5295,12 @@ fn expand_call<'a>(
                 }
             };
             unboxed_slots.extend(slots);
-            removed_flags = Some(removed);
-            Some(rewritten)
+            let mut flags = vec![false; head];
+            flags.extend(removed);
+            removed_flags = Some(flags);
+            let mut out = prefix.to_vec();
+            out.extend(rewritten);
+            Some(out)
         });
         if let Some(removed) = removed_flags {
             code.shift_sites_after_removal(emit_start, &removed);

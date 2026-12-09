@@ -4370,8 +4370,16 @@ fn expression_inner<'a>(
                 args.as_slice(),
             ) && class.internal_name() == "kotlin/Int"
             {
-                if expression(code, facades, receiver)? != "I" {
-                    return Err("`unaryMinus` of a boxed `Int` is not lowered yet".to_owned());
+                // A platform `Int!` call (`a()` of `fun a() = Integer.valueOf(3)`) is read with its wrapper's
+                // accessor, `intValue`, with no null check, as kotlinc has it (derived from kotlinc output,
+                // row 15r35aq7: `invokestatic a; intValue; ineg`).
+                let mut pushed = expression(code, facades, receiver)?;
+                if pushed == crate::lambda::boxed("I") {
+                    unbox_wrapper(code, "I");
+                    pushed = "I".to_owned();
+                }
+                if pushed != "I" {
+                    return Err("`unaryMinus` of a boxed `Int` is not lowered yet (row 15r35aq7)".to_owned());
                 }
                 code.op(op::INEG);
                 return Ok("I".to_owned());
@@ -7179,8 +7187,31 @@ fn int_operation<'a>(
     code.operands.push("I".to_owned());
     let right = expression(code, facades, argument);
     code.operands.pop();
-    if right? != "I" {
-        return Err("an Int operator over other types is not lowered yet".to_owned());
+    let mut right = right?;
+    // A platform `Int!` call as the right operand (`a() + a()`) is checked under the call's text, then read
+    // with `Number.intValue`, as kotlinc has it (derived from kotlinc output, row 15r35aq7:
+    // `dup; ldc "a(...)"; checkNotNullExpressionValue; checkcast Number; intValue; iadd`).
+    if right == crate::lambda::boxed("I")
+        && let Expr::Call { function, .. } = argument
+    {
+        code.op(op::DUP);
+        code.insn(Insn::Ldc(Constant::String(format!(
+            "{}(...)",
+            function.name
+        ))));
+        code.insn(Insn::Method(
+            op::INVOKESTATIC,
+            "kotlin/jvm/internal/Intrinsics".to_owned(),
+            "checkNotNullExpressionValue".to_owned(),
+            "(Ljava/lang/Object;Ljava/lang/String;)V".to_owned(),
+            false,
+        ));
+        right = crate::lambda::unbox_result(code, "I")?;
+    }
+    if right != "I" {
+        return Err(
+            "an Int operator over other types is not lowered yet (row 15r35aq7)".to_owned(),
+        );
     }
     if line != 0 && expands_inline(argument) {
         let mapped = code.map_line(line);
@@ -7972,19 +8003,15 @@ fn set_package_property<'a>(
         .ok_or_else(|| format!("{}: the file of the property is unknown", symbol.name))?
         .clone();
     let descriptor = descriptor(&symbol.ty)?;
-    let pushed = expression(code, facades, value)?;
-    checkcast_parameter(code, value, &pushed, &symbol.ty)?;
-    // A private `lateinit` property is assigned in its own class only (fixture `lateinit15r19m`).
-    // A top-level property with a custom setter is assigned through the setter, in its file too. A public
-    // `lateinit` property is assigned through its setter, which kotlinc calls (fixture `lateinit15r19m`).
-    let lateinit_setter =
-        symbol.is_lateinit && symbol.visibility != kt_front::symbols::Visibility::Private;
     // A private top-level property assigned from another class of its file goes through the facade's
-    // static setter (`access$setHidden$p`, fixture `lateinit15r19q_d`).
-    if file == code.file
+    // static setter (`access$setHidden$p`, fixture `lateinit15r19q_d`). kotlinc requests that setter
+    // before the accessors of the assigned value: it visits the assignment before its children, so
+    // `count = count + 5` asks for `access$setCount$p` before `access$getCount$p` (fixture `accorder15r19q2`).
+    // Kotlin: compiler/ir/backend.jvm/lower/src/org/jetbrains/kotlin/backend/jvm/lower/SyntheticAccessorLowering.kt:visitSetField
+    let through_setter = file == code.file
         && symbol.visibility == kt_front::symbols::Visibility::Private
-        && code.owner != facade
-    {
+        && code.owner != facade;
+    if through_setter {
         facades.request_member_at(
             &facade,
             crate::access::Synthetic::StaticFieldSet {
@@ -7994,6 +8021,15 @@ fn set_package_property<'a>(
             code.last_line().unwrap_or(u32::MAX),
             code.static_initializer,
         );
+    }
+    let pushed = expression(code, facades, value)?;
+    checkcast_parameter(code, value, &pushed, &symbol.ty)?;
+    // A private `lateinit` property is assigned in its own class only (fixture `lateinit15r19m`).
+    // A top-level property with a custom setter is assigned through the setter, in its file too. A public
+    // `lateinit` property is assigned through its setter, which kotlinc calls (fixture `lateinit15r19m`).
+    let lateinit_setter =
+        symbol.is_lateinit && symbol.visibility != kt_front::symbols::Visibility::Private;
+    if through_setter {
         code.insn(Insn::Method(
             op::INVOKESTATIC,
             facade,
@@ -14313,9 +14349,17 @@ fn jump<'a>(
             code.in_condition = matches!(other, Expr::Call { .. });
             let descriptor = expression(code, facades, other);
             code.in_condition = false;
-            let descriptor = descriptor?;
+            let mut descriptor = descriptor?;
+            // A platform `Boolean!` call (`b()` of `fun b() = java.lang.Boolean.valueOf(true)`) is read with
+            // `booleanValue`, with no null check (derived from kotlinc output, row 15r35aq7).
+            if descriptor == crate::lambda::boxed("Z") {
+                unbox_wrapper(code, "Z");
+                descriptor = "Z".to_owned();
+            }
             if descriptor != "Z" {
-                return Err("a condition that is not Boolean is not lowered yet".to_owned());
+                return Err(
+                    "a condition that is not Boolean is not lowered yet (row 15r35aq7)".to_owned(),
+                );
             }
             code.insn(Insn::Jump(
                 if when_true { op::IFNE } else { op::IFEQ },
