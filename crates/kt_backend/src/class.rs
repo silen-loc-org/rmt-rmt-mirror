@@ -167,24 +167,6 @@ pub fn class<'a>(
                 "class {name}: an inner class of a generic class is not lowered yet (row 15u20c1)"
             ));
         }
-        if superclass
-            .as_deref()
-            .is_some_and(|superclass| facades.is_inner(superclass))
-        {
-            return Err(format!(
-                "class {name}: an inner class that extends an inner class is not lowered yet (row 15u20e1)"
-            ));
-        }
-        // A secondary constructor with default arguments needs its `$default` with the outer instance too.
-        if checked
-            .secondary
-            .iter()
-            .any(|secondary| secondary.defaults.iter().any(Option::is_some))
-        {
-            return Err(format!(
-                "class {name}: an inner class with a secondary constructor with default arguments is not lowered yet (row 15u20f)"
-            ));
-        }
         Some(code::outer_class_name(&symbol.id)?)
     } else {
         None
@@ -781,6 +763,7 @@ pub fn class<'a>(
             &parameters,
             &checked.constructor_defaults,
             facades,
+            outer_name.as_deref(),
         )?;
         methods.push(method);
         default_lambdas.extend(produced);
@@ -923,6 +906,7 @@ pub fn class<'a>(
                 &sec_params,
                 &secondary.defaults,
                 facades,
+                outer_name.as_deref(),
             )?;
             group.push(method);
             default_lambdas.extend(produced);
@@ -967,6 +951,7 @@ pub fn class<'a>(
         let fields = Fields {
             boxed_return: overrides_invoke || overrides_generic_primitive(checked, function),
             inherited_operator: inherits_operator(checked, function),
+            library_override: overrides_kotlin_library(checked, function),
             protected_override: inherits_protected_visibility(checked, function),
             ..class_fields.clone()
         };
@@ -1140,7 +1125,10 @@ pub fn class<'a>(
     let mut zero_arg_at: Option<usize> = None;
     // When every primary constructor parameter has a default value, kotlinc emits a zero-arg
     // constructor after the class's member functions and data-class members (before lambda helpers).
+    // An inner class takes its outer instance, so it has no `()` constructor (derived from kotlinc output, probe
+    // `pd`: `inner class In(val k: Int = 4, val s: String = "z")` has the `$default` constructor only).
     if !private_constructor
+        && outer_name.is_none()
         && !parameters.is_empty()
         && checked.constructor_defaults.len() == parameters.len()
         && checked.constructor_defaults.iter().all(Option::is_some)
@@ -1267,6 +1255,11 @@ pub fn class<'a>(
         Some(ty) => code::type_alias_ref(&[], &class_scope, ty)?,
         None => None,
     };
+    // The outer class of an inner superclass, written as the supertype's outer type.
+    let superclass_outer = match superclass_type {
+        Some(ty) => code::metadata_outer(facades, ty)?,
+        None => None,
+    };
     let (mut interfaces, interface_metadata) =
         interface_supertypes(&symbol.supertypes, facades, &class_scope)?;
     let mut signature = class_signature(&super_name, &symbol.supertypes, facades, &class_scope)?;
@@ -1383,6 +1376,7 @@ pub fn class<'a>(
         &super_name_metadata,
         &superclass_arguments,
         superclass_alias.as_ref(),
+        superclass_outer.as_deref(),
         &interface_metadata,
         interfaces_before_superclass,
         Some(&ConstructorSignature {
@@ -1610,7 +1604,7 @@ fn secondary_constructor<'a>(
                 .collect(),
         );
         if nullability(&parameter.ty) == Some(NOT_NULL) {
-            let (slot, _) = code.slot_of(*id);
+            let (slot, _) = code.slot_of(*id)?;
             code.insn(Insn::Var(op::ALOAD, i32::from(slot)));
             code.insn(Insn::Ldc(Constant::String(parameter.name.clone())));
             code.insn(Insn::Method(
@@ -2052,7 +2046,17 @@ fn constructor_method<'a>(
             format!("L{outer};"),
         ));
     }
-    super_constructor_call(&mut code, start_line, super_call, super_locals, facades)?;
+    // An inner superclass takes this class's outer instance, from its own slot (kotlinc's `aload_0; aload_1;
+    // iconst_5; invokespecial Outer$A.<init>(LOuter;I)V`).
+    let super_outer = outer_slot.zip(outer);
+    super_constructor_call(
+        &mut code,
+        start_line,
+        super_call,
+        super_locals,
+        super_outer,
+        facades,
+    )?;
     for property in properties {
         let slot = parameters
             .iter()
@@ -3012,6 +3016,7 @@ fn interface_class<'a>(
         let function_fields = Fields {
             boxed_return: overrides_invoke || overrides_generic_primitive(checked, function),
             inherited_operator: inherits_operator(checked, function),
+            library_override: overrides_kotlin_library(checked, function),
             ..class_fields.clone()
         };
         let (method, produced, signature) =
@@ -3201,6 +3206,7 @@ fn interface_class<'a>(
         "kotlin/Any",
         &[],
         None,
+        None,
         &interface_metadata,
         0,
         None,
@@ -3275,6 +3281,15 @@ fn interface_class<'a>(
 
 /// The synthetic constructor of a sealed class (or of a class with a value class parameter) that its
 /// subclasses (or callers) call:
+/// The line of a constructor's default-value check: marked again after an inline default's expansion.
+fn mark_after_expansion(code: &mut Code<'_>, line: u32, after_expansion: &mut bool) {
+    if std::mem::take(after_expansion) {
+        code.line_forced(line);
+    } else {
+        code.line(line);
+    }
+}
+
 /// `Shape(params..., DefaultConstructorMarker $constructor_marker) { this(params...); }`.
 fn sealed_marker_constructor(
     class: &str,
@@ -3757,6 +3772,7 @@ fn enum_class<'a>(
         visibility + ENUM_KIND + ENUM_HAS_ENTRIES,
         "kotlin/Enum",
         std::slice::from_ref(&enum_super_arg),
+        None,
         None,
         &[],
         0,
@@ -5344,6 +5360,7 @@ fn companion_class<'a>(
         "kotlin/Any",
         &[],
         None,
+        None,
         &[],
         0,
         Some(&ConstructorSignature {
@@ -6458,6 +6475,11 @@ fn anonymous_class<'a>(
         Some(ty) => code::type_alias_ref(&[], &[], ty)?,
         None => None,
     };
+    // The outer class of an inner superclass, written as the supertype's outer type.
+    let superclass_outer = match superclass_type {
+        Some(ty) => code::metadata_outer(facades, ty)?,
+        None => None,
+    };
     let mut signature =
         supertype_signature(&superclass, &symbol.supertypes, facades, &enclosing_scope)?;
     // An object implementing a read-only Kotlin collection interface carries `KMappedMarker` in its interfaces and
@@ -6890,6 +6912,7 @@ fn anonymous_class<'a>(
         let function_fields = Fields {
             boxed_return: overrides_invoke || overrides_generic_primitive(checked, function),
             inherited_operator: inherits_operator(checked, function),
+            library_override: overrides_kotlin_library(checked, function),
             protected_override: inherits_protected_visibility(checked, function),
             ..fields.clone()
         };
@@ -6997,6 +7020,7 @@ fn anonymous_class<'a>(
         &super_name_metadata,
         &superclass_arguments,
         superclass_alias.as_ref(),
+        superclass_outer.as_deref(),
         &interface_metadata,
         0,
         None,
@@ -7226,6 +7250,7 @@ fn constructor_default_method<'a>(
     parameters: &[&kt_front::symbols::ValueParam],
     defaults: &[Option<kt_front::fir::Expr<'a>>],
     facades: &Module<'a>,
+    outer: Option<&str>,
 ) -> Result<(MethodNode, Vec<MethodNode>), String> {
     // The synthetic constructor has no local variable table: its slots are plain temporaries. Its
     // lambdas are methods of the class named after the constructor (`_init_$lambda$0`).
@@ -7237,6 +7262,10 @@ fn constructor_default_method<'a>(
     let start = code.new_label();
     code.mark(start);
     let _this = code.temporary(&format!("L{class};"));
+    // An inner class's `$default` constructor takes the outer instance first, which it passes on
+    // (derived from kotlinc output, probe `f1`: `Outer$In(Outer, String, int, DefaultConstructorMarker)`).
+    let outer_slot = outer.map(|outer| code.temporary(&format!("L{outer};")));
+    let outer_descriptor = outer.map(|outer| format!("L{outer};")).unwrap_or_default();
     let mut slots = Vec::new();
     for (index, parameter) in parameters.iter().enumerate() {
         let parameter_descriptor = code::descriptor(&parameter.ty)?;
@@ -7248,13 +7277,18 @@ fn constructor_default_method<'a>(
     let _marker = code.temporary("Lkotlin/jvm/internal/DefaultConstructorMarker;");
     code.end_parameters();
     code.line(line);
+    // A default that is an inline call (`linkedMapOf()`) ends its expansion before the next check or the
+    // call of the constructor, which kotlinc marks again (derived from kotlinc output: sweep `y35`,
+    // `Tag(String, Map, int, DefaultConstructorMarker)` has `line 2: 17` at the `this(..)` call; probes `q1`, `q6`).
+    // Kotlin: compiler/ir/backend.jvm/codegen/src/org/jetbrains/kotlin/backend/jvm/codegen/LineNumberMapper.kt:markLineNumberAfterInlineIfNeeded
+    let mut after_expansion = false;
     for (index, default) in defaults.iter().enumerate() {
         let Some(default) = default else {
             continue;
         };
         let (slot, parameter_descriptor) = &slots[index];
         let unchanged = code.new_label();
-        code.line(line);
+        mark_after_expansion(&mut code, line, &mut after_expansion);
         code.load("I", mask);
         code.push_int(1 << index);
         code.op(op::IAND);
@@ -7277,9 +7311,14 @@ fn constructor_default_method<'a>(
         }
         code.store(parameter_descriptor, *slot);
         code.mark(unchanged);
+        after_expansion |=
+            matches!(default, kt_front::fir::Expr::Call { function, .. } if function.flags.inline);
     }
-    code.line(line);
+    mark_after_expansion(&mut code, line, &mut after_expansion);
     code.insn(Insn::Var(op::ALOAD, 0));
+    if let Some(slot) = outer_slot {
+        code.load(&outer_descriptor, slot);
+    }
     for (slot, parameter_descriptor) in &slots {
         code.load(parameter_descriptor, *slot);
     }
@@ -7288,7 +7327,7 @@ fn constructor_default_method<'a>(
         class.to_owned(),
         "<init>".to_owned(),
         format!(
-            "({})V",
+            "({outer_descriptor}{})V",
             slots.iter().map(|(_, d)| d.as_str()).collect::<String>()
         ),
         false,
@@ -7298,7 +7337,7 @@ fn constructor_default_method<'a>(
     let end = code.new_label();
     code.mark(end);
     let descriptor = format!(
-        "({}I{})V",
+        "({outer_descriptor}{}I{})V",
         slots.iter().map(|(_, d)| d.as_str()).collect::<String>(),
         "Lkotlin/jvm/internal/DefaultConstructorMarker;"
     );
@@ -7346,6 +7385,7 @@ fn super_constructor_call<'a>(
     line: u32,
     super_call: Option<&Expr<'a>>,
     super_locals: &[kt_front::fir::Local],
+    super_outer: Option<(u16, &str)>,
     facades: &Module<'a>,
 ) -> Result<(), String> {
     code.insn(Insn::Var(op::ALOAD, 0));
@@ -7353,6 +7393,28 @@ fn super_constructor_call<'a>(
         Some(Expr::New {
             constructor, args, ..
         }) => {
+            let owner_class = match &constructor.owner {
+                Owner::Class(class) => class.clone(),
+                _ => return Err("a superclass constructor of a class is expected".to_owned()),
+            };
+            // An inner superclass takes the outer instance first, which must be this class's own outer class
+            // (derived from kotlinc output, probe `e1`: `class B : A(5)` in `Outer`, `open inner class A`).
+            let inner_super = facades.is_inner(&owner_class.internal_name());
+            let outer_argument = if inner_super {
+                let outer = code::outer_class_name(&owner_class)?;
+                let (slot, _) = super_outer
+                    .filter(|(_, own)| *own == outer)
+                    .ok_or_else(|| {
+                        format!(
+                            "a superclass {} that is an inner class of another class is not lowered yet (row 15u20e1)",
+                            owner_class.internal_name()
+                        )
+                    })?;
+                code.insn(Insn::Var(op::ALOAD, i32::from(slot)));
+                Some(outer)
+            } else {
+                None
+            };
             // A lambda among the arguments of the superclass call is named after the constructor.
             code.set_names(super_locals);
             let function = std::mem::replace(&mut code.function_name, "_init_".to_owned());
@@ -7362,17 +7424,23 @@ fn super_constructor_call<'a>(
             code.reference_unnamed = false;
             code.function_name = function;
             let mask = mask?;
-            let owner = match &constructor.owner {
-                Owner::Class(class) => class.internal_name(),
-                _ => return Err("a superclass constructor of a class is expected".to_owned()),
-            };
+            let owner = owner_class.internal_name();
             let super_descriptor = code::function_descriptor(constructor)?;
-            let parameters = &super_descriptor[..super_descriptor
+            let close = super_descriptor
                 .rfind(')')
                 .expect("a descriptor has a closing parenthesis")
-                + 1];
+                + 1;
+            let parameters = match &outer_argument {
+                Some(outer) => format!("(L{outer};{}", &super_descriptor[1..close]),
+                None => super_descriptor[..close].to_owned(),
+            };
             let sealed_marker =
                 constructor.visibility == Visibility::Private || facades.is_sealed(&owner);
+            if inner_super && (mask != 0 || sealed_marker) {
+                return Err(format!(
+                    "a superclass {owner} that is an inner class, with default arguments or a sealed constructor, is not lowered yet (row 15u20e1)"
+                ));
+            }
             if mask != 0 {
                 code.line(line);
                 // The superclass's synthetic constructor takes the mask and a `null` marker.
@@ -7527,7 +7595,7 @@ fn anonymous_constructor<'a>(
                 false,
             ));
         }
-        _ => super_constructor_call(&mut code, line, super_call, &[], facades)?,
+        _ => super_constructor_call(&mut code, line, super_call, &[], None, facades)?,
     }
     // A delegate is evaluated from the captured values, and stored in its field.
     for (field_name, field_desc, delegate) in delegate_inits {
@@ -7750,7 +7818,10 @@ fn inherits_protected_visibility(
 /// Whether an `override` member returns a primitive for a generic member it overrides (`override fun next(): Int` of
 /// `Source<Int>.next(): T`): the member's JVM return is the wrapper, and the erased bridge is the generic one (derived
 /// from kotlinc output, probe `y36`: `public Integer next()` and `Object next()` bridging to it).
-fn overrides_generic_primitive(checked: &CheckedClass<'_>, function: &CheckedFunction<'_>) -> bool {
+pub(crate) fn overrides_generic_primitive(
+    checked: &CheckedClass<'_>,
+    function: &CheckedFunction<'_>,
+) -> bool {
     function.symbol.flags.is_override
         && matches!(function.symbol.return_type, Type::Class { .. })
         && crate::code::descriptor(&function.symbol.return_type)
@@ -7758,6 +7829,22 @@ fn overrides_generic_primitive(checked: &CheckedClass<'_>, function: &CheckedFun
         && checked.overrides.iter().any(|(own, overridden)| {
             std::rc::Rc::ptr_eq(own, &function.symbol)
                 && matches!(overridden.return_type, Type::Param { .. })
+        })
+}
+
+/// Whether an `override` member overrides a function of a Kotlin library class or interface, which kotlinc
+/// marks with `ReturnValueStatus` (bit 16) in the metadata flags. Derived from kotlinc output (probes of
+/// `Iterator.hasNext`/`next`, `Comparable.compareTo`, `Function.invoke`, `Throwable.toString`,
+/// `MutableIterator.remove`: bit set; `Runnable.run`, `Thread.run`, `Comparator.compare`: Java, bit not set).
+/// A source member, as overridden, does not carry it (`Src.f`, `SrcI.f`).
+fn overrides_kotlin_library(checked: &CheckedClass<'_>, function: &CheckedFunction<'_>) -> bool {
+    function.symbol.flags.is_override
+        && checked.overrides.iter().any(|(own, overridden)| {
+            std::rc::Rc::ptr_eq(own, &function.symbol)
+                && matches!(
+                    overridden.origin,
+                    kt_front::symbols::Origin::Kotlin | kt_front::symbols::Origin::Builtin
+                )
         })
 }
 

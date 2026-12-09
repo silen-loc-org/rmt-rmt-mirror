@@ -561,7 +561,7 @@ pub fn tail_call<'a>(
                             && other.slot >= receivers
                         {
                             let id = parameters[other.slot - receivers];
-                            restore.push((id, code.slot_of(id)));
+                            restore.push((id, code.slot_of(id)?));
                             code.alias(id, temp.0, &temp.1);
                         }
                     }

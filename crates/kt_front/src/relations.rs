@@ -365,7 +365,7 @@ impl Session<'_> {
                         }
                     }
                     let Type::Class { id, extension, .. } = current else {
-                        unreachable!()
+                        return Err("a common supertype is not a class (row 15r44c7f)".to_owned());
                     };
                     return Ok(Type::Class {
                         id,

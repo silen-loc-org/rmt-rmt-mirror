@@ -286,7 +286,9 @@ impl<'a> Resolver<'a> {
         if self.classifier_at_path(path)?.is_some() {
             return Ok(true);
         }
-        let (last, prefix) = path.split_last().expect("an import has a name");
+        let (last, prefix) = path
+            .split_last()
+            .expect("the parser starts every import path with a name (parser.rs `import`)");
         let package = prefix.join(".");
         if self
             .module

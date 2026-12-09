@@ -211,8 +211,10 @@ impl ClassWriter {
         self.methods.push(method);
     }
 
-    /// `toByteArray`: the class file.
-    pub fn to_bytes(&mut self) -> Vec<u8> {
+    /// `toByteArray`: the class file. Fails when a count or a size does not fit the class file's
+    /// fields, or the constant pool has more than 65535 entries (row 15r44c7d): the error names the
+    /// class and the limit.
+    pub fn to_bytes(&mut self) -> Result<Vec<u8>, String> {
         // The size phase: the names of the attributes, in kotlinc's order.
         for field in &self.fields {
             if field.constant_index != 0 {
@@ -265,6 +267,11 @@ impl ClassWriter {
         let mut out = ByteVector::new();
         out.put_int(0xCAFE_BABEu32 as i32).put_int(self.version);
         self.symbols.put_constant_pool(&mut out);
+        let interface_count = self
+            .symbols
+            .short_value(self.interfaces.len(), "interfaces");
+        let field_count = self.symbols.short_value(self.fields.len(), "fields");
+        let method_count = self.symbols.short_value(self.methods.len(), "methods");
         let mask = if (self.version & 0xFFFF) < 49 {
             op::ACC_SYNTHETIC
         } else {
@@ -273,15 +280,15 @@ impl ClassWriter {
         out.put_short(self.access & !mask)
             .put_short(self.this_class)
             .put_short(self.super_class);
-        out.put_short(self.interfaces.len() as i32);
+        out.put_short(interface_count);
         for &interface in &self.interfaces {
             out.put_short(interface);
         }
-        out.put_short(self.fields.len() as i32);
+        out.put_short(field_count);
         for field in &self.fields {
             put_field(&mut self.symbols, field, &mut out);
         }
-        out.put_short(self.methods.len() as i32);
+        out.put_short(method_count);
         for method in &self.methods {
             method.put_method_info(&mut self.symbols, &mut out);
         }
@@ -317,9 +324,15 @@ impl ClassWriter {
         out.put_short(attributes);
         if self.inner_class_count > 0 {
             let name = self.symbols.add_constant_utf8("InnerClasses");
+            let length = self
+                .symbols
+                .int_value(self.inner_classes.len() + 2, "InnerClasses attribute");
+            let count = self
+                .symbols
+                .short_value(self.inner_class_count as usize, "InnerClasses entries");
             out.put_short(name)
-                .put_int(self.inner_classes.len() as i32 + 2)
-                .put_short(self.inner_class_count)
+                .put_int(length)
+                .put_short(count)
                 .put_bytes(&self.inner_classes.data);
         }
         if self.enclosing_class_index != 0 {
@@ -344,9 +357,10 @@ impl ClassWriter {
         if let Some(debug) = &self.source_debug {
             let name = self.symbols.add_constant_utf8("SourceDebugExtension");
             let bytes = crate::bytes::modified_utf8(debug);
-            out.put_short(name)
-                .put_int(bytes.len() as i32)
-                .put_bytes(&bytes);
+            let length = self
+                .symbols
+                .int_value(bytes.len(), "SourceDebugExtension attribute");
+            out.put_short(name).put_int(length).put_bytes(&bytes);
         }
         if self.access & op::ACC_DEPRECATED != 0 {
             let name = self.symbols.add_constant_utf8("Deprecated");
@@ -369,7 +383,21 @@ impl ClassWriter {
             );
         }
         self.symbols.put_bootstrap_methods(&mut out);
-        out.data
+        // A constant added while the attributes were written is past the pool that was written.
+        let pool_count = self.symbols.constant_pool_count();
+        if pool_count > 65535 {
+            self.symbols.fail(format!(
+                "constant pool has {} entries, the limit is 65535",
+                pool_count - 1
+            ));
+        }
+        match self.symbols.take_error() {
+            Some(reason) => Err(format!(
+                "cannot write class {}: {reason}",
+                self.symbols.class_name()
+            )),
+            None => Ok(out.data),
+        }
     }
 }
 

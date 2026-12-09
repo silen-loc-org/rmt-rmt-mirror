@@ -29,7 +29,8 @@ pub fn encode_annotation(
 ) -> ByteVector {
     let mut out = ByteVector::new();
     out.put_short(symbols.add_constant_utf8(descriptor));
-    out.put_short(i32::try_from(values.len()).expect("too many element values"));
+    let count = symbols.short_value(values.len(), "annotation element values");
+    out.put_short(count);
     for (name, value) in values {
         out.put_short(symbols.add_constant_utf8(name));
         encode_value(symbols, value, &mut out);
@@ -75,7 +76,7 @@ fn encode_value(symbols: &mut SymbolTable, value: &AnnotationValue, out: &mut By
             for item in items {
                 encode_value(symbols, item, out);
             }
-            let count = i32::try_from(items.len()).expect("too many elements");
+            let count = symbols.short_value(items.len(), "annotation array elements");
             out.data[count_at] = (count >> 8) as u8;
             out.data[count_at + 1] = count as u8;
         }
@@ -92,8 +93,10 @@ pub fn put_annotations(
     let name = symbols.add_constant_utf8(attribute);
     let length: usize = 2 + annotations.iter().map(ByteVector::len).sum::<usize>();
     output.put_short(name);
-    output.put_int(i32::try_from(length).expect("attribute too long"));
-    output.put_short(i32::try_from(annotations.len()).expect("too many annotations"));
+    let length = symbols.int_value(length, "annotation attribute");
+    output.put_int(length);
+    let count = symbols.short_value(annotations.len(), "annotations");
+    output.put_short(count);
     for annotation in annotations {
         output.put_bytes(&annotation.data);
     }

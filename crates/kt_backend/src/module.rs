@@ -223,6 +223,11 @@ pub struct Module<'a> {
     interface_defaults: HashMap<String, Vec<DefaultMethod<'a>>>,
     /// The methods (name and descriptor) each source class declares or inherits from interface defaults.
     class_members: HashMap<String, std::collections::HashSet<(String, String)>>,
+    /// The functions with no parameters that each source class declares itself (name), not inherited.
+    own_nullary: std::collections::HashSet<(String, String)>,
+    /// The source members that override a generic member and return a primitive: their JVM result is the wrapper
+    /// (class, name, parameter descriptors). A call through the class names that descriptor.
+    boxed_members: std::collections::HashSet<(String, String, String)>,
     /// The internal names of the anonymous objects of the module.
     anonymous: std::collections::HashSet<String>,
     /// The subclasses of enum entries with a body. They are local classes, and kotlinc annotates their members
@@ -285,6 +290,9 @@ pub struct Module<'a> {
     const_values: HashMap<(String, String), kt_asm::symbols::Constant>,
     /// Cached Java `static final` `ConstantValue` fields from classpath/JDK classes.
     java_const_values: RefCell<HashMap<(String, String), Option<kt_asm::symbols::Constant>>>,
+    /// The first classpath class file that cannot be read (row 15r44c7d). A lookup that meets it
+    /// answers as if the class were not there; `compile_pass` returns this error instead of output.
+    classpath_error: RefCell<Option<String>>,
     /// Per-`(owner, method_name)` lambda ordinal counter so overloaded methods share numbering.
     lambda_counts: RefCell<HashMap<(String, String), u32>>,
     /// The class names that the instructions copied from library inline bodies refer to, with
@@ -485,6 +493,45 @@ impl<'a> Module<'a> {
         // The methods each source class declares, or inherits from the defaults of its interfaces: a
         // class whose superclass has one does not bridge it again (derived from kotlinc output:
         // `BiDiLens` inherits `extract` and `get` from `Lens`, which bridges them from its interface).
+        // The members that override a generic member with a primitive result, which the class writes boxed
+        // (`overrides_generic_primitive`); a call through the class must name the boxed descriptor too.
+        let boxed_members: std::collections::HashSet<(String, String, String)> = check
+            .classes
+            .iter()
+            .flatten()
+            .flat_map(|class| {
+                let id = class.symbol.id.internal_name();
+                class
+                    .functions
+                    .iter()
+                    .filter(|function| crate::class::overrides_generic_primitive(class, function))
+                    .filter_map(move |function| {
+                        let descriptor = crate::code::function_descriptor(&function.symbol).ok()?;
+                        let close = descriptor.rfind(')')?;
+                        Some((
+                            id.clone(),
+                            function.symbol.name.clone(),
+                            descriptor[..=close].to_owned(),
+                        ))
+                    })
+            })
+            .collect();
+        // The no-parameter functions each class declares itself (`Countdown.next`), for a `for` over an `Iterator`.
+        let own_nullary: std::collections::HashSet<(String, String)> = check
+            .classes
+            .iter()
+            .flatten()
+            .flat_map(|class| {
+                let id = class.symbol.id.internal_name();
+                class
+                    .functions
+                    .iter()
+                    .filter(|function| {
+                        function.symbol.params.is_empty() && function.symbol.receiver.is_none()
+                    })
+                    .map(move |function| (id.clone(), function.symbol.name.clone()))
+            })
+            .collect();
         let class_members: HashMap<String, std::collections::HashSet<(String, String)>> = check
             .classes
             .iter()
@@ -728,6 +775,8 @@ impl<'a> Module<'a> {
             library_interfaces: RefCell::new(HashMap::new()),
             interface_defaults,
             class_members,
+            own_nullary,
+            boxed_members,
             anonymous,
             enum_entry_bodies,
             synthetic: RefCell::new(Vec::new()),
@@ -771,6 +820,7 @@ impl<'a> Module<'a> {
             type_params: check.type_params.clone(),
             const_values,
             java_const_values: RefCell::new(HashMap::new()),
+            classpath_error: RefCell::new(None),
             lambda_counts: RefCell::new(HashMap::new()),
             inlined_references: RefCell::new(HashMap::new()),
             source_references: RefCell::new(HashMap::new()),
@@ -837,15 +887,40 @@ impl<'a> Module<'a> {
         self.primary_constructors.get(internal).map(String::as_str)
     }
 
+    /// The tree of a classpath class file, by its JVM name. A file that cannot be read is recorded
+    /// as the module's classpath error (row 15r44c7d) and answers `None`.
+    fn classpath_class(&self, jvm: &str) -> Option<kt_asm::tree::ClassNode> {
+        let Ok(Some(bytes)) = self.classpath.class_file(jvm) else {
+            return None;
+        };
+        match kt_asm::reader::read_class(&bytes) {
+            Ok(node) => Some(node),
+            Err(reason) => {
+                self.record_classpath_error(jvm, &reason);
+                None
+            }
+        }
+    }
+
+    fn record_classpath_error(&self, jvm: &str, reason: &str) {
+        self.classpath_error
+            .borrow_mut()
+            .get_or_insert_with(|| format!("cannot read class {jvm} on the classpath: {reason}"));
+    }
+
+    /// The classpath error of the module, if a class file could not be read.
+    pub fn take_classpath_error(&self) -> Option<String> {
+        self.classpath_error.borrow_mut().take()
+    }
+
     /// Whether a class (in this module or on the classpath) is an `enum class`.
     pub fn is_enum(&self, internal: &str) -> bool {
         if self.enum_classes.contains(internal) {
             return true;
         }
-        let Ok(Some(bytes)) = self.classpath.class_file(&crate::code::jvm_name(internal)) else {
+        let Some(node) = self.classpath_class(&crate::code::jvm_name(internal)) else {
             return false;
         };
-        let node = kt_asm::reader::read_class(&bytes);
         node.access & kt_asm::opcodes::ACC_ENUM != 0
     }
 
@@ -867,16 +942,12 @@ impl<'a> Module<'a> {
         if let Some(cached) = self.java_const_values.borrow().get(&key) {
             return cached.clone();
         }
-        let value = match self.classpath.class_file(owner) {
-            Ok(Some(bytes)) => {
-                let node = kt_asm::reader::read_class(&bytes);
-                node.fields
-                    .into_iter()
-                    .find(|field| field.name == name)
-                    .and_then(|field| field.constant)
-            }
-            _ => None,
-        };
+        let value = self.classpath_class(owner).and_then(|node| {
+            node.fields
+                .into_iter()
+                .find(|field| field.name == name)
+                .and_then(|field| field.constant)
+        });
         self.java_const_values
             .borrow_mut()
             .insert(key, value.clone());
@@ -1061,10 +1132,13 @@ impl<'a> Module<'a> {
         let jvm = crate::code::jvm_name(&id.internal_name());
         let file = self.classpath.class_file(&jvm).ok().flatten();
         let final_class = match &file {
-            Some(bytes) => {
-                let access = kt_asm::reader::read_class(bytes).access;
-                access & ACC_FINAL != 0 && access & ACC_ENUM == 0
-            }
+            Some(bytes) => match kt_asm::reader::read_class(bytes) {
+                Ok(node) => node.access & ACC_FINAL != 0 && node.access & ACC_ENUM == 0,
+                Err(reason) => {
+                    self.record_classpath_error(&jvm, &reason);
+                    false
+                }
+            },
             None => false,
         } || (id.package == "kotlin"
             && PRIMITIVES.contains(&id.relative.as_str()));
@@ -1115,6 +1189,18 @@ impl<'a> Module<'a> {
         self.class_members
             .get(class)
             .is_some_and(|members| members.contains(&(method.to_owned(), descriptor.to_owned())))
+    }
+
+    /// Whether a source class's function (by name and parameter descriptors) is written with a boxed result.
+    pub fn boxed_member(&self, class: &str, name: &str, parameters: &str) -> bool {
+        self.boxed_members
+            .contains(&(class.to_owned(), name.to_owned(), parameters.to_owned()))
+    }
+
+    /// Whether a source class declares a function of this name with no parameters itself (not inherited).
+    pub fn declares_nullary(&self, internal: &str, name: &str) -> bool {
+        self.own_nullary
+            .contains(&(internal.to_owned(), name.to_owned()))
     }
 
     pub fn interface_defaults(&self, internal: &str) -> Vec<DefaultMethod<'a>> {
@@ -1672,21 +1758,17 @@ impl<'a> Module<'a> {
 
     /// Whether a library class has a method of this name with no parameters, from its class file.
     pub fn has_nullary_method(&self, internal: &str, name: &str) -> bool {
-        let Ok(Some(bytes)) = self.classpath.class_file(&crate::code::jvm_name(internal)) else {
+        let Some(node) = self.classpath_class(&crate::code::jvm_name(internal)) else {
             return false;
         };
-        kt_asm::reader::read_class(&bytes)
-            .methods
+        node.methods
             .iter()
             .any(|method| method.name == name && method.descriptor.starts_with("()"))
     }
 
     /// The descriptor of a static field of a library class, from its class file.
     pub fn static_field(&self, internal: &str, name: &str) -> Option<String> {
-        let Ok(Some(bytes)) = self.classpath.class_file(&crate::code::jvm_name(internal)) else {
-            return None;
-        };
-        kt_asm::reader::read_class(&bytes)
+        self.classpath_class(&crate::code::jvm_name(internal))?
             .fields
             .into_iter()
             .find(|field| field.name == name && field.access & 0x0008 != 0)
@@ -1696,11 +1778,7 @@ impl<'a> Module<'a> {
     /// The `InnerClasses` entry for a library nested class (such as `kotlin/random/Random$Default`
     /// or `java/util/Map$Entry`), read from its class file on the classpath.
     pub fn library_inner_class(&self, internal: &str) -> Option<kt_asm::tree::InnerClassNode> {
-        let bytes = self
-            .classpath
-            .class_file(&crate::code::jvm_name(internal))
-            .ok()??;
-        kt_asm::reader::read_class(&bytes)
+        self.classpath_class(&crate::code::jvm_name(internal))?
             .inner_classes
             .into_iter()
             .find(|entry| entry.name == internal)
@@ -1720,10 +1798,9 @@ impl<'a> Module<'a> {
         if let Some(known) = self.library_interfaces.borrow().get(internal) {
             return *known;
         }
-        let interface = match self.classpath.class_file(&crate::code::jvm_name(internal)) {
-            Ok(Some(bytes)) => kt_asm::reader::read_class(&bytes).access & ACC_INTERFACE != 0,
-            _ => false,
-        };
+        let interface = self
+            .classpath_class(&crate::code::jvm_name(internal))
+            .is_some_and(|node| node.access & ACC_INTERFACE != 0);
         self.library_interfaces
             .borrow_mut()
             .insert(internal.to_owned(), interface);
@@ -1889,7 +1966,7 @@ impl<'a> Module<'a> {
             .classpath
             .class_file(part)?
             .ok_or_else(|| format!("the class {part} of an inline function is not found"))?;
-        Ok(kt_asm::reader::read_class(&bytes))
+        kt_asm::reader::read_class(&bytes).map_err(|reason| format!("{part}: {reason}"))
     }
 
     /// Maps a line of an inlined body (line `input` of the source `source`, inlined at `call_line`) to a

@@ -674,6 +674,7 @@ pub fn value_class<'a>(
         "kotlin/Any",
         &[],
         None,
+        None,
         &[],
         0,
         Some(&constructor),

@@ -194,7 +194,7 @@ impl ClassNode {
             self.visit_inner(&mut writer);
             self.visit_source(&mut writer);
         }
-        Ok(writer.to_bytes())
+        writer.to_bytes()
     }
 }
 

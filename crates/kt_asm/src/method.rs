@@ -64,6 +64,9 @@ pub struct MethodWriter {
     /// The first inconsistency found while the code is visited (row 15r44c7c): the reason, which
     /// `visit_maxs` reports with the method's name. Later visits do not run the frame computation.
     error: Option<String>,
+    /// The first index or increment that does not fit its `u2` or `i16` field (row 15r44c7e): such
+    /// a value is written truncated, so `visit_maxs` reports it instead of the bytes.
+    limit_error: Option<String>,
 }
 
 /// A local variable's entry: its name, descriptor and optional generic signature, the labels that
@@ -144,6 +147,7 @@ impl MethodWriter {
             current_block: None,
             last_bytecode_offset: 0,
             error: None,
+            limit_error: None,
         };
         let first = writer.new_label();
         writer.first_block = first;
@@ -228,6 +232,11 @@ impl MethodWriter {
     pub fn visit_int_insn(&mut self, symbols: &mut SymbolTable, opcode: i32, operand: i32) {
         self.last_bytecode_offset = self.offset();
         if opcode == op::SIPUSH {
+            if i16::try_from(operand).is_err() && self.limit_error.is_none() {
+                self.limit_error = Some(format!(
+                    "sipush operand {operand} is outside 16 bits (row 15r44c7e)"
+                ));
+            }
             self.code.push(opcode as u8);
             self.code.extend_from_slice(&(operand as i16).to_be_bytes());
         } else {
@@ -239,8 +248,20 @@ impl MethodWriter {
         }
     }
 
+    /// Notes a local variable index that does not fit a `u2` (row 15r44c7e).
+    fn note_index(&mut self, index: i32) {
+        if !(0..=65535).contains(&index) && self.limit_error.is_none() {
+            self.limit_error = Some(format!(
+                "local variable index {index} is over 65535 (row 15r44c7e)"
+            ));
+        }
+    }
+
     pub fn visit_var_insn(&mut self, symbols: &mut SymbolTable, opcode: i32, var: i32) {
         self.last_bytecode_offset = self.offset();
+        if var >= 256 {
+            self.note_index(var);
+        }
         if var < 4 && opcode != op::RET {
             let optimized = if opcode < op::ISTORE {
                 op::ILOAD_0 + ((opcode - op::ILOAD) << 2) + var
@@ -438,6 +459,12 @@ impl MethodWriter {
     pub fn visit_iinc_insn(&mut self, symbols: &mut SymbolTable, var: i32, increment: i32) {
         self.last_bytecode_offset = self.offset();
         if var > 255 || !(-128..=127).contains(&increment) {
+            self.note_index(var);
+            if !(-32768..=32767).contains(&increment) && self.limit_error.is_none() {
+                self.limit_error = Some(format!(
+                    "iinc increment {increment} is outside 16 bits (row 15r44c7e)"
+                ));
+            }
             self.code.push(op::WIDE as u8);
             self.code.push(op::IINC as u8);
             self.code.extend_from_slice(&(var as u16).to_be_bytes());
@@ -587,6 +614,7 @@ impl MethodWriter {
         }
         let name_index = symbols.add_constant_utf8(name);
         let descriptor_index = symbols.add_constant_utf8(descriptor);
+        self.note_index(index);
         self.local_variables
             .put_short(start_offset)
             .put_short(length)
@@ -621,7 +649,73 @@ impl MethodWriter {
                 self.name,
                 self.descriptor
             )
+        })?;
+        self.check_limits().map_err(|reason| {
+            format!(
+                "cannot write method {}.{}{}: {reason}",
+                symbols.class_name(),
+                self.name,
+                self.descriptor
+            )
         })
+    }
+
+    /// The sizes that the method's class file fields hold (row 15r44c7d): the code is at most
+    /// 65535 bytes, every table has a `u2` count, the max stack and locals are `u2`, and at most
+    /// 255 parameters carry annotations (`u1`). Checked once the code is complete, so the writers
+    /// after it need no check of their own.
+    fn check_limits(&self) -> Result<(), String> {
+        if let Some(reason) = &self.limit_error {
+            return Err(reason.clone());
+        }
+        let within = |what: &str, value: usize| -> Result<(), String> {
+            if value > 65535 {
+                Err(format!(
+                    "{what} is {value}, the limit is 65535 (row 15r44c7d)"
+                ))
+            } else {
+                Ok(())
+            }
+        };
+        within("the code length in bytes", self.code.len())?;
+        within("the number of exception handlers", self.handlers.len())?;
+        within("the number of exceptions", self.exception_indexes.len())?;
+        within(
+            "the number of line number entries",
+            self.line_number_count as usize,
+        )?;
+        within(
+            "the number of local variable entries",
+            self.local_variable_count as usize,
+        )?;
+        within(
+            "the number of local variable type entries",
+            self.local_variable_type_count as usize,
+        )?;
+        within(
+            "the number of stack map frames",
+            self.stack_map_count as usize,
+        )?;
+        within("the max stack", self.max_stack as usize)?;
+        within("the max locals", self.max_locals as usize)?;
+        for parameters in [
+            &self.visible_parameter_annotations,
+            &self.invisible_parameter_annotations,
+        ] {
+            if parameters.len() > 255 {
+                return Err(format!(
+                    "{} parameters carry annotations, the limit is 255 (row 15r44c7d)",
+                    parameters.len()
+                ));
+            }
+            for annotations in parameters {
+                within(
+                    "the number of annotations on a parameter",
+                    annotations.len(),
+                )?;
+            }
+        }
+        Ok(())
     }
 
     fn compute_all_frames(&mut self, symbols: &mut SymbolTable) -> frame::FrameResult<()> {
@@ -1041,6 +1135,7 @@ impl MethodWriter {
         }
         if !self.exception_indexes.is_empty() {
             let name = symbols.add_constant_utf8("Exceptions");
+            // `check_limits` keeps the count within `u2`.
             output
                 .put_short(name)
                 .put_int(2 + 2 * self.exception_indexes.len() as i32)

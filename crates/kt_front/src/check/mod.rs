@@ -2379,7 +2379,9 @@ impl<'s, 'a> Checker<'s, 'a> {
                     let checked = self.block(block, expected_block.as_ref(), true)?;
                     refuse_shared_writes_accessor(&mut self.locals, &checked)?;
                     let Expr::Block { statements, .. } = &checked else {
-                        unreachable!("a block checks to a block")
+                        return Err(
+                            "a getter block does not check to a block (row 15r44c7f)".to_owned()
+                        );
                     };
                     // The last statement must not fall through: a `return`, a `throw`, or an `if`/`when`
                     // whose branches all return (type `Nothing`). Any other value is refused.

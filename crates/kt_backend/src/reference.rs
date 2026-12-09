@@ -1232,6 +1232,7 @@ fn reference_value_of<'a>(
                 code::owner_is_interface(facades, &target),
             )
         }
+        // Not reached from user input: the lowering builds a reference with a declaring class or a facade.
         (None, None) => unreachable!("a reference has a declaring class or a facade"),
     };
     let member_descriptor = code::function_descriptor(function)?;

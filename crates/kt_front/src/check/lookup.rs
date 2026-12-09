@@ -711,7 +711,10 @@ pub fn importing_scope_callables<'a>(
                 if visible != name {
                     continue;
                 }
-                let (member, prefix) = import.path.split_last().expect("an import has a name");
+                let (member, prefix) = import
+                    .path
+                    .split_last()
+                    .expect("the parser starts every import path with a name (parser.rs `import`)");
                 add_package(&prefix.join("."), member)?;
             }
         }
@@ -740,7 +743,10 @@ pub fn imported_object_members<'a>(
         if visible != name {
             continue;
         }
-        let (member, prefix) = import.path.split_last().expect("an import has a name");
+        let (member, prefix) = import
+            .path
+            .split_last()
+            .expect("the parser starts every import path with a name (parser.rs `import`)");
         let parts: Vec<kt_parse::ast::TypePart> = prefix
             .iter()
             .map(|p| kt_parse::ast::TypePart {

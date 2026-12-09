@@ -770,7 +770,7 @@ impl<'s, 'a> Checker<'s, 'a> {
                                 continue;
                             }
                             let (member, prefix) =
-                                import.path.split_last().expect("an import has a name");
+                                import.path.split_last().expect("the parser starts every import path with a name (parser.rs `import`)");
                             let parts: Vec<ast::TypePart> = prefix
                                 .iter()
                                 .map(|p| ast::TypePart {
@@ -1621,6 +1621,7 @@ impl<'s, 'a> Checker<'s, 'a> {
     ) -> Result<Expr<'a>, String> {
         match operator {
             "-" if matches!(operand, ast::Expr::Integer { .. }) => {
+                // Not reached from user input: the match guard above already matched an integer.
                 let ast::Expr::Integer { text, .. } = operand else {
                     unreachable!()
                 };
@@ -2955,7 +2956,16 @@ impl<'s, 'a> Checker<'s, 'a> {
         let saved_scopes = self.scopes.clone();
         let saved_locals = self.locals.clone();
         let key = self.key();
+        // The local function's statements are numbered in its own scope (`outer$fib`), as its body is
+        // walked after it is checked (`assign_numbers_stmt`), so that an inline lambda in it takes its
+        // number there, not in the enclosing function's counter.
+        // Kotlin: compiler/ir/backend.common/src/org/jetbrains/kotlin/backend/common/lower/InventNamesForLocalClasses.kt:visitFunction
+        let saved_member = self.member_scope.replace(match &self.member_scope {
+            Some(member) => format!("{member}${}", symbol.name),
+            None => symbol.name.clone(),
+        });
         let result = self.check_function_in_place(symbol, key);
+        self.member_scope = saved_member;
         let captures = match &result {
             Ok((body, _)) => {
                 Captures::of_local(&self.locals, body, Some(key), &self.local_captures)

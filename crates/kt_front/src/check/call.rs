@@ -129,6 +129,7 @@ impl<'s, 'a> Checker<'s, 'a> {
             ast::Expr::Labeled { label, value, .. }
                 if matches!(value.as_ref(), ast::Expr::Lambda(_)) =>
             {
+                // Not reached from user input: the match guard above already matched a lambda.
                 let ast::Expr::Lambda(lambda) = value.as_ref() else {
                     unreachable!()
                 };
@@ -3029,6 +3030,7 @@ pub fn make_safe(call: Expr<'_>) -> Expr<'_> {
 fn value_ast<'a>(value: &PreValue<'a>) -> &'a ast::Expr {
     match value {
         PreValue::Integer(value) | PreValue::Generic(value, _) | PreValue::Deferred(value) => value,
+        // Not reached from user input: only a generic argument (`PreValue::Generic`) is re-checked, and the caller (`open` above) passes only those.
         PreValue::Lambda(..) | PreValue::Checked(_) => unreachable!("not a re-checked argument"),
     }
 }

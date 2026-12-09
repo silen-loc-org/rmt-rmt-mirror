@@ -135,6 +135,7 @@ pub fn member(owner: &str, synthetic: &Synthetic, line: u32) -> MethodNode {
     let mut call_param_locals: Vec<(String, String)> = Vec::new();
     let (name, access, descriptor, this_name) = match synthetic {
         Synthetic::CompanionMarker => {
+            // Not reached from user input: the companion marker is made from the module's own accessor list, never from a request.
             unreachable!("a companion's marker constructor is not made from a request")
         }
         Synthetic::Call {

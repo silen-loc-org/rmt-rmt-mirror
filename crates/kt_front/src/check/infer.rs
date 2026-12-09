@@ -154,7 +154,9 @@ impl<'s, 'a> Inference<'s, 'a> {
                     }
                 }
             }
-            let entry = self.variables.get_mut(&variable).expect("a variable");
+            let entry = self.variables.get_mut(&variable).ok_or_else(|| {
+                format!("inference variable {variable:?} is not there (row 15r44c7f)")
+            })?;
             if !entry.lower.contains(&bound) {
                 entry.lower.push(bound);
             }
@@ -167,7 +169,9 @@ impl<'s, 'a> Inference<'s, 'a> {
             {
                 return Ok(false);
             }
-            let entry = self.variables.get_mut(&variable).expect("a variable");
+            let entry = self.variables.get_mut(&variable).ok_or_else(|| {
+                format!("inference variable {variable:?} is not there (row 15r44c7f)")
+            })?;
             let bound = sup.clone();
             if !entry.upper.contains(&bound) {
                 entry.upper.push(bound);
@@ -266,14 +270,18 @@ impl<'s, 'a> Inference<'s, 'a> {
             return Ok(self.add_subtype(&left, &right)? && self.add_subtype(&right, &left)?);
         }
         if let Some(variable) = self.is_variable(&right) {
-            let entry = self.variables.get_mut(&variable).expect("a variable");
+            let entry = self.variables.get_mut(&variable).ok_or_else(|| {
+                format!("inference variable {variable:?} is not there (row 15r44c7f)")
+            })?;
             if !entry.equal.contains(&left) {
                 entry.equal.push(left.clone());
             }
             return Ok(true);
         }
         if let Some(variable) = self.is_variable(&left) {
-            let entry = self.variables.get_mut(&variable).expect("a variable");
+            let entry = self.variables.get_mut(&variable).ok_or_else(|| {
+                format!("inference variable {variable:?} is not there (row 15r44c7f)")
+            })?;
             if !entry.equal.contains(&right) {
                 entry.equal.push(right.clone());
             }

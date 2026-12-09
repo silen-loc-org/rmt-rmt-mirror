@@ -190,7 +190,7 @@ fn expand_with<'a>(
                         crate::lambda::is_function_type(&parameter.ty)
                     }) =>
             {
-                let (slot, descriptor) = code.slot_of(*local);
+                let (slot, descriptor) = code.slot_of(*local)?;
                 reused.push((*id, slot, descriptor));
             }
             Argument::Value(value) => {

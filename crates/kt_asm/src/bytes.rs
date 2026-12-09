@@ -73,11 +73,18 @@ impl ByteVector {
         self
     }
 
-    /// `putUTF8`: the length in bytes and the modified UTF-8 of the string's UTF-16 units.
-    pub fn put_utf8(&mut self, value: &str) -> &mut Self {
+    /// `putUTF8`: the length in bytes and the modified UTF-8 of the string's UTF-16 units. A
+    /// string longer than 65535 bytes does not fit its `u2` length and is an error (row 15r44c7d).
+    pub fn put_utf8(&mut self, value: &str) -> Result<&mut Self, String> {
         let encoded = modified_utf8(value);
-        self.put_short(i32::try_from(encoded.len()).expect("UTF8 string too large"));
-        self.put_bytes(&encoded)
+        let length = u16::try_from(encoded.len()).map_err(|_| {
+            format!(
+                "a string of {} bytes in modified UTF-8 is over the limit of 65535 bytes",
+                encoded.len()
+            )
+        })?;
+        self.data.extend_from_slice(&length.to_be_bytes());
+        Ok(self.put_bytes(&encoded))
     }
 }
 

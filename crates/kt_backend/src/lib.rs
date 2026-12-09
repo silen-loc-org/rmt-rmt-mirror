@@ -563,6 +563,9 @@ fn compile_pass<'a>(
     } else {
         shared.inline_records_for_rerun()
     };
+    if let Some(reason) = shared.take_classpath_error() {
+        return Err(reason);
+    }
     Ok((outputs, rerun))
 }
 

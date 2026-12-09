@@ -146,7 +146,7 @@ pub fn load(
     name: &str,
     descriptor: &str,
 ) -> Result<LibraryMethod, String> {
-    let class = reader::read_class(class_bytes);
+    let class = reader::read_class(class_bytes).map_err(|reason| format!("{part}: {reason}"))?;
     let method = class
         .methods
         .into_iter()
@@ -8668,7 +8668,7 @@ fn inline_lambda_body<'a>(
         // `run { for .. }` as a statement and a returned value are not (probes `p6`, `p7`): refused.
         if loop_tail && (!popped || lambda.receiver.is_none()) {
             return Err(
-                "a lambda whose last statement is a loop, and whose value is used, is not lowered yet (row 15u35f2)"
+                "a lambda whose last statement is a loop, and whose value is used, is not lowered yet (rows 15u35f2, 15u35f3)"
                     .to_owned(),
             );
         }

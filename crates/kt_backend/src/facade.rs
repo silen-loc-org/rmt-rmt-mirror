@@ -2608,7 +2608,7 @@ pub fn lower_function<'a>(
         .filter(|_| !abstract_member && !private)
     {
         if nullability(&value.ty) == Some(NOT_NULL) && !unboxed_result(&value.ty) {
-            let (slot, _) = code.slot_of(*id);
+            let (slot, _) = code.slot_of(*id)?;
             code.insn(Insn::Var(op::ALOAD, i32::from(slot)));
             code.insn(Insn::Ldc(Constant::String(value.name.clone())));
             code.insn(Insn::Method(
@@ -2670,7 +2670,7 @@ pub fn lower_function<'a>(
                 slots.push((slot, code::descriptor(receiver)?));
             }
             for id in &function.body.parameters {
-                slots.push(code.slot_of(*id));
+                slots.push(code.slot_of(*id)?);
             }
             code.tailrec = Some(crate::tailrec::TailRec {
                 head,
@@ -3347,10 +3347,18 @@ pub fn lower_function<'a>(
             } else {
                 0
             }
-            | if fields.boxed_return {
-                OPERATOR_FUNCTION | RETURN_VALUE_STATUS
-            } else if symbol.flags.operator || fields.inherited_operator {
+            // An `invoke` that overrides a function type's is an operator; a source member that overrides a generic
+            // member with a boxed result is not (derived from kotlinc output, probe `gen`: `next(): Int` of `Source<Int>`).
+            | if (fields.boxed_return && symbol.name == "invoke")
+                || symbol.flags.operator
+                || fields.inherited_operator
+            {
                 OPERATOR_FUNCTION
+            } else {
+                0
+            }
+            | if fields.library_override {
+                RETURN_VALUE_STATUS
             } else {
                 0
             },

@@ -108,6 +108,10 @@ pub struct SymbolTable {
     merged: HashMap<(i32, i32), i32>,
     /// `ClassWriter.getCommonSuperClass`: kotlinc's always answers `java/lang/Object`.
     common_super_class: fn(&str, &str) -> String,
+    /// The first size this class cannot hold (row 15r44c7d): a count or a string that does not
+    /// fit its field. The writer keeps going with a placeholder value, and `ClassWriter::to_bytes`
+    /// returns this error instead of the bytes.
+    error: Option<String>,
 }
 
 /// kotlinc's `BinaryClassWriter.getCommonSuperClass`.
@@ -140,6 +144,41 @@ impl SymbolTable {
             uninitialized_index: HashMap::new(),
             merged: HashMap::new(),
             common_super_class: kotlin_common_super_class,
+            error: None,
+        }
+    }
+
+    /// Latches `reason` as the class's error; the first one wins.
+    pub fn fail(&mut self, reason: String) {
+        self.error.get_or_insert(reason);
+    }
+
+    /// The class's error, if one was latched.
+    pub fn take_error(&mut self) -> Option<String> {
+        self.error.take()
+    }
+
+    /// A count or index that a class file writes as `u2`: the value, or 0 with the error latched
+    /// when it does not fit (row 15r44c7d).
+    pub fn short_value(&mut self, value: usize, what: &str) -> i32 {
+        match u16::try_from(value) {
+            Ok(value) => i32::from(value),
+            Err(_) => {
+                self.fail(format!("{what} is {value}, the limit is 65535"));
+                0
+            }
+        }
+    }
+
+    /// A length that a class file writes as `u4`: the value, or 0 with the error latched when it
+    /// does not fit an `int` (row 15r44c7d).
+    pub fn int_value(&mut self, value: usize, what: &str) -> i32 {
+        match i32::try_from(value) {
+            Ok(value) => value,
+            Err(_) => {
+                self.fail(format!("{what} is {value} bytes, the limit is 2147483647"));
+                0
+            }
         }
     }
 
@@ -193,12 +232,16 @@ impl SymbolTable {
     pub fn put_bootstrap_methods(&mut self, output: &mut ByteVector) {
         if self.bootstrap_methods.is_some() {
             let name = self.add_constant_utf8("BootstrapMethods");
-            let methods = self.bootstrap_methods.as_ref().expect("checked above");
-            output
-                .put_short(name)
-                .put_int(i32::try_from(methods.len() + 2).expect("attribute too long"))
-                .put_short(self.bootstrap_method_count)
-                .put_bytes(&methods.data);
+            let size = self
+                .bootstrap_methods
+                .as_ref()
+                .map_or(0, |methods| methods.len());
+            let length = self.int_value(size + 2, "BootstrapMethods attribute");
+            let count = self.short_value(self.bootstrap_method_count as usize, "bootstrap methods");
+            output.put_short(name).put_int(length).put_short(count);
+            if let Some(methods) = &self.bootstrap_methods {
+                output.put_bytes(&methods.data);
+            }
         }
     }
 
@@ -386,9 +429,13 @@ impl SymbolTable {
         if let Some(found) = self.existing(&key) {
             return found.index;
         }
-        self.constant_pool
+        if let Err(reason) = self
+            .constant_pool
             .put_byte(CONSTANT_UTF8_TAG)
-            .put_utf8(value);
+            .put_utf8(value)
+        {
+            self.fail(reason);
+        }
         let index = self.next_index();
         self.insert(
             key,
@@ -508,7 +555,8 @@ impl SymbolTable {
         let handle_index = self.add_constant_method_handle(handle).index;
         let mut entry = ByteVector::new();
         entry.put_short(handle_index);
-        entry.put_short(i32::try_from(argument_indexes.len()).expect("too many arguments"));
+        let argument_count = self.short_value(argument_indexes.len(), "bootstrap method arguments");
+        entry.put_short(argument_count);
         for index in argument_indexes {
             entry.put_short(index);
         }
@@ -540,10 +588,24 @@ impl SymbolTable {
         if let Some(&found) = self.type_index.get(value) {
             return found;
         }
-        let index = i32::try_from(self.types.len()).expect("too many types");
+        let index = self.next_type_index();
         self.types.push(TypeEntry::Type(value.to_owned()));
         self.type_index.insert(value.to_owned(), index);
         index
+    }
+
+    /// The index of the next type entry; past `i32::MAX` it is an error, not a panic.
+    fn next_type_index(&mut self) -> i32 {
+        match i32::try_from(self.types.len()) {
+            Ok(index) => index,
+            Err(_) => {
+                self.fail(format!(
+                    "{} frame types, the limit is 2147483647",
+                    self.types.len()
+                ));
+                0
+            }
+        }
     }
 
     pub fn add_uninitialized_type(&mut self, value: &str, bytecode_offset: i32) -> i32 {
@@ -551,7 +613,7 @@ impl SymbolTable {
         if let Some(&found) = self.uninitialized_index.get(&key) {
             return found;
         }
-        let index = i32::try_from(self.types.len()).expect("too many types");
+        let index = self.next_type_index();
         self.types
             .push(TypeEntry::Uninitialized(value.to_owned(), bytecode_offset));
         self.uninitialized_index.insert(key, index);

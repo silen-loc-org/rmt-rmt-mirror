@@ -62,6 +62,7 @@ const FIELD_PROPERTY_SIGNATURE_FIELD: u32 = 1;
 const FIELD_PROPERTY_SIGNATURE_GETTER: u32 = 3;
 const FIELD_PROPERTY_SIGNATURE_SETTER: u32 = 4;
 const FIELD_TYPE_CLASS_NAME: u32 = 6;
+const FIELD_TYPE_OUTER_TYPE: u32 = 10;
 const FIELD_TYPE_NULLABLE: u32 = 3;
 const FIELD_VALUE_PARAMETER_NAME: u32 = 2;
 const FIELD_VALUE_PARAMETER_TYPE: u32 = 3;
@@ -412,6 +413,8 @@ pub fn encode_class(
     superclass: &str,
     superclass_arguments: &[TypeArgRef],
     superclass_alias: Option<&AliasRef>,
+    // The outer class of an inner superclass, written as the supertype's outer type (`open inner class A` of `Outer`).
+    superclass_outer: Option<&str>,
     interfaces: &[(String, Vec<TypeArgRef>, Option<AliasRef>)],
     // How many of the interfaces are declared before the superclass: the supertypes are written in
     // declaration order (`class A : I1, Base(), I2` lists `I1`, `Base`, `I2`).
@@ -495,6 +498,12 @@ pub fn encode_class(
             supertype.message(FIELD_TYPE_ARGUMENT, type_argument);
         }
         supertype.int32(FIELD_TYPE_CLASS_NAME, superclass_index);
+        if let Some(outer) = superclass_outer {
+            // Derived from kotlinc output (probe `e1`, `inner class B : A(5)`: the supertype's `outer_type` is `Outer`).
+            let mut outer_type = Message::new();
+            outer_type.int32(FIELD_TYPE_CLASS_NAME, strings.class_name_index(outer));
+            supertype.message(FIELD_TYPE_OUTER_TYPE, outer_type);
+        }
         if let Some(alias) = superclass_alias {
             supertype.message(
                 FIELD_TYPE_ABBREVIATED_TYPE,
