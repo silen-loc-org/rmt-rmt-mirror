@@ -10029,7 +10029,8 @@ fn call_member_extension<'a>(
     // when the start line differs). Derived from kotlinc output (`memberextline15s5e`: `line 6` at
     // `invokespecial`, after `line 3` at the dispatch).
     // Kotlin: compiler/ir/backend.jvm/codegen/src/org/jetbrains/kotlin/backend/jvm/codegen/ExpressionCodegen.kt:visitFunctionAccess
-    if matches!(extension, Expr::GetLocal { id, .. } if *id == STACKED) && call_line != 0 {
+    // Any other call marks its line after its arguments too (`ys\n.norm()`: `line 9` at the invoke).
+    if call_line != 0 {
         let mapped = code.map_line(call_line);
         code.line_mark(mapped);
     }
