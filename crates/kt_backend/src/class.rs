@@ -649,6 +649,12 @@ pub fn class<'a>(
             .iter()
             .find(|initialized| initialized.symbol.name == property.name)
             .and_then(|initialized| initialized.getter.as_ref());
+        let getter_locals = checked
+            .property_initializers
+            .iter()
+            .find(|initialized| initialized.symbol.name == property.name)
+            .map(|initialized| initialized.locals.as_slice())
+            .unwrap_or(&[]);
         let getter_field = checked
             .property_initializers
             .iter()
@@ -693,6 +699,7 @@ pub fn class<'a>(
                 descriptor,
                 body,
                 getter_field,
+                getter_locals,
                 facades,
             )?
         };
@@ -2091,6 +2098,7 @@ fn getter_method<'a>(
     descriptor: &str,
     body: Option<&Expr<'a>>,
     getter_field: Option<kt_front::fir::LocalId>,
+    locals: &[kt_front::fir::Local],
     facades: &Module<'a>,
 ) -> Result<MethodNode, String> {
     let mut code = Code::default();
@@ -2098,6 +2106,23 @@ fn getter_method<'a>(
     code.mark(start);
     code.this_local(class, start);
     match body {
+        // A getter whose block has its own statements is a function body: its `return` returns from the
+        // getter, and it has no value of its own on the stack (fixture `getmulti15r19l`). Its `field` is
+        // the member's backing field, as for an expression getter.
+        Some(Expr::Block { statements, .. }) => {
+            code.set_names(locals);
+            code.function_descriptor = format!("(){descriptor}");
+            code.backing_field = getter_field.map(|local| code::BackingField {
+                local,
+                owner: class.to_owned(),
+                name: property.name.clone(),
+                descriptor: descriptor.to_owned(),
+                is_static: code::is_object_class(class),
+            });
+            let lowered = code::block_statements(&mut code, facades, statements);
+            code.backing_field = None;
+            lowered?;
+        }
         // A getter written as `get() = expr` returns the expression. Its `field` is the member's backing
         // field, static in an object (fixture `getblock15r19k`).
         Some(expr) => {
@@ -3165,6 +3190,7 @@ fn enum_class<'a>(
             &descriptor,
             None,
             None,
+            &[],
             facades,
         )?;
         getter.signature = generic_property_signature(&property.ty, &[], facades)?
@@ -6093,6 +6119,7 @@ fn anonymous_class<'a>(
             &descriptor,
             None,
             None,
+            &[],
             facades,
         )?;
         method.invisible_annotations.clear();

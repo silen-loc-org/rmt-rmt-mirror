@@ -431,6 +431,17 @@ impl<'s, 'a> Checker<'s, 'a> {
                     self.error(*line, "`return` outside a function");
                     return Ok(Checker::error_expr(*line));
                 };
+                // A `return` in a lambda of a getter's block leaves the getter through the lambda (an inline
+                // call's body). The back end does not lower that (row 15r19l): refused, not written.
+                if self.targets[index].label.as_deref() == Some("get")
+                    && self.targets[index + 1..]
+                        .iter()
+                        .any(|t| self.lambda_keys_contains(t.key))
+                {
+                    return Err(format!(
+                        "{line}: a `return` out of a lambda in a custom getter is not lowered yet (row 15r19l)"
+                    ));
+                }
                 let target_key = self.targets[index].key;
                 let expected = self.targets[index].expected.clone();
                 let value = match value {

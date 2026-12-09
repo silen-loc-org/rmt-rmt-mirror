@@ -7092,10 +7092,23 @@ fn enum_value_of<'a>(
         } else {
             None
         };
+        // The marker is named after the type parameter (`E` for `enumValueOf<E>`), as kotlinc writes it
+        // Kotlin: compiler/backend/src/org/jetbrains/kotlin/codegen/inline/ReifiedTypeInliner.kt:processReifyMarker
+        // (the marker's string names the parameter; fixture `reifiedname15r35aq`).
+        let marker_name = match argument {
+            Type::Param { id, .. } => code
+                .type_names
+                .iter()
+                .find(|(param, _)| param == id)
+                .map(|(_, name)| name.clone()),
+            _ => None,
+        };
         code.push_int(5);
         code.reified_marker = true;
         code.reified_enum = true;
-        code.insn(Insn::Ldc(Constant::String("T".to_owned())));
+        code.insn(Insn::Ldc(Constant::String(
+            marker_name.unwrap_or_else(|| "T".to_owned()),
+        )));
         code.insn(Insn::Method(
             op::INVOKESTATIC,
             "kotlin/jvm/internal/Intrinsics".to_owned(),
@@ -7145,6 +7158,9 @@ fn enum_values<'a>(
     };
     // A type argument that is itself a type parameter of the function being compiled (a copy made in
     // another reified inline function, `Header.enum<T>()`) stays reified, under its own name.
+    // A type parameter that is not bound here is named by the marker's own parameter (`E` for
+    // `enumValues<E>()`), as kotlinc writes it. Kotlin: compiler/backend/src/org/jetbrains/kotlin/codegen/inline/ReifiedTypeInliner.kt:processReifyMarker
+    // (fixture `reifiedname15r35aq2`).
     let (class, marker_name) = match class {
         Some(Type::Param { id, .. }) => (
             None,
@@ -7153,7 +7169,18 @@ fn enum_values<'a>(
                 .find(|(param, _)| *param == id)
                 .map(|(_, name)| name.clone()),
         ),
-        other => (other, None),
+        Some(other) => (Some(other), None),
+        None => (
+            None,
+            match argument {
+                Type::Param { id, .. } => code
+                    .type_names
+                    .iter()
+                    .find(|(param, _)| param == id)
+                    .map(|(_, name)| name.clone()),
+                _ => None,
+            },
+        ),
     };
     match class {
         Some(class) => {

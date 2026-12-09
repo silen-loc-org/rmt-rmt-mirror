@@ -745,7 +745,30 @@ fn property_getter<'a>(
             ));
         }
     }
+    // A getter whose block has its own statements returns from its own `return`s (fixture `getmulti15r19l`).
+    let block_getter = matches!(&property.getter, Some(Expr::Block { .. }));
     match &property.getter {
+        Some(Expr::Block { statements, .. }) => {
+            code.owner = facade.to_owned();
+            code.function_name = format!("_get_{}_", property.symbol.name);
+            code.enclosing_method = Some(name.clone());
+            code.function_descriptor = method_descriptor.clone();
+            if let Origin::Source { file } = &property.symbol.origin {
+                code.file = *file;
+            }
+            code.set_names(&property.locals);
+            code.initializer_copy = Some(("special".to_owned(), name.clone()));
+            code.backing_field = property.getter_field.map(|local| code::BackingField {
+                local,
+                owner: facade.to_owned(),
+                name: property.symbol.name.clone(),
+                descriptor: descriptor.to_owned(),
+                is_static: true,
+            });
+            let lowered = code::block_statements(&mut code, facades, statements);
+            code.backing_field = None;
+            lowered?;
+        }
         // A getter written as an expression reads the file's static field as `field` (fixture `topget15r19k`).
         Some(getter) => {
             code.owner = facade.to_owned();
@@ -789,7 +812,9 @@ fn property_getter<'a>(
             ));
         }
     }
-    code.return_value(descriptor);
+    if !block_getter {
+        code.return_value(descriptor);
+    }
     let end = code.new_label();
     code.mark(end);
     let signature = if let Some(ret_sig) = generic_property_signature(&property.symbol.ty, &[])? {

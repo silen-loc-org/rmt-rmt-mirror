@@ -1034,15 +1034,11 @@ fn reference_value_of<'a>(
     // A bound extension takes the defaults of its parameters through `$default`, as a member does, so it is
     // not `is_library_reference` (which refuses a default), but its receiver and parameters are references.
     let bound_extension_ok = bound_extension
+        && function.receiver.as_ref().is_some()
         && function
-            .receiver
-            .as_ref()
-            .is_some_and(|receiver| code::descriptor(receiver).is_ok_and(|d| is_reference(&d)))
-        && function.params.iter().all(|parameter| {
-            parameter.vararg_element.is_none()
-                && (parameter.has_default
-                    || code::parameter_descriptor(parameter).is_ok_and(|d| is_reference(&d)))
-        });
+            .params
+            .iter()
+            .all(|parameter| parameter.vararg_element.is_none());
     if (function.receiver.is_some() && !is_library_reference(function) && !bound_extension_ok)
         || (function.flags.jvm_static && bound.is_none())
     {
@@ -1266,7 +1262,12 @@ fn reference_value_of<'a>(
             let local = matches!(receiver, kt_front::fir::Expr::GetLocal { .. });
             let checked = matches!(receiver.ty(), Type::Flexible(..))
                 || matches!(receiver.ty(), Type::Class { nullable: true, .. });
-            code::expression(code, facades, receiver)?;
+            let pushed = code::expression(code, facades, receiver)?;
+            if !is_reference(&pushed) && pushed != "V" {
+                // A primitive receiver is boxed, as the constructor takes an `Object` (`Integer.valueOf`).
+                // Kotlin: compiler/ir/backend.jvm/lower/src/org/jetbrains/kotlin/backend/jvm/lower/FunctionReferenceLowering.kt:FunctionReferenceBuilder.build
+                crate::lambda::box_value(code, &pushed);
+            }
             if !checked {
                 // A value of a Kotlin type that is not null is not checked.
             } else if local {
@@ -1759,13 +1760,24 @@ fn reference_class<'a>(
                 OBJECT.to_owned(),
             ));
             // A bound extension's receiver is cast to the extension's receiver class, not to its facade.
-            let receiver_class = match (&function.owner, &function.receiver) {
-                (Owner::Package { .. }, Some(Type::Class { id, .. })) => {
-                    code::jvm_name(&id.internal_name())
-                }
-                _ => class.owner.to_owned(),
-            };
-            invoke.insn(Insn::Type(op::CHECKCAST, receiver_class));
+            // A primitive receiver is unboxed from the `Object` field, as kotlinc does (`Number.intValue`).
+            // Kotlin: compiler/ir/backend.jvm/lower/src/org/jetbrains/kotlin/backend/jvm/lower/FunctionReferenceLowering.kt:FunctionReferenceBuilder.createInvokeMethod
+            let receiver_descriptor = function
+                .receiver
+                .as_ref()
+                .and_then(|receiver| code::descriptor(receiver).ok())
+                .filter(|descriptor| !is_reference(descriptor));
+            if let Some(descriptor) = receiver_descriptor.filter(|_| bound_extension) {
+                crate::lambda::unbox_result(&mut invoke, &descriptor)?;
+            } else {
+                let receiver_class = match (&function.owner, &function.receiver) {
+                    (Owner::Package { .. }, Some(Type::Class { id, .. })) => {
+                        code::jvm_name(&id.internal_name())
+                    }
+                    _ => class.owner.to_owned(),
+                };
+                invoke.insn(Insn::Type(op::CHECKCAST, receiver_class));
+            }
             invoke.line(class.line);
         }
         for (slot, (parameter, _)) in slots.iter().zip(&parameters) {

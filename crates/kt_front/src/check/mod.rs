@@ -2213,7 +2213,15 @@ impl<'s, 'a> Checker<'s, 'a> {
                     },
                     _ => None,
                 };
-                if is_getter && returned.is_none() && matches!(written, FunctionBody::Block(_)) {
+                // A getter whose block has more statements is a function body of its own (own return
+                // target, own locals, `field` the backing field, fixture `getmulti15r19l`). Without a
+                // declared type or an initializer its type is not known: refused.
+                if is_getter
+                    && returned.is_none()
+                    && matches!(written, FunctionBody::Block(_))
+                    && !declared
+                    && declaration.initializer.is_none()
+                {
                     return Err(format!(
                         "{}: a custom getter body is not lowered yet (row 15r19l)",
                         symbol.name
@@ -2269,6 +2277,7 @@ impl<'s, 'a> Checker<'s, 'a> {
                     returned: Vec::new(),
                 });
                 let field = self.declare_local("field", ty.clone(), LocalKind::Var, accessor.line);
+                let expected_block = (getter && declared).then(|| ty.clone());
                 if let Some(value) = expression {
                     let expected = if getter && declared {
                         Some(ty.clone())
@@ -2300,6 +2309,31 @@ impl<'s, 'a> Checker<'s, 'a> {
                             field,
                         });
                     }
+                } else if let FunctionBody::Block(block) = written
+                    && getter
+                {
+                    // A getter block with its own statements: its `return` is the getter's target.
+                    let lambdas_before = self.lambda_keys.len();
+                    let checked = self.block(block, expected_block.as_ref(), true)?;
+                    let Expr::Block { statements, .. } = &checked else {
+                        unreachable!("a block checks to a block")
+                    };
+                    // A lambda in the block (an inline call's `this` capture, `run { field + 1 }`) is written
+                    // without kotlinc's `checkcast` of `this` (row 15r19o): refused until that is lowered.
+                    let lambda = self.lambda_keys.len() != lambdas_before;
+                    // The last statement must not fall through: a `return`, a `throw`, or an `if`/`when`
+                    // whose branches all return (type `Nothing`). Any other value is refused.
+                    let ends = matches!(statements.last(), Some(fir::Statement::Expr(last)) if crate::relations::is_nothing(&last.ty()));
+                    if !ends || lambda {
+                        return Err(format!(
+                            "{}: a custom getter body is not lowered yet (row 15r19l)",
+                            symbol.name
+                        ));
+                    }
+                    if declaration.initializer.is_some() {
+                        self.last_getter_field = Some(field);
+                    }
+                    self.last_getter = Some(checked);
                 } else if let FunctionBody::Block(block) = written {
                     // Only a setter gets here: a block getter is refused above.
                     let checked = self.block(block, None, true)?;
