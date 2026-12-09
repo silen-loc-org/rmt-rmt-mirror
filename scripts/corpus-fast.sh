@@ -10,6 +10,13 @@ source "$(dirname "$0")/env.sh"
 
 rmt=${RMT:-$PWD/target/release/rmt}
 work=${WORK:-$PWD/target/corpus-fast}
+if [[ -z ${RMT:-} ]]; then
+  if ! rmt=$(rmt_private_copy "$rmt"); then
+    echo "corpus-fast: rmt binary not found at $PWD/target/release/rmt (run 'mise run build' first)" >&2
+    exit 2
+  fi
+  trap 'rm -f "$rmt"' EXIT
+fi
 if [[ ! -x "$rmt" ]]; then
   echo "corpus-fast: rmt binary not found at $rmt (run 'mise run build' first)" >&2
   exit 2

@@ -548,6 +548,9 @@ pub struct Code<'a> {
     pub(crate) outer_receivers: Vec<(Option<u16>, Option<u32>)>,
     /// The slots of platform-typed locals already checked not null (`check_platform_local`).
     pub(crate) checked_platform_slots: HashSet<i32>,
+    /// The parameters of a lambda converted to a Java SAM method, which are platform types though the
+    /// front end gives them a non-null type (`check_platform_local`).
+    pub(crate) platform_parameters: HashSet<LocalId>,
     /// The end of the parameter slots of the inlined lambda lowered last, which an expansion that keeps
     /// its parameters' slots keeps too.
     pub(crate) lambda_parameters_end: u16,
@@ -3728,6 +3731,29 @@ pub(crate) fn return_descriptor(ty: &Type) -> Result<String, String> {
     if is_nothing(ty) {
         return Ok("Ljava/lang/Void;".to_owned());
     }
+    // A function whose result is a platform type of a Java wrapper (`fun a() = Integer.valueOf(3)`, `Int!`)
+    // returns the wrapper: kotlinc declares `Ljava/lang/Integer;`.
+    // Kotlin: compiler/ir/backend.jvm/src/org/jetbrains/kotlin/backend/jvm/mapping/MethodSignatureMapper.kt:mapReturnType
+    if let Type::Flexible(lower, _) = ty
+        && let Type::Class {
+            id,
+            nullable: false,
+            ..
+        } = lower.as_ref()
+        && matches!(
+            id.internal_name().as_str(),
+            "kotlin/Int"
+                | "kotlin/Long"
+                | "kotlin/Boolean"
+                | "kotlin/Double"
+                | "kotlin/Float"
+                | "kotlin/Char"
+                | "kotlin/Short"
+                | "kotlin/Byte"
+        )
+    {
+        return descriptor(&lower.as_ref().clone().with_nullable(true));
+    }
     descriptor(ty)
 }
 
@@ -3980,6 +4006,35 @@ fn expression_value<'a>(
         code.insns.remove(length);
         pushed = wanted;
     }
+    // A Java call whose class file returns the wrapper of a primitive (`Integer.valueOf` is `Int!`) is read as
+    // the primitive, with the wrapper's accessor (`intValue`), as kotlinc reads it.
+    // `Integer.valueOf` of a primitive is known non-null, so its unboxing is dropped with its boxing (kotlinc
+    // writes `iconst_3; ireturn`); any other platform result is checked under the call's text, as `a()` is.
+    if let Expr::Call { function, .. } = expr
+        && matches!(function.origin, Origin::Java)
+        && let Ok(wanted) = descriptor(&expr.ty())
+        && !wanted.starts_with('L')
+        && pushed.starts_with('L')
+        && crate::lambda::boxed(&wanted) == pushed
+    {
+        if function.name == "valueOf" {
+            pushed = unbox_wrapper(code, &wanted);
+        } else {
+            code.op(op::DUP);
+            code.insn(Insn::Ldc(Constant::String(format!(
+                "{}(...)",
+                function.name
+            ))));
+            code.insn(Insn::Method(
+                op::INVOKESTATIC,
+                "kotlin/jvm/internal/Intrinsics".to_owned(),
+                "checkNotNullExpressionValue".to_owned(),
+                "(Ljava/lang/Object;Ljava/lang/String;)V".to_owned(),
+                false,
+            ));
+            pushed = crate::lambda::unbox_result(code, &wanted)?;
+        }
+    }
     // A local of a platform type of a primitive wrapper (`AtomicReference<Boolean>.get()`) is
     // stored as the wrapper, checked to it, and unboxed at each use (`booleanValue`), as kotlinc has it.
     // Kotlin: compiler/ir/backend.jvm/codegen/src/org/jetbrains/kotlin/backend/jvm/codegen/ExpressionCodegen.kt:visitVariable
@@ -4032,6 +4087,28 @@ fn expression_value<'a>(
             let inline = function.flags.inline && function.flags.body_class.is_some();
             if inline {
                 code.line_after_expansion = false;
+            }
+            // A platform result of a Java generic member (`Function<String, Int>.apply`) is checked under the
+            // call's text before it is unboxed (kotlinc: `dup; checkNotNullExpressionValue("apply(...)")`).
+            if let Expr::Call { function, .. } = expr
+                && matches!(function.origin, Origin::Java)
+                && matches!(
+                    function.return_type,
+                    Type::Flexible(..) | Type::Param { .. }
+                )
+            {
+                code.op(op::DUP);
+                code.insn(Insn::Ldc(Constant::String(format!(
+                    "{}(...)",
+                    function.name
+                ))));
+                code.insn(Insn::Method(
+                    op::INVOKESTATIC,
+                    "kotlin/jvm/internal/Intrinsics".to_owned(),
+                    "checkNotNullExpressionValue".to_owned(),
+                    "(Ljava/lang/Object;Ljava/lang/String;)V".to_owned(),
+                    false,
+                ));
             }
             let unboxed = crate::lambda::unbox_result(code, &wanted);
             // That line is kotlinc's mark after the expansion: a constant compared next marks
@@ -5726,6 +5803,29 @@ fn expression_inner<'a>(
             reified,
             ..
         } => kclass_value(code, class, reified.as_deref()),
+        // `x::class` of a bound value: the value's runtime class (`Object.getClass`), then its `KClass`.
+        // Kotlin: compiler/ir/backend.jvm/codegen/src/org/jetbrains/kotlin/backend/jvm/codegen/ExpressionCodegen.kt:visitClassReference
+        Expr::ClassLiteral {
+            bound: Some(bound),
+            ..
+        } => {
+            expression(code, facades, bound)?;
+            code.insn(Insn::Method(
+                op::INVOKEVIRTUAL,
+                "java/lang/Object".to_owned(),
+                "getClass".to_owned(),
+                "()Ljava/lang/Class;".to_owned(),
+                false,
+            ));
+            code.insn(Insn::Method(
+                op::INVOKESTATIC,
+                "kotlin/jvm/internal/Reflection".to_owned(),
+                "getOrCreateKotlinClass".to_owned(),
+                "(Ljava/lang/Class;)Lkotlin/reflect/KClass;".to_owned(),
+                false,
+            ));
+            Ok("Lkotlin/reflect/KClass;".to_owned())
+        }
         Expr::GetProperty {
             property: kt_front::fir::PropertyTarget::Property(symbol),
             extension: Some(receiver),
@@ -7563,15 +7663,6 @@ fn package_property<'a>(
     let lateinit_getter =
         symbol.is_lateinit && symbol.visibility != kt_front::symbols::Visibility::Private;
     let computed = computed || lateinit_getter;
-    if symbol.is_lateinit
-        && symbol.visibility == kt_front::symbols::Visibility::Private
-        && (file != code.file || code.owner != facade)
-    {
-        return Err(format!(
-            "private lateinit property {} read from another class is not lowered yet (row 15r19m)",
-            symbol.name
-        ));
-    }
     if delegated && symbol.visibility == kt_front::symbols::Visibility::Private {
         // A private delegated property has no getter: its `Lazy` field is read, and its value unwrapped.
         code.insn(Insn::Field(
@@ -7606,6 +7697,10 @@ fn package_property<'a>(
             format!("(){descriptor}"),
             false,
         ));
+        // The accessor returns the field unchecked: the `lateinit` check is at the read (fixture `lateinit15r19q_d`).
+        if symbol.is_lateinit {
+            lateinit_read_check(code, &symbol.name);
+        }
     } else if file == code.file && !delegated && !computed {
         code.insn(Insn::Field(
             op::GETSTATIC,
@@ -7770,7 +7865,10 @@ fn set_source_property<'a>(
     // A property with a custom setter is assigned through the setter, from inside its class too; a
     // private one is called without virtual dispatch (`invokespecial`, fixture `setbody15r19j`).
     // A `lateinit` property is assigned through its setter from inside its class too (fixture `lateinit15r19m`).
-    if (has_custom_setter(symbol) || symbol.is_lateinit) && (inside || in_object) {
+    // A private `lateinit` property has no setter: its field is assigned directly (fixture `lateinit15r19q_a`).
+    let lateinit_setter =
+        symbol.is_lateinit && symbol.visibility != kt_front::symbols::Visibility::Private;
+    if (has_custom_setter(symbol) || lateinit_setter) && (inside || in_object) {
         load_setter_receiver(code, facades, receiver, owner)?;
         let pushed = expression(code, facades, value)?;
         checkcast_parameter(code, value, &pushed, &symbol.ty)?;
@@ -7877,20 +7975,33 @@ fn set_package_property<'a>(
     let pushed = expression(code, facades, value)?;
     checkcast_parameter(code, value, &pushed, &symbol.ty)?;
     // A private `lateinit` property is assigned in its own class only (fixture `lateinit15r19m`).
-    if symbol.is_lateinit
-        && symbol.visibility == kt_front::symbols::Visibility::Private
-        && (file != code.file || code.owner != facade)
-    {
-        return Err(format!(
-            "private lateinit property {} assigned from another class is not lowered yet (row 15r19m)",
-            symbol.name
-        ));
-    }
     // A top-level property with a custom setter is assigned through the setter, in its file too. A public
     // `lateinit` property is assigned through its setter, which kotlinc calls (fixture `lateinit15r19m`).
     let lateinit_setter =
         symbol.is_lateinit && symbol.visibility != kt_front::symbols::Visibility::Private;
-    if file == code.file && !has_custom_setter(symbol) && !lateinit_setter {
+    // A private top-level property assigned from another class of its file goes through the facade's
+    // static setter (`access$setHidden$p`, fixture `lateinit15r19q_d`).
+    if file == code.file
+        && symbol.visibility == kt_front::symbols::Visibility::Private
+        && code.owner != facade
+    {
+        facades.request_member_at(
+            &facade,
+            crate::access::Synthetic::StaticFieldSet {
+                field: symbol.name.clone(),
+                descriptor: descriptor.clone(),
+            },
+            code.last_line().unwrap_or(u32::MAX),
+            code.static_initializer,
+        );
+        code.insn(Insn::Method(
+            op::INVOKESTATIC,
+            facade,
+            crate::access::field_setter_accessor(&symbol.name),
+            format!("({descriptor})V"),
+            false,
+        ));
+    } else if file == code.file && !has_custom_setter(symbol) && !lateinit_setter {
         code.insn(Insn::Field(
             op::PUTSTATIC,
             facade,
@@ -8196,12 +8307,15 @@ fn get_property<'a>(
     // A property with a custom getter is read through it, inside its class too, private or not: a private
     // getter with `invokespecial` (kotlinc, derived from kotlinc output, probes of `show() = y + 1`).
     // A `lateinit` property is read through its getter inside its class too: the getter checks it (fixture `lateinit15r19m`).
+    // A private one has no getter: its field is read and checked where it is read (fixture `lateinit15r19q_a`).
+    let private_lateinit =
+        symbol.is_lateinit && symbol.visibility == kt_front::symbols::Visibility::Private;
     let through_getter = (code.public_inline
         && symbol.visibility != kt_front::symbols::Visibility::Private
         && matches!(receiver, Expr::This { .. })
         && code.this_class.as_deref() == Some(owner.as_str()))
         || has_custom_getter(symbol)
-        || symbol.is_lateinit;
+        || (symbol.is_lateinit && !private_lateinit);
     let overriding = symbol
         .declaration
         .is_some_and(|d| d.modifiers.has("override"))
@@ -8288,6 +8402,9 @@ fn get_property<'a>(
             symbol.name.clone(),
             descriptor.clone(),
         ));
+        if private_lateinit {
+            lateinit_read_check(code, &symbol.name);
+        }
     } else if inside {
         load_this(code, class)?;
         code.insn(Insn::Field(
@@ -8296,6 +8413,9 @@ fn get_property<'a>(
             symbol.name.clone(),
             descriptor.clone(),
         ));
+        if private_lateinit {
+            lateinit_read_check(code, &symbol.name);
+        }
     } else if through_value && is_object_class(&owner) {
         object_field_receiver(code, facades, symbol, receiver)?;
         code.insn(Insn::Field(
@@ -8304,6 +8424,9 @@ fn get_property<'a>(
             symbol.name.clone(),
             descriptor.clone(),
         ));
+        if private_lateinit {
+            lateinit_read_check(code, &symbol.name);
+        }
     } else if through_value {
         expression(code, facades, receiver)?;
         code.insn(Insn::Field(
@@ -8312,6 +8435,9 @@ fn get_property<'a>(
             symbol.name.clone(),
             descriptor.clone(),
         ));
+        if private_lateinit {
+            lateinit_read_check(code, &symbol.name);
+        }
     } else if private_field {
         // A private field read from another class goes through the owner's static accessor.
         expression(code, facades, receiver)?;
@@ -8838,7 +8964,11 @@ pub(crate) fn reified_platform_cast(code: &mut Code<'_>, pushed: &str) {
 /// extension receiver is checked with `Intrinsics.checkNotNull` before its load, the first time
 /// only: kotlinc's `RedundantNullCheckMethodTransformer` drops the later checks of the same local.
 pub(crate) fn check_platform_local(code: &mut Code<'_>, value: &Expr<'_>, receiver_type: &Type) {
-    if is_nullable(receiver_type) || !matches!(value.ty(), Type::Flexible(..)) {
+    let platform_parameter =
+        matches!(value, Expr::GetLocal { id, .. } if code.platform_parameters.contains(id));
+    if is_nullable(receiver_type)
+        || !(platform_parameter || matches!(value.ty(), Type::Flexible(..)))
+    {
         return;
     }
     check_platform_slot(code);
@@ -9281,6 +9411,20 @@ fn spread_array<'a>(
 /// which emits no line of its own, so kotlinc sets the call's line at the call instead.
 fn starts_with_empty_vararg<'a>(args: &[Argument<'a>]) -> bool {
     matches!(args.first(), Some(Argument::Vararg(elements, _)) if elements.is_empty())
+}
+
+/// A `T::class` value (a `KClass` through `Reflection.getOrCreateKotlinClass`, not `T::class.java`).
+/// It marks no line at its start: its line is marked after the value, at the instruction that
+/// takes it (the `return`'s `areturn`, the local's store), as kotlinc has it.
+// Kotlin: compiler/ir/backend.jvm/codegen/src/org/jetbrains/kotlin/backend/jvm/codegen/ExpressionCodegen.kt:visitClassReference
+pub(crate) fn is_unbound_class(expr: &Expr<'_>) -> bool {
+    matches!(expr, Expr::ClassLiteral { bound: None, .. })
+}
+
+/// A `return` of a `T::class` value: its line is left to the `return` (see `is_unbound_class`).
+// Kotlin: compiler/ir/backend.jvm/codegen/src/org/jetbrains/kotlin/backend/jvm/codegen/ExpressionCodegen.kt:visitReturn
+fn is_unbound_class_return(expr: &Expr<'_>) -> bool {
+    matches!(expr, Expr::Return { value: Some(value), .. } if is_unbound_class(value))
 }
 
 /// Whether an expression is a call that starts with an empty `vararg` argument.
@@ -10842,7 +10986,7 @@ fn call_member<'a>(
     let mut descriptor = if boxed_invoke {
         boxed_function_descriptor(function)?
     } else {
-        function_descriptor(function)?
+        java_member_descriptor(function)?
     };
     // A `super` call is not virtual; any other call goes to the receiver's static class, as kotlinc
     // names it even for a member inherited from a superclass.
@@ -11193,7 +11337,10 @@ fn call_static_member<'a>(
         let mapped = code.map_line(call_line);
         code.line_mark(mapped);
     }
-    let descriptor = function_descriptor(function)?;
+    // A Java member is called with the descriptor of its class file (`Integer.valueOf:(I)Ljava/lang/Integer;`),
+    // not the one its Kotlin types map to: a `java.lang.Integer` result is the platform type `Int!`.
+    // Kotlin: compiler/ir/backend.jvm/src/org/jetbrains/kotlin/backend/jvm/mapping/MethodSignatureMapper.kt:mapReturnType
+    let descriptor = java_member_descriptor(function)?;
     let close = descriptor
         .rfind(')')
         .expect("a descriptor has a closing parenthesis");
@@ -11222,6 +11369,15 @@ fn call_static_member<'a>(
         ));
     }
     Ok(return_part.to_owned())
+}
+
+/// The descriptor of a function as the JVM calls it: a Java member's is the class file's own, the
+/// descriptor of its Kotlin types otherwise.
+fn java_member_descriptor(function: &FunctionSymbol<'_>) -> Result<String, String> {
+    match (&function.origin, &function.jvm_descriptor) {
+        (Origin::Java, Some(descriptor)) => Ok(descriptor.clone()),
+        _ => function_descriptor(function),
+    }
 }
 
 /// A library extension function: a static method of its facade whose first parameter is the
@@ -11521,7 +11677,7 @@ fn call_static<'a>(
 ) -> Result<String, String> {
     let mask = arguments_with_lines(code, facades, function, args, call_line, true, true)?;
     no_defaults(mask, &function.name)?;
-    let descriptor = function_descriptor(function)?;
+    let descriptor = java_member_descriptor(function)?;
     code.insn(Insn::Method(
         op::INVOKESTATIC,
         owner.to_owned(),
@@ -11633,9 +11789,13 @@ fn println<'a>(
     // A value an anonymous object captured is its field, which is computed first as other values
     // are (derived from kotlinc output, `anondelegjava15s1a2`).
     // A custom setter's backing field is read as a value that is computed first (`getfield; istore_2`).
+    // A local of a platform type of a primitive (`val x = Integer.valueOf(3)`) is unboxed to be passed, so it
+    // goes through a temporary as a computed value does (kotlinc: `iload_0; istore_1; getstatic; iload_1`).
     if matches!(value, Expr::GetLocal { id, .. }
         if (code.slots.contains_key(id) || !code.captured_fields.contains_key(id))
             && !code.backing_field.as_ref().is_some_and(|field| field.local == *id))
+        && !(matches!(value.ty(), Type::Flexible(..))
+            && descriptor(&value.ty()).is_ok_and(|d| !d.starts_with('L')))
     {
         out(code);
         let pushed = expression(code, facades, value)?;
@@ -11653,6 +11813,33 @@ fn println<'a>(
     } else {
         pushed
     };
+    // A call of a platform type of a primitive (`a()` of `Int!`, its declared result the wrapper) is read as
+    // the primitive for `println(Int)`, which kotlinc picks: `dup; checkNotNullExpressionValue("a(...)")`,
+    // `checkcast Number; intValue`.
+    // Kotlin: compiler/fir/resolve/src/org/jetbrains/kotlin/fir/resolve/calls/ (println overload of a platform Int)
+    let pushed = match value {
+        Expr::Call { function, .. }
+            if !matches!(function.origin, Origin::Java)
+                && let Ok(wanted) = descriptor(&value.ty())
+                && !wanted.starts_with('L')
+                && pushed == crate::lambda::boxed(&wanted) =>
+        {
+            code.op(op::DUP);
+            code.insn(Insn::Ldc(Constant::String(format!(
+                "{}(...)",
+                function.name
+            ))));
+            code.insn(Insn::Method(
+                op::INVOKESTATIC,
+                "kotlin/jvm/internal/Intrinsics".to_owned(),
+                "checkNotNullExpressionValue".to_owned(),
+                "(Ljava/lang/Object;Ljava/lang/String;)V".to_owned(),
+                false,
+            ));
+            crate::lambda::unbox_result(code, &wanted)?
+        }
+        _ => pushed,
+    };
     // A value of a function of the module that is inlined ends with a `nop` (its expansion has a nested one or a
     // lambda), and kotlinc keeps such a value in a temporary too.
     let inlined_value = matches!(
@@ -11662,6 +11849,9 @@ fn println<'a>(
     );
     if is_primitive_int(&pushed)
         || matches!(pushed.as_str(), "J" | "D")
+        || (matches!(value, Expr::GetLocal { .. })
+            && matches!(value.ty(), Type::Flexible(..))
+            && width_one(&pushed))
         || (is_control_flow(value)
             && width_one(&pushed)
             && (matches!(value, Expr::When { .. }) || !pushed.starts_with('L')))
@@ -14684,7 +14874,7 @@ fn statement_after<'a>(
         // A local function is lowered with its file's methods, before the body that calls it.
         Statement::Function { .. } => Ok(()),
         Statement::Expr(expr) => {
-            if !is_empty_vararg_call(expr) {
+            if !is_empty_vararg_call(expr) && !is_unbound_class_return(expr) {
                 if after_unit {
                     code.statement_line(expr.line());
                 } else {
@@ -14737,10 +14927,14 @@ fn statement_after<'a>(
             value: Some(value),
             line: declaration_line,
         } => {
-            if after_unit {
-                code.statement_line(value.line());
-            } else {
-                code.line(value.line());
+            // A `T::class` value takes its line after the value is computed, at the store (see
+            // `is_unbound_class_return`), not at the statement's start.
+            if !is_unbound_class(value) {
+                if after_unit {
+                    code.statement_line(value.line());
+                } else {
+                    code.line(value.line());
+                }
             }
             // A local without a declared function type takes the reference's own `KFunction` type.
             let inferred = matches!(code.types.get(id), Some(Type::Class { id, .. }) if id.package == "kotlin.reflect");
@@ -14836,6 +15030,9 @@ fn statement_after<'a>(
                 }
             };
             code.marker_local = None;
+            if is_unbound_class(value) {
+                code.line(value.line());
+            }
             // A reordered argument's temporary of a non-null type checks a platform value (`named =
             // Duration.between(..)`), as kotlinc's temporary holds it with its not-null cast.
             if code

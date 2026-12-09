@@ -241,6 +241,15 @@ pub(crate) fn lambda_return(ty: &Type) -> Result<String, String> {
     }
 }
 
+/// Whether a result type is a type parameter (possibly platform-typed): it is erased to its bound.
+fn returns_type_parameter(ty: &Type) -> bool {
+    match ty {
+        Type::Param { .. } => true,
+        Type::Flexible(lower, _) => matches!(lower.as_ref(), Type::Param { .. }),
+        _ => false,
+    }
+}
+
 /// The boxed descriptor of a value descriptor, as a generic type argument or a bootstrap type sees
 /// it: a primitive is its wrapper class.
 pub fn boxed(descriptor: &str) -> String {
@@ -626,6 +635,11 @@ pub(crate) fn checkcast_result(
     if pushed == wanted {
         return Ok(());
     }
+    // A primitive result of a lambda whose SAM returns a type parameter is boxed (`Integer.valueOf`).
+    if !pushed.starts_with('L') && boxed(pushed) == wanted {
+        box_value(code, pushed);
+        return Ok(());
+    }
     if !(pushed.starts_with('L') && wanted.starts_with('L')) {
         return Err("a lambda body does not have the type of its function type".to_owned());
     }
@@ -877,6 +891,17 @@ pub fn lambda<'a>(
         }
         parameter_descriptors.push(descriptor);
     }
+    // A platform parameter given to a non-null receiver is checked there (`it.isEmpty()`), as kotlinc
+    // checks an `IMPLICIT_NOTNULL` value; derived from kotlinc output, `platit15s4i3`. The parameter is
+    // a platform type when the lambda is a Java SAM's, or when its function type declares it so
+    // (`HashSet.removeIf`, `check/call.rs`).
+    // Kotlin: compiler/ir/backend.jvm/lower/src/org/jetbrains/kotlin/backend/jvm/lower/TypeOperatorLowering.kt:visitTypeOperator
+    let platform_declared = sam_parameters_platform(lambda);
+    for (id, ty) in lambda.parameters.iter().zip(declared) {
+        if platform_declared || matches!(ty, Type::Flexible(..)) {
+            body.platform_parameters.insert(*id);
+        }
+    }
     // A non-null reference parameter is checked on entry, as a parameter of a function is; so is
     // one of a type parameter whose bound is not nullable (`IN : Any`). A lambda converted to a Java
     // SAM method (`Predicate<Key> { it.name }`) has platform parameters, not checked.
@@ -915,8 +940,17 @@ pub fn lambda<'a>(
         .sam
         .as_ref()
         .is_some_and(|(_, sam)| code::function_descriptor(sam).is_ok_and(|d| d.ends_with(")V")));
+    // A SAM of a generic member (`Function<String, Int>.apply`) returns its type parameter, erased to `Object`,
+    // so the lambda's primitive result is boxed in its method (`func$lambda$0(String)Integer`, `Integer.valueOf`).
+    // Kotlin: compiler/ir/backend.jvm/src/org/jetbrains/kotlin/backend/jvm/lower/SamConversions? (erased SAM return)
+    let generic_sam_result = lambda
+        .sam
+        .as_ref()
+        .is_some_and(|(_, sam)| returns_type_parameter(&sam.return_type));
     let return_descriptor = if sam_void {
         "V".to_owned()
+    } else if generic_sam_result {
+        boxed(&lambda_return(&ret)?)
     } else {
         lambda_return(&ret)?
     };

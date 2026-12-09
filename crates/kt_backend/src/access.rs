@@ -32,6 +32,9 @@ pub enum Synthetic {
     Field { field: String, descriptor: String },
     /// A private top-level property's static field on its file facade (`access$getRFC822$p`).
     StaticField { field: String, descriptor: String },
+    /// A private top-level property's static setter on its file facade (`access$setHidden$p`), with
+    /// the parameter named `<set-?>` as kotlinc names it (fixture `lateinit15r19q_d`).
+    StaticFieldSet { field: String, descriptor: String },
     /// A private companion property's static field on its outer class (`access$getSeparator$cp`).
     CompanionField { field: String, descriptor: String },
     /// The private constructor with `descriptor`, and the names of its parameters.
@@ -53,6 +56,11 @@ pub fn call_accessor(name: &str) -> String {
 /// The name of the static accessor of a private field: `access$getX$p`.
 pub fn field_accessor(field: &str) -> String {
     format!("access${}$p", getter_name(field))
+}
+
+/// The name of the static setter accessor of a private top-level field: `access$setX$p`.
+pub fn field_setter_accessor(field: &str) -> String {
+    format!("access${}$p", crate::code::setter_name(field))
 }
 
 /// The name of the static accessor of a private companion field: `access$getX$cp`.
@@ -246,6 +254,41 @@ pub fn member(owner: &str, synthetic: &Synthetic, line: u32) -> MethodNode {
                 visible_parameter_annotations: Vec::new(),
                 invisible_parameter_annotations: Vec::new(),
                 code: Some(code.finish(end)),
+            };
+        }
+        Synthetic::StaticFieldSet { field, descriptor } => {
+            // Kotlin: compiler/ir/backend.jvm/lower/src/org/jetbrains/kotlin/backend/jvm/lower/SyntheticAccessorLowering.kt:SyntheticAccessorLowering
+            code.line(line);
+            code.load(descriptor, 0);
+            code.insn(Insn::Field(
+                op::PUTSTATIC,
+                owner.to_owned(),
+                field.clone(),
+                descriptor.clone(),
+            ));
+            code.op(op::RETURN);
+            let end = code.new_label();
+            code.mark(end);
+            let mut body = code.finish(end);
+            body.locals.push(LocalVariableNode {
+                name: "<set-?>".to_owned(),
+                descriptor: descriptor.clone(),
+                signature: None,
+                start,
+                end,
+                index: 0,
+            });
+            return MethodNode {
+                access: STATIC_ACCESS,
+                name: field_setter_accessor(field),
+                descriptor: format!("({descriptor})V"),
+                signature: None,
+                exceptions: Vec::new(),
+                visible_annotations: Vec::new(),
+                invisible_annotations: Vec::new(),
+                visible_parameter_annotations: Vec::new(),
+                invisible_parameter_annotations: Vec::new(),
+                code: Some(body),
             };
         }
         Synthetic::Field { field, descriptor } => {

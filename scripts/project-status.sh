@@ -13,6 +13,13 @@ project=${1:-tests/projects/http4k-core}
 work=${2:-target/project/$(basename "$project")}
 rmt=${RMT:-target/release/rmt}
 
+if [[ -z ${RMT:-} ]]; then
+  if ! rmt=$(rmt_private_copy "$rmt"); then
+    echo "project-status: rmt binary not found at target/release/rmt (run 'mise run build' first)" >&2
+    exit 2
+  fi
+  trap 'rm -f "$rmt"' EXIT
+fi
 if [[ ! -x "$rmt" ]]; then
   echo "project-status: rmt binary not found at $rmt (run 'mise run build' first)" >&2
   exit 2

@@ -2526,8 +2526,9 @@ pub fn lower_function<'a>(
             }
         }
         Some(expression) => {
-            // A class reference marks no line: the body's line is the return's (`= T::class`).
-            let marks = !matches!(expression, Expr::ClassLiteral { .. });
+            // An unbound class reference marks no line: the body's line is the return's (`= T::class`).
+            // A bound one (`= x::class`) marks its line at its first instruction, as a call does.
+            let marks = !code::is_unbound_class(expression);
             if marks {
                 code.line(expression.line());
             }
@@ -3004,6 +3005,7 @@ pub fn lower_function<'a>(
                         .is_some_and(|id| facades.is_anonymous(&id.internal_name()))
                 })
             || boxed_result
+            || platform_wrapper_result(&symbol.return_type)
             || nullable_primitive(&symbol.return_type)
             || (symbol
                 .declaration
@@ -3357,6 +3359,18 @@ fn visibility_flags(visibility: Visibility) -> i32 {
 
 /// Whether a type is a nullable primitive class (`Int?`): the JVM boxes it, which Kotlin's type does
 /// not say, so kotlinc writes the JVM signature of a function that has one.
+/// A result that is the platform type of a Java wrapper of a primitive (`Int!` of `Integer.valueOf`),
+/// which the class file declares as the wrapper, so its signature is written.
+fn platform_wrapper_result(ty: &kt_front::types::Type) -> bool {
+    matches!(
+        ty,
+        kt_front::types::Type::Flexible(lower, _)
+            if matches!(lower.as_ref(), kt_front::types::Type::Class { id, nullable: false, .. }
+                if id.package == "kotlin"
+                    && matches!(id.relative.as_str(), "Int" | "Long" | "Boolean" | "Char" | "Double" | "Float" | "Short" | "Byte"))
+    )
+}
+
 pub(crate) fn nullable_primitive(ty: &kt_front::types::Type) -> bool {
     matches!(
         ty,

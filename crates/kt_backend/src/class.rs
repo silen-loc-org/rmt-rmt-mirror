@@ -248,14 +248,6 @@ pub fn class<'a>(
             .map(|delegate| delegate_descriptor(&property.name, delegate))
             .transpose()?;
         let is_abstract = property.modality == Modality::Abstract;
-        // A `lateinit` property of an object (static field, `<clinit>`) or a private one is not lowered yet
-        // (row 15r19m): refused, not written.
-        if property.is_lateinit && (object || property.visibility == Visibility::Private) {
-            return Err(format!(
-                "class {name}: lateinit property {} in an object or private is not lowered yet (row 15r19m)",
-                property.name
-            ));
-        }
         // A `lateinit` property always has its field, public for a non-private one (fixture `lateinit15r19m`).
         let has_field = !is_abstract
             && (property.is_lateinit
