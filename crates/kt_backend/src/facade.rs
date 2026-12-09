@@ -2345,7 +2345,13 @@ pub fn lower_function<'a>(
                 Some(class) => class.to_owned(),
                 None => facades.get(*file).cloned().unwrap_or_default(),
             };
-            let name = format!("{}${}", symbol.name, local.name);
+            // A local of a local function is named from the function's own name (`main$g$h`, not `g$h`), as
+            // kotlinc names it from its enclosing local class's name (derived from kotlinc output, `s15u31b`).
+            let enclosing = fields
+                .local_name
+                .clone()
+                .unwrap_or_else(|| symbol.name.clone());
+            let name = format!("{enclosing}${}", local.name);
             // The local's names are in the enclosing body's table, as it is checked in place.
             let checked = CheckedFunction {
                 symbol: Rc::clone(local),

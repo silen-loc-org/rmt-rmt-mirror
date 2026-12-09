@@ -30,6 +30,10 @@ pub struct Captures<'l> {
     /// The captures of the local functions declared before, by the checker's key: a call of one of
     /// them takes these values too.
     callees: &'l HashMap<u32, Vec<Capture>>,
+    /// The local functions the body calls, directly or in the closures it includes, by the checker's
+    /// key. A recursive call of a function still being checked has no closure in `callees` yet, so the
+    /// lambda's captures lack the function's values; the lowering adds them from the function.
+    calls: Vec<u32>,
 }
 
 impl<'l> Captures<'l> {
@@ -38,7 +42,7 @@ impl<'l> Captures<'l> {
         locals: &'l [Local],
         lambda: &Lambda<'_>,
         callees: &'l HashMap<u32, Vec<Capture>>,
-    ) -> (Vec<Capture>, Vec<Option<ClassId>>) {
+    ) -> (Vec<Capture>, Vec<Option<ClassId>>, Vec<u32>) {
         let mut captures = Captures {
             locals,
             own: None,
@@ -48,11 +52,15 @@ impl<'l> Captures<'l> {
             this_classes: Vec::new(),
             nested: Vec::new(),
             callees,
+            calls: Vec::new(),
         };
         captures.declared.extend(lambda.parameters.iter().copied());
         captures.expr(&lambda.body);
         let this_classes = std::mem::take(&mut captures.this_classes);
-        (captures.finish(), this_classes)
+        let mut calls = std::mem::take(&mut captures.calls);
+        calls.sort_unstable();
+        calls.dedup();
+        (captures.finish(), this_classes, calls)
     }
 
     /// The captures of an anonymous object with the class `own`, from the bodies of its members.
@@ -77,6 +85,7 @@ impl<'l> Captures<'l> {
             this_classes: Vec::new(),
             nested: Vec::new(),
             callees,
+            calls: Vec::new(),
         };
         for (index, body) in bodies.iter().enumerate() {
             if index < direct {
@@ -91,9 +100,12 @@ impl<'l> Captures<'l> {
                     this_classes: Vec::new(),
                     nested: Vec::new(),
                     callees,
+                    calls: Vec::new(),
                 };
                 member.body(body);
+                let calls = std::mem::take(&mut member.calls);
                 let member = member.finish();
+                captures.calls.extend(calls);
                 captures.nested.push(member);
             }
         }
@@ -117,6 +129,7 @@ impl<'l> Captures<'l> {
             this_classes: Vec::new(),
             nested: Vec::new(),
             callees,
+            calls: Vec::new(),
         };
         captures.body(body);
         captures.finish()
@@ -178,6 +191,7 @@ impl<'l> Captures<'l> {
             this_classes: Vec::new(),
             nested: Vec::new(),
             callees: self.callees,
+            calls: Vec::new(),
         }
     }
 
@@ -305,7 +319,9 @@ impl<'l> Captures<'l> {
                 self.declare(*id);
                 let mut local = self.sub();
                 local.body(body);
+                let calls = std::mem::take(&mut local.calls);
                 let local = local.finish();
+                self.calls.extend(calls);
                 self.nested.push(local);
             }
         }
@@ -346,6 +362,9 @@ impl<'l> Captures<'l> {
                     self.argument(argument);
                 }
                 // A call of a local function includes its closure.
+                if let Owner::Local(key) = &function.owner {
+                    self.calls.push(*key);
+                }
                 if let Owner::Local(key) = &function.owner
                     && let Some(callee) = self.callees.get(key)
                 {
@@ -439,7 +458,9 @@ impl<'l> Captures<'l> {
                         self.this_classes.push(class);
                     }
                 }
+                let calls = std::mem::take(&mut inner.calls);
                 let inner = inner.finish();
+                self.calls.extend(calls);
                 self.nested.push(inner);
             }
             Expr::CallableReference { bound, .. } | Expr::ClassLiteral { bound, .. } => {

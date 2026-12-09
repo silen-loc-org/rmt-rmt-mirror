@@ -1687,6 +1687,7 @@ pub(crate) fn bound_property_lambda<'a>(
         body: Box::new(body),
         line,
         captures: Vec::new(),
+        local_calls: Vec::new(),
         this_classes: Vec::new(),
         from_reference: true,
         sam_via_function: false,
@@ -1863,6 +1864,7 @@ pub(crate) fn reference_lambda<'a>(
         body: Box::new(body),
         line,
         captures: Vec::new(),
+        local_calls: Vec::new(),
         this_classes: Vec::new(),
         from_reference: true,
         sam_via_function: false,
@@ -1923,6 +1925,7 @@ pub(crate) fn property_lambda<'a>(
         body: Box::new(body),
         line,
         captures: Vec::new(),
+        local_calls: Vec::new(),
         this_classes: Vec::new(),
         from_reference: true,
         sam_via_function: false,
@@ -2762,6 +2765,37 @@ pub fn expand<'a>(
     }
     code.library_depth -= 1;
     expanded
+}
+
+/// The values an inlined lambda's method takes: the lambda's captures, and the captures of the local
+/// functions its body calls that it does not take itself. A recursive call of the local function that
+/// the lambda is in (`fun f(n) = memo.getOrPut(n) { f(n - 1) }`) has no closure while the function is
+/// checked, so the lambda's captures lack the function's values (`memo`). kotlinc's marker shift counts
+/// them: its `answer$iv` follows the marker (fixture `localrec15u31a`, derived from kotlinc output).
+// Kotlin: compiler/backend/src/org/jetbrains/kotlin/codegen/inline/inlineCodegenUtils.kt:calcMarkerShift
+fn captured_values(lambda: &Lambda<'_>, facades: &Module<'_>) -> Vec<kt_front::fir::Capture> {
+    let mut values = lambda.captures.clone();
+    for key in &lambda.local_calls {
+        if let Some((_, _, captures)) = facades.local_function(*key) {
+            for capture in captures {
+                if !values.iter().any(|value| same_capture(value, &capture)) {
+                    values.push(capture);
+                }
+            }
+        }
+    }
+    values
+}
+
+/// Whether two captures are the same value (a local, the receiver of a key, or `this`).
+fn same_capture(a: &kt_front::fir::Capture, b: &kt_front::fir::Capture) -> bool {
+    use kt_front::fir::Capture;
+    match (a, b) {
+        (Capture::Local { id: x, .. }, Capture::Local { id: y, .. }) => x == y,
+        (Capture::Receiver { key: x, .. }, Capture::Receiver { key: y, .. }) => x == y,
+        (Capture::This, Capture::This) => true,
+        _ => false,
+    }
 }
 
 fn expand_call<'a>(
@@ -3697,8 +3731,8 @@ fn expand_call<'a>(
             Passed::Lambda(lambda) => Some(lambda),
             _ => None,
         })
-        .flat_map(|lambda| lambda.captures.iter())
-        .map(|capture| match capture {
+        .flat_map(|lambda| captured_values(lambda, facades))
+        .map(|capture| match &capture {
             kt_front::fir::Capture::Local { ty, .. } => match code::descriptor(ty).as_deref() {
                 Ok("J" | "D") => 2,
                 _ => 1,
@@ -5517,6 +5551,10 @@ fn expand_call<'a>(
                         && !(value_nop && library.inline_only && !stored_expansion)
                         && receiver_cast.is_none()
                         && result_cast.is_none()
+                        && !(merges_values
+                            && !library.inline_only
+                            && expected.as_ref().is_some_and(|e| e.len() == 1)
+                            && result == OBJECT)
                         && !(*opcode == op::RETURN && unit_expansion)
                         && !(*opcode == op::RETURN
                             && library.inline_only
@@ -6043,7 +6081,12 @@ fn expand_call<'a>(
         && receiver_cast.is_none()
         && ((library.inline_only && !lambda_invokes.is_empty()) || merged_primitive)
     {
-        code.line_again(call_line);
+        // A body with lines of its own that is not `@InlineOnly` writes no line before its primitive
+        // value is unboxed: only after it (`unbox_line`). Derived from kotlinc output (`localrec15u31`,
+        // `fun f(n) = if (..) .. else memo.getOrPut(n) { .. }`: `line 3` at the `lreturn` only).
+        if library.inline_only {
+            code.line_again(call_line);
+        }
         if merged_primitive {
             code.unbox_line = Some(call_line);
         }

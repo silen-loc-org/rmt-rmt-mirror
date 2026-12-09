@@ -169,6 +169,9 @@ pub struct Lambda<'a> {
     pub body: Box<Expr<'a>>,
     pub line: u32,
     pub captures: Vec<Capture>,
+    /// The local functions the body calls, by key (see `captures::Captures`): the lowering takes the
+    /// values of a recursive one's closure from the function, which is checked after the lambda.
+    pub local_calls: Vec<u32>,
     /// The classes whose `this` the body uses, in the order met (`None` for a use through a closure
     /// whose class is not known: a local function's or an anonymous object's).
     pub this_classes: Vec<Option<ClassId>>,
