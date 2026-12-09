@@ -464,6 +464,13 @@ pub enum Statement<'a> {
         /// The declaration's line, which kotlinc marks again at the store of the value.
         line: u32,
     },
+    /// The getter of a local delegated property (`val numbers by lazy { .. }`), written after the
+    /// declaration of its hidden `numbers$delegate` local: a private static method that takes the
+    /// `Lazy` and returns its value, which each read calls (row 15u35a). Its body is the back end's.
+    DelegatedGetter {
+        function: Rc<FunctionSymbol<'a>>,
+        line: u32,
+    },
     /// `val (a, b) = value`: the temporary holding the value and the `componentN` calls on it.
     Destructuring {
         temporary: LocalId,

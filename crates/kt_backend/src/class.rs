@@ -28,7 +28,6 @@ const OBJECT_DESCRIPTOR: &str = "Ljava/lang/Object;";
 const INNER_CLASS_FLAG: i32 = 1 << 9;
 use crate::facade::{
     CLASS_KIND, JAVA_8_MAJOR_VERSION, annotation, lower_function, metadata_annotation, nullability,
-    nullable_primitive,
 };
 
 const NOT_NULL: &str = "Lorg/jetbrains/annotations/NotNull;";
@@ -463,10 +462,11 @@ pub fn class<'a>(
                 &property.ty,
             ),
             arguments: code::type_argument_refs(&class_scope, &class_scope, &property.ty)?,
+            // The field's descriptor is written when the class id does not map to it (a type parameter,
+            // a nullable primitive, an `Array`) or for an anonymous class (`field_descriptor_written`).
             field_descriptor: delegate_field.clone().or_else(|| {
                 (has_field
-                    && (code::scoped_type_parameter(&property.ty, &class_scope).is_some()
-                        || nullable_primitive(&property.ty)
+                    && (field_descriptor_written(&property.ty, &descriptor)
                         || anonymous_class_type(&property.ty)))
                 .then(|| descriptor.clone())
             }),
@@ -5256,10 +5256,12 @@ fn companion_class<'a>(
                     arguments: code::type_argument_refs(&[], &[], &property.ty)?,
                     type_parameter: None,
                     // The field's descriptor is written when the value class erases to another type,
-                    // or when the type is an anonymous class, whose class id does not map to it.
+                    // when the type is an anonymous class, whose class id does not map to it, or when
+                    // the class id maps to another descriptor (`field_descriptor_written`).
                     // Kotlin: compiler/fir/fir2ir/jvm-backend/src/org/jetbrains/kotlin/fir/backend/jvm/FirJvmSerializerExtension.kt:requiresPropertySignature
                     field_descriptor: (crate::mangle::is_value(&property.ty)
-                        || anonymous_class_type(&property.ty))
+                        || anonymous_class_type(&property.ty)
+                        || field_descriptor_written(&property.ty, &descriptor))
                     .then(|| descriptor.clone()),
                     // A `@JvmField` with a constant initializer (`"empty"`) also has `HAS_CONSTANT`.
                     flags: if jvm_field {
@@ -6728,9 +6730,12 @@ fn anonymous_class<'a>(
             getter_flags: 0,
             arguments: code::type_argument_refs(&enclosing_scope, &[], &property.ty)?,
             type_parameter: code::type_parameter_reference(&enclosing_scope, &[], &property.ty),
-            // An anonymous class's type does not map back to its descriptor, which is written.
+            // An anonymous class's type does not map back to its descriptor, which is written, and so is
+            // a descriptor the class id does not map to (`field_descriptor_written`).
             // Kotlin: compiler/fir/fir2ir/jvm-backend/src/org/jetbrains/kotlin/fir/backend/jvm/FirJvmSerializerExtension.kt:requiresPropertySignature
-            field_descriptor: anonymous_class_type(&property.ty).then(|| descriptor.clone()),
+            field_descriptor: (anonymous_class_type(&property.ty)
+                || field_descriptor_written(&property.ty, &descriptor))
+            .then(|| descriptor.clone()),
             // A `val` with a literal initializer sets `HAS_CONSTANT` (as a named class's does, `has_constant_initializer`).
             flags: (if private {
                 // A private `var` sets `IS_VAR` and `HAS_SETTER` too (no setter method is written).
@@ -10348,6 +10353,117 @@ fn stdlib_member(origin: Origin, owner: &Owner) -> bool {
     !matches!(origin, Origin::Source { .. } | Origin::Java)
         && matches!(owner, Owner::Class(class)
             if class.package == "kotlin" || class.package.starts_with("kotlin."))
+}
+
+/// Whether kotlinc writes a backing field's descriptor into the property's signature: it does when the
+/// descriptor is not the one the property's class id maps to. `Array<Any?>` (`kotlin/Array` maps to
+/// nothing), `IntArray` of a nested array, and a nullable `Int` (`kotlin/Int` maps to `I`) have it; `String`,
+/// `List<T>` and a non-null `Int` do not. A type parameter has no class id, so its field has it.
+// Kotlin: compiler/fir/fir2ir/jvm-backend/src/org/jetbrains/kotlin/fir/backend/jvm/FirJvmSerializerExtension.kt:requiresPropertySignature
+fn field_descriptor_written(ty: &Type, descriptor: &str) -> bool {
+    match ty {
+        Type::Flexible(lower, _) => field_descriptor_written(lower, descriptor),
+        Type::Class { id, .. } => class_mapper_lite(id) != descriptor,
+        Type::Param { .. } | Type::Error => true,
+    }
+}
+
+/// The JVM descriptor `ClassMapperLite.mapClass` gives a class id: the mapped built-in classes, and
+/// `L<internal name>;` for the others.
+// Kotlin: core/metadata.jvm/src/org/jetbrains/kotlin/metadata/jvm/deserialization/ClassMapperLite.kt:mapClass
+fn class_mapper_lite(id: &kt_front::names::ClassId) -> String {
+    let name = id.internal_name();
+    class_mapper_lite_table(&name).unwrap_or_else(|| format!("L{name};"))
+}
+
+fn class_mapper_lite_table(name: &str) -> Option<String> {
+    const PRIMITIVES: [(&str, &str); 8] = [
+        ("Boolean", "Z"),
+        ("Char", "C"),
+        ("Byte", "B"),
+        ("Short", "S"),
+        ("Int", "I"),
+        ("Float", "F"),
+        ("Long", "J"),
+        ("Double", "D"),
+    ];
+    const JAVA_LANG: [&str; 7] = [
+        "String",
+        "CharSequence",
+        "Throwable",
+        "Cloneable",
+        "Number",
+        "Comparable",
+        "Enum",
+    ];
+    const COLLECTIONS: [&str; 6] = [
+        "Iterator",
+        "Collection",
+        "List",
+        "Set",
+        "Map",
+        "ListIterator",
+    ];
+    const COMPANIONS: [&str; 9] = [
+        "Char", "Byte", "Short", "Int", "Float", "Long", "Double", "String", "Enum",
+    ];
+    if let Some(simple) = name.strip_prefix("kotlin/") {
+        if let Some((_, code)) = PRIMITIVES.iter().find(|(kotlin, _)| *kotlin == simple) {
+            return Some((*code).to_owned());
+        }
+        if let Some((_, code)) = simple
+            .strip_suffix("Array")
+            .and_then(|element| PRIMITIVES.iter().find(|(kotlin, _)| *kotlin == element))
+        {
+            return Some(format!("[{code}"));
+        }
+        if let Some(companion) = simple.strip_suffix("$Companion") {
+            return COMPANIONS
+                .contains(&companion)
+                .then(|| format!("Lkotlin/jvm/internal/{companion}CompanionObject;"));
+        }
+        if simple == "Unit" {
+            return Some("V".to_owned());
+        }
+        if simple == "Any" {
+            return Some("Ljava/lang/Object;".to_owned());
+        }
+        if simple == "Nothing" {
+            return Some("Ljava/lang/Void;".to_owned());
+        }
+        if simple == "Annotation" {
+            return Some("Ljava/lang/annotation/Annotation;".to_owned());
+        }
+        if JAVA_LANG.contains(&simple) {
+            return Some(format!("Ljava/lang/{simple};"));
+        }
+        if let Some(arity) = simple.strip_prefix("Function") {
+            return arity
+                .parse::<u32>()
+                .ok()
+                .filter(|arity| *arity <= 22)
+                .map(|_| format!("Lkotlin/jvm/functions/{simple};"));
+        }
+    }
+    if let Some(reflect) = name.strip_prefix("kotlin/reflect/KFunction") {
+        return reflect
+            .parse::<u32>()
+            .ok()
+            .filter(|arity| *arity <= 22)
+            .map(|_| "Lkotlin/reflect/KFunction;".to_owned());
+    }
+    if let Some(collection) = name.strip_prefix("kotlin/collections/") {
+        let base = collection.strip_prefix("Mutable").unwrap_or(collection);
+        if COLLECTIONS.contains(&base) {
+            return Some(format!("Ljava/util/{base};"));
+        }
+        return match collection {
+            "Iterable" | "MutableIterable" => Some("Ljava/lang/Iterable;".to_owned()),
+            "Map$Entry" | "MutableMap$MutableEntry" => Some("Ljava/util/Map$Entry;".to_owned()),
+            _ => None,
+        };
+    }
+    None
 }
 
 /// Whether a type is an anonymous object's class (`Spec$hidden$1`), which the field's descriptor names.

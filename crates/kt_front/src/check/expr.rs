@@ -43,10 +43,28 @@ impl<'s, 'a> Checker<'s, 'a> {
     /// A read of a local, with its smart cast if it has one.
     pub fn read_local(&self, id: LocalId, line: u32) -> Expr<'a> {
         let declared = self.local_type(id);
-        let read = Expr::GetLocal {
-            id,
-            ty: declared.clone(),
-            line,
+        // A local delegated property is read through its getter, called with the hidden `Lazy` (row 15u35a).
+        let read = match self.delegated_getters.get(&id) {
+            Some((function, delegate)) => Expr::Call {
+                function: function.clone(),
+                dispatch: None,
+                extension: None,
+                type_args: Vec::new(),
+                args: vec![Argument::Value(Expr::GetLocal {
+                    id: *delegate,
+                    ty: self.local_type(*delegate),
+                    line,
+                })],
+                safe: false,
+                ty: declared.clone(),
+                line,
+                end_line: line,
+            },
+            None => Expr::GetLocal {
+                id,
+                ty: declared.clone(),
+                line,
+            },
         };
         match self.narrowed(&FlowKey::Local(id)) {
             Some(narrowed) if narrowed != declared && !is_nothing(&narrowed) => Expr::TypeOp {
@@ -554,6 +572,7 @@ impl<'s, 'a> Checker<'s, 'a> {
                 ast::Expr::Lambda(lambda) => self.lambda(lambda, expected, Some(label.clone()))?,
                 ast::Expr::Statement(statement) => {
                     let statement = self.statement(statement, Some(label.clone()))?;
+                    self.refuse_delegate_outside_block(*line);
                     Expr::Block {
                         statements: vec![statement],
                         ty: Type::unit(),
@@ -567,6 +586,7 @@ impl<'s, 'a> Checker<'s, 'a> {
             ast::Expr::Block(block) => self.block(block, expected, false)?,
             ast::Expr::Statement(statement) => {
                 let statement = self.statement(statement, None)?;
+                self.refuse_delegate_outside_block(line);
                 match statement {
                     Statement::Expr(expr) => expr,
                     other => Expr::Block {
@@ -2501,6 +2521,16 @@ impl<'s, 'a> Checker<'s, 'a> {
                 }
             }
             statements.push(checked);
+            // The getter of a local delegated property follows its declaration (row 15u35a).
+            if let Some(pending) = self.delegate_pending.take() {
+                let function = self.delegate_getter(&pending);
+                self.delegated_getters
+                    .insert(pending.getter, (function.clone(), pending.delegate));
+                statements.push(Statement::DelegatedGetter {
+                    function,
+                    line: pending.line,
+                });
+            }
         }
         self.flow.pop();
         if !keep_scope {
@@ -2520,6 +2550,24 @@ impl<'s, 'a> Checker<'s, 'a> {
             line: block.line,
             end_line: block.end_line,
         })
+    }
+
+    /// Drops the getters of the locals a restored local list no longer holds, whose ids are reused (row 15u35a).
+    fn forget_getters_after(&mut self, kept: usize) {
+        self.delegated_getters.retain(|id, _| (*id as usize) < kept);
+    }
+
+    /// A local delegated property is only written in a block, after its declaration (row 15u35a3).
+    fn refuse_delegate_outside_block(&mut self, line: u32) {
+        if let Some(pending) = self.delegate_pending.take() {
+            self.error(
+                line,
+                format!(
+                    "a local delegated property `{}` outside a block is not lowered yet (row 15u35a3)",
+                    pending.name
+                ),
+            );
+        }
     }
 
     pub fn statement(
@@ -2543,23 +2591,54 @@ impl<'s, 'a> Checker<'s, 'a> {
                         Some(checked?)
                     }
                     (None, Some(delegate)) => {
-                        // A local delegated property reads through the delegate's `getValue` on
-                        // each use; storing the delegate object as the value is wrong (a
-                        // `ClassCastException` at run time for `val n by lazy { .. }`).
-                        self.error(
-                            property.line,
-                            "a local delegated property is not lowered yet (row 15u35a)",
-                        );
+                        // `val n by lazy { .. }` (row 15u35a): the `Lazy` is kept in a hidden local `n$delegate`,
+                        // and each read of `n` calls the getter `main$lambda$N(Lazy)`, written after the
+                        // declaration (`Statement::DelegatedGetter`, `delegate_getter`). Derived from kotlinc
+                        // output (probes `a`, `c`, `d1`: `numbers$delegate` in slot 0, `main$lambda$1` reads it).
+                        // Kotlin: compiler/ir/backend.common/src/org/jetbrains/kotlin/backend/common/lower/LocalDelegatedPropertiesLowering.kt
+                        if property.mutable {
+                            self.error(
+                                property.line,
+                                format!(
+                                    "a local delegated `var` `{}` is not lowered yet (row 15u35a1)",
+                                    property.name
+                                ),
+                            );
+                        }
+                        if self.lambda_depth > 0 {
+                            self.error(
+                                property.line,
+                                format!(
+                                    "a local delegated property `{}` in a lambda is not lowered yet (row 15u35a2)",
+                                    property.name
+                                ),
+                            );
+                        }
                         let checked = self.expr(delegate, None)?;
                         let value_type = self.delegate_value_type(&checked.ty(), property.line)?;
-                        let id = self.declare_local(
-                            &property.name,
-                            declared.clone().unwrap_or(value_type),
+                        let value_type = declared.clone().unwrap_or(value_type);
+                        let delegate_type = checked.ty();
+                        let delegate_id = self.push_local(
+                            &format!("{}$delegate", property.name),
+                            delegate_type,
                             LocalKind::Val,
                             property.line,
                         );
+                        let getter = self.declare_local(
+                            &property.name,
+                            value_type.clone(),
+                            LocalKind::Val,
+                            property.line,
+                        );
+                        self.delegate_pending = Some(crate::check::DelegatePending {
+                            getter,
+                            delegate: delegate_id,
+                            name: property.name.clone(),
+                            value: value_type,
+                            line: property.line,
+                        });
                         return Ok(Statement::Local {
-                            id,
+                            id: delegate_id,
                             value: Some(checked),
                             line: property.line,
                         });
@@ -2675,6 +2754,7 @@ impl<'s, 'a> Checker<'s, 'a> {
                     self.local_captures.insert(key, captures.clone());
                 }
                 self.scopes = saved_scopes;
+                self.forget_getters_after(saved_locals.len());
                 self.locals = saved_locals;
                 Statement::Function {
                     id,
@@ -2973,6 +3053,7 @@ impl<'s, 'a> Checker<'s, 'a> {
             Err(_) => Vec::new(),
         };
         self.scopes = saved_scopes;
+        self.forget_getters_after(saved_locals.len());
         self.locals = saved_locals;
         result.map(|(body, ty)| (body, ty, captures))
     }

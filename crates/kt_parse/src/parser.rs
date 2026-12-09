@@ -1172,6 +1172,14 @@ impl Parser {
     }
 
     fn local_declaration(&mut self) -> Result<Statement> {
+        // A soft modifier word that ends its line is an identifier, not a modifier: `else value` followed by
+        // a `fun` declaration on the next line is not a local declaration `value fun ...` (sweep `y07`; the
+        // `else` branch was an empty block, `a block without a value`).
+        if matches!(self.tok(), Tok::Ident(name) if MODIFIER_WORDS.contains(&name.as_str()))
+            && self.look(1).newline_before
+        {
+            return Err(self.error("not a declaration"));
+        }
         let modifiers = self.modifiers()?;
         if (self.at_word("val") || self.at_word("var")) && matches!(self.look(1).tok, Tok::Op("("))
         {

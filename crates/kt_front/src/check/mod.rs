@@ -276,6 +276,17 @@ pub fn companion_of(session: &Session<'_>, id: &ClassId) -> Option<ClassId> {
     Some(ClassId::new(id.package.clone(), outer))
 }
 
+/// A local delegated property (`val numbers by lazy { .. }`) whose getter is written after its declaration.
+pub struct DelegatePending {
+    /// The property's local, which reads call the getter.
+    pub getter: LocalId,
+    /// The hidden `name$delegate` local that holds the `Lazy`.
+    pub delegate: LocalId,
+    pub name: String,
+    pub value: Type,
+    pub line: u32,
+}
+
 pub struct Checker<'s, 'a> {
     pub session: &'s Session<'a>,
     pub file: usize,
@@ -317,6 +328,12 @@ pub struct Checker<'s, 'a> {
     pub member_scope: Option<String>,
     /// While numbering local classes, how many lambda bodies enclose the expression being numbered.
     pub numbering_in_lambda: u32,
+    /// The getters of the local delegated properties checked so far, by the property's local: the getter
+    /// function and the hidden `name$delegate` local it reads (row 15u35a).
+    pub delegated_getters: HashMap<LocalId, (Rc<FunctionSymbol<'a>>, LocalId)>,
+    /// A local delegated property whose declaration was just checked: the block that holds it writes its
+    /// getter after it (`Statement::DelegatedGetter`).
+    pub delegate_pending: Option<DelegatePending>,
     /// The captures of each local function checked so far, by the checker's key.
     pub local_captures: HashMap<u32, Vec<Capture>>,
     pub context: TypeContext,
@@ -555,6 +572,8 @@ impl<'s, 'a> Checker<'s, 'a> {
             name_path: Vec::new(),
             member_scope: None,
             numbering_in_lambda: 0,
+            delegated_getters: HashMap::new(),
+            delegate_pending: None,
             local_captures: HashMap::new(),
             context,
             locals: Vec::new(),
@@ -590,6 +609,17 @@ impl<'s, 'a> Checker<'s, 'a> {
     }
 
     pub fn declare_local(&mut self, name: &str, ty: Type, kind: LocalKind, line: u32) -> LocalId {
+        let id = self.push_local(name, ty, kind, line);
+        if name != "_"
+            && let Some(scope) = self.scopes.last_mut()
+        {
+            scope.values.insert(name.to_owned(), id);
+        }
+        id
+    }
+
+    /// A local that no scope names (a delegate's hidden `name$delegate`), with its id.
+    pub fn push_local(&mut self, name: &str, ty: Type, kind: LocalKind, line: u32) -> LocalId {
         let id = LocalId::try_from(self.locals.len()).expect("too many locals");
         self.locals.push(Local {
             name: name.to_owned(),
@@ -600,12 +630,58 @@ impl<'s, 'a> Checker<'s, 'a> {
             inline_referenced: false,
             known_null: None,
         });
-        if name != "_"
-            && let Some(scope) = self.scopes.last_mut()
-        {
-            scope.values.insert(name.to_owned(), id);
-        }
         id
+    }
+
+    /// The getter of the local delegated property `pending`, a static method of the file facade named
+    /// after the enclosing function and the next lambda ordinal (`main$lambda$1`, after the `lazy` lambda
+    /// `main$lambda$0`; derived from kotlinc output, row 15u35a). Its parameter is the `Lazy`.
+    pub fn delegate_getter(&mut self, pending: &DelegatePending) -> Rc<FunctionSymbol<'a>> {
+        let ordinal = self.next_lambda_ordinal();
+        let (owner, enclosing) = match &self.enclosing {
+            Some(enclosing) => (enclosing.owner.clone(), enclosing.name.clone()),
+            None => (Owner::Local(0), String::new()),
+        };
+        let supported = matches!(owner, Owner::Package { .. })
+            && ordinal.is_some()
+            && self.property_scope.is_none()
+            && self.lambda_depth == 0;
+        if !supported {
+            self.error(
+                pending.line,
+                format!(
+                    "a local delegated property `{}` outside a top-level function is not lowered yet (row 15u35a2)",
+                    pending.name
+                ),
+            );
+        }
+        let delegate_ty = self.locals[pending.delegate as usize].ty.clone();
+        Rc::new(FunctionSymbol {
+            name: format!("{enclosing}$lambda${}", ordinal.unwrap_or(0)),
+            owner,
+            type_params: Vec::new(),
+            receiver: None,
+            params: vec![crate::symbols::ValueParam {
+                name: format!("${}$delegate", pending.name),
+                ty: delegate_ty,
+                vararg_element: None,
+                has_default: false,
+                crossinline: false,
+                noinline: false,
+            }],
+            return_type: pending.value.clone(),
+            visibility: crate::symbols::Visibility::Private,
+            modality: crate::symbols::Modality::Final,
+            flags: crate::symbols::FunctionFlags {
+                is_static: true,
+                ..crate::symbols::FunctionFlags::default()
+            },
+            jvm_name: None,
+            jvm_descriptor: None,
+            origin: Origin::Source { file: self.file },
+            declaration: None,
+            contract: Default::default(),
+        })
     }
 
     /// The type of a written type in the current context; unresolved names are errors.
@@ -1943,7 +2019,15 @@ impl<'s, 'a> Checker<'s, 'a> {
                     .locals
                     .get(*id as usize)
                     .filter(|local| matches!(local.kind, LocalKind::Val | LocalKind::Var))
-                    .map(|local| local.name.clone())
+                    // A local delegated property's hidden `name$delegate` is named after the property (`numbers`,
+                    // in `$i$a$-map-MainKt$main$numbers$2$1`; derived from kotlinc output, probe `d1`).
+                    .map(|local| {
+                        local
+                            .name
+                            .strip_suffix("$delegate")
+                            .unwrap_or(&local.name)
+                            .to_owned()
+                    })
                     .filter(|name| {
                         name.chars()
                             .next()
@@ -1952,6 +2036,21 @@ impl<'s, 'a> Checker<'s, 'a> {
                 match name {
                     Some(name) => {
                         self.name_path.push(name);
+                        // A local delegated property reserves the first number of its own scope, as a property
+                        // of a class does (`$numbers$2$1`: the `lazy` lambda is `$2`; derived from kotlinc output, probe `d1`).
+                        if self.lambda_depth == 0
+                            && let Some(local) = self.locals.get(*id as usize)
+                            && local.name.ends_with("$delegate")
+                            && let Some((package, outer, scope)) = self.scope_prefix()
+                        {
+                            let mut prefix = format!("{package}/{outer}${scope}");
+                            for part in &self.name_path {
+                                prefix.push('$');
+                                prefix.push_str(part);
+                            }
+                            let count = self.anonymous_count.entry(prefix).or_insert(0);
+                            *count = (*count).max(1);
+                        }
                         self.assign_numbers_expr(v);
                         self.name_path.pop();
                     }

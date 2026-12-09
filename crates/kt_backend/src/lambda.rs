@@ -683,6 +683,56 @@ pub(crate) fn checkcast_result(
     Ok(())
 }
 
+/// The getter of a local delegated property (`val numbers by lazy { .. }`): a private static method of the
+/// facade that takes the hidden `numbers$delegate` `Lazy` and returns its value, through the `getValue` of the
+/// `Lazy` (the delegate kept in a temporary, the result checked or unboxed). Its parameter is named
+/// `$numbers$delegate`, and it has a `Signature` when a type is generic.
+/// Derived from kotlinc output (probes `a`, `c`, `d1`: `main$lambda$1(Lazy)List` reads `numbers$delegate`).
+// Kotlin: compiler/ir/backend.common/src/org/jetbrains/kotlin/backend/common/lower/LocalDelegatedPropertiesLowering.kt
+pub fn delegate_getter<'a>(
+    code: &mut Code<'a>,
+    facades: &Module<'a>,
+    function: &FunctionSymbol<'a>,
+    line: u32,
+) -> Result<MethodNode, String> {
+    let mut body = Code::default();
+    body.owner = code.owner.clone();
+    let start = body.new_label();
+    body.mark(start);
+    let parameter = &function.params[0];
+    let lazy = code::descriptor(&parameter.ty)?;
+    let descriptor = code::descriptor(&function.return_type)?;
+    body.anonymous_parameter(&parameter.name, &lazy, start);
+    body.line(line);
+    body.insn(Insn::Var(op::ALOAD, 0));
+    crate::class::delegate_value(&mut body, line, &descriptor, None);
+    let end = body.new_label();
+    body.mark(end);
+    let generic =
+        code::has_type_arguments(&parameter.ty) || code::has_type_arguments(&function.return_type);
+    let signature = if generic {
+        let parameter_signature = code::parameter_generic_descriptor(&parameter.ty, &[], facades)?;
+        let return_signature =
+            code::parameter_generic_descriptor(&function.return_type, &[], facades)?;
+        Some(format!("({parameter_signature}){return_signature}"))
+    } else {
+        None
+    };
+    Ok(MethodNode {
+        access: op::ACC_PRIVATE | op::ACC_STATIC | op::ACC_FINAL,
+        name: function.name.clone(),
+        descriptor: format!("({lazy}){descriptor}"),
+        signature,
+        exceptions: Vec::new(),
+        visible_annotations: Vec::new(),
+        invisible_annotations: Vec::new(),
+        visible_parameter_annotations: Vec::new(),
+        annotable_parameters: None,
+        invisible_parameter_annotations: Vec::new(),
+        code: Some(body.finish(end)),
+    })
+}
+
 /// A lambda: its method is added to the code's lambdas, and the value is an `invokedynamic` that
 /// makes the function object from that method. Returns the descriptor of the function interface.
 pub fn lambda<'a>(

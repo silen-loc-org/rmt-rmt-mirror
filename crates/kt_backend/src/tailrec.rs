@@ -138,6 +138,7 @@ impl Collector<'_, '_> {
                     self.expr(value, (tail && index == last) || before_return)?
                 }
                 Statement::Local { value, .. } => self.optional(value.as_ref())?,
+                Statement::DelegatedGetter { .. } => {}
                 Statement::Destructuring {
                     value, components, ..
                 } => {

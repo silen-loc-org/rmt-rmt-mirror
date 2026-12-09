@@ -2142,6 +2142,17 @@ impl<'s, 'a> Checker<'s, 'a> {
             };
             // Fix the variables of the lambda's input types.
             let target = inference.apply(&target);
+            // A lambda whose target is a variable that only an upper bound constrains takes that bound's
+            // inputs: `"add" to { a, b -> a + b }` against `Pair<String, (Double, Double) -> Double>` (the
+            // `B` of `to` is bounded above by the function type, `Pair<out A, out B>`).
+            // Kotlin: compiler/fir/resolve/src/org/jetbrains/kotlin/fir/resolve/calls/stages/ArgumentCheckingProcessor.kt:createResolvedLambdaAtom
+            let target = match inference
+                .is_variable(&target)
+                .and_then(|variable| inference.proper_upper_bound(variable))
+            {
+                Some(bound) if function_type_parts(&bound).is_some() => bound,
+                _ => target,
+            };
             let function_type = match function_type_parts(&target) {
                 Some(_) => Some(target.clone()),
                 None => self.sam_function_type(&target)?,

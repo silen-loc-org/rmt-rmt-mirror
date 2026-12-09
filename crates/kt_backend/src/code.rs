@@ -371,6 +371,8 @@ pub struct Code<'a> {
     pub anonymous_class: bool,
     /// The lambda methods of the body, in the order they were made, and how many lambdas so far.
     pub lambdas: Vec<kt_asm::tree::MethodNode>,
+    /// How many of `lambdas` are the getters of local delegated properties, which come first (row 15u35a).
+    pub delegate_getters: usize,
     pub lambda_count: u32,
     /// The name and the count of the lambdas of each inline lambda that encloses the code, innermost last:
     /// a lambda in an inline lambda's body is named after the inline lambda (`f$lambda$0$0`), not counted
@@ -21687,6 +21689,14 @@ fn statement_after<'a>(
             code.line(*line);
             if_statement(code, facades, condition, then, otherwise.as_deref())
         }
+        // The getter of a local delegated property is a method of the facade, written before the lambdas
+        // (kotlinc's method order: `main$lambda$1` before `main$lambda$0`, derived from kotlinc output, row 15u35a).
+        Statement::DelegatedGetter { function, line } => {
+            let method = crate::lambda::delegate_getter(code, facades, function, *line)?;
+            code.lambdas.insert(code.delegate_getters, method);
+            code.delegate_getters += 1;
+            Ok(())
+        }
         Statement::Expr(Expr::Block { statements, .. }) => {
             block_statements(code, facades, statements)?;
             Ok(())
@@ -28962,12 +28972,18 @@ enum ArrayInit<'a, 'b> {
     Function(Rc<FunctionSymbol<'a>>, bool),
     /// A bound reference `bx::f` to a member of a `val` local with a non-null type: the receiver is read in place on
     /// each index (derived from kotlinc output, `aload_0; iload; invokevirtual Box.f`).
-    Bound(Rc<FunctionSymbol<'a>>, Box<Expr<'a>>),
+    /// The flag is whether the receiver is read in place: a `val` local is; a `var` local or a computed receiver is
+    /// copied to a temporary once, before the loop (derived from kotlinc output, `Array(3, bx::f)` with `var bx`:
+    /// `aload_0; astore 4` after the array is created).
+    Bound(Rc<FunctionSymbol<'a>>, Box<Expr<'a>>, bool),
     Value(&'b Expr<'a>),
 }
 
 /// The local that the argument of a bound reference reads: an alias of the index of the array constructor's loop.
 const ARRAY_INIT_ARGUMENT: LocalId = LocalId::MAX - 1;
+
+/// The local that the receiver of a bound reference reads when it is copied to a temporary (see `ArrayInit::Bound`).
+const ARRAY_INIT_RECEIVER: LocalId = LocalId::MAX - 2;
 
 /// Reads the `init` of an array constructor. A reference to a library or `inline` function, a bound reference whose
 /// receiver is not a stable non-null local, a `var` function value, a nullable or captured `Function1` are refused,
@@ -29057,6 +29073,7 @@ fn array_init<'a, 'b>(
                     && !code.shared_locals.contains(id)
                     && !code.var_locals.contains(id)
         ) && matches!(function.owner, Owner::Class(_))
+            && function.visibility == kt_front::symbols::Visibility::Public
             && matches!(function.origin, Origin::Source { .. })
             && !function.flags.inline
             && function.type_params.is_empty()
@@ -29064,16 +29081,65 @@ fn array_init<'a, 'b>(
             && function.params.len() == 1
             && descriptor(&function.params[0].ty)? == "I" =>
         {
-            Ok(ArrayInit::Bound(Rc::clone(function), receiver.clone()))
+            Ok(ArrayInit::Bound(Rc::clone(function), receiver.clone(), true))
         }
-        // A bound reference whose receiver is computed, a `var` or nullable, or whose member is not a plain one.
+        // A bound reference whose receiver is a `var` local (not captured) or computed, not nullable: copied to a
+        // temporary once, before the loop (see `ArrayInit::Bound`).
+        Argument::Value(Expr::CallableReference {
+            target: kt_front::fir::CallableTarget::Function(function),
+            bound: Some(receiver),
+            sam: None,
+            ..
+        }) if matches!(receiver.ty(), Type::Class { nullable: false, .. })
+            && match &**receiver {
+                Expr::GetLocal { id, .. } => {
+                    *id != STACKED
+                        && code.slots.contains_key(id)
+                        && !code.shared_locals.contains(id)
+                        && code.var_locals.contains(id)
+                }
+                Expr::This { .. } => false,
+                _ => true,
+            }
+            && matches!(function.owner, Owner::Class(_))
+            && function.visibility == kt_front::symbols::Visibility::Public
+            && matches!(function.origin, Origin::Source { .. })
+            && !function.flags.inline
+            && function.type_params.is_empty()
+            && function.receiver.is_none()
+            && function.params.len() == 1
+            && descriptor(&function.params[0].ty)? == "I" =>
+        {
+            Ok(ArrayInit::Bound(Rc::clone(function), receiver.clone(), false))
+        }
+        // A bound reference whose receiver is a captured or nullable local, or whose member is not a plain one.
         Argument::Value(Expr::CallableReference { bound: Some(_), .. }) => Err(
             "an array constructor with a bound reference is not lowered yet (row 15u1a3a)".to_owned(),
         ),
-        // A `var` function value: kotlinc copies it to a temporary, and a function reference stored in a `var` is a
-        // generated class (`A2bKt$main$f$1`), not made here (row 15u1a2a).
+        // A `var` function value is copied to a temporary once, before the loop, as kotlinc does (derived from kotlinc
+        // output, `Array(3, f)` with `var f = ::sq`: `aload_0; astore 4` after the array is created). A captured
+        // `var` is refused (row 15u1a2a).
+        Argument::Value(
+            value @ Expr::GetLocal {
+                id,
+                ty: Type::Class {
+                    id: class,
+                    nullable: false,
+                    ..
+                },
+                ..
+            },
+        ) if *id != STACKED
+            && class.internal_name() == "kotlin/Function1"
+            && code.slots.contains_key(id)
+            && !code.shared_locals.contains(id)
+            && code.var_locals.contains(id) =>
+        {
+            Ok(ArrayInit::Value(value))
+        }
         Argument::Value(Expr::GetLocal { id, .. }) if code.var_locals.contains(id) => Err(
-            "an array constructor with a `var` function value is not lowered yet (row 15u1a2a)".to_owned(),
+            "an array constructor with a captured or nullable `var` function value is not lowered yet (row 15u1a2a)"
+                .to_owned(),
         ),
         // A function value that is not a local is computed once, before the loop (derived from kotlinc output,
         // `Array(3, makeF())` is `invokestatic makeF; astore` after the array is created).
@@ -29089,6 +29155,60 @@ fn array_init<'a, 'b>(
             "an array constructor with a function value that is not a local is not lowered yet (row 15u1a2)"
                 .to_owned(),
         ),
+    }
+}
+
+/// The descriptor of an array whose element is a type parameter that is reified, and the name of its
+/// `reifiedOperationMarker` when the function is compiled on its own (`None` where it is inlined). An array of a
+/// type parameter that is not reified is refused (row 15u1b1). `nullable` is `arrayOfNulls<T>`, whose marker names
+/// the nullable `T?`. Derived from kotlinc output (`mk(n, x)` has `iconst_0; ldc "T"` before `anewarray Object`,
+/// `arrayOfNulls<T>` has `ldc "T?"`).
+// Kotlin: compiler/backend/src/org/jetbrains/kotlin/codegen/inline/ReifiedTypeInliner.kt:processNewArray
+fn reified_array(
+    code: &Code<'_>,
+    facades: &Module<'_>,
+    ty: &Type,
+    nullable: bool,
+) -> Result<(String, Option<String>), String> {
+    let mut array = descriptor(ty)?;
+    if !mentions_type_parameter(ty) {
+        return Ok((array, None));
+    }
+    let Type::Class { args, .. } = ty else {
+        return Err(format!(
+            "an array of {array} is not lowered yet (row 15u1b1)"
+        ));
+    };
+    let param = args.iter().find_map(|argument| match argument {
+        TypeArg::Type(_, param @ Type::Param { .. }) => Some(param),
+        _ => None,
+    });
+    match param.and_then(|param| reified_operand(code, facades, param)) {
+        Some(ReifiedOperand::Marker(name)) => {
+            array = "[Ljava/lang/Object;".to_owned();
+            Ok((
+                array,
+                Some(if nullable { format!("{name}?") } else { name }),
+            ))
+        }
+        Some(ReifiedOperand::Bound(argument)) => {
+            array = format!("[{}", crate::lambda::boxed(&descriptor(&argument)?));
+            Ok((array, None))
+        }
+        None => Err(format!(
+            "an array of {array} with a type parameter that is not reified, or nested in another type, is not lowered yet (row 15u1b1)"
+        )),
+    }
+}
+
+/// Whether a type has a type parameter anywhere in its arguments (`Array<Array<T>>` as well as `Array<T>`).
+fn mentions_type_parameter(ty: &Type) -> bool {
+    match ty {
+        Type::Param { .. } => true,
+        Type::Class { args, .. } => args
+            .iter()
+            .any(|argument| matches!(argument, TypeArg::Type(_, inner) if mentions_type_parameter(inner))),
+        _ => false,
     }
 }
 
@@ -29110,7 +29230,12 @@ fn array_constructor<'a>(
         return Err("an array constructor takes its size and its init".to_owned());
     };
     let init = array_init(init_argument, code)?;
-    let array = descriptor(ty)?;
+    // An array of a reified type parameter (`Array(n) { x }` with `x: T`): in the function itself the element is
+    // `Object`, after a `reifiedOperationMarker` of operation 0 (`NEW_ARRAY`), and where the function is inlined it is
+    // the boxed class of the type argument. Derived from kotlinc output (`mk(n, x)`: `iload_0; iconst_0; ldc "T";
+    // invokestatic reifiedOperationMarker; anewarray Object`; the call site `anewarray Integer`).
+    // Kotlin: compiler/backend/src/org/jetbrains/kotlin/codegen/inline/ReifiedTypeInliner.kt:processNewArray
+    let (array, marker) = reified_array(code, facades, ty, false)?;
     let element = array
         .strip_prefix('[')
         .ok_or_else(|| format!("an array constructor of {array} is not lowered yet (row 15u1b)"))?
@@ -29119,11 +29244,6 @@ fn array_constructor<'a>(
     {
         return Err(format!(
             "an array constructor of {array} is not lowered yet (row 15u1b)"
-        ));
-    }
-    if has_type_parameter(ty) {
-        return Err(format!(
-            "an array constructor of {array} with a type parameter is not lowered yet (row 15u1b1)"
         ));
     }
     if matches!(init, ArrayInit::Value(_))
@@ -29172,13 +29292,27 @@ fn array_constructor<'a>(
     };
     // The array is created with the size, and kept in a temporary.
     push_size(code)?;
+    if let Some(name) = &marker {
+        emit_reified_marker(code, 0, name);
+    }
     new_array(code, &element);
     let result = code.temporary(&array);
     code.store(&array, result);
     // A function value that is not a local is computed once, into a temporary, before the loop.
     let function_slot = match &init {
-        ArrayInit::Value(value) if !matches!(value, Expr::GetLocal { .. }) => {
+        ArrayInit::Value(value) if !matches!(value, Expr::GetLocal { id, .. } if !code.var_locals.contains(id)) =>
+        {
             let descriptor = expression(code, facades, value)?;
+            let slot = code.temporary(&descriptor);
+            code.store(&descriptor, slot);
+            Some((slot, descriptor))
+        }
+        _ => None,
+    };
+    // A bound reference whose receiver is copied is evaluated once into a temporary, before the loop.
+    let receiver_slot = match &init {
+        ArrayInit::Bound(_, receiver, false) => {
+            let descriptor = expression(code, facades, receiver)?;
             let slot = code.temporary(&descriptor);
             code.store(&descriptor, slot);
             Some((slot, descriptor))
@@ -29223,8 +29357,12 @@ fn array_constructor<'a>(
                 Expr::Block { statements, .. }
                     if element == "Lkotlin/Unit;" && statements.len() > 1 =>
                 {
-                    let mut calls = Vec::new();
-                    for statement in statements {
+                    // The locals of the block end where its last `println` is computed, before the `Unit` element
+                    // (derived from kotlinc output, `Array(2) { val y = it; println(y) }`: `y` is live from its store
+                    // to the call's `invokevirtual`, then `getstatic kotlin/Unit.INSTANCE`).
+                    let scope = code.open_scope();
+                    let count = statements.len();
+                    for (at, statement) in statements.iter().enumerate() {
                         match statement {
                             Statement::Expr(
                                 call @ Expr::Call {
@@ -29232,30 +29370,49 @@ fn array_constructor<'a>(
                                     dispatch: None,
                                     ..
                                 },
-                            ) if print(function) => calls.push(call),
+                            ) if print(function) => {
+                                // A statement that follows another is marked with its own line, as `println`
+                                // forgets its line (derived from kotlinc output: `println(y)` on line 4 after `val y`
+                                // is `line 4` at its first instruction, `println(y + 1)` on line 5 is `line 5`).
+                                if at > 0 {
+                                    let mapped = code.map_line(call.line());
+                                    code.line_forced(mapped);
+                                }
+                                if expression(code, facades, call)? != "V" {
+                                    return Err(format!(
+                                        "an array constructor of {array} whose init returns Unit is not lowered yet (row 15u1b)"
+                                    ));
+                                }
+                            }
+                            Statement::Local { .. } if at + 1 < count => {
+                                block_statements(code, facades, std::slice::from_ref(statement))?;
+                            }
                             _ => {
                                 return Err(format!(
-                                    "an array constructor of {array} whose init is a block of several statements that are not all `println` or `print` is not lowered yet (row 15u1b2a)"
+                                    "an array constructor of {array} whose init is a block of several statements that are not all `println` or `print` or a local before them is not lowered yet (row 15u1b2a)"
                                 ));
                             }
                         }
                     }
-                    for (at, call) in calls.iter().enumerate() {
-                        if at > 0 {
-                            let mapped = code.map_line(line);
-                            code.line_forced(mapped);
-                        }
-                        if expression(code, facades, call)? != "V" {
-                            return Err(format!(
-                                "an array constructor of {array} whose init returns Unit is not lowered yet (row 15u1b)"
-                            ));
-                        }
-                    }
+                    let end = code.here();
+                    code.close_scope(scope, end);
                     "V".to_owned()
                 }
-                _ => expression(code, facades, &lambda.body)?,
+                // A block body of a value (not `Unit`) ends its locals where its value is computed, before the
+                // boxing that the element needs (derived from kotlinc output, `Array(4) { i -> val sq = i * i;
+                // sq + 1 }`: `sq` is live from its store to `iadd`, the `LocalVariableTable` length 4).
+                _ => {
+                    code.branch_block =
+                        element != "Lkotlin/Unit;" && matches!(&*lambda.body, Expr::Block { .. });
+                    expression(code, facades, &lambda.body)?
+                }
             };
             if pushed != "V" {
+                // A value body that starts on a line after the lambda's `{` marks the increment again with the
+                // constructor's line (derived from kotlinc output: `Array(4) {\n i * i + 1\n}` has `line 2` at the
+                // `iinc`; a body on the `{` line, `Array(4) { i -> i * i + 1\n}`, has none).
+                mark_increment =
+                    element != "Lkotlin/Unit;" && body_start_line(&lambda.body) != lambda.line;
                 pushed
             } else if element == "Lkotlin/Unit;" {
                 mark_increment = match &*lambda.body {
@@ -29331,11 +29488,22 @@ fn array_constructor<'a>(
         // element is read from the `Number` it returns (derived from kotlinc output, `IntArray(3, f)`:
         // `aload; iload; aload_0; iload; Integer.valueOf; invokeinterface Function1.invoke; checkcast Number;
         // intValue; iastore`; a reference element stores the `Object` as it is, with no checkcast).
-        ArrayInit::Bound(function, receiver) => {
+        ArrayInit::Bound(function, receiver, in_place) => {
             code.alias(ARRAY_INIT_ARGUMENT, parameter, "I");
+            let dispatch = match &receiver_slot {
+                Some((slot, descriptor)) if !in_place => {
+                    code.alias(ARRAY_INIT_RECEIVER, *slot, descriptor);
+                    Expr::GetLocal {
+                        id: ARRAY_INIT_RECEIVER,
+                        ty: receiver.ty(),
+                        line,
+                    }
+                }
+                _ => (**receiver).clone(),
+            };
             let call = Expr::Call {
                 function: Rc::clone(function),
-                dispatch: Some(receiver.clone()),
+                dispatch: Some(Box::new(dispatch)),
                 extension: None,
                 type_args: Vec::new(),
                 args: vec![Argument::Value(Expr::GetLocal {
@@ -29396,6 +29564,21 @@ fn array_constructor<'a>(
     Ok(array)
 }
 
+/// The line the body of a lambda starts on: its first statement's line for a block (the block's own line is the
+/// lambda's), else the body's.
+fn body_start_line(body: &Expr<'_>) -> u32 {
+    match body {
+        Expr::Block {
+            statements, line, ..
+        } => match statements.first() {
+            Some(Statement::Expr(value)) => value.line(),
+            Some(Statement::Local { line, .. }) => *line,
+            _ => *line,
+        },
+        other => other.line(),
+    }
+}
+
 /// Whether an array's element type is a type parameter (`Array<T>`), whose erasure is not the element
 /// kotlinc creates.
 fn has_type_parameter(ty: &Type) -> bool {
@@ -29436,16 +29619,11 @@ fn array_of_nulls<'a>(
     size: &Expr<'a>,
     ty: &Type,
 ) -> Result<String, String> {
-    let array = descriptor(ty)?;
+    let (array, marker) = reified_array(code, facades, ty, true)?;
     let element = array
         .strip_prefix('[')
         .ok_or_else(|| format!("arrayOfNulls of {array} is not lowered yet (row 15u1b)"))?
         .to_owned();
-    if has_type_parameter(ty) {
-        return Err(format!(
-            "arrayOfNulls of {array} with a type parameter is not lowered yet (row 15u1b1)"
-        ));
-    }
     if element == "V" {
         return Err(format!(
             "arrayOfNulls of {array} is not lowered yet (row 15u1b)"
@@ -29453,6 +29631,9 @@ fn array_of_nulls<'a>(
     }
     if expression(code, facades, size)? != "I" {
         return Err("an array size that is not an Int is not lowered yet".to_owned());
+    }
+    if let Some(name) = &marker {
+        emit_reified_marker(code, 0, name);
     }
     new_array(code, &element);
     Ok(array)
