@@ -1334,6 +1334,15 @@ impl<'s, 'a> Checker<'s, 'a> {
                     Qualifier::Package(package) => {
                         let id = ClassId::new(package.clone(), name.clone());
                         if let Some(class) = self.session.class(&id)? {
+                            // Written type arguments of a qualified constructor (`java.util.ArrayList<Int>()`) are
+                            // its type arguments, as for an unqualified one.
+                            let explicit: Vec<Type> = type_arguments
+                                .iter()
+                                .map(|argument| match argument {
+                                    ast::TypeArgument::Star => Type::nullable_any(),
+                                    ast::TypeArgument::Type { ty, .. } => self.written_type(ty),
+                                })
+                                .collect();
                             let ty = Type::class(
                                 id.clone(),
                                 class
@@ -1349,6 +1358,7 @@ impl<'s, 'a> Checker<'s, 'a> {
                                 arguments,
                                 trailing,
                                 None,
+                                &explicit,
                                 line,
                             );
                         }
@@ -1435,6 +1445,7 @@ impl<'s, 'a> Checker<'s, 'a> {
                 arguments,
                 trailing,
                 expected,
+                &[],
                 line,
             );
         }

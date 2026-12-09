@@ -1400,6 +1400,43 @@ impl<'a> Session<'a> {
         ids
     }
 
+    /// The table entry of `java.util.Map` for a method that a class overrides from it. A class that
+    /// implements `Map` through any superinterface (`ConcurrentHashMap` through `ConcurrentMap`)
+    /// takes the enhancement of the overridden member: `ConcurrentHashMap.merge` returns `V?`, as
+    /// kotlinc output shows (`println(m.merge(..))` is `println(Object)`).
+    /// Kotlin: compiler/fir/fir-jvm/src/org/jetbrains/kotlin/fir/java/enhancement/SignatureEnhancement.kt (overridden members; derived from kotlinc output for the table entry).
+    fn overridden_map_entry(
+        &self,
+        class: &kt_classfile::JavaClass,
+        name: &str,
+        descriptor: &str,
+    ) -> Option<&'static predefined::Enhancement> {
+        if class.name == "java/util/Map" || !self.implements_map(class, 0) {
+            return None;
+        }
+        // Only a nullable result is inherited: a not-platform result (`computeIfAbsent`) is not the same as no entry.
+        predefined::lookup("java/util/Map", name, descriptor)
+            .filter(|entry| entry.ret == Some(&[predefined::Qualifier::Nullable][..]))
+    }
+
+    fn implements_map(&self, class: &kt_classfile::JavaClass, depth: u32) -> bool {
+        if depth > 16 {
+            return false;
+        }
+        class
+            .super_name
+            .iter()
+            .chain(class.interfaces.iter())
+            .any(|name| {
+                name == "java/util/Map"
+                    || matches!(
+                        self.classpath.class_file(name),
+                        Ok(Some(bytes)) if kt_classfile::read_java_class(&bytes)
+                            .is_ok_and(|parent| self.implements_map(&parent, depth + 1))
+                    )
+            })
+    }
+
     fn java_class(
         &self,
         id: &ClassId,
@@ -1528,6 +1565,9 @@ impl<'a> Session<'a> {
             let mut method_scope = scope.clone();
             let method_params = self.java_type_params(&parsed.type_params, &mut method_scope);
             let entry = predefined::lookup(&class.name, &method.name, &method.descriptor);
+            // The result of an overriding member takes the `Map` entry (`ConcurrentHashMap.merge`); its parameters do not.
+            let result_entry = entry
+                .or_else(|| self.overridden_map_entry(class, &method.name, &method.descriptor));
             let params: Vec<ValueParam> = parsed
                 .params
                 .iter()
@@ -1566,7 +1606,7 @@ impl<'a> Session<'a> {
             } else {
                 predefined::enhance_result(
                     self.java_type(&parsed.result, &method_scope),
-                    entry.and_then(|entry| entry.ret),
+                    result_entry.and_then(|entry| entry.ret),
                 )
             };
             let symbol = FunctionSymbol {

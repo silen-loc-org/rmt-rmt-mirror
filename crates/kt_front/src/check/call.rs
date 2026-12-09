@@ -1193,6 +1193,7 @@ impl<'s, 'a> Checker<'s, 'a> {
     }
 
     /// Resolves a constructor call against a class's constructors.
+    #[allow(clippy::too_many_arguments)]
     pub fn resolve_constructor_call(
         &mut self,
         constructors: &[Rc<FunctionSymbol<'a>>],
@@ -1200,6 +1201,7 @@ impl<'s, 'a> Checker<'s, 'a> {
         arguments: &'a [ast::Argument],
         trailing: Option<&'a ast::Lambda>,
         call_expected: Option<&Type>,
+        explicit_type_args: &[Type],
         line: u32,
     ) -> Result<Expr<'a>, String> {
         let args = self.pre_arguments(arguments, trailing)?;
@@ -1239,7 +1241,9 @@ impl<'s, 'a> Checker<'s, 'a> {
             } else {
                 Some(class_type.clone())
             };
-            if let Some(found) = self.applicable(candidate, &args, &[], expected.as_ref())? {
+            if let Some(found) =
+                self.applicable(candidate, &args, explicit_type_args, expected.as_ref())?
+            {
                 applicable.push(found);
             }
         }

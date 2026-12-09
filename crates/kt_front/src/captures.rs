@@ -453,3 +453,285 @@ impl<'l> Captures<'l> {
         self.declared.extend(ids.iter().copied());
     }
 }
+
+/// The writes of a body to a local that a non-inline closure of it captures. kotlinc keeps such a
+/// `var` in a `Ref` cell that the closure and the code around it share; rmt passes the value, so
+/// the write would be lost. Such a body is refused (row 15r44b).
+// Kotlin: compiler/ir/backend.jvm/lower/src/org/jetbrains/kotlin/backend/jvm/lower/SharedVariablesLowering.kt:SharedVariablesLowering
+#[derive(Default)]
+struct SharedWrites {
+    /// Every write to a local, at any depth, with its line.
+    writes: Vec<(LocalId, u32)>,
+    /// The locals that a non-inline closure (a lambda, a local function, an anonymous object) takes.
+    captured: HashSet<LocalId>,
+}
+
+/// Refuses a body whose non-inline closures capture a local that the body writes (row 15r44b).
+/// An inline lambda's body is part of the code around it, so its writes are not captures.
+pub fn refuse_shared_writes(body: &Body<'_>) -> Result<(), String> {
+    let mut scan = SharedWrites::default();
+    for default in body.defaults.iter().flatten() {
+        scan.expr(default);
+    }
+    if let Some(value) = &body.body {
+        scan.expr(value);
+    }
+    scan.check()
+}
+
+/// Refuses the members of an anonymous object whose writes reach a local the object captures
+/// (row 15r44b). The writes of the enclosing body are checked by `refuse_shared_writes`.
+pub fn refuse_shared_member_writes(
+    bodies: &[&Body<'_>],
+    captures: &[Capture],
+) -> Result<(), String> {
+    let mut scan = SharedWrites::default();
+    for body in bodies {
+        for default in body.defaults.iter().flatten() {
+            scan.expr(default);
+        }
+        if let Some(value) = &body.body {
+            scan.expr(value);
+        }
+    }
+    for capture in captures {
+        if let Capture::Local { id, .. } = capture {
+            scan.captured.insert(*id);
+        }
+    }
+    scan.check()
+}
+
+impl SharedWrites {
+    fn check(&self) -> Result<(), String> {
+        match self
+            .writes
+            .iter()
+            .find(|(id, _)| self.captured.contains(id))
+        {
+            Some((_, line)) => Err(format!(
+                "line {line}: a `var` captured by a non-inline closure and written is not lowered yet (row 15r44b)"
+            )),
+            None => Ok(()),
+        }
+    }
+
+    fn capture_locals(&mut self, captures: &[Capture]) {
+        for capture in captures {
+            if let Capture::Local { id, .. } = capture {
+                self.captured.insert(*id);
+            }
+        }
+    }
+
+    fn argument(&mut self, argument: &Argument<'_>) {
+        match argument {
+            Argument::Value(value) => self.expr(value),
+            Argument::Vararg(values, _) => {
+                for (_, value) in values {
+                    self.expr(value);
+                }
+            }
+            Argument::Default => {}
+        }
+    }
+
+    fn optional(&mut self, value: Option<&Expr<'_>>) {
+        if let Some(value) = value {
+            self.expr(value);
+        }
+    }
+
+    fn statement(&mut self, statement: &Statement<'_>) {
+        match statement {
+            Statement::Expr(value) => self.expr(value),
+            Statement::Local { value, .. } => self.optional(value.as_ref()),
+            Statement::Destructuring {
+                value, components, ..
+            } => {
+                self.expr(value);
+                for (_, component) in components {
+                    self.expr(component);
+                }
+            }
+            Statement::While {
+                condition, body, ..
+            } => {
+                self.expr(condition);
+                self.expr(body);
+            }
+            Statement::DoWhile {
+                body, condition, ..
+            } => {
+                self.expr(body);
+                self.expr(condition);
+            }
+            Statement::For {
+                iterable,
+                destructured,
+                body,
+                ..
+            } => {
+                self.expr(iterable);
+                for (_, component) in destructured {
+                    self.expr(component);
+                }
+                self.expr(body);
+            }
+            Statement::Function { body, captures, .. } => {
+                // A local function is a closure of the code around it.
+                self.capture_locals(captures);
+                for default in body.defaults.iter().flatten() {
+                    self.expr(default);
+                }
+                self.optional(body.body.as_ref());
+            }
+        }
+    }
+
+    fn expr(&mut self, expr: &Expr<'_>) {
+        match expr {
+            Expr::Const { .. }
+            | Expr::GetLocal { .. }
+            | Expr::Object { .. }
+            | Expr::EnumEntry { .. }
+            | Expr::This { .. }
+            | Expr::Super { .. }
+            | Expr::Break { .. }
+            | Expr::Continue { .. } => {}
+            Expr::Template { parts, .. } => {
+                for part in parts {
+                    self.expr(part);
+                }
+            }
+            Expr::SetLocal {
+                id, value, line, ..
+            } => {
+                self.writes.push((*id, *line));
+                self.expr(value);
+            }
+            Expr::Call {
+                function,
+                dispatch,
+                extension,
+                args,
+                ..
+            } => {
+                self.optional(dispatch.as_deref());
+                self.optional(extension.as_deref());
+                for (index, argument) in args.iter().enumerate() {
+                    // A lambda passed to an inline parameter is inlined into this body (no closure).
+                    let inlined = function.flags.inline
+                        && function
+                            .params
+                            .get(index)
+                            .is_some_and(|parameter| !parameter.noinline);
+                    match argument {
+                        Argument::Value(Expr::Lambda(lambda)) if inlined => {
+                            self.expr(&lambda.body);
+                        }
+                        _ => self.argument(argument),
+                    }
+                }
+            }
+            Expr::New { args, .. } => {
+                for argument in args {
+                    self.argument(argument);
+                }
+            }
+            Expr::GetProperty {
+                dispatch,
+                extension,
+                ..
+            } => {
+                self.optional(dispatch.as_deref());
+                self.optional(extension.as_deref());
+            }
+            Expr::IsInitialized { dispatch, .. } => self.optional(dispatch.as_deref()),
+            Expr::SetProperty {
+                dispatch,
+                extension,
+                value,
+                ..
+            } => {
+                self.optional(dispatch.as_deref());
+                self.optional(extension.as_deref());
+                self.expr(value);
+            }
+            Expr::TypeOp { operand, .. } | Expr::NotNull { operand, .. } => self.expr(operand),
+            Expr::Elvis { left, right, .. }
+            | Expr::Equality { left, right, .. }
+            | Expr::Comparison { left, right, .. }
+            | Expr::And { left, right, .. }
+            | Expr::Or { left, right, .. } => {
+                self.expr(left);
+                self.expr(right);
+            }
+            Expr::If {
+                condition,
+                then,
+                otherwise,
+                ..
+            } => {
+                self.expr(condition);
+                self.expr(then);
+                self.optional(otherwise.as_deref());
+            }
+            Expr::When {
+                subject, branches, ..
+            } => {
+                if let Some((_, value)) = subject {
+                    self.expr(value);
+                }
+                for branch in branches {
+                    for condition in &branch.conditions {
+                        self.expr(condition);
+                    }
+                    self.expr(&branch.body);
+                }
+            }
+            Expr::Try {
+                body,
+                catches,
+                finally,
+                ..
+            } => {
+                self.expr(body);
+                for catch in catches {
+                    self.expr(&catch.body);
+                }
+                self.optional(finally.as_deref());
+            }
+            Expr::Throw { value, .. } => self.expr(value),
+            Expr::Return { value, .. } => self.optional(value.as_deref()),
+            Expr::Block { statements, .. } => {
+                for statement in statements {
+                    self.statement(statement);
+                }
+            }
+            Expr::Lambda(lambda) => {
+                // A lambda that is not inlined is a closure of the code around it.
+                self.capture_locals(&lambda.captures);
+                self.expr(&lambda.body);
+            }
+            Expr::CallableReference { bound, .. } | Expr::ClassLiteral { bound, .. } => {
+                self.optional(bound.as_deref());
+            }
+            Expr::AnonymousObject { captures, .. } => self.capture_locals(captures),
+            Expr::IncDec { target, .. } => {
+                if let Expr::GetLocal { id, line, .. } = target.as_ref() {
+                    self.writes.push((*id, *line));
+                }
+                self.expr(target);
+            }
+        }
+    }
+}
+
+/// Refuses an expression of a body whose non-inline closures capture a local that it writes (row
+/// 15r44b): an accessor or a constructor body, checked in the code around it.
+pub fn refuse_shared_writes_expr(expr: &Expr<'_>) -> Result<(), String> {
+    let mut scan = SharedWrites::default();
+    scan.expr(expr);
+    scan.check()
+}

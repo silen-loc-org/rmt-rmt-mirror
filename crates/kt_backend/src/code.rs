@@ -481,6 +481,9 @@ pub struct Code<'a> {
     /// The number of line entries when the last inline expansion ended: kotlinc forgets its last
     /// line there, so the next mark of any line writes an entry.
     pub(crate) line_reset_at: Option<usize>,
+    /// Set by a call with an inline receiver just before its arguments are generated; taken by
+    /// `arguments_with_lines` (row 15s7g4).
+    pub(crate) args_after_inline: bool,
     /// The number of line entries when the last `Char.code` expansion ended (see `line_return`).
     pub(crate) char_code_reset_at: Option<usize>,
     /// A line entry taken off a store that has no mark of its own, with the number of entries then:
@@ -539,6 +542,11 @@ pub struct Code<'a> {
     /// The address of the expression statement being lowered, when it is a call (`statement_after`),
     /// so that a Java generic call that is a statement is recognised at its own lowering.
     pub(crate) discarded_java_call: usize,
+    /// The address of the argument of `println` being lowered, so that a `getOrDefault` of a Java map is
+    /// checked under its text before it is unboxed (only there; a template reads it unchecked).
+    pub(crate) println_call: usize,
+    /// The address of a template's single part being lowered (read without the platform check).
+    pub(crate) template_part: usize,
     /// Whether the increment lowered next is a statement (its value is discarded): a postfix `count++`
     /// then loads no value after its store (`increment_property`).
     pub(crate) statement_increment: bool,
@@ -4136,8 +4144,15 @@ fn expression_value<'a>(
             }
             // A platform result of a Java generic member (`Function<String, Int>.apply`) is checked under the
             // call's text before it is unboxed (kotlinc: `dup; checkNotNullExpressionValue("apply(...)")`).
+            // A template part is read without the check (kotlinc: `checkcast Number; intValue; String.valueOf(I)`,
+            // derived from kotlinc output, probe `platprint15s4i12`).
             if let Expr::Call { function, .. } = expr
-                && matches!(function.origin, Origin::Java)
+                && code.template_part != std::ptr::from_ref(expr) as usize
+                && (matches!(function.origin, Origin::Java)
+                    || (code.println_call == std::ptr::from_ref(expr) as usize
+                        && ((matches!(function.return_type, Type::Param { .. })
+                            && matches!(expr.ty(), Type::Flexible(..)))
+                            || (function.name == "getOrDefault" && platform_text(expr).is_some()))))
                 && matches!(
                     function.return_type,
                     Type::Flexible(..) | Type::Param { .. }
@@ -4327,6 +4342,36 @@ fn expression_inner<'a>(
                 expression(code, facades, argument)?;
                 code.op(opcode);
                 return Ok("D".to_owned());
+            }
+            // A `Float` operator on two primitive floats is its JVM instruction (`fload_0; fconst_2; fmul`).
+            // Kotlin: compiler/ir/backend.jvm/codegen/src/org/jetbrains/kotlin/backend/jvm/intrinsics/BinaryOp.kt
+            if let (Some(receiver), Owner::Class(class), [Argument::Value(argument)]) =
+                (dispatch, &function.owner, args.as_slice())
+                && class.internal_name() == "kotlin/Float"
+                && let Some(opcode) = float_operator(&function.name)
+                && descriptor(&receiver.ty()).is_ok_and(|d| d == "F")
+                && descriptor(&argument.ty()).is_ok_and(|d| d == "F")
+            {
+                expression(code, facades, receiver)?;
+                expression(code, facades, argument)?;
+                code.op(opcode);
+                return Ok("F".to_owned());
+            }
+            // A `Short`, `Byte` or `Char` operator with an `Int` operand is its int instruction; the result of
+            // `Char.plus(Int)` is narrowed with `i2c` (derived from kotlinc output, fixture println15r44d).
+            // Kotlin: libraries/stdlib/src/kotlin/Char.kt:plus (intrinsic, declared at line 24; `i2c` derived from kotlinc output)
+            if let (Some(receiver), Owner::Class(class), [Argument::Value(argument)]) =
+                (dispatch, &function.owner, args.as_slice())
+                && let Some((opcode, result, narrow)) =
+                    small_operator(&class.internal_name(), &function.name, receiver, argument)
+            {
+                expression(code, facades, receiver)?;
+                expression(code, facades, argument)?;
+                code.op(opcode);
+                if let Some(narrow) = narrow {
+                    code.op(narrow);
+                }
+                return Ok(result.to_owned());
             }
             // `ai(n).toString()` of a platform `Int!` is `String.valueOf(Object)` of its wrapper: kotlinc does not
             // unbox it, so a `null` is `"null"` (derived from kotlinc output, fixture platop15r35aq8).
@@ -5742,7 +5787,7 @@ fn expression_inner<'a>(
         Expr::NotNull { operand, .. } => {
             // `value!!`: the value is checked with `Intrinsics.checkNotNull`, which keeps it on the
             // stack.
-            let descriptor = expression(code, facades, operand)?;
+            let pushed = expression(code, facades, operand)?;
             code.op(op::DUP);
             code.insn(Insn::Method(
                 op::INVOKESTATIC,
@@ -5751,7 +5796,20 @@ fn expression_inner<'a>(
                 "(Ljava/lang/Object;)V".to_owned(),
                 false,
             ));
-            Ok(descriptor)
+            // A wrapper or erased `Object` result of a primitive type (`m.get(k)!!` of `Int`) is read as the
+            // primitive, as kotlinc does: `dup; checkNotNull; checkcast Number; intValue` (derived from kotlinc
+            // output, fixture `platprint15s4i12`).
+            if let Ok(wanted) = descriptor(&expr.ty())
+                && !wanted.starts_with('L')
+            {
+                if pushed == crate::lambda::boxed(&wanted) {
+                    return Ok(unbox_wrapper(code, &wanted));
+                }
+                if pushed == OBJECT_DESCRIPTOR {
+                    return crate::lambda::unbox_result(code, &wanted);
+                }
+            }
+            Ok(pushed)
         }
         Expr::EnumEntry { class, name, .. } => {
             let owner = class.internal_name();
@@ -6472,7 +6530,10 @@ fn template<'a>(
         return Ok("Ljava/lang/String;".to_owned());
     }
     if let [single] = parts {
-        let descriptor = expression_keeping_wrapper(code, facades, single)?;
+        code.template_part = std::ptr::from_ref(*single) as usize;
+        let descriptor = expression_keeping_wrapper(code, facades, single);
+        code.template_part = 0;
+        let descriptor = descriptor?;
         let parameter = if descriptor == "I" {
             "I"
         } else {
@@ -7103,6 +7164,43 @@ fn double_operator(name: &str) -> Option<i32> {
         "rem" => op::DREM,
         _ => return None,
     })
+}
+
+fn float_operator(name: &str) -> Option<i32> {
+    Some(match name {
+        "plus" => op::FADD,
+        "minus" => op::FSUB,
+        "times" => op::FMUL,
+        "div" => op::FDIV,
+        "rem" => op::FREM,
+        _ => return None,
+    })
+}
+
+/// A `Short`, `Byte` or `Char` operator on an `Int` operand (`Char` also takes a `Char` for `minus`):
+/// the instruction, the result's descriptor and the narrowing of the result. `Short` and `Byte` give an
+/// `Int`; `Char.plus(Int)` and `Char.minus(Int)` give a `Char` narrowed with `i2c`.
+fn small_operator(
+    class: &str,
+    name: &str,
+    receiver: &Expr<'_>,
+    argument: &Expr<'_>,
+) -> Option<(i32, &'static str, Option<i32>)> {
+    let receiver = descriptor(&receiver.ty()).ok()?;
+    let argument = descriptor(&argument.ty()).ok()?;
+    let opcode = int_operator(name)?;
+    match (class, receiver.as_str(), argument.as_str()) {
+        ("kotlin/Short" | "kotlin/Byte", "S" | "B", "I")
+            if matches!(name, "plus" | "minus" | "times" | "div" | "rem") =>
+        {
+            Some((opcode, "I", None))
+        }
+        ("kotlin/Char", "C", "I") if matches!(name, "plus" | "minus") => {
+            Some((opcode, "C", Some(op::I2C)))
+        }
+        ("kotlin/Char", "C", "C") if name == "minus" => Some((opcode, "I", None)),
+        _ => None,
+    }
 }
 
 fn long_operator(name: &str) -> Option<i32> {
@@ -9099,6 +9197,42 @@ pub fn push_argument<'a>(
         } => &**operand,
         other => other,
     };
+    // Platform `Int!` values given to an erased type parameter (`listOf(m.get(k))`, `id(local)`): kotlinc passes a
+    // call's value unread and unboxes and reboxes a local, which is not lowered yet (row 15s4i17).
+    if let Some(parameter) = function.params.get(index)
+        && matches!(parameter.ty, Type::Param { .. })
+        && parameter_descriptor(parameter).as_deref() == Ok(OBJECT_DESCRIPTOR)
+        && matches!(value.ty(), Type::Flexible(..))
+        && descriptor(&value.ty()).is_ok_and(|d| !d.starts_with('L'))
+        && match value {
+            Expr::Call {
+                function: callee, ..
+            } => matches!(callee.origin, Origin::Java),
+            Expr::GetLocal { .. } => true,
+            _ => false,
+        }
+    {
+        return Err(format!(
+            "a platform `Int!` of a Java call or a local given to the type parameter of {} is not lowered yet (row 15s4i17)",
+            function.name
+        ));
+    }
+    // A callable reference of a Kotlin function type given to a Java functional interface is passed as the
+    // `FunctionN` it is, cast to the interface (`m.merge(k, 1, Integer::sum)`), which is not lowered yet (row 15s4i16).
+    if let Some(parameter) = function.params.get(index)
+        && (matches!(value, Expr::CallableReference { .. })
+            || matches!(value, Expr::Lambda(lambda) if lambda.from_reference))
+        && value
+            .ty()
+            .class_id()
+            .is_some_and(|id| id.package.starts_with("kotlin"))
+        && descriptor(&parameter.ty).is_ok_and(|d| d.starts_with("Ljava/"))
+    {
+        return Err(format!(
+            "a callable reference given to the Java interface of {} is not lowered yet (row 15s4i16)",
+            function.name
+        ));
+    }
     let check_slots = function
         .params
         .get(index)
@@ -9338,12 +9472,31 @@ pub fn arguments_with_lines<'a>(
     }
     let mut mask = 0;
     let mut moved = false;
+    let after_inline = std::mem::take(&mut code.args_after_inline) && !function.flags.inline;
     for (index, argument) in args.iter().enumerate() {
         match argument {
             Argument::Value(value) => {
                 let arg_line = expr_start_line(value);
+                // After an inline receiver's expansion reset kotlinc's last line, the first argument
+                // whose expression marks its own line writes the call's line before it: a constant
+                // (`xs.apply { add(1) }.plus(2)`: `line 1: 27` at the `iconst_2`) or a local load
+                // (`indexOf(n)`, `line 9: 25` at the `iload`). Derived from kotlinc output; kotlinc
+                // marks through `visitConst`/`visitGetValue` (ExpressionCodegen.kt), reset by
+                // LineNumberMapper.kt:markLineNumberAfterInlineIfNeeded. Not for inline callees (their
+                // arguments are not generated by `gen`), lambdas (own line) or inline call arguments.
+                // Kotlin: compiler/ir/backend.jvm/codegen/src/org/jetbrains/kotlin/backend/jvm/codegen/ExpressionCodegen.kt:visitConst
+                let inline_reset = after_inline
+                    && call_line != 0
+                    && arg_line == call_line
+                    && code.line_reset_at == Some(code.line_count())
+                    && !matches!(value, Expr::Lambda(_))
+                    && !matches!(value, Expr::Call { function, .. } if function.flags.inline);
+                if inline_reset {
+                    let mapped = code.map_line(call_line);
+                    code.line_mark(mapped);
+                }
                 // A lambda marks its own line (`lambda::lambda`).
-                if arg_line != 0 {
+                if arg_line != 0 && !inline_reset {
                     if !matches!(value, Expr::Lambda(_)) {
                         code.line(arg_line);
                     }
@@ -11482,6 +11635,8 @@ fn call_member<'a>(
     if call_line != 0 && call_line != receiver.line() && !implicit_receiver {
         code.line(call_line);
     }
+    code.args_after_inline =
+        matches!(receiver, Expr::Call { function, .. } if function.flags.inline);
     let mask = arguments_with_lines(code, facades, function, args, call_line, true, true)?;
     mark_after_inline_receiver(code, receiver, args, call_line);
     // The `invoke` of a class that implements a function type returns the boxed result.
@@ -11962,6 +12117,8 @@ fn call_static_extension<'a>(
     if call_line != 0 && call_line != receiver.line() {
         code.line(call_line);
     }
+    code.args_after_inline =
+        matches!(receiver, Expr::Call { function, .. } if function.flags.inline);
     let mask = arguments_with_lines(code, facades, function, args, call_line, true, true)?;
     mark_after_inline_receiver(code, receiver, args, call_line);
     let descriptor = function_descriptor(function)?;
@@ -12309,11 +12466,15 @@ fn println<'a>(
     {
         out(code);
         let pushed = expression(code, facades, value)?;
+        let pushed = box_short_byte(code, pushed);
         print(code, &print_parameter(&pushed)?);
         return Ok("V".to_owned());
     }
     let saved = code.save_slots();
-    let pushed = expression(code, facades, value)?;
+    code.println_call = std::ptr::from_ref(value) as usize;
+    let pushed = expression(code, facades, value);
+    code.println_call = 0;
+    let pushed = pushed?;
     // A call's result is cast to its type for the use of a value, and `println` takes an `Object`.
     // An inline call's value is not cast by its call, so the cast before it is not the call's own.
     let pushed = if matches!(value, Expr::Call { function, .. } if !function.flags.inline)
@@ -12358,7 +12519,7 @@ fn println<'a>(
             if function.flags.inline
     );
     if is_primitive_int(&pushed)
-        || matches!(pushed.as_str(), "J" | "D")
+        || matches!(pushed.as_str(), "J" | "D" | "F")
         || (matches!(value, Expr::GetLocal { .. })
             && matches!(value.ty(), Type::Flexible(..))
             && width_one(&pushed))
@@ -12388,9 +12549,22 @@ fn println<'a>(
         out(code);
         code.op(op::SWAP);
     }
+    let pushed = box_short_byte(code, pushed);
     print(code, &print_parameter(&pushed)?);
     code.free_temporaries(saved);
     Ok("V".to_owned())
+}
+
+/// A `Short` or `Byte` value boxed for `println(Object)`: `Short.valueOf` or `Byte.valueOf` on the value
+/// on the stack (derived from kotlinc output, fixture println15r44d).
+// Kotlin: libraries/stdlib/jvm/src/kotlin/io/Console.kt:println (the `Short` and `Byte` overloads, lines 97-104,
+// call `System.out.println(message)`, the `Object` overload, so the value is boxed).
+fn box_short_byte<'a>(code: &mut Code<'a>, pushed: String) -> String {
+    if matches!(pushed.as_str(), "S" | "B") {
+        crate::lambda::box_value(code, &pushed)
+    } else {
+        pushed
+    }
 }
 
 /// Whether a value comes from control flow (a `when` or an `if`), which kotlinc stores in a

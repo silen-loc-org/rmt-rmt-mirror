@@ -23,7 +23,9 @@ use kt_parse::ast::{
     FunctionDeclaration, Member, TypeArgument, TypeRef,
 };
 
-use crate::captures::Captures;
+use crate::captures::{
+    Captures, refuse_shared_member_writes, refuse_shared_writes, refuse_shared_writes_expr,
+};
 use crate::fir::{self, Body, Capture, Expr, Local, LocalId, LocalKind, ThisTarget};
 use crate::module::class_name;
 use crate::names::ClassId;
@@ -1175,6 +1177,7 @@ impl<'s, 'a> Checker<'s, 'a> {
             arguments,
             None,
             None,
+            &[],
             line,
         )?))
     }
@@ -1191,14 +1194,16 @@ impl<'s, 'a> Checker<'s, 'a> {
         let expr = self.block(block, None, true)?;
         self.targets.pop();
         let locals = std::mem::replace(&mut self.locals, saved_locals);
-        Ok(Body {
+        let body = Body {
             locals,
             parameters: Vec::new(),
             defaults: Vec::new(),
             body: Some(expr),
             receiver_key: None,
             return_key: None,
-        })
+        };
+        refuse_shared_writes(&body)?;
+        Ok(body)
     }
 
     fn check_secondary_constructor(
@@ -1260,6 +1265,7 @@ impl<'s, 'a> Checker<'s, 'a> {
                     &call.arguments,
                     None,
                     None,
+                    &[],
                     call.line,
                 )?);
             }
@@ -1273,7 +1279,9 @@ impl<'s, 'a> Checker<'s, 'a> {
                 expected: Some(Type::unit()),
                 returned: Vec::new(),
             });
-            body = Some(self.block(block, None, true)?);
+            let checked = self.block(block, None, true)?;
+            refuse_shared_writes_expr(&checked)?;
+            body = Some(checked);
             self.targets.pop();
         }
         let locals = std::mem::replace(&mut self.locals, saved_locals);
@@ -1519,6 +1527,7 @@ impl<'s, 'a> Checker<'s, 'a> {
             &member_receivers,
             &self.local_captures,
         );
+        refuse_shared_member_writes(&all_bodies, &all_captures)?;
         let captures: Vec<(Capture, bool)> = all_captures
             .into_iter()
             .map(|capture| {
@@ -2113,6 +2122,7 @@ impl<'s, 'a> Checker<'s, 'a> {
             receiver_key: symbol.receiver.as_ref().map(|_| key),
             return_key: Some(key),
         };
+        refuse_shared_writes(&result)?;
         self.locals = saved_locals;
         self.scopes = saved_scopes;
         self.tower = saved_tower;
@@ -2305,6 +2315,7 @@ impl<'s, 'a> Checker<'s, 'a> {
                         None
                     };
                     let checked = self.expr(value, expected.as_ref())?;
+                    refuse_shared_writes_expr(&checked)?;
                     if getter && !declared && declaration.initializer.is_none() {
                         ty = checked.ty();
                     }
@@ -2334,6 +2345,7 @@ impl<'s, 'a> Checker<'s, 'a> {
                 {
                     // A getter block with its own statements: its `return` is the getter's target.
                     let checked = self.block(block, expected_block.as_ref(), true)?;
+                    refuse_shared_writes_expr(&checked)?;
                     let Expr::Block { statements, .. } = &checked else {
                         unreachable!("a block checks to a block")
                     };
@@ -2353,6 +2365,7 @@ impl<'s, 'a> Checker<'s, 'a> {
                 } else if let FunctionBody::Block(block) = written {
                     // Only a setter gets here: a block getter is refused above.
                     let checked = self.block(block, None, true)?;
+                    refuse_shared_writes_expr(&checked)?;
                     if let Some(value) = value_local {
                         self.last_setter = Some(CheckedSetter {
                             body: checked,
