@@ -353,6 +353,10 @@ pub struct Code<'a> {
     /// Whether the inline call being lowered is the receiver of another inline call, whose line is
     /// written after the boundary `nop` of that call instead of at its own end.
     pub defer_call_line: bool,
+    /// Whether the inline call being lowered is the right operand of an equality whose left operand is an
+    /// inline call too: the left's expansion resets the last line, so the right's receiver writes its own
+    /// line after the expansion's `nop` (`allnop15s8a`).
+    pub inline_right_after_inline: bool,
     /// Whether the line just written is a field initializer's (`val T = "z+".toRegex()` in a
     /// `<clinit>`): kotlinc marks it for the field store, so an inline expansion of the initializer
     /// keeps it at its first instruction (`new`) instead of moving it to an in-place receiver's `ldc`
@@ -436,6 +440,11 @@ pub struct Code<'a> {
     /// The inline call being lowered is a link of a safe-call chain whose receiver copy (`$this$takeIf`)
     /// keeps its slot until the chain ends (`library::expand_call`).
     pub(crate) keep_receiver_copy: bool,
+    /// The inline call being lowered is a link of a safe-call chain that is not the chain's elvis, which
+    /// keeps only its receiver copy after it (`library::expand_call`).
+    pub(crate) chain_statement_link: bool,
+    /// The safe-call chain being lowered is the left side of an elvis (its outer link has a fallback).
+    pub(crate) chain_elvis: bool,
     /// Whether the call being lowered is a condition that is jumped on (`library::expand`).
     pub(crate) in_condition: bool,
     /// Whether that condition is a `while` loop's, which kotlinc does not generate as a `when`
@@ -4401,7 +4410,10 @@ fn expression_inner<'a>(
             // `allnop15s8a`, `line 2: 23` after the `trim` expansion's `line 3: 13`).
             let start = expr_start_line(left);
             expression(code, facades, left)?;
-            expression(code, facades, right)?;
+            code.inline_right_after_inline = matches!(&**left, Expr::Call { function, .. } if function.flags.inline);
+            let right_value = expression(code, facades, right);
+            code.inline_right_after_inline = false;
+            right_value?;
             if start != 0 && code.last_line() != Some(code.map_line(start)) && right.line() > start
             {
                 let mapped = code.map_line(start);
@@ -15046,6 +15058,7 @@ fn safe_access_link<'a>(
     // the next link, as kotlinc folds the chain.
     // Kotlin: compiler/ir/backend.jvm/lower/src/org/jetbrains/kotlin/backend/jvm/lower/JvmSafeCallChainFoldingLowering.kt
     let chain_null = code.chain_null.take();
+    let chain_elvis = std::mem::take(&mut code.chain_elvis);
     let inline_access = std::mem::take(&mut code.safe_inline_access);
     // The left side of an elvis statement is discarded, and its right side runs on the null path.
     let discarding = std::mem::take(&mut code.safe_discard) && fallback.is_some();
@@ -15167,6 +15180,7 @@ fn safe_access_link<'a>(
     );
     if chained {
         code.chain_null = Some(null);
+        code.chain_elvis = fallback.is_some();
     }
     // The receiver of a safe call on an inline call's value (`fold { }?.joinToString()`) is stored in a
     // temporary, allocated before the receiver's expansion, that is tested and read again; the null path
@@ -15452,7 +15466,9 @@ fn safe_access_link<'a>(
             if function.flags.inline
                 && function.name == "takeIf"
                 && args.iter().any(|a| matches!(a, Argument::Value(Expr::Lambda(_)))));
+    code.chain_statement_link = chain_null.is_some() && !chain_elvis;
     let result = expression(code, facades, &plain);
+    code.chain_statement_link = false;
     code.keep_receiver_copy = false;
     STACKED_LOCAL_LINK.with(|flag| flag.set(outer_local_link));
     // The first slot of the access's inlined lambda frame (the `let`'s parameter), if it has one.

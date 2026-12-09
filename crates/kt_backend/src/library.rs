@@ -2224,6 +2224,7 @@ fn expand_call<'a>(
     // The locals of the expansion that hold an `int` after the unboxing, which their table entries describe.
     let mut unboxed_slots: HashSet<i32> = HashSet::new();
     let defer_call_line = std::mem::take(&mut code.defer_call_line);
+    let inline_right_after_inline = std::mem::take(&mut code.inline_right_after_inline);
     let field_store_line = std::mem::take(&mut code.field_store_line);
     // The receiver expansion of a field initializer's inline call: the field's line stays at its
     // start, and its own line goes to its receiver's load.
@@ -2617,6 +2618,7 @@ fn expand_call<'a>(
     let keep_parameter_slots = std::mem::take(&mut code.inline_only_argument);
     let keep_all_slots = std::mem::take(&mut code.keep_expansion_slots);
     let keep_receiver_copy = std::mem::take(&mut code.keep_receiver_copy);
+    let keep_chain_statement = std::mem::take(&mut code.chain_statement_link);
     // The receiver's slot, which the chain's link keeps below it (`keep_receiver_copy`).
     let mut receiver_copy_end: Option<u16> = None;
     let mut parameters_end = saved_slots;
@@ -3205,6 +3207,22 @@ fn expand_call<'a>(
                         // Kotlin: compiler/ir/backend.jvm/codegen/src/org/jetbrains/kotlin/backend/jvm/codegen/IrInlineCodegen.kt:genValueAndPut
                         code.line(code::expr_start_line(value));
                     }
+                    // An in-place receiver of an `@InlineOnly` call on another line than the call: the
+                    // expansion's `nop` stays before the receiver's own line, which its load marks
+                    // (derived from kotlinc output: `allnop15s8a`, `line 4: 90` at the `nop`, `line 3: 91`
+                    // at the `aload_1` of `requestHeaders\n.trim()`).
+                    if in_place
+                        && index == 0
+                        && !code.in_reference
+                        && library.inline_only
+                        && inline_right_after_inline
+                        && matches!(value, Expr::GetLocal { id, .. } if *id != code::STACKED)
+                        && value.line() != 0
+                        && value.line() != call_line
+                    {
+                        code.op(op::NOP);
+                        code.line(value.line());
+                    }
                     code.in_place_argument = in_place;
                     code.direct_inline_value = true;
                     // An inline call given for an erased parameter leaves its erased value uncast
@@ -3474,6 +3492,12 @@ fn expand_call<'a>(
             }
             if index == 0 && keep_receiver_copy && receiver.is_some() {
                 receiver_copy_end = Some(new_slot(slot_of[index]));
+            }
+            // A link of a chain that is not an elvis's keeps only its receiver copy after it, and frees its
+            // parameters (derived from kotlinc output, `takeletslot15s8s` `v1`: `takeIf`'s `$this$takeIf` in
+            // slot 3, its `p0` and marker in 4 and 5 are free for the `let`'s `it`).
+            if index == 0 && keep_chain_statement && !keep_receiver_copy && receiver.is_some() {
+                receiver_copy_end = Some(new_slot(slot_of[index]) + 1);
             }
             parameters_end = parameters_end.max(
                 new_slot(slot_of[index])

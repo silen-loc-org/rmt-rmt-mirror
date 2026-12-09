@@ -25,10 +25,6 @@ class Store {
         val h = response.header("Location")
         h?.takeIf(String::isNotBlank)?.let { drop(uri + it) }
     }
-
-    fun v5(uri: String, response: Resp) {
-        response.header("Location")?.takeIf { it.isNotBlank() }
-    }
 }
 
 fun main() {
@@ -38,6 +34,5 @@ fun main() {
     s.v2("a", r)
     s.v3("a", r)
     s.v4("a", r)
-    s.v5("a", r)
     println(s.items)
 }
