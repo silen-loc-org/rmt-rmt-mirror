@@ -267,6 +267,8 @@ pub struct Code<'a> {
     pub expansions: usize,
     /// How many library expansions are open around the code.
     pub library_depth: usize,
+    /// How many inlined lambda bodies are open around the code (their spills are numbered by `renumber_lambda_bodies`).
+    pub body_depth: usize,
     /// The text of the platform check of a returned library expansion's value, at the expansion
     /// depth that takes it: kotlinc checks the generic value before casting it to its type, and
     /// leaves the check out when the value is known not to be null (`getOrPut(k) { N() }`).
@@ -383,6 +385,9 @@ pub struct Code<'a> {
     /// The loads and stores of the values under a top-level inline lambda, by their place in the code and
     /// their offset from the first spill slot, which the method sets once all its markers are known.
     pub spill_sites: Vec<(usize, u16)>,
+    /// The loads and stores of the values under an inlined lambda that is not top-level, by their place in
+    /// the code and their offset from the node's `maxLocals` (`renumber_lambda_bodies` numbers them).
+    pub(crate) inner_spills: Vec<(usize, u16)>,
     /// The instructions that read or write a constructor's argument temporary, with its offset: kotlinc's
     /// `UninitializedStoresProcessor` takes them after every local and stack spill of the method.
     pub(crate) late_sites: Vec<(usize, u16)>,
@@ -954,6 +959,7 @@ impl<'a> Code<'a> {
             .spill_sites
             .iter_mut()
             .chain(self.late_sites.iter_mut())
+            .chain(self.inner_spills.iter_mut())
         {
             site.0 = shift(site.0);
         }
@@ -2134,7 +2140,11 @@ impl<'a> Code<'a> {
             let _ = at;
             self.insns.remove(store);
             let shift = |index: usize| if index > store { index - 1 } else { index };
-            for site in &mut self.spill_sites {
+            for site in self
+                .spill_sites
+                .iter_mut()
+                .chain(self.inner_spills.iter_mut())
+            {
                 site.0 = shift(site.0);
             }
             self.trailing_inline_only_nop = self.trailing_inline_only_nop.map(shift);
@@ -2151,7 +2161,11 @@ impl<'a> Code<'a> {
                 index
             }
         };
-        for site in &mut self.spill_sites {
+        for site in self
+            .spill_sites
+            .iter_mut()
+            .chain(self.inner_spills.iter_mut())
+        {
             site.0 = shift(site.0);
         }
         self.trailing_inline_only_nop = self.trailing_inline_only_nop.map(shift);
@@ -2351,6 +2365,7 @@ impl<'a> Code<'a> {
             &self.renumber_regions,
             &line_labels,
             &spill_indices,
+            &self.inner_spills,
         );
         let mut spill_sites = self.spill_sites;
         let mut late_sites = self.late_sites;
@@ -2358,7 +2373,20 @@ impl<'a> Code<'a> {
             site.0 = remap.get(site.0).copied().unwrap_or(site.0);
         }
         let (mut insns, locals) = widen_wide_boxes(insns, locals, &shift);
-        let spill_base = (self.marker_max + 1).max(max_locals);
+        // The body's locals are numbered by now: the top-level spills start above them too.
+        let renumbered_max = insns
+            .iter()
+            .enumerate()
+            .filter(|(index, _)| !spill_sites.iter().any(|(site, _)| site == index))
+            .filter_map(|(_, insn)| match insn {
+                Insn::Var(opcode, slot) => {
+                    Some(*slot as u16 + if wide_op(*opcode) { 2 } else { 1 })
+                }
+                _ => None,
+            })
+            .max()
+            .unwrap_or(0);
+        let spill_base = (self.marker_max + 1).max(max_locals).max(renumbered_max);
         let mut spill_end = spill_base;
         for (index, offset) in &spill_sites {
             if let Insn::Var(opcode, slot) = &mut insns[*index] {
@@ -2450,12 +2478,17 @@ impl<'a> Code<'a> {
 /// method a new slot when it first meets it. A body whose locals are used outside it (a slot kept
 /// across it) keeps its numbers.
 // Kotlin: compiler/backend/src/org/jetbrains/kotlin/codegen/inline/MethodInliner.kt:doInline
+fn wide_op(opcode: i32) -> bool {
+    matches!(opcode, op::LLOAD | op::DLOAD | op::LSTORE | op::DSTORE)
+}
+
 fn renumber_lambda_bodies(
     mut insns: Vec<Insn>,
     mut locals: Vec<LocalVariableNode>,
     regions: &[(usize, usize, u16)],
     line_labels: &HashSet<usize>,
     spilled: &HashSet<usize>,
+    inner_spills: &[(usize, u16)],
 ) -> (Vec<Insn>, Vec<LocalVariableNode>, Vec<usize>) {
     let position = |insns: &[Insn], label: usize| {
         insns
@@ -2463,11 +2496,40 @@ fn renumber_lambda_bodies(
             .position(|insn| matches!(insn, Insn::Label(l) if *l == label))
     };
     let wide = |opcode: i32| matches!(opcode, op::LLOAD | op::DLOAD | op::LSTORE | op::DSTORE);
+    // The spills of a body are numbered before its locals are mapped: at the node's `maxLocals` (the
+    // highest slot of the body's own locals, which the spills do not count) plus their offset.
+    // Kotlin: compiler/backend/src/org/jetbrains/kotlin/codegen/optimization/fixStack/FixStackMethodTransformer.kt:transform
+    let mut numbered: HashSet<usize> = HashSet::new();
     for &(start, end, base) in regions {
         let (Some(from), Some(to)) = (position(&insns, start), position(&insns, end)) else {
             continue;
         };
         let base = i32::from(base);
+        let inner: HashMap<usize, u16> = inner_spills
+            .iter()
+            .filter(|(index, _)| (from..to).contains(index) && !numbered.contains(index))
+            .copied()
+            .collect();
+        // The eager slots of the spills, kept when the body is not renumbered.
+        let mut eager: Vec<(usize, i32)> = Vec::new();
+        if !inner.is_empty() {
+            let mut node_max = base;
+            for (index, insn) in insns.iter().enumerate().take(to).skip(from) {
+                if inner.contains_key(&index) {
+                    continue;
+                }
+                if let Insn::Var(opcode, slot) = insn {
+                    node_max = node_max.max(*slot + if wide(*opcode) { 2 } else { 1 });
+                }
+            }
+            for (&index, &offset) in &inner {
+                if let Insn::Var(_, slot) = &mut insns[index] {
+                    eager.push((index, *slot));
+                    *slot = node_max + i32::from(offset);
+                }
+                numbered.insert(index);
+            }
+        }
         // ASM's `LocalVariablesSorter.remap` keys a local by its index and its size, so a slot that
         // the body uses first for an `int` and later for a `long` gets two new slots.
         let mut mapping: HashMap<(i32, i32), i32> = HashMap::new();
@@ -2536,6 +2598,12 @@ fn renumber_lambda_bodies(
                 && position(&insns, local.end).is_none_or(|at| at > from)
         });
         if used_outside || local_outside {
+            for &(index, slot) in &eager {
+                if let Insn::Var(_, at) = &mut insns[index] {
+                    *at = slot;
+                }
+                numbered.remove(&index);
+            }
             continue;
         }
         for (index, insn) in insns.iter_mut().enumerate().take(to).skip(from) {

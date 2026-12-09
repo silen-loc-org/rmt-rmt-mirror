@@ -5222,16 +5222,28 @@ fn reload_spills(code: &mut Code<'_>, spills: &[(u16, Kind)], result: &str, top_
         .max()
         .unwrap_or(0);
     let descriptor = Kind::of_descriptor(result).map_or(OBJECT, Kind::descriptor);
+    // Inside an inlined lambda body, the result's slot is a slot of the lambda's node, numbered with
+    // the body's spills: `createReturnValueVariable` takes the first slot above the live handles.
+    // Kotlin: compiler/backend/src/org/jetbrains/kotlin/codegen/optimization/fixStack/LocalVariablesManager.kt:createReturnValueVariable
+    let placeholder = !top_level && code.body_depth > 0;
     let result_slot = if top_level {
         after
     } else {
         code.result_temporary(descriptor)
     };
+    let index = code.insn_count();
     store(code, descriptor, result_slot);
+    if placeholder {
+        code.inner_spills.push((index, 0));
+    }
     for (slot, kind) in spills {
         load(code, kind.descriptor(), *slot);
     }
+    let index = code.insn_count();
     load(code, descriptor, result_slot);
+    if placeholder {
+        code.inner_spills.push((index, 0));
+    }
 }
 
 /// Whether the value being evaluated is an extension receiver (`x.apply { }`), not a value argument.
@@ -6112,6 +6124,7 @@ fn inline_lambda_body<'a>(
     // and a marker-first one's are numbered from the bottom up, and in an inlined lambda the top
     // value takes the first free slot.
     let mut slots: Vec<u16> = vec![0; below.len()];
+    let placeholder = !top_level && code.body_depth > 0;
     let mut offset = code.spill_depth;
     if top_level {
         for (index, kind) in below.iter().enumerate() {
@@ -6129,6 +6142,13 @@ fn inline_lambda_body<'a>(
     }
     // The values from the bottom of the stack up; they are stored top first, and reloaded bottom first.
     let spills: Vec<(u16, Kind)> = slots.into_iter().zip(below.iter().copied()).collect();
+    // The offset of each value from the node's `maxLocals`, bottom first, and the width of them all.
+    let mut spill_offsets: Vec<u16> = Vec::with_capacity(below.len());
+    let mut spill_total = 0u16;
+    for kind in below.iter() {
+        spill_offsets.push(spill_total);
+        spill_total += if kind.wide() { 2 } else { 1 };
+    }
     if !marker_first {
         marker_slot = code.marker_temporary();
         code.note_marker(marker_slot);
@@ -6211,13 +6231,15 @@ fn inline_lambda_body<'a>(
     {
         code.line_forced(virt);
     }
-    for (slot, kind) in spills.iter().rev() {
+    for (at, (slot, kind)) in spills.iter().enumerate().rev() {
         if top_level {
             let index = code.insn_count();
             code.store(kind.descriptor(), 0);
             code.spill_sites.push((index, *slot));
         } else {
+            let index = code.insn_count();
             code.store(kind.descriptor(), *slot);
+            code.inner_spills.push((index, spill_offsets[at]));
         }
     }
     // A zero-parameter `@InlineOnly` body with no receiver (`run { }`) starts with a `nop` on the call's
@@ -6330,7 +6352,9 @@ fn inline_lambda_body<'a>(
         .push((lambda.key, lambda_return, lambda_result, false));
     let body_start = code.here();
     let body_base = code.next_slot();
+    code.body_depth += 1;
     let pushed = lambda_value(code, facades, lambda);
+    code.body_depth -= 1;
     let body_end = code.here();
     code.renumber_regions
         .push((body_start, body_end, body_base));
@@ -6720,7 +6744,13 @@ fn inline_lambda_body<'a>(
                     .max()
                     .unwrap_or(0)
                     .max(marker_slot + 1);
+                let index = code.insn_count();
                 code.store(&descriptor, end);
+                if placeholder {
+                    // `createReturnValueVariable`: the first slot above the live spill handles of the node.
+                    // Kotlin: compiler/backend/src/org/jetbrains/kotlin/codegen/optimization/fixStack/LocalVariablesManager.kt:createReturnValueVariable
+                    code.inner_spills.push((index, spill_total));
+                }
                 end
             };
             result_temp = Some((slot, descriptor));
@@ -6729,13 +6759,15 @@ fn inline_lambda_body<'a>(
     };
     // With one spilled value the result is on top, and the value goes back under it with a `swap`. With
     // more, the result is kept in a temporary while the values are reloaded, as kotlinc does.
-    for (slot, kind) in &spills {
+    for (at, (slot, kind)) in spills.iter().enumerate() {
         if top_level {
             let index = code.insn_count();
             code.load(kind.descriptor(), 0);
             code.spill_sites.push((index, *slot));
         } else {
+            let index = code.insn_count();
             code.load(kind.descriptor(), *slot);
+            code.inner_spills.push((index, spill_offsets[at]));
         }
         if result_temp.is_none() && leaves_value && !deferred_unit {
             code.op(op::SWAP);
@@ -6760,7 +6792,11 @@ fn inline_lambda_body<'a>(
                     .sum::<u16>();
             code.spill_sites.push((index, width));
         } else {
+            let index = code.insn_count();
             code.load(&descriptor, slot);
+            if placeholder {
+                code.inner_spills.push((index, spill_total));
+            }
         }
     }
     Ok(consumed)
