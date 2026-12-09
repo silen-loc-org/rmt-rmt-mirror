@@ -368,6 +368,8 @@ pub struct TypeAliasEntry {
     pub deprecated: Result<Option<crate::deprecation::Deprecated>, String>,
     /// The type parameters of the alias, with their names.
     pub params: Vec<(crate::types::TypeParamId, String)>,
+    /// The alias's visibility (`internal typealias`).
+    pub visibility: crate::symbols::Visibility,
 }
 
 /// Whether a type is or has an unresolved part.
@@ -463,6 +465,13 @@ pub fn check_module<'a>(session: &Session<'a>) -> Result<ModuleCheck<'a>, String
                     line: alias.line,
                     deprecated,
                     params,
+                    visibility: if alias.modifiers.has("private") {
+                        crate::symbols::Visibility::Private
+                    } else if alias.modifiers.has("internal") {
+                        crate::symbols::Visibility::Internal
+                    } else {
+                        crate::symbols::Visibility::Public
+                    },
                 });
             }
         }

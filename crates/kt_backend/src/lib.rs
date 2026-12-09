@@ -279,6 +279,11 @@ fn compile_pass<'a>(
                     .collect(),
                 type_parameters: params.iter().map(|(_, name)| name.clone()).collect(),
                 arguments: code::type_argument_refs(&[], &params, ty)?,
+                visibility: match entry.visibility {
+                    kt_front::symbols::Visibility::Internal => 0,
+                    kt_front::symbols::Visibility::Private => 1,
+                    _ => 3,
+                },
             });
             if let Some(deprecation) = deprecation {
                 alias_deprecations.push((name.clone(), deprecation));

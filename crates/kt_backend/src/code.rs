@@ -608,6 +608,11 @@ pub struct Code<'a> {
     /// The number of the file's committed inline ranges when the outermost source expansion began
     /// (`BodyLines::with_committed`).
     pub(crate) outer_ranges_start: usize,
+    /// The number of the file's inline ranges when the method's first library expansion was mapped:
+    /// kotlinc maps each method's lines with a source mapper of its own, so the first range of a
+    /// source that a later expansion of the method can reuse is the method's first.
+    // Kotlin: compiler/ir/backend.jvm/codegen/src/org/jetbrains/kotlin/backend/jvm/codegen/FunctionCodegen.kt:doGenerate
+    pub(crate) smap_start: Option<usize>,
     /// The null exit of the safe-call chain whose next link is being lowered (`a?.b` of `a?.b?.c`).
     pub(crate) chain_null: Option<usize>,
     /// The links of a safe-call chain keep their receivers in temporaries (`astore t; aload t;
@@ -1280,6 +1285,12 @@ impl<'a> Code<'a> {
     /// Drops the last line entry, wherever it is.
     pub fn pop_line(&mut self) {
         self.lines.pop();
+    }
+
+    /// The line entries written so far, which an inline lambda's mapper rewrites when its body ends
+    /// (`Module::end_lambda_scope`).
+    pub(crate) fn line_entries_mut(&mut self) -> &mut [(usize, u32)] {
+        &mut self.lines
     }
 
     pub fn last_line(&self) -> Option<u32> {

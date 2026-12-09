@@ -576,6 +576,8 @@ pub struct TypeAliasSignature {
     pub annotations: Vec<MetaAnnotation>,
     /// The type parameters of the alias, by name, and the type arguments of its expansion.
     pub type_parameters: Vec<String>,
+    /// The visibility bits of the alias's flags: 3 for `public`, 0 for `internal`, 1 for `private`.
+    pub visibility: i32,
     pub arguments: Vec<TypeArgRef>,
 }
 
@@ -840,9 +842,12 @@ fn facade_alias_message(strings: &mut StringTable, alias: &TypeAliasSignature) -
             false,
         ),
     );
-    // An annotated alias has the flag `hasAnnotations` on the default flags (`6`, then `7`).
-    if !alias.annotations.is_empty() {
-        message.int32(FIELD_TYPE_ALIAS_FLAGS, DEFAULT_FLAGS | 1);
+    // The flags are `hasAnnotations` and the visibility (`6` for a public alias, which is not
+    // written; `0` for an internal one, `7` for an annotated public one).
+    // Kotlin: core/metadata/src/metadata.proto:TypeAlias.flags
+    let flags = (alias.visibility << 1) | i32::from(!alias.annotations.is_empty());
+    if flags != DEFAULT_FLAGS {
+        message.int32(FIELD_TYPE_ALIAS_FLAGS, flags);
     }
     for annotation in &alias.annotations {
         message.message(

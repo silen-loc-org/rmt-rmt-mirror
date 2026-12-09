@@ -3834,6 +3834,9 @@ fn expand_call<'a>(
     } else {
         // The lines of an expansion inside an inline function's expansion are mapped at the outermost call, as the
         // source map of kotlinc has them (`6#1:12,2`).
+        let start = *code
+            .smap_start
+            .get_or_insert_with(|| facades.ranges(code.file).len());
         line_runs(
             facades,
             code.file,
@@ -3841,6 +3844,7 @@ fn expand_call<'a>(
             &library,
             lambda_invokes.first().copied(),
             &HashMap::new(),
+            start,
         )?
     };
     let labels: Vec<usize> = (0..library.code.label_count)
@@ -4095,6 +4099,9 @@ fn expand_call<'a>(
             && let Insn::Label(label) = insn
             && let Some(phase) = phase_labels.iter().position(|first| *first == Some(*label))
         {
+            let start = *code
+                .smap_start
+                .get_or_insert_with(|| facades.ranges(code.file).len());
             let more = line_runs(
                 facades,
                 code.file,
@@ -4102,6 +4109,7 @@ fn expand_call<'a>(
                 &library,
                 lambda_invokes.get(phase + 1).copied(),
                 &virt_of_line,
+                start,
             )?;
             virt_of_line.extend(more.virt_of_line);
         }
@@ -5806,6 +5814,7 @@ fn line_runs(
     library: &LibraryMethod,
     upto: Option<usize>,
     done: &HashMap<u32, u32>,
+    start: usize,
 ) -> Result<LineMap, String> {
     if library.smap.is_absent() {
         if !done.is_empty() {
@@ -5828,8 +5837,6 @@ fn line_runs(
         .collect();
     let mut lines_by_label = HashMap::new();
     let mut virt_of_line: HashMap<u32, u32> = HashMap::new();
-    let mut runs: Vec<LineRun> = Vec::new();
-    let mut next = facades.next_line(file);
     for (label, output) in &library.code.lines {
         lines_by_label.insert(*label, *output);
         if virt_of_line.contains_key(output) || done.contains_key(output) {
@@ -5846,68 +5853,9 @@ fn line_runs(
             .ok_or_else(|| format!("line {output} of a library method is not mapped"))?;
         let (name, facade) = library.smap.file(file_id)?;
         let source = facades.source_id(file, name, facade);
-        // A line that an earlier expansion of the same call line mapped keeps its virtual line: kotlinc maps
-        // each call on its own line once (`1745#2:9` for a chain on one line, `1745#2:12` and `1745#2:16`
-        // for calls on two lines).
-        if let Some(range) = facades.ranges(file).into_iter().find(|range| {
-            range.file == source
-                && range.call_line == call_line
-                && input >= range.first
-                && input < range.first + range.count
-        }) {
-            virt_of_line.insert(*output, range.virt + (input - range.first));
-            continue;
-        }
-        let virt = match runs.iter().position(|run| {
-            run.source == source && input >= run.first && input < run.first + run.count
-        }) {
-            Some(position) => runs[position].virt + (input - runs[position].first),
-            // The last range is extended to a line after it when the gap is under 10 lines, as
-            // the range ends the file's lines so far (`RangeMapping.canReuseFor`: `635,7:59`
-            // for lines 635 to 638 and 641).
-            // Kotlin: compiler/backend/src/org/jetbrains/kotlin/codegen/inline/SMAP.kt:mapNewLineNumber
-            None => match runs.last_mut() {
-                Some(last)
-                    if last.source == source
-                        && input >= last.first
-                        && input - last.first < last.count + 10
-                        && last.virt + last.count == next =>
-                {
-                    let count = input - last.first + 1;
-                    next += count - last.count;
-                    last.count = count;
-                    last.virt + (input - last.first)
-                }
-                // A later part of the body extends the range its earlier part committed, while
-                // nothing was mapped after it.
-                None if !done.is_empty()
-                    && let Some(last) = facades.ranges(file).last().copied()
-                    && last.file == source
-                    && last.call_line == call_line
-                    && input >= last.first
-                    && input - last.first < last.count + 10
-                    && last.virt + last.count == next =>
-                {
-                    let count = input - last.first + 1;
-                    facades.extend_last_range(file, count);
-                    next = last.virt + count;
-                    last.virt + (input - last.first)
-                }
-                _ => {
-                    runs.push(LineRun {
-                        source,
-                        first: input,
-                        count: 1,
-                        virt: next,
-                    });
-                    next += 1;
-                    next - 1
-                }
-            },
-        };
+        let virt = facades.map_inline_line(file, source, input, call_line, start);
         virt_of_line.insert(*output, virt);
     }
-    facades.commit_runs(file, call_line, &runs);
     Ok(LineMap {
         lines_by_label,
         virt_of_line,
@@ -5921,28 +5869,10 @@ fn line_runs(
 /// it is registered in the source map on first use.
 fn fake_line(facades: &Module<'_>, file: usize, call_line: u32) -> u32 {
     let source = facades.source_id(file, "fake.kt", "kotlin/jvm/internal/FakeKt");
-    if let Some(virt) = facades
-        .ranges(file)
-        .iter()
-        .find(|range| range.file == source)
-        .map(|range| range.virt)
-    {
-        return virt;
-    }
-    let virt = facades.next_line(file);
     // A marker's line is in the source map's own section only: it has no call-site entry (`KotlinDebug`).
     let _ = call_line;
-    facades.commit_runs(
-        file,
-        0,
-        &[LineRun {
-            source,
-            first: 1,
-            count: 1,
-            virt,
-        }],
-    );
-    virt
+    // Kotlin: compiler/backend/src/org/jetbrains/kotlin/codegen/inline/SMAPBuilder.kt:SourceMapper.mapSyntheticLineNumber
+    facades.map_inline_line(file, source, 1, 0, 0)
 }
 
 fn fake_lines(
@@ -6409,7 +6339,12 @@ fn inline_lambda_body<'a>(
     let body_start = code.here();
     let body_base = code.next_slot();
     code.body_depth += 1;
+    facades.begin_lambda_scope(code.file);
     let pushed = lambda_value(code, facades, lambda);
+    let start = *code
+        .smap_start
+        .get_or_insert_with(|| facades.ranges(code.file).len());
+    facades.end_lambda_scope(code.file, start, code.line_entries_mut());
     code.body_depth -= 1;
     let body_end = code.here();
     code.renumber_regions

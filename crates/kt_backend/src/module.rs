@@ -76,6 +76,7 @@ pub(crate) struct FileState {
     next: Rc<Cell<u32>>,
     sources: Vec<(String, String)>,
     normal: Vec<usize>,
+    scopes: Vec<LambdaScope>,
 }
 
 /// The class of a lambda of a public inline function, and whether the lambda is reified.
@@ -102,6 +103,91 @@ struct FileLines {
     /// only lambda methods use come after them (`finalize_lambda_lines`), as kotlinc generates the
     /// lambda methods last.
     normal: Vec<usize>,
+    /// The source mappers of the inline lambda bodies being lowered, innermost last
+    /// (`begin_lambda_scope`).
+    scopes: Vec<LambdaScope>,
+}
+
+/// The source mapper of an inline lambda's body: kotlinc generates the body with a source mapper of
+/// its own, whose lines are copied into the enclosing body's mapper when the lambda is inlined. Its
+/// virtual lines are numbered in a window of their own until then.
+// Kotlin: compiler/ir/backend.jvm/codegen/src/org/jetbrains/kotlin/backend/jvm/codegen/IrSourceCompilerForInline.kt:generateLambdaBody
+struct LambdaScope {
+    ranges: Vec<InlineRange>,
+    max_used: u32,
+    base: u32,
+}
+
+/// What `Module::begin_lambda_lines` sets aside while a lambda method is lowered: the file's next
+/// line, the method's provisional base, and the mappers of the inline lambda bodies around it.
+pub(crate) struct LambdaLines {
+    next: u32,
+    base: u32,
+    scopes: Vec<LambdaScope>,
+}
+
+/// The first virtual line of the window of an inline lambda body's mapper at depth 0, and the span of
+/// each depth's window.
+const SCOPE_LINES: u32 = 1 << 28;
+const SCOPE_SPAN: u32 = 1 << 20;
+
+/// Maps line `input` of `source`, inlined at `call_line`, in a source mapper whose ranges are
+/// `ranges[start..]` and whose highest virtual line so far is `max_used`: the last or else the first
+/// range of that source is reused when it has the same call site and the line falls in it (or up to
+/// 10 lines after it, when the highest virtual line so far is in it), and grows to cover the line;
+/// otherwise a new range starts after the highest virtual line. Returns the virtual line.
+// Kotlin: compiler/backend/src/org/jetbrains/kotlin/codegen/inline/SMAP.kt:mapNewLineNumber
+// Kotlin: compiler/backend/src/org/jetbrains/kotlin/codegen/inline/SMAPBuilder.kt:SourceMapper.mapLineNumber
+fn map_new_line(
+    ranges: &mut Vec<InlineRange>,
+    start: usize,
+    max_used: u32,
+    source: u32,
+    input: u32,
+    call_line: u32,
+) -> u32 {
+    let of_source: Vec<usize> = ranges
+        .iter()
+        .enumerate()
+        .filter(|(index, range)| *index >= start && range.file == source)
+        .map(|(index, _)| index)
+        .collect();
+    let reusable = |range: &InlineRange| {
+        let slack = if max_used >= range.virt && max_used < range.virt + range.count {
+            10
+        } else {
+            0
+        };
+        range.call_line == call_line
+            && input >= range.first
+            && input - range.first < range.count + slack
+    };
+    let picked = of_source
+        .last()
+        .copied()
+        .filter(|&index| reusable(&ranges[index]))
+        .or_else(|| {
+            of_source
+                .first()
+                .copied()
+                .filter(|&index| reusable(&ranges[index]))
+        });
+    let index = match picked {
+        Some(index) => index,
+        None => {
+            ranges.push(InlineRange {
+                file: source,
+                first: input,
+                count: 1,
+                virt: max_used + 1,
+                call_line,
+            });
+            ranges.len() - 1
+        }
+    };
+    let range = &mut ranges[index];
+    range.count = range.count.max(input - range.first + 1);
+    range.virt + (input - range.first)
 }
 
 /// A default method of an interface: its name, its descriptor, its parameters with their
@@ -580,6 +666,7 @@ impl<'a> Module<'a> {
                         ranges: Vec::new(),
                         sources: Vec::new(),
                         normal: Vec::new(),
+                        scopes: Vec::new(),
                     })
                     .collect(),
             ),
@@ -992,21 +1079,24 @@ impl<'a> Module<'a> {
             next,
             sources: std::mem::take(&mut lines.sources),
             normal: std::mem::take(&mut lines.normal),
+            scopes: std::mem::take(&mut lines.scopes),
         }
     }
 
     /// Starts the body of a lambda method: its inlined lines are numbered from a provisional base,
     /// as kotlinc generates the lambda methods after the class's other methods. Returns the file's
     /// next line and the base.
-    pub(crate) fn begin_lambda_lines(&self, file: usize) -> (u32, u32) {
+    pub(crate) fn begin_lambda_lines(&self, file: usize) -> LambdaLines {
         self.lambda_depth.set(self.lambda_depth.get() + 1);
         let index = self.provisional.get();
         self.provisional.set(index + 1);
         let base = PROVISIONAL_LINES + index * PROVISIONAL_SPAN;
-        let files = self.files.borrow();
+        let mut files = self.files.borrow_mut();
         let next = files[file].next.get();
         files[file].next.set(base);
-        (next, base)
+        // The lambda method has mappers of its own: those of the inline lambda bodies around it are set aside.
+        let scopes = std::mem::take(&mut files[file].scopes);
+        LambdaLines { next, base, scopes }
     }
 
     /// Ends the body of a lambda method: its provisional ranges are set aside for the method, and
@@ -1014,7 +1104,7 @@ impl<'a> Module<'a> {
     pub(crate) fn end_lambda_lines(
         &self,
         file: usize,
-        (next, base): (u32, u32),
+        LambdaLines { next, base, scopes }: LambdaLines,
         method: &str,
         descriptor: &str,
     ) {
@@ -1027,6 +1117,7 @@ impl<'a> Module<'a> {
             .partition(|range| range.virt >= base && range.virt < base + PROVISIONAL_SPAN);
         lines.ranges = rest;
         lines.next.set(next);
+        lines.scopes = scopes;
         if !own.is_empty() {
             self.deferred_lines.borrow_mut().push((
                 file,
@@ -1142,6 +1233,7 @@ impl<'a> Module<'a> {
         lines.next = state.next;
         lines.sources = state.sources;
         lines.normal = state.normal;
+        lines.scopes = state.scopes;
     }
 
     /// Records the class of the reference with this ordinal in the body of a public inline function.
@@ -1617,18 +1709,6 @@ impl<'a> Module<'a> {
 
     /// Records the line runs of one library expansion in `file`, and moves the next virtual line past
     /// them.
-    /// Extends the file's last range to `count` lines.
-    pub fn extend_last_range(&self, file: usize, count: u32) {
-        let mut files = self.files.borrow_mut();
-        let lines = &mut files[file];
-        if let Some(last) = lines.ranges.last_mut()
-            && count > last.count
-        {
-            last.count = count;
-            lines.next.set(lines.next.get().max(last.virt + count));
-        }
-    }
-
     pub fn commit_runs(&self, file: usize, call_line: u32, runs: &[LineRun]) {
         let mut files = self.files.borrow_mut();
         let lines = &mut files[file];
@@ -1711,6 +1791,95 @@ impl<'a> Module<'a> {
             .class_file(part)?
             .ok_or_else(|| format!("the class {part} of an inline function is not found"))?;
         Ok(kt_asm::reader::read_class(&bytes))
+    }
+
+    /// Maps a line of an inlined body (line `input` of the source `source`, inlined at `call_line`) to a
+    /// virtual line, in the mapper of the innermost inline lambda body being lowered, or else in the
+    /// method's (its ranges from `start` on).
+    // Kotlin: compiler/backend/src/org/jetbrains/kotlin/codegen/inline/SMAPBuilder.kt:SourceMapper.mapLineNumber
+    pub fn map_inline_line(
+        &self,
+        file: usize,
+        source: u32,
+        input: u32,
+        call_line: u32,
+        start: usize,
+    ) -> u32 {
+        let mut files = self.files.borrow_mut();
+        let lines = &mut files[file];
+        if let Some(scope) = lines.scopes.last_mut() {
+            let virt = map_new_line(
+                &mut scope.ranges,
+                0,
+                scope.max_used,
+                source,
+                input,
+                call_line,
+            );
+            scope.max_used = scope.max_used.max(virt);
+            return virt;
+        }
+        let max_used = lines.next.get().saturating_sub(1);
+        // A line without a call site (`fake.kt`'s) is the class's one line: the class's mapper reuses
+        // the range that a method's mapper made first.
+        let start = if call_line == 0 { 0 } else { start };
+        let virt = map_new_line(&mut lines.ranges, start, max_used, source, input, call_line);
+        lines.next.set(lines.next.get().max(virt + 1));
+        virt
+    }
+
+    /// Starts the source mapper of an inline lambda's body (`LambdaScope`).
+    pub fn begin_lambda_scope(&self, file: usize) {
+        let mut files = self.files.borrow_mut();
+        let lines = &mut files[file];
+        let base = SCOPE_LINES + lines.scopes.len() as u32 * SCOPE_SPAN;
+        lines.scopes.push(LambdaScope {
+            ranges: Vec::new(),
+            max_used: base - 1,
+            base,
+        });
+    }
+
+    /// Ends the source mapper of an inline lambda's body: each of the body's lines in its window is
+    /// mapped into the enclosing mapper, in the order of the line entries, once each, with the call
+    /// site of its range (kotlinc's `SourceMapCopier` of a lambda has no call site of its own).
+    // Kotlin: compiler/backend/src/org/jetbrains/kotlin/codegen/inline/SMAPBuilder.kt:SourceMapCopier.mapLineNumber
+    // Kotlin: compiler/backend/src/org/jetbrains/kotlin/codegen/inline/MethodInliner.kt:doInline
+    pub fn end_lambda_scope(&self, file: usize, start: usize, entries: &mut [(usize, u32)]) {
+        let scope = {
+            let mut files = self.files.borrow_mut();
+            match files[file].scopes.pop() {
+                Some(scope) => scope,
+                None => return,
+            }
+        };
+        let mut visited: HashMap<u32, u32> = HashMap::new();
+        for (_, line) in entries.iter_mut() {
+            if *line < scope.base || *line >= scope.base + SCOPE_SPAN {
+                continue;
+            }
+            if let Some(&mapped) = visited.get(line) {
+                *line = mapped;
+                continue;
+            }
+            let Some(range) = scope
+                .ranges
+                .iter()
+                .find(|range| *line >= range.virt && *line < range.virt + range.count)
+                .copied()
+            else {
+                continue;
+            };
+            let mapped = self.map_inline_line(
+                file,
+                range.file,
+                range.first + (*line - range.virt),
+                range.call_line,
+                start,
+            );
+            visited.insert(*line, mapped);
+            *line = mapped;
+        }
     }
 
     /// The expansions recorded in a file, in order.
