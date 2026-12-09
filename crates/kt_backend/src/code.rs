@@ -269,6 +269,11 @@ pub struct Code<'a> {
     pub library_depth: usize,
     /// How many inlined lambda bodies are open around the code (their spills are numbered by `renumber_lambda_bodies`).
     pub body_depth: usize,
+    /// The depth of the operand stack where each open inlined lambda body starts, innermost last.
+    pub body_stack_bases: Vec<usize>,
+    /// The width of the spills of `expand` that are live in each open inlined lambda body's node,
+    /// innermost last: a new spill takes the slots above them (`LocalVariablesManager`).
+    pub node_spills_live: Vec<u16>,
     /// The text of the platform check of a returned library expansion's value, at the expansion
     /// depth that takes it: kotlinc checks the generic value before casting it to its type, and
     /// leaves the check out when the value is known not to be null (`getOrPut(k) { N() }`).
@@ -416,6 +421,8 @@ pub struct Code<'a> {
     /// The number of line entries when the last inline expansion ended: kotlinc forgets its last
     /// line there, so the next mark of any line writes an entry.
     pub(crate) line_reset_at: Option<usize>,
+    /// The number of line entries when the last `Char.code` expansion ended (see `line_return`).
+    pub(crate) char_code_reset_at: Option<usize>,
     /// A line entry taken off a store that has no mark of its own, with the number of entries then:
     /// it is written at the next instruction of an expression (not a `new` or `dup`), unless
     /// another entry was written first.
@@ -875,6 +882,22 @@ impl<'a> Code<'a> {
 
     pub fn line_count(&self) -> usize {
         self.lines.len()
+    }
+
+    /// The line of a `return`. kotlinc's `markLineNumber` writes it again when the last inline
+    /// expansion reset its last line and no entry was written since, even when the line is the same:
+    /// `fun f(c: Char): Int = c.code` (`Char.code` is `@InlineOnly`) has `line 1: 0` and `line 1: 1`.
+    /// Other expansions do not force it here (their returns are handled by `line_again` and the
+    /// expansion's own marks; forcing them all breaks `cmp15g7d` and five more fixtures).
+    // Kotlin: compiler/ir/backend.jvm/codegen/src/org/jetbrains/kotlin/backend/jvm/codegen/LineNumberMapper.kt:markLineNumber
+    pub fn line_return(&mut self, line: u32) {
+        if self.char_code_reset_at == Some(self.lines.len()) {
+            let label = self.here();
+            let mapped = self.map_line(line);
+            self.lines.push((label, mapped));
+        } else {
+            self.line(line);
+        }
     }
 
     pub fn line_at_return(&mut self, line: u32) {
@@ -1476,6 +1499,16 @@ impl<'a> Code<'a> {
             return false;
         };
         for _ in 0..8 {
+            // A `checkcast` passes the value on unchanged: `(x as String?)` of a known non-null `x` is
+            // not null (derived from kotlinc output, `(x as String?) ?: error("c")` with `x: Any`
+            // parameter folds to `aload; checkcast`).
+            // Kotlin: compiler/backend/src/org/jetbrains/kotlin/codegen/optimization/nullCheck/NullabilityInterpreter.kt:unaryOperation
+            if let Insn::Type(op::CHECKCAST, _) = self.insns[end] {
+                let Some(before) = self.insns[..end].iter().rposition(real) else {
+                    return false;
+                };
+                end = before;
+            }
             let Insn::Var(op::ALOAD, slot) = self.insns[end] else {
                 return false;
             };
@@ -2532,6 +2565,9 @@ fn wide_op(opcode: i32) -> bool {
     matches!(opcode, op::LLOAD | op::DLOAD | op::LSTORE | op::DSTORE)
 }
 
+/// The flag of an `inner_spills` offset of a value that `expand` spilled into a slot it reserved.
+pub(crate) const EXPAND_SPILL: u16 = 0x8000;
+
 fn renumber_lambda_bodies(
     mut insns: Vec<Insn>,
     mut locals: Vec<LocalVariableNode>,
@@ -2562,6 +2598,8 @@ fn renumber_lambda_bodies(
             .collect();
         // The eager slots of the spills, kept when the body is not renumbered.
         let mut eager: Vec<(usize, i32)> = Vec::new();
+        // Those of `expand`'s spills, whose slots the body's locals already skip (`Code::reserve`).
+        let mut reserved_eager: Vec<(usize, i32)> = Vec::new();
         if !inner.is_empty() {
             let mut node_max = base;
             for (index, insn) in insns.iter().enumerate().take(to).skip(from) {
@@ -2574,8 +2612,12 @@ fn renumber_lambda_bodies(
             }
             for (&index, &offset) in &inner {
                 if let Insn::Var(_, slot) = &mut insns[index] {
-                    eager.push((index, *slot));
-                    *slot = node_max + i32::from(offset);
+                    if offset & EXPAND_SPILL == 0 {
+                        eager.push((index, *slot));
+                    } else {
+                        reserved_eager.push((index, *slot));
+                    }
+                    *slot = node_max + i32::from(offset & !EXPAND_SPILL);
                 }
                 numbered.insert(index);
             }
@@ -2648,6 +2690,11 @@ fn renumber_lambda_bodies(
                 && position(&insns, local.end).is_none_or(|at| at > from)
         });
         if used_outside || local_outside {
+            for &(index, slot) in &reserved_eager {
+                if let Insn::Var(_, at) = &mut insns[index] {
+                    *at = slot;
+                }
+            }
             for &(index, slot) in &eager {
                 if let Insn::Var(_, at) = &mut insns[index] {
                     *at = slot;
@@ -5040,8 +5087,17 @@ fn expression_inner<'a>(
             if start != 0 {
                 code.line(start);
             }
-            code.op(op::DUP);
-            code.insn(Insn::Jump(op::IFNONNULL, outer_end.unwrap_or(end)));
+            // A left value known not to be null (`(x as String?)` of a non-null parameter `x`) always
+            // jumps: kotlinc's `RedundantNullCheckMethodTransformer` turns its `dup; ifnonnull` into a
+            // `goto`, and the `pop` and the right side are dead (derived from kotlinc output, the
+            // `tri15g6go` fixture: `aload_0; checkcast String; goto end`).
+            // Kotlin: compiler/backend/src/org/jetbrains/kotlin/codegen/optimization/nullCheck/RedundantNullCheckMethodTransformer.kt:transformTrivialNullJump
+            if code.top_is_non_null_local() {
+                code.insn(Insn::Jump(op::GOTO, outer_end.unwrap_or(end)));
+            } else {
+                code.op(op::DUP);
+                code.insn(Insn::Jump(op::IFNONNULL, outer_end.unwrap_or(end)));
+            }
             // In the left value of another elvis, the right value's line is on the `pop` (derived
             // from kotlinc output: `loadPath(path) ?: loadPath(index) ?: NOT_FOUND`).
             if outer_end.is_some() && right.line() != 0 {
@@ -5232,6 +5288,11 @@ fn expression_inner<'a>(
             && matches!(&receiver.ty(), Type::Class { id, .. } if id.internal_name() == "kotlin/Char") =>
         {
             expression(code, facades, receiver)?;
+            // kotlinc expands the `@InlineOnly` getter, and the expansion resets its last line, so the
+            // next line mark of the same line is written again (`LineNumberMapper`).
+            // Kotlin: compiler/ir/backend.jvm/codegen/src/org/jetbrains/kotlin/backend/jvm/codegen/LineNumberMapper.kt:markLineNumberAfterInlineIfNeeded
+            code.line_reset_at = Some(code.line_count());
+            code.char_code_reset_at = Some(code.line_count());
             Ok("I".to_owned())
         }
         // `value.javaClass` is the `getClass()` of the value, as kotlinc calls it on `Object`; a safe
@@ -5697,7 +5758,9 @@ fn expression_inner<'a>(
                     // The `return` marks its line at the return instruction, which a value on
                     // other lines (`a\n.b()`) has left.
                     // Kotlin: compiler/ir/backend.jvm/codegen/src/org/jetbrains/kotlin/backend/jvm/codegen/ExpressionCodegen.kt:visitReturn
-                    if *line != 0 {
+                    if *line != 0 && matches!(value.as_ref(), Expr::GetProperty { .. }) {
+                        code.line_return(*line);
+                    } else if *line != 0 {
                         code.line(*line);
                     }
                     // A value of a subclass or an implementation is cast to the declared result, as an
@@ -7134,8 +7197,12 @@ fn get_property<'a>(
         && symbol.name == "code"
         && matches!(&receiver.ty(), Type::Class { id, .. } if id.internal_name() == "kotlin/Char")
     {
-        // A `Char` is an `int` on the stack, so its code is the value itself.
-        return expression(code, facades, receiver);
+        // A `Char` is an `int` on the stack, so its code is the value itself; the `@InlineOnly`
+        // getter's expansion resets the last line (see the `Char.code` value above).
+        let descriptor = expression(code, facades, receiver)?;
+        code.line_reset_at = Some(code.line_count());
+        code.char_code_reset_at = Some(code.line_count());
+        return Ok(descriptor);
     }
     if let (kt_front::fir::PropertyTarget::Property(symbol), Some(receiver)) = (property, dispatch)
         && symbol.name == "size"
@@ -16111,7 +16178,26 @@ fn safe_call_with<'a>(
         code.safe_fused = false;
     }
     code.safe_inline_access = function.flags.inline;
-    safe_access(code, facades, receiver, smart, fallback, *line, |stacked| {
+    // `x?.let { } ?: y` in an inlined lambda's body: kotlinc's IR temporaries of the elvis, of the
+    // safe call and the `let`'s receiver take slots of the lambda's frame before the `let`'s own
+    // locals. Their code is folded into `dup`s, so the slots stay unused, but an inline call after
+    // them lays its locals over the `let`'s, and the lambda's `LocalVariablesSorter` then gives those
+    // locals the `let`'s numbers (derived from kotlinc output and `-Xno-optimize`, `flatspill15s7c`:
+    // `$this$flatMapTo` takes the slot of the inner `let`'s `r`, and the `flatMap` receiver a new one).
+    // At the method level the unused slots are dropped (`removeUnusedLocalVariables`).
+    // Kotlin: compiler/backend/src/org/jetbrains/kotlin/codegen/inline/MethodInliner.kt:doInline
+    let phantom_saved = code.save_slots();
+    if !code.lambda_scope.is_empty()
+        && fallback.is_some()
+        && function.flags.inline
+        && function.name == "let"
+    {
+        for _ in 0..3 {
+            code.temporary(OBJECT_DESCRIPTOR);
+        }
+    }
+    let phantom_on = code.save_slots() != phantom_saved;
+    let result = safe_access(code, facades, receiver, smart, fallback, *line, |stacked| {
         let stacked = Box::new(stacked);
         let (dispatch, extension) = if on_dispatch {
             (Some(stacked), None)
@@ -16138,7 +16224,11 @@ fn safe_call_with<'a>(
             },
             None => call,
         }
-    })
+    });
+    if phantom_on {
+        code.free_temporaries(phantom_saved);
+    }
+    result
 }
 
 /// `when (p) { null -> null; else -> p.E }` over an unnamed subject that is a local, where the `else`

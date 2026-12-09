@@ -2435,6 +2435,14 @@ pub fn lower_function<'a>(
                 // After a platform check, the closing line is written only when it is another line
                 // than the check's (`Sha.hmac`'s `run { }` ends on its own line).
                 let before = code.line_count();
+                // A body that is a `Char.code` read has its return's line written again, as the implicit
+                // `return` of kotlinc's expression body does (`line_return`). A binary operation on it
+                // writes that line at the operation instead, which is not done here.
+                if code.char_code_reset_at == Some(code.line_count())
+                    && matches!(expression, Expr::GetProperty { .. })
+                {
+                    code.line_return(expression.line());
+                }
                 code::closing_line_of(&mut code, expression);
                 if platform_checked {
                     code.drop_repeated_line(before);

@@ -894,8 +894,14 @@ pub fn class<'a>(
             }
         }
     }
-    let (stubs, stub_bridges) =
-        collection_stub_members(&name, checked.start_line, checked, &class_scope, facades)?;
+    let (stubs, stub_bridges) = collection_stub_members(
+        &name,
+        checked.start_line,
+        checked,
+        &delegated_methods,
+        &class_scope,
+        facades,
+    )?;
     methods.extend(stubs);
     delegated_bridges.extend(java_collection_bridges(
         &name,
@@ -7226,6 +7232,7 @@ fn collection_stub_members(
     class: &str,
     line: u32,
     checked: &CheckedClass<'_>,
+    delegated: &[(String, String)],
     class_scope: &TypeScope,
     facades: &Module<'_>,
 ) -> Result<(Vec<MethodNode>, Vec<MethodNode>), String> {
@@ -7261,7 +7268,14 @@ fn collection_stub_members(
             code::method_name(&f.symbol) == name
                 && code::function_descriptor(&f.symbol).ok().as_deref() == Some(descriptor.as_str())
         });
-        if declared {
+        // A member that an interface delegation forwards counts as declared (`class L(d) : List by d`
+        // gets no `listIterator()` stub).
+        // Kotlin: compiler/ir/backend.jvm/lower/src/org/jetbrains/kotlin/backend/jvm/lower/CollectionStubMethodLowering.kt:lower
+        // (`nonAbstractMethods` includes the delegated members, which are not abstract fake overrides)
+        let delegated_here = delegated
+            .iter()
+            .any(|(m, d)| *m == name && *d == descriptor);
+        if declared || delegated_here {
             continue;
         }
         if symbol.name == "toArray" {

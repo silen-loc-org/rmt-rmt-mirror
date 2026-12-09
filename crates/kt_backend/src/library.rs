@@ -2807,6 +2807,24 @@ fn expand_call<'a>(
         code.no_return_line = false;
         code.defer_call_line = false;
         let pushed = pushed?;
+        // A platform-typed local given for a non-null receiver that is stored is checked with
+        // `checkNotNull` (`(k, v) -> v.map { }` with `v: (Mutable)List<String!>!`, derived from
+        // kotlinc output, `HttpExchangeHandler.toRequest`).
+        if receiver.is_some()
+            && let Some(receiver_type) = &function.receiver
+        {
+            code::check_platform_local(code, value, receiver_type);
+        }
+        // An `arrayOf(...)` receiver is a fresh array: its vararg temporary is freed once the array is on the
+        // stack, so the receiver's own temporary takes the same slot (`aload_0; astore_0` in kotlinc's
+        // `arrayOf("a").first { }`). Derived from kotlinc output (`firstarr15g6cw`, `f3`), upstream path not checked.
+        if receiver.is_some()
+            && !code.in_reference
+            && matches!(value, Expr::Call { function, .. }
+                if function.name == "arrayOf" && matches!(function.origin, kt_front::symbols::Origin::Builtin))
+        {
+            code.free_temporaries(saved_slots);
+        }
         pushed_receiver = Some(pushed);
         // A receiver that is an inline call is stored first: the call's line is on the `nop` that
         // starts the body (below).
@@ -3669,13 +3687,38 @@ fn expand_call<'a>(
                     + uninitialized_below,
             );
         }
-        for (slot, kind) in stack_spills.iter().rev() {
+        // In an inlined lambda's body entered on an empty stack, the values are spilled by the
+        // lambda node's FixStack: above the node's `maxLocals` and the spills still live in it, so a
+        // later call's spill takes an earlier one's slot again once that is restored, which the
+        // lambda's sorter then numbers alike (derived from kotlinc output, `flatspill15s7c`: `Req`
+        // in the slot of the inner `let`'s `Companion`). Their own slots stay reserved here, for a
+        // body that keeps its numbers (`EXPAND_SPILL`).
+        // Kotlin: compiler/backend/src/org/jetbrains/kotlin/codegen/optimization/fixStack/LocalVariablesManager.kt:allocateVariablesForBeforeInlineMarker
+        let node_spill =
+            !spill_top_level && code.body_depth > 0 && code.body_stack_bases.last() == Some(&0);
+        let live = code.node_spills_live.last().copied().unwrap_or(0);
+        let offsets: Vec<u16> = spill_offsets_of(&stack_spills)
+            .into_iter()
+            .map(|offset| offset + live)
+            .collect();
+        if node_spill && let Some(last) = code.node_spills_live.last_mut() {
+            *last += stack_spills
+                .iter()
+                .map(|(_, kind)| if kind.wide() { 2 } else { 1 })
+                .sum::<u16>();
+        }
+        for (at, (slot, kind)) in stack_spills.iter().enumerate().rev() {
             if spill_top_level {
                 let index = code.insn_count();
                 code.store(kind.descriptor(), 0);
                 code.spill_sites.push((index, *slot));
             } else {
+                let index = code.insn_count();
                 code.store(kind.descriptor(), *slot);
+                if node_spill {
+                    code.inner_spills
+                        .push((index, offsets[at] | crate::code::EXPAND_SPILL));
+                }
             }
         }
     }
@@ -5244,17 +5287,48 @@ fn expand_call<'a>(
 /// one value under a one-slot result, the value is loaded and swapped under it; otherwise the result
 /// waits in the slot after the spilled values while they are reloaded.
 // Kotlin: compiler/backend/src/org/jetbrains/kotlin/codegen/optimization/fixStack/FixStackMethodTransformer.kt:transformAfterInlineCallMarker
+/// The offset of each spilled value from the node's `maxLocals`, bottom first.
+fn spill_offsets_of(spills: &[(u16, Kind)]) -> Vec<u16> {
+    let mut total = 0u16;
+    spills
+        .iter()
+        .map(|(_, kind)| {
+            let at = total;
+            total += if kind.wide() { 2 } else { 1 };
+            at
+        })
+        .collect()
+}
+
 fn reload_spills(code: &mut Code<'_>, spills: &[(u16, Kind)], result: &str, top_level: bool) {
     if spills.is_empty() {
         return;
     }
+    let node_spill = !top_level && code.body_depth > 0 && code.body_stack_bases.last() == Some(&0);
+    let width: u16 = spills
+        .iter()
+        .map(|(_, kind)| if kind.wide() { 2 } else { 1 })
+        .sum();
+    if node_spill && let Some(last) = code.node_spills_live.last_mut() {
+        *last = last.saturating_sub(width);
+    }
+    let live = code.node_spills_live.last().copied().unwrap_or(0);
+    let offsets: Vec<u16> = spill_offsets_of(spills)
+        .into_iter()
+        .map(|offset| offset + live)
+        .collect();
     let load = |code: &mut Code<'_>, descriptor: &str, slot: u16| {
         if top_level {
             let index = code.insn_count();
             code.load(descriptor, 0);
             code.spill_sites.push((index, slot));
         } else {
+            let index = code.insn_count();
             code.load(descriptor, slot);
+            if node_spill && let Some(at) = spills.iter().position(|(s, _)| *s == slot) {
+                code.inner_spills
+                    .push((index, offsets[at] | crate::code::EXPAND_SPILL));
+            }
         }
     };
     let store = |code: &mut Code<'_>, descriptor: &str, slot: u16| {
@@ -5300,8 +5374,10 @@ fn reload_spills(code: &mut Code<'_>, spills: &[(u16, Kind)], result: &str, top_
     };
     let index = code.insn_count();
     store(code, descriptor, result_slot);
+    // `createReturnValueVariable`: the first slot above the live handles, this spill's included.
+    let result_offset = if node_spill { live + width } else { 0 };
     if placeholder {
-        code.inner_spills.push((index, 0));
+        code.inner_spills.push((index, result_offset));
     }
     for (slot, kind) in spills {
         load(code, kind.descriptor(), *slot);
@@ -5309,7 +5385,7 @@ fn reload_spills(code: &mut Code<'_>, spills: &[(u16, Kind)], result: &str, top_
     let index = code.insn_count();
     load(code, descriptor, result_slot);
     if placeholder {
-        code.inner_spills.push((index, 0));
+        code.inner_spills.push((index, result_offset));
     }
 }
 
@@ -6146,7 +6222,8 @@ fn inline_lambda_body<'a>(
     let spills: Vec<(u16, Kind)> = slots.into_iter().zip(below.iter().copied()).collect();
     // The offset of each value from the node's `maxLocals`, bottom first, and the width of them all.
     let mut spill_offsets: Vec<u16> = Vec::with_capacity(below.len());
-    let mut spill_total = 0u16;
+    // Above the spills of `expand` that are live in the node (`LocalVariablesManager`).
+    let mut spill_total = code.node_spills_live.last().copied().unwrap_or(0);
     for kind in below.iter() {
         spill_offsets.push(spill_total);
         spill_total += if kind.wide() { 2 } else { 1 };
@@ -6355,6 +6432,9 @@ fn inline_lambda_body<'a>(
     let body_start = code.here();
     let body_base = code.next_slot();
     code.body_depth += 1;
+    let stack_base = caller_stack(code).map_or(usize::MAX, |stack| stack.len());
+    code.body_stack_bases.push(stack_base);
+    code.node_spills_live.push(0);
     facades.begin_lambda_scope(code.file);
     let pushed = lambda_value(code, facades, lambda);
     let start = *code
@@ -6362,6 +6442,8 @@ fn inline_lambda_body<'a>(
         .get_or_insert_with(|| facades.ranges(code.file).len());
     facades.end_lambda_scope(code.file, start, code.line_entries_mut());
     code.body_depth -= 1;
+    code.body_stack_bases.pop();
+    code.node_spills_live.pop();
     let body_end = code.here();
     code.renumber_regions
         .push((body_start, body_end, body_base));

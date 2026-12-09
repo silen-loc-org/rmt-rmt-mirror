@@ -1051,6 +1051,8 @@ fn java_list_stub<'a>(
     function: &Rc<FunctionSymbol<'a>>,
 ) -> Option<Rc<FunctionSymbol<'a>>> {
     let at_index = function.name == "removeAt";
+    // `listIterator(index)` is the `int` overload of `listIterator`, as `removeAt` is `remove(int)`.
+    let int_param = at_index || function.name == "listIterator";
     let java_name = if at_index {
         "remove"
     } else {
@@ -1060,7 +1062,7 @@ fn java_list_stub<'a>(
         f.name == java_name
             && f.params.len() == function.params.len()
             && !f.flags.is_static
-            && (f.params.len() != 1 || is_int_param(&f.params[0]) == at_index)
+            && (f.params.len() != 1 || is_int_param(&f.params[0]) == int_param)
     })?;
     let mut params = java_function.params.clone();
     for (param, kotlin) in params.iter_mut().zip(&function.params) {
@@ -1111,6 +1113,9 @@ fn list_stubs<'a>(
             ("clear", 0),
             ("set", 2),
             ("removeAt", 1),
+            ("listIterator", 0),
+            ("listIterator", 1),
+            ("subList", 2),
         ],
     )
 }
