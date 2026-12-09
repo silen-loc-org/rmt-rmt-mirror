@@ -379,7 +379,9 @@ fn expand_with<'a>(
         let first = code.map_line(body.body.line());
         code.line_forced(first);
     }
+    code.user_inline_depth += 1;
     let value = inline_body(code, facades, body);
+    code.user_inline_depth -= 1;
     code.lambda_anchor = anchor;
     let mut value = value?;
     // The body's value is coerced to the function's return type inside the body, as the function's

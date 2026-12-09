@@ -661,6 +661,7 @@ pub fn class<'a>(
                 getter,
                 descriptor,
                 platform.as_deref(),
+                object,
             )?
         } else {
             getter_method(&name, line, property, getter, descriptor, body, facades)?
@@ -1563,7 +1564,10 @@ fn initialize_properties<'a>(
             let field = format!("{}$delegate", initialized.symbol.name);
             let lazy = delegate_descriptor(&initialized.symbol.name, delegate)?;
             code.line(initialized.line);
-            code.insn(Insn::Var(op::ALOAD, 0));
+            // An instance property's field is stored on `this`; an object's static field needs no receiver.
+            if !statics {
+                code.insn(Insn::Var(op::ALOAD, 0));
+            }
             let saved = code.save_slots();
             let function = std::mem::replace(
                 &mut code.function_name,
@@ -2132,19 +2136,30 @@ fn delegated_getter<'a>(
     getter: &str,
     descriptor: &str,
     platform: Option<&str>,
+    object: bool,
 ) -> Result<MethodNode, String> {
     let mut code = Code::default();
     let start = code.new_label();
     code.mark(start);
     code.this_local(class, start);
     code.line(line);
-    code.insn(Insn::Var(op::ALOAD, 0));
-    code.insn(Insn::Field(
-        op::GETFIELD,
-        class.to_owned(),
-        format!("{}$delegate", property.name),
-        LAZY.to_owned(),
-    ));
+    // An object's delegate field is static, so its getter reads it without `this` (derived from kotlinc output).
+    if object {
+        code.insn(Insn::Field(
+            op::GETSTATIC,
+            class.to_owned(),
+            format!("{}$delegate", property.name),
+            LAZY.to_owned(),
+        ));
+    } else {
+        code.insn(Insn::Var(op::ALOAD, 0));
+        code.insn(Insn::Field(
+            op::GETFIELD,
+            class.to_owned(),
+            format!("{}$delegate", property.name),
+            LAZY.to_owned(),
+        ));
+    }
     delegate_value(&mut code, line, descriptor, platform);
     let end = code.new_label();
     code.mark(end);

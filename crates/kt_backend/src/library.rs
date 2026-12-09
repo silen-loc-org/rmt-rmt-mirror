@@ -6186,7 +6186,11 @@ fn inline_lambda_body<'a>(
     // spill slots are set when the method ends, after all its markers (`Code::finish`); in an inlined
     // lambda they take the slots after the parameters, the top first, and the marker comes after
     // them (derived from kotlinc output: `Cookie.attributes`).
-    let top_level = code.marker_scope.is_empty();
+    // A lambda in the body of a user inline function is numbered as in the function's copy, which the
+    // inliner renumbers by first appearance: a stored value below the lambda takes its slot before the
+    // marker (`main`'s `all<Mode>()`, fixture `enumvals15r35ao`).
+    // Kotlin: compiler/backend/src/org/jetbrains/kotlin/codegen/inline/MethodInliner.kt:MethodInliner.doInline
+    let top_level = code.marker_scope.is_empty() && code.user_inline_depth == 0;
     // A copy of an inline function's lambda (`$$inlined$`) is regenerated with its marker first;
     // its scope is the function's (`MainKt$parse`), with no lambda number.
     let in_user_lambda = code.marker_scope.last().is_some_and(|scope| {
@@ -6195,7 +6199,12 @@ fn inline_lambda_body<'a>(
             .next()
             .is_some_and(|tail| !tail.is_empty() && tail.chars().all(|c| c.is_ascii_digit()))
     });
-    let marker_first = top_level || below.is_empty() || !in_user_lambda;
+    // The marker follows the values below the lambda in a user inline body, as in the copy (see above).
+    let marker_first = if code.user_inline_depth > 0 && code.marker_scope.is_empty() {
+        below.is_empty()
+    } else {
+        top_level || below.is_empty() || !in_user_lambda
+    };
     let mut marker_slot = 0;
     if marker_first {
         marker_slot = code.marker_temporary();

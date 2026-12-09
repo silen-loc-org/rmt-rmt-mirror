@@ -280,7 +280,8 @@ pub(crate) fn invented_name(
     if number == 0
         || !code.frames.is_empty()
         || code.reference_unnamed
-        || code.reference_scope.is_some()
+        // An object's delegate is named after its property, even in the object's `<clinit>`.
+        || (code.reference_scope.is_some() && code.class_scope.is_none())
         || (path.is_empty()
             && !code.is_lambda
             && code.class_scope.is_none()
@@ -2090,6 +2091,8 @@ fn build_lambda_class<'a>(
     let generic_captures = public && copy_of.is_none();
     for capture in &lambda.captures {
         match capture {
+            // A lambda parameter of the inline function being expanded is not a field of the copy.
+            Capture::Local { id, .. } if code.params.contains_key(id) => {}
             Capture::Local {
                 id, name: local, ..
             } => {
@@ -2308,7 +2311,11 @@ fn build_lambda_class<'a>(
     let mut all_methods = vec![constructor];
     all_methods.extend(methods);
     // A lambda without captures is one instance, which the class keeps in `INSTANCE`.
-    let singleton = captured.is_empty();
+    // A copy that takes an inline function's lambda parameter is made at each call, as kotlinc makes it.
+    let takes_inline_parameter = lambda.captures.iter().any(
+        |capture| matches!(capture, Capture::Local { id, .. } if code.params.contains_key(id)),
+    );
+    let singleton = captured.is_empty() && !takes_inline_parameter;
     if singleton {
         let mut clinit = Code::default();
         let start = clinit.new_label();
@@ -2536,6 +2543,27 @@ fn lower_lambda_invoke<'a>(
     let mut body = code.lambda_child(name);
     if copy_source.is_some() {
         body.file = code.callee_file;
+        // The copy's markers name the inline function it is copied from, and its locals the caller's names.
+        body.callee = code.callee.clone();
+        // The lambda's own parameters keep their names: the caller's names may share their ids.
+        let own: Vec<(kt_front::fir::LocalId, String)> = lambda
+            .parameters
+            .iter()
+            .filter_map(|id| body.names.get(id).map(|name| (*id, name.clone())))
+            .collect();
+        if let Some(frame) = code.frames.last() {
+            body.names
+                .extend(frame.names.iter().map(|(id, name)| (*id, name.clone())));
+        }
+        body.names.extend(own);
+    }
+    // The inline lambda parameters the lambda captures are called in its body as the call passes them.
+    for capture in &lambda.captures {
+        if let Capture::Local { id, .. } = capture
+            && let Some(inlined) = code.params.get(id).cloned()
+        {
+            body.params.insert(*id, inlined);
+        }
     }
     // A body names its markers after the method of its class (`ci$lambda$0` for `SB$ci$1`): a copy after the
     // owner's class and method, as the owner's body does.
@@ -2695,7 +2723,12 @@ pub fn inline_lambda_instance<'a>(
     else {
         return Ok(None);
     };
-    if reified {
+    // A lambda that captures a lambda parameter of the inline function being expanded is copied at the call, as
+    // kotlinc regenerates it: the parameter has no field in the copy, its calls inline the lambda the call passes.
+    let captures_inline_parameter = lambda.captures.iter().any(
+        |capture| matches!(capture, Capture::Local { id, .. } if code.params.contains_key(id)),
+    );
+    if reified || captures_inline_parameter {
         return lambda_copy(code, facades, lambda, &owner_class, ordinal).map(Some);
     }
     let name = owner_class;

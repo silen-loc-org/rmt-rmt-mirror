@@ -269,6 +269,8 @@ pub struct Code<'a> {
     pub library_depth: usize,
     /// How many inlined lambda bodies are open around the code (their spills are numbered by `renumber_lambda_bodies`).
     pub body_depth: usize,
+    /// How many user inline function bodies are expanded around the code (`inline.rs:inline_body`).
+    pub user_inline_depth: usize,
     /// The depth of the operand stack where each open inlined lambda body starts, innermost last.
     pub body_stack_bases: Vec<usize>,
     /// The width of the spills of `expand` that are live in each open inlined lambda body's node,
@@ -3725,10 +3727,17 @@ fn expression_value<'a>(
         ));
         return Ok(boxed);
     }
+    // A type parameter's result is read from its erasure: `Object`, or the first bound (`Comparable`
+    // of `T : Comparable<T>`). A primitive expected from it is unboxed through `Number` as well.
     if let Expr::Call { function, .. } = expr
         && (matches!(function.return_type, Type::Param { .. })
             || descriptor(&function.return_type).is_ok_and(|erased| erased == OBJECT_DESCRIPTOR))
-        && pushed == OBJECT_DESCRIPTOR
+        && (pushed == OBJECT_DESCRIPTOR
+            || (matches!(function.return_type, Type::Param { .. })
+                && pushed.starts_with('L')
+                && descriptor(&expr.ty()).is_ok_and(|wanted| {
+                    matches!(wanted.as_str(), "I" | "Z" | "C" | "J" | "D" | "F")
+                })))
     {
         let wanted = descriptor(&expr.ty())?;
         if matches!(wanted.as_str(), "I" | "Z" | "C" | "J" | "D" | "F") {
@@ -7886,7 +7895,12 @@ pub fn push_argument<'a>(
                 || descriptor(&parameter.ty)?.starts_with('L'))
         {
             // A value class is boxed by its own `box-impl`, as its type is the argument's.
-            box_for(code, &pushed, &value.ty());
+            // The boxed value is cast to the erasure of a type parameter with a bound (`Comparable`), as
+            // kotlinc does (derived from kotlinc output, `pick(1, 2)` of `T : Comparable<T>`).
+            let boxed = box_for(code, &pushed, &value.ty());
+            if matches!(parameter.ty, Type::Param { .. }) {
+                checkcast_parameter(code, value, &boxed, &parameter.ty)?;
+            }
             return Ok(false);
         }
         checkcast_parameter(code, value, &pushed, &parameter.ty)?;

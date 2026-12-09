@@ -29,26 +29,20 @@ fn oracle_classes_round_trip_except_inlined_ones() {
         eprintln!("skipped: {} is missing", root.display());
         return;
     }
-    let mut files = Vec::new();
-    collect_classes(&root, &mut files);
-    files.sort();
-    let mut mismatches = Vec::new();
-    let mut inlined = 0;
-    for file in &files {
-        let name = file
-            .strip_prefix(&root)
-            .expect("under the root")
-            .display()
-            .to_string();
-        if name.contains("$inlined$") {
-            inlined += 1;
-            continue;
+    // `project-fast` rewrites this directory while the gate runs this test, so a read that finds
+    // a file gone starts the walk again (bounded) instead of failing.
+    let mut attempt = 0;
+    let (files, mismatches, inlined) = loop {
+        attempt += 1;
+        match check_classes(&root) {
+            Ok(result) => break result,
+            Err(e) if attempt < 10 => {
+                eprintln!("retrying: {e}");
+                std::thread::sleep(std::time::Duration::from_millis(500));
+            }
+            Err(e) => panic!("reads the oracle classes: {e}"),
         }
-        let bytes = std::fs::read(file).expect("reads the class");
-        if round_trip(&bytes) != bytes {
-            mismatches.push(name);
-        }
-    }
+    };
     assert!(
         mismatches.is_empty(),
         "{} of {} classes differ: {mismatches:?}",
@@ -57,15 +51,45 @@ fn oracle_classes_round_trip_except_inlined_ones() {
     );
 }
 
-fn collect_classes(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
-    for entry in std::fs::read_dir(dir).expect("reads the directory") {
-        let path = entry.expect("reads the entry").path();
+type Checked = (Vec<std::path::PathBuf>, Vec<String>, usize);
+
+fn check_classes(root: &std::path::Path) -> std::io::Result<Checked> {
+    let mut files = Vec::new();
+    collect_classes(root, &mut files)?;
+    files.sort();
+    let mut mismatches = Vec::new();
+    let mut inlined = 0;
+    for file in &files {
+        let name = file
+            .strip_prefix(root)
+            .expect("under the root")
+            .display()
+            .to_string();
+        if name.contains("$inlined$") {
+            inlined += 1;
+            continue;
+        }
+        let bytes = std::fs::read(file)?;
+        if round_trip(&bytes) != bytes {
+            mismatches.push(name);
+        }
+    }
+    Ok((files, mismatches, inlined))
+}
+
+fn collect_classes(
+    dir: &std::path::Path,
+    out: &mut Vec<std::path::PathBuf>,
+) -> std::io::Result<()> {
+    for entry in std::fs::read_dir(dir)? {
+        let path = entry?.path();
         if path.is_dir() {
-            collect_classes(&path, out);
+            collect_classes(&path, out)?;
         } else if path.extension().is_some_and(|e| e == "class") {
             out.push(path);
         }
     }
+    Ok(())
 }
 
 #[test]
