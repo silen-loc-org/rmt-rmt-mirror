@@ -1914,65 +1914,101 @@ fn eliminate_body_temporaries(insns: Vec<Insn>) -> Vec<Insn> {
     out
 }
 
-/// The result of a scan for boxed `Int` values: the instructions that the rewrite removes or replaces, the
-/// number of boxes among them, and the locals that hold a boxed value in some store.
+/// The result of a scan for boxed primitives: the instructions that the rewrite removes or replaces, the
+/// number of boxes among them, and the locals that hold a boxed value in some store with the primitive
+/// each one holds (`I`, `J` or `D`).
 struct BoxScan {
     removed: Vec<bool>,
     replaced: Vec<Option<Insn>>,
     boxes: usize,
-    unboxed: HashSet<i32>,
+    unboxed: HashMap<i32, char>,
+}
+
+/// The primitive a box holds, from its `valueOf` (`Integer.valueOf(I)`, `Long.valueOf(J)`,
+/// `Double.valueOf(D)`).
+fn box_kind(owner: &str, descriptor: &str) -> Option<char> {
+    match (owner, descriptor) {
+        ("java/lang/Integer", "(I)Ljava/lang/Integer;") => Some('I'),
+        ("java/lang/Long", "(J)Ljava/lang/Long;") => Some('J'),
+        ("java/lang/Double", "(D)Ljava/lang/Double;") => Some('D'),
+        _ => None,
+    }
+}
+
+/// The `Number` accessor that reads a box's primitive back (`intValue`, `longValue`, `doubleValue`).
+fn unbox_accessor(kind: char) -> (&'static str, &'static str) {
+    match kind {
+        'J' => ("longValue", "()J"),
+        'D' => ("doubleValue", "()D"),
+        _ => ("intValue", "()I"),
+    }
 }
 
 /// Pops `count` operand-stack entries of an instruction that reads them as plain values; a boxed entry
 /// there is a use the rewrite does not handle.
-fn take_plain(stack: &mut Vec<bool>, count: usize) -> Option<()> {
+fn take_plain(stack: &mut Vec<Option<char>>, count: usize) -> Option<()> {
     for _ in 0..count {
-        if stack.pop().unwrap_or(false) {
+        if stack.pop().flatten().is_some() {
             return None;
         }
     }
     Some(())
 }
 
-/// One scan over an expansion's instructions. A stack entry is `true` when it holds a boxed `Int`, which
-/// the rewrite turns into an `int`. The state is per store, not per slot: a load reads the kind of the
-/// last store to its slot before it (a slot may hold an `Object` for one value and a boxed `Int` for the
-/// next, as kotlinc reuses slots). `seeds` are slots that hold a boxed `Int` from the start.
-fn scan_boxes(insns: &[Insn], seeds: &[u32]) -> Option<BoxScan> {
+/// Records that a slot holds a box of `kind`; a slot that holds two kinds of box is a use the rewrite
+/// does not handle.
+fn record_box(unboxed: &mut HashMap<i32, char>, slot: i32, kind: char) -> Option<()> {
+    match unboxed.insert(slot, kind) {
+        Some(previous) if previous != kind => None,
+        _ => Some(()),
+    }
+}
+
+/// One scan over an expansion's instructions. A stack entry is `Some(kind)` when it holds a box of that
+/// primitive, which the rewrite turns into the primitive. The state is per store, not per slot: a load
+/// reads the kind of the last store to its slot before it (a slot may hold an `Object` for one value and a
+/// boxed `Int` for the next, as kotlinc reuses slots). `seeds` are slots that hold a box from the start.
+fn scan_boxes(insns: &[Insn], seeds: &[(u32, char)]) -> Option<BoxScan> {
     let mut scan = BoxScan {
         removed: vec![false; insns.len()],
         replaced: vec![None; insns.len()],
         boxes: 0,
-        unboxed: HashSet::new(),
+        unboxed: HashMap::new(),
     };
-    // The slots whose last store was a boxed `Int`.
-    let mut boxed: HashSet<i32> = seeds.iter().map(|slot| *slot as i32).collect();
-    let mut stack: Vec<bool> = Vec::new();
+    // The slots whose last store was a box, and its kind.
+    let mut boxed: HashMap<i32, char> = seeds
+        .iter()
+        .map(|(slot, kind)| (*slot as i32, *kind))
+        .collect();
+    for (slot, kind) in &boxed {
+        scan.unboxed.insert(*slot, *kind);
+    }
+    let mut stack: Vec<Option<char>> = Vec::new();
     let mut index = 0;
     while index < insns.len() {
         match &insns[index] {
             Insn::Label(_) => {}
             Insn::Op(opcode) => match *opcode {
                 op::NOP | code::OPTIONAL_NOP => {}
-                1..=15 => stack.push(false),
+                1..=15 => stack.push(None),
                 op::POP => take_plain(&mut stack, 1)?,
                 op::DUP => {
-                    if stack.last().copied().unwrap_or(false) {
+                    if stack.last().copied().flatten().is_some() {
                         return None;
                     }
-                    stack.push(false);
+                    stack.push(None);
                 }
                 op::SWAP => {
                     take_plain(&mut stack, 2)?;
-                    stack.extend([false, false]);
+                    stack.extend([None, None]);
                 }
                 46..=53 | 96..=115 | 120..=131 | 148..=152 => {
                     take_plain(&mut stack, 2)?;
-                    stack.push(false);
+                    stack.push(None);
                 }
                 116..=119 | 133..=147 | op::ARRAYLENGTH => {
                     take_plain(&mut stack, 1)?;
-                    stack.push(false);
+                    stack.push(None);
                 }
                 79..=86 => take_plain(&mut stack, 3)?,
                 op::IRETURN..=op::ARETURN | op::ATHROW => {
@@ -1984,58 +2020,71 @@ fn scan_boxes(insns: &[Insn], seeds: &[u32]) -> Option<BoxScan> {
                 _ => return None,
             },
             Insn::IntOp(opcode, _) => match *opcode {
-                op::BIPUSH | op::SIPUSH => stack.push(false),
+                op::BIPUSH | op::SIPUSH => stack.push(None),
                 op::NEWARRAY => {
                     take_plain(&mut stack, 1)?;
-                    stack.push(false);
+                    stack.push(None);
                 }
                 _ => return None,
             },
             Insn::Var(opcode, slot) => match *opcode {
-                op::ILOAD..=op::DLOAD => stack.push(false),
+                op::ILOAD..=op::DLOAD => stack.push(None),
                 op::ALOAD => {
-                    let is_boxed = boxed.contains(slot);
-                    if is_boxed {
-                        scan.replaced[index] = Some(Insn::Var(op::ILOAD, *slot));
-                        scan.unboxed.insert(*slot);
+                    if let Some(kind) = boxed.get(slot).copied() {
+                        let load = match kind {
+                            'J' => op::LLOAD,
+                            'D' => op::DLOAD,
+                            _ => op::ILOAD,
+                        };
+                        scan.replaced[index] = Some(Insn::Var(load, *slot));
+                        record_box(&mut scan.unboxed, *slot, kind)?;
+                        stack.push(Some(kind));
+                    } else {
+                        stack.push(None);
                     }
-                    stack.push(is_boxed);
                 }
                 op::ISTORE..=op::ASTORE => {
-                    let value = stack.pop().unwrap_or(false);
+                    let value = stack.pop().flatten();
                     if *opcode == op::ASTORE {
-                        if value {
-                            boxed.insert(*slot);
-                            scan.replaced[index] = Some(Insn::Var(op::ISTORE, *slot));
-                            scan.unboxed.insert(*slot);
+                        if let Some(kind) = value {
+                            boxed.insert(*slot, kind);
+                            let store = match kind {
+                                'J' => op::LSTORE,
+                                'D' => op::DSTORE,
+                                _ => op::ISTORE,
+                            };
+                            scan.replaced[index] = Some(Insn::Var(store, *slot));
+                            record_box(&mut scan.unboxed, *slot, kind)?;
                         } else {
                             boxed.remove(slot);
                         }
-                    } else if value {
+                    } else if value.is_some() {
                         return None;
                     }
                 }
                 _ => return None,
             },
             Insn::Iinc(slot, _) => {
-                if boxed.contains(slot) {
+                if boxed.contains_key(slot) {
                     return None;
                 }
             }
             Insn::Type(opcode, descriptor) => match *opcode {
-                op::NEW => stack.push(false),
+                op::NEW => stack.push(None),
                 op::CHECKCAST => {
-                    if stack.last().copied().unwrap_or(false) {
+                    if let Some(kind) = stack.last().copied().flatten() {
                         let next = insns.get(index + 1);
-                        // The unboxing of a boxed `Int` (`checkcast Number; intValue`): both go.
+                        let (accessor, accessor_desc) = unbox_accessor(kind);
+                        // The unboxing of a box (`checkcast Number; intValue`, `longValue`, `doubleValue`):
+                        // both go.
                         let is_unbox = descriptor == "java/lang/Number"
                             && matches!(next, Some(Insn::Method(op::INVOKEVIRTUAL, owner, name, desc, _))
-                                if owner == "java/lang/Number" && name == "intValue" && desc == "()I");
+                                if owner == "java/lang/Number" && name == accessor && desc == accessor_desc);
                         if is_unbox {
                             scan.removed[index] = true;
                             scan.removed[index + 1] = true;
                             stack.pop();
-                            stack.push(false);
+                            stack.push(None);
                             index += 2;
                             continue;
                         }
@@ -2048,22 +2097,22 @@ fn scan_boxes(insns: &[Insn], seeds: &[u32]) -> Option<BoxScan> {
                         }
                     } else {
                         take_plain(&mut stack, 1)?;
-                        stack.push(false);
+                        stack.push(None);
                     }
                 }
                 op::ANEWARRAY | op::INSTANCEOF => {
                     take_plain(&mut stack, 1)?;
-                    stack.push(false);
+                    stack.push(None);
                 }
                 _ => return None,
             },
             Insn::Field(opcode, _, _, descriptor) => match *opcode {
-                op::GETSTATIC => stack.push(false),
+                op::GETSTATIC => stack.push(None),
                 op::PUTSTATIC => take_plain(&mut stack, 1)?,
                 op::GETFIELD => {
                     take_plain(&mut stack, 1)?;
                     if Kind::of_descriptor(descriptor).is_some() {
-                        stack.push(false);
+                        stack.push(None);
                     }
                 }
                 op::PUTFIELD => take_plain(&mut stack, 2)?,
@@ -2072,16 +2121,25 @@ fn scan_boxes(insns: &[Insn], seeds: &[u32]) -> Option<BoxScan> {
             Insn::Method(opcode, owner, name, descriptor, _) => {
                 let (args, result) = signature(descriptor);
                 let receiver = usize::from(*opcode != op::INVOKESTATIC);
-                if *opcode == op::INVOKESTATIC
-                    && owner == "java/lang/Integer"
-                    && name == "valueOf"
-                    && descriptor == "(I)Ljava/lang/Integer;"
+                // A `Long` or `Double` box is removed only where the caller boxed a value for the erased local it
+                // is stored into (`fold(0.0)`'s accumulator); other boxes of them stay (`use`'s `R`, fixture
+                // `forelvis15s7k`, where kotlinc keeps `Long.valueOf; astore`).
+                let next_store = insns[index + 1..]
+                    .iter()
+                    .find(|insn| !matches!(insn, Insn::Label(_)));
+                let box_of_seed = |kind: char| {
+                    kind == 'I'
+                        || matches!(next_store, Some(Insn::Var(op::ASTORE, slot))
+                            if seeds.iter().any(|(seed, _)| *seed as i32 == *slot))
+                };
+                if let Some(kind) = (*opcode == op::INVOKESTATIC && name == "valueOf")
+                    .then(|| box_kind(owner, descriptor))
+                    .flatten()
+                    .filter(|kind| box_of_seed(*kind))
                 {
-                    // The box itself: its `int` argument stays, as the boxed value's `int`.
-                    if stack.pop().unwrap_or(false) {
-                        return None;
-                    }
-                    stack.push(true);
+                    // The box itself: its primitive argument stays, as the boxed value's primitive.
+                    take_plain(&mut stack, 1)?;
+                    stack.push(Some(kind));
                     scan.removed[index] = true;
                     scan.boxes += 1;
                 } else if *opcode == op::INVOKEINTERFACE
@@ -2091,7 +2149,9 @@ fn scan_boxes(insns: &[Insn], seeds: &[u32]) -> Option<BoxScan> {
                     && let Some(Insn::Jump(jump, target)) = insns.get(index + 1)
                     && (op::IFEQ..=op::IFLE).contains(jump)
                     && stack.len() >= 2
-                    && stack[stack.len() - 2..].iter().all(|boxed| *boxed)
+                    && stack[stack.len() - 2..]
+                        .iter()
+                        .all(|entry| *entry == Some('I'))
                 {
                     // `a.compareTo(b)` of two boxed `Int`s followed by `if<cond>` is `if_icmp<cond>` on the
                     // two `int`s (kotlinc's `RedundantBoxingMethodTransformer` compares them directly).
@@ -2108,7 +2168,7 @@ fn scan_boxes(insns: &[Insn], seeds: &[u32]) -> Option<BoxScan> {
                         },
                         *target,
                     ));
-                    if stack.iter().any(|boxed| *boxed) {
+                    if stack.iter().any(Option::is_some) {
                         return None;
                     }
                     index += 2;
@@ -2116,7 +2176,7 @@ fn scan_boxes(insns: &[Insn], seeds: &[u32]) -> Option<BoxScan> {
                 } else {
                     take_plain(&mut stack, args.len() + receiver)?;
                     if result.is_some() {
-                        stack.push(false);
+                        stack.push(None);
                     }
                 }
             }
@@ -2124,7 +2184,7 @@ fn scan_boxes(insns: &[Insn], seeds: &[u32]) -> Option<BoxScan> {
                 let (args, result) = signature(descriptor);
                 take_plain(&mut stack, args.len())?;
                 if result.is_some() {
-                    stack.push(false);
+                    stack.push(None);
                 }
             }
             Insn::Jump(opcode, _) => {
@@ -2134,42 +2194,44 @@ fn scan_boxes(insns: &[Insn], seeds: &[u32]) -> Option<BoxScan> {
                     // linear scan does not follow it, so the boxes stay, as kotlinc keeps them.
                     // Derived from kotlinc output (`Result.getOrDefault` of an `Int`: `Integer.valueOf`
                     // is kept and the join is `checkcast Number; intValue`).
-                    op::GOTO if stack.iter().any(|boxed| *boxed) => return None,
+                    op::GOTO if stack.iter().any(Option::is_some) => return None,
                     op::GOTO => stack.clear(),
                     153..=158 | 198 | 199 => take_plain(&mut stack, 1)?,
                     159..=166 => take_plain(&mut stack, 2)?,
                     _ => return None,
                 }
-                if stack.iter().any(|boxed| *boxed) {
+                if stack.iter().any(Option::is_some) {
                     return None;
                 }
             }
-            Insn::Ldc(_) => stack.push(false),
+            Insn::Ldc(_) => stack.push(None),
             Insn::TableSwitch { .. } | Insn::LookupSwitch { .. } | Insn::MultiANewArray(..) => {
                 return None;
             }
         }
         index += 1;
     }
-    if stack.iter().any(|boxed| *boxed) {
+    if stack.iter().any(Option::is_some) {
         return None;
     }
     Some(scan)
 }
 
-/// Removes the boxing of a primitive `Int` that an expansion stores into an erased (`Object`) local, as
-/// kotlinc's `RedundantBoxingMethodTransformer` does: the box goes, the local holds the `int`, its copies
-/// read it as an `int`, its unboxing uses (`checkcast Number; intValue`) go, and `compareTo` of two boxes
-/// becomes an integer comparison. The decision is made per store (see `scan_boxes`). `seeds` are the
-/// locals the caller stored a boxed `Int` into. The rewrite is all or nothing: a boxed value used any other
-/// way, or a boxed value left on the stack at the end, leaves the instructions as they are.
+/// Removes the boxing of a primitive that an expansion stores into an erased (`Object`) local, as
+/// kotlinc's `RedundantBoxingMethodTransformer` does: the box goes, the local holds the primitive, its copies
+/// read it as that primitive, its unboxing uses (`checkcast Number; intValue`, `longValue`, `doubleValue`) go,
+/// and `compareTo` of two boxed `Int`s becomes an integer comparison. The decision is made per store (see
+/// `scan_boxes`). `seeds` are the locals the caller stored a box into, with the primitive. The rewrite is all
+/// or nothing: a boxed value used any other way, or a boxed value left on the stack at the end, leaves the
+/// instructions as they are.
 // Kotlin: compiler/backend/src/org/jetbrains/kotlin/codegen/optimization/boxing/RedundantBoxingMethodTransformer.kt:transform
 // (derived from kotlinc output: the box of `fold(0)`'s initial value is removed, the accumulator's copy and
-// the lambda's unboxing read the `int`; the pinned sources are not fetched here)
-fn unbox_erased_locals(
-    insns: &[Insn],
-    seeds: &[u32],
-) -> Option<(Vec<Insn>, HashSet<i32>, Vec<bool>)> {
+// the lambda's unboxing read the `int`; `fold(0.0)` the same with `dstore`/`doubleValue` (fixture `inlslots15u13e`);
+// the pinned sources are not fetched here)
+/// The rewritten instructions, the locals that now hold a primitive with its kind, and the removed instructions.
+type BoxRewrite = (Vec<Insn>, HashMap<i32, char>, Vec<bool>);
+
+fn unbox_erased_locals(insns: &[Insn], seeds: &[(u32, char)]) -> Option<BoxRewrite> {
     let scan = scan_boxes(insns, seeds)?;
     if scan.boxes == 0 {
         return None;
@@ -2185,6 +2247,12 @@ fn unbox_erased_locals(
         });
     }
     Some((out, scan.unboxed, scan.removed))
+}
+
+/// The slot of a body's local (`slot`) once the wide locals `wide` (their first slots) took one more slot each
+/// below it: a slot above a wide local moves up by one.
+fn shift_past(wide: &[i32], slot: i32) -> i32 {
+    slot + wide.iter().filter(|wide| **wide < slot).count() as i32
 }
 
 /// Folds the int comparisons of an inline body whose operands are constants: an `Int` literal argument
@@ -2366,6 +2434,7 @@ fn expand_call<'a>(
     // The instructions of this expansion start here: an `Int` boxed into an erased local of the body is
     // unboxed when the body is written (`unbox_erased_locals`).
     let emit_start = code.insn_count();
+    let closed_start = code.closed_count();
     // The expansion is the not-null branch of a safe access (`dup; ifnull`) in the last few instructions.
     let after_null_test = code.insns()[..emit_start]
         .iter()
@@ -2373,9 +2442,12 @@ fn expand_call<'a>(
         .filter(|insn| !matches!(insn, Insn::Label(_)))
         .take(4)
         .any(|insn| matches!(insn, Insn::Jump(op::IFNULL, _)));
-    let mut boxed_slots: Vec<u32> = Vec::new();
+    let mut boxed_slots: Vec<(u32, char)> = Vec::new();
     // The locals of the expansion that hold an `int` after the unboxing, which their table entries describe.
-    let mut unboxed_slots: HashSet<i32> = HashSet::new();
+    let mut unboxed_slots: HashMap<i32, char> = HashMap::new();
+    // The wide (`J`, `D`) locals that an unboxing made of a one-slot `Object`: each takes one more slot, so
+    // the body's slots above it move up by one (`fold(0.0)`'s accumulator, fixture `inlslots15u13e`).
+    let mut wide_slots: Vec<i32> = Vec::new();
     let defer_call_line = std::mem::take(&mut code.defer_call_line);
     let inline_right_after_inline = std::mem::take(&mut code.inline_right_after_inline);
     let field_store_line = std::mem::take(&mut code.field_store_line);
@@ -3640,8 +3712,15 @@ fn expand_call<'a>(
                     pushed
                 } else if !pushed.starts_with('L') && !pushed.starts_with('[') && erasure == OBJECT
                 {
-                    if pushed == "I" {
-                        boxed_slots.push(u32::from(new_slot(slot_of[index])));
+                    // The box of an `Int`, `Long` or `Double` (`box_value`) that an erased local takes.
+                    let kind = match pushed.as_str() {
+                        "I" => Some('I'),
+                        "J" => Some('J'),
+                        "D" => Some('D'),
+                        _ => None,
+                    };
+                    if let Some(kind) = kind {
+                        boxed_slots.push((u32::from(new_slot(slot_of[index])), kind));
                     }
                     crate::lambda::box_value(code, &pushed);
                     OBJECT.to_owned()
@@ -5408,10 +5487,13 @@ fn expand_call<'a>(
                     && let Some(call) = next(cast)
                     && let Insn::Type(op::CHECKCAST, class) = &region[cast]
                     && let Insn::Method(op::INVOKEVIRTUAL, owner, name, desc, _) = &region[call]
-                    && class == "java/lang/Number"
-                    && owner == "java/lang/Number"
-                    && name == accessor
-                    && desc == accessor_desc
+                    && ((class == "java/lang/Number"
+                        && owner == "java/lang/Number"
+                        && name == accessor
+                        && desc == accessor_desc)
+                        // A value class read as its underlying `int` (`UInt`'s `unbox-impl()I`, of a lambda's
+                        // value that the library body unboxes after its `invoke`): the value is the `int` already.
+                        || (owner == class && name == "unbox-impl" && desc == accessor_desc))
                 {
                     removed[cast] = true;
                     removed[call] = true;
@@ -5468,6 +5550,19 @@ fn expand_call<'a>(
                     (rewritten, slots, removed[..emitted.len()].to_vec())
                 }
             };
+            wide_slots.extend(
+                slots
+                    .iter()
+                    .filter(|(_, kind)| **kind != 'I')
+                    .map(|(slot, _)| *slot),
+            );
+            // The slots above a wide local move up by one: every slot of the body that is above it.
+            let mut rewritten = rewritten;
+            for insn in &mut rewritten {
+                if let Insn::Var(_, slot) | Insn::Iinc(slot, _) = insn {
+                    *slot = shift_past(&wide_slots, *slot);
+                }
+            }
             unboxed_slots.extend(slots);
             let mut flags = vec![false; head];
             flags.extend(removed);
@@ -5479,17 +5574,23 @@ fn expand_call<'a>(
         if let Some(removed) = removed_flags {
             code.shift_sites_after_removal(emit_start, &removed);
         }
+        // The table entries that the inlined lambdas wrote are numbered like the body's code.
+        if !wide_slots.is_empty() {
+            let wide = wide_slots.clone();
+            code.shift_closed_slots_from(closed_start, move |slot| shift_past(&wide, slot));
+        }
     }
     // The body's own table entries follow those of the lambdas inlined into it: kotlinc's inliner
     // writes a lambda's entries when the lambda is inlined, and the body's when the body ends.
     // Kotlin: compiler/backend/src/org/jetbrains/kotlin/codegen/inline/MethodInliner.kt:doInline
     // A local that the unboxing made an `int` is described as one.
     let unboxed_local = |mut node: LocalVariableNode| {
-        if unboxed_slots.contains(&node.index)
+        if let Some(kind) = unboxed_slots.get(&node.index)
             && (node.descriptor == OBJECT || node.descriptor == "Ljava/lang/Comparable;")
         {
-            node.descriptor = "I".to_owned();
+            node.descriptor = kind.to_string();
         }
+        node.index = shift_past(&wide_slots, node.index);
         node
     };
     for local in body_closed {
@@ -5529,6 +5630,23 @@ fn expand_call<'a>(
     // Kotlin: compiler/ir/backend.jvm/codegen/src/org/jetbrains/kotlin/backend/jvm/codegen/LineNumberMapper.kt:markLineNumberAfterInlineIfNeeded
     let merged_primitive =
         merges_values && result == OBJECT && expected.as_ref().is_some_and(|e| e.len() == 1);
+    // A body's erased value (`first { }`'s `T`) that the caller unboxes to a primitive: the call's value is an
+    // `Object` (see the result type below), not a lambda's value of the call's type.
+    // A predicate lambda (`first { it > 6 }`, `Boolean`) does not give the call's value; any other lambda does
+    // (`fold`'s `R`, `also`'s receiver), and its value is the call's value as before.
+    let predicate_lambda = function.params.iter().any(|param| {
+        lambda::is_function_type(&param.ty)
+            && lambda::function_types(&param.ty)
+                .is_ok_and(|(_, ret)| code::descriptor(&ret).is_ok_and(|d| d == "Z"))
+    });
+    let lambda_value = !predicate_lambda && passed.iter().any(|p| matches!(p, Passed::Lambda(_)));
+    let unboxed_by_caller = receiver_cast.is_none()
+        && result_cast.is_none()
+        && !merges_values
+        && result == OBJECT
+        && !own_receiver_return
+        && expected.as_ref().is_some_and(|e| e.len() == 1 && e != "V")
+        && !lambda_value;
     let mut line_before_cast = false;
     // An `@InlineOnly` body without a lambda whose merged value is cast: its line is written after
     // the cast only, and that entry is kotlinc's next mark (no reset is left behind).
@@ -5651,6 +5769,10 @@ fn expand_call<'a>(
             code.line_again_after_nop(call_line);
         } else if merged_primitive {
             // Written before the value is unboxed (above), and again after it.
+        } else if unboxed_by_caller {
+            // A body's erased value that the caller unboxes (`first { }` on `Int`): kotlinc writes no line
+            // before the unboxing, only the next one after it (derived from kotlinc output, fixture `inlslots15u13a`).
+            code.line_after_expansion = true;
         } else {
             code.line(call_line);
             code.line_after_expansion = true;
@@ -5719,7 +5841,7 @@ fn expand_call<'a>(
             // An erased `T` result (`Result<Int>.getOrThrow()`) that the call is expected as an `Int` stays an
             // `Object`: the caller reads it from its wrapper (`checkcast Number; intValue`), as kotlinc
             // does, with the line that goes with the unboxing. A lambda's value is left to the call's use.
-            if !passed.iter().any(|p| matches!(p, Passed::Lambda(_))) && expected != "V" {
+            if !lambda_value && expected != "V" {
                 return Ok(OBJECT.to_owned());
             }
             Ok(expected.to_owned())

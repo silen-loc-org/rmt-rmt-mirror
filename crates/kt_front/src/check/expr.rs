@@ -3588,6 +3588,18 @@ impl<'s, 'a> Checker<'s, 'a> {
     ) -> Result<Expr<'a>, String> {
         let expected_parts = expected.and_then(function_type_parts);
         let mut class_qualifier = None;
+        // A class with written type arguments (`Pair<String, String>::first`) keeps them: its
+        // members are read at those arguments, so the reference is a `KProperty1<Pair<String, String>,
+        // String>`. Derived from kotlinc output (`propref15r19`); the upstream FIR source was not fetched.
+        let written_arguments = match receiver {
+            Some(ast::Expr::Call {
+                type_arguments,
+                trailing_lambda: None,
+                parenthesized: false,
+                ..
+            }) if !type_arguments.is_empty() => Some(type_arguments),
+            _ => None,
+        };
         let (mut bound, receiver_type) = match receiver {
             None => (None, None),
             Some(receiver) => match self.qualifier(receiver)? {
@@ -3612,6 +3624,21 @@ impl<'s, 'a> Checker<'s, 'a> {
                     // Kotlin: compiler/fir/fir2ir (the reference's LHS is the expanded alias type).
                     let ty = match self.alias_qualifier_type(receiver)? {
                         Some(expanded) if expanded.class_id() == Some(&id) => expanded,
+                        _ => ty,
+                    };
+                    let ty = match written_arguments {
+                        Some(arguments) if !object => Type::class(
+                            id.clone(),
+                            arguments
+                                .iter()
+                                .map(|argument| match argument {
+                                    ast::TypeArgument::Star => TypeArg::Star,
+                                    ast::TypeArgument::Type { ty, .. } => {
+                                        TypeArg::Type(Variance::Invariant, self.written_type(ty))
+                                    }
+                                })
+                                .collect(),
+                        ),
                         _ => ty,
                     };
                     if object {
