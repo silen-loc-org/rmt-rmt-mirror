@@ -3290,6 +3290,11 @@ impl<'s, 'a> Checker<'s, 'a> {
             {
                 return Ok(block);
             }
+            if let ast::Expr::Member { safe: false, .. } = target
+                && let Some(block) = self.member_compound(&target_value, name, value, line)?
+            {
+                return Ok(block);
+            }
             let combined = self.operator_call(target_value, name, vec![value], None, line)?;
             return self.store(target, combined, line);
         }
@@ -3392,6 +3397,73 @@ impl<'s, 'a> Checker<'s, 'a> {
         statements.push(Statement::Expr(store));
         Ok(Some(Expr::Block {
             statements,
+            ty: Type::unit(),
+            line,
+            end_line: line,
+        }))
+    }
+
+    /// A property compound assignment on a receiver that is not read in place (`nested.value.value += 41`, `c.n += 3`
+    /// of a `var c`): kotlinc stores the receiver in a temporary (`getValue; checkcast Box; astore t`), and the `get` and
+    /// the `set` read the temporary (derived from kotlinc output, probes `p21` and `p22`). `None` when the receiver is
+    /// `this` or a `val` or a parameter, the form the caller already lowers.
+    fn member_compound(
+        &mut self,
+        target_value: &Expr<'a>,
+        name: &str,
+        value: &'a ast::Expr,
+        line: u32,
+    ) -> Result<Option<Expr<'a>>, String> {
+        let Expr::GetProperty {
+            property,
+            dispatch: Some(dispatch),
+            extension: None,
+            safe: false,
+            ..
+        } = target_value
+        else {
+            return Ok(None);
+        };
+        // Only a receiver that is read (a property, a call, a `var` local) is stored: an object or a companion is
+        // named, not read, and kotlinc does not copy it (`Companion.n += 1`, fixture `compset15r44a5a`).
+        let read = matches!(
+            dispatch.as_ref(),
+            Expr::GetProperty { .. } | Expr::Call { .. } | Expr::GetLocal { .. }
+        );
+        if !read || self.is_stable_local(dispatch) {
+            return Ok(None);
+        }
+        let ty = dispatch.ty();
+        let id = self.push_local("<receiver>", ty.clone(), LocalKind::Temporary, line);
+        let mut member = target_value.clone();
+        if let Expr::GetProperty {
+            dispatch: Some(dispatch),
+            ..
+        } = &mut member
+        {
+            **dispatch = Expr::GetLocal {
+                id,
+                ty: ty.clone(),
+                line,
+            };
+        }
+        let combined = self.operator_call(member, name, vec![value], None, line)?;
+        let store = Expr::SetProperty {
+            property: property.clone(),
+            dispatch: Some(Box::new(Expr::GetLocal { id, ty, line })),
+            extension: None,
+            value: Box::new(combined),
+            line,
+        };
+        Ok(Some(Expr::Block {
+            statements: vec![
+                Statement::Local {
+                    id,
+                    value: Some(dispatch.as_ref().clone()),
+                    line,
+                },
+                Statement::Expr(store),
+            ],
             ty: Type::unit(),
             line,
             end_line: line,

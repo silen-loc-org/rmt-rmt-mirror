@@ -4744,6 +4744,18 @@ fn expression_value<'a>(
     facades: &Module<'a>,
     expr: &Expr<'a>,
 ) -> Result<String, String> {
+    // `also` on a primitive receiver keeps the receiver boxed and its value is read back as the primitive, so the
+    // value is a VerifyError when a call takes it as its receiver (`5.also { }.let { it + 1L }`, `5.also { } + 1L`,
+    // `x.also { }.toLong()`; measured with the guard off, row 15u36o2). Refused until lowered.
+    if let Expr::Call { dispatch, extension, .. } = expr
+        && [dispatch.as_deref(), extension.as_deref()]
+            .into_iter()
+            .flatten()
+            .any(|receiver| matches!(receiver, Expr::Call { function, .. } if function.name == "also" && function.flags.inline)
+                && descriptor(&receiver.ty()).is_ok_and(|d| !d.starts_with(['L', '['])))
+    {
+        return Err("a primitive receiver of `also` that is the receiver of a call is not lowered yet (row 15u36o2)".to_owned());
+    }
     // The erased flag of a call's value is taken before its receiver and arguments are lowered, so a call of
     // the receiver does not take it: `println(runCatching { 5 }.getOrNull())` passes `getOrNull`'s erased value
     // (derived from kotlinc output, fixture `printlnwide15u22c`).
@@ -6991,14 +7003,6 @@ fn expression_inner<'a>(
             if let Expr::GetLocal { id, .. } = value.as_ref()
                 && let Some((marker, lambda)) = code.params.get(id).cloned()
             {
-                if let Expr::This {
-                    target: kt_front::fir::ThisTarget::Receiver(key),
-                    ..
-                } = extension.as_ref()
-                    && code.generic_inline_receivers.contains(key)
-                {
-                    return Err("a receiver lambda called in the body of an inline function with a type-parameter receiver is not lowered yet (row 15u21a4)".to_owned());
-                }
                 return crate::inline::invoke_lambda(code, facades, marker, &lambda, &with_receiver, *line);
             }
             crate::lambda::invoke(code, facades, value, function, &with_receiver, ty, *line)
@@ -8423,13 +8427,24 @@ fn expression_inner<'a>(
 
 /// A constant `String` part of a template (a literal text).
 fn is_literal_part(expr: &Expr<'_>) -> bool {
-    matches!(
-        expr,
+    template_text_part(expr).is_some()
+}
+
+/// The text of a template part that is a string literal or a `null` literal: kotlinc's string conversion of
+/// `null` is `"null"`, and it folds such a part into the neighbouring literals (`"a${null}b"` is `ldc "anullb"`).
+/// Derived from kotlinc output (probes `tpl1`..`tpl4`: `"null=${null} nested=${"in${i * 2}ner"}"` is
+/// `ldc "null=null nested=in"` followed by `i * 2` and `"ner"`).
+fn template_text_part(expr: &Expr<'_>) -> Option<String> {
+    match expr {
         Expr::Const {
-            value: kt_front::fir::Constant::String(_),
+            value: kt_front::fir::Constant::Null,
             ..
-        }
-    )
+        } => Some("null".to_owned()),
+        // Any literal part (`${2}`, `${1e2}`, `${'c'}`, `${true}`) folds the same way (probes `tpl2`): its string
+        // conversion is the text.
+        Expr::Const { value, .. } => literal_text(value),
+        _ => None,
+    }
 }
 
 /// The element descriptor of an array of a value class: the class itself (`UInt[]`, `[Lkotlin/UInt;`), not
@@ -8726,20 +8741,16 @@ fn template<'a>(
         }
         let part_line = parts[index].line();
         let mut changed_line = false;
-        let parameter = match parts[index] {
-            Expr::Const {
-                value: kt_front::fir::Constant::String(first),
-                ..
-            } => {
+        let parameter = match template_text_part(parts[index]) {
+            Some(first) => {
                 // Consecutive string literals from flattened templates (`"...xx" + ".${code}"`)
                 // fold into one `append`, as kotlinc's `StringConcatenationLowering` folds them.
-                let mut merged = first.clone();
-                while let Some(Expr::Const {
-                    value: kt_front::fir::Constant::String(next),
-                    ..
-                }) = parts.get(index + 1)
+                let mut merged = first;
+                while let Some(next) = parts
+                    .get(index + 1)
+                    .and_then(|part| template_text_part(part))
                 {
-                    merged.push_str(next);
+                    merged.push_str(&next);
                     index += 1;
                 }
                 let mut chars = merged.encode_utf16();
@@ -8758,7 +8769,8 @@ fn template<'a>(
                     }
                 }
             }
-            other => {
+            None => {
+                let other = parts[index];
                 if part_line != 0 && part_line != template_line {
                     code.line(part_line);
                     changed_line = true;
@@ -8989,6 +9001,10 @@ fn constant_text(facades: &Module<'_>, parts: &[&Expr<'_>]) -> Option<String> {
 /// The text of one constant part, as kotlinc's string conversion writes it.
 fn constant_part_in(part: &Expr<'_>, lookup: ConstLookup<'_>) -> Option<String> {
     match part {
+        Expr::Const {
+            value: kt_front::fir::Constant::Null,
+            ..
+        } => template_text_part(part),
         Expr::Const { value, .. } => literal_text(value),
         Expr::GetProperty {
             property: kt_front::fir::PropertyTarget::Property(symbol),
@@ -9006,7 +9022,12 @@ fn constant_part_in(part: &Expr<'_>, lookup: ConstLookup<'_>) -> Option<String> 
             &descriptor(&symbol.ty).ok()?,
         ),
         // An `Int` expression of constants (`B + 1`), folded like `Int` literals.
-        Expr::Call { .. } => constant_int_with(part, lookup).map(|n| n.to_string()),
+        Expr::Call { .. } => constant_int_with(part, lookup)
+            .map(|n| n.to_string())
+            .or_else(|| {
+                // A folded numeric operation of another kind (`${100L / 3}`, `${1.0f / 4}`) is its conversion, as for a literal.
+                constant_value_text(&folded_number(part, lookup)?, &descriptor(&part.ty()).ok()?)
+            }),
         // `Char.MAX_VALUE.code`: a constant property read of a `Char` constant (`folded_number`).
         Expr::GetProperty { .. } => {
             constant_value_text(&folded_number(part, lookup)?, &descriptor(&part.ty()).ok()?)
@@ -9370,6 +9391,34 @@ fn folded_binary(
         ("plus" | "minus" | "times" | "div" | "rem", "I", Constant::Int(a), Constant::Int(b)) => {
             int_binary(name, a, b).map(Constant::Int)
         }
+        // `Int.floorDiv(Int)` and `Int.mod(Int)` (and the `Long` ones) are `@IntrinsicConstEvaluation` extensions; the bodies
+        // are kept as in libraries/stdlib/src/kotlin/util/FloorDivMod.kt (`floorDiv`: `q--` when `this xor other < 0 && q * other != this`;
+        // `mod`: `r + (other and (((r xor other) and (r or -r)) shr 31))`). A zero divisor is not folded.
+        // Kotlin: libraries/stdlib/src/kotlin/util/FloorDivMod.kt:Int.floorDiv, Int.mod, Long.floorDiv, Long.mod
+        ("floorDiv" | "mod", "I", Constant::Int(a), Constant::Int(b)) if b != 0 => {
+            Some(Constant::Int(if name == "mod" {
+                let r = a.wrapping_rem(b);
+                r.wrapping_add(b & (((r ^ b) & (r | r.wrapping_neg())) >> 31))
+            } else {
+                let mut q = a.wrapping_div(b);
+                if (a ^ b) < 0 && q.wrapping_mul(b) != a {
+                    q = q.wrapping_sub(1);
+                }
+                q
+            }))
+        }
+        ("floorDiv" | "mod", "J", Constant::Long(a), Constant::Long(b)) if b != 0 => {
+            Some(Constant::Long(if name == "mod" {
+                let r = a.wrapping_rem(b);
+                r.wrapping_add(b & (((r ^ b) & (r | r.wrapping_neg())) >> 63))
+            } else {
+                let mut q = a.wrapping_div(b);
+                if (a ^ b) < 0 && q.wrapping_mul(b) != a {
+                    q = q.wrapping_sub(1);
+                }
+                q
+            }))
+        }
         ("plus" | "minus" | "times" | "div" | "rem", "J", Constant::Long(a), Constant::Long(b)) => {
             Some(Constant::Long(match name {
                 "plus" => a.wrapping_add(b),
@@ -9421,6 +9470,13 @@ fn folded_unary(name: &str, ty: &str, operand: (&str, &Constant)) -> Option<Cons
             _ => None,
         },
         "unaryPlus" if kind == result => Some(value.clone()),
+        // `Int.inv()` and `Long.inv()` are `@IntrinsicConstEvaluation` (`Primitives.kt`, `fun inv()`): `0xAB.inv()` is `-172`.
+        // Upstream: libraries/stdlib/src/kotlin/Primitives.kt:Int.inv (`@kotlin.internal.IntrinsicConstEvaluation`)
+        "inv" if kind == result => Some(match value {
+            Constant::Int(n) => Constant::Int(!n),
+            Constant::Long(n) => Constant::Long(!n),
+            _ => return None,
+        }),
         "unaryMinus" if kind == result => Some(match value {
             Constant::Int(n) => Constant::Int(n.wrapping_neg()),
             Constant::Long(n) => Constant::Long(n.wrapping_neg()),
@@ -9568,6 +9624,46 @@ fn folded_number(expr: &Expr<'_>, lookup: ConstLookup<'_>) -> Option<Constant> {
                 }
                 _ => return None,
             }
+        }
+        // `Int.mod(Int)`, `Int.floorDiv(Long)`, `Long.mod(Int)`, ...: stdlib extensions in `kotlin/NumbersKt`
+        // (libraries/stdlib/src/kotlin/util/FloorDivMod.kt). `Int.mod(Long)` is `this.toLong().mod(other)`, and
+        // `Long.mod(Int)` is `this.mod(other.toLong()).toInt()`, so both are folded in `long`.
+        Expr::Call {
+            function,
+            dispatch: None,
+            extension: Some(receiver),
+            args,
+            safe: false,
+            ..
+        } if matches!(function.name.as_str(), "mod" | "floorDiv")
+            && matches!(&function.owner, Owner::Package { facade: Some(facade), .. } if facade == "kotlin/NumbersKt") =>
+        {
+            let [Argument::Value(argument)] = args.as_slice() else {
+                return None;
+            };
+            let left_kind = number_kind(&descriptor(&receiver.ty()).ok()?)?;
+            let right_kind = number_kind(&descriptor(&argument.ty()).ok()?)?;
+            if !matches!(left_kind, "I" | "J") || !matches!(right_kind, "I" | "J") {
+                return None;
+            }
+            let left = folded_number(receiver, lookup)?;
+            let right = folded_number(argument, lookup)?;
+            let kind = if left_kind == "J" || right_kind == "J" {
+                "J"
+            } else {
+                "I"
+            };
+            let value = folded_binary(
+                &function.name,
+                kind,
+                (left_kind, &left),
+                (right_kind, &right),
+            )?;
+            return match (result, value) {
+                ("I" | "J", value) if result == kind => Some(value),
+                ("I", Constant::Long(n)) => Some(Constant::Int(n as i32)),
+                _ => None,
+            };
         }
         _ => return None,
     };
@@ -10283,7 +10379,7 @@ fn primitive_text(expr: &Expr<'_>, lookup: ConstLookup<'_>) -> Option<String> {
 // Kotlin: analysis/stubs/testData/builtins/stubs/kotlin.kotlin_builtins.decompiled.text.kt (`String.plus`, `toString`,
 // `get`, `equals`, `length` are `@IntrinsicConstEvaluation` at 9180ce6a); evaluated by
 // compiler/ir/ir.interpreter/src/org/jetbrains/kotlin/ir/interpreter/checker/EvaluationMode.kt:OnlyIntrinsicConst.
-fn constant_string_text(expr: &Expr<'_>, lookup: ConstLookup<'_>) -> Option<String> {
+pub(crate) fn constant_string_text(expr: &Expr<'_>, lookup: ConstLookup<'_>) -> Option<String> {
     if let Some(text) = primitive_to_string_text(expr, lookup) {
         return Some(text);
     }
@@ -10818,6 +10914,13 @@ fn array_access<'a>(
             // A primitive value stored in a reference element is boxed (`Integer.valueOf` for `Array<Int>`).
             if !primitive && !is_reference(&pushed) && pushed != "V" {
                 crate::lambda::box_value(code, &pushed);
+            }
+            // The expansion of an inline value writes its line again after its result is merged, at the store;
+            // kotlinc writes no line there (`cs[0] = cs[0].uppercaseChar()`, sweep `z03` line 17: `line 17: 56` is
+            // rmt's extra entry). Derived from kotlinc output (probes `lnum1`, `lnum5`: the array store keeps the
+            // statement's line only).
+            if is_inline_call(value) {
+                code.drop_line_at_end(value.line());
             }
             code.op(store);
             Ok(Some("V".to_owned()))
@@ -11477,20 +11580,20 @@ fn set_property<'a>(
     dispatch: Option<&Expr<'a>>,
     value: &Expr<'a>,
 ) -> Result<(), String> {
-    // A property of a class type set on a receiver read from a type parameter (`nested.value.value = 5` of
-    // `Box<Box<Int>>`): the receiver's cast to its class is not written yet, so the store is a VerifyError at the base
-    // commit (row 15u36i2).
+    if let kt_front::fir::PropertyTarget::Property(symbol) = property
+        && symbol.origin != Origin::Java
+        && let Owner::Class(owner) = &symbol.owner
+    {
+        // A property of a class set on a receiver read from a type parameter (`nested.value.value = 5` of
+        // `Box<Box<Int>>`) is cast to the receiver's class by `set_source_property` (row 15u36i2).
+        return set_source_property(code, facades, symbol, owner, dispatch, value);
+    }
+    // The other forms of a store on an erased receiver are not cast yet (row 15u36i2).
     if let Some(receiver) = dispatch
         && (is_erased_property(receiver) || is_erased_call(receiver))
         && matches!(receiver.ty(), Type::Class { .. })
     {
         return Err("a property of a class set on a receiver of a type parameter is not lowered yet (row 15u36i2)".to_owned());
-    }
-    if let kt_front::fir::PropertyTarget::Property(symbol) = property
-        && symbol.origin != Origin::Java
-        && let Owner::Class(owner) = &symbol.owner
-    {
-        return set_source_property(code, facades, symbol, owner, dispatch, value);
     }
     if let kt_front::fir::PropertyTarget::Property(symbol) = property
         && matches!(symbol.origin, Origin::Source { .. })
@@ -11784,8 +11887,20 @@ fn set_source_property<'a>(
             symbol.name
         ));
     }
-    expression(code, facades, receiver)?;
-    let pushed = expression(code, facades, value)?;
+    let pushed_receiver = expression(code, facades, receiver)?;
+    // An erased receiver (`getValue` of a `Box<Box<Int>>`) is cast to its class before the setter: `getValue; checkcast
+    // Box; <value>; setValue` (derived from kotlinc output, probe `p20`; row 15u36i2).
+    if pushed_receiver == OBJECT_DESCRIPTOR
+        && (is_erased_property(receiver) || is_erased_call(receiver))
+    {
+        checkcast_parameter(code, receiver, &pushed_receiver, &receiver.ty())?;
+    }
+    // A primitive stored into a reference-typed property (`b.value = 5` of a `Box<Int>`, where the setter takes the
+    // erased `T`) is boxed first (derived from kotlinc output, probes `p20` and `p23`; row 15u36i2).
+    let mut pushed = expression(code, facades, value)?;
+    if !pushed.starts_with('L') && descriptor.starts_with('L') {
+        pushed = crate::lambda::box_value(code, &pushed);
+    }
     checkcast_parameter(code, value, &pushed, &symbol.ty)?;
     // The setter of an interface's `var` is called through the interface.
     let interface = owner_is_interface(facades, owner);
@@ -18220,7 +18335,9 @@ fn println<'a>(
                 if function.flags.inline
                     && !(*safe && !args.iter().any(|argument| matches!(argument, Argument::Value(Expr::Lambda { .. }))))
         ))
-        && folded_unsigned_conversion(value, facades).is_none();
+        && folded_unsigned_conversion(value, facades).is_none()
+        // A folded inline call (`(-13).mod(4)`, `Int.floorDiv`) is one constant: no expansion writes a line here.
+        && folded_call(value, facades).is_none();
     // A value class local boxed for the call: kotlinc writes the line of the call where the inline body
     // starts (at `getstatic`), not at the statement's start, since the box writes no line of its own. The
     // statement's entry, written before the argument, is replaced (derived from kotlinc output, fixture uprint15u13f1).

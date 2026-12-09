@@ -758,7 +758,7 @@ fn lambda_with<'a>(
     // rows build; the others are refused naming the row.
     // Kotlin: compiler/backend/src/org/jetbrains/kotlin/codegen/coroutines/CoroutineTransformerMethodVisitor.kt
     let suspend = matches!(&lambda.ty, Type::Class { meta, .. } if meta.is_suspend());
-    let yields = crate::suspend::sequence_yields(lambda).filter(|_| {
+    let yields = crate::suspend::sequence_shape(lambda, &code.names).filter(|_| {
         code.frames.is_empty()
             && code.lambda_scope.is_empty()
             && !code.is_lambda

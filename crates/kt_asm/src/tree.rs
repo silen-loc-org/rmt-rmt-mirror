@@ -223,6 +223,16 @@ impl ClassNode {
             {
                 writer.symbols.add_constant_utf8(&method.name);
                 writer.symbols.add_constant_utf8(&method.descriptor);
+                // The spilled fields other than the scope's `L$0` (`I$0`, `L$1`) are made (name, then descriptor)
+                // before the annotation, as `L$0` and the captured fields are not (derived from kotlinc output,
+                // fixtures `seqspill15u35f2b`, `seqcapture15u35f2d`: `L$1`, `I$0` come before `DebugMetadata`).
+                for field in self.fields.iter().filter(|field| {
+                    field.name.starts_with("I$")
+                        || (field.name.starts_with("L$") && field.name != "L$0")
+                }) {
+                    writer.symbols.add_constant_utf8(&field.name);
+                    writer.symbols.add_constant_utf8(&field.descriptor);
+                }
                 crate::annotation::encode_annotation(
                     &mut writer.symbols,
                     &debug.descriptor,

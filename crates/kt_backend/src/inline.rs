@@ -93,6 +93,17 @@ fn expand_with<'a>(
                 code::checkcast_parameter(code, receiver, &descriptor, declared)?;
                 descriptor = wanted;
             }
+            // A receiver of a type parameter is stored as its erasure: `$this$idt$iv` is `Ljava/lang/Object;`
+            // for `fun <T> T.idt()` on a `List`, where the caller's class would be wrong (derived from kotlinc
+            // output, probe `y8`; row 15u21a4).
+            if extension
+                && let Some(declared @ kt_front::types::Type::Param { .. }) =
+                    callee.receiver.as_ref()
+                && code::descriptor(declared).is_ok_and(|wanted| wanted == "Ljava/lang/Object;")
+                && descriptor.starts_with('L')
+            {
+                descriptor = "Ljava/lang/Object;".to_owned();
+            }
             // An `Array<IntArray>` receiver of an inline `Array<out T>` extension is cast to its erasure first
             // (derived from kotlinc output, `sweep y08`: `cells.any { row -> v in row }` is `checkcast [Object;`,
             // as `Array<String>` is not: `Array<String>.any` reads the field with no cast).
@@ -698,7 +709,17 @@ pub fn invoke_lambda<'a>(
         let Argument::Value(value) = first else {
             return Err("a receiver of an inlined lambda must be a value".to_owned());
         };
-        let descriptor = expression(code, facades, value)?;
+        let mut descriptor = expression(code, facades, value)?;
+        // The receiver of a lambda of a generic receiver (`T.() -> Unit` with `T := List<Int>`) is named and
+        // declared with the lambda's receiver class, while its value is the copy's erased `this`: kotlinc stores
+        // it with no `checkcast` (derived from kotlinc output, probe `p1`: `$this$main$lambda$0` is `Ljava/util/List;`).
+        if descriptor == "Ljava/lang/Object;"
+            && let Some(ty) = lambda.receiver.as_ref()
+            && let Ok(wanted) = code::descriptor(ty)
+            && wanted.starts_with('L')
+        {
+            descriptor = wanted;
+        }
         let slot = code.temporary(&descriptor);
         code.store(&descriptor, slot);
         receiver_slot = Some((slot, descriptor, code.here()));
@@ -808,14 +829,20 @@ pub fn invoke_lambda<'a>(
         // The lambda's receiver is named for the lambda, `$this$<function>$lambda$<n>` (kotlinc's LVT of the copy:
         // `$this$main_u24lambda_u240` for the first lambda of `main`, whose marker is `$i$a$-app-...$main$1`). Derived
         // from kotlinc output for a lambda of a top-level function; other lambdas are refused (row 15u21a3).
-        let number = marker_suffix
-            .rsplit('$')
-            .next()
-            .and_then(|tail| tail.parse::<u32>().ok())
-            .filter(|number| *number >= 1);
-        match number {
-            Some(number) if code.lambda_scope.is_empty() && !code.is_lambda => {
-                let base = format!("{}$lambda${}", code.function_name, number - 1);
+        // The number is the lambda's source-order ordinal in the function (`lambda_ordinal`, counted over every lambda
+        // of it, `map`'s included: `$lambda$1` for the second lambda of `main`, whose marker is `$pct$2`); the marker's
+        // number is the fallback.
+        let ordinal = lambda.lambda_ordinal.or_else(|| {
+            marker_suffix
+                .rsplit('$')
+                .next()
+                .and_then(|tail| tail.parse::<u32>().ok())
+                .filter(|number| *number >= 1)
+                .map(|number| number - 1)
+        });
+        match ordinal {
+            Some(ordinal) if code.lambda_scope.is_empty() && !code.is_lambda => {
+                let base = format!("{}$lambda${}", code.function_name, ordinal);
                 code.name_local(
                     &format!("$this${}", base.replace('$', "_u24")),
                     &descriptor,

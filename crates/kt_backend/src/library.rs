@@ -4693,6 +4693,20 @@ fn expand_call<'a>(
             );
         }
     }
+    // `also` on a primitive receiver keeps the receiver boxed (`Integer.valueOf`, `astore`), and its value is read
+    // back as the primitive: `val q = 5.also { }; println(q + 1L)` is a VerifyError (`iload` of an `Object`, `i2l`),
+    // and so is `5.also { }.let { it + 1L }`. Measured with the guard off (probes `r1`..`r8`, `b`): a local initializer
+    // and the receiver of a call are BAD; a `println` argument, a statement and a `return` value of a parameter
+    // or a call are identical or correct. Refused in the local-initializer position here, and in the receiver
+    // position by `expression_value` (row 15u36o2); the other positions stay lowered.
+    if function.name == "also"
+        && local_initializer
+        && receiver.is_some()
+        && !call_discarded
+        && matches!(passed.last(), Some(Passed::Lambda(lambda)) if lambda::function_types(&lambda.ty).ok().and_then(|(params, _)| params.first().cloned()).and_then(|ty| code::descriptor(&ty).ok()).is_some_and(|d| !d.starts_with(['L', '['])))
+    {
+        return Err("a primitive receiver of `also` in a local's initializer is not lowered yet (row 15u36o2)".to_owned());
+    }
     // A `run` on a primitive that is the result of an inline call (`5.let { }.also { }.run { }`): the result of
     // `also` on a primitive is read boxed (row 15u36o2, a VerifyError without `run`). Refused until lowered (row 15u36o3).
     if primitive_let_receiver
