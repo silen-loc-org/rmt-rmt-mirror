@@ -3351,15 +3351,6 @@ fn unbox_erased_locals(
     Some((out, scan.unboxed, counts))
 }
 
-/// The slot of a body's local (`slot`) once the wide locals `wide` (their first slots) took one more slot each
-/// below it: a slot above a wide local moves up by one.
-fn shift_past(wide: &[i32], slot: i32) -> i32 {
-    if crate::code::is_captured_wide_slot(slot) {
-        return slot;
-    }
-    slot + wide.iter().filter(|wide| **wide < slot).count() as i32
-}
-
 /// Folds the int comparisons of an inline body whose operands are constants: an `Int` literal argument
 /// stored into a parameter's slot that the body never stores to again, or an int constant. The jump becomes
 /// a `goto` when the condition holds and is removed otherwise; the code left unreachable is removed, and a
@@ -3572,7 +3563,6 @@ fn expand_call<'a>(
     // The instructions of this expansion start here: an `Int` boxed into an erased local of the body is
     // unboxed when the body is written (`unbox_erased_locals`).
     let emit_start = code.insn_count();
-    let closed_start = code.closed_count();
     // The expansion is the not-null branch of a safe access (`dup; ifnull`) in the last few instructions.
     let after_null_test = code.insns()[..emit_start]
         .iter()
@@ -6902,17 +6892,11 @@ fn expand_call<'a>(
                         (rewritten, slots, removed[..emitted.len()].to_vec())
                     }
                 };
-            wide_slots.extend(
-                slots
-                    .iter()
-                    .filter(|(_, kind)| !matches!(**kind, 'I' | 'C'))
-                    .map(|(slot, _)| *slot),
-            );
-            // The slots above a wide local move up by one: every slot of the body that is above it.
-            let mut rewritten = rewritten;
-            for insn in &mut rewritten {
-                if let Insn::Var(_, slot) | Insn::Iinc(slot, _) = insn {
-                    *slot = shift_past(&wide_slots, *slot);
+            // The wide locals are recorded for the whole method: `Code::finish` moves every slot above
+            // each of them up by one (`wide_box_shift`), as kotlinc's `buildVariablesRemapping` does.
+            for (slot, kind) in &slots {
+                if matches!(*kind, 'J' | 'D') {
+                    wide_slots.push(*slot);
                 }
             }
             unboxed_slots.extend(slots);
@@ -6926,11 +6910,8 @@ fn expand_call<'a>(
         if let Some(counts) = removed_flags {
             code.shift_sites_after_rewrite(emit_start, &counts);
         }
-        // The table entries that the inlined lambdas wrote are numbered like the body's code.
-        if !wide_slots.is_empty() {
-            let wide = wide_slots.clone();
-            code.shift_closed_slots_from(closed_start, move |slot| shift_past(&wide, slot));
-        }
+        code.wide_boxes
+            .extend(wide_slots.iter().map(|slot| *slot as u16));
     }
     // The body's own table entries follow those of the lambdas inlined into it: kotlinc's inliner
     // writes a lambda's entries when the lambda is inlined, and the body's when the body ends.
@@ -6942,7 +6923,6 @@ fn expand_call<'a>(
         {
             node.descriptor = kind.to_string();
         }
-        node.index = shift_past(&wide_slots, node.index);
         node
     };
     for local in body_closed {
@@ -7571,6 +7551,12 @@ struct LineMap {
 }
 
 /// The closing brace of a `Unit` lambda whose body ends with a `try` statement (not a value).
+/// Whether a `Unit` lambda's body ends with an assignment (`run { d = 5 }`): kotlinc writes one `nop` after the
+/// body and none more before the return of the expansion (experiment, probe `c1m`).
+fn lambda_ends_with_assignment(lambda: &Lambda<'_>) -> bool {
+    matches!(&*lambda.body, Expr::Block { statements, .. } if matches!(statements.last(), Some(Statement::Expr(Expr::SetLocal { .. }))))
+}
+
 fn lambda_unit_try_end(lambda: &Lambda<'_>) -> Option<u32> {
     if !is_unit_result(lambda) {
         return None;
@@ -8614,10 +8600,12 @@ fn inline_lambda_body<'a>(
             // (`goto`) too.
             let body_end = code.here();
             code.close_lambda_scope(scope, body_end, parameter_start);
-            if let Some(line) = call_line {
-                raw_line(code, line);
+            if !lambda_ends_with_assignment(lambda) {
+                if let Some(line) = call_line {
+                    raw_line(code, line);
+                }
+                code.op(op::NOP);
             }
-            code.op(op::NOP);
             code.trailing_unit_line = call_line;
         }
         if top_level {

@@ -983,6 +983,7 @@ fn lambda_with<'a>(
                 "(Ljava/lang/Object;Ljava/lang/String;)V".to_owned(),
                 false,
             ));
+            body.entry_checked_parameters.insert(*id);
         }
     }
     let sam_void = lambda
@@ -1706,7 +1707,11 @@ pub fn invoke<'a>(
             if code::is_function_invoke(value) {
                 code.drop_checkcast();
             }
-        } else if pushed != code::descriptor(parameter)? {
+        } else if pushed != code::descriptor(parameter)?
+            && !(code::descriptor(parameter)?.starts_with('L') && pushed.len() == 1)
+        {
+            // A primitive argument of an `Any?` parameter is boxed below, as its `Object` parameter takes it
+            // (derived from kotlinc output, probe `g5` of row 15s4i16g5: `Integer.valueOf(1)` then `invoke`).
             return Err(format!(
                 "{}: an argument of a function value has another type",
                 function.name

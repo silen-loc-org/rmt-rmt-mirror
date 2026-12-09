@@ -2311,6 +2311,25 @@ impl<'s, 'a> Checker<'s, 'a> {
                                 }
                                 _ => Vec::new(),
                             };
+                        // A JDK member whose predefined entry declares its function type's input not null
+                        // (`Optional.ifPresent`: `Consumer<? super T>` with `NN` on `T`) keeps the input as
+                        // the substituted type: no platform flexibility, so the lambda checks it on entry.
+                        // Derived from kotlinc output, `optifpresent15s4i6` (`main$lambda$0` checks `s`; the
+                        // same call on `Stream.forEach`, which has no entry, checks nothing).
+                        // Kotlin: compiler/frontend.java/src/org/jetbrains/kotlin/load/java/predefinedEnhancementInfo.kt
+                        let declared_non_null = mapped_interface.is_none()
+                            && candidate.function.origin == Origin::Java
+                            && matches!(
+                                (&candidate.function.owner, &candidate.function.jvm_descriptor),
+                                (Owner::Class(owner), Some(descriptor))
+                                    if crate::predefined::lookup(
+                                        &owner.internal_name(),
+                                        &candidate.function.name,
+                                        descriptor,
+                                    )
+                                    .and_then(|entry| entry.parameters.get(param_index).copied())
+                                    .is_some_and(|quals| quals.contains(&crate::predefined::Qualifier::NotNullable))
+                            );
                         if let Some(method) = self.sam_method(&target)?
                             && let Some(id) = target.class_id().cloned()
                         {
@@ -2399,6 +2418,7 @@ impl<'s, 'a> Checker<'s, 'a> {
                                 // `Stream.map` do not (derived from kotlinc output, `optifpresent15s4i6`). The rule
                                 // for the Unit case is not found: refused (row 15s4i11).
                                 if mapped_interface.is_none()
+                                    && !declared_non_null
                                     && candidate.dispatch.is_some()
                                     && result.is_class(&kotlin("Unit"))
                                     && inputs.iter().any(|input| matches!(input, Type::Class { nullable: false, .. }))
@@ -2412,6 +2432,7 @@ impl<'s, 'a> Checker<'s, 'a> {
                                     .into_iter()
                                     .enumerate()
                                     .map(|(index, input)| match input {
+                                        _ if declared_non_null => input,
                                         _ if table_nullable.get(index) == Some(&true) => {
                                             input.with_nullable(true)
                                         }
