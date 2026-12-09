@@ -215,8 +215,8 @@ pub struct Module<'a> {
     inlined_names: RefCell<HashMap<String, u32>>,
     /// The internal names of the interfaces declared in the module.
     interfaces: std::collections::HashSet<String>,
-    /// The inner classes of the module (their outer instance is `this$0`).
-    inner_classes: std::collections::HashSet<String>,
+    /// The inner classes of the module, each with its outer class (JVM internal names).
+    inner_classes: std::collections::HashMap<String, String>,
     /// Whether each library class named as a supertype is an interface, from its class file.
     library_interfaces: RefCell<HashMap<String, bool>>,
     /// The default methods (with a body) of each interface of the module: name and descriptor.
@@ -423,7 +423,12 @@ impl<'a> Module<'a> {
             .iter()
             .flatten()
             .filter(|class| class.symbol.is_inner)
-            .map(|class| class.symbol.id.internal_name())
+            .map(|class| {
+                // An inner class is nested in a class, so its outer class has a name.
+                let outer = crate::code::outer_class_name(&class.symbol.id)
+                    .expect("an inner class is nested in a class");
+                (class.symbol.id.internal_name(), outer)
+            })
             .collect();
         let anonymous = check
             .classes
@@ -1786,7 +1791,12 @@ impl<'a> Module<'a> {
 
     /// Whether a class of the module is an inner class.
     pub fn is_inner(&self, internal: &str) -> bool {
-        self.inner_classes.contains(internal)
+        self.inner_classes.contains_key(internal)
+    }
+
+    /// The outer class of each inner class of the module, as JVM internal names.
+    pub fn inner_outers(&self) -> &std::collections::HashMap<String, String> {
+        &self.inner_classes
     }
 
     /// Whether a class is an interface: a class of the module, or a library class whose class file

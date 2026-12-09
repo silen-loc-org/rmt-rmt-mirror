@@ -100,9 +100,25 @@ pub(crate) struct StringTable {
     strings: Vec<String>,
     records: Vec<Record>,
     indices: HashMap<String, i32>,
+    /// The outer class (JVM internal name) of each inner class of the module: a type of an inner class
+    /// is written with its outer type.
+    outers: HashMap<String, String>,
 }
 
 impl StringTable {
+    /// A string table for a file or a class of a module whose inner classes have these outer classes.
+    pub fn with_outers(outers: &HashMap<String, String>) -> Self {
+        Self {
+            outers: outers.clone(),
+            ..Self::default()
+        }
+    }
+
+    /// The outer class of an inner class, as its JVM internal name (`Outer` for `Outer$In`).
+    pub fn outer_of(&self, class: &str) -> Option<&str> {
+        self.outers.get(class).map(String::as_str)
+    }
+
     pub fn string_index(&mut self, value: &str) -> i32 {
         if let Some(&index) = self.indices.get(value) {
             return index;

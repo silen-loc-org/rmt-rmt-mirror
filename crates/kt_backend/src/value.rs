@@ -699,6 +699,7 @@ pub fn value_class<'a>(
             class: "kotlin/jvm/JvmInline".to_owned(),
             arguments: Vec::new(),
         }],
+        facades.inner_outers(),
     );
     Ok(ClassNode {
         version: JAVA_8_MAJOR_VERSION,

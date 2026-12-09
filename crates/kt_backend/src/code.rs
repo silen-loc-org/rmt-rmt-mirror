@@ -783,6 +783,10 @@ pub struct Code<'a> {
     /// The extension receivers of the lambdas being inlined, by the lambda's key, with the slot that
     /// holds each one in the expansion.
     pub(crate) inline_receivers: HashMap<u32, (u16, String)>,
+    /// The keys of the extension receivers of the user inline functions being expanded whose receiver is a
+    /// type parameter (`fun <T> T.f()`): their copy's receiver local is declared with the caller's class, not
+    /// the erasure kotlinc uses, so a receiver lambda called in their body is refused (row 15u21a4).
+    pub(crate) generic_inline_receivers: HashSet<u32>,
     /// The descriptor of a receiver that is already on the stack, read by the next `STACKED` load.
     pub(crate) stacked: Option<String>,
     /// The descriptor of the value that the call being lowered is expected to have, for an inlined
@@ -6443,11 +6447,38 @@ fn expression_inner<'a>(
                 // Kotlin: compiler/backend/src/org/jetbrains/kotlin/codegen/inline/ReifiedTypeInliner.kt:processReifyMarker
                 // (operation 1 is `AS`; the `checkcast Object` stays until inlining).
                 Some(ReifiedOperand::Marker(name)) => {
+                    // A primitive value is boxed before the marker (`dload_0; d2i; Integer.valueOf; iconst_1; ldc "T"`,
+                    // derived from kotlinc output, probe `rc3`, a `when` branch `total.toInt() as T`).
+                    if !pushed.starts_with('L') && !pushed.starts_with('[') {
+                        crate::lambda::box_value(code, &pushed);
+                    }
                     emit_reified_marker(code, 1, &name);
-                    code.insn(Insn::Type(op::CHECKCAST, "java/lang/Object".to_owned()));
-                    return Ok(OBJECT_DESCRIPTOR.to_owned());
+                    // The erasure of `T` (its first bound: `checkcast Number` for `T : Number`, `Object` otherwise).
+                    code.insn(Insn::Type(op::CHECKCAST, wanted.trim_start_matches('L').trim_end_matches(';').to_owned()));
+                    return Ok(wanted);
                 }
                 Some(ReifiedOperand::Bound(argument)) => {
+                    // A primitive value cast to its own type is the value itself: kotlinc boxes it, checks and
+                    // unboxes it again, and the pairs cancel (derived from kotlinc output, probe `rc2`: `d2i; istore`).
+                    // Another primitive is refused (row 15u36l).
+                    if !pushed.starts_with('L') && !pushed.starts_with('[') {
+                        let wanted_primitive = descriptor(&argument)?;
+                        if wanted_primitive == pushed {
+                            return Ok(pushed);
+                        }
+                        // Another primitive's branch (a `when` over `T::class` that the call does not take, `conv<Long>`
+                        // with `total.toInt() as T`): boxed, then cast to the wrapper of `T`, as kotlinc does
+                        // (`Integer.valueOf; checkcast Long`, probe `rc3`).
+                        if wanted_primitive.len() == 1 && matches!(wanted_primitive.as_str(), "I" | "J" | "D" | "F" | "S" | "B") {
+                            let boxed_argument = crate::lambda::boxed(&wanted_primitive);
+                            crate::lambda::box_value(code, &pushed);
+                            code.insn(Insn::Type(op::CHECKCAST, boxed_argument[1..boxed_argument.len() - 1].to_owned()));
+                            return Ok(boxed_argument);
+                        }
+                        return Err(format!(
+                            "an `as` of a {pushed} value to another reified type is not lowered yet (row 15u36l)"
+                        ));
+                    }
                     reified_cast(code, facades, &argument, false)?;
                     let wanted = descriptor(&argument)?;
                     if wanted.starts_with('L') {
@@ -6955,6 +6986,21 @@ fn expression_inner<'a>(
         {
             let mut with_receiver = vec![Argument::Value((**extension).clone())];
             with_receiver.extend(args.iter().cloned());
+            // A receiver lambda parameter of an inline function, called in its body (`f()` in `fun String.app(f: String.() -> Unit)`),
+            // is the lambda given for it, inlined with the receiver as its first argument (row 15u21a3).
+            if let Expr::GetLocal { id, .. } = value.as_ref()
+                && let Some((marker, lambda)) = code.params.get(id).cloned()
+            {
+                if let Expr::This {
+                    target: kt_front::fir::ThisTarget::Receiver(key),
+                    ..
+                } = extension.as_ref()
+                    && code.generic_inline_receivers.contains(key)
+                {
+                    return Err("a receiver lambda called in the body of an inline function with a type-parameter receiver is not lowered yet (row 15u21a4)".to_owned());
+                }
+                return crate::inline::invoke_lambda(code, facades, marker, &lambda, &with_receiver, *line);
+            }
             crate::lambda::invoke(code, facades, value, function, &with_receiver, ty, *line)
         }
         Expr::Call {
@@ -7571,7 +7617,12 @@ fn expression_inner<'a>(
                 }
                 code.line_forced(mapped);
             }
-            expression(code, facades, receiver)?;
+            let pushed = expression(code, facades, receiver)?;
+            // An erased receiver of a type parameter (`pair.second.code` of `Pair2<Int, Char>`) is unboxed first:
+            // `checkcast Character; charValue` (derived from kotlinc output, probe `i20`).
+            if pushed == OBJECT_DESCRIPTOR && (is_erased_property(receiver) || is_erased_call(receiver)) {
+                crate::lambda::unbox_result(code, "C")?;
+            }
             // A `Char.code` of a constant (a literal, `Char.MAX_VALUE`, a `const val`) is folded by kotlinc
             // before any expansion, so it resets nothing (derived from kotlinc output: `println(1)` then
             // `println(Char.MAX_VALUE.code)`, probe `c1`).
@@ -10615,6 +10666,11 @@ fn long_operation<'a>(
 }
 
 /// A property whose declared type is a type parameter, so that its value is erased to `Object`.
+/// A call whose result is a type parameter, read as its erased `Object` (`arr.get()` of `Box<IntArray>`).
+fn is_erased_call(expr: &Expr<'_>) -> bool {
+    matches!(expr, Expr::Call { function, .. } if matches!(function.return_type, Type::Param { .. }))
+}
+
 fn is_erased_property(expr: &Expr<'_>) -> bool {
     matches!(expr, Expr::GetProperty {
         property: kt_front::fir::PropertyTarget::Property(symbol),
@@ -11421,6 +11477,15 @@ fn set_property<'a>(
     dispatch: Option<&Expr<'a>>,
     value: &Expr<'a>,
 ) -> Result<(), String> {
+    // A property of a class type set on a receiver read from a type parameter (`nested.value.value = 5` of
+    // `Box<Box<Int>>`): the receiver's cast to its class is not written yet, so the store is a VerifyError at the base
+    // commit (row 15u36i2).
+    if let Some(receiver) = dispatch
+        && (is_erased_property(receiver) || is_erased_call(receiver))
+        && matches!(receiver.ty(), Type::Class { .. })
+    {
+        return Err("a property of a class set on a receiver of a type parameter is not lowered yet (row 15u36i2)".to_owned());
+    }
     if let kt_front::fir::PropertyTarget::Property(symbol) = property
         && symbol.origin != Origin::Java
         && let Owner::Class(owner) = &symbol.owner
@@ -15187,7 +15252,12 @@ fn checkcast_array_parameter<'a>(
     // A property of a type parameter read as a primitive array (`arr.value.sum()` of `Box<IntArray>`) is erased to
     // `Object` and is cast to the array first (derived from kotlinc output, probe `b` of row 15u36i: `getValue;
     // checkcast [I; invokestatic sum`).
-    if target.starts_with('[') && pushed == OBJECT_DESCRIPTOR && is_erased_property(value) {
+    // A call whose result is a type parameter (`arr.get()` of `Box<IntArray>`) is erased the same way (derived from
+    // kotlinc output, probe `i19`: `invokevirtual get; checkcast [I; invokestatic sum`).
+    if target.starts_with('[')
+        && pushed == OBJECT_DESCRIPTOR
+        && (is_erased_property(value) || is_erased_call(value))
+    {
         code.insn(Insn::Type(op::CHECKCAST, target.to_owned()));
         return Ok(());
     }
@@ -15353,6 +15423,8 @@ fn number_conversion(primitive: &str, method: &str, unboxed: &str) -> Option<Opt
     Some(Some(conversion))
 }
 
+// The boxing optimization of kotlinc, which removes a box whose every use unboxes it (probes `ag1`, `u12b1`).
+// Kotlin: compiler/backend/src/org/jetbrains/kotlin/codegen/optimization/boxing/RedundantBoxingMethodTransformer.kt:transform
 fn remove_boxed_locals(
     insns: Vec<Insn>,
     locals: Vec<LocalVariableNode>,
@@ -16704,7 +16776,8 @@ fn new_instance<'a>(
 }
 
 /// The outer class of an inner class type, written as the metadata's outer type (`Outer` for `Outer.In`;
-/// derived from kotlinc output, fixture `inner15u20`: field 10 of the return type).
+/// derived from kotlinc output, fixture `inner15u20`: field 10 of a supertype). A type of a member is
+/// written with its outer type by the metadata writer (`outer_type_message`, from `Module::inner_outers`).
 pub fn metadata_outer(facades: &Module<'_>, ty: &Type) -> Result<Option<String>, String> {
     match ty {
         Type::Flexible(lower, _) => metadata_outer(facades, lower),
@@ -16712,24 +16785,6 @@ pub fn metadata_outer(facades: &Module<'_>, ty: &Type) -> Result<Option<String>,
             outer_class_name(id).map(Some)
         }
         _ => Ok(None),
-    }
-}
-
-/// Whether a type names an inner class anywhere in it, in its type arguments included. The metadata
-/// of such a type needs its outer type, which is written for a function's return type only (row 15u20j).
-pub fn mentions_inner_class(facades: &Module<'_>, ty: &Type) -> bool {
-    match ty {
-        Type::Flexible(lower, upper) => {
-            mentions_inner_class(facades, lower) || mentions_inner_class(facades, upper)
-        }
-        Type::Class { id, args, .. } => {
-            facades.is_inner(&id.internal_name())
-                || args.iter().any(|arg| match arg {
-                    TypeArg::Type(_, ty) => mentions_inner_class(facades, ty),
-                    TypeArg::Star => false,
-                })
-        }
-        _ => false,
     }
 }
 
@@ -19099,11 +19154,45 @@ pub(crate) fn when_branch<'a>(
                 crate::lambda::box_value(code, &pushed);
                 pushed = descriptor.to_owned();
             }
+            // A number value of a `when` whose result is `Number` (the erasure of a reified `T : Number` in an inlined
+            // body: `total.toInt() as T` with `T = Int`) is boxed, then cast to `Number` (derived from kotlinc output,
+            // probe `rc3`: `d2i; Integer.valueOf; checkcast Number`).
+            if !pushed.starts_with('L')
+                && matches!(pushed.as_str(), "I" | "J" | "D" | "F" | "S" | "B")
+                && descriptor == "Ljava/lang/Number;"
+            {
+                crate::lambda::box_value(code, &pushed);
+                code.insn(Insn::Type(op::CHECKCAST, "java/lang/Number".to_owned()));
+                pushed = descriptor.to_owned();
+            }
             if pushed != descriptor
                 && !(pushed.starts_with('L') && descriptor.starts_with('L'))
                 && !is_nothing(&body.ty())
             {
                 return Err("the branches of a when have different types".to_owned());
+            }
+            // An `as T` of a reified `T` erased to a bound (`T : Number`) is cast again to the branch's type: kotlinc
+            // writes `checkcast Number` twice (derived from kotlinc output, probe `rc3`: the marker's cast, then the
+            // `when`'s). A `return` of the same cast has one (`rc2`).
+            if pushed == descriptor
+                && descriptor.starts_with('L')
+                && descriptor != OBJECT_DESCRIPTOR
+                && matches!(
+                    body,
+                    Expr::TypeOp {
+                        operator: kt_front::fir::TypeOperator::As,
+                        target: Type::Param { .. },
+                        ..
+                    }
+                )
+            {
+                code.insn(Insn::Type(
+                    op::CHECKCAST,
+                    descriptor
+                        .trim_start_matches('L')
+                        .trim_end_matches(';')
+                        .to_owned(),
+                ));
             }
             cast_generic_branch(code, facades, body, &pushed, descriptor);
             Ok(())
@@ -22715,8 +22804,13 @@ fn statement_after<'a>(
             code.delegate_getters += 1;
             Ok(())
         }
+        // A block statement's locals end with it: the temporaries of an indexed compound assignment (`h.arr[0] += 9`)
+        // are free for the locals after it (derived from kotlinc output, probe `i1`, `istore_1` after the statement).
         Statement::Expr(Expr::Block { statements, .. }) => {
+            let scope = code.open_scope();
             block_statements(code, facades, statements)?;
+            let end = code.here();
+            code.close_scope(scope, end);
             Ok(())
         }
         Statement::Expr(Expr::Try {
@@ -23231,6 +23325,18 @@ fn statement_after<'a>(
                     checkcast_parameter(code, value, &pushed, &declared)?;
                     wanted
                 }
+                // A property of a type parameter read as a primitive array (`val a = box.value` of `Box<IntArray>`) is
+                // erased to `Object` and is cast to the array before the store (derived from kotlinc output, probe `i16`:
+                // `getValue; checkcast [I; astore`).
+                Some(declared)
+                    if pushed == OBJECT_DESCRIPTOR
+                        && descriptor(&declared)?.starts_with('[')
+                        && is_erased_property(value) =>
+                {
+                    let wanted = descriptor(&declared)?;
+                    checkcast_array_parameter(code, value, &pushed, &wanted)?;
+                    wanted
+                }
                 _ => pushed,
             };
             // The declaration's line is marked again at the store, which a value on other lines
@@ -23721,12 +23827,15 @@ fn set_local<'a>(
     id: LocalId,
     value: &Expr<'a>,
 ) -> Result<(), String> {
-    // `t = t?.plus("y")`: a safe call on the local it assigns reads its receiver copy under the call's own
-    // expansion, which is written in the wrong order (a VerifyError or another value, probe `m6`; derived from
-    // kotlinc output, the copy is a `dup`-free load). Not lowered yet (row 15u36ah).
+    // `t = t?.plus("y")`, `t = t?.uppercase()`: a safe call on the local it assigns reads its receiver in place or
+    // from a temporary, as in its value form (rows 15u36ah, 15u36ah1: `String.plus` and calls without arguments
+    // are measured identical to kotlinc). Other calls with arguments (`substring(0)`, `takeIf { }`) are byte-different
+    // in their value form too, so they stay refused (row 15u36ah2).
     if let Expr::Call {
+        function,
         dispatch,
         extension,
+        args,
         safe: true,
         ..
     } = value
@@ -23736,9 +23845,10 @@ fn set_local<'a>(
                 Expr::GetLocal { id: source, .. } if *source == id
             )
         })
+        && !(on_dispatch_string_plus(function, args, extension.is_some()) || args.is_empty())
     {
         return Err(format!(
-            "line {}: a safe call on the local it assigns is not lowered yet (row 15u36ah)",
+            "line {}: a safe call with arguments on the local it assigns is not lowered yet (row 15u36ah2)",
             value.line()
         ));
     }
@@ -26461,7 +26571,7 @@ fn element_cast(code: &mut Code<'_>, element_descriptor: &str) -> Result<(), Str
 }
 
 /// The receiver of `withIndex()` in a `for ((i, v) in list.withIndex())` that kotlinc lowers to an index
-/// loop: a `List` receiver and destructured components, both named or `_` (`WithIndexHandler`,
+/// loop: a `List` or `Set` receiver and destructured components, named or `_` (`WithIndexHandler`,
 /// `WithIndexLoopHeader`). `iterable` is the call; `destructured` its components.
 // Kotlin: compiler/ir/backend.common/src/org/jetbrains/kotlin/backend/common/lower/loops/handlers/WithIndexHandler.kt:WithIndexHandler
 // Kotlin: compiler/ir/backend.common/src/org/jetbrains/kotlin/backend/common/lower/loops/ForLoopsLowering.kt:visitBlock
@@ -26483,14 +26593,17 @@ fn with_index_receiver<'a, 'b>(
         || !from_collections
         || !args.is_empty()
         || destructured.is_empty()
-        || descriptor(&receiver.ty()).ok()? != "Ljava/util/List;"
+        || !matches!(
+            descriptor(&receiver.ty()).ok()?.as_str(),
+            "Ljava/util/List;" | "Ljava/util/Set;"
+        )
     {
         return None;
     }
     Some(receiver)
 }
 
-/// `for ((i, v) in list.withIndex())` over a `List`, as kotlinc lowers it: the underlying iterator is
+/// `for ((i, v) in list.withIndex())` over a `List` or a `Set`, as kotlinc lowers it: the underlying iterator is
 /// cast to `Iterable`, the index is a counter, `i` is a copy of it before the counter is incremented,
 /// and `v` is the element. The variables end with the loop.
 // Kotlin: compiler/ir/backend.common/src/org/jetbrains/kotlin/backend/common/lower/loops/WithIndexLoopHeader.kt:initializeIteration
@@ -26524,19 +26637,14 @@ fn with_index_loop<'a>(
             }
         }
     }
-    let (Some((index_id, index_call)), Some((element_id, element_call))) =
-        (index_component, element_component)
-    else {
-        return Err(
-            "a withIndex loop with a `_` component is not lowered yet (row 15u11a)".to_owned(),
-        );
-    };
     code.line(line);
     let scope = code.open_scope();
     let iterator = code.temporary("Ljava/util/Iterator;");
-    if expression(code, facades, receiver)? != "Ljava/util/List;" {
+    let receiver_descriptor = expression(code, facades, receiver)?;
+    if receiver_descriptor != "Ljava/util/List;" && receiver_descriptor != "Ljava/util/Set;" {
         return Err(
-            "a withIndex loop over an iterable of another type is not lowered yet".to_owned(),
+            "a withIndex loop over an iterable of another type is not lowered yet (row 15u11a)"
+                .to_owned(),
         );
     }
     code.insn(Insn::Type(op::CHECKCAST, "java/lang/Iterable".to_owned()));
@@ -26565,17 +26673,19 @@ fn with_index_loop<'a>(
     ));
     code.insn(Insn::Jump(op::IFEQ, finish));
     // `val i = index` (when `i` is named), then `index++`.
-    code.load("I", index);
-    let index_descriptor = descriptor(&index_call.ty())?;
-    let slot = code.next_slot();
-    code.store(&index_descriptor, slot);
-    let start = code.here();
-    code.declare(index_id, &index_descriptor, start, false);
+    if let Some((index_id, index_call)) = index_component {
+        code.load("I", index);
+        let index_descriptor = descriptor(&index_call.ty())?;
+        let slot = code.next_slot();
+        code.store(&index_descriptor, slot);
+        let start = code.here();
+        code.declare(index_id, &index_descriptor, start, false);
+    }
     code.load("I", index);
     code.push_int(1);
     code.op(op::IADD);
     code.store("I", index);
-    // `val v = iterator.next()`, cast to the element's type.
+    // `val v = iterator.next()`, cast to the element's type; a `_` element is popped (`(i, _)`).
     code.load("Ljava/util/Iterator;", iterator);
     code.insn(Insn::Method(
         op::INVOKEINTERFACE,
@@ -26584,16 +26694,214 @@ fn with_index_loop<'a>(
         "()Ljava/lang/Object;".to_owned(),
         true,
     ));
-    let element_descriptor = descriptor(&element_call.ty())?;
-    element_cast(code, &element_descriptor)?;
-    let slot = code.next_slot();
-    code.store(&element_descriptor, slot);
-    let start = code.here();
-    code.declare(element_id, &element_descriptor, start, false);
+    if let Some((element_id, element_call)) = element_component {
+        let element_descriptor = descriptor(&element_call.ty())?;
+        element_cast(code, &element_descriptor)?;
+        let slot = code.next_slot();
+        code.store(&element_descriptor, slot);
+        let start = code.here();
+        code.declare(element_id, &element_descriptor, start, false);
+    } else {
+        code.op(op::POP);
+    }
     branch(code, facades, body)?;
     code.insn(Insn::Jump(op::GOTO, head));
     code.mark(finish);
     code.close_scope(scope, finish);
+    Ok(())
+}
+
+/// The receiver of `withIndex()` in a `for ((i, v) in array.withIndex())`, an array (`Array<T>` or a primitive
+/// array): kotlinc's index loop over the array. `discard` (`(_, _)`) is not this loop (row 15u11d2).
+// Kotlin: compiler/ir/backend.common/src/org/jetbrains/kotlin/backend/common/lower/loops/handlers/WithIndexHandler.kt:matchIterable
+// Kotlin: compiler/ir/backend.common/src/org/jetbrains/kotlin/backend/common/lower/loops/handlers/IndexedGetIterationHandlers.kt:IndexedGetHeaderInfo
+fn with_index_array_receiver<'a, 'b>(
+    iterable: &'b Expr<'a>,
+    destructured: &[(LocalId, Expr<'a>)],
+    discard: bool,
+) -> Option<&'b Expr<'a>> {
+    let Expr::Call {
+        function,
+        extension: Some(receiver),
+        args,
+        ..
+    } = iterable
+    else {
+        return None;
+    };
+    let from_collections = matches!(&function.owner, Owner::Package { package, .. } if package == "kotlin.collections");
+    if function.name != "withIndex"
+        || !from_collections
+        || !args.is_empty()
+        || destructured.is_empty()
+        || discard
+        || !descriptor(&receiver.ty()).ok()?.starts_with('[')
+    {
+        return None;
+    }
+    Some(receiver)
+}
+
+/// `for ((i, v) in array.withIndex())` over an array, as kotlinc lowers it: the array is copied to a temporary,
+/// the index is the induction variable itself (from 0, step 1), `i` is a copy of it at the start of each
+/// iteration, `v` the element, and the index is incremented at the end (`iinc`). A `_` element is read and
+/// popped; a `_` index is not copied.
+// Kotlin: compiler/ir/backend.common/src/org/jetbrains/kotlin/backend/common/lower/loops/WithIndexLoopHeader.kt:initializeIteration
+// Kotlin: compiler/ir/backend.common/src/org/jetbrains/kotlin/backend/common/lower/loops/handlers/IndexedGetLoopHeader.kt:buildLoop
+// Derived from kotlinc output (probes `arr`, `intarr`, `arrused`, `arrparam`, `under`: slot order, `aaload; pop` for `_`).
+fn with_index_array_loop<'a>(
+    code: &mut Code<'a>,
+    facades: &Module<'a>,
+    loop_key: u32,
+    receiver: &Expr<'a>,
+    destructured: &[(LocalId, Expr<'a>)],
+    body: &Expr<'a>,
+    line: u32,
+) -> Result<(), String> {
+    let mut index_component = None;
+    let mut element_component = None;
+    for (id, call) in destructured {
+        let Expr::Call { function, .. } = call else {
+            return Err(
+                "this destructuring of a withIndex loop is not lowered yet (row 15u11a)".to_owned(),
+            );
+        };
+        match function.name.as_str() {
+            "component1" => index_component = Some((*id, call)),
+            "component2" => element_component = Some((*id, call)),
+            _ => {
+                return Err(
+                    "this destructuring of a withIndex loop is not lowered yet (row 15u11a)"
+                        .to_owned(),
+                );
+            }
+        }
+    }
+    code.line(line);
+    let scope = code.open_scope();
+    let array_descriptor = descriptor(&receiver.ty())?;
+    let array_element = array_descriptor[1..].to_owned();
+    // A `val` local or a parameter is read in place; any other array goes to a temporary first (as in
+    // `element_loop`, derived from kotlinc output: `aload_0` of `val a` in `arr`, `aload_1; astore_0` otherwise).
+    let array = match receiver {
+        Expr::GetLocal { id, .. }
+            if code.slots.contains_key(id)
+                && !code.shared_locals.contains(id)
+                && !code.var_locals.contains(id) =>
+        {
+            code.slot_of(*id)?.0
+        }
+        other => {
+            let array = code.temporary(&array_descriptor);
+            if expression(code, facades, other)? != array_descriptor {
+                return Err(
+                    "a withIndex loop over an array of another type is not lowered yet (row 15u11a)"
+                        .to_owned(),
+                );
+            }
+            code.store(&array_descriptor, array);
+            code.free_temporaries(array + 1);
+            array
+        }
+    };
+    let index = code.temporary("I");
+    code.push_int(0);
+    code.store("I", index);
+    code.load(&array_descriptor, array);
+    code.op(op::ARRAYLENGTH);
+    let length = code.temporary("I");
+    code.store("I", length);
+    let increment = code.new_label();
+    let finish = code.new_label();
+    let head = code.here();
+    code.set_loop(loop_key, increment, finish);
+    code.load("I", index);
+    code.load("I", length);
+    code.insn(Insn::Jump(op::IF_ICMPGE, finish));
+    let inner = code.open_scope();
+    // `val i = index` (when `i` is named): a copy of the induction variable.
+    if let Some((index_id, index_call)) = index_component {
+        code.load("I", index);
+        let index_descriptor = descriptor(&index_call.ty())?;
+        let slot = code.next_slot();
+        code.store(&index_descriptor, slot);
+        let start = code.here();
+        code.declare(index_id, &index_descriptor, start, false);
+    }
+    code.load(&array_descriptor, array);
+    code.load("I", index);
+    match element_component {
+        Some((element_id, element_call)) => {
+            let element_descriptor = descriptor(&element_call.ty())?;
+            // A primitive array has its own element; a reference array has its element type, or the wrapper of a
+            // primitive element (`Array<Int>`).
+            let same = element_descriptor == array_element;
+            let unboxed = unboxing_method(&element_descriptor).is_some()
+                && crate::lambda::boxed(&element_descriptor) == array_element;
+            let primitive_array = array_element.len() == 1;
+            if !(same || (!primitive_array && unboxed)) {
+                return Err(format!(
+                    "a withIndex loop over a {array_descriptor} array of {element_descriptor} elements is not lowered yet (row 15u11a)"
+                ));
+            }
+            array_element_at(code, &array_descriptor, &element_descriptor)?;
+            let slot = code.next_slot();
+            code.store(&element_descriptor, slot);
+            let start = code.here();
+            code.declare(element_id, &element_descriptor, start, false);
+        }
+        // `(i, _)`: the element is read and popped (two slots for a `Long` or `Double`).
+        None => {
+            code.op(array_load_opcode(&array_element));
+            code.op(if array_element == "J" || array_element == "D" {
+                op::POP2
+            } else {
+                op::POP
+            });
+        }
+    }
+    branch(code, facades, body)?;
+    let end = code.new_label();
+    code.mark(end);
+    code.close_scope(inner, end);
+    code.mark(increment);
+    code.line_mark_again(line);
+    code.insn(Insn::Iinc(i32::from(index), 1));
+    code.insn(Insn::Jump(op::GOTO, head));
+    code.mark(finish);
+    code.close_scope(scope, finish);
+    Ok(())
+}
+
+/// The element load of an array (`array` and `index` on the stack): an `Array<Int>` is an `Integer[]`, read with
+/// `aaload` and unboxed with the wrapper's accessor, never with the primitive `iaload` (derived from kotlinc
+/// output, row 15u11b1: `aaload; invokevirtual Integer.intValue`). Another reference array of a primitive
+/// element is refused.
+fn array_element_at(
+    code: &mut Code<'_>,
+    array_descriptor: &str,
+    element_descriptor: &str,
+) -> Result<(), String> {
+    let array_element = &array_descriptor[1..];
+    if !array_element.starts_with(['L', '[']) || unboxing_method(element_descriptor).is_none() {
+        code.op(array_load_opcode(element_descriptor));
+    } else if let (Some((method, _)), true) = (
+        unboxing_method(element_descriptor),
+        array_element == crate::lambda::boxed(element_descriptor),
+    ) {
+        code.op(op::AALOAD);
+        code.insn(Insn::Method(
+            op::INVOKEVIRTUAL,
+            array_element[1..array_element.len() - 1].to_owned(),
+            method.to_owned(),
+            format!("(){element_descriptor}"),
+            false,
+        ));
+    } else {
+        return Err(format!(
+            "a for loop over a {array_descriptor} array of {element_descriptor} elements is not lowered yet (row 15u11b1)"
+        ));
+    }
     Ok(())
 }
 
@@ -26945,8 +27253,13 @@ fn element_loop<'a>(
     if let Some(receiver) = with_index_receiver(iterable, destructured) {
         return with_index_loop(code, facades, loop_key, receiver, destructured, body, line);
     }
-    // A destructured `withIndex()` over anything but a `List` (an array, a `CharSequence`, a `Sequence`)
-    // has another loop shape in kotlinc, not checked (row 15u11a). `for ((_, _) in list.withIndex())` is
+    // `for ((i, v) in array.withIndex())` is an index loop over the array, the index being the induction variable
+    // (`WithIndexLoopHeader`, `IndexedGetLoopHeader`).
+    if let Some(receiver) = with_index_array_receiver(iterable, destructured, discard) {
+        return with_index_array_loop(code, facades, loop_key, receiver, destructured, body, line);
+    }
+    // A destructured `withIndex()` over a progression (not a `List`, a `Set` or an array) has another loop shape in
+    // kotlinc, not checked (row 15u11a3). `for ((_, _) in list.withIndex())` is
     // not checked either (row 15u11d2).
     if (!destructured.is_empty() || discard)
         && matches!(iterable, Expr::Call { function, .. } if function.name == "withIndex"
@@ -26959,7 +27272,7 @@ fn element_loop<'a>(
             );
         }
         return Err(
-            "a destructured withIndex loop over a receiver that is not a List is not lowered yet (row 15u11a)"
+            "a destructured withIndex loop over a receiver that is not a List, a Set or an array is not lowered yet (row 15u11a3)"
                 .to_owned(),
         );
     }
@@ -27072,30 +27385,7 @@ fn element_loop<'a>(
         code.insn(Insn::Jump(op::IF_ICMPGE, finish));
         code.load(&array_descriptor, array);
         code.load("I", index);
-        // An `Array<Int>` is an `Integer[]`: its element is read with `aaload` and unboxed with the wrapper's
-        // accessor, never with the primitive `iaload` (derived from kotlinc output, row 15u11b1:
-        // `aaload; invokevirtual Integer.intValue`). Another reference array of a primitive element is refused.
-        let array_element = &array_descriptor[1..];
-        if !array_element.starts_with(['L', '[']) || unboxing_method(&element_descriptor).is_none()
-        {
-            code.op(array_load_opcode(&element_descriptor));
-        } else if let (Some((method, _)), true) = (
-            unboxing_method(&element_descriptor),
-            array_element == crate::lambda::boxed(&element_descriptor),
-        ) {
-            code.op(op::AALOAD);
-            code.insn(Insn::Method(
-                op::INVOKEVIRTUAL,
-                array_element[1..array_element.len() - 1].to_owned(),
-                method.to_owned(),
-                format!("(){element_descriptor}"),
-                false,
-            ));
-        } else {
-            return Err(format!(
-                "a for loop over a {array_descriptor} array of {element_descriptor} elements is not lowered yet (row 15u11b1)"
-            ));
-        }
+        array_element_at(code, &array_descriptor, &element_descriptor)?;
         let inner = code.open_scope();
         if discard {
             // `for ((_, _) in array)`: the element is popped, no component is read (derived from kotlinc
@@ -28650,6 +28940,16 @@ fn safe_access<'a>(
     result
 }
 
+/// Whether a safe access's receiver is a `val` or a parameter in its own slot, read in place (not a `var`, which
+/// kotlinc copies to a temporary for a `String.plus`; derived from kotlinc output).
+fn val_local_receiver(code: &Code<'_>, receiver: &Expr<'_>) -> bool {
+    matches!(receiver, Expr::GetLocal { id, .. }
+        if !code.var_locals.contains(id)
+            && !code.shared_locals.contains(id)
+            && !code.boxed_locals.contains(id)
+            && code.slots.contains_key(id))
+}
+
 fn safe_access_link<'a>(
     code: &mut Code<'a>,
     facades: &Module<'a>,
@@ -28805,13 +29105,27 @@ fn safe_access_link<'a>(
     // A `String.plus` of a link's value (`s?.trim()?.plus("a")`) keeps the link's temporary: its access
     // starts with `new StringBuilder`, not with the `aload` that `isRewritableSafeCallPart` requires.
     // Kotlin: compiler/backend/src/org/jetbrains/kotlin/codegen/optimization/temporaryVals/TemporaryVariablesEliminationTransformer.kt:isRewritableSafeCallPart
+    // A `String.plus` receiver that is a `val` or a parameter is read in place; any other receiver (a `var`, a call's
+    // value) gets a temporary, which the builder keeps (derived from kotlinc output: `var t = p; t = t?.plus("y")`
+    // stores `t` in a temporary, `val a = p; a?.plus("y")` and `p?.plus("y")` do not, `k1` stores a call's value).
+    let builder_in_place =
+        builder_access && !discarding && fallback.is_none() && val_local_receiver(code, receiver);
+    // A `String.plus` link inside a safe-call chain whose receiver is not a `val` is a link with a temporary of its
+    // own, which is not lowered yet (`p?.trim()?.plus("a")?.uppercase()` is a VerifyError at the base commit; row 15u36ah3).
+    if builder_access && chain_null.is_some() && !builder_in_place {
+        return Err(
+            "a `String.plus` in the middle of a safe-call chain is not lowered yet (row 15u36ah3)"
+                .to_owned(),
+        );
+    }
     let temporary_receiver = chain_null.is_none()
         && !discarding
         && ((fallback.is_none()
             && matches!(link, Expr::Call { function, .. }
                 if function.flags.inline && !crate::library::is_inline_only(facades, function)))
             || (multiline && !local_receiver)
-            || (builder_access && chained));
+            || (builder_access && chained)
+            || (builder_access && !builder_in_place));
     // A chain whose last link keeps its temporary (a link on a line of its own) keeps every link's:
     // kotlinc folds a chain's `aload; ifnull; aload` into `dup`s only when every link matches, and
     // the line entries of that link keep it from matching. The folded chain's temporaries are taken
@@ -29008,8 +29322,30 @@ fn safe_access_link<'a>(
                     && function.flags.body_class.is_some()
                     && args.iter().any(|a| matches!(a, Argument::Value(Expr::Lambda(_)))));
         }
+    } else if builder_in_place {
+        // A `val` or parameter receiver of `String.plus` is tested in place, and the access reads it again after
+        // its `StringBuilder` is made: `aload; ifnull; new StringBuilder; dup; <init>; aload; append` (derived from
+        // kotlinc output, probes `g1`, `g8`, `k7`; no temporary).
+        let Expr::GetLocal { id, .. } = receiver else {
+            return Err("a `String.plus` receiver in place is a local (row 15u36ah)".to_owned());
+        };
+        let Some((slot, _)) = code.slots.get(id).cloned() else {
+            return Err(
+                "a `String.plus` of this local is not lowered yet (row 15u36ah)".to_owned(),
+            );
+        };
+        code.insn(Insn::Jump(op::IFNULL, null));
+        code.stacked_temp = Some((slot, receiver_descriptor.clone()));
     } else if local_receiver {
         // A local is tested and read again, on the access's and the receiver's lines.
+        if builder_access {
+            // A `var` local in a `String.plus` chain is copied to a temporary by kotlinc (`aload; astore t`), which
+            // is not lowered yet (row 15u36ah).
+            return Err(
+                "a `String.plus` chain on a `var` local is not lowered yet (row 15u36ah)"
+                    .to_owned(),
+            );
+        }
         code.insn(Insn::Jump(op::IFNULL, null));
         code.line(receiver_line);
         expression(code, facades, receiver)?;
@@ -29281,7 +29617,7 @@ fn safe_access_link<'a>(
             });
             code.raw_line(start);
         }
-        if temporary_slot.is_none() && !local_receiver {
+        if temporary_slot.is_none() && !local_receiver && !builder_in_place {
             code.op(op::POP);
         }
         code.op(op::ACONST_NULL);
@@ -29391,7 +29727,7 @@ fn safe_access_link<'a>(
     }
     code.mark(null);
     // A receiver held in a temporary left nothing on the stack for the null path.
-    if temporary_slot.is_none() && !local_receiver {
+    if temporary_slot.is_none() && !local_receiver && !builder_in_place {
         code.op(op::POP);
     }
     if fallback.line() != 0 {

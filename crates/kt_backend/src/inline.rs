@@ -401,6 +401,9 @@ fn expand_with<'a>(
     {
         code.inline_receivers
             .insert(key, (*slot, descriptor.clone()));
+        if matches!(callee.receiver, Some(kt_front::types::Type::Param { .. })) {
+            code.generic_inline_receivers.insert(key);
+        }
     }
     // The body is a declaration of its own: no call of the caller is around its lambdas.
     let anchor = code.lambda_anchor.take();
@@ -684,6 +687,22 @@ pub fn invoke_lambda<'a>(
     // The arguments are read in the inline function's frame, and stored in the lambda's parameters' slots
     // before the lambda's marker, as kotlinc stores them.
     let mut stored_arguments: Vec<(LocalId, String, u16, usize)> = Vec::new();
+    // The receiver of a lambda with a receiver is its first argument: it is evaluated and stored before the
+    // lambda's marker, as kotlinc stores it (`fun String.app(f: String.() -> Unit) { f() }`: `aload_0; astore_2`
+    // then the lambda's `iconst_0; istore_3`; derived from kotlinc output).
+    let mut receiver_slot: Option<(u16, String, usize)> = None;
+    if lambda.receiver.is_some() {
+        let (first, _) = args
+            .split_first()
+            .ok_or_else(|| "a lambda with a receiver takes its receiver first".to_owned())?;
+        let Argument::Value(value) = first else {
+            return Err("a receiver of an inlined lambda must be a value".to_owned());
+        };
+        let descriptor = expression(code, facades, value)?;
+        let slot = code.temporary(&descriptor);
+        code.store(&descriptor, slot);
+        receiver_slot = Some((slot, descriptor, code.here()));
+    }
     let scope = code.open_scope();
     if lambda.receiver.is_none() {
         let (parameter_types, _) = crate::lambda::function_types(&lambda.ty)?;
@@ -783,18 +802,34 @@ pub fn invoke_lambda<'a>(
     code.store("I", slot);
     let start = code.here();
     code.name_local(&marker, "I", slot, start);
-    // The receiver of a lambda with a receiver is its first argument, bound for the lambda's `this`.
+    // The receiver of a lambda with a receiver is bound for the lambda's `this` (stored before its marker, see above).
     let receiver = lambda.receiver.is_some();
-    if receiver {
-        let (first, _) = args
-            .split_first()
-            .ok_or_else(|| "a lambda with a receiver takes its receiver first".to_owned())?;
-        let Argument::Value(value) = first else {
-            return Err("a receiver of an inlined lambda must be a value".to_owned());
-        };
-        let descriptor = expression(code, facades, value)?;
-        let slot = code.temporary(&descriptor);
-        code.store(&descriptor, slot);
+    if let Some((slot, descriptor, start)) = receiver_slot {
+        // The lambda's receiver is named for the lambda, `$this$<function>$lambda$<n>` (kotlinc's LVT of the copy:
+        // `$this$main_u24lambda_u240` for the first lambda of `main`, whose marker is `$i$a$-app-...$main$1`). Derived
+        // from kotlinc output for a lambda of a top-level function; other lambdas are refused (row 15u21a3).
+        let number = marker_suffix
+            .rsplit('$')
+            .next()
+            .and_then(|tail| tail.parse::<u32>().ok())
+            .filter(|number| *number >= 1);
+        match number {
+            Some(number) if code.lambda_scope.is_empty() && !code.is_lambda => {
+                let base = format!("{}$lambda${}", code.function_name, number - 1);
+                code.name_local(
+                    &format!("$this${}", base.replace('$', "_u24")),
+                    &descriptor,
+                    slot,
+                    start,
+                );
+            }
+            _ => {
+                return Err(
+                    "a receiver lambda called in an inline function body inside a lambda is not lowered yet (row 15u21a5)"
+                        .to_owned(),
+                );
+            }
+        }
         code.inline_receivers.insert(lambda.key, (slot, descriptor));
     }
     for (id, descriptor, slot, _) in &stored_arguments {

@@ -3771,18 +3771,6 @@ pub fn expand<'a>(
     args: &[Argument<'a>],
     call_line: u32,
 ) -> Result<String, String> {
-    // `maxBy` and `minBy` return the element itself (`T`): over a primitive element (`xs.maxBy { it }` of a `List<Int>`,
-    // `xs.indices.maxBy { }`) the expansion keeps the boxed element where kotlinc unboxes it, and storing the result
-    // is a VerifyError (sweep `z04`, probes `d6`, `f2`; row 15s4n is the boxed selector). Not lowered yet (row 15u36d).
-    if matches!(function.name.as_str(), "maxBy" | "minBy")
-        && matches!(type_args.first(), Some(Type::Class { id, nullable: false, .. })
-            if matches!(id.internal_name().as_str(), "kotlin/Int" | "kotlin/Long" | "kotlin/Short" | "kotlin/Byte" | "kotlin/Double" | "kotlin/Float" | "kotlin/Char" | "kotlin/Boolean"))
-    {
-        return Err(format!(
-            "{}: an element of a primitive type is returned by an inline call, which is not lowered yet (row 15u36d)",
-            function.name
-        ));
-    }
     // Whether a library expansion is open around this one: the lambdas inside it reserve their spills.
     code.library_depth += 1;
     // A later expansion among a constructor's arguments has its `new; dup` under it too.
@@ -4667,7 +4655,7 @@ fn expand_call<'a>(
             function.name
         ));
     }
-    let primitive_let_receiver = function.name == "let"
+    let primitive_let_receiver = matches!(function.name.as_str(), "let" | "run")
         && receiver.is_some()
         && matches!(passed.last(), Some(Passed::Lambda(lambda))
             if lambda::function_types(&lambda.ty)
@@ -4675,6 +4663,44 @@ fn expand_call<'a>(
                 .and_then(|(params, _)| params.first().cloned())
                 .and_then(|ty| code::descriptor(&ty).ok())
                 .is_some_and(|d| !d.starts_with(['L', '['])));
+    // A `run` on a primitive lowered in place (the receiver goes into the lambda's slot). Byte-identical with
+    // kotlinc only in a statement or a `val` initializer, measured on a grid of receiver x body x position
+    // (row 15u22c5): a `Unit` result in a `val` differs, and so does a bare `this` as a statement, which kotlinc
+    // drops. Any other position is refused (row 15u22c7).
+    if primitive_let_receiver
+        && function.name == "run"
+        && let Some(Passed::Lambda(lambda)) = passed.last()
+    {
+        fn ends_with_this(expr: &Expr) -> bool {
+            match expr {
+                Expr::This { .. } => true,
+                Expr::Block { statements, .. } => {
+                    matches!(statements.last(), Some(Statement::Expr(value)) if ends_with_this(value))
+                }
+                _ => false,
+            }
+        }
+        let unit_result = matches!(&lambda.return_type, Type::Class { id, .. } if id.internal_name() == "kotlin/Unit");
+        let identical = if call_discarded {
+            !ends_with_this(&lambda.body)
+        } else {
+            local_initializer && !unit_result
+        };
+        if !identical {
+            return Err(
+                "a primitive receiver of `run` in this position is not lowered yet (row 15u22c7)"
+                    .to_owned(),
+            );
+        }
+    }
+    // A `run` on a primitive that is the result of an inline call (`5.let { }.also { }.run { }`): the result of
+    // `also` on a primitive is read boxed (row 15u36o2, a VerifyError without `run`). Refused until lowered (row 15u36o3).
+    if primitive_let_receiver
+        && function.name == "run"
+        && matches!(receiver, Some(Expr::Call { function, .. }) if function.flags.inline)
+    {
+        return Err("a primitive receiver of `run` that is the result of an inline call is not lowered yet (row 15u36o3)".to_owned());
+    }
     // Stored unboxed (not in place), a `Long` or `Double` receiver takes two slots where the library's
     // `Object` takes one (`v.let { it + 1 }` on a `Long`: the marker follows `it` in slots 2 and 3).
     let wide_let_receiver = primitive_let_receiver
@@ -7353,8 +7379,15 @@ fn expand_call<'a>(
                 .is_ok_and(|(_, ret)| code::descriptor(&ret).is_ok_and(|d| d == "Z"))
     });
     let erased_box = std::mem::replace(&mut code.lambda_erased_box, outer_erased_box);
-    let lambda_value =
-        !predicate_lambda && passed.iter().any(|p| matches!(p, Passed::Lambda(_))) && !erased_box;
+    // `maxBy { }` and `minBy { }` return the element itself (`T`): over a primitive element the call's value is the
+    // erased `T` too, which the caller unboxes like `first { }` (derived from kotlinc output, probes `m1`..`m4`:
+    // the expansion's `checkcast Number; intValue` is marked on the call's line, after the loop's line).
+    let primitive_element_by = matches!(function.name.as_str(), "maxBy" | "minBy")
+        && expected.as_ref().is_some_and(|e| e.len() == 1 && e != "V");
+    let lambda_value = !predicate_lambda
+        && !primitive_element_by
+        && passed.iter().any(|p| matches!(p, Passed::Lambda(_)))
+        && !erased_box;
     let unboxed_by_caller = receiver_cast.is_none()
         && result_cast.is_none()
         && !merges_values
@@ -8430,9 +8463,14 @@ fn inline_lambda_body<'a>(
         .iter()
         .map(code::descriptor)
         .collect::<Result<Vec<_>, _>>()?;
-    if descriptors.iter().any(|d| !d.starts_with('L')) && lambda.receiver.is_some() {
+    // A primitive receiver is lowered only for `run` (its receiver goes straight into the lambda's slot, see
+    // `primitive_let_receiver`); other inline functions with a primitive receiver are refused (row 15u22c6).
+    if descriptors.iter().any(|d| !d.starts_with('L'))
+        && lambda.receiver.is_some()
+        && callee != "run"
+    {
         return Err(
-            "a primitive receiver of an inlined lambda is not lowered yet (row 15u22c5)".to_owned(),
+            "a primitive receiver of an inlined lambda is not lowered yet (row 15u22c6)".to_owned(),
         );
     }
     // A lambda that throws has no value: its result is the call's type when its own type is `Nothing`.

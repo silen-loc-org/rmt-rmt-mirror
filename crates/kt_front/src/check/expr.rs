@@ -329,10 +329,25 @@ impl<'s, 'a> Checker<'s, 'a> {
                     if let Some(key) = flow_key(self.session, &value) {
                         self.set_flow(key, ty.clone());
                     }
-                    Expr::NotNull {
-                        operand: Box::new(value),
-                        ty,
-                        line: *line,
+                    // A `val` initialized with a non-null literal is not null: kotlinc writes no `!!` check on it
+                    // (`val t: String? = "abc"; t!!.length`, `val k: Int? = 42; k!!`), it reads the local as the
+                    // non-null type (derived from kotlinc output, probes `s1` and `ag1`).
+                    if let Expr::GetLocal { id, .. } = &value
+                        && self.locals[*id as usize].known_null == Some(false)
+                    {
+                        Expr::TypeOp {
+                            operator: crate::fir::TypeOperator::SmartCast,
+                            operand: Box::new(value),
+                            target: ty.clone(),
+                            ty,
+                            line: *line,
+                        }
+                    } else {
+                        Expr::NotNull {
+                            operand: Box::new(value),
+                            ty,
+                            line: *line,
+                        }
                     }
                 }
                 _ => self.increment(operand, operator, false, *line)?,
@@ -2745,10 +2760,14 @@ impl<'s, 'a> Checker<'s, 'a> {
                 // A `val` initialized with a `String` literal is known to be non-null: kotlinc drops the null test of
                 // a safe call on it (`val t: String? = "abc"; t?.length ?: -1` is `aload; invokevirtual length`). Derived
                 // from kotlinc output (sweep `s07`); the local is still stored.
+                // An `Int` literal is not null too: `val k: Int? = 42; k!!` has no check, and reads the local as an `Int`
+                // (derived from kotlinc output, probe `ag1`: `bipush 42; istore; iload; iconst_1; iadd`). The smart cast
+                // of a `val` to its non-null initializer's type is FIR's type statement of the initializer.
+                // Kotlin: compiler/fir/resolve/src/org/jetbrains/kotlin/fir/resolve/dfa/FirDataFlowAnalyzer.kt:exitVariableInitialization
                 if matches!(
                     value,
                     Some(Expr::Const {
-                        value: Constant::String(_),
+                        value: Constant::String(_) | Constant::Int(_),
                         ..
                     })
                 ) && matches!(self.locals[id as usize].kind, LocalKind::Val)
@@ -3243,19 +3262,6 @@ impl<'s, 'a> Checker<'s, 'a> {
             let target_value = self.expr(target, None)?;
             // An indexed compound assignment on a receiver read from a type parameter (`arr.value[0] += 9` of `Box<IntArray>`)
             // stores the receiver in a temporary in kotlinc, and the erased read is not lowered with it yet (row 15u36i).
-            if matches!(target, ast::Expr::Index { .. })
-                && let Expr::Call {
-                    function,
-                    dispatch: Some(receiver),
-                    ..
-                } = &target_value
-                && function.name == "get"
-                && matches!(receiver.as_ref(), Expr::GetProperty { property: PropertyTarget::Property(symbol), .. }
-                    if matches!(symbol.ty, Type::Param { .. }))
-            {
-                self.error(line, "an indexed compound assignment on a property of a type parameter is not lowered yet (row 15u36i)");
-                return Ok(Checker::error_expr(line));
-            }
             let assign_name = format!("{name}Assign");
             let members = lookup::member_functions(self.session, &target_value.ty(), &assign_name)?;
             let local_var = matches!(target, ast::Expr::Name { name, .. } if self.lookup_local(name).is_some_and(|id| self.locals[id as usize].kind == LocalKind::Var));
@@ -3277,6 +3283,13 @@ impl<'s, 'a> Checker<'s, 'a> {
             if (!members.is_empty() && !local_var) || !reassignable {
                 return self.operator_call(target_value, &assign_name, vec![value], None, line);
             }
+            if let ast::Expr::Index {
+                receiver, indices, ..
+            } = target
+                && let Some(block) = self.indexed_compound(receiver, indices, name, value, line)?
+            {
+                return Ok(block);
+            }
             let combined = self.operator_call(target_value, name, vec![value], None, line)?;
             return self.store(target, combined, line);
         }
@@ -3289,6 +3302,102 @@ impl<'s, 'a> Checker<'s, 'a> {
     }
 
     /// Stores a value into a local, a property, or an indexed element.
+    /// `receiver[indices] = value`: the `set` call, with the value's local standing for it in the arguments.
+    fn store_index(
+        &mut self,
+        receiver: Expr<'a>,
+        indices: Vec<&'a ast::Expr>,
+        value: Expr<'a>,
+        line: u32,
+    ) -> Result<Expr<'a>, String> {
+        let id = self.declare_local("<value>", value.ty(), LocalKind::Temporary, line);
+        let name: &'a ast::Expr = Box::leak(Box::new(ast::Expr::Name {
+            name: "<value>".to_owned(),
+            line,
+        }));
+        let mut arguments = indices;
+        arguments.push(name);
+        let scope_value = value.clone();
+        if let Some(scope) = self.scopes.last_mut() {
+            scope.values.insert("<value>".to_owned(), id);
+        }
+        let call = self.operator_call(receiver, "set", arguments, None, line)?;
+        Ok(replace_local(call, id, scope_value))
+    }
+
+    /// A local that is read in place by kotlinc: a `val` or a parameter (a `var` is copied to a temporary).
+    fn is_stable_local(&self, value: &Expr<'a>) -> bool {
+        matches!(value, Expr::GetLocal { id, .. }
+            if matches!(self.locals[*id as usize].kind, LocalKind::Val | LocalKind::Parameter))
+    }
+
+    /// An indexed compound assignment (`h.arr[0] += 9`) whose receiver or index is not read in place: kotlinc stores the
+    /// receiver in a temporary (`getArr; astore t`), and the index too unless it is a constant or a `val` or a parameter,
+    /// and the `get` and the `set` read the temporaries (derived from kotlinc output, probes `i1`, `m1`, `m6`..`m11`: a
+    /// `var` local receiver and a `var` index are copied the same way). `None`: the receiver and the index are read in
+    /// place, the form the caller already lowers.
+    fn indexed_compound(
+        &mut self,
+        receiver: &'a ast::Expr,
+        indices: &'a [ast::Expr],
+        name: &str,
+        value: &'a ast::Expr,
+        line: u32,
+    ) -> Result<Option<Expr<'a>>, String> {
+        let [index] = indices else {
+            return Ok(None);
+        };
+        let receiver_expr = self.expr(receiver, None)?;
+        let index_expr = self.expr(index, None)?;
+        let stable_receiver = self.is_stable_local(&receiver_expr);
+        let stable_index =
+            matches!(index_expr, Expr::Const { .. }) || self.is_stable_local(&index_expr);
+        if stable_receiver && stable_index {
+            return Ok(None);
+        }
+        let mut statements = Vec::new();
+        let array_read = if stable_receiver {
+            receiver_expr
+        } else {
+            let ty = receiver_expr.ty();
+            let id = self.push_local("<array>", ty.clone(), LocalKind::Temporary, line);
+            statements.push(Statement::Local {
+                id,
+                value: Some(receiver_expr),
+                line,
+            });
+            Expr::GetLocal { id, ty, line }
+        };
+        let index_argument: &'a ast::Expr = if stable_index {
+            index
+        } else {
+            let id = self.push_local("<index>", index_expr.ty(), LocalKind::Temporary, line);
+            statements.push(Statement::Local {
+                id,
+                value: Some(index_expr),
+                line,
+            });
+            if let Some(scope) = self.scopes.last_mut() {
+                scope.values.insert("<index>".to_owned(), id);
+            }
+            Box::leak(Box::new(ast::Expr::Name {
+                name: "<index>".to_owned(),
+                line,
+            }))
+        };
+        let element =
+            self.operator_call(array_read.clone(), "get", vec![index_argument], None, line)?;
+        let combined = self.operator_call(element, name, vec![value], None, line)?;
+        let store = self.store_index(array_read, vec![index_argument], combined, line)?;
+        statements.push(Statement::Expr(store));
+        Ok(Some(Expr::Block {
+            statements,
+            ty: Type::unit(),
+            line,
+            end_line: line,
+        }))
+    }
+
     fn store(
         &mut self,
         target: &'a ast::Expr,
@@ -3372,19 +3481,8 @@ impl<'s, 'a> Checker<'s, 'a> {
                 receiver, indices, ..
             } => {
                 let receiver = self.expr(receiver, None)?;
-                let id = self.declare_local("<value>", value.ty(), LocalKind::Temporary, line);
-                let name: &'a ast::Expr = Box::leak(Box::new(ast::Expr::Name {
-                    name: "<value>".to_owned(),
-                    line,
-                }));
-                let mut arguments: Vec<&'a ast::Expr> = indices.iter().collect();
-                arguments.push(name);
-                let scope_value = value.clone();
-                if let Some(scope) = self.scopes.last_mut() {
-                    scope.values.insert("<value>".to_owned(), id);
-                }
-                let call = self.operator_call(receiver, "set", arguments, None, line)?;
-                Ok(replace_local(call, id, scope_value))
+                let arguments: Vec<&'a ast::Expr> = indices.iter().collect();
+                self.store_index(receiver, arguments, value, line)
             }
             ast::Expr::Parenthesized(inner) => self.store(inner, value, line),
             _ => {

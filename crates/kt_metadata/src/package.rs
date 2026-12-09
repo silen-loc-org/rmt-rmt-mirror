@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+
 use crate::bit_encoding::encode_bytes;
 use crate::proto::Message;
 use crate::string_table::StringTable;
@@ -237,6 +239,20 @@ fn type_argument_message_in(
     type_argument
 }
 
+/// The `outer_type` field of a type of an inner class (`Outer` for `Outer$In`), when the class is an inner
+/// class of the module. The outer type is a type too: an inner class of an inner class carries its own
+/// outer type (`Outer.Mid` of `Outer.Mid.Leaf` has `Outer`; derived from kotlinc output, probes `pa`, `pc`
+/// and `pg` of row 15u20j).
+pub(crate) fn outer_type_message(strings: &mut StringTable, class: &str) -> Option<Message> {
+    let outer = strings.outer_of(class)?.to_owned();
+    let mut outer_type = Message::new();
+    outer_type.int32(FIELD_TYPE_CLASS_NAME, strings.class_name_index(&outer));
+    if let Some(nested) = outer_type_message(strings, &outer) {
+        outer_type.message(FIELD_TYPE_OUTER_TYPE, nested);
+    }
+    Some(outer_type)
+}
+
 /// The `Type` message of a type argument that is not projected.
 pub(crate) fn argument_type_message(
     strings: &mut StringTable,
@@ -282,6 +298,9 @@ pub(crate) fn argument_type_message(
                     argument_type.int32(FIELD_TYPE_NULLABLE, 1);
                 }
                 argument_type.int32(FIELD_TYPE_CLASS_NAME, strings.class_name_index(name));
+                if let Some(outer) = outer_type_message(strings, name) {
+                    argument_type.message(FIELD_TYPE_OUTER_TYPE, outer);
+                }
                 if let Some(pname) = parameter_name {
                     argument_type.message(
                         FIELD_TYPE_ANNOTATION,
@@ -325,6 +344,9 @@ pub(crate) fn argument_type_message(
                     );
                 }
                 argument_type.int32(FIELD_TYPE_CLASS_NAME, class_index);
+                if let Some(outer) = outer_type_message(strings, class) {
+                    argument_type.message(FIELD_TYPE_OUTER_TYPE, outer);
+                }
                 if *extension {
                     argument_type.message(
                         FIELD_TYPE_ANNOTATION,
@@ -482,6 +504,9 @@ pub(crate) fn bound_message(strings: &mut StringTable, bound: &TypeSignature) ->
         ty.message(FIELD_TYPE_ARGUMENT, type_argument);
     }
     ty.int32(FIELD_TYPE_CLASS_NAME, class_index);
+    if let Some(outer) = outer_type_message(strings, &bound.class_name) {
+        ty.message(FIELD_TYPE_OUTER_TYPE, outer);
+    }
     if bound.extension {
         ty.message(
             FIELD_TYPE_ANNOTATION,
@@ -523,9 +548,6 @@ pub struct FunctionSignature {
     /// A platform return type (`ThreadLocal<String!>!`), written whole in place of the class, its
     /// nullability and its arguments.
     pub return_flexible: Option<TypeArgRef>,
-    /// The outer class of an inner class return type (`Outer` for `Outer.In`), written as the type's
-    /// outer type (field 10).
-    pub return_outer: Option<String>,
     /// The JVM descriptor of a generic function, which the metadata states because it cannot be
     /// derived from the types.
     pub jvm_descriptor: Option<String>,
@@ -696,10 +718,8 @@ pub(crate) fn return_type_message(
                 return_type.message(FIELD_TYPE_ARGUMENT, type_argument);
             }
             return_type.int32(FIELD_TYPE_CLASS_NAME, class_index);
-            if let Some(outer) = &function.return_outer {
-                let mut outer_type = Message::new();
-                outer_type.int32(FIELD_TYPE_CLASS_NAME, strings.class_name_index(outer));
-                return_type.message(FIELD_TYPE_OUTER_TYPE, outer_type);
+            if let Some(outer) = outer_type_message(strings, &function.return_type) {
+                return_type.message(FIELD_TYPE_OUTER_TYPE, outer);
             }
             if function.return_extension {
                 return_type.message(
@@ -746,6 +766,9 @@ pub(crate) fn value_type_message(strings: &mut StringTable, parameter: &ValuePar
                 parameter_type.message(FIELD_TYPE_ARGUMENT, type_argument);
             }
             parameter_type.int32(FIELD_TYPE_CLASS_NAME, class_index);
+            if let Some(outer) = outer_type_message(strings, &parameter.class_name) {
+                parameter_type.message(FIELD_TYPE_OUTER_TYPE, outer);
+            }
             if parameter.extension {
                 parameter_type.message(
                     FIELD_TYPE_ANNOTATION,
@@ -832,6 +855,9 @@ fn alias_type_message(
         );
     }
     ty.int32(FIELD_TYPE_CLASS_NAME, class);
+    if let Some(outer) = outer_type_message(strings, class_name) {
+        ty.message(FIELD_TYPE_OUTER_TYPE, outer);
+    }
     if extension {
         ty.message(
             FIELD_TYPE_ANNOTATION,
@@ -1186,8 +1212,9 @@ pub fn encode_file_facade(
     type_aliases: &[TypeAliasSignature],
     local_delegates: &[LocalDelegatedSignature],
     module_name: Option<&str>,
+    outers: &HashMap<String, String>,
 ) -> (Vec<String>, Vec<String>) {
-    let mut strings = StringTable::default();
+    let mut strings = StringTable::with_outers(outers);
     let mut package = Message::new();
     // The members and the aliases are numbered in the order of their declarations, as kotlinc
     // numbers them; the messages are written field by field below.
@@ -1262,6 +1289,8 @@ pub fn encode_file_facade(
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
+
     use super::{DEFAULT_FLAGS, FunctionSignature, encode_file_facade};
 
     fn unit_function(name: &str) -> FunctionSignature {
@@ -1282,7 +1311,6 @@ mod tests {
             return_alias: None,
             return_extension: false,
             return_flexible: None,
-            return_outer: None,
             jvm_descriptor: None,
             version_requirement: false,
             definitely_not_null: false,
@@ -1292,7 +1320,14 @@ mod tests {
 
     #[test]
     fn single_unit_function_matches_kotlinc() {
-        let (d1, d2) = encode_file_facade(&[unit_function("main")], &[], &[], &[], None);
+        let (d1, d2) = encode_file_facade(
+            &[unit_function("main")],
+            &[],
+            &[],
+            &[],
+            None,
+            &HashMap::new(),
+        );
         assert_eq!(d2, vec!["main".to_owned(), String::new()]);
         assert_eq!(d1.len(), 1);
         let bytes: Vec<u32> = d1[0].chars().map(u32::from).collect();

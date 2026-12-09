@@ -523,6 +523,7 @@ pub fn class<'a>(
         type_aliases,
         &local_delegates,
         module,
+        facades.inner_outers(),
     );
     let metadata = metadata_annotation(FILE_FACADE_KIND, d1, d2);
     Ok(ClassNode {
@@ -3307,7 +3308,6 @@ pub fn lower_function<'a>(
             })
             .collect::<Result<_, String>>()?,
         return_type: code::metadata_class(&symbol.return_type)?,
-        return_outer: code::metadata_outer(facades, &symbol.return_type)?,
         return_arguments: code::type_argument_refs(
             &fields.type_params,
             &scope,

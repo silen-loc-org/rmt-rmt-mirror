@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+
 use crate::bit_encoding::encode_bytes;
 use crate::package::{
     AliasRef, DEFAULT_FLAGS, FIELD_FUNCTION_TYPE_PARAMETER, FIELD_TYPE_ABBREVIATED_TYPE,
@@ -218,6 +220,9 @@ fn property_type_message(strings: &mut StringTable, property: &PropertySignature
                 ty.message(FIELD_TYPE_ARGUMENT, type_argument);
             }
             ty.int32(FIELD_TYPE_CLASS_NAME, class_name);
+            if let Some(outer) = crate::package::outer_type_message(strings, &property.class_name) {
+                ty.message(FIELD_TYPE_OUTER_TYPE, outer);
+            }
             if property.extension {
                 ty.message(
                     FIELD_TYPE_ANNOTATION,
@@ -455,8 +460,10 @@ pub fn encode_class(
     type_parameters: &[(String, i32, Vec<TypeSignature>)],
     value_property: Option<&str>,
     annotations: &[MetaAnnotation],
+    // The outer class of each inner class of the module, which a type of an inner class is written with.
+    outers: &HashMap<String, String>,
 ) -> (Vec<String>, Vec<String>) {
-    let mut strings = StringTable::default();
+    let mut strings = StringTable::with_outers(outers);
     let mut class = Message::new();
     let class_flags = if annotations.is_empty() {
         class_flags

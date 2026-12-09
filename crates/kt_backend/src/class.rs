@@ -180,35 +180,6 @@ pub fn class<'a>(
     } else {
         None
     };
-    // A property, a parameter or a type argument of a return type that names an inner class needs the
-    // outer type in the metadata, which only a return type gets so far (row 15u20j).
-    let inner_types = symbol
-        .properties
-        .iter()
-        .map(|property| &property.ty)
-        .chain(
-            symbol
-                .constructors
-                .iter()
-                .flat_map(|constructor| constructor.params.iter().map(|param| &param.ty)),
-        )
-        .chain(
-            checked
-                .functions
-                .iter()
-                .flat_map(|function| function.symbol.params.iter().map(|param| &param.ty)),
-        )
-        .any(|ty| code::mentions_inner_class(facades, ty));
-    let inner_return_arguments = checked.functions.iter().any(|function| {
-        function.symbol.return_type.args().iter().any(|arg| {
-            matches!(arg, kt_front::types::TypeArg::Type(_, ty) if code::mentions_inner_class(facades, ty))
-        })
-    });
-    if inner_types || inner_return_arguments {
-        return Err(format!(
-            "class {name}: a type that names an inner class in a member's signature is not lowered yet (row 15u20j)"
-        ));
-    }
     if !matches!(symbol.kind, ClassKind::Class | ClassKind::Object)
         || !(symbol.modality == Modality::Final || open || abstract_class)
         || !(symbol.visibility == Visibility::Public
@@ -1606,6 +1577,7 @@ pub fn class<'a>(
         &class_names,
         None,
         &class_meta_annotations,
+        facades.inner_outers(),
     );
     // The class itself when it is nested, then the nested classes of the class in declaration order.
     let mut inner_classes: Vec<InnerClassNode> = Vec::new();
@@ -4269,6 +4241,7 @@ fn interface_class<'a>(
         &metadata_type_parameters(symbol, facades, &class_scope)?,
         None,
         &iface_meta_annotations,
+        facades.inner_outers(),
     );
     let mut inner_classes = Vec::new();
     if symbol.id.relative.contains('.') {
@@ -4846,6 +4819,7 @@ fn enum_class<'a>(
         &[],
         None,
         &[],
+        facades.inner_outers(),
     );
     let mut inner_classes = Vec::new();
     if symbol.id.relative.contains('.') {
@@ -6959,6 +6933,7 @@ fn companion_class<'a>(
         &[],
         None,
         &[],
+        facades.inner_outers(),
     );
     Ok(ClassNode {
         version: JAVA_8_MAJOR_VERSION,
@@ -8626,6 +8601,7 @@ fn anonymous_class<'a>(
         &[],
         None,
         &[],
+        facades.inner_outers(),
     );
     // An object made by a property initializer of an anonymous object is enclosed by that object's
     // constructor, whose descriptor is known once the object is lowered (an empty descriptor here,
@@ -10734,7 +10710,6 @@ fn delegated_function_invoke(
         receiver: None,
         parameters: meta_params,
         return_type: code::metadata_class(ret)?,
-        return_outer: code::metadata_outer(facades, ret)?,
         return_nullable: code::is_marked_nullable(ret),
         return_type_parameter: code::type_parameter_reference(class_scope, class_scope, ret),
         return_arguments: code::type_argument_refs(class_scope, class_scope, ret)?,
@@ -12058,7 +12033,6 @@ fn delegated_member_signature(
         return_alias: code::type_alias_ref(class_scope, scope, ret)?,
         return_extension: ret.is_extension_function(),
         return_flexible: code::flexible_type_ref(class_scope, scope, ret)?,
-        return_outer: code::metadata_outer(facades, ret)?,
         // A parameter or result that is one of the member's type parameters erases to its bound,
         // so the metadata states the JVM descriptor, as for a declared generic function.
         jvm_descriptor: member
