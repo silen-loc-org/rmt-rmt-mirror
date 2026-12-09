@@ -1,0 +1,1 @@
+fun main() { val sb = StringBuilder(); for (i in 1..15) sb.append(when { i % 15 == 0 -> "FB"; i % 3 == 0 -> "F"; i % 5 == 0 -> "B"; else -> i.toString() }).append(' '); println(sb.toString().trim()) }
