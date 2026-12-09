@@ -275,6 +275,15 @@ pub enum Expr<'a> {
         ty: Type,
         line: u32,
     },
+    /// `::name.isInitialized` (or `this::name.isInitialized`) of a `lateinit` property (row 15r19p).
+    /// kotlinc reads the backing field and tests it against `null`, without the getter's exception.
+    /// Kotlin: compiler/ir/backend.jvm/lower/src/org/jetbrains/kotlin/backend/jvm/lower/LateinitLowering.kt:LateinitLowering
+    IsInitialized {
+        property: PropertyTarget<'a>,
+        dispatch: Option<Box<Expr<'a>>>,
+        ty: Type,
+        line: u32,
+    },
     SetProperty {
         property: PropertyTarget<'a>,
         dispatch: Option<Box<Expr<'a>>>,
@@ -484,6 +493,7 @@ impl Expr<'_> {
             | Expr::Call { line, .. }
             | Expr::New { line, .. }
             | Expr::GetProperty { line, .. }
+            | Expr::IsInitialized { line, .. }
             | Expr::SetProperty { line, .. }
             | Expr::TypeOp { line, .. }
             | Expr::NotNull { line, .. }
@@ -520,6 +530,7 @@ impl Expr<'_> {
             | Expr::Call { ty, .. }
             | Expr::New { ty, .. }
             | Expr::GetProperty { ty, .. }
+            | Expr::IsInitialized { ty, .. }
             | Expr::TypeOp { ty, .. }
             | Expr::NotNull { ty, .. }
             | Expr::Elvis { ty, .. }

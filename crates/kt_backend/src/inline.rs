@@ -142,6 +142,24 @@ fn expand_with<'a>(
                     format!("{}{iv}", parameter.name),
                 ));
             }
+            // A bound property reference of a local (`c::code`) passed to an inline function is inlined as the
+            // lambda that reads the property, as kotlinc inlines the reference's body (no class for it).
+            // Kotlin: compiler/ir/backend.jvm/codegen/src/org/jetbrains/kotlin/backend/jvm/codegen/IrInlineCodegen.kt:genValueAndPut
+            Argument::Value(Expr::CallableReference {
+                target: kt_front::fir::CallableTarget::Property(property),
+                bound: Some(receiver),
+                line,
+                ..
+            }) if !noinline
+                && matches!(receiver.as_ref(), Expr::GetLocal { .. })
+                && crate::reference::is_bound_member_property(property) =>
+            {
+                let lambda = crate::library::bound_property_lambda(property, receiver, *line)?;
+                crate::reference::number_inlined_reference(code, facades);
+                let pending = code.pending_marker();
+                params.insert(*id, (pending, Rc::new(lambda)));
+                let _ = code.next_lambda_index(facades);
+            }
             Argument::Value(Expr::Lambda(lambda)) => {
                 // The lambda counter of the function numbers the inlined lambdas too, from one.
                 let pending = code.pending_marker();
@@ -415,6 +433,7 @@ fn expand_with<'a>(
             .any(|parameter| crate::lambda::is_function_type(&parameter.ty) && !parameter.noinline)
     {
         let before = code.line_count();
+        let mut own_nop = false;
         match &body.body {
             // A source inline call spanning lines (`BiDiMapping(\n..\n)`, the companion's `invoke`)
             // returns on its closing line, as the function's own method does.
@@ -426,9 +445,20 @@ fn expand_with<'a>(
             } if facades.inline(function).is_some() && *end_line != 0 && *end_line != *line => {
                 code.line(*end_line);
             }
+            // A `T::class` value (`Reflection.getOrCreateKotlinClass`) returns on its own line: its
+            // expression has no line of its own, so the body's line starts at the `nop`.
+            // Derived from kotlinc output: `reifiedkc15r35aq3` (`kc<String>()`), `inline fun f() = String::class`.
+            // `T::class.java` and calls have no such `nop`.
+            Expr::ClassLiteral {
+                bound: None, line, ..
+            } => {
+                code.line(*line);
+                code.optional_nop();
+                own_nop = true;
+            }
             _ => code::closing_line_of(code, &body.body),
         }
-        if code.line_count() != before {
+        if !own_nop && code.line_count() != before {
             code.optional_nop();
         }
     }
@@ -556,7 +586,8 @@ fn inline_body<'a>(
         if dispatch.as_deref().or(extension.as_deref()).is_some_and(|receiver| {
             matches!(receiver, Expr::New { .. }) && receiver.line() != 0 && receiver.line() < *line
         }));
-        if !receiver_first {
+        // A `T::class` value has no line of its own: its line starts at the `nop` after it.
+        if !receiver_first && !is_class_value(&body.body) {
             code.line(body.body.line());
         }
         code.lambda_tail = tail_is_lambda_call(&body.body);
@@ -587,11 +618,24 @@ fn inline_body<'a>(
     };
     let (value, rest) = value;
     block_statements(code, facades, rest)?;
-    code.line(value.line());
+    // A `T::class` value returns on its own line, after its `nop` (`inline_body`'s expression form).
+    let class_value = is_class_value(value);
+    if !class_value {
+        code.line(value.line());
+    }
     code.lambda_tail = tail_is_lambda_call(&body.body);
     let descriptor = expression(code, facades, value);
     code.lambda_tail = false;
+    if class_value && descriptor.is_ok() {
+        code.line(value.line());
+        code.optional_nop();
+    }
     descriptor
+}
+
+/// A `T::class` value: a `KClass` through `Reflection.getOrCreateKotlinClass`, not a `T::class.java`.
+fn is_class_value(value: &Expr<'_>) -> bool {
+    matches!(value, Expr::ClassLiteral { bound: None, .. })
 }
 
 /// A call of a lambda parameter of the inline function being expanded: the lambda's body in the

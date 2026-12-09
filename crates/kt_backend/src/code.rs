@@ -4884,6 +4884,11 @@ fn expression_inner<'a>(
             ..
         } => if_value(code, facades, condition, then, otherwise, &descriptor(ty)?),
         Expr::Lambda(lambda) => crate::lambda::lambda(code, facades, lambda),
+        Expr::IsInitialized {
+            property: kt_front::fir::PropertyTarget::Property(symbol),
+            dispatch,
+            ..
+        } => is_initialized(code, facades, symbol, dispatch.as_deref()),
         // An enum value is compared by reference, as kotlinc compares it (`it.method == this`).
         Expr::Equality {
             operator: kt_front::fir::EqualityOperator::Equals,
@@ -7428,6 +7433,94 @@ pub fn lateinit_getter_return<'a>(code: &mut Code<'a>, name: &str, descriptor: &
     code.mark(null);
     lateinit_throw(code, name);
     code.return_value(descriptor);
+}
+
+/// `::name.isInitialized` of a `lateinit` property (row 15r19p): the backing field is read, not the
+/// getter, and tested with `ifnull`; the value is `Boolean` (`iconst_1` or `iconst_0`, the branches
+/// meet with an `int` on the stack). Only the field of the class being written (`this`) and of the
+/// file's facade are read; other shapes are refused (row 15r19p).
+/// Derived from kotlinc output (fixtures `lateinit15r19p`, `lateinit15r19p_this`, `lateinit15r19p_top`).
+// Kotlin: compiler/ir/backend.jvm/lower/src/org/jetbrains/kotlin/backend/jvm/lower/LateinitLowering.kt:LateinitLowering
+fn is_initialized<'a>(
+    code: &mut Code<'a>,
+    facades: &Module<'a>,
+    symbol: &kt_front::symbols::PropertySymbol<'a>,
+    dispatch: Option<&Expr<'a>>,
+) -> Result<String, String> {
+    let descriptor = descriptor(&symbol.ty)?;
+    match &symbol.owner {
+        Owner::Class(class) => {
+            let owner = class.internal_name();
+            let Some(
+                receiver @ Expr::This {
+                    target: kt_front::fir::ThisTarget::Class(_),
+                    ..
+                },
+            ) = dispatch
+            else {
+                return Err(format!(
+                    "isInitialized of {} needs `this` (row 15r19p)",
+                    symbol.name
+                ));
+            };
+            if code.this_class.as_deref() != Some(owner.as_str()) || code.foreign_this {
+                return Err(format!(
+                    "isInitialized of {} outside its class is not lowered yet (row 15r19p)",
+                    symbol.name
+                ));
+            }
+            expression(code, facades, receiver)?;
+            code.insn(Insn::Field(
+                op::GETFIELD,
+                owner,
+                symbol.name.clone(),
+                descriptor,
+            ));
+        }
+        Owner::Package { .. } => {
+            let Origin::Source { file } = symbol.origin else {
+                return Err(format!(
+                    "isInitialized of {} of a library is not lowered yet (row 15r19p)",
+                    symbol.name
+                ));
+            };
+            let facade = facades
+                .get(file)
+                .ok_or_else(|| format!("{}: the file of the property is unknown", symbol.name))?
+                .clone();
+            if dispatch.is_some()
+                || file != code.file
+                || (symbol.visibility == kt_front::symbols::Visibility::Private
+                    && code.owner != facade)
+            {
+                return Err(format!(
+                    "isInitialized of {} from another file or class is not lowered yet (row 15r19p)",
+                    symbol.name
+                ));
+            }
+            code.insn(Insn::Field(
+                op::GETSTATIC,
+                facade,
+                symbol.name.clone(),
+                descriptor,
+            ));
+        }
+        Owner::Local(_) => {
+            return Err(format!(
+                "isInitialized of local {} is not lowered yet (row 15r19p)",
+                symbol.name
+            ));
+        }
+    }
+    let null = code.new_label();
+    let end = code.new_label();
+    code.insn(Insn::Jump(op::IFNULL, null));
+    code.push_int(1);
+    code.insn(Insn::Jump(op::GOTO, end));
+    code.mark(null);
+    code.push_int(0);
+    code.mark(end);
+    Ok("Z".to_owned())
 }
 
 /// A read of a `val` of a source class. Inside the class it is the field (`getfield`); elsewhere the

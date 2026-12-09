@@ -1189,6 +1189,40 @@ impl<'s, 'a> Checker<'s, 'a> {
             let value = self.expr(receiver, None)?;
             return self.member_access(value, name, true, line);
         }
+        // `::name.isInitialized` and `this::name.isInitialized` on a `lateinit` property (row 15r19p).
+        if name == "isInitialized"
+            && let ast::Expr::CallableReference {
+                receiver: reference_receiver,
+                name: property_name,
+                ..
+            } = receiver
+        {
+            let implicit = reference_receiver
+                .as_deref()
+                .is_none_or(|r| matches!(r, ast::Expr::This { label: None, .. }));
+            if implicit && self.lookup_local(property_name).is_none() {
+                let value = self.name(property_name, line, None)?;
+                if let Expr::GetProperty {
+                    property: PropertyTarget::Property(symbol),
+                    dispatch,
+                    ..
+                } = value
+                    && symbol.is_lateinit
+                {
+                    return Ok(Expr::IsInitialized {
+                        property: PropertyTarget::Property(symbol),
+                        dispatch,
+                        ty: Type::boolean(),
+                        line,
+                    });
+                }
+            }
+            self.error(
+                line,
+                format!("isInitialized of `{property_name}` is not lowered yet (row 15r19p)"),
+            );
+            return Ok(Checker::error_expr(line));
+        }
         match self.qualifier(receiver)? {
             Qualifier::Value(value) => self.member_access(value, name, false, line),
             Qualifier::Class(id) => {

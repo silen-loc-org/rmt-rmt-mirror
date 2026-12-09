@@ -215,7 +215,34 @@ pub fn is_plain_file_property(property: &PropertySymbol<'_>) -> bool {
 /// Whether a reference to a member property bound to a receiver (`user::name`) is a class of its own
 /// that takes the receiver: a read-only member property, as an unbound one is.
 pub fn is_bound_member_property(property: &PropertySymbol<'_>) -> bool {
-    (is_member_property(property) || is_bound_extension_property(property)) && !property.is_var
+    (is_member_property(property)
+        || is_bound_extension_property(property)
+        || is_bound_library_property(property))
+        && !property.is_var
+}
+
+/// Whether a reference to an extension property of a library facade bound to a receiver (`c::code` with
+/// a `Char`, `n::sign` with an `Int`) is a class of its own, as a bound extension of a source file is. Its
+/// `get` unboxes a primitive receiver field and calls the facade's static getter (row 15r35bt3).
+/// Kotlin: compiler/ir/backend.jvm/lower/src/org/jetbrains/kotlin/backend/jvm/lower/PropertyReferenceLowering.kt:propertyReferenceClassFor
+fn is_bound_library_property(property: &PropertySymbol<'_>) -> bool {
+    matches!(
+        property.owner,
+        Owner::Package {
+            facade: Some(_),
+            ..
+        }
+    ) && matches!(property.origin, kt_front::symbols::Origin::Kotlin)
+        && property.receiver.is_some()
+        && !property.is_const
+        && !property.is_static
+        && !property.java_field
+        && property.type_params.is_empty()
+        && code::descriptor(&property.ty).is_ok()
+        && property
+            .receiver
+            .as_ref()
+            .is_some_and(|receiver| code::descriptor(receiver).is_ok())
 }
 
 /// Whether a reference to an extension property of a source file bound to a receiver (`user::upper`) is
@@ -253,6 +280,16 @@ struct Naming {
     outer: String,
     name_part: String,
     method: Option<String>,
+}
+
+/// Numbers a bound property reference that is inlined as a lambda (`runIt(c::code)`): kotlinc gives it the
+/// method's next reference number, and its inline marker is that number, though no class is written. The
+/// marker counter of the method catches up to it.
+/// Kotlin: compiler/ir/backend.jvm/codegen/src/org/jetbrains/kotlin/backend/jvm/codegen/IrInlineCodegen.kt:genValueAndPut
+pub fn number_inlined_reference(code: &mut Code<'_>, facades: &Module<'_>) {
+    let naming = naming(code);
+    let number = facades.next_reference(&naming.outer, &naming.name_part);
+    code.method_markers = code.method_markers.max(number - 1);
 }
 
 fn naming(code: &mut Code<'_>) -> Naming {
@@ -418,9 +455,16 @@ fn property_value<'a>(
             };
             (owner, Some(owner_id.clone()))
         }
-        Owner::Package { .. } => match &property.origin {
+        Owner::Package {
+            facade: library_facade,
+            ..
+        } => match &property.origin {
             kt_front::symbols::Origin::Source { file } => {
                 (facades.facade_of(*file).to_owned(), None)
+            }
+            // A library extension property is read through its facade's static getter (`CharCodeKt`).
+            kt_front::symbols::Origin::Kotlin if library_facade.is_some() => {
+                (library_facade.clone().unwrap_or_default(), None)
             }
             _ => {
                 return Err(format!(
@@ -642,17 +686,7 @@ fn property_value<'a>(
         // the facade's static getter.
         // Kotlin: compiler/ir/backend.jvm/lower/src/org/jetbrains/kotlin/backend/jvm/lower/PropertyReferenceLowering.kt:propertyReferenceClassFor
         (false, None) if receiver_descriptor.is_some() => {
-            let receiver_class = receiver_descriptor
-                .as_deref()
-                .and_then(|d| d.strip_prefix('L'))
-                .and_then(|d| d.strip_suffix(';'))
-                .ok_or_else(|| {
-                    format!(
-                        "{}: a receiver that is not a class is not lowered yet",
-                        property.name
-                    )
-                })?
-                .to_owned();
+            let receiver = receiver_descriptor.as_deref().unwrap_or(OBJECT);
             get.insn(Insn::Var(op::ALOAD, 0));
             get.insn(Insn::Field(
                 op::GETFIELD,
@@ -660,14 +694,36 @@ fn property_value<'a>(
                 "receiver".to_owned(),
                 OBJECT.to_owned(),
             ));
-            get.insn(Insn::Type(op::CHECKCAST, receiver_class));
-            get.insn(Insn::Method(
-                op::INVOKESTATIC,
-                owner.clone(),
-                getter.clone(),
-                getter_descriptor.clone(),
-                false,
-            ));
+            if is_reference(receiver) {
+                let receiver_class = receiver
+                    .strip_prefix('L')
+                    .and_then(|d| d.strip_suffix(';'))
+                    .ok_or_else(|| {
+                        format!(
+                            "{}: a receiver that is not a class is not lowered yet",
+                            property.name
+                        )
+                    })?
+                    .to_owned();
+                get.insn(Insn::Type(op::CHECKCAST, receiver_class));
+            } else {
+                // A primitive receiver is unboxed from the `Object` field (`checkcast Character`,
+                // `charValue`), as kotlinc reads it.
+                // Kotlin: compiler/ir/backend.jvm/lower/src/org/jetbrains/kotlin/backend/jvm/lower/PropertyReferenceLowering.kt:propertyReferenceClassFor
+                crate::lambda::unbox_result(&mut get, receiver)?;
+            }
+            // `Char.code` is `@InlineOnly` and intrinsic: a `Char` is an `int`, so kotlinc expands the getter
+            // to no call (`code::expression` does the same for a direct `c.code`).
+            // Kotlin: compiler/ir/backend.jvm/lower/src/org/jetbrains/kotlin/backend/jvm/lower/PropertyReferenceLowering.kt:propertyReferenceClassFor
+            if !(receiver == "C" && property.name == "code") {
+                get.insn(Insn::Method(
+                    op::INVOKESTATIC,
+                    owner.clone(),
+                    getter.clone(),
+                    getter_descriptor.clone(),
+                    false,
+                ));
+            }
         }
         // A private top-level property is read through the facade's static accessor, which the facade
         // holds (`MainKt.access$getSecret$p()`).
@@ -895,7 +951,11 @@ fn property_value<'a>(
         Some(receiver) => {
             code.insn(Insn::Type(op::NEW, name.clone()));
             code.op(op::DUP);
-            code::expression(code, facades, receiver)?;
+            let pushed = code::expression(code, facades, receiver)?;
+            if !is_reference(&pushed) {
+                // A primitive receiver is boxed, as the constructor takes an `Object` (`Character.valueOf`).
+                crate::lambda::box_value(code, &pushed);
+            }
             code.insn(Insn::Method(
                 op::INVOKESPECIAL,
                 name.clone(),

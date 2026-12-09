@@ -385,6 +385,21 @@ fn checked_platform_return<'a>(
 
 /// The body of a lambda method: its statements, or its expression, then the return. A `Unit`
 /// lambda returns the `Unit` object at the lambda's line.
+/// Whether the parameters of a lambda converted to a SAM interface are platform types, so kotlinc
+/// writes no non-null check on them: the SAM method is a Java method (`Predicate<Key> { it.name }`,
+/// `Comparator`), not a Kotlin `fun interface`'s, whose parameters are declared. A lambda given
+/// through a function value (`sam_via_function`, `MutableSet.removeIf`) is checked.
+// Kotlin: compiler/ir/backend.jvm/codegen/src/org/jetbrains/kotlin/backend/jvm/codegen/ExpressionCodegen.kt:generateNonNullAssertion
+// (the check follows the IR parameter's nullability; a Java SAM method's parameters are platform
+// types). Derived from kotlinc output, `samctor15s4i2`.
+fn sam_parameters_platform(lambda: &Lambda<'_>) -> bool {
+    !lambda.sam_via_function
+        && lambda
+            .sam
+            .as_ref()
+            .is_some_and(|(_, sam)| sam.origin == kt_front::symbols::Origin::Java)
+}
+
 /// The `invoke` of a reference class whose body is the call its lambda makes: the parameters of the
 /// lambda in the slots after `this`, the non-null checks on entry, and the body. Lines are the
 /// lambda's, which the body of a reference does not have.
@@ -863,12 +878,15 @@ pub fn lambda<'a>(
         parameter_descriptors.push(descriptor);
     }
     // A non-null reference parameter is checked on entry, as a parameter of a function is; so is
-    // one of a type parameter whose bound is not nullable (`IN : Any`).
+    // one of a type parameter whose bound is not nullable (`IN : Any`). A lambda converted to a Java
+    // SAM method (`Predicate<Key> { it.name }`) has platform parameters, not checked.
+    let platform_parameters = sam_parameters_platform(lambda);
     for (id, ty) in lambda.parameters.iter().zip(declared) {
         let Some((slot, descriptor)) = body.slots.get(id).cloned() else {
             continue;
         };
         if descriptor.starts_with('L')
+            && !platform_parameters
             && (matches!(
                 ty,
                 Type::Class {

@@ -357,6 +357,7 @@ impl<'l> Captures<'l> {
                 self.optional(dispatch.as_deref());
                 self.optional(extension.as_deref());
             }
+            Expr::IsInitialized { dispatch, .. } => self.optional(dispatch.as_deref()),
             Expr::SetProperty {
                 dispatch,
                 extension,

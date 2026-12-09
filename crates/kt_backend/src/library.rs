@@ -1338,6 +1338,56 @@ fn load_counts(code: &CodeNode) -> HashMap<u32, u32> {
 
 /// The ids of the parameters that a reference's lambda declares: they count down from the top of the
 /// id space, so that they do not meet the locals of the function.
+/// A bound property reference (`c::code`) passed to an inline function, as the lambda that reads the
+/// property of its receiver, a local, with no parameters. The lambda returns the property's type; kotlinc
+/// inlines the reference's body and writes no class for it (fixture `boundprimprop15r35bt3`).
+/// Kotlin: compiler/ir/backend.jvm/codegen/src/org/jetbrains/kotlin/backend/jvm/codegen/IrInlineCodegen.kt:genValueAndPut
+pub(crate) fn bound_property_lambda<'a>(
+    property: &Rc<kt_front::symbols::PropertySymbol<'a>>,
+    receiver: &kt_front::fir::Expr<'a>,
+    line: u32,
+) -> Result<Lambda<'a>, String> {
+    let ty = Type::class(
+        kt_front::names::ClassId::new("kotlin", "Function0".to_owned()),
+        vec![kt_front::types::TypeArg::Type(
+            kt_front::types::Variance::Out,
+            property.ty.clone(),
+        )],
+    );
+    let (_, ret) = lambda::function_types(&ty)?;
+    let (dispatch, extension) = if property.receiver.is_some() {
+        (None, Some(Box::new(receiver.clone())))
+    } else {
+        (Some(Box::new(receiver.clone())), None)
+    };
+    let body = Expr::GetProperty {
+        property: kt_front::fir::PropertyTarget::Property(Rc::clone(property)),
+        dispatch,
+        extension,
+        safe: false,
+        ty: ret.clone(),
+        line,
+    };
+    Ok(Lambda {
+        key: 0,
+        parameters: Vec::new(),
+        receiver: None,
+        return_type: ret,
+        ty,
+        body: Box::new(body),
+        line,
+        captures: Vec::new(),
+        this_classes: Vec::new(),
+        from_reference: true,
+        sam_via_function: false,
+        sam: None,
+        local_number: 0,
+        lambda_ordinal: None,
+        local_path: String::new(),
+        receiver_name: None,
+    })
+}
+
 fn reference_local_id() -> LocalId {
     // `u32::MAX` is the receiver that is on the stack, so the count starts below it.
     static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(u32::MAX - 1);
