@@ -178,6 +178,13 @@ pub fn class<'a>(
     // `handler$lambda$0`, `second$lambda$0`).
     let mut lambda_groups: Vec<(u32, Vec<MethodNode>)> = Vec::new();
     for property in properties {
+        // A private property's accessors are not written, so a custom setter of one is not lowered yet.
+        if property.setter.is_some() && property.symbol.visibility == Visibility::Private {
+            return Err(format!(
+                "{}: a custom setter of a private property is not lowered yet (row 15r19j)",
+                property.symbol.name
+            ));
+        }
         let descriptor = code::descriptor(&property.symbol.ty)?;
         let line = property
             .symbol
@@ -261,8 +268,16 @@ pub fn class<'a>(
             lambda_groups.push((line, getter_lambdas));
             let mut group = vec![getter];
             // A `private set` has no setter method (kotlinc writes none for a default private setter).
-            if property.symbol.is_var && !code::private_setter(&property.symbol) {
-                group.push(property_setter(facade, property, &descriptor));
+            // A setter written with a body is a method even when private (row 15r19j).
+            if property.symbol.is_var
+                && (!code::private_setter(&property.symbol) || property.setter.is_some())
+            {
+                group.push(match &property.setter {
+                    Some(setter) => {
+                        custom_property_setter(facade, property, setter, &descriptor, facades)?
+                    }
+                    None => property_setter(facade, property, &descriptor),
+                });
             }
             members.push((line, group));
         }
@@ -389,14 +404,8 @@ pub fn class<'a>(
                 private,
                 // A `private set` of a wider property: the not-default flags and the `value` parameter
                 // (kotlinc `DescriptorSerializer.propertyProto`, as for a member, `class.rs`).
-                setter_flags: match code::setter_visibility(&property.symbol) {
-                    Some(visibility) if visibility != property.symbol.visibility => {
-                        0x40 | (crate::class::visibility_bits(visibility) << 1)
-                    }
-                    _ => 0,
-                },
-                setter_parameter: code::setter_visibility(&property.symbol)
-                    .is_some_and(|visibility| visibility != property.symbol.visibility),
+                setter_flags: code::setter_flags(&property.symbol),
+                setter_parameter: code::setter_parameter_name(&property.symbol),
                 declared: property
                     .symbol
                     .declaration
@@ -407,7 +416,8 @@ pub fn class<'a>(
                 mutable: property.symbol.is_var,
                 setter: (property.symbol.is_var
                     && !private
-                    && !code::private_setter(&property.symbol))
+                    && (!code::private_setter(&property.symbol)
+                        || code::has_custom_setter(&property.symbol)))
                 .then(|| {
                     (
                         code::setter_name(&property.symbol.name),
@@ -601,6 +611,83 @@ fn property_setter<'a>(
             .unwrap_or_default(),
         code: Some(code.finish(end)),
     }
+}
+
+/// The setter of a top-level `var` written with a block: a static method whose body is the block, with `field`
+/// as the file's static field and the parameter in slot 0. A `private set` is `private static` (kotlinc,
+/// fixture `topprivsetbody15r19h`), derived from kotlinc output.
+fn custom_property_setter<'a>(
+    facade: &str,
+    property: &CheckedProperty<'a>,
+    setter: &kt_front::check::CheckedSetter<'a>,
+    descriptor: &str,
+    facades: &Module<'a>,
+) -> Result<MethodNode, String> {
+    let mut code = Code::default();
+    let start = code.new_label();
+    code.mark(start);
+    code.set_names(&property.locals);
+    code.parameter(setter.value, descriptor, start);
+    let slot = code
+        .slots
+        .get(&setter.value)
+        .map(|(slot, _)| *slot)
+        .ok_or_else(|| format!("{}: the setter's value has no slot", property.symbol.name))?;
+    let value_name = code
+        .names
+        .get(&setter.value)
+        .cloned()
+        .unwrap_or_else(|| "value".to_owned());
+    let nullability = nullability(&property.symbol.ty);
+    if nullability == Some(NOT_NULL) && descriptor.starts_with('L') {
+        code.insn(Insn::Var(op::ALOAD, i32::from(slot)));
+        code.insn(Insn::Ldc(Constant::String(value_name)));
+        code.insn(Insn::Method(
+            op::INVOKESTATIC,
+            "kotlin/jvm/internal/Intrinsics".to_owned(),
+            "checkNotNullParameter".to_owned(),
+            "(Ljava/lang/Object;Ljava/lang/String;)V".to_owned(),
+            false,
+        ));
+    }
+    code.backing_field = Some(code::BackingField {
+        local: setter.field,
+        owner: facade.to_owned(),
+        name: property.symbol.name.clone(),
+        descriptor: descriptor.to_owned(),
+        is_static: true,
+    });
+    let pushed = code::expression(&mut code, facades, &setter.body)?;
+    if pushed != "V" {
+        return Err(format!(
+            "{}: the custom setter's block does not return Unit",
+            property.symbol.name
+        ));
+    }
+    code::block_end_line(&mut code, &setter.body);
+    code.return_value("V");
+    code.backing_field = None;
+    let end = code.new_label();
+    code.mark(end);
+    let private = code::private_setter(&property.symbol);
+    Ok(MethodNode {
+        access: if private {
+            op::ACC_PRIVATE | op::ACC_STATIC | op::ACC_FINAL
+        } else {
+            op::ACC_PUBLIC | op::ACC_STATIC | op::ACC_FINAL
+        },
+        name: code::setter_name(&property.symbol.name),
+        descriptor: format!("({descriptor})V"),
+        signature: None,
+        exceptions: Vec::new(),
+        visible_annotations: Vec::new(),
+        invisible_annotations: Vec::new(),
+        visible_parameter_annotations: Vec::new(),
+        invisible_parameter_annotations: nullability
+            .map(|annotation_class| vec![vec![annotation(annotation_class)]])
+            .unwrap_or_default(),
+        code: Some(code.finish(end)),
+    })
 }
 
 fn property_getter<'a>(

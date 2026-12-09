@@ -277,6 +277,8 @@ pub struct Checker<'s, 'a> {
     pub last_initializer: Option<Expr<'a>>,
     /// The expression of the last property's getter, when it is written as `get() = expr`.
     pub last_getter: Option<Expr<'a>>,
+    /// The checked block of a custom setter (row 15r19j).
+    pub last_setter: Option<CheckedSetter<'a>>,
     /// The checked delegate of the last property, when it is written as `by expr`.
     pub last_delegate: Option<Expr<'a>>,
     /// The function whose body is being checked, and how many anonymous objects each function has
@@ -411,8 +413,19 @@ pub struct CheckedProperty<'a> {
     pub getter: Option<Expr<'a>>,
     /// The expression of a delegate written as `by expr`, which the constructor stores.
     pub delegate: Option<Expr<'a>>,
+    /// The block of a custom setter, which the setter method runs.
+    pub setter: Option<CheckedSetter<'a>>,
     /// The locals of the initializer, its lambdas' parameters among them, by id.
     pub locals: Vec<Local>,
+}
+
+/// The checked block of a custom setter (`set(v) { field = v }`). `field` is the backing field, a local
+/// that the back end reads and stores as the field; `value` is the setter's parameter.
+#[derive(Clone)]
+pub struct CheckedSetter<'a> {
+    pub body: Expr<'a>,
+    pub value: LocalId,
+    pub field: LocalId,
 }
 
 /// Checks every body of the module.
@@ -506,6 +519,7 @@ impl<'s, 'a> Checker<'s, 'a> {
             properties: Vec::new(),
             last_initializer: None,
             last_getter: None,
+            last_setter: None,
             last_delegate: None,
             enclosing: None,
             property_scope: None,
@@ -717,6 +731,7 @@ impl<'s, 'a> Checker<'s, 'a> {
                             initializer,
                             getter,
                             delegate,
+                            setter: self.last_setter.take(),
                             locals,
                         });
                     }
@@ -937,6 +952,7 @@ impl<'s, 'a> Checker<'s, 'a> {
                                         initializer,
                                         getter,
                                         delegate,
+                                        setter: checker.last_setter.take(),
                                         locals,
                                     });
                                     Ok(())
@@ -1396,6 +1412,7 @@ impl<'s, 'a> Checker<'s, 'a> {
                             initializer: self.last_initializer.take(),
                             getter: self.last_getter.take(),
                             delegate: self.last_delegate.take(),
+                            setter: self.last_setter.take(),
                             locals: self.locals.clone(),
                         });
                     }
@@ -2123,6 +2140,7 @@ impl<'s, 'a> Checker<'s, 'a> {
         let mut ty = symbol.ty.clone();
         self.last_initializer = None;
         self.last_getter = None;
+        self.last_setter = None;
         self.last_delegate = None;
         self.scopes.push(LocalScope::default());
         if let Some(value) = &declaration.initializer {
@@ -2160,14 +2178,14 @@ impl<'s, 'a> Checker<'s, 'a> {
             .flatten()
         {
             if let Some(body) = &accessor.body {
-                // A custom setter body, and a getter with a block body, are not lowered yet: the back end
-                // would write the plain accessor for them, which is wrong bytes with no error (row 15r19j).
-                // Refuse them until the back end lowers them.
+                // A getter with a block body, and a setter written as an expression, are not lowered yet:
+                // the back end would write the plain accessor for them, which is wrong bytes with no error
+                // (row 15r19j). A custom setter written as a block is lowered (`CheckedSetter`).
                 let is_getter = declaration
                     .getter
                     .as_ref()
                     .is_some_and(|g| std::ptr::eq(g, accessor));
-                if !is_getter || matches!(body, FunctionBody::Block(_)) {
+                if is_getter == matches!(body, FunctionBody::Block(_)) {
                     return Err(format!(
                         "{}: a custom {} body is not lowered yet (row 15r19j)",
                         symbol.name,
@@ -2177,13 +2195,14 @@ impl<'s, 'a> Checker<'s, 'a> {
                 // An accessor sees the property, not the constructor parameters around it.
                 let outer_scopes = std::mem::take(&mut self.scopes);
                 self.scopes.push(LocalScope::default());
+                let mut value_local = None;
                 if let Some(parameter) = &accessor.parameter {
-                    self.declare_local(
+                    value_local = Some(self.declare_local(
                         &parameter.name,
                         ty.clone(),
                         LocalKind::Parameter,
                         parameter.line,
-                    );
+                    ));
                 } else if accessor.parameter.is_none()
                     && std::ptr::eq(accessor, declaration.setter.as_ref().unwrap_or(accessor))
                     && declaration.setter.is_some()
@@ -2192,7 +2211,12 @@ impl<'s, 'a> Checker<'s, 'a> {
                         .as_ref()
                         .is_none_or(|g| !std::ptr::eq(g, accessor))
                 {
-                    self.declare_local("value", ty.clone(), LocalKind::Parameter, accessor.line);
+                    value_local = Some(self.declare_local(
+                        "value",
+                        ty.clone(),
+                        LocalKind::Parameter,
+                        accessor.line,
+                    ));
                 }
                 let getter = declaration
                     .getter
@@ -2214,7 +2238,6 @@ impl<'s, 'a> Checker<'s, 'a> {
                     returned: Vec::new(),
                 });
                 let field = self.declare_local("field", ty.clone(), LocalKind::Var, accessor.line);
-                let _ = field;
                 match body {
                     FunctionBody::Expression(value) => {
                         let expected = if getter && declared {
@@ -2231,7 +2254,15 @@ impl<'s, 'a> Checker<'s, 'a> {
                         }
                     }
                     FunctionBody::Block(block) => {
-                        self.block(block, None, true)?;
+                        // Only a setter gets here: a block getter is refused above.
+                        let checked = self.block(block, None, true)?;
+                        if let Some(value) = value_local {
+                            self.last_setter = Some(CheckedSetter {
+                                body: checked,
+                                value,
+                                field,
+                            });
+                        }
                     }
                 }
                 self.targets.pop();

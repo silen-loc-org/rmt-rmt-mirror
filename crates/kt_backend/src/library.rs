@@ -1322,6 +1322,19 @@ fn reference_local_id() -> LocalId {
 /// An unbound reference to a function, `f` in `map(String::f)`, as the lambda it stands for: its
 /// parameters pass to the function, and a receiver (an extension's or a member's) is the first one.
 /// kotlinc expands such a reference the same way when the function is inline.
+/// A function whose bound reference is inlined as a call on the bound value: a member of a class, or a
+/// non-inline extension of a top-level function (`s::startsWith`, the bound value is its receiver).
+/// Kotlin: compiler/ir/ir.inline/src/org/jetbrains/kotlin/ir/inline/FunctionInlining.kt:evaluateArguments
+fn bound_member_or_extension(function: &FunctionSymbol<'_>) -> bool {
+    match &function.owner {
+        Owner::Class(_) => function.receiver.is_none() && !function.flags.is_static,
+        Owner::Package { .. } => {
+            function.receiver.is_some() && !function.flags.inline && !function.flags.is_static
+        }
+        Owner::Local(_) => false,
+    }
+}
+
 pub(crate) fn reference_lambda<'a>(
     function: &Rc<FunctionSymbol<'a>>,
     constructor: bool,
@@ -1438,7 +1451,8 @@ pub(crate) fn reference_lambda<'a>(
         }
     } else {
         let (dispatch, extension) = match (&function.owner, function.receiver.is_some()) {
-            (_, true) => (None, receiver.map(Box::new)),
+            // A bound extension (`s::startsWith`) takes its bound value as its receiver.
+            (_, true) => (None, bound.cloned().or(receiver).map(Box::new)),
             (Owner::Class(_), false) => (bound.cloned().or(receiver).map(Box::new), None),
             _ => (None, None),
         };
@@ -2329,9 +2343,7 @@ fn expand_call<'a>(
                 line,
                 ..
             } if matches!(receiver.as_ref(), Expr::GetLocal { .. })
-                && matches!(function.owner, Owner::Class(_))
-                && function.receiver.is_none()
-                && !function.flags.is_static =>
+                && bound_member_or_extension(function) =>
             {
                 let lambda = reference_lambda(function, false, Some(receiver), ty, *line)?;
                 for (index, id) in lambda.parameters.iter().enumerate() {
@@ -2350,9 +2362,7 @@ fn expand_call<'a>(
                 line,
                 ..
             } if !matches!(receiver.as_ref(), Expr::This { .. })
-                && matches!(function.owner, Owner::Class(_))
-                && function.receiver.is_none()
-                && !function.flags.is_static =>
+                && bound_member_or_extension(function) =>
             {
                 let id = reference_local_id();
                 let local = Expr::GetLocal {
@@ -2853,7 +2863,7 @@ fn expand_call<'a>(
         // A local given as the argument is reused rather than moved: the call's line stays at the
         // body's start (`error(n)`).
         || const_receiver.is_some_and(|expr| {
-            receiver.is_some() || !matches!(expr, Expr::GetLocal { .. })
+            receiver.is_some() || !matches!(expr, Expr::GetLocal { .. } | Expr::This { .. })
         }))
         // An expansion that is an argument moved in place keeps the line its call wrote before it.
         && !in_place_argument

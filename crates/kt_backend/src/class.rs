@@ -350,14 +350,8 @@ pub fn class<'a>(
             // A `private set` of a wider property is not the default setter: its flags are the not-default
             // bit and the setter's visibility, and its `value` parameter is written (kotlinc
             // `DescriptorSerializer.propertyProto`: `accessorFlags != defaultAccessorFlags`, `!setter.isDefault`).
-            setter_flags: match code::setter_visibility(property) {
-                Some(visibility) if visibility != property.visibility => {
-                    0x40 | (visibility_bits(visibility) << 1)
-                }
-                _ => 0,
-            },
-            setter_parameter: code::setter_visibility(property)
-                .is_some_and(|visibility| visibility != property.visibility),
+            setter_flags: code::setter_flags(property),
+            setter_parameter: code::setter_parameter_name(property),
             // A written getter is not the default: its flags are that and its visibility.
             getter_flags: if property.declaration.is_some_and(|d| d.getter.is_some())
                 || delegate.is_some()
@@ -445,12 +439,18 @@ pub fn class<'a>(
             },
             getter_descriptor: format!("(){descriptor}"),
             // A `var` has a setter, unless it is private (then its field is written directly).
-            setter_name: if property.is_var && !private && !code::private_setter(property) {
+            setter_name: if property.is_var
+                && !private
+                && (!code::private_setter(property) || code::has_custom_setter(property))
+            {
                 setter_mangled
             } else {
                 String::new()
             },
-            setter_descriptor: if property.is_var && !private && !code::private_setter(property) {
+            setter_descriptor: if property.is_var
+                && !private
+                && (!code::private_setter(property) || code::has_custom_setter(property))
+            {
                 format!("({descriptor})V")
             } else {
                 String::new()
@@ -682,14 +682,46 @@ pub fn class<'a>(
         property_groups.insert(property.name.clone(), groups.len());
         groups.push((line, vec![method]));
     }
-    for property in symbol
+    if let Some(property) = symbol
         .properties
         .iter()
-        .filter(|p| p.is_var && p.visibility != Visibility::Private && !code::private_setter(p))
+        .find(|p| p.is_var && p.visibility == Visibility::Private && code::has_custom_setter(p))
     {
+        return Err(format!(
+            "{}: a custom setter of a private property is not lowered yet (row 15r19j)",
+            property.name
+        ));
+    }
+    for property in symbol.properties.iter().filter(|p| {
+        p.is_var
+            && p.visibility != Visibility::Private
+            && (!code::private_setter(p) || code::has_custom_setter(p))
+    }) {
         let descriptor = code::descriptor(&property.ty)?;
         let line = property_line(property, checked);
-        let mut method = setter_method(&name, line, property, &descriptor, facades);
+        // A setter written with a body is lowered from it (row 15r19j); an object's would be a static method.
+        let custom = checked
+            .property_initializers
+            .iter()
+            .find(|initialized| initialized.symbol.name == property.name)
+            .and_then(|initialized| {
+                initialized
+                    .setter
+                    .as_ref()
+                    .map(|s| (s, &initialized.locals))
+            });
+        let mut method = match custom {
+            Some((setter, locals)) => {
+                if code::is_object_class(&name) {
+                    return Err(format!(
+                        "{}: a custom setter of an object is not lowered yet (row 15r19j)",
+                        property.name
+                    ));
+                }
+                custom_setter_method(&name, property, &descriptor, setter, locals, facades)?
+            }
+            None => setter_method(&name, line, property, &descriptor, facades),
+        };
         method.signature = generic_property_signature(&property.ty, &class_scope, facades)?
             .map(|signature| format!("({signature})V"));
         match property_groups.get(&property.name) {
@@ -1848,6 +1880,104 @@ fn constructor_method<'a>(
 /// the class declaration.
 /// `public void setX(T value)`: a `value` that is not null is checked as `<set-?>`, then stored in the
 /// field.
+/// The setter method of a property written with a block (`set(v) { field = v * 2 }`): the block is its body,
+/// `field` is the backing field and the parameter is slot 1. Derived from kotlinc output (fixture
+/// `setbody15r19j`: `setY` is `aload_0; iload_1; iconst_1; iadd; putfield`, its lines are the body's, then
+/// the closing brace). A `private set` is `private final`.
+fn custom_setter_method<'a>(
+    class: &str,
+    property: &kt_front::symbols::PropertySymbol<'a>,
+    descriptor: &str,
+    setter: &kt_front::check::CheckedSetter<'a>,
+    locals: &[kt_front::fir::Local],
+    facades: &Module<'a>,
+) -> Result<MethodNode, String> {
+    let mut code = Code::default();
+    let start = code.new_label();
+    code.mark(start);
+    code.this_local(class, start);
+    code.set_names(locals);
+    code.parameter(setter.value, descriptor, start);
+    let slot = code
+        .slots
+        .get(&setter.value)
+        .map(|(slot, _)| *slot)
+        .ok_or_else(|| format!("{}: the setter's value has no slot", property.name))?;
+    let value_name = code
+        .names
+        .get(&setter.value)
+        .cloned()
+        .unwrap_or_else(|| "value".to_owned());
+    if nullability(&property.ty) == Some(NOT_NULL) && descriptor.starts_with('L') {
+        code.insn(Insn::Var(op::ALOAD, i32::from(slot)));
+        code.insn(Insn::Ldc(Constant::String(value_name)));
+        code.insn(Insn::Method(
+            op::INVOKESTATIC,
+            "kotlin/jvm/internal/Intrinsics".to_owned(),
+            "checkNotNullParameter".to_owned(),
+            "(Ljava/lang/Object;Ljava/lang/String;)V".to_owned(),
+            false,
+        ));
+    }
+    code.backing_field = Some(code::BackingField {
+        local: setter.field,
+        owner: class.to_owned(),
+        name: property.name.clone(),
+        descriptor: descriptor.to_owned(),
+        is_static: false,
+    });
+    let pushed = code::expression(&mut code, facades, &setter.body)?;
+    if pushed != "V" {
+        return Err(format!(
+            "{}: the custom setter's block does not return Unit",
+            property.name
+        ));
+    }
+    code::block_end_line(&mut code, &setter.body);
+    code.return_value("V");
+    code.backing_field = None;
+    let end = code.new_label();
+    code.mark(end);
+    let mut name = crate::code::setter_name(&property.name);
+    if property.visibility == Visibility::Internal {
+        name = format!("{name}${}", facades.module_suffix());
+    }
+    let access = if code::private_setter(property) {
+        op::ACC_PRIVATE | op::ACC_FINAL
+    } else if code::setter_visibility(property) == Some(Visibility::Protected) {
+        op::ACC_PROTECTED
+            | if overrides(property) || property.modality == Modality::Open {
+                0
+            } else {
+                op::ACC_FINAL
+            }
+    } else {
+        op::ACC_PUBLIC
+            | if overrides(property) || property.modality == Modality::Open {
+                0
+            } else {
+                op::ACC_FINAL
+            }
+    };
+    Ok(MethodNode {
+        access,
+        name,
+        descriptor: format!("({descriptor})V"),
+        signature: None,
+        exceptions: Vec::new(),
+        visible_annotations: Vec::new(),
+        invisible_annotations: Vec::new(),
+        visible_parameter_annotations: Vec::new(),
+        invisible_parameter_annotations: match nullability(&property.ty) {
+            Some(nullability) if descriptor.starts_with('L') || descriptor.starts_with('[') => {
+                vec![vec![annotation(nullability)]]
+            }
+            _ => Vec::new(),
+        },
+        code: Some(code.finish(end)),
+    })
+}
+
 fn setter_method(
     class: &str,
     line: u32,
@@ -2637,7 +2767,7 @@ fn interface_class<'a>(
             has_field: false,
             field_name: None,
             setter_flags: 0,
-            setter_parameter: false,
+            setter_parameter: None,
             getter_flags: if default_getter {
                 0x40 | (visibility_bits(property.visibility) << 1) | OPEN_BITS
             } else {
@@ -3125,7 +3255,7 @@ fn enum_class<'a>(
             has_field: true,
             field_name: None,
             setter_flags: 0,
-            setter_parameter: false,
+            setter_parameter: None,
             getter_flags: 0,
             arguments: code::type_argument_refs(&[], &[], &property.ty)?,
             type_parameter: None,
@@ -4288,7 +4418,7 @@ fn companion_class<'a>(
                         has_field: true,
                         field_name: None,
                         setter_flags: 0,
-                        setter_parameter: false,
+                        setter_parameter: None,
                         getter_flags: 0,
                         arguments: Vec::new(),
                         type_parameter: None,
@@ -4343,7 +4473,7 @@ fn companion_class<'a>(
                         type_parameter: None,
                         field_descriptor: Some(LAZY.to_owned()),
                         setter_flags: 0,
-                        setter_parameter: false,
+                        setter_parameter: None,
                         getter_flags: 0x40 | (visibility_bits(property.visibility) << 1),
                         // A delegated property (`isDelegated`), private or public.
                         flags: if property.visibility == Visibility::Private {
@@ -4439,7 +4569,7 @@ fn companion_class<'a>(
                     has_field: true,
                     field_name: None,
                     setter_flags: 0,
-                    setter_parameter: false,
+                    setter_parameter: None,
                     getter_flags: if jvm_field { DEFAULT_FLAGS } else { 0 },
                     arguments: code::type_argument_refs(&[], &[], &property.ty)?,
                     type_parameter: None,
@@ -5833,7 +5963,7 @@ fn anonymous_class<'a>(
             has_field: true,
             field_name: None,
             setter_flags: 0,
-            setter_parameter: false,
+            setter_parameter: None,
             getter_flags: 0,
             arguments: code::type_argument_refs(&enclosing_scope, &[], &property.ty)?,
             type_parameter: code::type_parameter_reference(&enclosing_scope, &[], &property.ty),
@@ -8512,7 +8642,7 @@ fn delegation_members(
                     has_field: false,
                     field_name: None,
                     setter_flags: 0,
-                    setter_parameter: false,
+                    setter_parameter: None,
                     getter_flags: 0,
                     arguments: code::type_argument_refs(class_scope, class_scope, ty)?,
                     type_parameter: code::type_parameter_reference(class_scope, class_scope, ty),

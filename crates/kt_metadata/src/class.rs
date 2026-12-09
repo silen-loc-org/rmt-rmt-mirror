@@ -132,9 +132,9 @@ pub struct PropertySignature {
     /// The setter's flags when the setter is not the default, such as `66` for a `private set` (the
     /// notDefault bit and the setter's visibility); 0 for the default setter or no setter.
     pub setter_flags: i32,
-    /// Whether the setter is not the default, so its `value` parameter (named `value`, with the
-    /// property's type) is written, as for a `private set`.
-    pub setter_parameter: bool,
+    /// The name of the setter's parameter when the setter is not the default, so the parameter (with the
+    /// property's type) is written: `value` for a `private set`, the setter's own name for a setter with a body.
+    pub setter_parameter: Option<String>,
     /// The type arguments of the property's type, such as `kotlin/String` in `List<String>`.
     pub arguments: Vec<TypeArgRef>,
     /// The name of the type parameter that the property's type is, when it is one.
@@ -227,9 +227,9 @@ fn property_type_message(strings: &mut StringTable, property: &PropertySignature
 /// Kotlin: compiler/serialization/src/org/jetbrains/kotlin/serialization/DescriptorSerializer.kt:propertyProto
 fn property_message(strings: &mut StringTable, property: &PropertySignature) -> Message {
     let mut message = Message::new();
-    if property.setter_parameter {
+    if let Some(name) = &property.setter_parameter {
         let mut value = Message::new();
-        value.int32(FIELD_VALUE_PARAMETER_NAME, strings.string_index("value"));
+        value.int32(FIELD_VALUE_PARAMETER_NAME, strings.string_index(name));
         value.message(
             FIELD_VALUE_PARAMETER_TYPE,
             property_type_message(strings, property),

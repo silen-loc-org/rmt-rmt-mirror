@@ -757,9 +757,10 @@ pub struct PackagePropertySignature {
     /// The flags of a setter that is not the default (`private set` of a wider property): `66` for a
     /// private one, else 0.
     pub setter_flags: i32,
-    /// Whether the setter is not the default, so its `value` parameter (named `value`, with the
-    /// property's type) is written (kotlinc `DescriptorSerializer.propertyProto`).
-    pub setter_parameter: bool,
+    /// The name of the setter's parameter when the setter is not the default, so the parameter (with the
+    /// property's type) is written: `value`, or the name the setter gives (kotlinc
+    /// `DescriptorSerializer.propertyProto`).
+    pub setter_parameter: Option<String>,
     /// The source line of the property's declaration, which orders its strings among the members'.
     pub declared: u32,
     pub getter: Option<(String, String)>,
@@ -873,9 +874,9 @@ fn facade_property_message(
 ) -> Message {
     let mut message = Message::new();
     // The setter's `value` parameter is numbered before the name, as the class's setter is.
-    if property.setter_parameter {
+    if let Some(name) = &property.setter_parameter {
         let mut value = Message::new();
-        value.int32(FIELD_VALUE_PARAMETER_NAME, strings.string_index("value"));
+        value.int32(FIELD_VALUE_PARAMETER_NAME, strings.string_index(name));
         value.message(
             FIELD_VALUE_PARAMETER_TYPE,
             match &property.flexible {

@@ -246,9 +246,23 @@ pub struct PendingMarker {
     pub depth: usize,
 }
 
+/// The backing field that a custom setter's `field` names.
+#[derive(Clone)]
+pub(crate) struct BackingField {
+    pub local: LocalId,
+    pub owner: String,
+    pub name: String,
+    pub descriptor: String,
+    /// A top-level property's field is static; a member's is an instance field.
+    pub is_static: bool,
+}
+
 /// The instructions of a method under construction.
 #[derive(Default)]
 pub struct Code<'a> {
+    /// The backing field of a custom setter: its block's `field` local is read and stored as the field,
+    /// with no slot (row 15r19j).
+    pub(crate) backing_field: Option<BackingField>,
     insns: Vec<Insn>,
     label_count: usize,
     lines: Vec<(usize, u32)>,
@@ -4064,6 +4078,12 @@ fn expression_inner<'a>(
             }
             constant(code, value)
         }
+        Expr::GetLocal { id, .. }
+            if code.backing_field.as_ref().is_some_and(|f| f.local == *id) =>
+        {
+            let field = code.backing_field.clone().expect("checked by the guard");
+            backing_field_load(code, &field)
+        }
         Expr::GetLocal { id, .. } => load_local(code, *id),
         Expr::Call {
             function,
@@ -7482,6 +7502,27 @@ fn set_source_property<'a>(
     let owner_name = owner.internal_name();
     let inside = matches!(receiver, Expr::This { .. })
         && code.this_class.as_deref() == Some(owner_name.as_str());
+    // A property with a custom setter is assigned through the setter, from inside its class too; a
+    // private one is called without virtual dispatch (`invokespecial`, fixture `setbody15r19j`).
+    if has_custom_setter(symbol) && inside {
+        load_this(code, owner)?;
+        let pushed = expression(code, facades, value)?;
+        checkcast_parameter(code, value, &pushed, &symbol.ty)?;
+        let private =
+            symbol.visibility == kt_front::symbols::Visibility::Private || private_setter(symbol);
+        code.insn(Insn::Method(
+            if private {
+                op::INVOKESPECIAL
+            } else {
+                op::INVOKEVIRTUAL
+            },
+            owner_name,
+            setter_name(&symbol.name),
+            format!("({descriptor})V"),
+            false,
+        ));
+        return Ok(());
+    }
     // The backing field of an object's property is static: code of the object (its methods and the
     // lambdas they hold) stores it with `putstatic`, after the receiver's discarded value. An inline
     // function keeps the setter.
@@ -7569,7 +7610,8 @@ fn set_package_property<'a>(
     let descriptor = descriptor(&symbol.ty)?;
     let pushed = expression(code, facades, value)?;
     checkcast_parameter(code, value, &pushed, &symbol.ty)?;
-    if file == code.file {
+    // A top-level property with a custom setter is assigned through the setter, in its file too.
+    if file == code.file && !has_custom_setter(symbol) {
         code.insn(Insn::Field(
             op::PUTSTATIC,
             facade,
@@ -11306,8 +11348,10 @@ fn println<'a>(
     };
     // A value an anonymous object captured is its field, which is computed first as other values
     // are (derived from kotlinc output, `anondelegjava15s1a2`).
+    // A custom setter's backing field is read as a value that is computed first (`getfield; istore_2`).
     if matches!(value, Expr::GetLocal { id, .. }
-        if code.slots.contains_key(id) || !code.captured_fields.contains_key(id))
+        if (code.slots.contains_key(id) || !code.captured_fields.contains_key(id))
+            && !code.backing_field.as_ref().is_some_and(|field| field.local == *id))
     {
         out(code);
         let pushed = expression(code, facades, value)?;
@@ -14595,12 +14639,115 @@ fn statement_after<'a>(
 }
 
 /// `x = value`: `iinc` when it adds or subtracts a small constant to `x` itself, as kotlinc does.
+/// Reads a custom setter's backing field: `aload_0; getfield` for a member, `getstatic` for a top-level
+/// property (kotlinc: `getfield; istore_2` for a `field` read into a temporary).
+fn backing_field_load<'a>(code: &mut Code<'a>, field: &BackingField) -> Result<String, String> {
+    if !field.is_static {
+        code.insn(Insn::Var(op::ALOAD, 0));
+    }
+    code.insn(Insn::Field(
+        if field.is_static {
+            op::GETSTATIC
+        } else {
+            op::GETFIELD
+        },
+        field.owner.clone(),
+        field.name.clone(),
+        field.descriptor.clone(),
+    ));
+    Ok(field.descriptor.clone())
+}
+
+/// Stores into a custom setter's backing field: the receiver is pushed first, then the value
+/// (`aload_0; iload_1; iconst_1; iadd; putfield`, derived from kotlinc output, fixture `setbody15r19j`).
+fn backing_field_store<'a>(
+    code: &mut Code<'a>,
+    facades: &Module<'a>,
+    field: &BackingField,
+    value: &Expr<'a>,
+) -> Result<(), String> {
+    if !field.is_static {
+        code.insn(Insn::Var(op::ALOAD, 0));
+    }
+    let pushed = expression(code, facades, value)?;
+    if pushed != field.descriptor && !(pushed.starts_with('L') && field.descriptor.starts_with('L'))
+    {
+        return Err(format!(
+            "the value of the backing field {} does not have its type",
+            field.name
+        ));
+    }
+    code.insn(Insn::Field(
+        if field.is_static {
+            op::PUTSTATIC
+        } else {
+            op::PUTFIELD
+        },
+        field.owner.clone(),
+        field.name.clone(),
+        field.descriptor.clone(),
+    ));
+    Ok(())
+}
+
+/// The line of a block's closing brace, which a method's last line is on (kotlinc, fixture `setbody15r19j`).
+pub fn block_end_line<'a>(code: &mut Code<'a>, body: &Expr<'a>) {
+    if let Expr::Block { end_line, .. } = body {
+        code.line(*end_line);
+    }
+}
+
+/// The `setter_flags` of a property whose setter is not the default: `0x40`, with the setter's visibility bits
+/// (`66` for a `private set`). A setter with a body is not the default whatever its visibility
+/// (kotlinc `DescriptorSerializer.propertyProto`, derived from kotlinc output, fixtures `cvar15r19f`, `setbody15r19j`).
+pub fn setter_flags(property: &kt_front::symbols::PropertySymbol<'_>) -> i32 {
+    if has_custom_setter(property) {
+        let visibility = setter_visibility(property).unwrap_or(property.visibility);
+        return 0x40 | (crate::class::visibility_bits(visibility) << 1);
+    }
+    match setter_visibility(property) {
+        Some(visibility) if visibility != property.visibility => {
+            0x40 | (crate::class::visibility_bits(visibility) << 1)
+        }
+        _ => 0,
+    }
+}
+
+/// The name of the setter's `value` parameter in the metadata, when the setter is not the default: `value`
+/// for a `private set` of a wider property, and the name the setter gives its parameter for a setter with a body.
+pub fn setter_parameter_name(property: &kt_front::symbols::PropertySymbol<'_>) -> Option<String> {
+    if has_custom_setter(property) {
+        let name = property
+            .declaration
+            .and_then(|declaration| declaration.setter.as_ref())
+            .and_then(|setter| setter.parameter.as_ref())
+            .map_or_else(|| "value".to_owned(), |parameter| parameter.name.clone());
+        return Some(name);
+    }
+    setter_visibility(property)
+        .filter(|visibility| *visibility != property.visibility)
+        .map(|_| "value".to_owned())
+}
+
+/// Whether a property's setter is written with a body (`set(v) { .. }`), which the setter method runs.
+pub fn has_custom_setter(property: &kt_front::symbols::PropertySymbol<'_>) -> bool {
+    property
+        .declaration
+        .and_then(|declaration| declaration.setter.as_ref())
+        .is_some_and(|setter| setter.body.is_some())
+}
+
 fn set_local<'a>(
     code: &mut Code<'a>,
     facades: &Module<'a>,
     id: LocalId,
     value: &Expr<'a>,
 ) -> Result<(), String> {
+    if let Some(field) = code.backing_field.clone()
+        && field.local == id
+    {
+        return backing_field_store(code, facades, &field, value);
+    }
     let Some((slot, descriptor)) = code.slots.get(&id).cloned() else {
         return Err("assigning a captured local is not lowered yet".to_owned());
     };
