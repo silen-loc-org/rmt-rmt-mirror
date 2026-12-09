@@ -8,9 +8,10 @@
 //! `if`. Instructions no path reaches go. The pass repeats until nothing changes.
 //!
 //! Only operands that are pushed by the instruction right before the jump (or before the second
-//! operand) are rewritten. kotlinc pops the value and leaves the push for its later passes; here the
-//! push goes with it, which is the same bytes only when the push is that instruction. The other
-//! cases are left as they are (row 15u14a6a3).
+//! operand) are rewritten. kotlinc pops the value and its pop-backward pass turns the push into a
+//! `nop`; here the push becomes an optional `nop` (`OPTIONAL_NOP`), which the line-table cleanup keeps
+//! only where a line range would otherwise have no instruction. The other cases are left as they are
+//! (row 15u14a6a3).
 // Kotlin: compiler/backend/src/org/jetbrains/kotlin/codegen/optimization/ConstantConditionEliminationMethodTransformer.kt:transform
 // Kotlin: compiler/backend/src/org/jetbrains/kotlin/codegen/optimization/ConstantConditionEliminationMethodTransformer.kt:collectRewriteActions
 // Kotlin: compiler/backend/src/org/jetbrains/kotlin/codegen/optimization/ConstantConditionEliminationMethodTransformer.kt:ConstantPropagationInterpreter
@@ -670,7 +671,7 @@ fn collect_edits(
             if !adjacent(insns, frames, &layout.targets, push, index) {
                 continue;
             }
-            edits.insert(push, Edit::Remove);
+            edits.insert(push, Edit::Replace(Insn::Op(OPTIONAL_NOP)));
             edits.insert(
                 index,
                 if one_operand_holds(opcode, a) {
@@ -694,8 +695,8 @@ fn collect_edits(
             {
                 continue;
             }
-            edits.insert(p1, Edit::Remove);
-            edits.insert(p2, Edit::Remove);
+            edits.insert(p1, Edit::Replace(Insn::Op(OPTIONAL_NOP)));
+            edits.insert(p2, Edit::Replace(Insn::Op(OPTIONAL_NOP)));
             edits.insert(
                 index,
                 if two_operands_hold(opcode, a, b) {
@@ -710,7 +711,7 @@ fn collect_edits(
             if !adjacent(insns, frames, &layout.targets, push, index) {
                 continue;
             }
-            edits.insert(push, Edit::Remove);
+            edits.insert(push, Edit::Replace(Insn::Op(OPTIONAL_NOP)));
             edits.insert(
                 index,
                 Edit::Replace(Insn::Jump(

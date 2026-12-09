@@ -2878,10 +2878,33 @@ fn unbox_accessor(kind: char) -> (&'static str, &'static str) {
 
 /// Pops `count` operand-stack entries of an instruction that reads them as plain values; a boxed entry
 /// there is a use the rewrite does not handle.
-fn take_plain(stack: &mut Vec<Option<char>>, count: usize) -> Option<()> {
+fn take_plain(stack: &mut Vec<Option<(char, usize)>>, count: usize) -> Option<()> {
     for _ in 0..count {
         if stack.pop().flatten().is_some() {
             return None;
+        }
+    }
+    Some(())
+}
+
+/// The arguments of a call: a box that a call takes is kept as it is, so the `valueOf` that made it is not
+/// removed; the other boxes of the expansion are still removed (kotlinc decides per boxed value: a value used
+/// by a call is tainted and not optimized, the others are). Other boxes stay refused (`take_plain`).
+// Kotlin: compiler/backend/src/org/jetbrains/kotlin/codegen/optimization/boxing/RedundantBoxingMethodTransformer.kt:transform
+// Kotlin: compiler/backend/src/org/jetbrains/kotlin/codegen/optimization/boxing/BoxingInterpreter.kt:checkUsedValue
+fn take_call_arguments(
+    stack: &mut Vec<Option<(char, usize)>>,
+    count: usize,
+    scan: &mut BoxScan,
+) -> Option<()> {
+    for _ in 0..count {
+        match stack.pop().flatten() {
+            None => {}
+            Some((_, usize::MAX)) => return None,
+            Some((_, origin)) => {
+                scan.removed[origin] = false;
+                scan.boxes = scan.boxes.saturating_sub(1);
+            }
         }
     }
     Some(())
@@ -2919,7 +2942,9 @@ fn scan_boxes(
     for (slot, kind) in &boxed {
         scan.unboxed.insert(*slot, *kind);
     }
-    let mut stack: Vec<Option<char>> = Vec::new();
+    // A stack entry: the box kind, and the index of the `valueOf` whose removal a call that takes the box undoes
+    // (`usize::MAX` for a value that is no box of a `valueOf`).
+    let mut stack: Vec<Option<(char, usize)>> = Vec::new();
     // The slots read as a reference before any box is stored in them. A box stored after such a read is
     // read again around a loop (`reduce`'s accumulator: `aload 4` at the loop head, `Integer.valueOf; astore 4`
     // at its end), which the linear scan does not follow, so the box stays.
@@ -2965,8 +2990,11 @@ fn scan_boxes(
                     stack.push(None);
                 }
                 op::SWAP => {
-                    take_plain(&mut stack, 2)?;
-                    stack.extend([None, None]);
+                    let len = stack.len();
+                    if len < 2 {
+                        return None;
+                    }
+                    stack.swap(len - 1, len - 2);
                 }
                 46..=53 | 96..=115 | 120..=131 | 148..=152 => {
                     take_plain(&mut stack, 2)?;
@@ -3004,7 +3032,7 @@ fn scan_boxes(
                         };
                         scan.replaced[index] = Some(vec![Insn::Var(load, *slot)]);
                         record_box(&mut scan.unboxed, *slot, kind)?;
-                        stack.push(Some(kind));
+                        stack.push(Some((kind, usize::MAX)));
                     } else {
                         if plain_stored.contains(slot) && !stored_since_label.contains(slot) {
                             plain_reads.insert(*slot);
@@ -3013,7 +3041,7 @@ fn scan_boxes(
                     }
                 }
                 op::ISTORE..=op::ASTORE => {
-                    let value = stack.pop().flatten();
+                    let value = stack.pop().flatten().map(|(kind, _)| kind);
                     stored_since_label.insert(*slot);
                     if *opcode == op::ASTORE {
                         if let Some(kind) = value {
@@ -3047,7 +3075,7 @@ fn scan_boxes(
             Insn::Type(opcode, descriptor) => match *opcode {
                 op::NEW => stack.push(None),
                 op::CHECKCAST => {
-                    if let Some(kind) = stack.last().copied().flatten() {
+                    if let Some((kind, _)) = stack.last().copied().flatten() {
                         let next = insns.get(index + 1);
                         let (accessor, accessor_desc) = unbox_accessor(kind);
                         // The unboxing of a box (`checkcast Number; intValue`, `longValue`, `doubleValue`):
@@ -3120,7 +3148,7 @@ fn scan_boxes(
                 {
                     // The box itself: its primitive argument stays, as the boxed value's primitive.
                     take_plain(&mut stack, 1)?;
-                    stack.push(Some(kind));
+                    stack.push(Some((kind, index)));
                     scan.removed[index] = true;
                     scan.boxes += 1;
                 } else if *opcode == op::INVOKEINTERFACE
@@ -3132,7 +3160,7 @@ fn scan_boxes(
                     && stack.len() >= 2
                     && stack[stack.len() - 2..]
                         .iter()
-                        .all(|entry| *entry == Some('I'))
+                        .all(|entry| matches!(entry, Some(('I', _))))
                 {
                     // `a.compareTo(b)` of two boxed `Int`s followed by `if<cond>` is `if_icmp<cond>` on the
                     // two `int`s (kotlinc's `RedundantBoxingMethodTransformer` compares them directly).
@@ -3165,7 +3193,7 @@ fn scan_boxes(
                         _ => ("kotlin/collections/IntIterator", "nextInt", "()I"),
                     };
                     take_plain(&mut stack, 1)?;
-                    stack.push(Some(kind));
+                    stack.push(Some((kind, usize::MAX)));
                     scan.replaced[index] = Some(vec![
                         Insn::Type(op::CHECKCAST, iterator.to_owned()),
                         Insn::Method(
@@ -3178,7 +3206,7 @@ fn scan_boxes(
                     ]);
                     scan.boxes += 1;
                 } else {
-                    take_plain(&mut stack, args.len() + receiver)?;
+                    take_call_arguments(&mut stack, args.len() + receiver, &mut scan)?;
                     if result.is_some() {
                         stack.push(None);
                     }

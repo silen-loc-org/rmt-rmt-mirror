@@ -12294,7 +12294,18 @@ pub fn arguments_with_lines<'a>(
             let mapped = code.map_line(call_line);
             code.line_mark(mapped);
         } else {
+            // The call's mark after an inline argument consumes the reset of kotlinc's last line, when the
+            // argument's expansion ended on the entry that is last (`f(mutableMapOf())` on one line, the
+            // `return` after it writes nothing). Derived from kotlinc output (`lines15u14a4g`); the other
+            // calls keep the reset (`tryslot15s4j`, `aftinl15s7g3`, `flatline15s7g`, which break otherwise).
+            // Kotlin: compiler/ir/backend.jvm/codegen/src/org/jetbrains/kotlin/backend/jvm/codegen/LineNumberMapper.kt:markLineNumber
+            let reset_pending = code.line_reset_at == Some(code.line_count())
+                && code.line_is_at_end()
+                && args.iter().any(|a| matches!(a, Argument::Value(Expr::Call { function, .. }) if function.flags.inline));
             code.line(call_line);
+            if reset_pending {
+                code.line_reset_at = None;
+            }
         }
     }
     Ok(mask)
@@ -17775,6 +17786,7 @@ fn if_statement<'a>(
 ) -> Result<(), String> {
     let else_label = code.new_label();
     jump(code, facades, condition, else_label, false)?;
+    branch_line(code, then, None);
     branch(code, facades, then)?;
     match otherwise {
         Some(otherwise) => {
@@ -17783,12 +17795,49 @@ fn if_statement<'a>(
                 code.insn(Insn::Jump(op::GOTO, end));
             }
             code.mark(else_label);
+            branch_line(code, otherwise, Some(then_inline_call(then)));
             branch(code, facades, otherwise)?;
             code.mark(end);
         }
         None => code.mark(else_label),
     }
     Ok(())
+}
+
+/// Whether a branch of an `if` statement ends with an inline call: the marker kotlinc writes after the
+/// expansion resets its last line, so the `else` branch that follows writes its line again.
+fn then_inline_call(expr: &Expr<'_>) -> bool {
+    match expr {
+        Expr::Block { statements, .. } => {
+            matches!(statements.last(), Some(Statement::Expr(last)) if is_inline_call(last))
+        }
+        other => is_inline_call(other),
+    }
+}
+
+/// The line entries kotlinc writes where a branch of an `if` statement starts (`then_inline` is `None`
+/// for the `then` branch). A branch that is not a block gets its line unless the line before is the same.
+/// An `else` branch whose first line is the line before (`if (y < 3) println("no") else println("yes")` on
+/// one line) gets it again when the `then` branch ends with an inline call: the expansion's end resets
+/// kotlinc's last line. A plain call as the `then` branch writes no second entry. Derived from kotlinc
+/// output: probes `b3`, `e2`, `t1`, `t2`, `r1`, `r2`, `p1` and fixture `elseline15u14a6a2b`.
+fn branch_line(code: &mut Code<'_>, expr: &Expr<'_>, then_inline: Option<bool>) {
+    let (first, block) = match expr {
+        Expr::Block { statements, .. } => match statements.first() {
+            Some(Statement::Expr(first)) => (first, true),
+            _ => return,
+        },
+        other if is_unit_object(other) => return,
+        other => (other, false),
+    };
+    let line = first.line();
+    if code.last_line() == Some(line) {
+        if then_inline == Some(true) {
+            code.line_again(line);
+        }
+    } else if !block {
+        code.line(line);
+    }
 }
 
 /// Whether a comparison's operands are not primitives, so that it is the `compareTo` call of the
