@@ -62,6 +62,11 @@ description = "Compare rmt with the committed kotlinc baselines of every fixture
 depends = ["build"]
 run = "scripts/corpus-fast.sh"
 
+[tasks.sweep]
+description = "Compile each tests/sweep program with rmt, run it on the JVM and compare its output with kotlinc's build (cached); fails on a BAD program not in tests/sweep/known-bad.txt"
+depends = ["build"]
+run = "scripts/sweep.sh"
+
 [tasks.project-fast]
 description = "Compile and compare the http4k core project only (no diagnostic passes)"
 depends = ["build"]
@@ -77,8 +82,8 @@ description = "Formatting, lint and tests"
 depends = ["fmt-check", "lint", "test"]
 
 [tasks.gate]
-description = "Everything a commit needs, in one command: fmt check, clippy, tests (less the fixture test, which corpus-fast covers), corpus-fast, project-fast"
-depends = ["fmt-check", "lint", "test-gate", "corpus-fast", "project-fast"]
+description = "Everything a commit needs, in one command: fmt check, clippy, tests (less the fixture test, which corpus-fast covers), corpus-fast, project-fast, sweep"
+depends = ["fmt-check", "lint", "test-gate", "corpus-fast", "project-fast", "sweep"]
 
 [tasks.ref-versions]
 description = "Print the reference JVM toolchain (kotlinc, javac, gradle)"

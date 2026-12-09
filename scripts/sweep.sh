@@ -1,0 +1,96 @@
+#!/usr/bin/env bash
+# Run-time sweep: compile each program under tests/sweep (one file, a `main`) with rmt, RUN it on the
+# JVM, and compare what it prints with kotlinc's build of the same file. Byte equality is the bar
+# elsewhere (corpus-fast, project-fast); this check catches what those cannot see in a program that
+# is not a fixture yet: a VerifyError, a NoSuchMethodError, a wrong result.
+#
+# Each line: `ok-identical` (bytes equal to kotlinc), `ok-run` (prints the same, bytes differ: a row),
+# `refused` (rmt stops with an error: a row), `BAD` (runs differently or fails to load: wrong bytes,
+# the worst kind). The exit status is 1 when any program is BAD.
+#
+# kotlinc's classes and output are cached in the git common directory, keyed by the source and the
+# kotlinc version, so only rmt and the JVM run after the first time.
+#
+# usage: scripts/sweep.sh [file.kt...]
+set -uo pipefail
+source "$(dirname "$0")/env.sh"
+
+rmt=${RMT:-$PWD/target/release/rmt}
+if [[ -z ${RMT:-} ]]; then
+  if ! rmt=$(rmt_private_copy "$rmt"); then
+    echo "sweep: rmt binary not found at $PWD/target/release/rmt (run 'mise run build' first)" >&2
+    exit 2
+  fi
+  trap 'rm -f "$rmt"' EXIT
+fi
+work=${WORK:-$PWD/target/sweep}
+kotlinc_bin=$(command -v kotlinc)
+stdlib="$(dirname "$kotlinc_bin")/../lib/kotlin-stdlib.jar"
+kotlinc_version=$(cat "$(dirname "$kotlinc_bin")/../build.txt" 2> /dev/null || kotlinc -version 2>&1)
+cache=${RMT_SWEEP_CACHE:-$(git rev-parse --path-format=absolute --git-common-dir)/rmt-cache/sweep}
+if [[ $# -gt 0 ]]; then files=("$@"); else files=(tests/sweep/*.kt); fi
+
+one() {
+  local file=$1 name key entry out staging main
+  name=$(basename "$file" .kt)
+  # The file facade that holds `main`: the file name with its first letter upper-cased, then `Kt`
+  # (`s01.kt` is `S01Kt`).
+  main="$(tr '[:lower:]' '[:upper:]' <<< "${name:0:1}")${name:1}Kt"
+  key=$( { cat "$file"; echo "$kotlinc_version"; } | sha256sum | cut -d' ' -f1)
+  entry="$cache/$key"
+  if [[ ! -d $entry ]]; then
+    mkdir -p "$cache"
+    staging=$(mktemp -d "$cache/.staging.XXXXXX")
+    kotlinc "$file" -d "$staging/classes" > "$staging/kotlinc.log" 2>&1 || true
+    java -cp "$staging/classes:$stdlib" "$main" > "$staging/run.txt" 2>&1 || true
+    mv "$staging" "$entry" 2> /dev/null || rm -rf "$staging"
+  fi
+  if grep -q 'Could not find or load main class\|Error: Unable to initialize' "$entry/run.txt"; then
+    echo "$name BAD: kotlinc's own build does not run ($(head -c 100 "$entry/run.txt" | tr '\n' '|')): fix the program"
+    return
+  fi
+  out="$work/$name"
+  rm -rf "$out"
+  mkdir -p "$out/classes"
+  if ! "$rmt" "$file" -d "$out/classes" > "$out/rmt.log" 2>&1; then
+    echo "$name refused: $(grep -m1 . "$out/rmt.log" | cut -c1-120)"
+    return
+  fi
+  java -cp "$out/classes:$stdlib" "$main" > "$out/run.txt" 2>&1
+  if ! cmp -s "$out/run.txt" "$entry/run.txt"; then
+    echo "$name BAD: rmt printed [$(head -c 120 "$out/run.txt" | tr '\n' '|')], kotlinc's build [$(head -c 80 "$entry/run.txt" | tr '\n' '|')]"
+    return
+  fi
+  if diff -rq "$entry/classes" "$out/classes" > /dev/null 2>&1; then
+    echo "$name ok-identical"
+  else
+    echo "$name ok-run (bytes differ)"
+  fi
+}
+export -f one
+export rmt work stdlib kotlinc_version cache
+results=$(printf '%s\n' "${files[@]}" | xargs -P "$(getconf _NPROCESSORS_ONLN)" -I{} bash -c 'one "$@"' _ {} | sort)
+echo "$results"
+total=$(wc -l <<< "$results")
+for kind in ok-identical ok-run refused BAD; do
+  printf 'sweep: %-12s %4d/%d\n' "$kind" "$(grep -c " $kind" <<< "$results")" "$total"
+done
+# A BAD program must be listed in tests/sweep/known-bad.txt with its row; a listed program that is
+# no longer BAD must be removed from the list.
+known=tests/sweep/known-bad.txt
+status=0
+while read -r name _; do
+  if ! grep -q "^$name " "$known" 2> /dev/null; then
+    echo "sweep: NEW BAD $name (not in $known)"
+    status=1
+  fi
+done < <(grep ' BAD' <<< "$results")
+if [[ $# -eq 0 ]]; then
+  while read -r name row; do
+    if ! grep -q "^$name BAD" <<< "$results"; then
+      echo "sweep: $name is no longer BAD: remove it from $known (row $row)"
+      status=1
+    fi
+  done < <(grep -v '^#' "$known" | grep .)
+fi
+exit $status

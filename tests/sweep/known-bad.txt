@@ -1,0 +1,15 @@
+# Programs of tests/sweep that rmt compiles to bytes that fail at run time, each with its roadmap row.
+# `scripts/sweep.sh` (in `mise run gate`) fails on a BAD program not listed here, and on a listed
+# program that is no longer BAD (remove its line when the row fixes it).
+s02 15u1
+s09 15u2
+s15 15u3
+s19 15u4
+s27 15u5
+s60 15u5
+s50 15u6
+s41 15r45
+s42 15r45
+s61 15r45
+s63 15r45
+s64 15r45

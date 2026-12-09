@@ -70,6 +70,12 @@ rmt is a Rust port of the Kotlin/JVM compiler, modeled on
   tests/projects/http4k-core` (`mise run project-fast`, about 1.2 s). kotlinc's output is cached
   in the git common directory (`.git/rmt-cache/kotlinc/<hash of the inputs>`), shared by every
   worktree, so only rmt runs, also in a new worktree.
+- `scripts/sweep.sh` (`mise run sweep`, part of the gate, about 2 s) compiles each program in
+  `tests/sweep/` with rmt, RUNS it on the JVM and compares the output with kotlinc's build (cached
+  in the git common directory). Byte equality on the fixtures does not show a VerifyError in code
+  that no fixture covers; the sweep does. A BAD program must be listed in
+  `tests/sweep/known-bad.txt` with its row; remove the line when the row fixes it. Add a sweep
+  program for each new shape you lower, and run your probes with `java` too.
 - `mise run gate` runs every check a commit needs in one command; prefer it to running `ci`,
   `corpus-fast` and `project-fast` one by one.
 - Do not run the slow gates (`mise run corpus`, the full `mise run project`) unless the user asks.
