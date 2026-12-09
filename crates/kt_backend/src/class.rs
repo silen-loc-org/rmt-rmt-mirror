@@ -248,8 +248,18 @@ pub fn class<'a>(
             .map(|delegate| delegate_descriptor(&property.name, delegate))
             .transpose()?;
         let is_abstract = property.modality == Modality::Abstract;
+        // A `lateinit` property of an object (static field, `<clinit>`) or a private one is not lowered yet
+        // (row 15r19m): refused, not written.
+        if property.is_lateinit && (object || property.visibility == Visibility::Private) {
+            return Err(format!(
+                "class {name}: lateinit property {} in an object or private is not lowered yet (row 15r19m)",
+                property.name
+            ));
+        }
+        // A `lateinit` property always has its field, public for a non-private one (fixture `lateinit15r19m`).
         let has_field = !is_abstract
-            && (delegate.is_some()
+            && (property.is_lateinit
+                || delegate.is_some()
                 || property.constructor_parameter.is_some()
                 || checked.property_initializers.iter().any(|initialized| {
                     initialized.symbol.name == property.name && initialized.initializer.is_some()
@@ -294,7 +304,9 @@ pub fn class<'a>(
             } else {
                 0
             };
-            let visibility_access = if is_const && property.visibility != Visibility::Private {
+            let visibility_access = if (is_const || property.is_lateinit)
+                && property.visibility != Visibility::Private
+            {
                 op::ACC_PUBLIC
             } else {
                 op::ACC_PRIVATE
@@ -311,7 +323,10 @@ pub fn class<'a>(
                 signature,
                 constant: const_value,
                 visible_annotations: Vec::new(),
-                invisible_annotations: if is_const && property.visibility == Visibility::Private {
+                // A `lateinit` field has no nullability annotation (fixture `lateinit15r19m`).
+                invisible_annotations: if (is_const && property.visibility == Visibility::Private)
+                    || property.is_lateinit
+                {
                     Vec::new()
                 } else {
                     annotations
@@ -406,6 +421,10 @@ pub fn class<'a>(
                     0
                 }) | if property.is_var {
                     IS_VAR_BIT | HAS_SETTER_BIT
+                } else {
+                    0
+                } | if property.is_lateinit {
+                    LATEINIT_BIT
                 } else {
                     0
                 } | if has_constant_initializer(checked, &property.name) && !property.is_var {
@@ -2105,6 +2124,11 @@ fn getter_method<'a>(
     let start = code.new_label();
     code.mark(start);
     code.this_local(class, start);
+    // A getter's inline lambdas are methods named `_get_<name>_$lambda$n` of the class, and its markers
+    // are named after the property (derived from kotlinc output, fixture `getlambda15r19o`).
+    code.owner = class.to_owned();
+    code.function_name = format!("_get_{}_", property.name);
+    code.accessor_marker = Some(property.name.clone());
     match body {
         // A getter whose block has its own statements is a function body: its `return` returns from the
         // getter, and it has no value of its own on the stack (fixture `getmulti15r19l`). Its `field` is
@@ -2172,7 +2196,12 @@ fn getter_method<'a>(
                     descriptor.to_owned(),
                 ));
             }
-            code.return_value(descriptor);
+            // A `lateinit` getter checks its field for null (fixture `lateinit15r19m`).
+            if property.is_lateinit {
+                code::lateinit_getter_return(&mut code, &property.name, descriptor);
+            } else {
+                code.return_value(descriptor);
+            }
         }
     }
     let end = code.new_label();
@@ -5399,6 +5428,8 @@ pub fn visibility_bits(visibility: Visibility) -> i32 {
 const IS_VAR_BIT: i32 = 1 << 8;
 /// The `HAS_SETTER` flag of a property, which a `var` sets (the default flags are 518).
 const HAS_SETTER_BIT: i32 = 1 << 10;
+/// The `IS_LATEINIT` flag of a property.
+const LATEINIT_BIT: i32 = 1 << 12;
 
 /// The `Signature` of a field or a getter of a property type that is generic, or a type parameter.
 fn generic_property_signature(

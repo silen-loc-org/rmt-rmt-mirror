@@ -2132,6 +2132,26 @@ impl<'s, 'a> Checker<'s, 'a> {
         let Some(declaration) = symbol.declaration else {
             return Ok(symbol.ty.clone());
         };
+        // A `lateinit` property is a `var` with no initializer, delegate or accessor body (fixture
+        // `lateinit15r19m`); other shapes are refused, not written (row 15r19m).
+        if symbol.is_lateinit
+            && (!symbol.is_var
+                || declaration.initializer.is_some()
+                || declaration.delegate.is_some()
+                || declaration
+                    .getter
+                    .as_ref()
+                    .is_some_and(|g| g.body.is_some())
+                || declaration
+                    .setter
+                    .as_ref()
+                    .is_some_and(|s| s.body.is_some()))
+        {
+            return Err(format!(
+                "{}: this lateinit property is not lowered yet (row 15r19m)",
+                symbol.name
+            ));
+        }
         let saved_context = self.context.clone();
         let saved_tower = self.tower.clone();
         for (parameter, id) in declaration.type_parameters.iter().zip(&symbol.type_params) {
@@ -2313,18 +2333,14 @@ impl<'s, 'a> Checker<'s, 'a> {
                     && getter
                 {
                     // A getter block with its own statements: its `return` is the getter's target.
-                    let lambdas_before = self.lambda_keys.len();
                     let checked = self.block(block, expected_block.as_ref(), true)?;
                     let Expr::Block { statements, .. } = &checked else {
                         unreachable!("a block checks to a block")
                     };
-                    // A lambda in the block (an inline call's `this` capture, `run { field + 1 }`) is written
-                    // without kotlinc's `checkcast` of `this` (row 15r19o): refused until that is lowered.
-                    let lambda = self.lambda_keys.len() != lambdas_before;
                     // The last statement must not fall through: a `return`, a `throw`, or an `if`/`when`
                     // whose branches all return (type `Nothing`). Any other value is refused.
                     let ends = matches!(statements.last(), Some(fir::Statement::Expr(last)) if crate::relations::is_nothing(&last.ty()));
-                    if !ends || lambda {
+                    if !ends {
                         return Err(format!(
                             "{}: a custom getter body is not lowered yet (row 15r19l)",
                             symbol.name

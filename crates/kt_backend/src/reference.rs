@@ -1424,6 +1424,68 @@ fn primitive_owner(owner: &str) -> Option<(&'static str, &'static str)> {
     }
 }
 
+/// Whether a member of a primitive receiver has an intrinsic that a bound reference can call (row 15r35bt2):
+/// the arithmetic operators of `Int`, `Long` and `Double`, `compareTo` of `Int` and `Long`, and `toString`.
+fn primitive_member_supported(name: &str, prim: &str, descriptor: &str) -> bool {
+    match name {
+        "compareTo" => matches!((prim, descriptor), ("I", "(I)I") | ("J", "(J)I")),
+        "toString" => descriptor == "()Ljava/lang/String;" && matches!(prim, "I" | "J" | "D"),
+        _ => {
+            descriptor == format!("({prim}){prim}") && primitive_member_opcode(name, prim).is_some()
+        }
+    }
+}
+
+/// The JVM operator of an arithmetic member of a primitive receiver (`Int.plus` is `iadd`).
+// Kotlin: compiler/ir/backend.jvm/codegen/src/org/jetbrains/kotlin/backend/jvm/intrinsics/IrIntrinsicMethods.kt:binaryOp
+fn primitive_member_opcode(name: &str, prim: &str) -> Option<i32> {
+    Some(match (prim, name) {
+        ("I", "plus") => op::IADD,
+        ("I", "minus") => op::ISUB,
+        ("I", "times") => op::IMUL,
+        ("I", "div") => op::IDIV,
+        ("I", "rem") => op::IREM,
+        ("J", "plus") => op::LADD,
+        ("J", "minus") => op::LSUB,
+        ("J", "times") => op::LMUL,
+        ("J", "div") => op::LDIV,
+        ("J", "rem") => op::LREM,
+        ("D", "plus") => op::DADD,
+        ("D", "minus") => op::DSUB,
+        ("D", "times") => op::DMUL,
+        ("D", "div") => op::DDIV,
+        ("D", "rem") => op::DREM,
+        _ => return None,
+    })
+}
+
+/// The body of `invoke` for a bound member of a primitive receiver, after the unboxed receiver and the
+/// parameters are pushed: the intrinsic, not a call to `kotlin/Int` (which is not a runtime class).
+// Kotlin: compiler/ir/backend.jvm/lower/src/org/jetbrains/kotlin/backend/jvm/lower/FunctionReferenceLowering.kt:FunctionReferenceBuilder.createInvokeMethod
+fn primitive_member_operation(code: &mut Code<'_>, name: &str, prim: &str) {
+    match name {
+        "compareTo" => code.insn(Insn::Method(
+            op::INVOKESTATIC,
+            "kotlin/jvm/internal/Intrinsics".to_owned(),
+            "compare".to_owned(),
+            format!("({prim}{prim})I"),
+            false,
+        )),
+        "toString" => code.insn(Insn::Method(
+            op::INVOKESTATIC,
+            "java/lang/String".to_owned(),
+            "valueOf".to_owned(),
+            format!("({prim})Ljava/lang/String;"),
+            false,
+        )),
+        _ => {
+            code.op(
+                primitive_member_opcode(name, prim).expect("checked by primitive_member_supported")
+            )
+        }
+    }
+}
+
 fn reference_class<'a>(
     class: &ReferenceClass<'_, 'a>,
     facades: &Module<'a>,
@@ -1474,6 +1536,26 @@ fn reference_class<'a>(
         (None, None) => class.member_descriptor.to_owned(),
     };
     let descriptor = descriptor.as_str();
+    // A bound member of a primitive receiver (`n::plus`): the reference's owner is the wrapper's `TYPE`, and
+    // `invoke` is the member's intrinsic on the unboxed receiver field (row 15r35bt2).
+    let bound_primitive = if class.bound
+        && !class.constructor
+        && !class.is_static
+        && class.body.is_none()
+        && function.receiver.is_none()
+    {
+        primitive_owner(class.owner)
+    } else {
+        None
+    };
+    if let Some((_, prim)) = bound_primitive
+        && !primitive_member_supported(&jvm_name, prim, descriptor)
+    {
+        return Err(format!(
+            "{}: a bound reference to a member `{jvm_name}` of a primitive receiver is not lowered yet (row 15r35bt2)",
+            function.name
+        ));
+    }
     let member_return = if let Some(underlying) = &value_constructor {
         underlying.clone()
     } else if class.constructor {
@@ -1664,7 +1746,7 @@ fn reference_class<'a>(
         let receiver = init.anonymous_parameter("receiver0", OBJECT, start);
         init.insn(Insn::Var(op::ALOAD, i32::from(receiver)));
     }
-    if let Some((wrapper, _)) = primitive_receiver {
+    if let Some((wrapper, _)) = primitive_receiver.or(bound_primitive) {
         init.insn(Insn::Field(
             op::GETSTATIC,
             wrapper.to_owned(),
@@ -1769,6 +1851,9 @@ fn reference_class<'a>(
                 .filter(|descriptor| !is_reference(descriptor));
             if let Some(descriptor) = receiver_descriptor.filter(|_| bound_extension) {
                 crate::lambda::unbox_result(&mut invoke, &descriptor)?;
+            } else if let Some((_, prim)) = bound_primitive {
+                // The field is the boxed receiver: `checkcast Number`, `intValue` (`unbox_result`), as kotlinc has it.
+                crate::lambda::unbox_result(&mut invoke, prim)?;
             } else {
                 let receiver_class = match (&function.owner, &function.receiver) {
                     (Owner::Package { .. }, Some(Type::Class { id, .. })) => {
@@ -1818,6 +1903,8 @@ fn reference_class<'a>(
                     false,
                 ));
             }
+        } else if let Some((_, prim)) = bound_primitive {
+            primitive_member_operation(&mut invoke, &jvm_name, prim);
         } else if let Some((_, prim_desc)) = primitive_receiver
             && jvm_name == "toString"
             && descriptor == "()Ljava/lang/String;"

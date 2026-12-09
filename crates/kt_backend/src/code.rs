@@ -393,6 +393,10 @@ pub struct Code<'a> {
     /// When lowering an instance property initializer inside `<init>`, the JVM enclosing method
     /// (`<init>`) differs from `function_name` (the property name used for synthetic class naming).
     pub enclosing_method: Option<String>,
+    /// The name a method's inline markers are based on, when it is not `function_name`: a property's
+    /// getter names its markers after the property (`Box$y$r$1`, not `Box$_get_y_$r$1`; derived from
+    /// kotlinc output, fixture `getlambda15r19o`).
+    pub accessor_marker: Option<String>,
     /// The marker suffix of each inline lambda that encloses the code, innermost last: a lambda nested
     /// in an inline lambda's body is named after it (`MainKt$f$a$1$1`), not counted in the method.
     pub marker_scope: Vec<String>,
@@ -2071,7 +2075,9 @@ impl<'a> Code<'a> {
                         .clone()
                         .unwrap_or_else(|| lambda_class_name(&self.function_name))
                 } else {
-                    self.function_name.clone()
+                    self.accessor_marker
+                        .clone()
+                        .unwrap_or_else(|| self.function_name.clone())
                 };
                 // A constructor (its superclass call, an `init` block) names its local classes in
                 // the class's own scope (`FormField$1`, not `FormField$_init_$1`).
@@ -4694,7 +4700,7 @@ fn expression_inner<'a>(
         Expr::TypeOp {
             operator: kt_front::fir::TypeOperator::SafeAs,
             operand,
-            target: Type::Param { .. },
+            target: target @ Type::Param { .. },
             ..
         } => {
             let pushed = expression(code, facades, operand)?;
@@ -4702,6 +4708,21 @@ fn expression_inner<'a>(
                 return Err(
                     "a safe cast to a type parameter of a primitive is not lowered yet".to_owned(),
                 );
+            }
+            match reified_operand(code, facades, target) {
+                // Kotlin: compiler/backend/src/org/jetbrains/kotlin/codegen/inline/ReifiedTypeInliner.kt:processReifyMarker
+                // (operation 2 is `SAFE_AS`).
+                Some(ReifiedOperand::Marker(name)) => {
+                    emit_reified_marker(code, 2, &name);
+                    code.insn(Insn::Type(op::CHECKCAST, "java/lang/Object".to_owned()));
+                    return Ok(OBJECT_DESCRIPTOR.to_owned());
+                }
+                Some(ReifiedOperand::Bound(argument)) => {
+                    reified_cast(code, facades, &argument, true)?;
+                    // `as?` is nullable: a primitive's wrapper is the value.
+                    return Ok(format!("L{};", bound_class(&argument)?));
+                }
+                None => {}
             }
             let end = code.new_label();
             code.op(op::DUP);
@@ -4760,6 +4781,25 @@ fn expression_inner<'a>(
             let operand_nullable = !matches!(operand.as_ref(), Expr::GetLocal { .. } | Expr::This { .. })
                 || matches!(operand.ty(), Type::Flexible(..))
                 || is_nullable(&operand.ty());
+            match reified_operand(code, facades, target) {
+                // Kotlin: compiler/backend/src/org/jetbrains/kotlin/codegen/inline/ReifiedTypeInliner.kt:processReifyMarker
+                // (operation 1 is `AS`; the `checkcast Object` stays until inlining).
+                Some(ReifiedOperand::Marker(name)) => {
+                    emit_reified_marker(code, 1, &name);
+                    code.insn(Insn::Type(op::CHECKCAST, "java/lang/Object".to_owned()));
+                    return Ok(OBJECT_DESCRIPTOR.to_owned());
+                }
+                Some(ReifiedOperand::Bound(argument)) => {
+                    reified_cast(code, facades, &argument, false)?;
+                    let wanted = descriptor(&argument)?;
+                    if wanted.starts_with('L') {
+                        return Ok(wanted);
+                    }
+                    // A primitive `as Int` is the value of the wrapper, unboxed as the call's type.
+                    return crate::lambda::unbox_result(code, &wanted);
+                }
+                None => {}
+            }
             // An unchecked cast to a type parameter is only the cast to its erasure, with the null check
             // when the parameter's bound is not nullable (`invoke`'s `lensSet(..) as R` for `R : IN : Any`;
             // derived from kotlinc output: the message names the parameter and the function).
@@ -7348,6 +7388,48 @@ fn class_constant_name(descriptor: &str) -> String {
     .to_owned()
 }
 
+/// The `lateinit` check of a value on the stack: `Intrinsics.throwUninitializedPropertyAccessException(name)`
+/// with `aconst_null` in its place, after the value is popped (derived from kotlinc output, fixture
+/// `lateinit15r19m`).
+// Kotlin: compiler/ir/backend.jvm/lower/src/org/jetbrains/kotlin/backend/jvm/lower/LateinitLowering.kt:LateinitLowering
+fn lateinit_throw<'a>(code: &mut Code<'a>, name: &str) {
+    code.op(op::POP);
+    code.insn(Insn::Ldc(Constant::String(name.to_owned())));
+    code.insn(Insn::Method(
+        op::INVOKESTATIC,
+        "kotlin/jvm/internal/Intrinsics".to_owned(),
+        "throwUninitializedPropertyAccessException".to_owned(),
+        "(Ljava/lang/String;)V".to_owned(),
+        false,
+    ));
+    code.op(op::ACONST_NULL);
+}
+
+/// A read of a `lateinit` property's field outside its getter (a private top-level property, fixture
+/// `lateinit15r19m`): `dup; ifnonnull end; pop; ldc name; throw...; aconst_null; end:`.
+// Kotlin: compiler/ir/backend.jvm/lower/src/org/jetbrains/kotlin/backend/jvm/lower/LateinitLowering.kt:LateinitLowering
+pub fn lateinit_read_check<'a>(code: &mut Code<'a>, name: &str) {
+    let end = code.new_label();
+    code.op(op::DUP);
+    code.insn(Insn::Jump(op::IFNONNULL, end));
+    lateinit_throw(code, name);
+    code.mark(end);
+}
+
+/// The getter of a `lateinit` property with its field on the stack: the value is returned when it is
+/// not null, else the `lateinit` exception is thrown (`dup; ifnull L; areturn; L: pop; ldc; throw;
+/// aconst_null; areturn`, fixture `lateinit15r19m`).
+// Kotlin: compiler/ir/backend.jvm/lower/src/org/jetbrains/kotlin/backend/jvm/lower/LateinitLowering.kt:LateinitLowering
+pub fn lateinit_getter_return<'a>(code: &mut Code<'a>, name: &str, descriptor: &str) {
+    let null = code.new_label();
+    code.op(op::DUP);
+    code.insn(Insn::Jump(op::IFNULL, null));
+    code.return_value(descriptor);
+    code.mark(null);
+    lateinit_throw(code, name);
+    code.return_value(descriptor);
+}
+
 /// A read of a `val` of a source class. Inside the class it is the field (`getfield`); elsewhere the
 /// getter (`invokevirtual`).
 /// A top-level property: read from its field in the file that declares it, and through its getter
@@ -7384,6 +7466,19 @@ fn package_property<'a>(
         has_custom_getter(symbol)
             || (declaration.getter.is_some() && declaration.initializer.is_none())
     });
+    // A public `lateinit` property is read through its getter, which checks it (fixture `lateinit15r19m`).
+    let lateinit_getter =
+        symbol.is_lateinit && symbol.visibility != kt_front::symbols::Visibility::Private;
+    let computed = computed || lateinit_getter;
+    if symbol.is_lateinit
+        && symbol.visibility == kt_front::symbols::Visibility::Private
+        && (file != code.file || code.owner != facade)
+    {
+        return Err(format!(
+            "private lateinit property {} read from another class is not lowered yet (row 15r19m)",
+            symbol.name
+        ));
+    }
     if delegated && symbol.visibility == kt_front::symbols::Visibility::Private {
         // A private delegated property has no getter: its `Lazy` field is read, and its value unwrapped.
         code.insn(Insn::Field(
@@ -7425,6 +7520,10 @@ fn package_property<'a>(
             symbol.name.clone(),
             descriptor.clone(),
         ));
+        // A private `lateinit` field is checked where it is read (fixture `lateinit15r19m`).
+        if symbol.is_lateinit {
+            lateinit_read_check(code, &symbol.name);
+        }
     } else {
         code.insn(Insn::Method(
             op::INVOKESTATIC,
@@ -7537,6 +7636,27 @@ fn object_field_receiver<'a>(
 
 /// An assignment to a `var` of a source class: inside the class (on its `this`) the field is stored
 /// directly; any other value of the class goes through its setter, as kotlinc does.
+/// The receiver of an assignment to a member of its own class: an implicit `this` inside a lambda
+/// with a receiver (`apply { f = 2 }`) is the lambda's receiver, which is loaded from its own slot;
+/// any other `this` is the method's (derived from kotlinc output: `aload_2; iconst_2; putfield`).
+fn load_setter_receiver<'a>(
+    code: &mut Code<'a>,
+    facades: &Module<'a>,
+    receiver: &Expr<'a>,
+    owner: &ClassId,
+) -> Result<(), String> {
+    if let Expr::This {
+        target: kt_front::fir::ThisTarget::Receiver(_),
+        ..
+    } = receiver
+    {
+        expression(code, facades, receiver)?;
+        return Ok(());
+    }
+    load_this(code, owner)?;
+    Ok(())
+}
+
 fn set_source_property<'a>(
     code: &mut Code<'a>,
     facades: &Module<'a>,
@@ -7556,8 +7676,9 @@ fn set_source_property<'a>(
         is_object_class(&owner_name) && code.this_class.as_deref() == Some(owner_name.as_str());
     // A property with a custom setter is assigned through the setter, from inside its class too; a
     // private one is called without virtual dispatch (`invokespecial`, fixture `setbody15r19j`).
-    if has_custom_setter(symbol) && (inside || in_object) {
-        load_this(code, owner)?;
+    // A `lateinit` property is assigned through its setter from inside its class too (fixture `lateinit15r19m`).
+    if (has_custom_setter(symbol) || symbol.is_lateinit) && (inside || in_object) {
+        load_setter_receiver(code, facades, receiver, owner)?;
         let pushed = expression(code, facades, value)?;
         checkcast_parameter(code, value, &pushed, &symbol.ty)?;
         let private =
@@ -7598,7 +7719,7 @@ fn set_source_property<'a>(
         return Ok(());
     }
     if inside {
-        load_this(code, owner)?;
+        load_setter_receiver(code, facades, receiver, owner)?;
         let pushed = expression(code, facades, value)?;
         checkcast_parameter(code, value, &pushed, &symbol.ty)?;
         code.insn(Insn::Field(
@@ -7662,8 +7783,21 @@ fn set_package_property<'a>(
     let descriptor = descriptor(&symbol.ty)?;
     let pushed = expression(code, facades, value)?;
     checkcast_parameter(code, value, &pushed, &symbol.ty)?;
-    // A top-level property with a custom setter is assigned through the setter, in its file too.
-    if file == code.file && !has_custom_setter(symbol) {
+    // A private `lateinit` property is assigned in its own class only (fixture `lateinit15r19m`).
+    if symbol.is_lateinit
+        && symbol.visibility == kt_front::symbols::Visibility::Private
+        && (file != code.file || code.owner != facade)
+    {
+        return Err(format!(
+            "private lateinit property {} assigned from another class is not lowered yet (row 15r19m)",
+            symbol.name
+        ));
+    }
+    // A top-level property with a custom setter is assigned through the setter, in its file too. A public
+    // `lateinit` property is assigned through its setter, which kotlinc calls (fixture `lateinit15r19m`).
+    let lateinit_setter =
+        symbol.is_lateinit && symbol.visibility != kt_front::symbols::Visibility::Private;
+    if file == code.file && !has_custom_setter(symbol) && !lateinit_setter {
         code.insn(Insn::Field(
             op::PUTSTATIC,
             facade,
@@ -7968,11 +8102,13 @@ fn get_property<'a>(
     // since its code is copied into other classes.
     // A property with a custom getter is read through it, inside its class too, private or not: a private
     // getter with `invokespecial` (kotlinc, derived from kotlinc output, probes of `show() = y + 1`).
+    // A `lateinit` property is read through its getter inside its class too: the getter checks it (fixture `lateinit15r19m`).
     let through_getter = (code.public_inline
         && symbol.visibility != kt_front::symbols::Visibility::Private
         && matches!(receiver, Expr::This { .. })
         && code.this_class.as_deref() == Some(owner.as_str()))
-        || has_custom_getter(symbol);
+        || has_custom_getter(symbol)
+        || symbol.is_lateinit;
     let overriding = symbol
         .declaration
         .is_some_and(|d| d.modifiers.has("override"))
@@ -13924,6 +14060,36 @@ fn instance_test<'a>(
     if matches!(operand, Expr::Call { .. }) {
         code.drop_checkcast();
     }
+    match reified_operand(code, facades, target) {
+        // Kotlin: compiler/backend/src/org/jetbrains/kotlin/codegen/inline/ReifiedTypeInliner.kt:processReifyMarker
+        // (operation 3 is `IS`, the marker names the parameter; `instanceof Object` stays until inlining).
+        Some(ReifiedOperand::Marker(name)) => {
+            emit_reified_marker(code, 3, &name);
+            code.insn(Insn::Type(op::INSTANCEOF, "java/lang/Object".to_owned()));
+            return Ok(());
+        }
+        // Kotlin: compiler/backend/src/org/jetbrains/kotlin/codegen/inline/ReifiedTypeInliner.kt:generateIsCheck
+        // (derived from kotlinc output: a nullable argument tests `null` first, as `dup; ifnull; pop; iconst_1`).
+        Some(ReifiedOperand::Bound(argument)) => {
+            let class = bound_class(&argument)?;
+            if is_nullable(&argument) {
+                let otherwise = code.new_label();
+                let end = code.new_label();
+                code.op(op::DUP);
+                code.insn(Insn::Jump(op::IFNULL, otherwise));
+                code.insn(Insn::Type(op::INSTANCEOF, class));
+                code.insn(Insn::Jump(op::GOTO, end));
+                code.mark(otherwise);
+                code.op(op::POP);
+                code.push_int(1);
+                code.mark(end);
+            } else {
+                code.insn(Insn::Type(op::INSTANCEOF, class));
+            }
+            return Ok(());
+        }
+        None => {}
+    }
     let class = class_internal_name(target)?;
     if is_nullable(target) {
         let non_null = code.new_label();
@@ -13939,6 +14105,115 @@ fn instance_test<'a>(
     } else {
         code.insn(Insn::Type(op::INSTANCEOF, class));
     }
+    Ok(())
+}
+
+/// The target of an `is`, `as` or `as?` on a reified type parameter.
+enum ReifiedOperand {
+    /// The function is compiled on its own: kotlinc's marker names the parameter, and the check is of
+    /// `Object` until the function is inlined.
+    Marker(String),
+    /// The function is inlined with this type argument: the check is of its class.
+    Bound(Type),
+}
+
+/// The reified type parameter of an `is`/`as` target, or `None` for a type that is not reified (an
+/// unchecked `as T` of a non-reified `T` stays as it was).
+fn reified_operand(code: &Code<'_>, facades: &Module<'_>, target: &Type) -> Option<ReifiedOperand> {
+    let Type::Param { id, .. } = target else {
+        return None;
+    };
+    let name_of = |param: &TypeParamId| {
+        code.type_names
+            .iter()
+            .find(|(p, _)| p == param)
+            .map_or_else(|| "T".to_owned(), |(_, name)| name.clone())
+    };
+    match code
+        .reified
+        .iter()
+        .find(|(param, _)| param == id)
+        .map(|(_, arg)| arg.clone())
+    {
+        // A reified parameter of the function being compiled, forwarded to the inlined call (`enum<T>()`).
+        Some(Type::Param { id: outer, .. }) if facades.is_reified(outer) => {
+            Some(ReifiedOperand::Marker(name_of(&outer)))
+        }
+        Some(argument @ Type::Class { .. }) => Some(ReifiedOperand::Bound(argument)),
+        Some(_) => None,
+        None if facades.is_reified(*id) => Some(ReifiedOperand::Marker(name_of(id))),
+        None => None,
+    }
+}
+
+/// `reifiedOperationMarker(operation, name)`: the operation id (`AS` 1, `SAFE_AS` 2, `IS` 3), then the
+/// parameter's name (kotlinc's `ReifiedTypeInliner.kt:processReifyMarker`).
+fn emit_reified_marker(code: &mut Code<'_>, operation: i32, name: &str) {
+    code.push_int(operation);
+    code.reified_marker = true;
+    code.insn(Insn::Ldc(Constant::String(name.to_owned())));
+    code.insn(Insn::Method(
+        op::INVOKESTATIC,
+        "kotlin/jvm/internal/Intrinsics".to_owned(),
+        "reifiedOperationMarker".to_owned(),
+        "(ILjava/lang/String;)V".to_owned(),
+        false,
+    ));
+}
+
+/// The class of a reified type argument: a primitive is its wrapper (`Int` is `java/lang/Integer`).
+fn bound_class(argument: &Type) -> Result<String, String> {
+    let descriptor = descriptor(argument)?;
+    if descriptor.starts_with('L') {
+        class_internal_name(argument)
+    } else {
+        Ok(class_constant_name(&descriptor))
+    }
+}
+
+/// The check of an inlined `as` (`safe` false) or `as?` (`safe` true) to a reified type argument's class:
+/// `as` throws on `null` for a non-null argument, `as?` pushes `null` for a value that is not one (derived
+/// from kotlinc output; the exception's message names the type).
+fn reified_cast(
+    code: &mut Code<'_>,
+    facades: &Module<'_>,
+    argument: &Type,
+    safe: bool,
+) -> Result<(), String> {
+    let class = bound_class(argument)?;
+    if safe {
+        let found = code.new_label();
+        code.op(op::DUP);
+        code.insn(Insn::Type(op::INSTANCEOF, class.clone()));
+        code.insn(Insn::Jump(op::IFNE, found));
+        code.op(op::POP);
+        code.op(op::ACONST_NULL);
+        code.mark(found);
+    } else if !is_nullable(argument) {
+        let found = code.new_label();
+        let message = format!(
+            "null cannot be cast to non-null type {}",
+            kotlin_name(argument, code, facades)?
+        );
+        code.op(op::DUP);
+        code.insn(Insn::Jump(op::IFNONNULL, found));
+        code.insn(Insn::Type(
+            op::NEW,
+            "java/lang/NullPointerException".to_owned(),
+        ));
+        code.op(op::DUP);
+        code.insn(Insn::Ldc(Constant::String(message)));
+        code.insn(Insn::Method(
+            op::INVOKESPECIAL,
+            "java/lang/NullPointerException".to_owned(),
+            "<init>".to_owned(),
+            "(Ljava/lang/String;)V".to_owned(),
+            false,
+        ));
+        code.op(op::ATHROW);
+        code.mark(found);
+    }
+    code.insn(Insn::Type(op::CHECKCAST, class));
     Ok(())
 }
 

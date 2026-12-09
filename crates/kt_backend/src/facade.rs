@@ -238,9 +238,14 @@ pub fn class<'a>(
         // A property written with `get() = expr` and no initializer has no field: its getter computes the value.
         let computed = property.getter.is_some() && property.initializer.is_none();
         if !computed {
+            // A non-private `lateinit` field is public, with no nullability annotation (fixture `lateinit15r19m`).
+            let lateinit_public =
+                property.symbol.is_lateinit && property.symbol.visibility != Visibility::Private;
             fields.push(FieldNode {
                 // A `var`'s field is not final.
-                access: if property.symbol.is_var {
+                access: if lateinit_public {
+                    op::ACC_PUBLIC | op::ACC_STATIC
+                } else if property.symbol.is_var {
                     op::ACC_PRIVATE | op::ACC_STATIC
                 } else {
                     op::ACC_PRIVATE | op::ACC_STATIC | op::ACC_FINAL
@@ -250,10 +255,14 @@ pub fn class<'a>(
                 signature: generic_property_signature(&property.symbol.ty, &[])?,
                 constant: None,
                 visible_annotations: Vec::new(),
-                invisible_annotations: nullability(&property.symbol.ty)
-                    .map(annotation)
-                    .into_iter()
-                    .collect(),
+                invisible_annotations: if property.symbol.is_lateinit {
+                    Vec::new()
+                } else {
+                    nullability(&property.symbol.ty)
+                        .map(annotation)
+                        .into_iter()
+                        .collect()
+                },
             });
         }
         // A private property has no getter; with a custom setter it has the setter alone, private
@@ -424,6 +433,7 @@ pub fn class<'a>(
                 is_const,
                 internal: property.symbol.visibility == Visibility::Internal,
                 mutable: property.symbol.is_var,
+                lateinit: property.symbol.is_lateinit,
                 setter: (property.symbol.is_var
                     && (!private || code::has_custom_setter(&property.symbol))
                     && (!code::private_setter(&property.symbol)
@@ -746,11 +756,14 @@ fn property_getter<'a>(
         }
     }
     // A getter whose block has its own statements returns from its own `return`s (fixture `getmulti15r19l`).
-    let block_getter = matches!(&property.getter, Some(Expr::Block { .. }));
+    // A `lateinit` getter returns its checked field itself (fixture `lateinit15r19m`).
+    let block_getter = matches!(&property.getter, Some(Expr::Block { .. }))
+        || (property.symbol.is_lateinit && property.getter.is_none());
     match &property.getter {
         Some(Expr::Block { statements, .. }) => {
             code.owner = facade.to_owned();
             code.function_name = format!("_get_{}_", property.symbol.name);
+            code.accessor_marker = Some(property.symbol.name.clone());
             code.enclosing_method = Some(name.clone());
             code.function_descriptor = method_descriptor.clone();
             if let Origin::Source { file } = &property.symbol.origin {
@@ -773,6 +786,7 @@ fn property_getter<'a>(
         Some(getter) => {
             code.owner = facade.to_owned();
             code.function_name = format!("_get_{}_", property.symbol.name);
+            code.accessor_marker = Some(property.symbol.name.clone());
             code.enclosing_method = Some(name.clone());
             code.function_descriptor = method_descriptor.clone();
             if let Origin::Source { file } = &property.symbol.origin {
@@ -810,6 +824,9 @@ fn property_getter<'a>(
                 property.symbol.name.clone(),
                 descriptor.to_owned(),
             ));
+            if property.symbol.is_lateinit {
+                code::lateinit_getter_return(&mut code, &property.symbol.name, descriptor);
+            }
         }
     }
     if !block_getter {

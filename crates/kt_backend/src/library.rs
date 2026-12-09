@@ -3416,6 +3416,28 @@ fn expand_call<'a>(
                         ));
                         pushed
                     }
+                    // A class `this` given as the extension receiver of an inline lambda's function that
+                    // reads its receiver once (`run { }`, `let { }`, `this.run { }`) is cast where it is
+                    // stored into the lambda's receiver. A body that returns its receiver (`apply`, `also`)
+                    // stores it uncast and casts the copy into the lambda (the `stored_erased` path).
+                    // Derived from kotlinc output: `aload_0; checkcast A; astore_2` for `run { f + 1 }`.
+                    Expr::This {
+                        target: kt_front::fir::ThisTarget::Class(_),
+                        ..
+                    } if pushed.starts_with('L')
+                        && pushed != OBJECT
+                        && erasure == OBJECT
+                        && function.receiver.is_some()
+                        && !lambda_slots.is_empty()
+                        && loads.get(&slot_of[index]) == Some(&1)
+                        && !returns_receiver(&library.code, Some(slot_of[index])) =>
+                    {
+                        code.insn(Insn::Type(
+                            op::CHECKCAST,
+                            pushed[1..pushed.len() - 1].to_owned(),
+                        ));
+                        pushed
+                    }
                     // An inline call's value is left as its expansion leaves it: the erased value
                     // given for an erased parameter is not cast (`m[k] = v.ifEmpty { null }`,
                     // derived from kotlinc output).

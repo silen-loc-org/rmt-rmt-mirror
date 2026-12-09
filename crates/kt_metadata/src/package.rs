@@ -752,6 +752,8 @@ pub struct PackagePropertySignature {
     pub internal: bool,
     /// Whether the property is a `var`, which has a setter (`IS_VAR` and `HAS_SETTER`).
     pub mutable: bool,
+    /// Whether the property is `lateinit` (the `IS_LATEINIT` flag, bit 12).
+    pub lateinit: bool,
     /// The setter of a `var` that has one (not a `private set`), its name and descriptor.
     pub setter: Option<(String, String)>,
     /// The flags of a setter that is not the default (`private set` of a wider property): `66` for a
@@ -916,6 +918,7 @@ fn facade_property_message(
         } else {
             0
         }
+        | if property.lateinit { 1 << 12 } else { 0 }
         | if property.delegated { 1 << 15 } else { 0 };
     if flags != PROPERTY_DEFAULT_FLAGS {
         message.int32(FIELD_PROPERTY_FLAGS, flags);
