@@ -3843,10 +3843,19 @@ impl<'s, 'a> Checker<'s, 'a> {
                         found.properties.into_iter().find(|p| p.receiver.is_none())
                     {
                         let property_type = self.property_type(&property)?;
-                        let ty = Type::class(
-                            ClassId::new("kotlin.reflect", "KProperty0"),
-                            vec![TypeArg::Type(Variance::Out, property_type)],
-                        );
+                        // A `var` is a `KMutableProperty0`, invariant in its type. Kotlin: compiler/fir (a
+                        // property reference to a mutable property).
+                        let ty = if property.is_var {
+                            Type::class(
+                                ClassId::new("kotlin.reflect", "KMutableProperty0"),
+                                vec![TypeArg::Type(Variance::Invariant, property_type)],
+                            )
+                        } else {
+                            Type::class(
+                                ClassId::new("kotlin.reflect", "KProperty0"),
+                                vec![TypeArg::Type(Variance::Out, property_type)],
+                            )
+                        };
                         return Ok(Expr::CallableReference {
                             target: crate::fir::CallableTarget::Property(property),
                             bound: None,

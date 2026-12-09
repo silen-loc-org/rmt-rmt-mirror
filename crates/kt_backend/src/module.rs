@@ -615,28 +615,46 @@ impl<'a> Module<'a> {
                 )
             })
             .collect();
+        // The `const val`s of the module, each read by the next: `const val B = A + 1` needs `A`, so
+        // the values are found in rounds until none is new.
         let mut const_values: HashMap<(String, String), kt_asm::symbols::Constant> = HashMap::new();
-        for (file_index, properties) in check.properties.iter().enumerate() {
-            let owner = facades[file_index].clone();
-            for property in properties {
-                if crate::code::is_const_property(&property.symbol)
-                    && let Some(initializer) = &property.initializer
-                    && let Some(value) = crate::code::const_property_value(initializer)
-                {
-                    const_values.insert((owner.clone(), property.symbol.name.clone()), value);
+        loop {
+            let mut found = Vec::new();
+            {
+                let lookup = |symbol: &kt_front::symbols::PropertySymbol<'_>| {
+                    crate::code::const_key(symbol, &|file| facades[file].clone())
+                        .and_then(|key| const_values.get(&key).cloned())
+                };
+                for (file_index, properties) in check.properties.iter().enumerate() {
+                    let owner = facades[file_index].clone();
+                    for property in properties {
+                        if crate::code::is_const_property(&property.symbol)
+                            && let Some(initializer) = &property.initializer
+                            && let Some(value) =
+                                crate::code::const_property_value_in(initializer, &lookup)
+                        {
+                            found.push(((owner.clone(), property.symbol.name.clone()), value));
+                        }
+                    }
+                }
+                for class in check.classes.iter().flatten() {
+                    let owner = class.symbol.id.internal_name();
+                    for property in &class.property_initializers {
+                        if crate::code::is_const_property(&property.symbol)
+                            && let Some(initializer) = &property.initializer
+                            && let Some(value) =
+                                crate::code::const_property_value_in(initializer, &lookup)
+                        {
+                            found.push(((owner.clone(), property.symbol.name.clone()), value));
+                        }
+                    }
                 }
             }
-        }
-        for class in check.classes.iter().flatten() {
-            let owner = class.symbol.id.internal_name();
-            for property in &class.property_initializers {
-                if crate::code::is_const_property(&property.symbol)
-                    && let Some(initializer) = &property.initializer
-                    && let Some(value) = crate::code::const_property_value(initializer)
-                {
-                    const_values.insert((owner.clone(), property.symbol.name.clone()), value);
-                }
+            found.retain(|(key, _)| !const_values.contains_key(key));
+            if found.is_empty() {
+                break;
             }
+            const_values.extend(found);
         }
         let class_hierarchy: HashMap<String, (Vec<TypeParamId>, Vec<Type>)> = check
             .classes
@@ -1718,13 +1736,22 @@ impl<'a> Module<'a> {
         let mut files = self.files.borrow_mut();
         let lines = &mut files[file];
         for run in runs {
-            lines.ranges.push(InlineRange {
-                file: run.source,
-                first: run.first,
-                count: run.count,
-                virt: run.virt,
-                call_line,
-            });
+            // A run that starts at a range of an earlier expansion grows that range (`BodyLines::extendable`).
+            match lines.ranges.iter_mut().find(|range| {
+                range.file == run.source
+                    && range.first == run.first
+                    && range.virt == run.virt
+                    && range.call_line == call_line
+            }) {
+                Some(range) => range.count = range.count.max(run.count),
+                None => lines.ranges.push(InlineRange {
+                    file: run.source,
+                    first: run.first,
+                    count: run.count,
+                    virt: run.virt,
+                    call_line,
+                }),
+            }
             lines.next.set(lines.next.get().max(run.virt + run.count));
         }
     }

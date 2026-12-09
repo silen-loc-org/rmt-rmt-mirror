@@ -115,6 +115,18 @@ impl BodyLines {
             .map(|range| range.virt + (line - range.first))
     }
 
+    /// The last committed range of the source, when it is the last one allocated (ends at `next`), has this
+    /// call line, and `line` is at most 10 lines past its end: the range grows over the lines in between.
+    // Kotlin: compiler/backend.common.jvm/src/org/jetbrains/kotlin/codegen/inline/SMAP.kt:mapNewLineNumber
+    fn extendable(&self, line: u32, next: u32) -> Option<crate::module::InlineRange> {
+        let last = *self.committed.last()?;
+        (last.call_line == self.call_line
+            && last.virt + last.count == next
+            && line >= last.first
+            && line - last.first < last.count + 10)
+            .then_some(last)
+    }
+
     /// Whether a source line of the body has its virtual line already.
     fn is_mapped(&self, line: u32) -> bool {
         self.map.contains_key(&line)
@@ -144,6 +156,11 @@ impl BodyLines {
         let next = self.counter.get();
         let saved = self.runs.clone();
         let committed = self.committed_virt(line);
+        let extend = if self.runs.is_empty() {
+            self.extendable(line, next)
+        } else {
+            None
+        };
         // A later line of the body extends the run that is the last one allocated, over the lines in between
         // (which have no code), as kotlinc's ranges do.
         let virt = match self.runs.last_mut() {
@@ -155,6 +172,17 @@ impl BodyLines {
                 self.map.insert(line, virt);
                 self.last = None;
                 return virt;
+            }
+            _ if let Some(range) = extend => {
+                // The file's last range, from an earlier expansion, grows: this body's run starts at its
+                // first line, and `commit_runs` extends the range instead of adding one.
+                self.runs.push(LineRun {
+                    source: self.source,
+                    first: range.first,
+                    count: line - range.first + 1,
+                    virt: range.virt,
+                });
+                range.virt + (line - range.first)
             }
             _ => {
                 self.runs.push(LineRun {
@@ -6017,6 +6045,11 @@ fn template<'a>(
     parts: &[&Expr<'a>],
     template_line: u32,
 ) -> Result<String, String> {
+    // A template whose parts are all compile-time constants is one `ldc`, also a single part.
+    if let Some(text) = constant_text(facades, parts) {
+        code.insn(Insn::Ldc(Constant::String(text)));
+        return Ok("Ljava/lang/String;".to_owned());
+    }
     if let [single] = parts {
         let descriptor = expression(code, facades, single)?;
         let parameter = if descriptor == "I" {
@@ -6031,47 +6064,6 @@ fn template<'a>(
             format!("({parameter})Ljava/lang/String;"),
             false,
         ));
-        return Ok("Ljava/lang/String;".to_owned());
-    }
-    // Fold a string template whose parts are all compile-time string constants (including
-    // `const val` references) into a single `ldc`, as kotlinc's `ConstEvaluationLowering` does.
-    let mut folded = String::new();
-    let mut all_const = true;
-    for part in parts {
-        match part {
-            Expr::Const {
-                value: kt_front::fir::Constant::String(s),
-                ..
-            } => folded.push_str(s),
-            Expr::GetProperty {
-                property: kt_front::fir::PropertyTarget::Property(symbol),
-                extension: None,
-                ..
-            } if is_const_property(symbol) => {
-                let owner_key = match (&symbol.owner, &symbol.origin) {
-                    (Owner::Class(class), _) => Some(class.internal_name()),
-                    (Owner::Package { .. }, Origin::Source { file }) => {
-                        Some(facades[*file].clone())
-                    }
-                    _ => None,
-                };
-                if let Some(owner_key) = owner_key
-                    && let Some(Constant::String(s)) = facades.const_value(&owner_key, &symbol.name)
-                {
-                    folded.push_str(&s);
-                } else {
-                    all_const = false;
-                    break;
-                }
-            }
-            _ => {
-                all_const = false;
-                break;
-            }
-        }
-    }
-    if all_const {
-        code.insn(Insn::Ldc(Constant::String(folded)));
         return Ok("Ljava/lang/String;".to_owned());
     }
     let builder = "java/lang/StringBuilder";
@@ -6289,6 +6281,107 @@ pub fn is_const_property(property: &kt_front::symbols::PropertySymbol<'_>) -> bo
         .is_some_and(|declaration| declaration.modifiers.has("const"))
 }
 
+/// The text of a string template whose parts are all compile-time constants (literals, `const val`
+/// references, constant `Int` expressions), which kotlinc folds into one `ldc`.
+/// Kotlin: compiler/ir/ir.interpreter/src/org/jetbrains/kotlin/ir/interpreter/transformer/IrConstTransformer.kt:runConstOptimizations
+/// (the pass; the string conversion of each constant type is derived from kotlinc 2.4.21 output).
+fn constant_text(facades: &Module<'_>, parts: &[&Expr<'_>]) -> Option<String> {
+    let lookup = |symbol: &kt_front::symbols::PropertySymbol<'_>| {
+        const_key(symbol, &|file| facades[file].clone())
+            .and_then(|(owner, name)| facades.const_value(&owner, &name))
+    };
+    parts
+        .iter()
+        .map(|part| constant_part_in(part, &lookup))
+        .collect()
+}
+
+/// The text of one constant part, as kotlinc's string conversion writes it.
+fn constant_part_in(part: &Expr<'_>, lookup: ConstLookup<'_>) -> Option<String> {
+    match part {
+        Expr::Const { value, .. } => literal_text(value),
+        Expr::GetProperty {
+            property: kt_front::fir::PropertyTarget::Property(symbol),
+            extension: None,
+            ..
+        } if is_const_property(symbol) => {
+            constant_value_text(&lookup(symbol)?, &descriptor(&symbol.ty).ok()?)
+        }
+        // An `Int` expression of constants (`B + 1`), folded like `Int` literals.
+        Expr::Call { .. } => constant_int_with(part, lookup).map(|n| n.to_string()),
+        _ => None,
+    }
+}
+
+/// The string conversion of a literal; `None` for a null or a non-finite floating point value.
+fn literal_text(value: &kt_front::fir::Constant) -> Option<String> {
+    use kt_front::fir::Constant as Literal;
+    Some(match value {
+        Literal::String(s) => s.clone(),
+        Literal::Int(n) => n.to_string(),
+        Literal::Short(n) => n.to_string(),
+        Literal::Byte(n) => n.to_string(),
+        Literal::Long(n) => n.to_string(),
+        Literal::Char(c) => char::from_u32(u32::from(*c))?.to_string(),
+        Literal::Boolean(b) => b.to_string(),
+        Literal::Double(d) => java_double_text(*d)?,
+        Literal::Float(f) => java_float_text(*f)?,
+        Literal::Null => return None,
+    })
+}
+
+/// The string conversion of a `const val` by its `ConstantValue` and its descriptor (`ty`), since
+/// `Char`, `Short`, `Byte` and `Boolean` are stored as `Int`.
+fn constant_value_text(value: &Constant, ty: &str) -> Option<String> {
+    Some(match (value, ty) {
+        (Constant::String(s), _) => s.clone(),
+        (Constant::Int(n), "C") => char::from_u32(u32::try_from(*n).ok()?)?.to_string(),
+        (Constant::Int(n), "Z") => (*n != 0).to_string(),
+        (Constant::Int(n), "I" | "S" | "B") => n.to_string(),
+        (Constant::Long(n), "J") => n.to_string(),
+        (Constant::Float(f), "F") => java_float_text(*f)?,
+        (Constant::Double(d), "D") => java_double_text(*d)?,
+        _ => return None,
+    })
+}
+
+/// `Double.toString`: the shortest digits that read back, plain for `1e-3 <= |v| < 1e7`, else
+/// `d.dddE<exp>`. Kotlin: derived from kotlinc output (`"d=" + 1.5` is `ldc "d=1.5"`).
+fn java_double_text(value: f64) -> Option<String> {
+    value
+        .is_finite()
+        .then(|| java_fp_text(&format!("{:e}", value.abs()), value.is_sign_negative()))
+}
+
+/// `Float.toString`, the same rule as `java_double_text` on the `f32` digits.
+fn java_float_text(value: f32) -> Option<String> {
+    value
+        .is_finite()
+        .then(|| java_fp_text(&format!("{:e}", value.abs()), value.is_sign_negative()))
+}
+
+fn java_fp_text(scientific: &str, negative: bool) -> String {
+    let (mantissa, exponent) = scientific.split_once('e').unwrap_or((scientific, "0"));
+    let exponent: i32 = exponent.parse().unwrap_or(0);
+    let digits: String = mantissa.chars().filter(|c| *c != '.').collect();
+    let sign = if negative { "-" } else { "" };
+    if (-3..7).contains(&exponent) {
+        if exponent >= 0 {
+            let int_len = exponent as usize + 1;
+            let mut padded = digits;
+            while padded.len() < int_len + 1 {
+                padded.push('0');
+            }
+            format!("{sign}{}.{}", &padded[..int_len], &padded[int_len..])
+        } else {
+            format!("{sign}0.{}{}", "0".repeat((-exponent - 1) as usize), digits)
+        }
+    } else {
+        let rest = if digits.len() > 1 { &digits[1..] } else { "0" };
+        format!("{sign}{}.{rest}E{exponent}", &digits[..1])
+    }
+}
+
 /// Whether a property declaration or constructor parameter has the `@JvmField` annotation.
 pub fn is_jvm_field(property: &kt_front::symbols::PropertySymbol<'_>) -> bool {
     property.is_jvm_field
@@ -6383,8 +6476,26 @@ fn fold_string_trim(name: &str, text: &str, args: &[Argument<'_>]) -> Option<Str
     }
 }
 
+/// Resolves the value of a `const val` that an initializer reads, if it is already known.
+pub type ConstLookup<'l> = &'l dyn Fn(&kt_front::symbols::PropertySymbol<'_>) -> Option<Constant>;
+
+/// The key of a property's value in the module's constant table: its owner and name. A top-level
+/// property is owned by its file facade (`file_facade` gives it by file index).
+pub fn const_key(
+    symbol: &kt_front::symbols::PropertySymbol<'_>,
+    file_facade: &dyn Fn(usize) -> String,
+) -> Option<(String, String)> {
+    let owner = match (&symbol.owner, &symbol.origin) {
+        (Owner::Class(class), _) => class.internal_name(),
+        (Owner::Package { .. }, Origin::Source { file }) => file_facade(*file),
+        _ => return None,
+    };
+    Some((owner, symbol.name.clone()))
+}
+
 /// The JVM `ConstantValue` of a `const val`'s initializer, if it can be folded at compile time.
-pub fn const_property_value(expr: &Expr<'_>) -> Option<Constant> {
+/// The `const val`s it reads are resolved by `lookup`, so `const val B = A + 1` needs `A`.
+pub fn const_property_value_in(expr: &Expr<'_>, lookup: ConstLookup<'_>) -> Option<Constant> {
     match expr {
         Expr::Const { value, .. } => match value {
             kt_front::fir::Constant::Int(n) => Some(Constant::Int(*n)),
@@ -6401,17 +6512,53 @@ pub fn const_property_value(expr: &Expr<'_>) -> Option<Constant> {
         Expr::Template { parts, .. } => {
             let mut text = String::new();
             for part in parts {
-                match part {
-                    Expr::Const {
-                        value: kt_front::fir::Constant::String(s),
-                        ..
-                    } => text.push_str(s),
-                    _ => return None,
-                }
+                text.push_str(&constant_part_in(part, lookup)?);
             }
             Some(Constant::String(text))
         }
-        _ => constant_int(expr).map(Constant::Int),
+        Expr::GetProperty {
+            property: kt_front::fir::PropertyTarget::Property(symbol),
+            extension: None,
+            ..
+        } if is_const_property(symbol) => lookup(symbol),
+        _ => constant_int_with(expr, lookup).map(Constant::Int),
+    }
+}
+
+/// The `Int` value of a constant expression whose `const val`s are resolved by `lookup`.
+fn constant_int_with(expr: &Expr<'_>, lookup: ConstLookup<'_>) -> Option<i32> {
+    match expr {
+        Expr::Const {
+            value: kt_front::fir::Constant::Int(number),
+            ..
+        } => Some(*number),
+        Expr::GetProperty {
+            property: kt_front::fir::PropertyTarget::Property(symbol),
+            extension: None,
+            ..
+        } if is_const_property(symbol) => match lookup(symbol)? {
+            Constant::Int(n) => Some(n),
+            _ => None,
+        },
+        Expr::Call {
+            function,
+            dispatch: Some(left),
+            extension: None,
+            args,
+            safe: false,
+            ..
+        } if matches!(&function.owner, Owner::Class(class) if class.internal_name() == "kotlin/Int") =>
+        {
+            let [Argument::Value(right)] = args.as_slice() else {
+                return None;
+            };
+            int_binary(
+                &function.name,
+                constant_int_with(left, lookup)?,
+                constant_int_with(right, lookup)?,
+            )
+        }
+        _ => None,
     }
 }
 
@@ -6434,6 +6581,25 @@ pub fn push_constant(code: &mut Code<'_>, constant: &Constant, descriptor: &str)
             code.insn(Insn::Ldc(Constant::String(s.clone())));
         }
         other => code.insn(Insn::Ldc(other.clone())),
+    }
+}
+
+/// The `Int` operator `name` on two constants, as the JVM computes it (wrapping, shift distance masked).
+/// Kotlin: compiler/frontend.common/src/org/jetbrains/kotlin/resolve/constants/evaluate/OperationsMapGenerated.kt:evalBinaryOp
+fn int_binary(name: &str, left: i32, right: i32) -> Option<i32> {
+    match name {
+        "plus" => Some(left.wrapping_add(right)),
+        "minus" => Some(left.wrapping_sub(right)),
+        "times" => Some(left.wrapping_mul(right)),
+        "div" if right != 0 => Some(left.wrapping_div(right)),
+        "rem" if right != 0 => Some(left.wrapping_rem(right)),
+        "shl" => Some(left.wrapping_shl(right as u32)),
+        "shr" => Some(left.wrapping_shr(right as u32)),
+        "ushr" => Some((left as u32).wrapping_shr(right as u32) as i32),
+        "and" => Some(left & right),
+        "or" => Some(left | right),
+        "xor" => Some(left ^ right),
+        _ => None,
     }
 }
 
@@ -6501,22 +6667,7 @@ fn constant_int_in(expr: &Expr<'_>, facades: Option<&Module<'_>>) -> Option<i32>
                 constant_int_in(left, facades)?,
                 constant_int_in(right, facades)?,
             );
-            // Kotlin: compiler/frontend.common/src/org/jetbrains/kotlin/resolve/constants/evaluate/OperationsMapGenerated.kt:evalBinaryOp
-            // (`Int` `shl`/`shr`/`ushr`/`and`/`or`/`xor` as on the JVM: the shift distance is masked to 5 bits).
-            match function.name.as_str() {
-                "plus" => Some(left.wrapping_add(right)),
-                "minus" => Some(left.wrapping_sub(right)),
-                "times" => Some(left.wrapping_mul(right)),
-                "div" if right != 0 => Some(left.wrapping_div(right)),
-                "rem" if right != 0 => Some(left.wrapping_rem(right)),
-                "shl" => Some(left.wrapping_shl(right as u32)),
-                "shr" => Some(left.wrapping_shr(right as u32)),
-                "ushr" => Some((left as u32).wrapping_shr(right as u32) as i32),
-                "and" => Some(left & right),
-                "or" => Some(left | right),
-                "xor" => Some(left ^ right),
-                _ => None,
-            }
+            int_binary(&function.name, left, right)
         }
         _ => None,
     }
@@ -11042,7 +11193,7 @@ fn println<'a>(
     let inlined_value = matches!(
         value,
         Expr::Call { function, .. }
-            if function.flags.inline && matches!(function.origin, kt_front::symbols::Origin::Source { .. })
+            if function.flags.inline
     );
     if is_primitive_int(&pushed)
         || matches!(pushed.as_str(), "J" | "D")
@@ -11056,7 +11207,11 @@ fn println<'a>(
             code.drop_line_at_end(line);
         }
         code.store(&pushed, temporary);
-        if is_control_flow(value) || inlined_value {
+        if inlined_value {
+            // kotlinc marks the call's line again after an inline expansion (`line 2: 10` at
+            // `getstatic`, derived from kotlinc output of `println("x".apply { })`).
+            code.line_again(line);
+        } else if is_control_flow(value) {
             code.line(line);
         }
         out(code);

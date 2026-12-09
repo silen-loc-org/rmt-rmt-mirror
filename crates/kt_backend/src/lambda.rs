@@ -57,10 +57,14 @@ fn invoke_implementor<'a>(
         }
         // A property reference typed `KProperty1` is called through its own `invoke`, which the
         // interface declares (unlike the synthetic `KFunctionN`). Derived from kotlinc output
-        // (fixture `propref15r19c`: `KProperty1.invoke`, `KMutableProperty1.invoke`).
-        Some(class @ ("kotlin/reflect/KProperty1" | "kotlin/reflect/KMutableProperty1")) => {
-            class.to_owned()
-        }
+        // (fixture `propref15r19c`: `KProperty1.invoke`, `KMutableProperty1.invoke`; `bext15r19f`: `KProperty0.invoke`).
+        // A bound property reference (`user::upper`) is called the same way through `KProperty0.invoke`.
+        // Kotlin: compiler/ir/backend.jvm/lower/src/org/jetbrains/kotlin/backend/jvm/lower/PropertyReferenceLowering.kt:propertyReferenceClassFor
+        Some(
+            class @ ("kotlin/reflect/KProperty0"
+            | "kotlin/reflect/KProperty1"
+            | "kotlin/reflect/KMutableProperty1"),
+        ) => class.to_owned(),
         _ => format!("kotlin/jvm/functions/Function{}", args.len()),
     };
     // A property read, or a local initialized by a callable reference (typed `KFunction`), is cast to the

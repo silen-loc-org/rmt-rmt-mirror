@@ -29,6 +29,7 @@ const ADAPTED_SUPER: &str = "kotlin/jvm/internal/AdaptedFunctionReference";
 const PROPERTY_SUPER: &str = "kotlin/jvm/internal/PropertyReference1Impl";
 const PROPERTY0_SUPER: &str = "kotlin/jvm/internal/PropertyReference0Impl";
 const MUTABLE_PROPERTY_SUPER: &str = "kotlin/jvm/internal/MutablePropertyReference1Impl";
+const MUTABLE_PROPERTY0_SUPER: &str = "kotlin/jvm/internal/MutablePropertyReference0Impl";
 /// The capture of the class's `this` among the captured locals of a lambda class.
 const THIS_CAPTURE: kt_front::fir::LocalId = kt_front::fir::LocalId::MAX - 1;
 /// The capture of an extension receiver among the captured locals of a lambda class.
@@ -190,11 +191,14 @@ pub fn is_member_property(property: &PropertySymbol<'_>) -> bool {
 pub fn is_plain_file_property(property: &PropertySymbol<'_>) -> bool {
     matches!(property.owner, Owner::Package { .. })
         && matches!(property.origin, kt_front::symbols::Origin::Source { .. })
-        && !property.is_var
+        && (!property.is_var || (property.receiver.is_none() && is_settable(property)))
         && !property.is_const
         && !property.is_static
         && !property.java_field
-        && property.visibility == kt_front::symbols::Visibility::Public
+        // A private one (`::secret`) is read through the facade's `access$getSecret$p` accessor.
+        && (property.visibility == kt_front::symbols::Visibility::Public
+            || (property.visibility == kt_front::symbols::Visibility::Private
+                && property.receiver.is_none()))
         && property.type_params.is_empty()
         && property.getter_jvm.as_ref().is_none_or(|(name, _)| {
             name.as_deref()
@@ -210,7 +214,15 @@ pub fn is_plain_file_property(property: &PropertySymbol<'_>) -> bool {
 /// Whether a reference to a member property bound to a receiver (`user::name`) is a class of its own
 /// that takes the receiver: a read-only member property, as an unbound one is.
 pub fn is_bound_member_property(property: &PropertySymbol<'_>) -> bool {
-    is_member_property(property) && !property.is_var
+    (is_member_property(property) || is_bound_extension_property(property)) && !property.is_var
+}
+
+/// Whether a reference to an extension property of a source file bound to a receiver (`user::upper`) is
+/// a class of its own that takes the receiver, as a bound member reference is. Its `get` reads the
+/// `receiver` field and calls the facade's static getter.
+/// Kotlin: compiler/ir/backend.jvm/lower/src/org/jetbrains/kotlin/backend/jvm/lower/PropertyReferenceLowering.kt:propertyReferenceClassFor
+fn is_bound_extension_property(property: &PropertySymbol<'_>) -> bool {
+    is_plain_file_property(property) && property.receiver.is_some()
 }
 
 /// Whether a reference to a `var` is a mutable one whose class this lowering writes: a public source
@@ -426,7 +438,12 @@ fn property_value<'a>(
     // A member is read with one parameter (its receiver) unless it is bound; a top-level property
     // without a receiver is read with none, and an extension takes its receiver as the parameter.
     let arity_one = bound.is_none() && (owner_id.is_some() || property.receiver.is_some());
-    if property.is_var && (bound.is_some() || owner_id.is_none() || property.receiver.is_some()) {
+    // A top-level `var` is written through its static setter; a bound or an extension `var` is not yet.
+    if property.is_var
+        && (bound.is_some()
+            || property.receiver.is_some()
+            || (owner_id.is_none() && property.visibility != kt_front::symbols::Visibility::Public))
+    {
         return Err(format!(
             "{}: a reference to a `var` of a file or bound to a receiver is not lowered yet",
             property.name
@@ -495,7 +512,8 @@ fn property_value<'a>(
     let super_name = match (arity_one, property.is_var) {
         (true, true) => MUTABLE_PROPERTY_SUPER,
         (true, false) => PROPERTY_SUPER,
-        (false, _) => PROPERTY0_SUPER,
+        (false, true) => MUTABLE_PROPERTY0_SUPER,
+        (false, false) => PROPERTY0_SUPER,
     };
     // The constructor of a bound reference takes the receiver first, named `receiver`.
     // Kotlin: compiler/ir/backend.jvm/lower/src/org/jetbrains/kotlin/backend/jvm/lower/PropertyReferenceLowering.kt:addConstructor
@@ -616,6 +634,58 @@ fn property_value<'a>(
                 false,
             ));
         }
+        // A bound extension (`user::upper`) reads its receiver field, checked to its class, and calls
+        // the facade's static getter.
+        // Kotlin: compiler/ir/backend.jvm/lower/src/org/jetbrains/kotlin/backend/jvm/lower/PropertyReferenceLowering.kt:propertyReferenceClassFor
+        (false, None) if receiver_descriptor.is_some() => {
+            let receiver_class = receiver_descriptor
+                .as_deref()
+                .and_then(|d| d.strip_prefix('L'))
+                .and_then(|d| d.strip_suffix(';'))
+                .ok_or_else(|| {
+                    format!(
+                        "{}: a receiver that is not a class is not lowered yet",
+                        property.name
+                    )
+                })?
+                .to_owned();
+            get.insn(Insn::Var(op::ALOAD, 0));
+            get.insn(Insn::Field(
+                op::GETFIELD,
+                name.clone(),
+                "receiver".to_owned(),
+                OBJECT.to_owned(),
+            ));
+            get.insn(Insn::Type(op::CHECKCAST, receiver_class));
+            get.insn(Insn::Method(
+                op::INVOKESTATIC,
+                owner.clone(),
+                getter.clone(),
+                getter_descriptor.clone(),
+                false,
+            ));
+        }
+        // A private top-level property is read through the facade's static accessor, which the facade
+        // holds (`MainKt.access$getSecret$p()`).
+        // Kotlin: compiler/ir/backend.jvm/lower/src/org/jetbrains/kotlin/backend/jvm/lower/PropertyReferenceLowering.kt:propertyReferenceClassFor
+        (false, None) if property.visibility == kt_front::symbols::Visibility::Private => {
+            facades.request_member_at(
+                &owner,
+                crate::access::Synthetic::StaticField {
+                    field: property.name.clone(),
+                    descriptor: descriptor.clone(),
+                },
+                line,
+                code.static_initializer,
+            );
+            get.insn(Insn::Method(
+                op::INVOKESTATIC,
+                owner.clone(),
+                crate::access::field_accessor(&property.name),
+                format!("(){descriptor}"),
+                false,
+            ));
+        }
         // A top-level property is read through its static getter.
         (false, None) => get.insn(Insn::Method(
             op::INVOKESTATIC,
@@ -649,7 +719,37 @@ fn property_value<'a>(
 
     // The `set` of a `var`: the receiver cast to its class, the value unboxed to the property's type,
     // and the setter called, at the reference's line.
-    let set_method = if property.is_var {
+    let set_method = if property.is_var && owner_id.is_none() {
+        // A top-level `var`: the value is unboxed and passed to the facade's static setter.
+        // Kotlin: compiler/ir/backend.jvm/lower/src/org/jetbrains/kotlin/backend/jvm/lower/PropertyReferenceLowering.kt:createKPropertySubclass
+        let mut set = Code::default();
+        let start = set.new_label();
+        set.mark(start);
+        set.this_local(&name, start);
+        let value = set.anonymous_parameter("value", OBJECT, start);
+        set.line(line);
+        set.insn(Insn::Var(op::ALOAD, i32::from(value)));
+        crate::lambda::unbox_result(&mut set, &descriptor)?;
+        set.insn(Insn::Method(
+            op::INVOKESTATIC,
+            owner.clone(),
+            code::setter_name(&property.name),
+            format!("({descriptor})V"),
+            false,
+        ));
+        set.op(op::RETURN);
+        let end = set.new_label();
+        set.mark(end);
+        Some(method(
+            op::ACC_PUBLIC,
+            "set",
+            format!("({OBJECT})V"),
+            set,
+            end,
+            Vec::new(),
+            Vec::new(),
+        ))
+    } else if property.is_var {
         let mut set = Code::default();
         let start = set.new_label();
         set.mark(start);
@@ -808,7 +908,8 @@ fn property_value<'a>(
         let interface = match (arity_one, property.is_var) {
             (true, true) => "kotlin/reflect/KMutableProperty1",
             (true, false) => "kotlin/reflect/KProperty1",
-            (false, _) => "kotlin/reflect/KProperty0",
+            (false, true) => "kotlin/reflect/KMutableProperty0",
+            (false, false) => "kotlin/reflect/KProperty0",
         };
         code.insn(Insn::Type(op::CHECKCAST, interface.to_owned()));
         return Ok(format!("L{interface};"));

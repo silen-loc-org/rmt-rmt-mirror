@@ -210,8 +210,7 @@ pub fn class<'a>(
         }
         // A `const val` has a static final `ConstantValue` field, no getter and no `<clinit>` store.
         if code::is_const_property(&property.symbol)
-            && let Some(initializer) = &property.initializer
-            && let Some(constant) = code::const_property_value(initializer)
+            && let Some(constant) = facades.const_value(facade, &property.symbol.name)
         {
             let private = property.symbol.visibility == Visibility::Private;
             fields.push(FieldNode {
