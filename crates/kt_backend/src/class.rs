@@ -2616,7 +2616,7 @@ fn getter_access(property: &kt_front::symbols::PropertySymbol<'_>) -> i32 {
 /// line of the class.
 /// The index of a property among the class body's members (`CheckedProperty.order`), or `None` for a
 /// property that is not in the body (a constructor's).
-fn property_order(checked: &CheckedClass<'_>, name: &str) -> Option<u32> {
+pub(crate) fn property_order(checked: &CheckedClass<'_>, name: &str) -> Option<u32> {
     checked
         .property_initializers
         .iter()
@@ -2626,7 +2626,7 @@ fn property_order(checked: &CheckedClass<'_>, name: &str) -> Option<u32> {
 
 /// The sort key of a member written by kotlinc: its line, then its index among the class body's members
 /// (`0` for a member that is not in the body), so the members of one line keep their declaration order.
-fn member_key(line: u32, order: Option<u32>) -> (u32, u32) {
+pub(crate) fn member_key(line: u32, order: Option<u32>) -> (u32, u32) {
     (line, order.map_or(0, |order| order + 1))
 }
 
@@ -2965,28 +2965,34 @@ fn interface_class<'a>(
     // the interface's line (kotlinc 2.4.21, `Request` in http4k-core).
     override_bridges(checked, &name, &mut methods, true)?;
     // Each default method is called through the interface by a bridge, which `$DefaultImpls` calls,
-    // ordered by declaration line (matching the interface methods above).
-    let mut own_defaults: Vec<(u32, &CheckedFunction<'a>)> = getters
+    // ordered by declaration line, then by the member's index on that line (matching the interface methods above;
+    // derived from kotlinc output for `interface I { val zz get() = 1; fun aa() = 2; val mm get() = 3 }`).
+    let mut own_defaults: Vec<((u32, u32), &CheckedFunction<'a>)> = getters
         .iter()
         .filter(|f| f.symbol.modality != Modality::Abstract)
         .map(|f| {
-            let line = symbol
+            let property = symbol
                 .properties
                 .iter()
-                .find(|p| crate::mangle::getter_name(&p.name, &p.ty) == f.symbol.name)
+                .find(|p| crate::mangle::getter_name(&p.name, &p.ty) == f.symbol.name);
+            let line = property
                 .and_then(|p| p.declaration.map(|d| d.line))
                 .unwrap_or(0);
-            (line, f)
+            let order = property.and_then(|p| property_order(checked, &p.name));
+            (member_key(line, order), f)
         })
         .chain(
             checked
                 .functions
                 .iter()
                 .filter(|f| f.symbol.modality != Modality::Abstract)
-                .map(|f| (f.symbol.declaration.map_or(0, |d| d.line), f)),
+                .map(|f| {
+                    let line = f.symbol.declaration.map_or(0, |d| d.line);
+                    (member_key(line, Some(f.order)), f)
+                }),
         )
         .collect();
-    own_defaults.sort_by_key(|(line, _)| *line);
+    own_defaults.sort_by_key(|(key, _)| *key);
     for (_, function) in own_defaults {
         let descriptor = code::function_descriptor(&function.symbol)?;
         let parameters = code::parameter_list(&function.symbol)?;
@@ -5091,18 +5097,24 @@ pub fn default_impls<'a>(
     let getters = interface_getters(checked);
     let mut functions: Vec<&CheckedFunction<'_>> =
         getters.iter().chain(&checked.functions).collect();
+    // Ordered by line, then by the member's index on that line (`I$DefaultImpls` of `val zz get() = 1; fun aa() = 2`
+    // on one line: `getZz`, `aa`, then `getMm`, derived from kotlinc output).
     functions.sort_by_key(|f| {
-        f.symbol
+        let property = symbol
+            .properties
+            .iter()
+            .find(|p| crate::mangle::getter_name(&p.name, &p.ty) == f.symbol.name);
+        let line = f
+            .symbol
             .declaration
             .map(|d| d.line)
-            .or_else(|| {
-                symbol
-                    .properties
-                    .iter()
-                    .find(|p| crate::mangle::getter_name(&p.name, &p.ty) == f.symbol.name)
-                    .and_then(|p| p.declaration.map(|d| d.line))
-            })
-            .unwrap_or(0)
+            .or_else(|| property.and_then(|p| p.declaration.map(|d| d.line)))
+            .unwrap_or(0);
+        let order = match (f.symbol.declaration, property) {
+            (None, Some(p)) => property_order(checked, &p.name),
+            _ => Some(f.order),
+        };
+        member_key(line, order)
     });
     let defaults: Vec<_> = functions
         .iter()

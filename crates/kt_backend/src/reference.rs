@@ -1549,10 +1549,11 @@ fn primitive_owner(owner: &str) -> Option<(&'static str, &'static str)> {
 }
 
 /// Whether a member of a primitive receiver has an intrinsic that a bound reference can call (row 15r35bt2):
-/// the arithmetic operators of `Int`, `Long` and `Double`, `compareTo` of `Int` and `Long`, and `toString`.
+/// the arithmetic operators of `Int`, `Long` and `Double`, `compareTo` of `Int` and `Long`, `toString`, and the
+/// unary members of `Int` (`unaryPlus`, `unaryMinus`, `inv`, row 15u14a9b).
 fn primitive_member_supported(name: &str, prim: &str, descriptor: &str) -> bool {
     match name {
-        "inc" | "dec" => prim == "I" && descriptor == "()I",
+        "inc" | "dec" | "unaryPlus" | "unaryMinus" | "inv" => prim == "I" && descriptor == "()I",
         "compareTo" => matches!((prim, descriptor), ("I", "(I)I") | ("J", "(J)I")),
         "toString" => descriptor == "()Ljava/lang/String;" && matches!(prim, "I" | "J" | "D"),
         _ => {
@@ -1563,7 +1564,10 @@ fn primitive_member_supported(name: &str, prim: &str, descriptor: &str) -> bool 
 
 /// Whether the member is a unary intrinsic of a primitive receiver (`Int::inc`, no parameter).
 fn is_unary_primitive_member(function: &FunctionSymbol<'_>) -> bool {
-    matches!(function.name.as_str(), "inc" | "dec")
+    matches!(
+        function.name.as_str(),
+        "inc" | "dec" | "unaryPlus" | "unaryMinus" | "inv"
+    )
 }
 
 /// The JVM operator of an arithmetic member of a primitive receiver (`Int.plus` is `iadd`).
@@ -1594,6 +1598,14 @@ fn primitive_member_opcode(name: &str, prim: &str) -> Option<i32> {
 // Kotlin: compiler/ir/backend.jvm/lower/src/org/jetbrains/kotlin/backend/jvm/lower/FunctionReferenceLowering.kt:FunctionReferenceBuilder.createInvokeMethod
 fn primitive_member_operation(code: &mut Code<'_>, name: &str, prim: &str) {
     match name {
+        // Derived from kotlinc output (`refunary15u14a9b`): `Int::unaryMinus` is `ineg`, `Int::inv` is `iconst_m1; ixor`,
+        // `Int::unaryPlus` is no instruction (its `invoke` returns the parameter).
+        "unaryMinus" => code.op(op::INEG),
+        "inv" => {
+            code.op(op::ICONST_M1);
+            code.op(op::IXOR);
+        }
+        "unaryPlus" => {}
         "compareTo" => code.insn(Insn::Method(
             op::INVOKESTATIC,
             "kotlin/jvm/internal/Intrinsics".to_owned(),

@@ -1,0 +1,1 @@
+fun main() { println(5.0.compareTo(3.0)); println(1.5f.compareTo(2.5f)); println(3L.compareTo(2L)); println(0.0.compareTo(-0.0)); println(Double.NaN.compareTo(1.0)); println(2L.compareTo(1.5f)); println(16777217.compareTo(16777216.0f)); println(1.toByte().compareTo(100.toByte())) }

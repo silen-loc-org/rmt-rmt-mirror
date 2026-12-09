@@ -1,0 +1,1 @@
+fun main() { println("abc" < "abd"); println("b".compareTo("a")); println("a".compareTo("z")); println("abc".compareTo("abcdef")); println("abc" == "abc"); println("a" != "b"); println('a'.compareTo('z')); println("Z".compareTo("a")) }

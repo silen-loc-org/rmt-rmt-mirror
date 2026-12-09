@@ -778,6 +778,9 @@ pub struct PackagePropertySignature {
     pub setter_parameter: Option<String>,
     /// The source line of the property's declaration, which orders its strings among the members'.
     pub declared: u32,
+    /// The position of the declaration within its file, which orders the members of one line
+    /// (0 for a member that is not declared in the source).
+    pub order: u32,
     pub getter: Option<(String, String)>,
     /// Whether the property has a backing field; a property computed by its getter has none, and its JVM
     /// signature has no field.
@@ -1164,31 +1167,31 @@ pub fn encode_file_facade(
     let mut package = Message::new();
     // The members and the aliases are numbered in the order of their declarations, as kotlinc
     // numbers them; the messages are written field by field below.
-    let mut members: Vec<(u32, u8, usize)> = properties
+    let mut members: Vec<(u32, u32, u8, usize)> = properties
         .iter()
         .enumerate()
-        .map(|(index, property)| (property.declared, 0, index))
+        .map(|(index, property)| (property.declared, property.order, 0, index))
         .chain(
             functions
                 .iter()
                 .enumerate()
-                .map(|(index, function)| (function.declared, 1, index)),
+                .map(|(index, function)| (function.declared, function.order, 1, index)),
         )
         .chain(
             type_aliases
                 .iter()
                 .enumerate()
-                .map(|(index, alias)| (alias.declared, 2, index)),
+                .map(|(index, alias)| (alias.declared, 0, 2, index)),
         )
         .collect();
-    members.sort_by_key(|(declared, kind, _)| (*declared, *kind));
+    members.sort_by_key(|(declared, order, kind, _)| (*declared, *order, *kind));
     let mut property_messages = Vec::with_capacity(properties.len());
     let mut function_messages = Vec::with_capacity(functions.len());
     let mut alias_messages = Vec::with_capacity(type_aliases.len());
     let (inline_any, dnn_any) = version_requirements_used(functions);
     // The table lists the inline entry first, so the definitely-not-null entry is 1 when there is one.
     let definitely_not_null_index = i32::from(inline_any);
-    for (_, kind, index) in members {
+    for (_, _, kind, index) in members {
         match kind {
             0 => property_messages.push(facade_property_message(&mut strings, &properties[index])),
             1 => function_messages.push(facade_function_message(

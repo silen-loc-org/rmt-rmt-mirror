@@ -428,27 +428,35 @@ impl<'a> Module<'a> {
             .filter(|class| class.symbol.kind == ClassKind::Interface)
             .map(|class| {
                 let getters = crate::class::interface_getters(class);
-                let mut entries: Vec<(u32, DefaultMethod<'a>)> = getters
+                let mut entries: Vec<((u32, u32), DefaultMethod<'a>)> = getters
                     .iter()
                     .chain(&class.functions)
                     .filter(|function| function.symbol.modality != Modality::Abstract)
                     .filter_map(|function| {
                         let descriptor = crate::code::function_descriptor(&function.symbol).ok()?;
                         let parameters = crate::code::parameter_list(&function.symbol).ok()?;
+                        // The line, then the member's index on it (`crate::class::member_key`), so the
+                        // members of one line keep their declaration order.
+                        let property = class
+                            .symbol
+                            .properties
+                            .iter()
+                            .find(|p| {
+                                crate::mangle::getter_name(&p.name, &p.ty) == function.symbol.name
+                            })
+                            .filter(|_| function.symbol.declaration.is_none());
                         let line = function
                             .symbol
                             .declaration
                             .map(|declaration| declaration.line)
-                            .or_else(|| {
-                                class.symbol.properties.iter().find_map(|p| {
-                                    (crate::mangle::getter_name(&p.name, &p.ty)
-                                        == function.symbol.name)
-                                        .then(|| p.declaration.map_or(0, |d| d.line))
-                                })
-                            })
+                            .or_else(|| property.map(|p| p.declaration.map_or(0, |d| d.line)))
                             .unwrap_or(0);
+                        let order = match property {
+                            Some(p) => crate::class::property_order(class, &p.name),
+                            None => Some(function.order),
+                        };
                         Some((
-                            line,
+                            crate::class::member_key(line, order),
                             (
                                 crate::code::method_name(&function.symbol),
                                 descriptor,
@@ -458,7 +466,7 @@ impl<'a> Module<'a> {
                         ))
                     })
                     .collect();
-                entries.sort_by_key(|(line, _)| *line);
+                entries.sort_by_key(|(key, _)| *key);
                 let defaults = entries.into_iter().map(|(_, entry)| entry).collect();
                 (class.symbol.id.internal_name(), defaults)
             })
@@ -1984,24 +1992,31 @@ fn close_interface_defaults<'a>(
         if class.symbol.kind != ClassKind::Interface {
             continue;
         }
-        let mut lines: Vec<(u32, String)> = class
+        // Keyed by line, then by the member's index on it, as the interface's members are written.
+        let mut lines: Vec<((u32, u32), String)> = class
             .symbol
             .properties
             .iter()
             .map(|property| {
                 (
-                    property.declaration.map_or(0, |d| d.line),
+                    crate::class::member_key(
+                        property.declaration.map_or(0, |d| d.line),
+                        crate::class::property_order(class, &property.name),
+                    ),
                     crate::mangle::getter_name(&property.name, &property.ty),
                 )
             })
             .chain(class.functions.iter().map(|function| {
                 (
-                    function.symbol.declaration.map_or(0, |d| d.line),
+                    crate::class::member_key(
+                        function.symbol.declaration.map_or(0, |d| d.line),
+                        Some(function.order),
+                    ),
                     crate::code::method_name(&function.symbol),
                 )
             }))
             .collect();
-        lines.sort_by_key(|(line, _)| *line);
+        lines.sort_by_key(|(key, _)| *key);
         let mut names: Vec<String> = Vec::new();
         for (_, name) in lines {
             if !names.contains(&name) {

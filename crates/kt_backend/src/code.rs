@@ -264,7 +264,7 @@ pub(crate) struct BackingField {
 #[derive(Default)]
 pub struct Code<'a> {
     /// The state of a `tailrec` function's body: its loop head and tail calls (`tailrec.rs`).
-    pub(crate) tailrec: Option<crate::tailrec::TailRec>,
+    pub(crate) tailrec: Option<crate::tailrec::TailRec<'a>>,
     /// The backing field of a custom setter: its block's `field` local is read and stored as the field,
     /// with no slot (row 15r19j).
     pub(crate) backing_field: Option<BackingField>,
@@ -2981,7 +2981,13 @@ impl<'a> Code<'a> {
         let insns = remove_new_object_null_tests(insns, &locals);
         let (insns, locals) = remove_unused_local_variables(insns, locals, self.parameter_end);
         let (insns, lines, handlers) = eliminate_dead_code(insns, self.lines, self.handlers);
-        let insns = remove_redundant_gotos(insns, &lines);
+        // The `break` of a `tailrec` body's loop is a `goto` that kotlinc keeps (`TailrecLowering`).
+        let kept: HashSet<usize> = self
+            .tailrec
+            .as_ref()
+            .map(|tail| tail.breaks.iter().copied().collect())
+            .unwrap_or_default();
+        let insns = remove_redundant_gotos(insns, &lines, &kept);
         let (insns, lines, handlers) = eliminate_dead_code(insns, lines, handlers);
         let lines = drop_duplicate_lines(&insns, lines);
         let insns = remove_redundant_nops(insns, &lines, &locals, &handlers);
@@ -5032,6 +5038,25 @@ fn expression_inner<'a>(
                 }
                 return int_operation(code, facades, receiver, args, opcode, expr.line());
             }
+            // `+x` of an `Int` is `x` itself: no instruction (derived from kotlinc output, `refunary15u14a9b`:
+            // `Int::unaryPlus` is `iload_1` in its `invoke`, and `f(x) = +x` is `iload_0; ireturn`). Row 15u14a9b.
+            if let (Some(receiver), Owner::Class(class), "unaryPlus", []) = (
+                dispatch,
+                &function.owner,
+                function.name.as_str(),
+                args.as_slice(),
+            ) && class.internal_name() == "kotlin/Int"
+            {
+                let mut pushed = expression(code, facades, receiver)?;
+                if pushed == crate::lambda::boxed("I") {
+                    unbox_wrapper(code, "I");
+                    pushed = "I".to_owned();
+                }
+                if pushed != "I" {
+                    return Err("`unaryPlus` of a boxed `Int` is not lowered yet (row 15u14a9b)".to_owned());
+                }
+                return Ok("I".to_owned());
+            }
             // `-x` of an `Int` is `ineg`.
             // Kotlin: compiler/ir/backend.jvm/codegen/src/org/jetbrains/kotlin/backend/jvm/intrinsics/IrIntrinsicMethods.kt:unaryFunForPrimitives
             if let (Some(receiver), Owner::Class(class), "unaryMinus", []) = (
@@ -5864,6 +5889,13 @@ fn expression_inner<'a>(
         {
             platform_object_equality(code, facades, left, right)?;
             Ok("Z".to_owned())
+        }
+        // `==` and `!=` of two constant `String`s is one `Boolean`, as kotlinc folds the `String` equality
+        // (`"abc" == "abc"` is `iconst_1`; derived from kotlinc output, probe `c11`).
+        Expr::Equality { left, right, .. }
+            if constant_strings(left, right, facades).is_some() =>
+        {
+            condition_value(code, facades, expr)
         }
         Expr::Equality {
             operator: kt_front::fir::EqualityOperator::Equals,
@@ -7910,6 +7942,10 @@ fn constant_part_in(part: &Expr<'_>, lookup: ConstLookup<'_>) -> Option<String> 
         ),
         // An `Int` expression of constants (`B + 1`), folded like `Int` literals.
         Expr::Call { .. } => constant_int_with(part, lookup).map(|n| n.to_string()),
+        // `Char.MAX_VALUE.code`: a constant property read of a `Char` constant (`folded_number`).
+        Expr::GetProperty { .. } => {
+            constant_value_text(&folded_number(part, lookup)?, &descriptor(&part.ty()).ok()?)
+        }
         _ => None,
     }
 }
@@ -8197,6 +8233,28 @@ fn folded_binary(
 ) -> Option<Constant> {
     let (left_kind, left) = left;
     let (right_kind, right) = right;
+    // `compareTo` has an `Int` result whatever the operands' kind: the operands are converted to the wider
+    // kind, then compared as the JVM compares them (`Integer.compare`, `Long.compare`, `Float.compare`,
+    // `Double.compare`), so the result is -1, 0 or 1. Derived from kotlinc output (`5.0.compareTo(3.0)` is
+    // `iconst_1`, `0.0.compareTo(-0.0)` is `iconst_1`, `Double.NaN.compareTo(1.0)` is `iconst_1`, `1L.compareTo(100)`
+    // is `iconst_m1`).
+    // Kotlin: compiler/ir/ir.interpreter/src/org/jetbrains/kotlin/ir/interpreter/builtins/IrBuiltInsMapGenerated.kt:interpretBinaryFunction
+    if name == "compareTo" {
+        let kind = if number_rank(left_kind) >= number_rank(right_kind) {
+            left_kind
+        } else {
+            right_kind
+        };
+        return Some(Constant::Int(
+            match (cast_number(left, kind)?, cast_number(right, kind)?) {
+                (Constant::Int(a), Constant::Int(b)) => a.cmp(&b) as i32,
+                (Constant::Long(a), Constant::Long(b)) => a.cmp(&b) as i32,
+                (Constant::Float(a), Constant::Float(b)) => java_compare_f32(a, b),
+                (Constant::Double(a), Constant::Double(b)) => java_compare_f64(a, b),
+                _ => return None,
+            },
+        ));
+    }
     // A shift takes an `Int` count; `and`, `or` and `xor` take the same kind on both sides.
     if matches!(name, "shl" | "shr" | "ushr") {
         if result != left_kind || right_kind != "I" || !matches!(result, "I" | "J") {
@@ -8327,6 +8385,9 @@ fn folded_unary(name: &str, ty: &str, operand: (&str, &Constant)) -> Option<Cons
 fn folded_number(expr: &Expr<'_>, lookup: ConstLookup<'_>) -> Option<Constant> {
     let ty = descriptor(&expr.ty()).ok()?;
     let result = number_kind(&ty)?;
+    if let Some(sign) = folded_compare(expr, lookup) {
+        return Some(Constant::Int(sign));
+    }
     let value = match expr {
         Expr::Const { value, .. } => match value {
             kt_front::fir::Constant::Int(n) => Constant::Int(*n),
@@ -8361,13 +8422,8 @@ fn folded_number(expr: &Expr<'_>, lookup: ConstLookup<'_>) -> Option<Constant> {
             dispatch: None,
             ..
         } if symbol.name == "code" && matches!(symbol.origin, Origin::Builtin | Origin::Kotlin) => {
-            match receiver.as_ref() {
-                Expr::Const {
-                    value: kt_front::fir::Constant::Char(c),
-                    ..
-                } => Constant::Int(i32::from(*c)),
-                _ => return None,
-            }
+            // The receiver is a `Char` literal or constant (`Char.MAX_VALUE.code` is `65535`).
+            Constant::Int(i32::from(constant_char(receiver, lookup)?))
         }
         Expr::GetProperty {
             property: kt_front::fir::PropertyTarget::Property(symbol),
@@ -8418,6 +8474,114 @@ fn folded_number(expr: &Expr<'_>, lookup: ConstLookup<'_>) -> Option<Constant> {
     };
     // A leaf keeps its own kind; a folded operation was checked against `result` above.
     cast_number(&value, result)
+}
+
+/// The `Int` value of `compareTo` on two constant `String`s or two constant `Char`s: `"b".compareTo("a")` is `1`,
+/// `"a".compareTo("z")` is `-25`, `'a'.compareTo('z')` is `-1`. A `String` result is Java's `String.compareTo` (the
+/// difference of the first two different UTF-16 units, else of the lengths); a `Char` result is the sign. The
+/// numeric `compareTo`s are `folded_binary`'s. Derived from kotlinc output (probes `e1`, `e2`).
+// Kotlin: compiler/ir/ir.interpreter/src/org/jetbrains/kotlin/ir/interpreter/checker/EvaluationMode.kt:OnlyIntrinsicConst
+// (`compareTo` of `String` and `Char` is `@IntrinsicConstEvaluation`: analysis/stubs/testData/builtins/stubs/kotlin.kotlin_builtins.decompiled.text.kt at 9180ce6a)
+fn folded_compare(expr: &Expr<'_>, lookup: ConstLookup<'_>) -> Option<i32> {
+    let Expr::Call {
+        function,
+        dispatch: Some(receiver),
+        extension: None,
+        args,
+        safe: false,
+        ..
+    } = expr
+    else {
+        return None;
+    };
+    let Owner::Class(class) = &function.owner else {
+        return None;
+    };
+    let [Argument::Value(argument)] = args.as_slice() else {
+        return None;
+    };
+    if function.name != "compareTo" {
+        return None;
+    }
+    match class.internal_name().as_str() {
+        "kotlin/String" => {
+            let left = match const_property_value_in(receiver, lookup)? {
+                Constant::String(text) => text,
+                _ => return None,
+            };
+            let right = match const_property_value_in(argument, lookup)? {
+                Constant::String(text) => text,
+                _ => return None,
+            };
+            Some(java_string_compare(&left, &right))
+        }
+        "kotlin/Char" => {
+            let left = constant_char(receiver, lookup)?;
+            let right = constant_char(argument, lookup)?;
+            Some(left.cmp(&right) as i32)
+        }
+        _ => None,
+    }
+}
+
+/// The `Char` code of a constant expression of type `Char`: a literal, `Char.MIN_VALUE` or `Char.MAX_VALUE`, or a `const val`.
+fn constant_char(expr: &Expr<'_>, lookup: ConstLookup<'_>) -> Option<u16> {
+    if descriptor(&expr.ty()).ok()?.as_str() != "C" {
+        return None;
+    }
+    match const_property_value_in(expr, lookup)? {
+        Constant::Int(n) => u16::try_from(n).ok(),
+        _ => None,
+    }
+}
+
+/// `String.compareTo` of the JVM: the difference of the first two UTF-16 units that differ, else the difference
+/// of the lengths.
+fn java_string_compare(left: &str, right: &str) -> i32 {
+    let left: Vec<u16> = left.encode_utf16().collect();
+    let right: Vec<u16> = right.encode_utf16().collect();
+    for (a, b) in left.iter().zip(&right) {
+        if a != b {
+            return i32::from(*a) - i32::from(*b);
+        }
+    }
+    left.len() as i32 - right.len() as i32
+}
+
+/// `Double.compare`: `-0.0` is less than `0.0`, and `NaN` equals `NaN` and is greater than any other value.
+fn java_compare_f64(a: f64, b: f64) -> i32 {
+    if a < b {
+        return -1;
+    }
+    if a > b {
+        return 1;
+    }
+    let bits = |v: f64| {
+        if v.is_nan() {
+            0x7FF8_0000_0000_0000_i64
+        } else {
+            v.to_bits() as i64
+        }
+    };
+    bits(a).cmp(&bits(b)) as i32
+}
+
+/// `Float.compare`, as `java_compare_f64` on the `f32` bits.
+fn java_compare_f32(a: f32, b: f32) -> i32 {
+    if a < b {
+        return -1;
+    }
+    if a > b {
+        return 1;
+    }
+    let bits = |v: f32| {
+        if v.is_nan() {
+            0x7FC0_0000_i32
+        } else {
+            v.to_bits() as i32
+        }
+    };
+    bits(a).cmp(&bits(b)) as i32
 }
 
 /// The value of a folded numeric expression read through a symbol lookup of the module's constants.
@@ -8817,6 +8981,24 @@ fn primitive_null_test(expr: &Expr<'_>) -> Option<bool> {
     primitive.then_some(matches!(operator, Eq::NotEquals))
 }
 
+/// The values of two constant `String` operands of a comparison (`"abc" < "abd"`, `"a" == "a"`), or `None`
+/// when an operand is not a constant `String`.
+fn constant_strings(
+    left: &Expr<'_>,
+    right: &Expr<'_>,
+    facades: &Module<'_>,
+) -> Option<(String, String)> {
+    let lookup = |symbol: &kt_front::symbols::PropertySymbol<'_>| {
+        let (owner, name) = const_key(symbol, &|file| facades[file].clone())?;
+        facades.const_value(&owner, &name)
+    };
+    let text = |expr: &Expr<'_>| match const_property_value_in(expr, &lookup)? {
+        Constant::String(text) => Some(text),
+        _ => None,
+    };
+    Some((text(left)?, text(right)?))
+}
+
 fn constant_comparison(expr: &Expr<'_>, facades: &Module<'_>) -> Option<bool> {
     use kt_front::fir::{ComparisonOperator as Cmp, EqualityOperator as Eq};
     use std::cmp::Ordering;
@@ -8830,14 +9012,23 @@ fn constant_comparison(expr: &Expr<'_>, facades: &Module<'_>) -> Option<bool> {
         | Expr::Comparison { left, right, .. } => (left, right),
         _ => return None,
     };
-    let ordering = match (
-        constant_number(left, facades)?,
-        constant_number(right, facades)?,
-    ) {
-        (ConstantNumber::Integral(a), ConstantNumber::Integral(b)) => Some(a.cmp(&b)),
-        (ConstantNumber::Floating(a), ConstantNumber::Floating(b)) => a.partial_cmp(&b),
-        (ConstantNumber::Integral(a), ConstantNumber::Floating(b)) => (a as f64).partial_cmp(&b),
-        (ConstantNumber::Floating(a), ConstantNumber::Integral(b)) => a.partial_cmp(&(b as f64)),
+    // Two `String` constants: `==` is the JVM's `equals`, and `<` and the others are `compareTo`, whose
+    // sign is the ordering (Java's `String.compareTo` is zero exactly when the strings are equal).
+    let ordering = match constant_strings(left, right, facades) {
+        Some((a, b)) => Some(java_string_compare(&a, &b).cmp(&0)),
+        None => match (
+            constant_number(left, facades)?,
+            constant_number(right, facades)?,
+        ) {
+            (ConstantNumber::Integral(a), ConstantNumber::Integral(b)) => Some(a.cmp(&b)),
+            (ConstantNumber::Floating(a), ConstantNumber::Floating(b)) => a.partial_cmp(&b),
+            (ConstantNumber::Integral(a), ConstantNumber::Floating(b)) => {
+                (a as f64).partial_cmp(&b)
+            }
+            (ConstantNumber::Floating(a), ConstantNumber::Integral(b)) => {
+                a.partial_cmp(&(b as f64))
+            }
+        },
     };
     Some(match expr {
         Expr::Equality {
@@ -13199,7 +13390,11 @@ fn simplify_known_safe_call_patterns(
 /// between) becomes a `nop`, and a jump to a label followed by a `goto` jumps to that `goto`'s
 /// target. A line entry stops both, as kotlinc keeps jumps over line numbers.
 // Kotlin: compiler/backend/src/org/jetbrains/kotlin/codegen/optimization/RedundantGotoMethodTransformer.kt:transform
-fn remove_redundant_gotos(mut insns: Vec<Insn>, lines: &[(usize, u32)]) -> Vec<Insn> {
+fn remove_redundant_gotos(
+    mut insns: Vec<Insn>,
+    lines: &[(usize, u32)],
+    kept: &HashSet<usize>,
+) -> Vec<Insn> {
     let line_labels: HashSet<usize> = lines.iter().map(|(label, _)| *label).collect();
     let mut removed: Vec<usize> = Vec::new();
     let mut current: HashSet<usize> = HashSet::new();
@@ -13220,7 +13415,7 @@ fn remove_redundant_gotos(mut insns: Vec<Insn>, lines: &[(usize, u32)]) -> Vec<I
             }
             Insn::Jump(op::GOTO, target) => {
                 pending = Some(index);
-                if current.contains(target) {
+                if current.contains(target) && !kept.contains(target) {
                     removed.push(index);
                 } else {
                     current.clear();
@@ -16037,6 +16232,12 @@ fn when_expression<'a>(
     line: u32,
 ) -> Result<String, String> {
     let Some((temporary, value)) = subject else {
+        // A subject-less `when` whose conditions compare one `Int` local with constants is switched on that local,
+        // as a `when` over it would be (`Kotlin: SwitchGenerator.generate`).
+        if let Some((variable, slot)) = switch_variable(code, branches) {
+            int_when(code, facades, variable, slot, branches, result, None)?;
+            return Ok(result.unwrap_or("V").to_owned());
+        }
         conditional_when(code, facades, branches, result, exhaustive, line, true)?;
         return Ok(result.unwrap_or("V").to_owned());
     };
@@ -16346,6 +16547,70 @@ fn when_expression<'a>(
     Ok(result.unwrap_or("V").to_owned())
 }
 
+/// The comparisons of a branch condition: `a || b` is its two leaves (a subject-less `when` has `||` inside
+/// one condition, where a `when` over a subject lists them).
+fn or_leaves<'b, 'a>(condition: &'b Expr<'a>) -> Vec<&'b Expr<'a>> {
+    match condition {
+        Expr::Or { left, right, .. } => {
+            let mut leaves = or_leaves(left);
+            leaves.extend(or_leaves(right));
+            leaves
+        }
+        _ => vec![condition],
+    }
+}
+
+/// The local a subject-less `when` switches on: every condition (`||` leaves included) is `local == constant`
+/// on the same `Int` or `Char` local, with two or more distinct constants (one constant is an `if` chain, as
+/// before). The local's slot is returned; a captured or shared local is not switched on here.
+// Kotlin: compiler/ir/backend.jvm/codegen/src/org/jetbrains/kotlin/backend/jvm/codegen/SwitchGenerator.kt:SwitchGenerator.generate
+// Kotlin: compiler/ir/backend.jvm/codegen/src/org/jetbrains/kotlin/backend/jvm/codegen/SwitchGenerator.kt:generatePrimitiveSwitch
+// Kotlin: compiler/ir/backend.jvm/codegen/src/org/jetbrains/kotlin/backend/jvm/codegen/SwitchGenerator.kt:IntSwitch.shouldOptimize
+fn switch_variable(
+    code: &Code<'_>,
+    branches: &[kt_front::fir::WhenBranch<'_>],
+) -> Option<(LocalId, u16)> {
+    let mut variable: Option<LocalId> = None;
+    let mut values: Vec<i32> = Vec::new();
+    for condition in branches
+        .iter()
+        .flat_map(|branch| branch.conditions.iter())
+        .flat_map(or_leaves)
+    {
+        let Expr::Equality {
+            operator: kt_front::fir::EqualityOperator::Equals,
+            left,
+            right,
+            ..
+        } = condition
+        else {
+            return None;
+        };
+        let (Expr::GetLocal { id, .. }, Expr::Const { value, .. }) = (&**left, &**right) else {
+            return None;
+        };
+        if variable.is_some_and(|known| known != *id) {
+            return None;
+        }
+        variable = Some(*id);
+        let value = match value {
+            kt_front::fir::Constant::Int(value) => *value,
+            // A `Char` constant is its code, as the `Char` local is switched on as an `int`.
+            kt_front::fir::Constant::Char(value) => i32::from(*value),
+            _ => return None,
+        };
+        if !values.contains(&value) {
+            values.push(value);
+        }
+    }
+    let variable = variable?;
+    if values.len() < 2 || code.shared_locals.contains(&variable) {
+        return None;
+    }
+    let (slot, descriptor) = code.slots.get(&variable)?;
+    (descriptor == "I" || descriptor == "C").then_some((variable, *slot))
+}
+
 /// `when` over an `Int` subject. One constant is an `if`; two or more are a `tableswitch`, or a
 /// `lookupswitch` when the constants are sparse (the table would be more than twice the cases).
 fn int_when<'a>(
@@ -16375,7 +16640,7 @@ fn int_when<'a>(
         if branch.conditions.is_empty() {
             else_index = Some(index);
         }
-        for condition in &branch.conditions {
+        for condition in branch.conditions.iter().flat_map(or_leaves) {
             let value = case_value(condition, temporary)?;
             if !cases.iter().any(|(case, _)| *case == value) {
                 cases.push((value, index));

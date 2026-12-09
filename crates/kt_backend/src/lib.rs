@@ -866,7 +866,10 @@ fn sort_inner_classes(class: &mut kt_asm::tree::ClassNode, shared: &module::Modu
         .as_ref()
         .map(|(owner, method)| (owner.clone(), method.as_ref().map(|(m, _)| m.clone())));
     // Anonymous classes of the same enclosing name keep the order in which kotlinc generated their
-    // functions (an inline overload expanded by an earlier file is generated first).
+    // functions (an inline overload expanded by an earlier file is generated first), then the order in
+    // which the code of the class first uses them (`innerorder15u14a9a`: `Int::inc`'s class before an
+    // anonymous object created later in the same function).
+    let first_use = first_use_positions(class);
     class.inner_classes.sort_by_key(|entry| {
         (
             inner_class_sort_key(entry, &class.name, self_outer.as_ref(), shared),
@@ -875,9 +878,37 @@ fn sort_inner_classes(class: &mut kt_asm::tree::ClassNode, shared: &module::Modu
             } else {
                 shared.generation_rank(&entry.name)
             },
+            first_use.get(&entry.name).copied().unwrap_or(usize::MAX),
             shared.creation_rank(&entry.name),
         )
     });
+}
+
+/// The position, over the instructions of the class's methods in order, of the first instruction that names
+/// each class: `new`, `checkcast`, `getstatic`/`invokestatic` owners, `invokedynamic` handles. Derived from
+/// kotlinc output (`innerorder15u14a9a`: `getstatic MainKt$main$1.INSTANCE` comes before `new MainKt$main$d$1`,
+/// and `InnerClasses` lists `MainKt$main$1` first).
+fn first_use_positions(
+    class: &kt_asm::tree::ClassNode,
+) -> std::collections::HashMap<String, usize> {
+    let mut positions = std::collections::HashMap::new();
+    let mut position = 0usize;
+    let mut note = |name: &str| {
+        positions.entry(name.to_owned()).or_insert(position);
+        position += 1;
+    };
+    for method in &class.methods {
+        let Some(code) = &method.code else { continue };
+        for insn in &code.insns {
+            match insn {
+                kt_asm::tree::Insn::Type(_, name) => note(name),
+                kt_asm::tree::Insn::Field(_, owner, _, _)
+                | kt_asm::tree::Insn::Method(_, owner, _, _, _) => note(owner),
+                _ => {}
+            }
+        }
+    }
+    positions
 }
 
 fn owner_fq_sort_key(owner: &str, shared: &module::Module<'_>) -> String {

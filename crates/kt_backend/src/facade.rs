@@ -172,17 +172,25 @@ pub fn class<'a>(
     let mut fields = Vec::new();
     let mut methods = Vec::new();
     // The getters and functions are emitted in the order of their declarations, as kotlinc emits them.
-    let mut members: Vec<(u32, Vec<MethodNode>)> = Vec::new();
+    // Keyed by the declaration's line, then its `order` (declarations on one line are written in source order).
+    let mut members: Vec<((u32, u32), Vec<MethodNode>)> = Vec::new();
     // The lambdas, by the declaration they come from: kotlinc lowers the declarations in source
     // order, so a property's initializer lambda sits among the functions' (`first$lambda$0`,
     // `handler$lambda$0`, `second$lambda$0`).
-    let mut lambda_groups: Vec<(u32, Vec<MethodNode>)> = Vec::new();
+    let mut lambda_groups: LambdaGroups = Vec::new();
     for property in properties {
         let descriptor = code::descriptor(&property.symbol.ty)?;
         let line = property
             .symbol
             .declaration
             .map_or(0, |declaration| declaration.line);
+        let key = (
+            line,
+            property
+                .symbol
+                .declaration
+                .map_or(0, |declaration| declaration.order),
+        );
         if property.delegate.is_some() {
             // A delegated property keeps its delegate in a `Lazy` field, and reads it through `getValue`.
             fields.push(FieldNode {
@@ -197,7 +205,7 @@ pub fn class<'a>(
             });
             if property.symbol.visibility != Visibility::Private {
                 members.push((
-                    line,
+                    key,
                     vec![delegated_property_getter(
                         facade,
                         property,
@@ -274,7 +282,7 @@ pub fn class<'a>(
             || code::has_custom_getter(&property.symbol)
         {
             let (getter, getter_lambdas) = property_getter(facade, property, &descriptor, facades)?;
-            lambda_groups.push((line, getter_lambdas));
+            lambda_groups.push((key, getter_lambdas));
             let mut group = vec![getter];
             // A `private set` has no setter method (kotlinc writes none for a default private setter).
             // A setter written with a body is a method even when private (row 15r19j).
@@ -289,7 +297,7 @@ pub fn class<'a>(
                     None => property_setter(facade, property, &descriptor),
                 });
             }
-            members.push((line, group));
+            members.push((key, group));
         } else if let Some(setter) = &property.setter {
             let group = vec![custom_property_setter(
                 facade,
@@ -298,7 +306,7 @@ pub fn class<'a>(
                 &descriptor,
                 facades,
             )?];
-            members.push((line, group));
+            members.push((key, group));
         }
     }
     let mut signatures = Vec::new();
@@ -311,6 +319,13 @@ pub fn class<'a>(
             .symbol
             .declaration
             .map_or(0, |declaration| declaration.line);
+        let key = (
+            line,
+            function
+                .symbol
+                .declaration
+                .map_or(0, |declaration| declaration.order),
+        );
         overloads.extend(overload_methods(function, facades, None, facade, &method)?);
         let mut group = vec![method];
         let mut function_lambdas = produced;
@@ -320,11 +335,11 @@ pub fn class<'a>(
             group.push(defaults.remove(0));
             function_lambdas.extend(defaults);
         }
-        lambda_groups.push((line, function_lambdas));
-        members.push((line, group));
+        lambda_groups.push((key, function_lambdas));
+        members.push((key, group));
         signatures.push(signature);
     }
-    members.sort_by_key(|(line, _)| *line);
+    members.sort_by_key(|(key, _)| *key);
     methods.extend(members.into_iter().flat_map(|(_, group)| group));
     // The static initializer is the last method; its lambdas are among the others, by declaration line.
     let mut initializer = None;
@@ -336,7 +351,7 @@ pub fn class<'a>(
         lambda_groups.extend(groups);
         initializer = Some(method);
     }
-    lambda_groups.sort_by_key(|(line, _)| *line);
+    lambda_groups.sort_by_key(|(key, _)| *key);
     let lambdas: Vec<MethodNode> = lambda_groups
         .into_iter()
         .flat_map(|(_, group)| group)
@@ -429,6 +444,10 @@ pub fn class<'a>(
                     .symbol
                     .declaration
                     .map_or(0, |declaration| declaration.line),
+                order: property
+                    .symbol
+                    .declaration
+                    .map_or(0, |declaration| declaration.order),
                 constant: !property.symbol.is_var && has_literal_initializer(property),
                 is_const,
                 internal: property.symbol.visibility == Visibility::Internal,
@@ -898,7 +917,9 @@ fn generic_property_signature(
 }
 
 /// Lambda methods of a declaration, by the declaration's line.
-type LambdaGroups = Vec<(u32, Vec<MethodNode>)>;
+/// The lambdas of each declaration, keyed by its line and then its position in the file's tokens
+/// (`order`), which orders the declarations on one line.
+type LambdaGroups = Vec<((u32, u32), Vec<MethodNode>)>;
 
 /// The static initializer of the file facade: each property's initializer, in declaration order,
 /// stored in its field.
@@ -909,8 +930,8 @@ fn property_initializer<'a>(
 ) -> Result<(MethodNode, LambdaGroups), String> {
     let mut code = Code::default();
     // The lambdas of each property, by the property's line.
-    let mut groups: Vec<(u32, Vec<MethodNode>)> = Vec::new();
-    let mut group_line = 0;
+    let mut groups: LambdaGroups = Vec::new();
+    let mut group_line = (0, 0);
     code.owner = facade.to_owned();
     code.function_descriptor = "()V".to_owned();
     let start = code.new_label();
@@ -928,10 +949,16 @@ fn property_initializer<'a>(
         if !code.lambdas.is_empty() {
             groups.push((group_line, std::mem::take(&mut code.lambdas)));
         }
-        group_line = property
-            .symbol
-            .declaration
-            .map_or(0, |declaration| declaration.line);
+        group_line = (
+            property
+                .symbol
+                .declaration
+                .map_or(0, |declaration| declaration.line),
+            property
+                .symbol
+                .declaration
+                .map_or(0, |declaration| declaration.order),
+        );
         if code::is_const_property(&property.symbol) {
             continue;
         }
@@ -2564,24 +2591,31 @@ pub fn lower_function<'a>(
     if let Some(body) = function.body.body.as_ref().filter(|_| symbol.flags.tailrec) {
         let calls = crate::tailrec::tail_calls(body, symbol, function.body.return_key)?;
         if !calls.is_empty() {
-            if (instance.is_some() && !is_static)
-                || fields.local_name.is_some()
-                || symbol.flags.inline
-            {
+            if fields.local_name.is_some() || symbol.flags.inline {
                 return Err(
-                    "a `tailrec` member, local or inline function is not lowered yet (row 15u14b7)"
+                    "a `tailrec` local or inline function is not lowered yet (row 15u14b7e)"
                         .to_owned(),
                 );
             }
-            if return_descriptor == "V" {
-                return Err(
-                    "a `tailrec` function that returns Unit is not lowered yet (row 15u14b7)"
-                        .to_owned(),
-                );
+            let mut slots = Vec::new();
+            // The dispatch receiver of a member is not assignable: kotlinc copies it to a variable
+            // before the loop head, and the body and the tail calls read that copy (derived from
+            // kotlinc output, fixture `tailrec15u14b7c`; `TailrecLowering`'s `createTmpVariable`).
+            if let (Some(class), false) = (instance, is_static) {
+                // The copy is at the method's start, on the declaration's line (kotlinc's first line entry).
+                if let Some(declaration) = symbol.declaration {
+                    code.line(declaration.line);
+                }
+                let descriptor = format!("L{class};");
+                let this = code.this_slot.unwrap_or(0);
+                let copy = code.temporary(&descriptor);
+                code.load(&descriptor, this);
+                code.store(&descriptor, copy);
+                code.this_slot = Some(copy);
+                slots.push((copy, descriptor));
             }
             let head = code.new_label();
             code.mark(head);
-            let mut slots = Vec::new();
             if let (Some(receiver), Some(slot)) = (symbol.receiver.as_ref(), code.receiver) {
                 slots.push((slot, code::descriptor(receiver)?));
             }
@@ -2594,6 +2628,10 @@ pub fn lower_function<'a>(
                 slots,
                 return_descriptor: return_descriptor.to_string(),
                 lowered: 0,
+                breaks: Vec::new(),
+                parameters: function.body.parameters.clone(),
+                defaults: function.body.defaults.clone(),
+                member: instance.is_some() && !is_static,
             });
         }
     }
@@ -2601,12 +2639,27 @@ pub fn lower_function<'a>(
         Some(Expr::Block {
             statements,
             end_line,
+            line,
             ..
         }) if !value_block => {
             for statement in statements {
                 code::statement(&mut code, facades, statement)?;
             }
             if return_descriptor == "V" {
+                // A `tailrec` function's body is the loop's body: its end is a `break` to the loop's
+                // end, which is the return. kotlinc keeps the `goto` even when the return follows it,
+                // on the line of the body's start (derived from kotlinc output, fixture `tailrec15u14b7a`).
+                // Kotlin: compiler/ir/backend.common/src/org/jetbrains/kotlin/backend/common/lower/TailrecLowering.kt:lowerTailRecursionCalls
+                if code.tailrec.is_some() {
+                    let mapped = code.map_line(*line);
+                    code.line_mark(mapped);
+                    let loop_end = code.new_label();
+                    code.insn(Insn::Jump(op::GOTO, loop_end));
+                    code.mark(loop_end);
+                    if let Some(tail) = code.tailrec.as_mut() {
+                        tail.breaks.push(loop_end);
+                    }
+                }
                 // After an `if` without `else` whose branch is a value that is dropped (a call
                 // that is not `Unit`), the end is on the last line without an entry of its own
                 // (derived from kotlinc output: `{ if (s != null) l.add(s) }`).

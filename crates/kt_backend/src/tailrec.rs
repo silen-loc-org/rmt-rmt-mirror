@@ -8,14 +8,14 @@
 use std::collections::HashSet;
 
 use kt_front::fir::{Argument, Expr, Statement};
-use kt_front::symbols::FunctionSymbol;
+use kt_front::symbols::{FunctionSymbol, Owner};
 
 /// The loop head, the parameters' slots with their descriptors, and the result descriptor of a tail call.
 pub type TailPlan = (usize, Vec<(u16, String)>, String);
 
 /// The state of a `tailrec` function's body while it is lowered.
-#[derive(Debug, Clone, Default)]
-pub struct TailRec {
+#[derive(Clone, Default)]
+pub struct TailRec<'a> {
     /// The label of the loop head, the start of the body.
     pub head: usize,
     /// The addresses of the tail calls (`Expr::Call` nodes) of the body.
@@ -27,9 +27,17 @@ pub struct TailRec {
     pub return_descriptor: String,
     /// The tail calls lowered so far, checked against `calls` at the end of the method.
     pub lowered: usize,
+    /// The labels of the loop's `break` `goto`s to the end of the body (kotlinc keeps them).
+    pub breaks: Vec<usize>,
+    /// The function's value parameters (`LocalId`s) and their default values, by parameter.
+    pub parameters: Vec<kt_front::fir::LocalId>,
+    pub defaults: Vec<Option<Expr<'a>>>,
+    /// The function is a member: its dispatch receiver is copied, and a call with default arguments
+    /// may be an override's (kotlinc's `KT-4285` rule, not modelled).
+    pub member: bool,
 }
 
-impl TailRec {
+impl TailRec<'_> {
     /// The address of a call node, as the key of `calls`.
     pub fn key(expr: &Expr<'_>) -> usize {
         expr as *const Expr<'_> as usize
@@ -51,6 +59,9 @@ pub fn tail_calls(
         return_key,
         found: HashSet::new(),
         in_lambda: false,
+        unit: symbol
+            .return_type
+            .is_class(&kt_front::types::kotlin("Unit")),
     };
     collector.expr(body, true)?;
     Ok(collector.found)
@@ -61,6 +72,9 @@ struct Collector<'s, 'a> {
     return_key: Option<u32>,
     found: HashSet<usize>,
     in_lambda: bool,
+    /// The function returns `Unit`: a statement followed by a `return` of the function is a tail
+    /// statement too (kotlinc's `TailRecursionCallsCollector`, `isUnitReturn`).
+    unit: bool,
 }
 
 impl Collector<'_, '_> {
@@ -74,6 +88,21 @@ impl Collector<'_, '_> {
                 .iter()
                 .zip(&self.symbol.params)
                 .all(|(a, b)| a.ty == b.ty)
+    }
+
+    /// Whether a call's dispatch receiver is the function's own `this` (or none).
+    fn same_dispatch(&self, dispatch: Option<&Expr<'_>>) -> bool {
+        match dispatch {
+            None => true,
+            Some(Expr::This {
+                target: kt_front::fir::ThisTarget::Class(class),
+                ..
+            }) => matches!(&self.symbol.owner, Owner::Class(owner) if owner == class),
+            Some(Expr::Object { class, .. }) => {
+                matches!(&self.symbol.owner, Owner::Class(owner) if owner == class)
+            }
+            Some(_) => false,
+        }
     }
 
     fn optional(&mut self, value: Option<&Expr<'_>>) -> Result<(), String> {
@@ -99,8 +128,14 @@ impl Collector<'_, '_> {
     fn statements(&mut self, statements: &[Statement<'_>], tail: bool) -> Result<(), String> {
         let last = statements.len().saturating_sub(1);
         for (index, statement) in statements.iter().enumerate() {
+            // Kotlin: compiler/ir/backend.common/src/org/jetbrains/kotlin/backend/common/TailRecursionCallsCollector.kt:visitStatementContainer
+            let before_return = self.unit
+                && matches!(statements.get(index + 1), Some(Statement::Expr(Expr::Return { target, value: None, .. }))
+                    if Some(*target) == self.return_key);
             match statement {
-                Statement::Expr(value) => self.expr(value, tail && index == last)?,
+                Statement::Expr(value) => {
+                    self.expr(value, (tail && index == last) || before_return)?
+                }
                 Statement::Local { value, .. } => self.optional(value.as_ref())?,
                 Statement::Destructuring {
                     value, components, ..
@@ -176,11 +211,15 @@ impl Collector<'_, '_> {
                 if self.is_self(function) {
                     if self.in_lambda {
                         return Err(
-                            "a call of a `tailrec` function inside a lambda is not lowered yet (row 15u14b7)"
+                            "a call of a `tailrec` function inside a lambda is not lowered yet (row 15u14b7d)"
                                 .to_owned(),
                         );
                     }
-                    if tail {
+                    // Kotlin: compiler/ir/backend.common/src/org/jetbrains/kotlin/backend/common/TailRecursionCallsCollector.kt:visitCall
+                    // (`hasSameDispatchReceiver`): a tail call may not change the dispatch receiver, so a call on
+                    // another receiver is an ordinary call (derived from kotlinc output: `e.other(n - 1, this)` is
+                    // compiled as `invokevirtual`).
+                    if tail && self.same_dispatch(dispatch.as_deref()) {
                         self.found.insert(TailRec::key(expr));
                     }
                 }
@@ -290,9 +329,24 @@ pub fn planned(code: &crate::code::Code<'_>, expr: &Expr<'_>) -> Option<TailPlan
     })
 }
 
-/// A tail call (kotlinc's `genTailCall`): each argument goes to a temporary, in parameter order, the
-/// temporaries are stored into the parameters in that order, and the method jumps to the head. The
-/// call stands for its result, which the jump never delivers.
+/// One argument of a tail call: an explicit value or a default value, with the slot of its parameter
+/// (the receivers first).
+struct Item<'b, 'a> {
+    value: &'b Expr<'a>,
+    slot: usize,
+    default: bool,
+}
+
+/// A value that is a constant (kotlinc's temporary for it is inlined, derived from kotlinc output).
+fn is_const(value: &Expr<'_>) -> bool {
+    matches!(value, Expr::Const { .. })
+}
+
+/// A tail call (kotlinc's `genTailCall`): the arguments and the default values are computed in order
+/// (the explicit ones first, then the defaults), each in a temporary, the temporaries are stored into the
+/// parameters in that order, and the method jumps to the head. A default value is computed with the
+/// parameters it refers to read from their temporaries (`VariableRemapper`). The call stands for its
+/// result, which the jump never delivers.
 // Kotlin: compiler/ir/backend.common/src/org/jetbrains/kotlin/backend/common/lower/TailrecLowering.kt:genTailCall
 pub fn tail_call<'a>(
     code: &mut crate::code::Code<'a>,
@@ -301,73 +355,183 @@ pub fn tail_call<'a>(
     (head, slots, return_descriptor): TailPlan,
 ) -> Result<String, String> {
     let Expr::Call {
-        extension, args, ..
+        dispatch,
+        extension,
+        args,
+        ..
     } = expr
     else {
         return Err("a tail call is not a call (row 15u14b7)".to_owned());
     };
-    let mut values: Vec<&Expr<'a>> = Vec::new();
-    values.extend(extension.as_deref());
-    for argument in args {
-        match argument {
-            Argument::Value(value) => values.push(value),
-            _ => return Err(
-                "a tail call with a default or vararg argument is not lowered yet (row 15u14b7)"
-                    .to_owned(),
-            ),
-        }
-    }
-    if values.len() != slots.len() {
+    let (parameters, defaults, member) = {
+        let tail = code
+            .tailrec
+            .as_ref()
+            .ok_or_else(|| "a tail call outside a `tailrec` body (row 15u14b7)".to_owned())?;
+        (tail.parameters.clone(), tail.defaults.clone(), tail.member)
+    };
+    let receiver_values: Vec<&Expr<'a>> = dispatch
+        .as_deref()
+        .into_iter()
+        .chain(extension.as_deref())
+        .collect();
+    let receivers = receiver_values.len();
+    if args.len() != parameters.len() || receivers + args.len() != slots.len() {
         return Err(
             "a tail call with a different number of arguments is not lowered yet (row 15u14b7)"
                 .to_owned(),
         );
     }
-    // The temporaries are the block's locals: their slots are free after the jump.
-    let saved = code.save_slots();
-    let mut descriptors: Vec<String> = Vec::new();
-    let mut temporaries: Vec<u16> = Vec::new();
-    for (value, (_, parameter)) in values.iter().zip(&slots) {
-        let descriptor = crate::code::expression(code, facades, value)?;
-        let same = descriptor == *parameter
-            || (descriptor.starts_with(['L', '[']) && parameter.starts_with(['L', '[']));
-        if !same {
-            return Err(format!(
-                "a tail call argument of {descriptor} for a parameter of {parameter} is not lowered yet (row 15u14b7)"
-            ));
+    let mut items: Vec<Item<'_, 'a>> = Vec::new();
+    for (slot, value) in receiver_values.iter().enumerate() {
+        items.push(Item {
+            value,
+            slot,
+            default: false,
+        });
+    }
+    for (index, argument) in args.iter().enumerate() {
+        match argument {
+            Argument::Value(value) => items.push(Item {
+                value,
+                slot: receivers + index,
+                default: false,
+            }),
+            Argument::Default => {}
+            Argument::Vararg(..) => {
+                return Err(
+                    "a tail call with a vararg argument is not lowered yet (row 15u14b7f)"
+                        .to_owned(),
+                );
+            }
         }
-        // A single argument is stored into its parameter at once: kotlinc's temporary, stored and
-        // loaded with nothing in between, is removed (`TemporaryVariablesEliminationTransformer`).
-        if values.len() == 1 {
-            break;
+    }
+    for (index, argument) in args.iter().enumerate() {
+        if let Argument::Default = argument {
+            let Some(Some(value)) = defaults.get(index) else {
+                return Err(
+                    "a tail call with a vararg argument left to its default is not lowered yet (row 15u14b7f)"
+                        .to_owned(),
+                );
+            };
+            items.push(Item {
+                value,
+                slot: receivers + index,
+                default: true,
+            });
+        }
+    }
+    if member && items.iter().any(|item| item.default) {
+        return Err(
+            "a tail call of a `tailrec` member with a default argument is not lowered yet (row 15u14b7h)"
+                .to_owned(),
+        );
+    }
+    let non_const = items.iter().filter(|item| !is_const(item.value)).count();
+    // kotlinc's temporaries: a single argument that is not a constant is stored straight into its
+    // parameter; with two or more, the values that are not constants are temporaries (`two`, `withDefault`).
+    if items.len() > 1 {
+        if items
+            .iter()
+            .any(|item| !item.default && is_const(item.value))
+        {
+            return Err(
+                "a tail call with a constant argument and others is not lowered yet (row 15u14b7h)"
+                    .to_owned(),
+            );
+        }
+        if non_const == 0 {
+            return Err(
+                "a tail call with only constant values is not lowered yet (row 15u14b7h)"
+                    .to_owned(),
+            );
+        }
+        if non_const == 1 && is_const(items[0].value) {
+            return Err(
+                "a tail call with a constant first and a value after it is not lowered yet (row 15u14b7h)"
+                    .to_owned(),
+            );
+        }
+    }
+    if receivers > 0
+        && items
+            .iter()
+            .any(|item| item.default && !is_const(item.value))
+    {
+        return Err(
+            "a tail call with a non-constant default of a function with a receiver is not lowered yet (row 15u14b7h)"
+                .to_owned(),
+        );
+    }
+    if items.iter().filter(|item| item.default).count() > 1
+        && items
+            .iter()
+            .any(|item| item.default && !is_const(item.value))
+    {
+        return Err(
+            "a tail call with a non-constant default and other defaults is not lowered yet (row 15u14b7h)"
+                .to_owned(),
+        );
+    }
+    let temporary_of: Vec<bool> = items
+        .iter()
+        .map(|item| non_const >= 2 && !is_const(item.value))
+        .collect();
+    let saved = code.save_slots();
+    // The values that are temporaries, in order.
+    let mut temporaries: Vec<Option<(u16, String)>> = vec![None; items.len()];
+    for (index, item) in items.iter().enumerate() {
+        if !temporary_of[index] {
+            continue;
+        }
+        // The parameters that already hold a temporary are read from it while a default is computed.
+        let mut restore: Vec<(kt_front::fir::LocalId, (u16, String))> = Vec::new();
+        if item.default {
+            for (other, temp) in items.iter().zip(&temporaries) {
+                if let (false, Some(temp)) = (other.default, temp)
+                    && other.slot >= receivers
+                {
+                    let id = parameters[other.slot - receivers];
+                    restore.push((id, code.slot_of(id)));
+                    code.alias(id, temp.0, &temp.1);
+                }
+            }
+        }
+        let descriptor = crate::code::expression(code, facades, item.value)?;
+        let (_, parameter) = &slots[item.slot];
+        check_same(&descriptor, parameter)?;
+        for (id, (slot, descriptor)) in restore {
+            code.alias(id, slot, &descriptor);
         }
         let slot = code.temporary(&descriptor);
         code.insn(kt_asm::tree::Insn::Var(
             crate::code::store_opcode(&descriptor),
             i32::from(slot),
         ));
-        temporaries.push(slot);
-        descriptors.push(descriptor);
+        temporaries[index] = Some((slot, descriptor));
     }
-    if values.len() == 1 {
-        let (parameter, descriptor) = &slots[0];
+    // The stores into the parameters, in the same order. A value that is not a temporary is evaluated here.
+    for (index, item) in items.iter().enumerate() {
+        let (parameter, descriptor) = &slots[item.slot];
+        match &temporaries[index] {
+            Some((slot, value)) => {
+                check_same(value, descriptor)?;
+                code.insn(kt_asm::tree::Insn::Var(
+                    crate::code::load_opcode(value),
+                    i32::from(*slot),
+                ));
+            }
+            None => {
+                let value = crate::code::expression(code, facades, item.value)?;
+                check_same(&value, descriptor)?;
+            }
+        }
         code.insn(kt_asm::tree::Insn::Var(
             crate::code::store_opcode(descriptor),
             i32::from(*parameter),
         ));
-    } else {
-        for ((temporary, descriptor), (parameter, _)) in
-            temporaries.iter().zip(&descriptors).zip(&slots)
-        {
-            code.insn(kt_asm::tree::Insn::Var(
-                crate::code::load_opcode(descriptor),
-                i32::from(*temporary),
-            ));
-            code.insn(kt_asm::tree::Insn::Var(
-                crate::code::store_opcode(descriptor),
-                i32::from(*parameter),
-            ));
-        }
+    }
+    if temporaries.iter().any(Option::is_some) {
         code.free_temporaries(saved);
     }
     code.insn(kt_asm::tree::Insn::Jump(kt_asm::opcodes::GOTO, head));
@@ -375,4 +539,18 @@ pub fn tail_call<'a>(
         tail.lowered += 1;
     }
     Ok(return_descriptor)
+}
+
+/// A value of the same descriptor as its parameter, or a reference for a reference (the other descriptors
+/// need a conversion, which is refused).
+fn check_same(descriptor: &str, parameter: &str) -> Result<(), String> {
+    let same = descriptor == parameter
+        || (descriptor.starts_with(['L', '[']) && parameter.starts_with(['L', '[']));
+    if same {
+        Ok(())
+    } else {
+        Err(format!(
+            "a tail call argument of {descriptor} for a parameter of {parameter} is not lowered yet (row 15u14b7g)"
+        ))
+    }
 }
