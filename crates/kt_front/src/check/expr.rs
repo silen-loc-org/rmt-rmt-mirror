@@ -10,7 +10,7 @@ use super::lookup;
 use super::{Checker, FlowKey, LocalScope, Receiver, ReceiverValue, ReturnTarget, TowerElement};
 use crate::captures::Captures;
 use crate::fir::{
-    Argument, Capture, Catch, ComparisonOperator, Constant, EqualityOperator, Expr, Lambda,
+    Argument, Capture, Catch, ComparisonOperator, Constant, EqualityOperator, Expr, Lambda, Local,
     LocalId, LocalKind, PropertyTarget, Statement, ThisTarget, TypeOperator, WhenBranch,
 };
 use crate::names::ClassId;
@@ -1194,8 +1194,11 @@ impl<'s, 'a> Checker<'s, 'a> {
         line: u32,
     ) -> Result<Expr<'a>, String> {
         if safe {
+            let keep = std::mem::take(&mut self.keep_safe_access);
             let value = self.expr(receiver, None)?;
-            return self.member_access(value, name, true, line);
+            let known = known_safe_receiver(&value, &self.locals).filter(|_| !keep);
+            let access = self.member_access(value, name, true, line)?;
+            return Ok(fold_known_safe(access, known));
         }
         // `::name.isInitialized` and `this::name.isInitialized` on a `lateinit` property (row 15r19p).
         if name == "isInitialized"
@@ -1297,8 +1300,10 @@ impl<'s, 'a> Checker<'s, 'a> {
                 ..
             } => {
                 if *safe {
+                    let keep = std::mem::take(&mut self.keep_safe_access);
                     let value = self.expr(receiver, None)?;
-                    return self.resolve_call(
+                    let known = known_safe_receiver(&value, &self.locals).filter(|_| !keep);
+                    let call = self.resolve_call(
                         name,
                         Explicit::Value { value, safe: true },
                         arguments,
@@ -1306,7 +1311,8 @@ impl<'s, 'a> Checker<'s, 'a> {
                         type_arguments,
                         expected,
                         line,
-                    );
+                    )?;
+                    return Ok(fold_known_safe(call, known));
                 }
                 if let ast::Expr::Super { .. } = receiver.as_ref() {
                     let value = self.expr(receiver, None)?;
@@ -1726,7 +1732,7 @@ impl<'s, 'a> Checker<'s, 'a> {
                         )
                     };
                     let known_null = |e: &Expr<'a>, other: &Expr<'a>| {
-                        matches!(e, Expr::GetLocal { id, .. } if self.null_vals.contains(id))
+                        matches!(e, Expr::GetLocal { id, .. } if self.locals[*id as usize].known_null == Some(true))
                             && is_null(other)
                     };
                     if known_null(&left, &right) || known_null(&right, &left) {
@@ -1779,10 +1785,20 @@ impl<'s, 'a> Checker<'s, 'a> {
                 }
             }
             "?:" => {
+                // A safe access on the left is folded by the elvis below, not by the access (see `keep_safe_access`).
+                self.keep_safe_access = match left {
+                    ast::Expr::Member { safe, .. } => *safe,
+                    ast::Expr::Call { callee, .. } => {
+                        matches!(callee.as_ref(), ast::Expr::Member { safe: true, .. })
+                    }
+                    _ => false,
+                };
                 let left = self.expr(
                     left,
                     expected.map(|t| t.clone().with_nullable(true)).as_ref(),
-                )?;
+                );
+                self.keep_safe_access = false;
+                let left = left?;
                 let left_type = left.ty();
                 let right = self.expr(
                     right,
@@ -1796,10 +1812,10 @@ impl<'s, 'a> Checker<'s, 'a> {
                 // FIR adds no type statement for a literal initializer (compiler/fir/resolve/src/org/jetbrains/kotlin/fir/resolve/dfa/FirDataFlowAnalyzer.kt:exitVariableInitialization).
                 // Derived from kotlinc output (sweep `s07`, `s15u14a5a`).
                 if let Some(id) = safe_receiver_local(&left) {
-                    if self.null_vals.contains(&id) {
+                    if self.locals[id as usize].known_null == Some(true) {
                         return Ok(right);
                     }
-                    if self.nonnull_vals.contains(&id) {
+                    if self.locals[id as usize].known_null == Some(false) {
                         let mut left = left;
                         if let Expr::Call { safe, ty, .. } | Expr::GetProperty { safe, ty, .. } =
                             &mut left
@@ -2590,7 +2606,7 @@ impl<'s, 'a> Checker<'s, 'a> {
                     })
                 ) && matches!(self.locals[id as usize].kind, LocalKind::Val)
                 {
-                    self.null_vals.insert(id);
+                    self.locals[id as usize].known_null = Some(true);
                 }
                 // A `val` initialized with a `String` literal is known to be non-null: kotlinc drops the null test of
                 // a safe call on it (`val t: String? = "abc"; t?.length ?: -1` is `aload; invokevirtual length`). Derived
@@ -2603,7 +2619,7 @@ impl<'s, 'a> Checker<'s, 'a> {
                     })
                 ) && matches!(self.locals[id as usize].kind, LocalKind::Val)
                 {
-                    self.nonnull_vals.insert(id);
+                    self.locals[id as usize].known_null = Some(false);
                 }
                 // A `var` initialized with `null` is known to be `null` until it is assigned (`x ?: y` folds to `y`).
                 if property.mutable
@@ -4377,6 +4393,51 @@ fn assigned_int(declared: &Type, value: &Expr<'_>) -> Option<Type> {
 }
 
 /// Whether an assignment makes a `var` of nullable type known to be `null` (`x = null`).
+/// The known value of the receiver of a safe call (`Some(true)`: `null`; `Some(false)`: a `String` literal).
+/// kotlinc folds such a call: a `null` value makes the whole call `null`, a literal value needs no null test
+/// (`val s: String? = null; println(s?.length)` is `aconst_null`; `val t: String? = "abc"; t?.length` is
+/// `aload; invokevirtual length`). Derived from kotlinc output (sweep `s07`, probes `q5a1`, `q5a1b`); the
+/// bytecode rule is `RedundantNullCheckMethodTransformer.kt:transformTrivialChecks`.
+fn known_safe_receiver(value: &Expr<'_>, locals: &[Local]) -> Option<bool> {
+    match value {
+        Expr::GetLocal { id, .. } => locals.get(*id as usize).and_then(|local| local.known_null),
+        _ => None,
+    }
+}
+
+/// Applies `known_safe_receiver` to the call or property access on it: `null` becomes the constant `null`
+/// of the call's type, a literal receiver makes the access non-safe (its type stays nullable, so `println`
+/// picks the same overload).
+fn fold_known_safe<'a>(expr: Expr<'a>, known: Option<bool>) -> Expr<'a> {
+    // An inline call keeps its expansion (its `nop` and its `dup; checkNotNullExpressionValue; goto`), which the fold
+    // does not rebuild: it is left to the null test (row 15u14a5a1).
+    if matches!(&expr, Expr::Call { function, .. } if function.flags.inline) {
+        return expr;
+    }
+    match known {
+        Some(true) => {
+            let line = match &expr {
+                Expr::Call { line, .. } | Expr::GetProperty { line, .. } => *line,
+                _ => 0,
+            };
+            Expr::Const {
+                value: Constant::Null,
+                ty: expr.ty(),
+                line,
+            }
+        }
+        Some(false) => {
+            let mut expr = expr;
+            if let Expr::Call { safe, ty, .. } | Expr::GetProperty { safe, ty, .. } = &mut expr {
+                *safe = false;
+                *ty = ty.clone().with_nullable(true);
+            }
+            expr
+        }
+        None => expr,
+    }
+}
+
 /// The local read as the receiver of a safe call or safe property access (`s` in `s?.length`).
 fn safe_receiver_local(expr: &Expr<'_>) -> Option<LocalId> {
     match expr {

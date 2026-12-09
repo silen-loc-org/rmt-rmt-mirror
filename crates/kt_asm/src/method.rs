@@ -53,6 +53,8 @@ pub struct MethodWriter {
     /// The parameter annotations, per parameter, for visible and invisible annotations.
     visible_parameter_annotations: Vec<Vec<ByteVector>>,
     invisible_parameter_annotations: Vec<Vec<ByteVector>>,
+    /// The parameter count of the parameter annotation tables, when it is not the descriptor's count.
+    annotable_parameters: Option<usize>,
     labels: Vec<Label>,
     frames: Vec<Frame>,
     first_block: usize,
@@ -134,6 +136,7 @@ impl MethodWriter {
             invisible_annotations: Vec::new(),
             visible_parameter_annotations: Vec::new(),
             invisible_parameter_annotations: Vec::new(),
+            annotable_parameters: None,
             labels: Vec::new(),
             frames: Vec::new(),
             first_block: 0,
@@ -929,6 +932,11 @@ impl MethodWriter {
         }
     }
 
+    /// Sets the parameter count that the parameter annotation tables list (`visitAnnotableParameterCount`).
+    pub fn set_annotable_parameters(&mut self, count: usize) {
+        self.annotable_parameters = Some(count);
+    }
+
     pub fn add_parameter_annotation(
         &mut self,
         symbols: &mut SymbolTable,
@@ -938,7 +946,10 @@ impl MethodWriter {
         values: &[(&str, AnnotationValue)],
     ) {
         let encoded = annotation::encode_annotation(symbols, descriptor, values);
-        let count = descriptor::argument_count(&self.descriptor).max(parameter + 1);
+        let count = self
+            .annotable_parameters
+            .unwrap_or_else(|| descriptor::argument_count(&self.descriptor))
+            .max(parameter + 1);
         let table = if visible {
             &mut self.visible_parameter_annotations
         } else {

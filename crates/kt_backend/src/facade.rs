@@ -138,6 +138,7 @@ fn alias_annotations_method(alias: &str, deprecation: &Deprecation) -> MethodNod
         visible_annotations: vec![deprecation.class_file.clone()],
         invisible_annotations: Vec::new(),
         visible_parameter_annotations: Vec::new(),
+        annotable_parameters: None,
         invisible_parameter_annotations: Vec::new(),
         code: Some(code.finish(end)),
     }
@@ -581,6 +582,7 @@ fn delegated_property_getter<'a>(
             .into_iter()
             .collect(),
         visible_parameter_annotations: Vec::new(),
+        annotable_parameters: None,
         invisible_parameter_annotations: if parameter_annotations.iter().any(|a| !a.is_empty()) {
             parameter_annotations
         } else {
@@ -644,6 +646,7 @@ fn property_setter<'a>(
         visible_annotations: Vec::new(),
         invisible_annotations: Vec::new(),
         visible_parameter_annotations: Vec::new(),
+        annotable_parameters: None,
         invisible_parameter_annotations: nullability
             .map(|annotation_class| vec![vec![annotation(annotation_class)]])
             .unwrap_or_default(),
@@ -722,6 +725,7 @@ fn custom_property_setter<'a>(
         visible_annotations: Vec::new(),
         invisible_annotations: Vec::new(),
         visible_parameter_annotations: Vec::new(),
+        annotable_parameters: None,
         invisible_parameter_annotations: nullability
             .map(|annotation_class| vec![vec![annotation(annotation_class)]])
             .unwrap_or_default(),
@@ -886,6 +890,7 @@ fn property_getter<'a>(
                 .into_iter()
                 .collect(),
             visible_parameter_annotations: Vec::new(),
+            annotable_parameters: None,
             invisible_parameter_annotations: if !private
                 && parameter_annotations.iter().any(|a| !a.is_empty())
             {
@@ -1088,6 +1093,7 @@ fn property_initializer<'a>(
             visible_annotations: Vec::new(),
             invisible_annotations: Vec::new(),
             visible_parameter_annotations: Vec::new(),
+            annotable_parameters: None,
             invisible_parameter_annotations: Vec::new(),
             code: Some(code.finish(end)),
         },
@@ -1487,6 +1493,7 @@ pub fn default_method_with<'a>(
             visible_annotations: Vec::new(),
             invisible_annotations: Vec::new(),
             visible_parameter_annotations: Vec::new(),
+            annotable_parameters: None,
             invisible_parameter_annotations: Vec::new(),
             code: Some(CodeNode {
                 inline_refs: Vec::new(),
@@ -1558,6 +1565,7 @@ pub fn default_method_with<'a>(
         visible_annotations: Vec::new(),
         invisible_annotations: Vec::new(),
         visible_parameter_annotations: Vec::new(),
+        annotable_parameters: None,
         invisible_parameter_annotations: Vec::new(),
         code: Some(code.finish(end)),
     }];
@@ -1699,6 +1707,7 @@ pub fn interface_default_method<'a>(
         visible_annotations: Vec::new(),
         invisible_annotations: Vec::new(),
         visible_parameter_annotations: Vec::new(),
+        annotable_parameters: None,
         invisible_parameter_annotations: Vec::new(),
         code: Some(code.finish(end)),
     }))
@@ -1867,6 +1876,7 @@ pub fn overload_methods<'a>(
             visible_annotations: original.visible_annotations.clone(),
             invisible_annotations: original.invisible_annotations.clone(),
             visible_parameter_annotations: Vec::new(),
+            annotable_parameters: None,
             invisible_parameter_annotations: parameter_annotations,
             code: Some(code.finish(end)),
         });
@@ -2004,6 +2014,7 @@ pub fn default_impls_forwarder<'a>(
         visible_annotations: Vec::new(),
         invisible_annotations: Vec::new(),
         visible_parameter_annotations: Vec::new(),
+        annotable_parameters: None,
         invisible_parameter_annotations: Vec::new(),
         code: Some(code.finish(end)),
     }))
@@ -2450,6 +2461,7 @@ pub fn lower_function<'a>(
         code.captured_fields = fields.captured.clone();
         code.captured_types = fields.captured_types.clone();
         code.outer_field = fields.outer.clone();
+        code.outer_chain = fields.outer_chain.clone();
         code.anonymous_class = fields.anonymous_class;
         code.receiver_fields = fields.receivers.clone();
     }
@@ -2710,7 +2722,19 @@ pub fn lower_function<'a>(
             let pushed = if return_descriptor == "V" && code::is_unit_object(expression) {
                 "V".to_owned()
             } else {
-                code::expression_returning(&mut code, facades, expression, return_descriptor)?
+                // A platform wrapper returned for a nullable wrapper (`fun f(s: String): Int? = Integer.getInteger(s)`) is
+                // returned as it is: kotlinc has no check and no unboxing (derived from kotlinc output, probe `y25`:
+                // `invokestatic getInteger; areturn`).
+                code.boxed_store = code::is_nullable(&symbol.return_type)
+                    && return_descriptor.starts_with('L')
+                    && matches!(expression, Expr::Call { function, .. } if matches!(function.origin, kt_front::symbols::Origin::Java) && function.name != "valueOf")
+                    && matches!(expression.ty(), kt_front::types::Type::Flexible(..))
+                    && code::descriptor(&expression.ty())
+                        .is_ok_and(|prim| crate::lambda::boxed(&prim) == return_descriptor);
+                let lowered =
+                    code::expression_returning(&mut code, facades, expression, return_descriptor);
+                code.boxed_store = false;
+                lowered?
             };
             code.check_before_cast = None;
             let checked_before_cast = std::mem::take(&mut code.checked_before_cast);
@@ -3051,6 +3075,7 @@ pub fn lower_function<'a>(
         },
         invisible_annotations,
         visible_parameter_annotations: Vec::new(),
+        annotable_parameters: None,
         invisible_parameter_annotations: if !private
             && parameter_annotations.iter().any(|a| !a.is_empty())
         {
@@ -3340,6 +3365,7 @@ fn entry_point(facade: &str) -> MethodNode {
         visible_annotations: Vec::new(),
         invisible_annotations: Vec::new(),
         visible_parameter_annotations: Vec::new(),
+        annotable_parameters: None,
         invisible_parameter_annotations: Vec::new(),
         code: Some(code),
     }
@@ -3431,6 +3457,7 @@ pub fn multifile_stubs(part: &ClassNode) -> Vec<MethodNode> {
                 // The parameters keep the part's annotations (`@NotNull` / `@Nullable` on a `String`).
                 visible_parameter_annotations: method.visible_parameter_annotations.clone(),
                 invisible_parameter_annotations: method.invisible_parameter_annotations.clone(),
+                annotable_parameters: method.annotable_parameters,
                 code: Some(CodeNode {
                     inline_refs: Vec::new(),
                     label_count: 2,

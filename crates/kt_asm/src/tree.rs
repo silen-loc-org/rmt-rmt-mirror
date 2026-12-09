@@ -122,6 +122,10 @@ pub struct MethodNode {
     pub invisible_annotations: Vec<AnnotationNode>,
     pub visible_parameter_annotations: Vec<Vec<AnnotationNode>>,
     pub invisible_parameter_annotations: Vec<Vec<AnnotationNode>>,
+    /// The parameter count that the parameter annotation tables list, when it is not the descriptor's
+    /// count: an inner class's constructor lists its Kotlin parameters, not the outer instance
+    /// (`visitAnnotableParameterCount`). `None` lists the descriptor's count.
+    pub annotable_parameters: Option<usize>,
     pub code: Option<CodeNode>,
 }
 
@@ -320,6 +324,9 @@ impl MethodNode {
             self.signature.as_deref(),
             &exceptions,
         );
+        if let Some(count) = self.annotable_parameters {
+            method.set_annotable_parameters(count);
+        }
         for annotation in &self.visible_annotations {
             method.add_annotation(
                 &mut writer.symbols,

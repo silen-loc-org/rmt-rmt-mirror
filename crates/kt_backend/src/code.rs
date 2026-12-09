@@ -213,6 +213,9 @@ impl BodyLines {
 pub struct Fields {
     pub captured: HashMap<LocalId, (String, String)>,
     pub outer: Option<(String, String, String)>,
+    /// The `this$0` fields from the class to its outermost enclosing class: for an inner class of an inner
+    /// class, the class and its outer instance's field, then the outer class and its field (row 15u20d).
+    pub outer_chain: Vec<(String, String, String)>,
     pub receivers: HashMap<u32, (String, String)>,
     /// The type parameters of the class whose member this is, with their names.
     pub type_params: TypeScope,
@@ -323,6 +326,8 @@ pub struct Code<'a> {
     pub user_inline_depth: usize,
     /// The depth of the operand stack where each open inlined lambda body starts, innermost last.
     pub body_stack_bases: Vec<usize>,
+    /// The first slot of the locals of each open inlined lambda body, innermost last.
+    pub inline_body_slots: Vec<u16>,
     /// The width of the spills of `expand` that are live in each open inlined lambda body's node,
     /// innermost last: a new spill takes the slots above them (`LocalVariablesManager`).
     pub node_spills_live: Vec<u16>,
@@ -634,6 +639,9 @@ pub struct Code<'a> {
     pub(crate) lambda_parameters_end: u16,
     /// Whether the value of the inlined lambda being expanded is discarded.
     pub(crate) lambda_discarded: bool,
+    /// Set when an inlined lambda's value is a `Unit` loaded after a loop, which the caller checks: the value is
+    /// discarded by a `pop` only (`buildString { for .. }`), not used (`run { for .. }`, not measured).
+    pub(crate) loop_tail_unit: bool,
     /// The slots that a wide (`J`/`D`) primitive result of an inlined library body is stored in. kotlinc
     /// stores such a result boxed, and its boxing is removed afterwards, which widens the slot: every
     /// slot above it moves up by one (see `widen_wide_boxes`).
@@ -652,6 +660,8 @@ pub struct Code<'a> {
     /// of a primitive wrapper (`val already = ref.get()` with `AtomicReference<Boolean>`): the local
     /// keeps the wrapper, and the value is not unboxed (`expression_value` takes it).
     pub(crate) boxed_store: bool,
+    /// Set while the right side of a boxed elvis is lowered (`boxed_platform_elvis`): a `valueOf` there stays boxed.
+    pub(crate) boxed_elvis_right: bool,
     /// Set by `if_value` for a branch that is a block: the block's locals end where its value is computed.
     pub(crate) branch_block: bool,
     /// Set by `library::expand` for the value of one of its parameters, which `expression` takes.
@@ -719,6 +729,8 @@ pub struct Code<'a> {
     /// In a member of an anonymous object, the `this$0` field that holds the enclosing class's
     /// `this`: the enclosing class, the field's name and its descriptor.
     pub(crate) outer_field: Option<(String, String, String)>,
+    /// The `this$0` fields that lead from `this_class` to each enclosing class (row 15u20d).
+    pub(crate) outer_chain: Vec<(String, String, String)>,
     /// Whether `this` is the enclosing class's, taken by a lambda that is a method of an anonymous
     /// object: its properties are read through their getters.
     pub(crate) foreign_this: bool,
@@ -2502,6 +2514,7 @@ impl<'a> Code<'a> {
             names: self.names.clone(),
             this_class: self.this_class.clone(),
             outer_field: self.outer_field.clone(),
+            outer_chain: self.outer_chain.clone(),
             receiver_name: self.receiver_name.clone(),
             reified: self.reified.clone(),
             // The classes made in a lambda's body (a callable reference's class) are in the scope of
@@ -4720,6 +4733,7 @@ fn expression_value<'a>(
     })?;
     // An elvis of a primitive type whose wrapper was pushed (a boxed right side) is unboxed.
     if let Expr::Elvis { ty, .. } = expr
+        && !boxed_platform_elvis(expr)
         && let Ok(wanted) = descriptor(ty)
         && !wanted.starts_with('L')
         && pushed.starts_with('L')
@@ -4751,7 +4765,9 @@ fn expression_value<'a>(
         && !wanted.starts_with('L')
         && pushed.starts_with('L')
         && crate::lambda::boxed(&wanted) == pushed
-        && !(boxed_store && function.name != "valueOf" && matches!(expr.ty(), Type::Flexible(..)))
+        && !(boxed_store
+            && matches!(expr.ty(), Type::Flexible(..))
+            && (function.name != "valueOf" || code.boxed_elvis_right))
         && code.keep_generic_wrapper != Some(std::ptr::from_ref(expr) as usize)
     {
         if function.name == "valueOf" {
@@ -4805,6 +4821,20 @@ fn expression_value<'a>(
             boxed[1..boxed.len() - 1].to_owned(),
         ));
         return Ok(boxed);
+    }
+    // A generic call whose declared result is an array of a type parameter (`Array<T?>`, erased to `Object[]`) is cast
+    // to the call's array type (`fill(3) { it * it }` is `checkcast [Ljava/lang/Integer;`; derived from kotlinc
+    // output, fixture cast15u35m).
+    if let Expr::Call { function, .. } = expr
+        && !function.flags.inline
+        && pushed.starts_with('[')
+        && let Ok(wanted) = descriptor(&expr.ty())
+        && wanted.starts_with('[')
+        && wanted != pushed
+        && descriptor(&function.return_type).is_ok_and(|erased| erased == pushed)
+    {
+        code.insn(Insn::Type(op::CHECKCAST, wanted.clone()));
+        return Ok(wanted);
     }
     // A type parameter's result is read from its erasure: `Object`, or the first bound (`Comparable`
     // of `T : Comparable<T>`). A primitive expected from it is unboxed through `Number` as well.
@@ -6194,7 +6224,8 @@ fn expression_inner<'a>(
                 }
                 return Ok(wanted);
             }
-            if !wanted.starts_with('L') {
+            // An array (`out as Array<T?>`, erased to `[Ljava/lang/Object;`) is a reference too.
+            if !wanted.starts_with('L') && !wanted.starts_with('[') {
                 // `x as Int` is the value of the wrapper: a null check of a nullable operand, a `checkcast` to
                 // the wrapper unless the operand is one already, then `intValue` (or the other `xValue`).
                 // Derived from kotlinc output, fixture primcast15u12f: `aload_0; intValue` for a smart-cast
@@ -6218,7 +6249,13 @@ fn expression_inner<'a>(
                 ));
             }
             if pushed != wanted {
-                code.insn(Insn::Type(op::CHECKCAST, class_internal_name(target)?));
+                // An array's internal name is its descriptor (`[Ljava/lang/Object;`).
+                let internal = if wanted.starts_with('[') {
+                    wanted.clone()
+                } else {
+                    class_internal_name(target)?
+                };
+                code.insn(Insn::Type(op::CHECKCAST, internal));
             }
             Ok(wanted)
         }
@@ -6799,8 +6836,15 @@ fn expression_inner<'a>(
             if nested {
                 code.elvis_end = Some(end);
             }
+            // An elvis of two platform wrappers (`Integer.getInteger(p) ?: Integer.valueOf(11)`, of type `Int!`) keeps
+            // its value boxed: each Java call is stored as its wrapper and the elvis is not unboxed (derived from kotlinc
+            // output, fixture elvis15u35k: `getInteger; dup; ifnonnull; pop; bipush 11; valueOf; astore_1`, read later with
+            // `intValue`).
+            let boxed_elvis = boxed_platform_elvis(expr);
+            code.boxed_store = boxed_elvis;
             let inside_condition = std::mem::replace(&mut code.inside_condition, true);
             let descriptor = expression(code, facades, left);
+            code.boxed_store = false;
             code.inside_condition = inside_condition;
             code.elvis_end = None;
             let mut descriptor = descriptor?;
@@ -6865,6 +6909,7 @@ fn expression_inner<'a>(
             // is (kotlinc 2.4.21, measured on `jvm15g9f`). A right value that throws (`toIntOrNull() ?:
             // throw ..`) takes the same shape (derived from kotlinc output, `ParserKt.parseStatus`).
             if let Ok(wanted) = self::descriptor(&expr.ty())
+                && !boxed_elvis
                 && !wanted.starts_with('L')
                 && wanted != "V"
                 && crate::lambda::boxed(&wanted) == descriptor
@@ -6925,7 +6970,12 @@ fn expression_inner<'a>(
             if outer_end.is_none() && right.line() != 0 {
                 code.line(right.line());
             }
-            let mut right_descriptor = expression(code, facades, right)?;
+            code.boxed_store = boxed_elvis;
+            code.boxed_elvis_right = boxed_elvis;
+            let right_lowered = expression(code, facades, right);
+            code.boxed_store = false;
+            code.boxed_elvis_right = false;
+            let mut right_descriptor = right_lowered?;
             // A primitive that is the wrapper of the left side's type is boxed to it.
             if !right_descriptor.starts_with('L')
                 && crate::lambda::boxed(&right_descriptor) == descriptor
@@ -7651,6 +7701,21 @@ fn expression_inner<'a>(
                     let mut descriptor = match &wanted_return {
                         Some(wanted) if matches!(value.as_ref(), Expr::If { .. }) => {
                             expression_returning(code, facades, value, wanted)?
+                        }
+                        // A platform wrapper returned for a nullable wrapper (`fun f(s: String): Int? = Integer.getInteger(s)`) is
+                        // returned as it is: kotlinc has no check and no unboxing (derived from kotlinc output, probe
+                        // `y25`: `invokestatic getInteger; areturn`).
+                        _ if wanted_return.as_deref().is_some_and(|wanted| wanted.starts_with('L'))
+                            && matches!(value.as_ref(), Expr::Call { function, .. } if matches!(function.origin, Origin::Java) && function.name != "valueOf")
+                            && matches!(value.ty(), Type::Flexible(..))
+                            && wanted_return.as_deref().is_some_and(|wanted| {
+                                descriptor(&value.ty()).is_ok_and(|prim| crate::lambda::boxed(&prim) == wanted)
+                            }) =>
+                        {
+                            code.boxed_store = true;
+                            let lowered = expression(code, facades, value);
+                            code.boxed_store = false;
+                            lowered?
                         }
                         _ => expression(code, facades, value)?,
                     };
@@ -11067,7 +11132,11 @@ fn increment_member<'a>(
     // A private property has no accessor to call from another value, so it is only reached in its class.
     // A private one with a custom getter is not lowered yet (row 15r44a1).
     let private = symbol.visibility == kt_front::symbols::Visibility::Private;
-    if private && (!final_here || has_custom_getter(symbol)) {
+    // A private field of another class (an inner class's `calls++` on its outer class's `private var`) is
+    // read and written through the owner's static accessors `access$getCalls$p` and `access$setCalls$p`,
+    // as kotlinc does (derived from kotlinc output, fixture inner15u35l).
+    let private_accessors = private && !final_here && !is_object_class(&owner_name);
+    if private && (has_custom_getter(symbol) || (!final_here && !private_accessors)) {
         return Err(refused("15r44a1"));
     }
     // A value of the class read through another variable of it is a field read too (not lowered yet).
@@ -11108,7 +11177,24 @@ fn increment_member<'a>(
     };
     let read = |code: &mut Code<'a>, facades: &Module<'a>| -> Result<(), String> {
         load_receiver(code, facades)?;
-        if read_field {
+        if private_accessors {
+            facades.request_member_at(
+                &owner_name,
+                crate::access::Synthetic::Field {
+                    field: name.clone(),
+                    descriptor: descriptor.clone(),
+                },
+                code.last_line().unwrap_or(u32::MAX),
+                code.static_initializer,
+            );
+            code.insn(Insn::Method(
+                op::INVOKESTATIC,
+                owner_name.clone(),
+                crate::access::field_accessor(&name),
+                format!("(L{owner_name};){descriptor}"),
+                false,
+            ));
+        } else if read_field {
             code.insn(Insn::Field(
                 op::GETFIELD,
                 owner_name.clone(),
@@ -11127,7 +11213,24 @@ fn increment_member<'a>(
         Ok(())
     };
     let write = |code: &mut Code<'a>| {
-        if write_field {
+        if private_accessors {
+            facades.request_member_at(
+                &owner_name,
+                crate::access::Synthetic::FieldSet {
+                    field: name.clone(),
+                    descriptor: descriptor.clone(),
+                },
+                code.last_line().unwrap_or(u32::MAX),
+                code.static_initializer,
+            );
+            code.insn(Insn::Method(
+                op::INVOKESTATIC,
+                owner_name.clone(),
+                crate::access::field_setter_accessor(&name),
+                format!("(L{owner_name};{descriptor})V"),
+                false,
+            ));
+        } else if write_field {
             code.insn(Insn::Field(
                 op::PUTFIELD,
                 owner_name.clone(),
@@ -11650,6 +11753,18 @@ fn increment_local<'a>(
     // with no temporary (derived from kotlinc output: `run { a++; b++ }` stores `a` as `iload; iconst_1; iadd; istore`).
     // The same for every numeric kind: `Long`, `Double`, `Float`, `Short`, `Byte`, `Char` add their own constant and
     // narrow as a statement does (derived from kotlinc output, probes `c4l`, `c4d`, `c4f`, `c4s`; row 15r44c4).
+    // A local declared in the inlined lambda body is incremented with `iinc`, as a statement, when it is `Int`
+    // (derived from kotlinc output, fixtures loopret15u35f and probe `p3`: `while (i > 0) { append(i); i-- }` in
+    // `buildString` is `iinc`, `run { var a = n; a++; a }` too). A local of the enclosing function keeps the
+    // load, add and store above (`run { a++; b++ }` in `outer`).
+    let inner_local = code
+        .inline_body_slots
+        .last()
+        .is_some_and(|&base| slot >= base);
+    if descriptor == "I" && inner_local && discarded && !prefix && !tail {
+        code.insn(Insn::Iinc(i32::from(slot), delta));
+        return Ok("V".to_owned());
+    }
     if code.inline_lambda_depth > 0 && discarded && !prefix && !tail {
         code.load(&descriptor, slot);
         add_increment(code, &descriptor, delta);
@@ -13899,6 +14014,20 @@ fn remove_boxed_locals_once(
             continue;
         };
         let slot = *slot;
+        // A box that joins another value at a label before its store (the right side of `Integer.getInteger(p) ?:
+        // Integer.valueOf(11)`: the left wrapper of a call is `dup`ed and jumps to the store) is one of the joined
+        // reference values: kotlinc keeps it boxed (derived from kotlinc output, fixture elvis15u35k).
+        if insns[index + 1..store_at].iter().any(|insn| {
+            matches!(insn, Insn::Label(label) if insns.iter().enumerate().any(|(at, other)| {
+                // The instructions before the jump, labels skipped: `dup`, then the call.
+                let before: Vec<&Insn> = insns[..at].iter().rev().filter(|insn| !matches!(insn, Insn::Label(_))).take(2).collect();
+                matches!(other, Insn::Jump(op::IFNONNULL, target) if target == label)
+                    && matches!(before.first(), Some(Insn::Op(op::DUP)))
+                    && matches!(before.get(1), Some(Insn::Method(op::INVOKESTATIC | op::INVOKEVIRTUAL, _, name, _, _)) if name != "valueOf")
+            }))
+        }) {
+            continue;
+        }
         if name != "valueOf"
             || descriptor.len() <= 3
             || !descriptor[2..].starts_with(')')
@@ -14037,7 +14166,21 @@ fn remove_boxed_locals_once(
             .take(end)
             .skip(store_at + 1)
             .any(|insn| matches!(insn, Insn::Var(code, s) if *s == slot && *code == store));
-        if !ok || (loads.is_empty() && !primitive_store) {
+        // A box of a constant (`val x: Any = 7`, `val n: Int? = 7`) takes the primitive even when nothing reads it
+        // (kotlinc's `RedundantBoxingInterpreter`: the box has no consumer but an unbox or an `is` test; derived from
+        // kotlinc output, probes `h1`, `k1`, `k2`, `k3`). A box of any other value keeps its box when nothing reads it.
+        let constant_box = (0..index)
+            .rev()
+            .find(|before| !matches!(insns[*before], Insn::Label(_)))
+            .is_some_and(|before| {
+                matches!(
+                    insns[before],
+                    Insn::Op(op::ICONST_M1..=op::LCONST_1 | op::FCONST_0..=op::DCONST_1)
+                        | Insn::IntOp(op::BIPUSH | op::SIPUSH, _)
+                        | Insn::Ldc(_)
+                )
+            });
+        if !ok || (loads.is_empty() && !primitive_store && !constant_box) {
             continue;
         }
         let wide = matches!(primitive.as_str(), "J" | "D");
@@ -14072,7 +14215,8 @@ fn remove_boxed_locals_once(
         for local in &mut locals {
             if local.index == slot
                 && (local.descriptor == boxed_descriptor
-                    || local.descriptor == "Ljava/lang/Number;")
+                    || local.descriptor == "Ljava/lang/Number;"
+                    || local.descriptor == OBJECT_DESCRIPTOR)
                 && label_at.get(&local.start).is_none_or(|start| *start < end)
                 && label_at.get(&local.end).is_none_or(|stop| *stop > index)
             {
@@ -16162,6 +16306,23 @@ fn call_source_function<'a>(
     Ok(return_part)
 }
 
+/// A non-safe call or property access of a Kotlin declaration, the form a safe access on a known non-null
+/// receiver takes once folded (`val t: String? = "abc"; t?.length`). A platform (`Int!`) value is not one.
+fn folded_safe_access(value: &Expr<'_>) -> bool {
+    match value {
+        Expr::Call {
+            safe: false,
+            function,
+            ty,
+            ..
+        } => !matches!(function.origin, Origin::Java) && !matches!(ty, Type::Flexible(..)),
+        Expr::GetProperty {
+            safe: false, ty, ..
+        } => !matches!(ty, Type::Flexible(..)),
+        _ => false,
+    }
+}
+
 /// `println(value)` on `System.out` (or `print`, with `method`). A parameter or local is loaded after
 /// `System.out`; an `Int` that is not one goes through a temporary local; any other value is computed
 /// first and `swap` puts the stream under it.
@@ -16342,6 +16503,11 @@ fn println<'a>(
         code.mark(end);
         boxed
     } else if value_class {
+        box_for(code, &pushed, &value.ty())
+    } else if folded_safe_access(value) && is_nullable(&value.ty()) && !pushed.starts_with('L') {
+        // A non-safe access of a nullable type that pushes a primitive: a safe call on a `val` known to be non-null
+        // (`val t: String? = "abc"; println(t?.length)`) is folded to the plain call, and its `Int?` is boxed for
+        // `println(Object)` (derived from kotlinc output, probe `q5a1`: `invokevirtual length; invokestatic valueOf`).
         box_for(code, &pushed, &value.ty())
     } else {
         pushed
@@ -18327,6 +18493,20 @@ fn kotlin_name(ty: &Type, code: &Code<'_>, facades: &Module<'_>) -> Result<Strin
         Type::Flexible(lower, _) => kotlin_name(lower, code, facades),
         other => Err(format!("a cast to {other:?} is not lowered yet")),
     }
+}
+
+/// An elvis of two platform wrappers (`Integer.getInteger(p) ?: Integer.valueOf(11)`, of the primitive type `Int`) keeps
+/// its value boxed: each Java call is stored as its wrapper and the elvis is not unboxed (derived from kotlinc output,
+/// fixture elvis15u35k: `getInteger; dup; ifnonnull; pop; bipush 11; valueOf; astore_1`, read later with `intValue`).
+fn boxed_platform_elvis(expr: &Expr<'_>) -> bool {
+    let Expr::Elvis { left, right, .. } = expr else {
+        return false;
+    };
+    matches!(left.as_ref(), Expr::Call { function, .. } if matches!(function.origin, Origin::Java) && function.name != "valueOf")
+        && matches!(right.as_ref(), Expr::Call { function, .. } if matches!(function.origin, Origin::Java))
+        && matches!(left.ty(), Type::Flexible(..))
+        && matches!(right.ty(), Type::Flexible(..))
+        && descriptor(&expr.ty()).is_ok_and(|wanted| !wanted.starts_with('L') && wanted != "V")
 }
 
 fn class_internal_name(ty: &Type) -> Result<String, String> {
@@ -20878,20 +21058,21 @@ fn statement_after<'a>(
                     code.stored_expansion =
                         matches!(value, Expr::Call { function, .. } if function.flags.inline);
                     code.initializer_expansion = code.stored_expansion;
-                    code.boxed_store = matches!(value, Expr::Call { function, .. }
-                    if !function.flags.inline
-                        && matches!(function.origin, Origin::Java)
-                        && (matches!(code.types.get(id), Some(Type::Flexible(lower, _))
-                            if descriptor(lower).is_ok_and(|d| crate::lambda::boxed(&d) != d))
-                            // A platform `Int!`/`Long!` Java call stored in a nullable `Int?`/`Long?` local
-                            // is stored as its wrapper, unchecked (row 15r35aq15c; derived from kotlinc
-                            // output: `val x: Int? = Integer.getInteger("p")` is `invokestatic; astore_0`).
-                            || (matches!(value.ty(), Type::Flexible(..))
-                                && platform_wrapper_primitive(value).is_some_and(|prim| {
-                                    code.types.get(id).is_some_and(|ty| {
-                                        descriptor(ty).is_ok_and(|d| d == crate::lambda::boxed(prim))
-                                    })
-                                }))));
+                    code.boxed_store = boxed_platform_elvis(value)
+                        || matches!(value, Expr::Call { function, .. }
+                        if !function.flags.inline
+                            && matches!(function.origin, Origin::Java)
+                            && (matches!(code.types.get(id), Some(Type::Flexible(lower, _))
+                                if descriptor(lower).is_ok_and(|d| crate::lambda::boxed(&d) != d))
+                                // A platform `Int!`/`Long!` Java call stored in a nullable `Int?`/`Long?` local
+                                // is stored as its wrapper, unchecked (row 15r35aq15c; derived from kotlinc
+                                // output: `val x: Int? = Integer.getInteger("p")` is `invokestatic; astore_0`).
+                                || (matches!(value.ty(), Type::Flexible(..))
+                                    && platform_wrapper_primitive(value).is_some_and(|prim| {
+                                        code.types.get(id).is_some_and(|ty| {
+                                            descriptor(ty).is_ok_and(|d| d == crate::lambda::boxed(prim))
+                                        })
+                                    }))));
                     // A platform local copied into another platform local (`val y = x`) keeps its wrapper, as
                     // kotlinc stores it (row 15r35aq15c; derived from kotlinc output: `aload_0; astore_1`).
                     code.keep_platform_wrapper = matches!(value, Expr::GetLocal { .. })
@@ -20990,6 +21171,7 @@ fn statement_after<'a>(
                 && !wanted.starts_with('L')
                 && pushed == crate::lambda::boxed(&wanted)
                 && matches!(value.ty(), Type::Flexible(..))
+                && !boxed_platform_elvis(value)
             {
                 pushed = unbox_platform_operand(code, pushed, value, &wanted, true)?;
             }
@@ -20999,6 +21181,7 @@ fn statement_after<'a>(
             // Kotlin: compiler/ir/backend.jvm/codegen/src/org/jetbrains/kotlin/backend/jvm/codegen/ExpressionCodegen.kt:visitVariable
             if let Some(declared) = code.types.get(id).cloned()
                 && let Ok(wanted) = descriptor(&declared)
+                && !boxed_platform_elvis(value)
             {
                 pushed = unbox_erased_part(code, value, pushed, &wanted)?;
             }
@@ -25415,7 +25598,25 @@ pub fn load_this<'a>(code: &mut Code<'a>, class: &ClassId) -> Result<String, Str
             ));
             Ok(outer_descriptor)
         }
-        _ => Err(format!("`this` of {name} is not available here yet")),
+        // An enclosing class further out: each inner class's `this$0` is read in turn, from this class
+        // (`aload_0; getfield this$0; getfield Outer$In.this$0`, derived from kotlinc output, row 15u20d).
+        _ => {
+            let hops = code
+                .outer_chain
+                .iter()
+                .position(|(_, _, descriptor)| *descriptor == format!("L{name};"));
+            match (hops, slot, code.this_class.clone()) {
+                (Some(last), Some(slot), Some(this_class)) => {
+                    code.load(&format!("L{this_class};"), slot);
+                    for index in 0..=last {
+                        let (owner, field, field_descriptor) = code.outer_chain[index].clone();
+                        code.insn(Insn::Field(op::GETFIELD, owner, field, field_descriptor));
+                    }
+                    Ok(descriptor)
+                }
+                _ => Err(format!("`this` of {name} is not available here yet")),
+            }
+        }
     }
 }
 

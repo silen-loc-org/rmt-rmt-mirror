@@ -282,8 +282,7 @@ impl<'s, 'a> Checker<'s, 'a> {
     }
 
     /// The constructors of the inner class `name` of the outer instance `outer`, as candidates that
-    /// take `outer` (`Outer(4).In()`). Only an inner class without type parameters is resolved (row
-    /// 15u20c refuses the others when it is lowered).
+    /// take `outer` (`Outer(4).In()`).
     fn inner_constructors(
         &mut self,
         outer: &Expr<'a>,
@@ -298,22 +297,15 @@ impl<'s, 'a> Checker<'s, 'a> {
         if !symbol.is_inner {
             return Ok(Vec::new());
         }
-        // An inner class with type parameters is not lowered yet (row 15u20c).
-        if !symbol.type_params.is_empty() {
-            return Err(format!(
-                "`{name}`: an inner class with type parameters is not lowered yet (row 15u20c)"
-            ));
-        }
-        // An inner class of an inner class is not lowered yet (row 15u20d).
-        if self
-            .session
-            .class(&outer_id)?
-            .is_some_and(|outer| outer.is_inner)
-        {
-            return Err(format!(
-                "`{name}`: an inner class of an inner class is not lowered yet (row 15u20d)"
-            ));
-        }
+        // The constructed type carries the class's type parameters, which the call infers (`o.Box(6)`).
+        let constructed = Type::class(
+            symbol.id.clone(),
+            symbol
+                .type_params
+                .iter()
+                .map(|p| TypeArg::Type(Variance::Invariant, platform_param(*p, false)))
+                .collect(),
+        );
         Ok(symbol
             .constructors
             .iter()
@@ -322,7 +314,7 @@ impl<'s, 'a> Checker<'s, 'a> {
                 substitution: HashMap::new(),
                 dispatch: None,
                 extension: None,
-                constructor_class: Some(Type::simple(symbol.id.clone())),
+                constructor_class: Some(constructed.clone()),
                 sam: None,
                 invoke: false,
                 outer: Some(outer.clone()),
@@ -353,15 +345,6 @@ impl<'s, 'a> Checker<'s, 'a> {
             return Ok(None);
         };
         let outer_id = ClassId::new(class.package.clone(), outer_relative);
-        // An inner class of an inner class is not resolved yet (row 15u20d).
-        if let Some(outer_symbol) = self.session.class(&outer_id)?
-            && outer_symbol.is_inner
-        {
-            return Err(format!(
-                "`{}`: an inner class of an inner class is not resolved yet (row 15u20d)",
-                candidate.function.name
-            ));
-        }
         let receiver = self
             .implicit_receivers()
             .into_iter()
@@ -1563,7 +1546,11 @@ impl<'s, 'a> Checker<'s, 'a> {
             for index in indices {
                 let arg = &args[index];
                 let target = match (mapped, &param.vararg_element) {
-                    (Mapped::Vararg(_), Some(element)) if !arg.spread => element.clone(),
+                    (Mapped::Vararg(_), Some(element))
+                        if !arg.spread && !named_array_argument(arg) =>
+                    {
+                        element.clone()
+                    }
                     _ => param.ty.clone(),
                 };
                 let ok = match &arg.value {
@@ -1949,7 +1936,11 @@ impl<'s, 'a> Checker<'s, 'a> {
             };
             for index in indices {
                 let target = match (mapped, &param.vararg_element) {
-                    (Mapped::Vararg(_), Some(element)) if !args[index].spread => element.clone(),
+                    (Mapped::Vararg(_), Some(element))
+                        if !args[index].spread && !named_array_argument(&args[index]) =>
+                    {
+                        element.clone()
+                    }
                     _ => param.ty.clone(),
                 };
                 match &args[index].value {
@@ -2055,7 +2046,9 @@ impl<'s, 'a> Checker<'s, 'a> {
                 };
                 for index in indices {
                     let target = match (mapped, &param.vararg_element) {
-                        (Mapped::Vararg(_), Some(element)) if !args[index].spread => {
+                        (Mapped::Vararg(_), Some(element))
+                            if !args[index].spread && !named_array_argument(&args[index]) =>
+                        {
                             element.clone()
                         }
                         _ => param.ty.clone(),
@@ -2496,7 +2489,7 @@ impl<'s, 'a> Checker<'s, 'a> {
                     }
                     if param.vararg_element.is_some() {
                         Argument::Vararg(
-                            vec![(args[*index].spread, value)],
+                            vec![(args[*index].spread || named_array_argument(&args[*index]), value)],
                             param.vararg_element.as_ref().map(|t| inference.apply(t)),
                         )
                     } else {
@@ -2508,7 +2501,7 @@ impl<'s, 'a> Checker<'s, 'a> {
                         .iter()
                         .map(|index| {
                             (
-                                args[*index].spread,
+                                args[*index].spread || named_array_argument(&args[*index]),
                                 checked[*index]
                                     .take()
                                     .unwrap_or_else(|| Checker::error_expr(line)),
@@ -2886,6 +2879,20 @@ fn no_side_effects(value: &Expr<'_>) -> bool {
         value,
         Expr::Const { .. } | Expr::GetLocal { .. } | Expr::This { .. } | Expr::Lambda(_)
     )
+}
+
+/// A named argument of a `vararg` parameter that is an array (`extra = arrayOf("p", "q")`) is the array itself, not one
+/// element: its type is the parameter's array type, and it is passed as a spread (derived from kotlinc output, fixture
+/// vararg15u35i: `describe$default(.., arrayOf(..), ..)`, the array is not copied).
+fn named_array_argument(arg: &PreArg<'_>) -> bool {
+    arg.name.is_some()
+        && !arg.spread
+        && match &arg.value {
+            PreValue::Checked(value) | PreValue::Generic(_, value) => {
+                matches!(value.ty(), Type::Class { id, .. } if id.internal_name() == "kotlin/Array")
+            }
+            _ => false,
+        }
 }
 
 /// Maps arguments to parameters: positional ones in order (a `vararg` takes all that follow),

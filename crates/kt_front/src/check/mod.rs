@@ -321,10 +321,9 @@ pub struct Checker<'s, 'a> {
     pub local_captures: HashMap<u32, Vec<Capture>>,
     pub context: TypeContext,
     pub locals: Vec<Local>,
-    /// The `val`s initialized with the `null` literal: `x == null` on one is `true` (kotlinc folds it).
-    pub null_vals: std::collections::HashSet<LocalId>,
-    /// The `val`s of a nullable `String` initialized with a `String` literal: a safe call on one is not null-tested.
-    pub nonnull_vals: std::collections::HashSet<LocalId>,
+    /// Set for the left side of an elvis that is a safe access: its known receiver is folded by the elvis
+    /// (`safe_receiver_local`), not by the access itself.
+    pub keep_safe_access: bool,
     pub scopes: Vec<LocalScope<'a>>,
     pub tower: Vec<TowerElement>,
     pub flow: Vec<HashMap<FlowKey, Type>>,
@@ -559,8 +558,7 @@ impl<'s, 'a> Checker<'s, 'a> {
             local_captures: HashMap::new(),
             context,
             locals: Vec::new(),
-            null_vals: std::collections::HashSet::new(),
-            nonnull_vals: std::collections::HashSet::new(),
+            keep_safe_access: false,
             scopes: Vec::new(),
             tower,
             flow: vec![HashMap::new()],
@@ -600,6 +598,7 @@ impl<'s, 'a> Checker<'s, 'a> {
             line,
             shared: false,
             inline_referenced: false,
+            known_null: None,
         });
         if name != "_"
             && let Some(scope) = self.scopes.last_mut()

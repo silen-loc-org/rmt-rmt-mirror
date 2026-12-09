@@ -106,7 +106,9 @@ pub fn is_listed(class: &str, name: &str, descriptor: &str) -> bool {
 
 pub fn is_visible(class: &str, name: &str, descriptor: &str, mutable: bool) -> bool {
     let own = format!("{class}.{name}{descriptor}");
-    if MUTABLE.contains(&own.as_str()) != mutable {
+    // A mutable-only member is hidden from the read-only class; a visible one is shown on both (`Collection.stream`
+    // on a `List`, which a mutable hierarchy would otherwise hide). Derived from kotlinc output (`stream15u35n`).
+    if MUTABLE.contains(&own.as_str()) && !mutable {
         return false;
     }
     mapped_supers(class)

@@ -124,6 +124,7 @@ fn a_built_tree_writes_a_class_that_reads_back_as_the_same_tree() {
             visible_annotations: Vec::new(),
             invisible_annotations: Vec::new(),
             visible_parameter_annotations: Vec::new(),
+            annotable_parameters: None,
             invisible_parameter_annotations: Vec::new(),
             code: Some(CodeNode {
                 inline_refs: Vec::new(),
@@ -173,6 +174,7 @@ fn class_with_code(insns: Vec<crate::tree::Insn>) -> crate::tree::ClassNode {
             visible_annotations: Vec::new(),
             invisible_annotations: Vec::new(),
             visible_parameter_annotations: Vec::new(),
+            annotable_parameters: None,
             invisible_parameter_annotations: Vec::new(),
             code: Some(CodeNode {
                 label_count: 1,

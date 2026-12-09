@@ -30,6 +30,9 @@ pub enum Synthetic {
     },
     /// The private field `field` of type `descriptor`.
     Field { field: String, descriptor: String },
+    /// The private field `field` of type `descriptor`, written by the static setter `access$setX$p`
+    /// (`(LOuter;D)V`), as an inner class's `calls++` writes it (row 15u35l).
+    FieldSet { field: String, descriptor: String },
     /// A private top-level property's static field on its file facade (`access$getRFC822$p`).
     StaticField { field: String, descriptor: String },
     /// A private top-level property's static setter on its file facade (`access$setHidden$p`), with
@@ -204,6 +207,7 @@ pub fn member(owner: &str, synthetic: &Synthetic, line: u32) -> MethodNode {
                 visible_annotations: Vec::new(),
                 invisible_annotations: Vec::new(),
                 visible_parameter_annotations: Vec::new(),
+                annotable_parameters: None,
                 invisible_parameter_annotations: Vec::new(),
                 code: Some(body),
             };
@@ -228,6 +232,7 @@ pub fn member(owner: &str, synthetic: &Synthetic, line: u32) -> MethodNode {
                 visible_annotations: Vec::new(),
                 invisible_annotations: Vec::new(),
                 visible_parameter_annotations: Vec::new(),
+                annotable_parameters: None,
                 invisible_parameter_annotations: Vec::new(),
                 code: Some(code.finish(end)),
             };
@@ -252,6 +257,7 @@ pub fn member(owner: &str, synthetic: &Synthetic, line: u32) -> MethodNode {
                 visible_annotations: Vec::new(),
                 invisible_annotations: Vec::new(),
                 visible_parameter_annotations: Vec::new(),
+                annotable_parameters: None,
                 invisible_parameter_annotations: Vec::new(),
                 code: Some(code.finish(end)),
             };
@@ -287,9 +293,32 @@ pub fn member(owner: &str, synthetic: &Synthetic, line: u32) -> MethodNode {
                 visible_annotations: Vec::new(),
                 invisible_annotations: Vec::new(),
                 visible_parameter_annotations: Vec::new(),
+                annotable_parameters: None,
                 invisible_parameter_annotations: Vec::new(),
                 code: Some(body),
             };
+        }
+        Synthetic::FieldSet { field, descriptor } => {
+            // Kotlin: compiler/ir/backend.jvm/lower/src/org/jetbrains/kotlin/backend/jvm/lower/SyntheticAccessorLowering.kt:SyntheticAccessorLowering
+            // (derived from kotlinc output: `access$setCalls$p(Outer, int)` is `aload_0; iload_1; putfield`, with
+            // the parameter named `<set-?>`).
+            code.line(line);
+            code.load(&receiver, 0);
+            code.load(descriptor, 1);
+            code.insn(Insn::Field(
+                op::PUTFIELD,
+                owner.to_owned(),
+                field.clone(),
+                descriptor.clone(),
+            ));
+            code.op(op::RETURN);
+            call_param_locals.push(("<set-?>".to_owned(), descriptor.clone()));
+            (
+                field_setter_accessor(field),
+                STATIC_ACCESS,
+                format!("({receiver}{descriptor})V"),
+                "$this",
+            )
         }
         Synthetic::Field { field, descriptor } => {
             code.line(line);
@@ -359,6 +388,7 @@ pub fn member(owner: &str, synthetic: &Synthetic, line: u32) -> MethodNode {
                 visible_annotations: Vec::new(),
                 invisible_annotations: Vec::new(),
                 visible_parameter_annotations: Vec::new(),
+                annotable_parameters: None,
                 invisible_parameter_annotations: Vec::new(),
                 code: Some(body),
             };
@@ -396,6 +426,7 @@ pub fn member(owner: &str, synthetic: &Synthetic, line: u32) -> MethodNode {
         visible_annotations: Vec::new(),
         invisible_annotations: Vec::new(),
         visible_parameter_annotations: Vec::new(),
+        annotable_parameters: None,
         invisible_parameter_annotations: Vec::new(),
         code: Some(body),
     }

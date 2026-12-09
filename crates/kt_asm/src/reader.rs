@@ -716,6 +716,7 @@ pub fn read_class(bytes: &[u8]) -> ClassNode {
                     visible_annotations: Vec::new(),
                     invisible_annotations: Vec::new(),
                     visible_parameter_annotations: Vec::new(),
+                    annotable_parameters: None,
                     invisible_parameter_annotations: Vec::new(),
                     code: None,
                 },

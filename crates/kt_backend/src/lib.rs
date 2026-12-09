@@ -241,9 +241,44 @@ fn compile_pass<'a>(
                             checked.symbol.id.internal_name()
                         ));
                     }
+                    if !check.classes[index].iter().any(|enum_class| {
+                        enum_class.symbol.id.internal_name() == enum_name
+                            && enum_class
+                                .symbol
+                                .constructors
+                                .iter()
+                                .all(|c| c.params.is_empty())
+                    }) {
+                        return Err(format!(
+                            "{}: an enum entry body with initializers of an enum with constructor parameters is not lowered yet (row 15u35d)",
+                            checked.symbol.id.internal_name()
+                        ));
+                    }
                     class::enum_entry_body_constructor(&mut class);
                 } else {
-                    class::enum_entry_constructor(&mut class, &enum_name, checked.line);
+                    let entry_name = checked
+                        .symbol
+                        .id
+                        .internal_name()
+                        .strip_prefix(&format!("{enum_name}$"))
+                        .unwrap_or_default()
+                        .to_owned();
+                    let enum_checked = check.classes[index]
+                        .iter()
+                        .find(|enum_class| enum_class.symbol.id.internal_name() == enum_name)
+                        .ok_or_else(|| {
+                            format!(
+                                "{}: enum {enum_name} is not checked",
+                                checked.symbol.id.internal_name()
+                            )
+                        })?;
+                    class::enum_entry_constructor(
+                        &mut class,
+                        enum_checked,
+                        &entry_name,
+                        checked.line,
+                        &shared,
+                    )?;
                 }
             }
             shared.add_enum_mappings(&class.name);

@@ -42,6 +42,30 @@ fn index_id(index: usize) -> u32 {
 }
 
 /// The class file of a source class, as a tree. `facades` names the facade of every source file.
+/// The `this$0` fields that lead from an inner class to each class enclosing it, the outermost last
+/// (`Outer$In$Deeper`: `Outer$In.this$0` of `Deeper`, then `Outer.this$0` of `In`). Empty for a class
+/// that is not inner, or whose outer class is not inner (row 15u20d).
+fn outer_chain(
+    id: &kt_front::names::ClassId,
+    facades: &Module<'_>,
+) -> Result<Vec<(String, String, String)>, String> {
+    let mut chain = Vec::new();
+    let mut current = id.clone();
+    while facades.is_inner(&current.internal_name()) {
+        let outer = code::outer_class_name(&current)?;
+        chain.push((
+            current.internal_name(),
+            "this$0".to_owned(),
+            format!("L{outer};"),
+        ));
+        let Some((relative, _)) = current.relative.rsplit_once('.') else {
+            break;
+        };
+        current = kt_front::names::ClassId::new(current.package.clone(), relative);
+    }
+    Ok(chain)
+}
+
 pub fn class<'a>(
     checked: &CheckedClass<'a>,
     companion: Option<&CheckedClass<'a>>,
@@ -62,6 +86,7 @@ pub fn class<'a>(
         } else {
             None
         },
+        outer_chain: outer_chain(&symbol.id, facades)?,
         ..Fields::default()
     };
     let class_names = metadata_type_parameters(symbol, facades, &class_scope)?;
@@ -129,27 +154,35 @@ pub fn class<'a>(
     // A private class is package-private in the class file (no `public`), with the private
     // visibility in its metadata.
     let private = symbol.visibility == Visibility::Private;
-    // An inner class keeps its outer instance in `this$0`. Its type parameters, its superclass and its
-    // secondary constructors are not lowered yet (rows 15u20c, 15u20e, 15u20f).
+    // An inner class keeps its outer instance in `this$0`.
     let outer_name = if symbol.is_inner {
-        if !symbol.type_params.is_empty() {
+        // An inner class of a generic class needs the outer type's `Signature` on its constructor and `this$0`,
+        // which is not written yet (row 15u20c1). So does an inner class that extends an inner class, whose
+        // superclass constructor takes the outer instance (row 15u20e1).
+        if !facades
+            .class_type_scope(&code::outer_class_name(&symbol.id)?)
+            .is_empty()
+        {
             return Err(format!(
-                "class {name}: an inner class with type parameters is not lowered yet (row 15u20c)"
+                "class {name}: an inner class of a generic class is not lowered yet (row 15u20c1)"
             ));
         }
-        if facades.is_inner(&code::outer_class_name(&symbol.id)?) {
+        if superclass
+            .as_deref()
+            .is_some_and(|superclass| facades.is_inner(superclass))
+        {
             return Err(format!(
-                "class {name}: an inner class of an inner class is not lowered yet (row 15u20d)"
+                "class {name}: an inner class that extends an inner class is not lowered yet (row 15u20e1)"
             ));
         }
-        if superclass.is_some() {
+        // A secondary constructor with default arguments needs its `$default` with the outer instance too.
+        if checked
+            .secondary
+            .iter()
+            .any(|secondary| secondary.defaults.iter().any(Option::is_some))
+        {
             return Err(format!(
-                "class {name}: an inner class that extends another class is not lowered yet (row 15u20e)"
-            ));
-        }
-        if !checked.secondary.is_empty() {
-            return Err(format!(
-                "class {name}: an inner class with a secondary constructor is not lowered yet (row 15u20f)"
+                "class {name}: an inner class with a secondary constructor with default arguments is not lowered yet (row 15u20f)"
             ));
         }
         Some(code::outer_class_name(&symbol.id)?)
@@ -780,6 +813,7 @@ pub fn class<'a>(
                     .into_iter()
                     .collect(),
                 visible_parameter_annotations: Vec::new(),
+                annotable_parameters: None,
                 invisible_parameter_annotations: Vec::new(),
                 code: None,
             }
@@ -856,7 +890,12 @@ pub fn class<'a>(
         }
     }
     for secondary in &checked.secondary {
-        let mut group = vec![secondary_constructor(&name, secondary, facades)?];
+        let mut group = vec![secondary_constructor(
+            &name,
+            secondary,
+            facades,
+            outer_name.as_deref(),
+        )?];
         if secondary.defaults.iter().any(Option::is_some) {
             let sec_params: Vec<&kt_front::symbols::ValueParam> =
                 secondary.symbol.params.iter().collect();
@@ -916,7 +955,7 @@ pub fn class<'a>(
                 && invoke_overrides_function_type(symbol, function, facades)
         });
         let fields = Fields {
-            boxed_return: overrides_invoke,
+            boxed_return: overrides_invoke || overrides_generic_primitive(checked, function),
             inherited_operator: inherits_operator(checked, function),
             protected_override: inherits_protected_visibility(checked, function),
             ..class_fields.clone()
@@ -1300,7 +1339,7 @@ pub fn class<'a>(
     let secondary_signatures = checked
         .secondary
         .iter()
-        .map(|secondary| secondary_signature(secondary, &class_scope))
+        .map(|secondary| secondary_signature(secondary, &class_scope, outer_name.as_deref()))
         .collect::<Result<Vec<_>, String>>()?;
     let class_deprecation = checked
         .deprecated
@@ -1510,6 +1549,7 @@ fn object_initializer<'a>(
             visible_annotations: Vec::new(),
             invisible_annotations: Vec::new(),
             visible_parameter_annotations: Vec::new(),
+            annotable_parameters: None,
             invisible_parameter_annotations: Vec::new(),
             code: Some(code.finish(end)),
         },
@@ -1527,6 +1567,7 @@ fn secondary_constructor<'a>(
     class: &str,
     checked: &kt_front::check::CheckedConstructor<'a>,
     facades: &Module<'a>,
+    outer: Option<&str>,
 ) -> Result<MethodNode, String> {
     let symbol = &checked.symbol;
     let mut code = Code::default();
@@ -1537,7 +1578,14 @@ fn secondary_constructor<'a>(
     code.mark(start);
     code.this_local(class, start);
     code.set_names(&checked.locals);
+    // An inner class's secondary constructor takes the outer instance first, which its delegation passes on
+    // (the primary constructor stores it, so the secondary one does not).
+    let outer_slot =
+        outer.map(|outer| code.anonymous_parameter("this$0", &format!("L{outer};"), start));
     let mut descriptors = Vec::new();
+    if let Some(outer) = outer {
+        descriptors.push(format!("L{outer};"));
+    }
     for (parameter, id) in symbol.params.iter().zip(&checked.parameters) {
         let descriptor = code::parameter_descriptor(parameter)?;
         code.parameter(*id, &descriptor, start);
@@ -1583,6 +1631,9 @@ fn secondary_constructor<'a>(
     };
     code.line(*line);
     code.insn(Insn::Var(op::ALOAD, 0));
+    if let Some(slot) = outer_slot {
+        code.insn(Insn::Var(op::ALOAD, i32::from(slot)));
+    }
     // Each argument on its own line gets that line's entry, and the call's line is restored after them
     // (kotlinc's delegating call, derived from kotlinc output).
     let mask =
@@ -1594,7 +1645,11 @@ fn secondary_constructor<'a>(
     }
     let target_descriptor = {
         let descriptor = code::function_descriptor(constructor)?;
-        format!("{}V", &descriptor[..=descriptor.rfind(')').unwrap_or(0)])
+        let rest = format!("{}V", &descriptor[..=descriptor.rfind(')').unwrap_or(0)]);
+        match outer {
+            Some(outer) => format!("(L{outer};{}", &rest[1..]),
+            None => rest,
+        }
     };
     code.insn(Insn::Method(
         op::INVOKESPECIAL,
@@ -1640,7 +1695,7 @@ fn secondary_constructor<'a>(
         Visibility::Protected => op::ACC_PROTECTED,
         _ => op::ACC_PUBLIC,
     } | if vararg { op::ACC_VARARGS } else { 0 };
-    Ok(method(
+    let mut node = method(
         access,
         "<init>",
         format!("({})V", descriptors.concat()),
@@ -1648,7 +1703,10 @@ fn secondary_constructor<'a>(
         end,
         Vec::new(),
         parameter_annotations,
-    ))
+    );
+    // The parameter annotations of an inner class's constructor list the Kotlin parameters only.
+    node.annotable_parameters = outer.map(|_| symbol.params.len());
+    Ok(node)
 }
 
 /// Runs the initializers of the body properties and the `init { ... }` blocks in the order they are
@@ -2058,19 +2116,6 @@ fn constructor_method<'a>(
     {
         code.line(line);
     }
-    // kotlinc's parameter annotations of an inner class's constructor count the Kotlin parameters, not
-    // the outer instance, which `kt_asm` cannot write (it pads the table to the descriptor's count).
-    // Refused until that is written (row 15u20i).
-    if outer.is_some()
-        && parameter_annotations
-            .iter()
-            .any(|annotations: &Vec<_>| !annotations.is_empty())
-    {
-        return Err(
-            "a parameter annotation of an inner class constructor is not lowered yet (row 15u20i)"
-                .to_owned(),
-        );
-    }
     code.op(op::RETURN);
     let end = code.new_label();
     code.mark(end);
@@ -2097,6 +2142,9 @@ fn constructor_method<'a>(
             } else {
                 Vec::new()
             },
+            // kotlinc's table of an inner class's constructor lists the Kotlin parameters, not the outer
+            // instance (derived from kotlinc output: `Outer$In.<init>(LOuter;String;I)V` has 2 entries).
+            annotable_parameters: outer.map(|_| parameters.len()),
             code: Some(code.finish(end)),
         },
         lambdas,
@@ -2195,6 +2243,7 @@ fn custom_setter_method<'a>(
         visible_annotations: Vec::new(),
         invisible_annotations: Vec::new(),
         visible_parameter_annotations: Vec::new(),
+        annotable_parameters: None,
         invisible_parameter_annotations: match nullability(&property.ty) {
             Some(nullability) if descriptor.starts_with('L') || descriptor.starts_with('[') => {
                 vec![vec![annotation(nullability)]]
@@ -2270,6 +2319,7 @@ fn setter_method(
         visible_annotations: Vec::new(),
         invisible_annotations: Vec::new(),
         visible_parameter_annotations: Vec::new(),
+        annotable_parameters: None,
         invisible_parameter_annotations: match nullability(&property.ty) {
             Some(nullability) if descriptor.starts_with('L') || descriptor.starts_with('[') => {
                 vec![vec![annotation(nullability)]]
@@ -2416,6 +2466,7 @@ fn getter_method<'a>(
         visible_annotations: Vec::new(),
         invisible_annotations: return_annotations,
         visible_parameter_annotations: Vec::new(),
+        annotable_parameters: None,
         invisible_parameter_annotations: Vec::new(),
         code: Some(code.finish(end)),
     })
@@ -2535,6 +2586,7 @@ fn companion_delegated_getter(
             Vec::new()
         },
         visible_parameter_annotations: Vec::new(),
+        annotable_parameters: None,
         invisible_parameter_annotations: Vec::new(),
         code: Some(code.finish(end)),
     }
@@ -2587,6 +2639,7 @@ fn delegated_getter<'a>(
             .into_iter()
             .collect(),
         visible_parameter_annotations: Vec::new(),
+        annotable_parameters: None,
         invisible_parameter_annotations: Vec::new(),
         code: Some(code.finish(end)),
     })
@@ -2910,6 +2963,7 @@ fn interface_class<'a>(
                 visible_annotations: Vec::new(),
                 invisible_annotations: Vec::new(),
                 visible_parameter_annotations: Vec::new(),
+                annotable_parameters: None,
                 invisible_parameter_annotations: if reference {
                     vec![
                         nullability(&property.ty)
@@ -2946,7 +3000,7 @@ fn interface_class<'a>(
                 && invoke_overrides_function_type(symbol, function, facades)
         });
         let function_fields = Fields {
-            boxed_return: overrides_invoke,
+            boxed_return: overrides_invoke || overrides_generic_primitive(checked, function),
             inherited_operator: inherits_operator(checked, function),
             ..class_fields.clone()
         };
@@ -3260,6 +3314,7 @@ fn sealed_marker_constructor(
         visible_annotations: Vec::new(),
         invisible_annotations: Vec::new(),
         visible_parameter_annotations: Vec::new(),
+        annotable_parameters: None,
         invisible_parameter_annotations: Vec::new(),
         code: Some(code.finish(end)),
     })
@@ -3314,6 +3369,13 @@ fn enum_class<'a>(
         .map(|parameter| code::descriptor(&parameter.ty))
         .collect::<Result<_, _>>()?;
     let enum_constructor_descriptor = format!("(Ljava/lang/String;I{parameter_descriptors})V");
+    // The enum's constructor parameters, by name and descriptor: the marker constructor takes them after the name and
+    // the ordinal.
+    let enum_parameters: Vec<(String, String)> = constructor
+        .params
+        .iter()
+        .map(|parameter| Ok((parameter.name.clone(), code::descriptor(&parameter.ty)?)))
+        .collect::<Result<_, String>>()?;
     let entries = &symbol.enum_entries;
     // An enum with an entry body, or with an abstract member, is abstract: its entries are subclasses.
     let abstract_enum = checked
@@ -3589,6 +3651,7 @@ fn enum_class<'a>(
         methods.push(enum_marker_constructor(
             &name,
             &enum_constructor_descriptor,
+            &enum_parameters,
         )?);
     }
     methods.push(initializer);
@@ -3827,6 +3890,7 @@ fn enum_constructor<'a>(
         visible_annotations: Vec::new(),
         invisible_annotations: Vec::new(),
         visible_parameter_annotations: Vec::new(),
+        annotable_parameters: None,
         invisible_parameter_annotations: Vec::new(),
         code: Some(code.finish(end)),
     };
@@ -3970,6 +4034,7 @@ fn enum_values(class: &str, array: &str) -> MethodNode {
         visible_annotations: Vec::new(),
         invisible_annotations: Vec::new(),
         visible_parameter_annotations: Vec::new(),
+        annotable_parameters: None,
         invisible_parameter_annotations: Vec::new(),
         code: Some(code.finish(end)),
     }
@@ -4003,6 +4068,7 @@ fn enum_value_of(class: &str) -> MethodNode {
         visible_annotations: Vec::new(),
         invisible_annotations: Vec::new(),
         visible_parameter_annotations: Vec::new(),
+        annotable_parameters: None,
         invisible_parameter_annotations: Vec::new(),
         code: Some(code.finish(end)),
     }
@@ -4031,6 +4097,7 @@ fn enum_get_entries(class: &str, entries_descriptor: &str) -> MethodNode {
         visible_annotations: Vec::new(),
         invisible_annotations: vec![annotation("Lorg/jetbrains/annotations/NotNull;")],
         visible_parameter_annotations: Vec::new(),
+        annotable_parameters: None,
         invisible_parameter_annotations: Vec::new(),
         code: Some(code.finish(end)),
     }
@@ -4069,6 +4136,7 @@ fn enum_build_values(class: &str, entries: &[String], array: &str) -> MethodNode
         visible_annotations: Vec::new(),
         invisible_annotations: Vec::new(),
         visible_parameter_annotations: Vec::new(),
+        annotable_parameters: None,
         invisible_parameter_annotations: Vec::new(),
         code: Some(code.finish(end)),
     }
@@ -4111,10 +4179,11 @@ fn enum_initializer(
         code.op(op::DUP);
         code.insn(Insn::Ldc(Constant::String(entry.clone())));
         code.push_int(i32::try_from(index).expect("too many entries"));
+        // The arguments of an entry with a body are lowered in its subclass's constructor, not here.
         match arguments.calls.get(index).and_then(Option::as_ref) {
             Some(Expr::New {
                 constructor, args, ..
-            }) => {
+            }) if !bodies.contains(entry) => {
                 code.set_names(arguments.locals);
                 let function = std::mem::replace(&mut code.function_name, "_init_".to_owned());
                 let mask = code::arguments(&mut code, arguments.facades, constructor, args);
@@ -4212,6 +4281,7 @@ fn enum_initializer(
             visible_annotations: Vec::new(),
             invisible_annotations: Vec::new(),
             visible_parameter_annotations: Vec::new(),
+            annotable_parameters: None,
             invisible_parameter_annotations: Vec::new(),
             code: Some(code.finish(end)),
         },
@@ -4366,6 +4436,7 @@ fn companion_bridge(
         visible_annotations: vec![annotation("Lkotlin/jvm/JvmStatic;")],
         invisible_annotations: invisible,
         visible_parameter_annotations: Vec::new(),
+        annotable_parameters: None,
         invisible_parameter_annotations: parameter_annotations,
         code: Some(code.finish(end)),
     })
@@ -4743,6 +4814,7 @@ fn interface_companion_initializer<'a>(
             visible_annotations: Vec::new(),
             invisible_annotations: Vec::new(),
             visible_parameter_annotations: Vec::new(),
+            annotable_parameters: None,
             invisible_parameter_annotations: Vec::new(),
             code: Some(code.finish(end)),
         },
@@ -4805,6 +4877,7 @@ fn companion_singleton_initializer<'a>(
             visible_annotations: Vec::new(),
             invisible_annotations: Vec::new(),
             visible_parameter_annotations: Vec::new(),
+            annotable_parameters: None,
             invisible_parameter_annotations: Vec::new(),
             code: Some(code.finish(end)),
         },
@@ -4850,6 +4923,7 @@ fn companion_initializer(
         visible_annotations: Vec::new(),
         invisible_annotations: Vec::new(),
         visible_parameter_annotations: Vec::new(),
+        annotable_parameters: None,
         invisible_parameter_annotations: Vec::new(),
         code: Some(code.finish(end)),
     }
@@ -5714,6 +5788,7 @@ fn default_access_bridge(
         visible_annotations: Vec::new(),
         invisible_annotations: Vec::new(),
         visible_parameter_annotations: Vec::new(),
+        annotable_parameters: None,
         invisible_parameter_annotations: Vec::new(),
         code: Some(code.finish(end)),
     }
@@ -5792,6 +5867,7 @@ fn default_impls_method(
             Vec::new()
         },
         visible_parameter_annotations: Vec::new(),
+        annotable_parameters: None,
         invisible_parameter_annotations: std::iter::once(vec![not_null.clone()])
             .chain(parameters.iter().map(|(_, _, checked)| {
                 if *checked {
@@ -5857,6 +5933,7 @@ fn inherited_default_bridge(
             Vec::new()
         },
         visible_parameter_annotations: Vec::new(),
+        annotable_parameters: None,
         invisible_parameter_annotations: parameters
             .iter()
             .map(|(_, _, checked)| {
@@ -6344,7 +6421,7 @@ fn anonymous_class<'a>(
     } else if let Some(prop_owner) = &checked.property_owner {
         enclosing_scope.extend(facades.class_type_scope(&prop_owner.internal_name()));
     }
-    let (interfaces, interface_metadata) = interface_supertypes_in(
+    let (mut interfaces, interface_metadata) = interface_supertypes_in(
         &symbol.supertypes,
         facades,
         &enclosing_scope,
@@ -6371,8 +6448,32 @@ fn anonymous_class<'a>(
         Some(ty) => code::type_alias_ref(&[], &[], ty)?,
         None => None,
     };
-    let signature =
+    let mut signature =
         supertype_signature(&superclass, &symbol.supertypes, facades, &enclosing_scope)?;
+    // An object implementing a read-only Kotlin collection interface carries `KMappedMarker` in its interfaces and
+    // generic `Signature`, as a named class does (`has_readonly_collection`; derived from kotlinc output, probe
+    // `anon15u35j`: `Span$iterator$1 implements Iterator<Integer>, KMappedMarker`).
+    if interfaces.iter().any(|i| {
+        matches!(
+            i.as_str(),
+            "java/lang/Iterable"
+                | "java/util/Collection"
+                | "java/util/List"
+                | "java/util/Set"
+                | "java/util/Map"
+                | "java/util/Iterator"
+                | "java/util/ListIterator"
+                | "java/util/Map$Entry"
+        )
+    }) && !interfaces
+        .iter()
+        .any(|i| i == "kotlin/jvm/internal/markers/KMappedMarker")
+    {
+        interfaces.push("kotlin/jvm/internal/markers/KMappedMarker".to_owned());
+        if let Some(sig) = signature.as_mut() {
+            sig.push_str("Lkotlin/jvm/internal/markers/KMappedMarker;");
+        }
+    }
     let mut fields = Fields {
         type_params: enclosing_scope.clone(),
         anonymous_class: true,
@@ -6564,6 +6665,14 @@ fn anonymous_class<'a>(
             continue;
         }
         let property = &initialized.symbol;
+        // kotlinc writes a `setX` for a non-private `var` of an anonymous object; rmt writes only the
+        // getter, so a write through the object (`pt.x = 5`) would call a missing method at run time.
+        if property.is_var && property.visibility != Visibility::Private && !overrides(property) {
+            return Err(format!(
+                "{}: a non-private `var` of an anonymous object is not lowered yet (row 15u35l1)",
+                property.name
+            ));
+        }
         let descriptor = code::descriptor(&property.ty)?;
         property_fields.push(FieldNode {
             access: if property.is_var {
@@ -6747,7 +6856,7 @@ fn anonymous_class<'a>(
                 && invoke_overrides_function_type(symbol, function, facades)
         });
         let function_fields = Fields {
-            boxed_return: overrides_invoke,
+            boxed_return: overrides_invoke || overrides_generic_primitive(checked, function),
             inherited_operator: inherits_operator(checked, function),
             protected_override: inherits_protected_visibility(checked, function),
             ..fields.clone()
@@ -6796,6 +6905,15 @@ fn anonymous_class<'a>(
         }
     }
     methods.extend(lambdas);
+    // The stubs of the mutable collection members of a read-only collection (`collection_stub_members`), as a named class's.
+    let (stubs, stub_bridges) = collection_stub_members(
+        &name,
+        checked.start_line,
+        checked,
+        &delegated_methods,
+        &enclosing_scope,
+        facades,
+    )?;
     let mut bridged: Vec<(String, String)> = delegated_methods;
     let mut forwarder_bridges: Vec<MethodNode> = Vec::new();
     inherited_default_forwarders(
@@ -6819,9 +6937,11 @@ fn anonymous_class<'a>(
         facades,
     )?);
     methods.extend(invoke_bridge);
+    methods.extend(stubs);
     override_bridges(checked, &name, &mut methods, false)?;
     methods.extend(forwarder_bridges);
     methods.extend(delegated_bridges);
+    methods.extend(stub_bridges);
     let super_name_metadata = if superclass == "java/lang/Object" {
         "kotlin/Any".to_owned()
     } else {
@@ -7009,6 +7129,7 @@ fn zero_arg_default_constructor(
         visible_annotations: Vec::new(),
         invisible_annotations: Vec::new(),
         visible_parameter_annotations: Vec::new(),
+        annotable_parameters: None,
         invisible_parameter_annotations: Vec::new(),
         code: Some(code.finish(end)),
     })
@@ -7160,6 +7281,7 @@ fn constructor_default_method<'a>(
             visible_annotations: Vec::new(),
             invisible_annotations: Vec::new(),
             visible_parameter_annotations: Vec::new(),
+            annotable_parameters: None,
             invisible_parameter_annotations: Vec::new(),
             code: Some(code.finish(end)),
         },
@@ -7351,6 +7473,13 @@ fn anonymous_constructor<'a>(
             ));
         }
     }
+    // A captured `this` (`this$0`) is read from its parameter in the constructor's initializers: kotlinc loads
+    // `$receiver` (`aload_1; invokevirtual Span.getFrom`), not the field (derived from kotlinc output, probe `anon15u35j`).
+    for (parameter, slot) in captured.iter().zip(&slots) {
+        if parameter.field.as_deref() == Some("this$0") {
+            code.inline_this = Some((*slot, parameter.descriptor.clone()));
+        }
+    }
     code.line(line);
     match (enum_entry, enum_slots) {
         (Some(enum_name), Some((name_slot, ordinal_slot))) => {
@@ -7432,6 +7561,7 @@ fn anonymous_constructor<'a>(
         visible_annotations: Vec::new(),
         invisible_annotations: Vec::new(),
         visible_parameter_annotations: Vec::new(),
+        annotable_parameters: None,
         invisible_parameter_annotations: Vec::new(),
         code: Some(code.finish(end)),
     };
@@ -7446,6 +7576,7 @@ const SECONDARY_CONSTRUCTOR_FLAG: i32 = 1 << 4;
 fn secondary_signature<'a>(
     checked: &kt_front::check::CheckedConstructor<'a>,
     class_scope: &TypeScope,
+    outer: Option<&str>,
 ) -> Result<ConstructorSignature, String> {
     let symbol = &checked.symbol;
     let parameters = symbol
@@ -7505,7 +7636,13 @@ fn secondary_signature<'a>(
         parameters,
         descriptor: {
             let descriptor = code::function_descriptor(symbol)?;
-            format!("{}V", &descriptor[..=descriptor.rfind(')').unwrap_or(0)])
+            let rest = format!("{}V", &descriptor[..=descriptor.rfind(')').unwrap_or(0)]);
+            // An inner class's secondary constructor takes the outer instance first (derived from kotlinc
+            // output: `Outer$In.<init>(LOuter;)V` is `(LOuter;)V` in the metadata).
+            match outer {
+                Some(outer) => format!("(L{outer};{}", &rest[1..]),
+                None => rest,
+            }
         },
         // A secondary constructor carries the flag that tells it from the primary one.
         flags: SECONDARY_CONSTRUCTOR_FLAG
@@ -7578,6 +7715,20 @@ fn inherits_protected_visibility(
     })
 }
 
+/// Whether an `override` member returns a primitive for a generic member it overrides (`override fun next(): Int` of
+/// `Source<Int>.next(): T`): the member's JVM return is the wrapper, and the erased bridge is the generic one (derived
+/// from kotlinc output, probe `y36`: `public Integer next()` and `Object next()` bridging to it).
+fn overrides_generic_primitive(checked: &CheckedClass<'_>, function: &CheckedFunction<'_>) -> bool {
+    function.symbol.flags.is_override
+        && matches!(function.symbol.return_type, Type::Class { .. })
+        && crate::code::descriptor(&function.symbol.return_type)
+            .is_ok_and(|d| matches!(d.as_str(), "I" | "J" | "D" | "F" | "Z" | "C" | "B" | "S"))
+        && checked.overrides.iter().any(|(own, overridden)| {
+            std::rc::Rc::ptr_eq(own, &function.symbol)
+                && matches!(overridden.return_type, Type::Param { .. })
+        })
+}
+
 /// Whether an `override` member inherits the `operator` modifier from its overridden function.
 fn inherits_operator(checked: &CheckedClass<'_>, function: &CheckedFunction<'_>) -> bool {
     function.symbol.flags.is_override
@@ -7593,7 +7744,18 @@ fn override_bridges(
     interface: bool,
 ) -> Result<(), String> {
     for (own, overridden) in &checked.overrides {
-        let target = code::function_descriptor(own)?;
+        let mut target = code::function_descriptor(own)?;
+        // An override of a generic member returns the wrapper of its primitive result (`overrides_generic_primitive`).
+        if matches!(overridden.return_type, Type::Param { .. }) {
+            let close = target.rfind(')').unwrap_or(0);
+            let result = target[close + 1..].to_owned();
+            if matches!(
+                result.as_str(),
+                "I" | "J" | "D" | "F" | "Z" | "C" | "B" | "S"
+            ) {
+                target = format!("{}{}", &target[..=close], crate::lambda::boxed(&result));
+            }
+        }
         let erased = code::function_descriptor(overridden)?;
         let method = code::method_name(own);
         if erased == target
@@ -8202,6 +8364,7 @@ fn abstract_list_bridges(
             visible_annotations: Vec::new(),
             invisible_annotations: Vec::new(),
             visible_parameter_annotations: Vec::new(),
+            annotable_parameters: None,
             invisible_parameter_annotations: Vec::new(),
             code: None,
         });
@@ -8972,6 +9135,7 @@ fn constructor_overload_methods(
             visible_annotations: Vec::new(),
             invisible_annotations: vec![annotation("Lkotlin/jvm/JvmOverloads;")],
             visible_parameter_annotations: Vec::new(),
+            annotable_parameters: None,
             // A kept non-null parameter is `NotNull`, as the constructor's own parameter is.
             invisible_parameter_annotations: kept_nullability
                 .iter()
@@ -8989,20 +9153,27 @@ fn constructor_overload_methods(
 }
 
 /// The synthetic public constructor of an enum with entry bodies, which the entries' subclasses call through the
-/// `DefaultConstructorMarker`: `Op(String, int, DefaultConstructorMarker)` calls the private `(String, int)` constructor.
+/// `DefaultConstructorMarker`: `Op(String, int, <parameters>, DefaultConstructorMarker)` calls the enum's constructor
+/// with the same parameters, loaded in order (derived from kotlinc output, probe `enum15u35d`).
 // Kotlin: compiler/ir/backend.jvm/lower/src/org/jetbrains/kotlin/backend/jvm/lower/EnumClassLowering.kt
-fn enum_marker_constructor(class: &str, enum_descriptor: &str) -> Result<MethodNode, String> {
-    if enum_descriptor != ENUM_CONSTRUCTOR_DESCRIPTOR {
-        return Err(format!(
-            "enum {class}: entries with bodies of an enum with constructor parameters are not lowered yet"
-        ));
-    }
+fn enum_marker_constructor(
+    class: &str,
+    enum_descriptor: &str,
+    parameters: &[(String, String)],
+) -> Result<MethodNode, String> {
     let mut code = Code::default();
     let start = code.new_label();
     code.mark(start);
     code.this_local(class, start);
     let name_slot = code.anonymous_parameter("$enum$name", "Ljava/lang/String;", start);
     let ordinal_slot = code.anonymous_parameter("$enum$ordinal", "I", start);
+    let mut slots = Vec::with_capacity(parameters.len());
+    for (name, descriptor) in parameters {
+        slots.push((
+            code.anonymous_parameter(name, descriptor, start),
+            descriptor.as_str(),
+        ));
+    }
     code.anonymous_parameter(
         "$constructor_marker",
         "Lkotlin/jvm/internal/DefaultConstructorMarker;",
@@ -9011,26 +9182,35 @@ fn enum_marker_constructor(class: &str, enum_descriptor: &str) -> Result<MethodN
     code.insn(Insn::Var(op::ALOAD, 0));
     code.load("Ljava/lang/String;", name_slot);
     code.load("I", ordinal_slot);
+    for (slot, descriptor) in &slots {
+        code.load(descriptor, *slot);
+    }
     code.insn(Insn::Method(
         op::INVOKESPECIAL,
         class.to_owned(),
         "<init>".to_owned(),
-        ENUM_CONSTRUCTOR_DESCRIPTOR.to_owned(),
+        enum_descriptor.to_owned(),
         false,
     ));
     code.return_value("V");
     let end = code.new_label();
     code.mark(end);
+    let marker: String = parameters
+        .iter()
+        .map(|(_, descriptor)| descriptor.as_str())
+        .collect();
     Ok(MethodNode {
         access: op::ACC_PUBLIC | op::ACC_SYNTHETIC,
         name: "<init>".to_owned(),
-        descriptor: "(Ljava/lang/String;ILkotlin/jvm/internal/DefaultConstructorMarker;)V"
-            .to_owned(),
+        descriptor: format!(
+            "(Ljava/lang/String;I{marker}Lkotlin/jvm/internal/DefaultConstructorMarker;)V"
+        ),
         signature: None,
         exceptions: Vec::new(),
         visible_annotations: Vec::new(),
         invisible_annotations: Vec::new(),
         visible_parameter_annotations: Vec::new(),
+        annotable_parameters: None,
         invisible_parameter_annotations: Vec::new(),
         code: Some(code.finish(end)),
     })
@@ -9052,12 +9232,35 @@ pub fn enum_entry_super(checked: &CheckedClass<'_>, facades: &Module<'_>) -> Opt
 }
 
 /// The constructor of an enum entry's subclass: package-private `(String, int)`, which calls the enum's
-/// `(String, int, DefaultConstructorMarker)` constructor with `null`, as kotlinc writes it.
-pub fn enum_entry_constructor(class: &mut ClassNode, enum_name: &str, line: u32) {
+/// `(String, int, <parameters>, DefaultConstructorMarker)` constructor with the entry's arguments and `null`, as kotlinc
+/// writes it. The arguments are lowered here, from the enum's entry calls (derived from kotlinc output, probes
+/// `enum15r10b` and `enum15u35d`: `Op$PLUS(String, int)` loads `"+"` and `1` before `aconst_null`).
+pub fn enum_entry_constructor<'a>(
+    class: &mut ClassNode,
+    enum_checked: &CheckedClass<'a>,
+    entry: &str,
+    line: u32,
+    facades: &Module<'a>,
+) -> Result<(), String> {
+    let enum_name = enum_checked.symbol.id.internal_name();
+    let [constructor] = enum_checked.symbol.constructors.as_slice() else {
+        return Err(format!(
+            "enum {enum_name}: one primary constructor is expected"
+        ));
+    };
+    let parameter_descriptors: String = constructor
+        .params
+        .iter()
+        .map(|parameter| code::descriptor(&parameter.ty))
+        .collect::<Result<_, _>>()?;
+    let marker = format!(
+        "(Ljava/lang/String;I{parameter_descriptors}Lkotlin/jvm/internal/DefaultConstructorMarker;)V"
+    );
     class.methods.retain(|method| method.name != "<init>");
     // The subclass is a final class of its own, not public.
     class.access = op::ACC_FINAL | op::ACC_SUPER;
     let mut code = Code::default();
+    code.owner = class.name.clone();
     let start = code.new_label();
     code.mark(start);
     code.this_local(&class.name, start);
@@ -9067,12 +9270,44 @@ pub fn enum_entry_constructor(class: &mut ClassNode, enum_name: &str, line: u32)
     code.insn(Insn::Var(op::ALOAD, 0));
     code.load("Ljava/lang/String;", name_slot);
     code.load("I", ordinal_slot);
+    let index = enum_checked
+        .symbol
+        .enum_entries
+        .iter()
+        .position(|name| name == entry)
+        .ok_or_else(|| format!("enum {enum_name}: entry {entry} is not found"))?;
+    match enum_checked.entry_calls.get(index).and_then(Option::as_ref) {
+        Some(Expr::New {
+            constructor, args, ..
+        }) => {
+            if !enum_constructor_arguments_are_lowered(args) {
+                return Err(format!(
+                    "enum {enum_name}: entry {entry} has an argument of this shape, which is not lowered yet (row 15u35d)"
+                ));
+            }
+            code.set_names(&enum_checked.entry_locals);
+            let function = std::mem::replace(&mut code.function_name, "_init_".to_owned());
+            let mask = code::arguments(&mut code, facades, constructor, args);
+            code.function_name = function;
+            if mask? != 0 {
+                return Err(format!(
+                    "enum {enum_name}: default arguments of an entry are not lowered yet (row 15u35d)"
+                ));
+            }
+        }
+        _ if parameter_descriptors.is_empty() => {}
+        _ => {
+            return Err(format!(
+                "enum {enum_name}: entry {entry} without arguments (row 15u35d)"
+            ));
+        }
+    }
     code.op(op::ACONST_NULL);
     code.insn(Insn::Method(
         op::INVOKESPECIAL,
-        enum_name.to_owned(),
+        enum_name.clone(),
         "<init>".to_owned(),
-        "(Ljava/lang/String;ILkotlin/jvm/internal/DefaultConstructorMarker;)V".to_owned(),
+        marker,
         false,
     ));
     code.return_value("V");
@@ -9089,10 +9324,23 @@ pub fn enum_entry_constructor(class: &mut ClassNode, enum_name: &str, line: u32)
             visible_annotations: Vec::new(),
             invisible_annotations: Vec::new(),
             visible_parameter_annotations: Vec::new(),
+            annotable_parameters: None,
             invisible_parameter_annotations: Vec::new(),
             code: Some(code.finish(end)),
         },
     );
+    Ok(())
+}
+
+/// The arguments of an entry's constructor call that are lowered in the entry's subclass: literals only; a lambda or a
+/// callable reference would be a class of the subclass in kotlinc, not lowered yet (row 15u35d).
+fn enum_constructor_arguments_are_lowered(args: &[kt_front::fir::Argument<'_>]) -> bool {
+    args.iter().all(|argument| match argument {
+        kt_front::fir::Argument::Value(value) => {
+            !matches!(value, Expr::Lambda(_) | Expr::CallableReference { .. })
+        }
+        _ => true,
+    })
 }
 
 /// The constructor of an enum entry's body with initializers (`anonymous_constructor` in `enum_entry` mode) is

@@ -36,6 +36,9 @@ pub struct Local {
     /// outside it. kotlinc zero-initializes it before its initializer, and writes its `Ref` class in the
     /// `InnerClasses` (row 15r44c1). Set by `captures::refuse_shared_writes`.
     pub inline_referenced: bool,
+    /// The value a `val` is known to hold from its initializer: `Some(true)` for the `null` literal, `Some(false)`
+    /// for a `String` literal (not null). A safe access on it is folded (row 15u14a5a1). Not set for a `var`.
+    pub known_null: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq)]

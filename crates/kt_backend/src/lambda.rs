@@ -1049,6 +1049,7 @@ fn lambda_with<'a>(
         visible_annotations: Vec::new(),
         invisible_annotations: Vec::new(),
         visible_parameter_annotations: Vec::new(),
+        annotable_parameters: None,
         invisible_parameter_annotations: Vec::new(),
         code: Some(body.finish(end)),
     });
@@ -1227,6 +1228,7 @@ pub(crate) fn sam_wrapper<'a>(
         visible_annotations: Vec::new(),
         invisible_annotations: Vec::new(),
         visible_parameter_annotations: Vec::new(),
+        annotable_parameters: None,
         invisible_parameter_annotations: Vec::new(),
         code: Some(body.finish(end)),
     });
@@ -1569,6 +1571,7 @@ pub(crate) fn java_sam_reference<'a>(
         visible_annotations: Vec::new(),
         invisible_annotations: Vec::new(),
         visible_parameter_annotations: Vec::new(),
+        annotable_parameters: None,
         invisible_parameter_annotations: Vec::new(),
         code: Some(body.finish(end)),
     });

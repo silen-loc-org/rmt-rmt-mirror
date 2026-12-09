@@ -127,6 +127,7 @@ pub(crate) fn method(
         visible_annotations: Vec::new(),
         invisible_annotations,
         visible_parameter_annotations: Vec::new(),
+        annotable_parameters: None,
         invisible_parameter_annotations,
         code: Some(code.finish(end)),
     }

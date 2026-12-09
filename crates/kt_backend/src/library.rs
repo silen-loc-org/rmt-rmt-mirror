@@ -8429,10 +8429,12 @@ fn inline_lambda_body<'a>(
     code.body_depth += 1;
     let stack_base = caller_stack(code).map_or(usize::MAX, |stack| stack.len());
     code.body_stack_bases.push(stack_base);
+    code.inline_body_slots.push(body_base);
     code.node_spills_live.push(0);
     facades.begin_lambda_scope(code.file);
     code.inline_lambda_depth += 1;
     let pushed = lambda_value(code, facades, lambda, declared_result.as_deref());
+    let loop_tail = std::mem::take(&mut code.loop_tail_unit);
     code.inline_lambda_depth -= 1;
     let start = *code
         .smap_start
@@ -8440,6 +8442,7 @@ fn inline_lambda_body<'a>(
     facades.end_lambda_scope(code.file, start, code.line_entries_mut());
     code.body_depth -= 1;
     code.body_stack_bases.pop();
+    code.inline_body_slots.pop();
     code.node_spills_live.pop();
     let body_end = code.here();
     code.renumber_regions
@@ -8600,6 +8603,14 @@ fn inline_lambda_body<'a>(
             && is_unit_result(lambda)
             && matches!(following.first(), Some(Insn::Op(op::ARETURN)));
         let popped = popped || discarded_unit;
+        // Only a lambda with a receiver whose value is popped is measured (`buildString { for .. }`, `apply { while .. }`);
+        // `run { for .. }` as a statement and a returned value are not (probes `p6`, `p7`): refused.
+        if loop_tail && (!popped || lambda.receiver.is_none()) {
+            return Err(
+                "a lambda whose last statement is a loop, and whose value is used, is not lowered yet (row 15u35f2)"
+                    .to_owned(),
+            );
+        }
         leaves_value = !popped;
         // The body's locals end where the `Unit` value is pushed (`use { it.mark(1) }`), before it.
         if !discarded_unit {
@@ -9067,6 +9078,28 @@ fn lambda_body_value<'a>(
         }
         Expr::Block { statements, .. } => {
             let Some((Statement::Expr(value), rest)) = statements.split_last() else {
+                // A `Unit` lambda whose last statement is a loop, discarded by its call (`buildString { for .. }`):
+                // the loop is the body, and no value is loaded (derived from kotlinc output, fixture loopret15u35f).
+                if is_unit_result(lambda)
+                    && matches!(
+                        statements.last(),
+                        Some(
+                            Statement::While { .. }
+                                | Statement::DoWhile { .. }
+                                | Statement::For { .. }
+                        )
+                    )
+                {
+                    block_statements(code, facades, statements)?;
+                    code.loop_tail_unit = true;
+                    code.insn(Insn::Field(
+                        op::GETSTATIC,
+                        "kotlin/Unit".to_owned(),
+                        "INSTANCE".to_owned(),
+                        "Lkotlin/Unit;".to_owned(),
+                    ));
+                    return Ok("Lkotlin/Unit;".to_owned());
+                }
                 return Err(
                     "a lambda that returns a value needs a value as its last statement".to_owned(),
                 );
