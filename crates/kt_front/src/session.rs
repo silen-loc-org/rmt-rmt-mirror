@@ -338,6 +338,7 @@ impl<'a> Session<'a> {
     pub fn type_of(&self, ty: &TypeRef, context: &TypeContext) -> Result<Type, String> {
         match ty {
             TypeRef::Function {
+                modifiers,
                 receiver,
                 parameters,
                 result,
@@ -357,7 +358,16 @@ impl<'a> Session<'a> {
                     converted.push(ty);
                 }
                 let result = self.type_of(result, context)?;
-                Ok(Type::function(receiver, converted, result).with_nullable(*nullable))
+                let mut function =
+                    Type::function(receiver, converted, result).with_nullable(*nullable);
+                // A written `suspend` function type (`block: suspend () -> Unit`) is marked as the metadata's
+                // is, so a lambda of it is a suspend lambda (row 15u35f2g).
+                if modifiers.has("suspend")
+                    && let Type::Class { meta, .. } = &mut function
+                {
+                    meta.set_suspend();
+                }
+                Ok(function)
             }
             TypeRef::Named {
                 parts,
@@ -636,6 +646,10 @@ impl<'a> Session<'a> {
 
     fn meta_type(&self, ty: &MType, scope: &MetaScope) -> Type {
         let mut meta = crate::types::TypeMeta::default();
+        // `Type.flags` bit 0 is `SUSPEND_TYPE`: a `suspend` function type.
+        if ty.flags & 1 != 0 {
+            meta.set_suspend();
+        }
         if let Some(name) = &ty.parameter_name {
             meta.set_parameter_name(Some(name.clone()));
         }

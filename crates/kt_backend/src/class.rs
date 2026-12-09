@@ -9689,11 +9689,55 @@ fn override_bridge(
                 Some(internal) => {
                     code.insn(Insn::Type(op::CHECKCAST, internal.to_owned()));
                 }
-                None => {
-                    return Err(format!(
-                        "a bridge of a primitive parameter {wanted} is not lowered yet"
-                    ));
-                }
+                // A primitive parameter of the override is read from the erased `Object` with its wrapper's accessor (derived
+                // from kotlinc output, `IntAcc.add(Object)` of `Acc<Int>`: `checkcast Number; intValue; invokevirtual add(I)`;
+                // `Boolean` and `Character` are cast to their own wrapper). The bridge's body delegates to the override
+                // (`Kotlin: compiler/ir/backend.jvm/lower/BridgeLowering.kt:addBridge`).
+                None => match wanted.as_str() {
+                    "Z" => {
+                        code.insn(Insn::Type(op::CHECKCAST, "java/lang/Boolean".to_owned()));
+                        code.insn(Insn::Method(
+                            op::INVOKEVIRTUAL,
+                            "java/lang/Boolean".to_owned(),
+                            "booleanValue".to_owned(),
+                            "()Z".to_owned(),
+                            false,
+                        ));
+                    }
+                    "C" => {
+                        code.insn(Insn::Type(op::CHECKCAST, "java/lang/Character".to_owned()));
+                        code.insn(Insn::Method(
+                            op::INVOKEVIRTUAL,
+                            "java/lang/Character".to_owned(),
+                            "charValue".to_owned(),
+                            "()C".to_owned(),
+                            false,
+                        ));
+                    }
+                    "I" | "J" | "D" | "F" | "S" | "B" => {
+                        let method = match wanted.as_str() {
+                            "I" => "intValue",
+                            "J" => "longValue",
+                            "D" => "doubleValue",
+                            "F" => "floatValue",
+                            "S" => "shortValue",
+                            _ => "byteValue",
+                        };
+                        code.insn(Insn::Type(op::CHECKCAST, "java/lang/Number".to_owned()));
+                        code.insn(Insn::Method(
+                            op::INVOKEVIRTUAL,
+                            "java/lang/Number".to_owned(),
+                            method.to_owned(),
+                            format!("(){wanted}"),
+                            false,
+                        ));
+                    }
+                    _ => {
+                        return Err(format!(
+                            "a bridge of a primitive parameter {wanted} is not lowered yet"
+                        ));
+                    }
+                },
             }
         }
     }

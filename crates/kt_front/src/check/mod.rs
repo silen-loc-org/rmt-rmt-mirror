@@ -13,6 +13,7 @@ mod call;
 mod expr;
 pub mod infer;
 pub mod lookup;
+mod loop_assigns;
 mod mapped;
 
 use std::collections::HashMap;
@@ -669,6 +670,7 @@ impl<'s, 'a> Checker<'s, 'a> {
             shared: false,
             inline_referenced: false,
             known_null: None,
+            start_null: false,
         });
         id
     }

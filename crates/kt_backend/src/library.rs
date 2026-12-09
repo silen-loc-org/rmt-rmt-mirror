@@ -2842,9 +2842,17 @@ fn default_value(
     let Some((last, value)) = body.split_last() else {
         return Err(malformed());
     };
-    let Insn::Var(op::ASTORE, slot) = last else {
+    // The default's value is stored in its parameter's slot with the store of its kind: an `Int` default is an
+    // `istore` (`CharSequence.split(regex)`'s `limit = 0`, probe `c.kt`: `iconst_0; istore_3`).
+    let Insn::Var(store_op, slot) = last else {
         return Err(malformed());
     };
+    if !matches!(
+        *store_op,
+        op::ASTORE | op::ISTORE | op::LSTORE | op::FSTORE | op::DSTORE
+    ) {
+        return Err(malformed());
+    }
     if *slot != store
         || value.iter().any(|insn| {
             matches!(
@@ -6928,7 +6936,7 @@ fn expand_call<'a>(
                     retyped.get(&(*slot as u32)).map(String::as_str),
                     Some("J" | "D")
                 );
-                let discarded_result = (op::ILOAD..=op::ALOAD).contains(opcode)
+                let discarded_return = (op::ILOAD..=op::ALOAD).contains(opcode)
                     && !unit_expansion
                     && !wide_result
                     && call_discarded
@@ -6939,6 +6947,14 @@ fn expand_call<'a>(
                             .find(|insn| !matches!(insn, Insn::Label(_))),
                         Some(Insn::Op(op::IRETURN | op::ARETURN))
                     );
+                let discarded_jump = *opcode == op::ALOAD
+                    && !unit_expansion
+                    && !wide_result
+                    && call_discarded
+                    && !code.in_reference
+                    && !discarded_return
+                    && jumps_to_return(insns, index);
+                let discarded_result = discarded_return || discarded_jump;
                 if discarded_result {
                     value_dropped = true;
                 }
@@ -6963,7 +6979,10 @@ fn expand_call<'a>(
                     value_dropped = true;
                     discarded_receiver_load = true;
                 }
-                if ((op::ILOAD..=op::ALOAD).contains(opcode) && skip_loads.remove(&(*slot as u32)))
+                if discarded_jump || (discarded_return && *opcode == op::ALOAD && has_jumps) {
+                    code.op(op::NOP);
+                } else if ((op::ILOAD..=op::ALOAD).contains(opcode)
+                    && skip_loads.remove(&(*slot as u32)))
                     || unit_result_dropped
                     || discarded_result
                     || boxed_result_loaded
@@ -9574,6 +9593,31 @@ fn discarded_value(lambda: &Lambda<'_>, value: &Expr<'_>) -> bool {
         && !matches!(&value.ty(), Type::Class { id, .. } if id.internal_name() == "kotlin/Unit")
         && matches!(value, Expr::Call { function, .. }
             if function.flags.inline && function.flags.body_class.is_some())
+}
+
+/// Whether the value that `insns[index]` loads is the body's return value, which a `goto` carries to a
+/// `return` after the branches: a branch's value of an `if` whose merge is the `return` (`getOrPut`'s `answer`
+/// as a statement, probe `h1`). Derived from kotlinc output.
+fn jumps_to_return(insns: &[Insn], index: usize) -> bool {
+    let next = |from: usize| {
+        insns[from..]
+            .iter()
+            .enumerate()
+            .find(|(_, insn)| !matches!(insn, Insn::Label(_)))
+            .map(|(offset, insn)| (from + offset, insn))
+    };
+    match next(index + 1) {
+        Some((_, Insn::Jump(op::GOTO, target))) => insns[index + 1..]
+            .iter()
+            .position(|insn| matches!(insn, Insn::Label(label) if label == target))
+            .is_some_and(|position| {
+                matches!(
+                    next(index + 2 + position),
+                    Some((_, Insn::Op(op::IRETURN | op::ARETURN)))
+                )
+            }),
+        _ => false,
+    }
 }
 
 /// The primitive (`I`, `J` or `D`) that an opcode leaves on the stack, for the constants, the `int`,

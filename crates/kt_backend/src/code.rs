@@ -673,6 +673,9 @@ pub struct Code<'a> {
     pub(crate) no_return_line: bool,
     /// Whether the inline call being lowered is the value of a local's assignment (`set_local`).
     pub(crate) stored_expansion: bool,
+    /// Whether the expression being lowered is the value of a local's declaration or assignment: a constant
+    /// operand of an unsigned operation there is stored in a temporary by kotlinc (`call_value_member`).
+    pub(crate) store_value: bool,
     /// Whether the inline call being lowered is the initializer of a variable (a local's declaration or
     /// a safe access's receiver temporary), whose line kotlinc marks before the value's cast.
     pub(crate) initializer_expansion: bool,
@@ -4945,6 +4948,25 @@ fn expression_value<'a>(
             *line,
         );
     }
+    // A top-level library extension over a primitive value class (`(-1).toUInt().toString(2)`: `UStringsKt.toString-V7xB4Y4`,
+    // the mangled name of the metadata, called with the unboxed receiver; derived from kotlinc output, probe `r`).
+    // Other member calls on a value class are not lowered yet.
+    let library_extension = |dispatch: &Option<Box<Expr<'a>>>,
+                             extension: &Option<Box<Expr<'a>>>,
+                             function: &FunctionSymbol<'a>| {
+        dispatch.is_none()
+            && matches!(
+                function.owner,
+                Owner::Package {
+                    facade: Some(_),
+                    ..
+                }
+            )
+            && function.jvm_name.is_some()
+            && extension
+                .as_ref()
+                .is_some_and(|receiver| is_primitive_value_class(&receiver.ty()))
+    };
     if let Expr::Call {
         dispatch,
         extension,
@@ -4952,6 +4974,7 @@ fn expression_value<'a>(
         ..
     } = expr
         && !function.flags.inline
+        && !library_extension(dispatch, extension, function)
         && [dispatch, extension]
             .into_iter()
             .flatten()
@@ -7135,8 +7158,16 @@ fn expression_inner<'a>(
             // `intValue`).
             let boxed_elvis = boxed_platform_elvis(expr);
             code.boxed_store = boxed_elvis;
+            // A generic Java member's platform wrapper on the LHS (`m[k] ?: 0` on a `LinkedHashMap<V, Int>`, `get` returns
+            // `V` as `Int!`) is kept as its wrapper and not unboxed, so the elvis tests it for `null` (derived from kotlinc
+            // output, probe `d` of row 15u36k: `checkcast Integer; dup; ifnull; intValue; goto; pop; iconst_0`).
+            let generic_wrapper = matches!(left.as_ref(), Expr::Call { function, .. }
+                if matches!(function.origin, Origin::Java | Origin::Builtin) && mentions_type_param(&function.return_type))
+                && matches!(left.ty(), Type::Flexible(..));
+            code.keep_generic_wrapper = generic_wrapper.then(|| std::ptr::from_ref(left.as_ref()) as usize);
             let inside_condition = std::mem::replace(&mut code.inside_condition, true);
             let descriptor = expression(code, facades, left);
+            code.keep_generic_wrapper = None;
             code.boxed_store = false;
             code.inside_condition = inside_condition;
             code.elvis_end = None;
@@ -7148,8 +7179,14 @@ fn expression_inner<'a>(
             // to its class before `dup; ifnonnull`, so the merge stack frame carries that class.
             // A generic property on the LHS (`p.second ?: ""` on `Pair<String, String?>`, `getSecond` erased
             // to `Object`) is cast the same way (derived from kotlinc output, `forelvis15s7k`).
+            // A generic call whose result is a type parameter with a bound (`listOf(3L).minOrNull()`, `T : Comparable<T>`,
+            // erased to `Comparable`) is cast the same way: `checkcast java/lang/Long; dup; ifnull` (derived from kotlinc
+            // output, probe `b` of row 15u36q, which is fixture `elvis15u36q`).
+            let erased_result = matches!(left.as_ref(), Expr::Call { function, .. }
+                if matches!(function.return_type, Type::Param { .. })
+                    && self::descriptor(&function.return_type).is_ok_and(|erased| erased == descriptor));
             if matches!(left.as_ref(), Expr::Call { .. } | Expr::GetProperty { safe: false, .. })
-                && descriptor == OBJECT_DESCRIPTOR
+                && (descriptor == OBJECT_DESCRIPTOR || erased_result)
                 && let Some(id) = erased_class(&left.ty())
             {
                 // A nullable primitive of a generic result is cast to its wrapper (`Map<String, Int>.get` is
@@ -8240,6 +8277,10 @@ fn expression_inner<'a>(
                     // Kotlin: compiler/ir/backend.jvm/codegen/src/org/jetbrains/kotlin/backend/jvm/codegen/ExpressionCodegen.kt:visitReturn
                     if *line != 0 && matches!(value.as_ref(), Expr::GetProperty { .. }) {
                         code.line_return(*line);
+                    } else if *line != 0 && unsigned_operation(value) && code.line_reset_at == Some(code.line_count()) {
+                        // The expansion of an unsigned operation resets its last line: the `return` writes it again
+                        // (`fun g(u: UInt, v: UInt): UInt { return u * v }`, probe `p1`).
+                        code.line_again(*line);
                     } else if *line != 0
                         && code.line_reset_at == Some(code.line_count())
                         && matches!(value.as_ref(), Expr::Call { function, args, .. }
@@ -8311,6 +8352,10 @@ fn expression_inner<'a>(
                 && let Expr::GetLocal { id, .. } = &**operand
                 && let Some(result) = increment_boxed_int_local(code, *id, &function.name, *prefix, discarded)
             {
+                return result;
+            }
+            // `a[i]++` on an `IntArray` or an `Array<Int>` element (row 15u36a).
+            if let Some(result) = increment_element(code, facades, target, &function.name, *prefix, discarded, tail, *line) {
                 return result;
             }
             // Other smart-cast targets are not lowered yet (row 15u12a).
@@ -8516,6 +8561,12 @@ fn value_class_part_to_string(code: &mut Code<'_>, part: &Expr<'_>, descriptor: 
         Some(underlying)
             if !nullable && underlying == descriptor && is_primitive_value_class(&part.ty()) =>
         {
+            // After an inline expansion that reset the last line, the call writes its line again (`"${u * 2u}"`,
+            // probe `t2`: kotlinc's `line 3` at `toString-impl`).
+            if code.line_reset_at == Some(code.line_count()) && part.line() != 0 {
+                let mapped = code.map_line(part.line());
+                code.line_mark(mapped);
+            }
             code.insn(Insn::Method(
                 op::INVOKESTATIC,
                 id.internal_name(),
@@ -8663,7 +8714,8 @@ fn template<'a>(
                 }
                 let mut descriptor = expression_keeping_wrapper(code, facades, other)?;
                 // A library value class part is appended as its `toString-impl` result, as an `Object`.
-                if value_class_part_to_string(code, other, &descriptor) {
+                let value_class_string = value_class_part_to_string(code, other, &descriptor);
+                if value_class_string {
                     descriptor = OBJECT_DESCRIPTOR.to_owned();
                 } else {
                     refuse_module_value_class(other)?;
@@ -8689,7 +8741,10 @@ fn template<'a>(
                 // A generic member's erased `Object` of a primitive type (`pair.second` of a `Pair<String, Int>`) is
                 // unboxed and appended as that primitive (kotlinc: `checkcast Number; intValue; append(I)`).
                 let wanted = self::descriptor(&other.ty())?;
-                descriptor = unbox_erased_part(code, other, descriptor, &wanted)?;
+                // The `toString-impl` result is a `String`, not an erased value to unbox (`"${u * 2u}"`, probe `t1`).
+                if !value_class_string {
+                    descriptor = unbox_erased_part(code, other, descriptor, &wanted)?;
+                }
                 // Kotlin: compiler/ir/backend.jvm/lower/src/org/jetbrains/kotlin/backend/jvm/lower/JvmStringConcatenationLowering.kt:normalizeArgument
                 // A Byte or Short is widened to Int and appended as `append(I)`.
                 match descriptor.as_str() {
@@ -10450,6 +10505,46 @@ fn long_operator(name: &str) -> Option<i32> {
     })
 }
 
+/// A value of a type parameter, erased to `Object` (a property `Stat<Long>.value`, a generic member's result), read as
+/// the primitive `wanted` of its type (`J`): cast to `Number` and read with `longValue`, as kotlinc does. `None` when
+/// the value is not such a read.
+// Derived from kotlinc output, probe `b` of row 15u36t: `getValue; checkcast Number; longValue; lconst_1; ladd`.
+fn erased_primitive_read<'a>(
+    code: &mut Code<'a>,
+    expr: &Expr<'a>,
+    pushed: &str,
+    wanted: &str,
+) -> Result<Option<String>, String> {
+    if pushed != OBJECT_DESCRIPTOR || wanted != "J" {
+        return Ok(None);
+    }
+    // An `Int` of a type parameter is read the same way as an argument (`a.value + b.value` with `b: Box<Int>` is
+    // `Number.longValue`, derived from kotlinc output, probe `e` of row 15u36t).
+    if !descriptor(&expr.ty()).is_ok_and(|d| matches!(d.as_str(), "I" | "J")) {
+        return Ok(None);
+    }
+    let erased = match expr {
+        Expr::GetProperty {
+            property: kt_front::fir::PropertyTarget::Property(symbol),
+            ..
+        } => matches!(symbol.ty, Type::Param { .. }),
+        Expr::Call { function, .. } => matches!(function.return_type, Type::Param { .. }),
+        _ => false,
+    };
+    if !erased {
+        return Ok(None);
+    }
+    code.insn(Insn::Type(op::CHECKCAST, "java/lang/Number".to_owned()));
+    code.insn(Insn::Method(
+        op::INVOKEVIRTUAL,
+        "java/lang/Number".to_owned(),
+        "longValue".to_owned(),
+        "()J".to_owned(),
+        false,
+    ));
+    Ok(Some(wanted.to_owned()))
+}
+
 /// A `Long` operator on primitive longs: the right side is a `Long`, or an `Int` that is widened.
 fn long_operation<'a>(
     code: &mut Code<'a>,
@@ -10463,6 +10558,10 @@ fn long_operation<'a>(
     };
     // A platform `Long!` receiver is read with `longValue`, with no check (kotlinc: `invokestatic; longValue`).
     let pushed = platform_receiver(code, facades, receiver, "J")?;
+    let pushed = match erased_primitive_read(code, receiver, &pushed, "J")? {
+        Some(read) => read,
+        None => pushed,
+    };
     if unbox_platform_operand(code, pushed, receiver, "J", false)? != "J" {
         return Err("a Long operator over a boxed Long is not lowered yet".to_owned());
     }
@@ -10491,7 +10590,17 @@ fn long_operation<'a>(
         code.op(opcode);
         return Ok("J".to_owned());
     }
-    match expression(code, facades, argument)?.as_str() {
+    let argument_pushed = expression(code, facades, argument)?;
+    // A shift distance is an `int` and is not read as a `Long` (the helper would emit `longValue`).
+    let argument_pushed = if shift {
+        argument_pushed
+    } else {
+        match erased_primitive_read(code, argument, &argument_pushed, "J")? {
+            Some(read) => read,
+            None => argument_pushed,
+        }
+    };
+    match argument_pushed.as_str() {
         "J" => {}
         "I" if shift => {}
         "I" => code.op(op::I2L),
@@ -10503,6 +10612,30 @@ fn long_operation<'a>(
     }
     code.op(opcode);
     Ok("J".to_owned())
+}
+
+/// A property whose declared type is a type parameter, so that its value is erased to `Object`.
+fn is_erased_property(expr: &Expr<'_>) -> bool {
+    matches!(expr, Expr::GetProperty {
+        property: kt_front::fir::PropertyTarget::Property(symbol),
+        ..
+    } if matches!(symbol.ty, Type::Param { .. }))
+}
+
+/// The array of a receiver read from an erased type parameter (`arr.value[0]` of `Box<IntArray>`, a property of type `T`
+/// read as `IntArray`): the `Object` is cast to the array's descriptor, as kotlinc does (derived from kotlinc output,
+/// probes `b` and `c` of row 15u36i: `getValue; checkcast [I; iastore`). Any other pushed value is returned as it is.
+fn erased_array_receiver<'a>(
+    code: &mut Code<'a>,
+    receiver: &Expr<'a>,
+    pushed: &str,
+    array: &str,
+) -> String {
+    if is_erased_property(receiver) && pushed == OBJECT_DESCRIPTOR && array.starts_with('[') {
+        code.insn(Insn::Type(op::CHECKCAST, array.to_owned()));
+        return array.to_owned();
+    }
+    pushed.to_owned()
 }
 
 /// `array.get(i)` / `array.set(i, v)` on a JVM array: the array, the index (and the value), then the
@@ -10567,7 +10700,8 @@ fn array_access<'a>(
     };
     match (name, args) {
         ("get", [Argument::Value(index)]) => {
-            if expression(code, facades, receiver)? != array {
+            let pushed = expression(code, facades, receiver)?;
+            if erased_array_receiver(code, receiver, &pushed, &array) != array {
                 return Err(
                     "an array read on a value of another type is not lowered yet".to_owned(),
                 );
@@ -10611,7 +10745,8 @@ fn array_access<'a>(
             Ok(Some(element))
         }
         ("set", [Argument::Value(index), Argument::Value(value)]) => {
-            if expression(code, facades, receiver)? != array {
+            let pushed = expression(code, facades, receiver)?;
+            if erased_array_receiver(code, receiver, &pushed, &array) != array {
                 return Err(
                     "an array write on a value of another type is not lowered yet".to_owned(),
                 );
@@ -11714,6 +11849,188 @@ fn increment_property<'a>(
         }
         None => increment_package(code, facades, symbol, function, prefix, discarded),
     }
+}
+
+/// `a[i]++`, `++a[i]`, `a[i]--`, `--a[i]` on an `IntArray` or an `Array<Int>` (row 15u36a), with the array a local
+/// and the index a constant, a local, or another expression (kept in a temporary). Derived from kotlinc output
+/// (probes `a` and `a2`, the shapes of fixtures `z01` and `z38`): a postfix keeps the old element in a temporary
+/// and stores `temporary + delta`; a prefix stores `element + delta` first and reads the element again (a statement
+/// pops that read, `aaload; pop`, and a value unboxes it with `intValue`). An `Array<Int>` element is unboxed with
+/// `intValue` and boxed back with `valueOf`. Returns `None` when the target is not an array `get`.
+#[allow(clippy::too_many_arguments)]
+fn increment_element<'a>(
+    code: &mut Code<'a>,
+    facades: &Module<'a>,
+    target: &Expr<'a>,
+    function: &str,
+    prefix: bool,
+    discarded: bool,
+    tail: bool,
+    line: u32,
+) -> Option<Result<String, String>> {
+    let Expr::Call {
+        function: get,
+        dispatch: Some(array),
+        args,
+        safe: false,
+        ..
+    } = target
+    else {
+        return None;
+    };
+    if get.name != "get" {
+        return None;
+    }
+    let [Argument::Value(index)] = args.as_slice() else {
+        return None;
+    };
+    let Type::Class {
+        id,
+        args: type_args,
+        nullable: false,
+        ..
+    } = array.ty()
+    else {
+        return None;
+    };
+    let refused = |row: &str| {
+        Some(Err(format!(
+            "line {line}: increment of an element of this array is not lowered yet (row {row})"
+        )))
+    };
+    let boxed = match id.internal_name().as_str() {
+        "kotlin/IntArray" => false,
+        "kotlin/Array"
+            if matches!(
+                type_args.as_slice(),
+                [TypeArg::Type(_, Type::Class { id, nullable: false, .. })]
+                    if id.internal_name() == "kotlin/Int"
+            ) =>
+        {
+            true
+        }
+        // Other arrays (`LongArray`, `Array<String>`) are not measured yet.
+        name if name.starts_with("kotlin/") && name.ends_with("Array") => {
+            return refused("15u36a1");
+        }
+        _ => return None,
+    };
+    if tail {
+        return refused("15u36a3");
+    }
+    // Only a local array is read and written again without a temporary; kotlinc's receiver shape for others is not measured.
+    if !matches!(&**array, Expr::GetLocal { .. }) {
+        return refused("15u36a2");
+    }
+    let array_descriptor = if boxed { "[Ljava/lang/Integer;" } else { "[I" };
+    let delta: i32 = if function == "inc" { 1 } else { -1 };
+    let saved = code.save_slots();
+    // An index that is neither a constant nor a local is evaluated into a temporary first (`counts[c - 'a']++`:
+    // `iload; bipush 97; isub; istore tmp`), before the array is loaded.
+    let index_temp = if matches!(index, Expr::Const { .. } | Expr::GetLocal { .. }) {
+        None
+    } else {
+        match expression(code, facades, index) {
+            Ok(pushed) if pushed == "I" => {}
+            Ok(_) => {
+                return Some(Err(
+                    "an array index of another type is not lowered yet".to_owned()
+                ));
+            }
+            Err(error) => return Some(Err(error)),
+        }
+        let temp = code.temporary("I");
+        code.store("I", temp);
+        Some(temp)
+    };
+    // Pushes the array and the index, as each access does.
+    let push_place = |code: &mut Code<'a>| -> Result<(), String> {
+        if expression(code, facades, array)? != array_descriptor {
+            return Err("an array element of another type is not lowered yet".to_owned());
+        }
+        match index_temp {
+            Some(temp) => code.load("I", temp),
+            None => {
+                if expression(code, facades, index)? != "I" {
+                    return Err("an array index of another type is not lowered yet".to_owned());
+                }
+            }
+        }
+        Ok(())
+    };
+    let load_op = if boxed { op::AALOAD } else { op::IALOAD };
+    let store_op = if boxed { op::AASTORE } else { op::IASTORE };
+    // The element as an `int` on the stack, after its load (`intValue` for an `Array<Int>`).
+    let unbox = |code: &mut Code<'a>| {
+        if boxed {
+            code.insn(Insn::Method(
+                op::INVOKEVIRTUAL,
+                "java/lang/Integer".to_owned(),
+                "intValue".to_owned(),
+                "()I".to_owned(),
+                false,
+            ));
+        }
+    };
+    // The sum `element + delta` as the element's type, stored back into the array.
+    let store_sum = |code: &mut Code<'a>, push_element: &dyn Fn(&mut Code<'a>)| {
+        push_element(code);
+        add_increment(code, "I", delta);
+        if boxed {
+            code.insn(Insn::Method(
+                op::INVOKESTATIC,
+                "java/lang/Integer".to_owned(),
+                "valueOf".to_owned(),
+                "(I)Ljava/lang/Integer;".to_owned(),
+                false,
+            ));
+        }
+    };
+    let result = (|| -> Result<String, String> {
+        if prefix {
+            // `++a[i]`: the sum is stored, then the element is read again (a statement pops it).
+            push_place(code)?;
+            push_place(code)?;
+            store_sum(code, &|code| {
+                code.op(load_op);
+                unbox(code);
+            });
+            // The sum is stored before the read: the store comes after the sum, as `iastore`.
+            code.op(store_op);
+            push_place(code)?;
+            if discarded {
+                // A statement reads the element and pops it: no unboxing (`aaload; pop`).
+                code.op(load_op);
+                code.op(op::POP);
+                return Ok("V".to_owned());
+            }
+            code.op(load_op);
+            unbox(code);
+            return Ok("I".to_owned());
+        }
+        // `a[i]++`: the old element goes to a temporary, the store writes `temporary + delta`, and the temporary
+        // is the value.
+        push_place(code)?;
+        code.op(load_op);
+        unbox(code);
+        let temp = code.temporary("I");
+        code.store("I", temp);
+        push_place(code)?;
+        store_sum(code, &|code| code.load("I", temp));
+        code.op(store_op);
+        if discarded {
+            return Ok("V".to_owned());
+        }
+        code.load("I", temp);
+        Ok("I".to_owned())
+    })();
+    // A statement keeps its temporaries until the block ends: the next statement's temporaries come after them
+    // (derived from kotlinc output, probe `shifted`: `a[i + j]++; a[i + j]--` uses slots 3, 4, then 5, 6). A value
+    // frees them after it (`val v = a[0]++`: the temporary is reused by the next local).
+    if !discarded {
+        code.free_temporaries(saved);
+    }
+    Some(result)
 }
 
 /// Whether a descriptor is a primitive numeric type, which `inc` and `dec` change in place.
@@ -14867,6 +15184,13 @@ fn checkcast_array_parameter<'a>(
     pushed: &str,
     target: &str,
 ) -> Result<(), String> {
+    // A property of a type parameter read as a primitive array (`arr.value.sum()` of `Box<IntArray>`) is erased to
+    // `Object` and is cast to the array first (derived from kotlinc output, probe `b` of row 15u36i: `getValue;
+    // checkcast [I; invokestatic sum`).
+    if target.starts_with('[') && pushed == OBJECT_DESCRIPTOR && is_erased_property(value) {
+        code.insn(Insn::Type(op::CHECKCAST, target.to_owned()));
+        return Ok(());
+    }
     if !target.starts_with("[L")
         || !pushed.starts_with("[L")
         || target == pushed
@@ -16482,7 +16806,14 @@ fn call_member<'a>(
     // class (`Request`), cast it before evaluating arguments and invoking the member.
     // So is a built-in property read through a Java override of its getter
     // (`ConcurrentHashMap.keys`, `keySet()Set` cast to `KeySetView`).
-    if (matches!(receiver, Expr::Call { .. }) || is_java_override_value(receiver))
+    // A property of a type parameter with a bound (`value.toDouble()` of `Stat<T : Number>`) is erased to `Object`,
+    // and is cast to its bound before the member call (derived from kotlinc output, sweep `z39`: `getValue;
+    // checkcast Number; doubleValue`).
+    let erased_property = matches!(receiver, Expr::GetProperty { property: kt_front::fir::PropertyTarget::Property(symbol), .. }
+        if matches!(symbol.ty, Type::Param { .. }));
+    if (matches!(receiver, Expr::Call { .. })
+        || erased_property
+        || is_java_override_value(receiver))
         && pushed.starts_with('L')
         && let Some(id) = erased_class(&receiver.ty())
     {
@@ -16856,6 +17187,16 @@ fn call_member_extension<'a>(
 
 /// A `@JvmStatic` member called as a static method of its class, with the mask and marker of its
 /// `$default` method when a parameter is left to its default.
+/// An operation of an unsigned class that is expanded in place (`UInt.plus`, `minus`, `times` of `UInt` and
+/// `ULong`, see `call_value_member`).
+pub(crate) fn unsigned_operation(expr: &Expr<'_>) -> bool {
+    matches!(expr, Expr::Call { function, dispatch: Some(receiver), .. }
+        if function.flags.inline
+            && matches!(function.name.as_str(), "plus" | "minus" | "times")
+            && matches!(receiver.ty(), Type::Class { id, nullable: false, .. }
+                if id.internal_name() == "kotlin/UInt"))
+}
+
 /// A member of a value class called on its value: the member is a static method of the class, named
 /// after the function, which takes the underlying value of the receiver, then the parameters, as
 /// kotlinc calls it (`Duration.compareTo-LRDsOJo(JJ)I`).
@@ -16874,9 +17215,104 @@ fn call_value_member<'a>(
         ));
     };
     let class_name = class.internal_name();
-    // An unsigned member that is `inline` (`UInt.plus`, `ULong.times`) is `@InlineOnly`: kotlinc expands its body,
-    // and the static method is private in the class file, so a call to it is an IllegalAccessError here (sweep
-    // `z35`, probe `uns`: `u * 2u` with `u: UInt`). The expansion is not lowered yet (row 15u36c).
+    // `UInt.plus`, `minus` and `times` are `@InlineOnly`: kotlinc expands the body, which is the int operation on the
+    // two underlying values, then `constructor-impl` of the result (derived from kotlinc output, probe `u1`:
+    // `iload; iconst_2; imul; invokestatic UInt.constructor-impl(I)I`). The other inline members of the unsigned
+    // classes are not expanded yet: their static method is private (sweep `z35`; row 15u36c).
+    if function.flags.inline
+        && class_name == "kotlin/UInt"
+        && matches!(function.name.as_str(), "plus" | "minus" | "times")
+        && let [parameter] = function.params.as_slice()
+        && matches!(&parameter.ty, Type::Class { id, .. } if id.internal_name() == class_name)
+        && args.len() == 1
+    {
+        let underlying = "I";
+        let operation = match function.name.as_str() {
+            "plus" => op::IADD,
+            "minus" => op::ISUB,
+            _ => op::IMUL,
+        };
+        // Only a local or a constant on each side is inlined here: kotlinc stores any other operand in a temporary
+        // of the expansion (probe `u5`: `(u - v) * 3u` stores both), which is not written yet (row 15u36c).
+        let simple = |expr: &Expr<'_>| matches!(expr, Expr::GetLocal { .. } | Expr::Const { .. });
+        let Argument::Value(argument) = args.first().unwrap_or(&Argument::Default) else {
+            return Err(format!(
+                "{}: an argument of an inline member of the unsigned class {class_name} is not a value (row 15u36c)",
+                function.name
+            ));
+        };
+        if !simple(receiver) || !simple(argument) {
+            return Err(format!(
+                "{}: an operand of an inline member of the unsigned class {class_name} that is not a local or a constant is not expanded yet (row 15u36c)",
+                function.name
+            ));
+        }
+        // kotlinc stores a constant operand of a stored value in a temporary (`val c = u * 2u`, probe `sa`).
+        if code.store_value
+            && (matches!(receiver, Expr::Const { .. }) || matches!(argument, Expr::Const { .. }))
+        {
+            return Err(format!(
+                "{}: a constant operand of an inline member of the unsigned class {class_name} in a stored value is not expanded yet (row 15u36c)",
+                function.name
+            ));
+        }
+        let start = code.insn_count();
+        let pushed = expression(code, facades, receiver)?;
+        // A constant argument (`u * 2u`) moves the statement's line entry, which the receiver's first instruction
+        // has, to the expansion's own line after the receiver (derived from kotlinc output, probe `u1`). A local
+        // argument (`u + v`) keeps the statement's line where it is.
+        if matches!(args.first(), Some(Argument::Value(Expr::Const { .. }))) {
+            if let Some(&(label, _)) = code.lines.last() {
+                let at = code
+                    .insns()
+                    .iter()
+                    .rposition(|insn| matches!(insn, Insn::Label(found) if *found == label));
+                if at.is_some_and(|at| {
+                    at < start
+                        && code.insns()[at..start]
+                            .iter()
+                            .all(|insn| matches!(insn, Insn::Label(_)))
+                }) {
+                    code.lines.pop();
+                }
+            }
+            if call_line != 0 {
+                let mapped = code.map_line(call_line);
+                code.line_mark(mapped);
+            }
+        }
+        if pushed.starts_with('L') {
+            code.insn(Insn::Method(
+                op::INVOKEVIRTUAL,
+                class_name.clone(),
+                "unbox-impl".to_owned(),
+                format!("(){underlying}"),
+                false,
+            ));
+        }
+        // The argument is the underlying value, unboxed when it is a boxed `UInt`.
+        let pushed = expression(code, facades, argument)?;
+        if pushed.starts_with('L') {
+            code.insn(Insn::Method(
+                op::INVOKEVIRTUAL,
+                class_name.clone(),
+                "unbox-impl".to_owned(),
+                format!("(){underlying}"),
+                false,
+            ));
+        }
+        code.op(operation);
+        code.insn(Insn::Method(
+            op::INVOKESTATIC,
+            class_name.clone(),
+            "constructor-impl".to_owned(),
+            format!("({underlying}){underlying}"),
+            false,
+        ));
+        // The expansion resets the last line, so its return writes the line again (`Char.code`, probe `u3`).
+        code.line_reset_at = Some(code.line_count());
+        return Ok(underlying.to_owned());
+    }
     if function.flags.inline
         && matches!(
             class_name.as_str(),
@@ -17587,6 +18023,14 @@ fn println<'a>(
         && descriptor(&value.ty()).is_ok_and(|d| d == "I");
     if result_first {
         code.temporary("I");
+    }
+    // A primitive elvis (`println(listOf(3, -1).minOrNull() ?: 0)`) takes one temporary slot before its value is computed,
+    // and the array of a vararg inside it takes the next one; the result is stored in that slot afterwards (derived from
+    // kotlinc output, `println(listOf(3, -1).minOrNull() ?: 0)`: `anewarray; astore_1`, then `istore_0`; fixture `elvis15u36q`).
+    let elvis_result = matches!(value, Expr::Elvis { .. })
+        && descriptor(&value.ty()).is_ok_and(|d| !d.starts_with('L') && d != "V");
+    if elvis_result {
+        code.temporary(OBJECT_DESCRIPTOR);
     }
     code.println_call = std::ptr::from_ref(value) as usize;
     // The value goes to `println(Object)` as is: an inline call's result is not cast to its class
@@ -19956,6 +20400,11 @@ fn class_internal_name(ty: &Type) -> Result<String, String> {
     // A primitive type is tested as its wrapper: `x is Int` is `instanceof java/lang/Integer` (derived
     // from kotlinc output: `when (x) { is Int -> .. }` over an `Any` in fixture isprim15u9).
     let descriptor = descriptor(ty)?;
+    // An array is tested by its descriptor, as `instanceof [I` for an `IntArray` and `instanceof [Ljava/lang/Object;`
+    // for an `Array<*>` (derived from kotlinc output, row 15u36n: `when (x: Any) { is IntArray -> .. }`, fixture `isarr15u36n`).
+    if descriptor.starts_with('[') {
+        return Ok(descriptor);
+    }
     let descriptor = crate::lambda::boxed(&descriptor);
     descriptor
         .strip_prefix('L')
@@ -22393,7 +22842,12 @@ fn statement_after<'a>(
             {
                 nothing_value_exception(code);
             }
-            code.free_temporaries(saved);
+            // An element increment (`a[i]++`) keeps its temporaries to the end of the block, as its statement does
+            // not free them (see `increment_element`).
+            if !matches!(expr, Expr::IncDec { target, .. } if matches!(&**target, Expr::Call { function, .. } if function.name == "get"))
+            {
+                code.free_temporaries(saved);
+            }
             Ok(())
         }
         Statement::Local {
@@ -22607,6 +23061,7 @@ fn statement_after<'a>(
                     code.stored_expansion =
                         matches!(value, Expr::Call { function, .. } if function.flags.inline);
                     code.initializer_expansion = code.stored_expansion;
+                    code.store_value = true;
                     code.boxed_store = boxed_platform_elvis(value)
                         || matches!(value, Expr::Call { function, .. }
                         if !function.flags.inline
@@ -22640,6 +23095,7 @@ fn statement_after<'a>(
                     code.return_value_at = 0;
                     code.keep_platform_wrapper = false;
                     code.stored_expansion = false;
+                    code.store_value = false;
                     code.boxed_store = false;
                     code.initializer_expansion = false;
                     pushed?
@@ -23265,6 +23721,27 @@ fn set_local<'a>(
     id: LocalId,
     value: &Expr<'a>,
 ) -> Result<(), String> {
+    // `t = t?.plus("y")`: a safe call on the local it assigns reads its receiver copy under the call's own
+    // expansion, which is written in the wrong order (a VerifyError or another value, probe `m6`; derived from
+    // kotlinc output, the copy is a `dup`-free load). Not lowered yet (row 15u36ah).
+    if let Expr::Call {
+        dispatch,
+        extension,
+        safe: true,
+        ..
+    } = value
+        && [dispatch, extension].into_iter().flatten().any(|receiver| {
+            matches!(
+                unwrap_smart_cast(receiver),
+                Expr::GetLocal { id: source, .. } if *source == id
+            )
+        })
+    {
+        return Err(format!(
+            "line {}: a safe call on the local it assigns is not lowered yet (row 15u36ah)",
+            value.line()
+        ));
+    }
     if let Some(field) = code.backing_field.clone()
         && field.local == id
     {
@@ -23317,10 +23794,12 @@ fn set_local<'a>(
     // An inline call stored in a local is an expression of a statement, which kotlinc marks with its
     // line again after the expansion's return (`library::expand`).
     code.stored_expansion = matches!(value, Expr::Call { function, .. } if function.flags.inline);
+    code.store_value = true;
     // The value is the whole initializer of this local, not a link of a chain (`library::expand` takes it).
     code.local_initializer = code.stored_expansion;
     code.chain_inline_receiver = chain_on_inline(value);
     let pushed = expression(code, facades, value);
+    code.store_value = false;
     code.stored_expansion = false;
     code.local_initializer = false;
     code.chain_inline_receiver = false;

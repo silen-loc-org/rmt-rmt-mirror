@@ -57,8 +57,16 @@ impl<'s, 'a> Checker<'s, 'a> {
         }
     }
 
-    /// Starts the flow record of a loop: the flow levels pushed so far are those from before the loop.
-    pub fn enter_loop_flow(&self) {
+    /// Starts the flow record of a loop: the flow levels pushed so far are those from before the loop. The facts of
+    /// the locals the loop assigns are forgotten first, as the back edge changes them (kotlinc's
+    /// `PreliminaryLoopVisitor`; row 15u36b).
+    // Kotlin: compiler/fir/semantics/src/org/jetbrains/kotlin/fir/resolve/dfa/FirDataFlowAnalyzer.kt:enterWhileLoop
+    pub fn enter_loop_flow(&mut self, assigned: &[String]) {
+        for name in assigned {
+            if let Some(id) = self.lookup_local(name) {
+                self.forget_flow(&FlowKey::Local(id));
+            }
+        }
         self.loop_flows.borrow_mut().push(super::LoopFlow {
             depth: self.flow.len(),
             ..super::LoopFlow::default()
@@ -2752,6 +2760,7 @@ impl<'s, 'a> Checker<'s, 'a> {
                     && let Some(initial) = &value
                     && assigned_null(&self.local_type(id), initial)
                 {
+                    self.locals[id as usize].start_null = true;
                     self.set_flow(FlowKey::Local(id), Type::nothing().with_nullable(true));
                 }
                 // A `var` of a nullable primitive initialized with a non-null value of it is smart cast to that
@@ -2994,7 +3003,9 @@ impl<'s, 'a> Checker<'s, 'a> {
                     }
                 };
                 self.loops.push((loop_key, label));
-                self.enter_loop_flow();
+                let mut assigned = Vec::new();
+                super::loop_assigns::assigned_names(body, &mut assigned);
+                self.enter_loop_flow(&assigned);
                 let body = self.branch(body, None);
                 self.loops.pop();
                 let flow = self.leave_loop_flow(*line);
@@ -3019,7 +3030,10 @@ impl<'s, 'a> Checker<'s, 'a> {
                 line,
                 ..
             } => {
-                self.enter_loop_flow();
+                let mut assigned = Vec::new();
+                super::loop_assigns::assigned_names(condition, &mut assigned);
+                super::loop_assigns::assigned_names(body, &mut assigned);
+                self.enter_loop_flow(&assigned);
                 let condition = match self.expr(condition, Some(&Type::boolean())) {
                     Ok(condition) => condition,
                     Err(error) => {
@@ -3051,7 +3065,10 @@ impl<'s, 'a> Checker<'s, 'a> {
             } => {
                 let loop_key = self.key();
                 self.loops.push((loop_key, label));
-                self.enter_loop_flow();
+                let mut assigned = Vec::new();
+                super::loop_assigns::assigned_names(body, &mut assigned);
+                super::loop_assigns::assigned_names(condition, &mut assigned);
+                self.enter_loop_flow(&assigned);
                 // The body's locals stay in scope in the condition, as kotlinc allows.
                 let block_body = matches!(&**body, ast::Expr::Block(_));
                 let body = match &**body {
@@ -3224,6 +3241,21 @@ impl<'s, 'a> Checker<'s, 'a> {
                 _ => "rem",
             };
             let target_value = self.expr(target, None)?;
+            // An indexed compound assignment on a receiver read from a type parameter (`arr.value[0] += 9` of `Box<IntArray>`)
+            // stores the receiver in a temporary in kotlinc, and the erased read is not lowered with it yet (row 15u36i).
+            if matches!(target, ast::Expr::Index { .. })
+                && let Expr::Call {
+                    function,
+                    dispatch: Some(receiver),
+                    ..
+                } = &target_value
+                && function.name == "get"
+                && matches!(receiver.as_ref(), Expr::GetProperty { property: PropertyTarget::Property(symbol), .. }
+                    if matches!(symbol.ty, Type::Param { .. }))
+            {
+                self.error(line, "an indexed compound assignment on a property of a type parameter is not lowered yet (row 15u36i)");
+                return Ok(Checker::error_expr(line));
+            }
             let assign_name = format!("{name}Assign");
             let members = lookup::member_functions(self.session, &target_value.ty(), &assign_name)?;
             let local_var = matches!(target, ast::Expr::Name { name, .. } if self.lookup_local(name).is_some_and(|id| self.locals[id as usize].kind == LocalKind::Var));
@@ -3279,6 +3311,7 @@ impl<'s, 'a> Checker<'s, 'a> {
                         // from kotlinc output, row 15u12b). Only the boxed form is lowered: a start known to be
                         // `null`, or an `Int` assigned before, which is the boxed local's smart cast.
                         let boxed_start = known_null
+                            || self.locals[id as usize].start_null
                             || prior.as_ref().is_some_and(|known| {
                                 matches!(known, Type::Class { id, nullable: false, .. } if id.internal_name() == "kotlin/Int")
                             });
@@ -3602,7 +3635,13 @@ impl<'s, 'a> Checker<'s, 'a> {
             }
         };
         // A lambda for a functional interface keeps the function type; the call converts it.
-        let ty = Type::function(receiver.clone(), parameter_types.clone(), result.clone());
+        let mut ty = Type::function(receiver.clone(), parameter_types.clone(), result.clone());
+        // A lambda of a `suspend` function type (`sequence { }`) is a suspend lambda: its type keeps the mark.
+        if matches!(&expected, Some(Type::Class { meta, .. }) if meta.is_suspend())
+            && let Type::Class { meta, .. } = &mut ty
+        {
+            meta.set_suspend();
+        }
         let mut value = Lambda {
             key,
             parameters,

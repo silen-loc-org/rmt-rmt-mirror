@@ -317,6 +317,8 @@ pub fn unbox_result<'a>(code: &mut Code<'a>, descriptor: &str) -> Result<String,
     match descriptor {
         "V" => code.op(op::POP),
         "I" => number(code, "intValue", "()I"),
+        "B" => number(code, "byteValue", "()B"),
+        "S" => number(code, "shortValue", "()S"),
         "J" => number(code, "longValue", "()J"),
         "D" => number(code, "doubleValue", "()D"),
         "F" => number(code, "floatValue", "()F"),
@@ -752,6 +754,24 @@ fn lambda_with<'a>(
     lambda: &Lambda<'a>,
     boxed_inputs: bool,
 ) -> Result<String, String> {
+    // A suspend lambda (`sequence { yield(1) }`) is a state machine class, which only the shapes of its
+    // rows build; the others are refused naming the row.
+    // Kotlin: compiler/backend/src/org/jetbrains/kotlin/codegen/coroutines/CoroutineTransformerMethodVisitor.kt
+    let suspend = matches!(&lambda.ty, Type::Class { meta, .. } if meta.is_suspend());
+    let yields = crate::suspend::sequence_yields(lambda).filter(|_| {
+        code.frames.is_empty()
+            && code.lambda_scope.is_empty()
+            && !code.is_lambda
+            && !code.anonymous_class
+            && !code.public_inline
+            // A lambda of a property's initializer is enclosed by no method (kotlinc writes no
+            // `EnclosingMethod` for it), which is not built yet.
+            && code.class_scope.is_none()
+            && code.initializer_copy.is_none()
+    });
+    if suspend && yields.is_none() {
+        return Err("a suspend lambda is not lowered yet (row 15u35f2)".to_owned());
+    }
     // A lambda is on the line of the call around it, or on its own line outside a call (and as a SAM
     // conversion), marked before its captured values are loaded.
     // Kotlin: compiler/ir/backend.jvm/lower/src/org/jetbrains/kotlin/backend/jvm/lower/PatchLambdaOffsetsLowering.kt:visitRichFunctionReference
@@ -863,6 +883,10 @@ fn lambda_with<'a>(
     } else {
         facades.next_reference(&code.owner, &code.function_name)
     };
+    // The state machine of a suspend lambda (`sequence { yield(..) }`, row 15u35f2a).
+    if let Some(yields) = &yields {
+        return crate::suspend::sequence_lambda(code, facades, number, yields);
+    }
     // A lambda of a public inline body is a class of its owner, as kotlinc makes it, when it captures
     // locals only (a SAM conversion is not lowered as a class yet).
     if code.public_inline && code.frames.is_empty() && public_class_form {

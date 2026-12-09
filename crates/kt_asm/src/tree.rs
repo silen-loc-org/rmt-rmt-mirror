@@ -156,6 +156,7 @@ pub struct ClassNode {
 }
 
 const METADATA: &str = "Lkotlin/Metadata;";
+const DEBUG_METADATA: &str = "Lkotlin/coroutines/jvm/internal/DebugMetadata;";
 const SMAP: &str = "Lkotlin/jvm/internal/SourceDebugExtension;";
 
 impl ClassNode {
@@ -210,6 +211,24 @@ impl ClassNode {
 
     fn visit_methods(&self, writer: &mut ClassWriter) -> Result<(), String> {
         for method in &self.methods {
+            // kotlinc writes a suspend lambda's `DebugMetadata` (a class annotation) while it visits
+            // `invokeSuspend`, after the method's name and descriptor and before its code, so the
+            // annotation's constants come there (derived from kotlinc output, fixture `seqyield15u35f2`).
+            // Kotlin: compiler/backend/src/org/jetbrains/kotlin/codegen/coroutines/CoroutineTransformerMethodVisitor.kt
+            if method.name == "invokeSuspend"
+                && let Some(debug) = self
+                    .visible_annotations
+                    .iter()
+                    .find(|annotation| annotation.descriptor == DEBUG_METADATA)
+            {
+                writer.symbols.add_constant_utf8(&method.name);
+                writer.symbols.add_constant_utf8(&method.descriptor);
+                crate::annotation::encode_annotation(
+                    &mut writer.symbols,
+                    &debug.descriptor,
+                    &borrow(&debug.values),
+                );
+            }
             method.accept(writer)?;
         }
         Ok(())

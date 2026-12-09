@@ -39,6 +39,9 @@ pub struct Local {
     /// The value a `val` is known to hold from its initializer: `Some(true)` for the `null` literal, `Some(false)`
     /// for a `String` literal (not null). A safe access on it is folded (row 15u14a5a1). Not set for a `var`.
     pub known_null: Option<bool>,
+    /// Whether a `var` is initialized with the `null` literal: its representation is boxed, from its start, whatever
+    /// the flow says later (a loop forgets the flow of the locals it assigns; row 15u36b).
+    pub start_null: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]

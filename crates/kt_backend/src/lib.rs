@@ -17,6 +17,7 @@ mod mangle;
 mod module;
 mod redundant_cast;
 mod reference;
+mod suspend;
 mod tailrec;
 mod value;
 

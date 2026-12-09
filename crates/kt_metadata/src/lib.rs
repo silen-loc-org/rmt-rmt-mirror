@@ -6,6 +6,7 @@ mod package;
 mod proto;
 mod reader;
 mod string_table;
+mod suspend_lambda;
 
 pub use bit_encoding::encode_bytes;
 pub use class::{
@@ -22,6 +23,8 @@ pub use package::{
     TypeArgRef, TypeParamRef, TypeParameterSignature, TypeSignature, VALUE_CLASS, ValueParameter,
     encode_file_facade,
 };
+
+pub use suspend_lambda::encode_suspend_lambda;
 
 pub use reader::{
     BuiltinClass, Builtins, DEFAULT_FUNCTION_FLAGS, FUNCTION_FLAG_INLINE,

@@ -2932,6 +2932,12 @@ pub fn lower_function<'a>(
                 {
                     code.line_return(expression.line());
                 }
+                // An unsigned operation's expansion resets the last line, which its return writes again (probe `p1`).
+                if code::unsigned_operation(expression)
+                    && code.line_reset_at == Some(code.line_count())
+                {
+                    code.line_again(expression.line());
+                }
                 code::closing_line_of(&mut code, expression);
                 if platform_checked {
                     code.drop_repeated_line(before);

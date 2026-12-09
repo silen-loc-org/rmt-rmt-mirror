@@ -42,6 +42,8 @@ struct TypeMetaInner {
     /// type parameter is nullable, as K2 makes it after a substitution. kotlinc writes it with
     /// `Type.flags = 2` and the function gets the `DefinitelyNonNullableTypes` version requirement.
     definitely_not_null: bool,
+    /// A `suspend` function type (`suspend SequenceScope<T>.() -> Unit`), from `Type.flags` `SUSPEND_TYPE` (bit 0).
+    suspend: bool,
 }
 
 /// Non-semantic metadata carried by a `Type` for Kotlin metadata emission (`abbreviated_type`
@@ -88,10 +90,22 @@ impl TypeMeta {
                 .enhanced = true;
         } else if let Some(inner) = self.0.as_mut() {
             inner.enhanced = false;
-            if inner.abbreviated.is_none() && inner.parameter_name.is_none() {
+            if inner.abbreviated.is_none() && inner.parameter_name.is_none() && !inner.suspend {
                 self.0 = None;
             }
         }
+    }
+
+    /// Whether the function type is a `suspend` one.
+    pub fn is_suspend(&self) -> bool {
+        self.0.as_ref().is_some_and(|inner| inner.suspend)
+    }
+
+    /// Marks the function type as `suspend`; it is never unmarked (a substitution builds a new type).
+    pub fn set_suspend(&mut self) {
+        self.0
+            .get_or_insert_with(|| Box::new(TypeMetaInner::default()))
+            .suspend = true;
     }
 
     pub fn is_definitely_not_null(&self) -> bool {
@@ -118,7 +132,11 @@ impl TypeMeta {
                 .unexpanded_alias = true;
         } else if let Some(inner) = self.0.as_mut() {
             inner.unexpanded_alias = false;
-            if inner.abbreviated.is_none() && inner.parameter_name.is_none() && !inner.enhanced {
+            if inner.abbreviated.is_none()
+                && inner.parameter_name.is_none()
+                && !inner.enhanced
+                && !inner.suspend
+            {
                 self.0 = None;
             }
         }
@@ -131,7 +149,7 @@ impl TypeMeta {
                 .abbreviated = Some(abbrev);
         } else if let Some(inner) = self.0.as_mut() {
             inner.abbreviated = None;
-            if inner.parameter_name.is_none() && !inner.enhanced {
+            if inner.parameter_name.is_none() && !inner.enhanced && !inner.suspend {
                 self.0 = None;
             }
         }
@@ -144,7 +162,7 @@ impl TypeMeta {
                 .parameter_name = Some(name);
         } else if let Some(inner) = self.0.as_mut() {
             inner.parameter_name = None;
-            if inner.abbreviated.is_none() && !inner.enhanced {
+            if inner.abbreviated.is_none() && !inner.enhanced && !inner.suspend {
                 self.0 = None;
             }
         }
