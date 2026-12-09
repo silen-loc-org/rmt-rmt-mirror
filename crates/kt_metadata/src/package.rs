@@ -25,6 +25,8 @@ const FIELD_PROPERTY_JVM_SETTER: u32 = 4;
 const PROPERTY_DEFAULT_FLAGS: i32 = 518;
 /// The `hasConstant` flag of a property with a literal initializer.
 const HAS_CONSTANT_BIT: i32 = 1 << 13;
+/// The field's descriptor in a `JvmFieldSignature` (the name is left out when it is the property's).
+const FIELD_METHOD_SIGNATURE_DESC: u32 = 2;
 /// The `isConst` flag of a `const val` property (`Flags.IS_CONST`, bit 11).
 const IS_CONST_BIT: i32 = 1 << 11;
 /// The `isVar` and `hasSetter` flags of a `var`.
@@ -77,6 +79,17 @@ const VALUE_TYPE_ANNOTATION: i32 = 11;
 const VALUE_TYPE_ARRAY: i32 = 12;
 const FIELD_FUNCTION_VERSION_REQUIREMENT: u32 = 31;
 const FIELD_PACKAGE_VERSION_TABLE: u32 = 32;
+/// The local delegated properties of a file facade (`JvmProtoBuf.localDelegatedProperties`), a `Property` each.
+const FIELD_PACKAGE_LOCAL_DELEGATED_PROPERTY: u32 = 102;
+/// The flags of a local delegated `val`: `hasGetter`, the `LOCAL` visibility (5, shifted by one) and `isDelegated`
+/// (`33290`, kotlinc's `localdelegate15u35a`).
+const LOCAL_DELEGATED_PROPERTY_FLAGS: i32 = 512 | (5 << 1) | (1 << 15);
+
+/// A local delegated property of a file (`val numbers by lazy { .. }`): its name and the type its getter returns.
+pub struct LocalDelegatedSignature {
+    pub name: String,
+    pub ty: ValueParameter,
+}
 /// The module name, written only when it is not the default `main`.
 const FIELD_MODULE_NAME: u32 = 101;
 const FIELD_TABLE_REQUIREMENT: u32 = 1;
@@ -791,6 +804,9 @@ pub struct PackagePropertySignature {
     pub delegated: bool,
     /// A platform type (`DateTimeFormatter!`), written whole in place of `ty`.
     pub flexible: Option<TypeArgRef>,
+    /// The backing field's descriptor, when kotlinc writes it (`Array<Any?>` maps to no class, so its
+    /// field is `[Ljava/lang/Object;`); the field's name is the property's, which is left out.
+    pub field_descriptor: Option<String>,
 }
 
 /// The `Type` message of an alias's expansion: its class and type arguments.
@@ -962,7 +978,14 @@ fn facade_property_message(
             ),
         );
     } else if property.has_field {
-        jvm.message(FIELD_PROPERTY_JVM_FIELD, Message::new());
+        let mut field = Message::new();
+        if let Some(descriptor) = &property.field_descriptor {
+            field.int32(
+                FIELD_METHOD_SIGNATURE_DESC,
+                strings.string_index(descriptor),
+            );
+        }
+        jvm.message(FIELD_PROPERTY_JVM_FIELD, field);
     }
     if let Some(getter) = getter {
         jvm.message(FIELD_PROPERTY_JVM_GETTER, getter);
@@ -1161,6 +1184,7 @@ pub fn encode_file_facade(
     functions: &[FunctionSignature],
     properties: &[PackagePropertySignature],
     type_aliases: &[TypeAliasSignature],
+    local_delegates: &[LocalDelegatedSignature],
     module_name: Option<&str>,
 ) -> (Vec<String>, Vec<String>) {
     let mut strings = StringTable::default();
@@ -1211,6 +1235,17 @@ pub fn encode_file_facade(
     for message in alias_messages {
         package.message(FIELD_PACKAGE_TYPE_ALIAS, message);
     }
+    // The local delegated properties are numbered after the members, as kotlinc numbers them (`main`, then `numbers`).
+    for local in local_delegates {
+        let mut property = Message::new();
+        property.int32(FIELD_PROPERTY_NAME, strings.string_index(&local.name));
+        property.message(
+            FIELD_PROPERTY_RETURN_TYPE,
+            value_type_message(&mut strings, &local.ty),
+        );
+        property.int32(FIELD_PROPERTY_FLAGS, LOCAL_DELEGATED_PROPERTY_FLAGS);
+        package.message(FIELD_PACKAGE_LOCAL_DELEGATED_PROPERTY, property);
+    }
     if inline_any || dnn_any {
         package.message(
             FIELD_PACKAGE_VERSION_TABLE,
@@ -1257,7 +1292,7 @@ mod tests {
 
     #[test]
     fn single_unit_function_matches_kotlinc() {
-        let (d1, d2) = encode_file_facade(&[unit_function("main")], &[], &[], None);
+        let (d1, d2) = encode_file_facade(&[unit_function("main")], &[], &[], &[], None);
         assert_eq!(d2, vec!["main".to_owned(), String::new()]);
         assert_eq!(d1.len(), 1);
         let bytes: Vec<u32> = d1[0].chars().map(u32::from).collect();

@@ -4395,6 +4395,12 @@ pub fn method_name(function: &FunctionSymbol<'_>) -> String {
 }
 
 /// The underlying descriptor of a value class of the module, if the class is one.
+/// Whether the internal name is a value class of the module: its companion's accessors come from the
+/// value class's own lowering.
+pub fn is_value_class_name(internal: &str) -> bool {
+    VALUE_CLASSES.with(|table| table.borrow().contains_key(internal))
+}
+
 pub fn value_class_underlying(id: &ClassId) -> Option<String> {
     VALUE_CLASSES
         .with(|table| table.borrow().get(&id.internal_name()).cloned())
@@ -9266,6 +9272,23 @@ fn folded_number(expr: &Expr<'_>, lookup: ConstLookup<'_>) -> Option<Constant> {
     if let Some(value) = folded_char_operator(expr, lookup) {
         return Some(Constant::Int(value));
     }
+    // The UTF-16 length of a constant `String` (`"MEDIUM".length`, `Level.MEDIUM.name.length`) is an `Int` constant:
+    // kotlinc folds it, and folds the operations on it (`"abc".length + 1` is `iconst_4`). Derived from kotlinc
+    // output (sweep `y03`: `Level.MEDIUM.name.length` is `bipush 6`); the `length` of a `String` is `@IntrinsicConstEvaluation` (see `folded_string_member`).
+    if let Expr::GetProperty {
+        property: kt_front::fir::PropertyTarget::Property(symbol),
+        dispatch: Some(receiver),
+        extension: None,
+        ..
+    } = expr
+        && symbol.name == "length"
+        && matches!(&symbol.owner, Owner::Class(class) if class.internal_name() == "kotlin/String")
+    {
+        let text = constant_string_text(receiver, lookup)?;
+        return Some(Constant::Int(
+            i32::try_from(text.encode_utf16().count()).ok()?,
+        ));
+    }
     let ty = descriptor(&expr.ty()).ok()?;
     let result = number_kind(&ty)?;
     if let Some(sign) = folded_compare(expr, lookup) {
@@ -10068,6 +10091,18 @@ fn primitive_text(expr: &Expr<'_>, lookup: ConstLookup<'_>) -> Option<String> {
 fn constant_string_text(expr: &Expr<'_>, lookup: ConstLookup<'_>) -> Option<String> {
     if let Some(text) = primitive_to_string_text(expr, lookup) {
         return Some(text);
+    }
+    // The `name` of an enum entry is the entry's name (`Level.MEDIUM.name`, as the backend loads it).
+    if let Expr::GetProperty {
+        property: kt_front::fir::PropertyTarget::Property(symbol),
+        dispatch: Some(receiver),
+        ..
+    } = expr
+        && symbol.name == "name"
+        && matches!(symbol.origin, Origin::Builtin)
+        && let Expr::EnumEntry { name, .. } = &**receiver
+    {
+        return Some(name.clone());
     }
     if let Expr::Call {
         function,
@@ -11292,7 +11327,12 @@ fn set_source_property<'a>(
     // A private `lateinit` property has no setter: its field is assigned directly (fixture `lateinit15r19q_a`).
     let lateinit_setter =
         symbol.is_lateinit && symbol.visibility != kt_front::symbols::Visibility::Private;
-    if (has_custom_setter(symbol) || lateinit_setter) && (inside || in_object) {
+    // A delegated property has no field to store: its setter, which calls the delegate, is called from
+    // inside its class too (derived from kotlinc output, fixture `delegprop15r44a1a`: `n = 5` is `setN(5)`).
+    let delegated = symbol
+        .declaration
+        .is_some_and(|declaration| declaration.delegate.is_some());
+    if (has_custom_setter(symbol) || lateinit_setter || delegated) && (inside || in_object) {
         load_setter_receiver(code, facades, receiver, owner)?;
         let pushed = expression(code, facades, value)?;
         checkcast_parameter(code, value, &pushed, &symbol.ty)?;
@@ -11343,6 +11383,56 @@ fn set_source_property<'a>(
             symbol.name.clone(),
             descriptor,
         ));
+        return Ok(());
+    }
+    // A companion's `var` is a static field of its outer class (row 15r44a5): the outer class's own code
+    // stores it with `putstatic` (the companion is not loaded); a private one is stored by the outer class's
+    // static setter `access$setX$cp` from the companion. Any other store calls the companion's setter.
+    if let Some((outer, _)) = facades.companion_of(&owner_name)
+        && !facades.is_interface(&outer)
+        && (code.owner == outer
+            || symbol.visibility == kt_front::symbols::Visibility::Private
+            || is_jvm_field(symbol))
+    {
+        // A `@JvmField` companion property is a public static field: the outer class's code and other code
+        // store it with `putstatic` (other code after the companion receiver is popped, as kotlinc does).
+        let field_store = code.owner == outer || is_jvm_field(symbol);
+        // Inside the companion the receiver is not loaded (`getstatic`/`putstatic` alone, probe `p16`).
+        let in_companion = code.this_class.as_deref() == Some(owner_name.as_str());
+        if is_jvm_field(symbol) && code.owner != outer && !in_companion {
+            expression(code, facades, receiver)?;
+            code.op(op::POP);
+        }
+        let direct = field_store;
+        if !direct {
+            facades.request_member_at(
+                &outer,
+                crate::access::Synthetic::CompanionFieldSet {
+                    field: symbol.name.clone(),
+                    descriptor: descriptor.clone(),
+                },
+                code.last_line().unwrap_or(u32::MAX),
+                code.static_initializer,
+            );
+        }
+        let pushed = expression(code, facades, value)?;
+        checkcast_parameter(code, value, &pushed, &symbol.ty)?;
+        if direct {
+            code.insn(Insn::Field(
+                op::PUTSTATIC,
+                outer.clone(),
+                symbol.name.clone(),
+                descriptor,
+            ));
+        } else {
+            code.insn(Insn::Method(
+                op::INVOKESTATIC,
+                outer.clone(),
+                crate::access::companion_field_setter_accessor(&symbol.name),
+                format!("({descriptor})V"),
+                false,
+            ));
+        }
         return Ok(());
     }
     if symbol.visibility == kt_front::symbols::Visibility::Private {
@@ -11639,8 +11729,19 @@ fn increment_member<'a>(
     if !is_numeric_primitive(&descriptor) {
         return Err(refused("15r44e"));
     }
-    if facades.companion_of(&owner_name).is_some() {
-        return Err(refused("15r44a5"));
+    // A companion's `var` lives in a static field of its outer class (rows 15r44a5, 15r44a5g, 15r44a5i).
+    if let Some((outer, _)) = facades.companion_of(&owner_name) {
+        return increment_companion(
+            code,
+            facades,
+            symbol,
+            &owner_name,
+            &outer,
+            receiver,
+            function,
+            prefix,
+            discarded,
+        );
     }
     // The own code of an object reads and writes its static field (`increment_object`).
     if is_object_class(&owner_name)
@@ -11841,6 +11942,177 @@ fn increment_member<'a>(
     code.load(&descriptor, temporary);
     add_increment(code, &descriptor, delta);
     write(code);
+    if discarded {
+        code.free_temporaries(saved);
+        return Ok("V".to_owned());
+    }
+    code.load(&descriptor, temporary);
+    code.free_temporaries(saved);
+    Ok(descriptor)
+}
+
+/// `Owner.n++` and `n++` on a `var` of a companion (row 15r44a5). The backing field is a static field of
+/// the outer class, so: in the outer class's own code it is read and written with `getstatic` and `putstatic`
+/// and the companion is not loaded; a private field of the companion is read and written through the outer
+/// class's static accessors `access$getN$cp` and `access$setN$cp` (the companion is not loaded either); any
+/// other access calls the companion's `getN` and `setN` on its receiver (`getstatic Owner.Companion` from
+/// outside, `this` inside the companion). The postfix form keeps the old value in a temporary, the prefix
+/// form writes first and reads again, as `increment_member` does. Derived from kotlinc output (probes `p4`,
+/// `p3`: `Outer.n++` is `getstatic Companion; getN; istore; getstatic Companion; iload; iconst_1; iadd; setN`;
+/// `created++` in the companion is `invokestatic access$getCreated$cp; istore; iload; iconst_1; iadd;
+/// invokestatic access$setCreated$cp`).
+/// Kotlin: compiler/ir/backend.jvm/lower/src/org/jetbrains/kotlin/backend/jvm/lower/SyntheticAccessorLowering.kt:visitSetField
+/// Kotlin: compiler/ir/backend.jvm/lower/src/org/jetbrains/kotlin/backend/jvm/lower/MoveCompanionObjectFieldsLowering.kt:MoveOrCopyCompanionObjectFieldsLowering.handle
+#[allow(clippy::too_many_arguments)]
+fn increment_companion<'a>(
+    code: &mut Code<'a>,
+    facades: &Module<'a>,
+    symbol: &kt_front::symbols::PropertySymbol<'a>,
+    companion: &str,
+    outer: &str,
+    receiver: &Expr<'a>,
+    function: &str,
+    prefix: bool,
+    discarded: bool,
+) -> Result<String, String> {
+    let refused = |row: &str| {
+        format!(
+            "{}: increment of this property is not lowered yet (row {row})",
+            symbol.name
+        )
+    };
+    let Origin::Source { .. } = symbol.origin else {
+        return Err(refused("15r44a5i"));
+    };
+    if symbol.is_lateinit || symbol.declaration.is_some_and(|d| d.delegate.is_some()) {
+        return Err(refused("15r44a5i"));
+    }
+    let receiver_ok = matches!(
+        receiver,
+        Expr::This { .. } | Expr::Object { .. } | Expr::GetLocal { .. }
+    );
+    if !receiver_ok {
+        return Err(refused("15r44a5g"));
+    }
+    let descriptor = descriptor(&symbol.ty)?;
+    let name = symbol.name.clone();
+    let private = symbol.visibility == kt_front::symbols::Visibility::Private;
+    // Where the field is: the outer class's own code reads it directly; a private field of the companion
+    // goes through the accessors; any other access goes through the companion's accessors.
+    // A `@JvmField` companion property is a public static field of the outer class, read and written from anywhere.
+    let jvm_field = is_jvm_field(symbol);
+    // A `@JvmField` companion property used from outside its outer class: a prefix form is not measured yet
+    // (kotlinc drops the companion receiver of `++Outer.raw` in a value, row 15r44a5h).
+    let in_companion = code.this_class.as_deref() == Some(companion);
+    if jvm_field && code.owner != outer && !in_companion && prefix {
+        return Err(refused("15r44a5h"));
+    }
+    let direct = code.owner == outer || jvm_field;
+    let through_accessors = !direct && private;
+    let delta: i32 = if function == "inc" { 1 } else { -1 };
+    let saved = code.save_slots();
+    // The receiver of a `@JvmField` companion property is evaluated and popped where a receiver would load
+    // (derived from kotlinc output: `Outer.raw++` is `getstatic raw; istore; getstatic Companion; pop; iload; ...`).
+    let load_receiver = |code: &mut Code<'a>, facades: &Module<'a>| -> Result<(), String> {
+        if jvm_field && code.owner != outer && !in_companion {
+            expression(code, facades, receiver)?;
+            code.op(op::POP);
+        } else if !direct && !through_accessors {
+            expression(code, facades, receiver)?;
+        }
+        Ok(())
+    };
+    let read = |code: &mut Code<'a>, facades: &Module<'a>| -> Result<(), String> {
+        if !jvm_field {
+            load_receiver(code, facades)?;
+        }
+        if direct {
+            code.insn(Insn::Field(
+                op::GETSTATIC,
+                outer.to_owned(),
+                name.clone(),
+                descriptor.clone(),
+            ));
+        } else if through_accessors {
+            facades.request_member_at(
+                outer,
+                crate::access::Synthetic::CompanionField {
+                    field: name.clone(),
+                    descriptor: descriptor.clone(),
+                },
+                code.last_line().unwrap_or(u32::MAX),
+                code.static_initializer,
+            );
+            code.insn(Insn::Method(
+                op::INVOKESTATIC,
+                outer.to_owned(),
+                crate::access::companion_field_accessor(&name),
+                format!("(){descriptor}"),
+                false,
+            ));
+        } else {
+            code.insn(Insn::Method(
+                op::INVOKEVIRTUAL,
+                companion.to_owned(),
+                getter_name(&name),
+                format!("(){descriptor}"),
+                false,
+            ));
+        }
+        Ok(())
+    };
+    let write = |code: &mut Code<'a>, facades: &Module<'a>| {
+        if direct {
+            code.insn(Insn::Field(
+                op::PUTSTATIC,
+                outer.to_owned(),
+                name.clone(),
+                descriptor.clone(),
+            ));
+        } else if through_accessors {
+            facades.request_member_at(
+                outer,
+                crate::access::Synthetic::CompanionFieldSet {
+                    field: name.clone(),
+                    descriptor: descriptor.clone(),
+                },
+                code.last_line().unwrap_or(u32::MAX),
+                code.static_initializer,
+            );
+            code.insn(Insn::Method(
+                op::INVOKESTATIC,
+                outer.to_owned(),
+                crate::access::companion_field_setter_accessor(&name),
+                format!("({descriptor})V"),
+                false,
+            ));
+        } else {
+            code.insn(Insn::Method(
+                op::INVOKEVIRTUAL,
+                companion.to_owned(),
+                setter_name(&name),
+                format!("({descriptor})V"),
+                false,
+            ));
+        }
+    };
+    if prefix {
+        load_receiver(code, facades)?;
+        read(code, facades)?;
+        add_increment(code, &descriptor, delta);
+        write(code, facades);
+        read(code, facades)?;
+        code.free_temporaries(saved);
+        return Ok(descriptor);
+    }
+    // The old value is kept in a temporary, which the increment reads back (as `increment_member`).
+    read(code, facades)?;
+    let temporary = code.temporary(&descriptor);
+    code.store(&descriptor, temporary);
+    load_receiver(code, facades)?;
+    code.load(&descriptor, temporary);
+    add_increment(code, &descriptor, delta);
+    write(code, facades);
     if discarded {
         code.free_temporaries(saved);
         return Ok("V".to_owned());
@@ -18401,7 +18673,10 @@ fn when_expression<'a>(
             if named_subject.is_none()
                 && crate::code::descriptor(&other.ty()).is_ok_and(|d| d == "I") =>
         {
-            let descriptor = expression(code, facades, other)?;
+            // An erased generic member (`pair.first` of a `Pair<Int, _>`) is unboxed to its `Int` first, as kotlinc
+            // reads it (`getFirst; checkcast Number; intValue; tableswitch`, probe `w1`).
+            let pushed = expression(code, facades, other)?;
+            let descriptor = unbox_erased_operand(code, other, pushed)?;
             (u16::MAX, descriptor)
         }
         other => {
@@ -18453,9 +18728,24 @@ fn when_expression<'a>(
             } if matches!(&**right, Expr::Const { value: kt_front::fir::Constant::Long(_), .. }))
         })
     });
+    // A `Long` subject with both kinds of condition (`0L -> ..; 1L, 2L -> ..; in 4L..100L -> ..`): each constant is
+    // an `lcmp` test and each range a materialized value, as kotlinc makes them (derived from kotlinc output,
+    // probe `y`, fixture whenlongmix15u34f1).
+    let long_mixed = conditions().all(|condition| {
+        or_leaves(condition).iter().all(|leaf| {
+            matches!(leaf, Expr::Equality {
+                operator: kt_front::fir::EqualityOperator::Equals,
+                right,
+                ..
+            } if matches!(&**right, Expr::Const { value: kt_front::fir::Constant::Long(_), .. }))
+                || matches!(leaf, Expr::Call { function, dispatch: Some(range), args, .. }
+                    if int_range_contains(function.name.as_ref(), range, args).is_some()
+                        && matches!(self::descriptor(&range_low(range).ty()).as_deref(), Ok("J")))
+        })
+    });
     if (descriptor == "I"
         || descriptor == "C"
-        || (descriptor == "J" && (long_ranges_only || long_equalities_only)))
+        || (descriptor == "J" && (long_ranges_only || long_equalities_only || long_mixed)))
         && local
         && named_subject.is_none()
         && slot != u16::MAX
@@ -20166,6 +20456,14 @@ fn int_range_value<'a>(
     code.push_int(0);
     code.mark(end);
     Ok("Z".to_owned())
+}
+
+/// The lower bound of a range value (`lo` of `lo..hi`), when it is a `rangeTo` call.
+fn range_low<'r, 'a>(range: &'r Expr<'a>) -> &'r Expr<'a> {
+    match int_range_bounds(range) {
+        Some((low, _)) => low,
+        None => range,
+    }
 }
 
 fn int_range_bounds<'r, 'a>(range: &'r Expr<'a>) -> Option<(&'r Expr<'a>, &'r Expr<'a>)> {
@@ -22400,6 +22698,7 @@ fn statement_after<'a>(
             loop_key,
             variable,
             destructured,
+            discard,
             iterable,
             iterator,
             body,
@@ -22415,10 +22714,17 @@ fn statement_after<'a>(
                     iterable,
                     iterator,
                     destructured,
+                    *discard,
                     body,
                     *line,
                 );
             };
+            if *discard {
+                return Err(
+                    "a for loop over a progression that destructures only `_` is not lowered yet (row 15u11d2)"
+                        .to_owned(),
+                );
+            }
             if !destructured.is_empty() {
                 return Err(
                     "destructuring a progression in a for loop is not lowered yet (row 15u11b)"
@@ -25538,6 +25844,40 @@ pub(crate) fn map_entry_component<'a>(
         return Ok(false);
     }
     code.load("Ljava/util/Map$Entry;", slot);
+    entry_component_call(code, method, call)?;
+    Ok(true)
+}
+
+/// A component of a `Map.Entry` value that is already on the stack (one named component, no temporary): the
+/// same inline `getKey` or `getValue` as `map_entry_component`, with no load of the entry.
+/// Derived from kotlinc output, probes `e1` and `e2` (`for ((_, v) in map)`: `invokeinterface getValue` on the
+/// element, then `checkcast String`).
+pub(crate) fn map_entry_component_stacked<'a>(
+    code: &mut Code<'a>,
+    call: &Expr<'a>,
+) -> Result<bool, String> {
+    let Expr::Call { function, .. } = call else {
+        return Ok(false);
+    };
+    let method = match function.name.as_str() {
+        "component1" => "getKey",
+        "component2" => "getValue",
+        _ => return Ok(false),
+    };
+    if call.line() == 0 {
+        return Ok(false);
+    }
+    entry_component_call(code, method, call)?;
+    Ok(true)
+}
+
+/// The inline `getKey` or `getValue` call of a `Map.Entry` component, on the entry on the stack: its line is marked
+/// again after the expansion, then the value is cast to the component's type.
+fn entry_component_call<'a>(
+    code: &mut Code<'a>,
+    method: &str,
+    call: &Expr<'a>,
+) -> Result<(), String> {
     code.insn(Insn::Method(
         op::INVOKEINTERFACE,
         "java/util/Map$Entry".to_owned(),
@@ -25547,7 +25887,7 @@ pub(crate) fn map_entry_component<'a>(
     ));
     code.line_again(call.line());
     element_cast(code, &descriptor(&call.ty())?)?;
-    Ok(true)
+    Ok(())
 }
 
 /// The variable of a destructured `for` element: the element is stored in its temporary, which has no
@@ -25561,6 +25901,71 @@ fn destructure_element<'a>(
     element_descriptor: &str,
     destructured: &[(LocalId, Expr<'a>)],
 ) -> Result<(), String> {
+    // One named component (`for ((_, b) in list)`) reads the element on the stack: kotlinc stores no temporary for
+    // it, and calls the component on the element as it is (derived from kotlinc output, probes `d2`, `d5`, `e1`, `e2`:
+    // `checkcast Pair; invokevirtual component2; checkcast Number; intValue; istore_1`, and for a `Map.Entry`
+    // `invokeinterface getValue` on the element, then `checkcast String`).
+    if let [
+        (
+            id,
+            call @ Expr::Call {
+                function,
+                dispatch,
+                extension,
+                type_args,
+                args,
+                safe,
+                ty,
+                line,
+                end_line,
+            },
+        ),
+    ] = destructured
+    {
+        if element_descriptor == "Ljava/util/Map$Entry;" {
+            if map_entry_component_stacked(code, call)? {
+                let descriptor = descriptor(&call.ty())?;
+                let slot = code.next_slot();
+                code.store(&descriptor, slot);
+                let start = code.here();
+                code.declare(*id, &descriptor, start, false);
+                return Ok(());
+            }
+        } else if let Some(receiver) = dispatch.as_ref().or(extension.as_ref()) {
+            // The receiver is read from the stack: a member call has it as its dispatch receiver, an extension
+            // (`Map.Entry.component1()`) as its extension receiver.
+            let stacked = Expr::GetLocal {
+                id: STACKED,
+                ty: receiver.ty(),
+                line: 0,
+            };
+            let (dispatch, extension) = if dispatch.is_some() {
+                (Some(Box::new(stacked)), extension.clone())
+            } else {
+                (None, Some(Box::new(stacked)))
+            };
+            code.stacked = Some(element_descriptor.to_owned());
+            let on_stack = Expr::Call {
+                function: function.clone(),
+                dispatch,
+                extension,
+                type_args: type_args.clone(),
+                args: args.clone(),
+                safe: *safe,
+                ty: ty.clone(),
+                line: *line,
+                end_line: *end_line,
+            };
+            let pushed = expression(code, facades, &on_stack)?;
+            checkcast_parameter(code, &on_stack, &pushed, &on_stack.ty())?;
+            let descriptor = descriptor(&on_stack.ty())?;
+            let slot = code.next_slot();
+            code.store(&descriptor, slot);
+            let start = code.here();
+            code.declare(*id, &descriptor, start, false);
+            return Ok(());
+        }
+    }
     // The element's temporary takes a slot that the components follow.
     let slot = code.temporary(element_descriptor);
     code.store(element_descriptor, slot);
@@ -25638,6 +26043,46 @@ fn iterator_result_element(function: &FunctionSymbol<'_>) -> Option<Type> {
     }
 }
 
+/// Whether a source class has the no-parameter function `name` of its own or inherits it from its source
+/// superclasses, walking the superclass chain (the one non-interface direct supertype at each step). A library
+/// superclass, an interface or a branching chain is not followed, so the result is false for them. kotlinc calls
+/// an inherited member on the loop value's own class (`invokevirtual Sub.next`), derived from kotlinc output,
+/// probes `i1`..`i3` (fixture foriterinh15u35j1b1).
+fn source_chain_declares<'a>(facades: &Module<'a>, class: &ClassId, name: &str) -> bool {
+    let mut current = class.internal_name();
+    for _ in 0..64 {
+        if facades.declares_nullary(&current, name) {
+            return !facades.is_interface(&current);
+        }
+        let Some(supertypes) = facades.direct_supertypes(&current) else {
+            return false;
+        };
+        let superclasses: Vec<&ClassId> = supertypes
+            .iter()
+            .filter_map(|supertype| match supertype {
+                Type::Class { id, .. }
+                    if id.internal_name() != "kotlin/Any"
+                        && !facades.is_interface(&id.internal_name()) =>
+                {
+                    Some(id)
+                }
+                _ => None,
+            })
+            .collect();
+        let [superclass] = superclasses.as_slice() else {
+            return false;
+        };
+        if facades
+            .direct_supertypes(&superclass.internal_name())
+            .is_none()
+        {
+            return false;
+        }
+        current = superclass.internal_name();
+    }
+    false
+}
+
 /// Whether a source class has the class `target` among its supertypes, directly or through source supertypes.
 fn source_has_supertype<'a>(facades: &Module<'a>, class: &ClassId, target: &str) -> bool {
     let mut queue = vec![class.internal_name()];
@@ -25701,12 +26146,13 @@ fn element_loop<'a>(
     iterable: &Expr<'a>,
     iterator_function: &FunctionSymbol<'a>,
     destructured: &[(LocalId, Expr<'a>)],
+    discard: bool,
     body: &Expr<'a>,
     line: u32,
 ) -> Result<(), String> {
     // A `String`, `CharSequence` or `StringBuilder` iterable is indexed, not iterated.
     if let Some(kind) = char_sequence_kind(iterable) {
-        if !destructured.is_empty() {
+        if !destructured.is_empty() || discard {
             return Err(
                 "destructuring a for loop over a CharSequence is not lowered yet (row 15r45d)"
                     .to_owned(),
@@ -25721,25 +26167,22 @@ fn element_loop<'a>(
         return with_index_loop(code, facades, loop_key, receiver, destructured, body, line);
     }
     // A destructured `withIndex()` over anything but a `List` (an array, a `CharSequence`, a `Sequence`)
-    // has another loop shape in kotlinc, not checked (row 15u11a).
-    if !destructured.is_empty()
+    // has another loop shape in kotlinc, not checked (row 15u11a). `for ((_, _) in list.withIndex())` is
+    // not checked either (row 15u11d2).
+    if (!destructured.is_empty() || discard)
         && matches!(iterable, Expr::Call { function, .. } if function.name == "withIndex"
             && matches!(&function.owner, Owner::Package { package, .. } if package == "kotlin.collections"))
     {
+        if discard {
+            return Err(
+                "a for loop that destructures only `_` over withIndex() is not lowered yet (row 15u11d2)"
+                    .to_owned(),
+            );
+        }
         return Err(
             "a destructured withIndex loop over a receiver that is not a List is not lowered yet (row 15u11a)"
                 .to_owned(),
         );
-    }
-    if !destructured.is_empty() {
-        let array = descriptor(&iterable.ty()).is_ok_and(|d| {
-            primitive_array_element(&d).is_some() || d.starts_with("[L") || d.starts_with("[[")
-        }) || matches!(&iterable.ty(), Type::Class { id, .. } if id.internal_name() == "kotlin/Array");
-        if array {
-            return Err(
-                "destructuring a for loop over an array is not lowered yet (row 15u11b)".to_owned(),
-            );
-        }
     }
     code.line(line);
     let scope = code.open_scope();
@@ -25779,15 +26222,28 @@ fn element_loop<'a>(
     // `entrySet().iterator()` and the element is a `Map.Entry` (derived from kotlinc output, `entries`
     // in fixture fordestr15u11).
     // Kotlin: libraries/stdlib/src/kotlin/collections/Maps.kt:iterator
-    let map = descriptor(&ty).is_ok_and(|d| d == "Ljava/util/Map;");
-    let element_descriptor = if map {
+    let map_descriptor = descriptor(&ty).ok();
+    let map = map_descriptor.as_deref() == Some("Ljava/util/Map;");
+    // A `HashMap`, `LinkedHashMap` or `TreeMap` value is a `Map` too: kotlinc casts it to `Map` for the
+    // inline `Map.iterator()`'s `entrySet()` call (derived from kotlinc output, probes `h1`..`h4`, `m3`).
+    let map_class = map_descriptor.as_deref().is_some_and(|d| {
+        matches!(
+            d,
+            "Ljava/util/HashMap;" | "Ljava/util/LinkedHashMap;" | "Ljava/util/TreeMap;"
+        )
+    });
+    let element_descriptor = if map || map_class {
         "Ljava/util/Map$Entry;".to_owned()
     } else {
         descriptor(&element)?
     };
-    // Another map class (`HashMap`) has no `iterator` of its own in its class: its `Map.iterator()`
-    // extension is inline, which is not lowered yet (row 15u11e).
-    if !map && descriptor(&ty).is_ok_and(|d| d.ends_with("Map;")) {
+    // Another map class (`EnumMap`, a source class) has no `Map` iterator lowered yet (row 15u11e).
+    if !map
+        && !map_class
+        && map_descriptor
+            .as_deref()
+            .is_some_and(|d| d.ends_with("Map;"))
+    {
         return Err("a for loop over this map class is not lowered yet (row 15u11e)".to_owned());
     }
     let finish = code.new_label();
@@ -25839,11 +26295,21 @@ fn element_loop<'a>(
         code.load("I", index);
         code.op(array_load_opcode(&element_descriptor));
         let inner = code.open_scope();
-        let slot = code.next_slot();
-        code.store(&element_descriptor, slot);
-        let start = code.here();
-        name_inline_local(code, variable);
-        code.declare(variable, &element_descriptor, start, false);
+        if discard {
+            // `for ((_, _) in array)`: the element is popped, no component is read (derived from kotlinc
+            // output, probe `d3`: `aaload; pop`, with no cast of an array element).
+            code.op(op::POP);
+        } else if destructured.is_empty() {
+            let slot = code.next_slot();
+            code.store(&element_descriptor, slot);
+            let start = code.here();
+            name_inline_local(code, variable);
+            code.declare(variable, &element_descriptor, start, false);
+        } else {
+            // A destructured element of an array is a temporary and its components, as an `Iterable`'s
+            // (derived from kotlinc output, probe `a1`: `aaload; astore_3; aload_3; invokevirtual component1`).
+            destructure_element(code, facades, variable, &element_descriptor, destructured)?;
+        }
         branch(code, facades, body)?;
         let end = code.new_label();
         code.mark(end);
@@ -25892,10 +26358,10 @@ fn element_loop<'a>(
             && !map
             && source_has_supertype(facades, &class, "kotlin/collections/Iterator");
         if source_iterator {
-            // Only a non-generic class that declares its own `hasNext` and `next` (not inherited, not an
-            // interface) and whose element is a plain type is lowered; the rest is refused.
-            if !facades.declares_nullary(&class.internal_name(), "hasNext")
-                || !facades.declares_nullary(&class.internal_name(), "next")
+            // Only a non-generic class whose `hasNext` and `next` are declared by it or by a source superclass
+            // chain (not an interface), and whose element is a plain type, is lowered; the rest is refused.
+            if !source_chain_declares(facades, &class, "hasNext")
+                || !source_chain_declares(facades, &class, "next")
                 || facades.is_interface(&class.internal_name())
                 || is_primitive_value_class(&element)
                 || !matches!(&ty, Type::Class { args, .. } if args.is_empty())
@@ -25926,7 +26392,10 @@ fn element_loop<'a>(
             // No call: the iterable's value is the iterator, stored on the `for` line again (kotlinc's `line 3` at
             // the `astore`).
             code.line_again(line);
-        } else if map {
+        } else if map || map_class {
+            if map_class {
+                code.insn(Insn::Type(op::CHECKCAST, "java/util/Map".to_owned()));
+            }
             code.insn(Insn::Method(
                 op::INVOKEINTERFACE,
                 "java/util/Map".to_owned(),
@@ -26027,7 +26496,11 @@ fn element_loop<'a>(
             element_cast(code, &element_descriptor)?;
         }
         let inner = code.open_scope();
-        if destructured.is_empty() {
+        if discard {
+            // `for ((_, _) in list)`: the element is cast (above) and popped; no component is read (derived from
+            // kotlinc output, probes `d1`, `d4`, `d5`: `checkcast Pair; pop`).
+            code.op(op::POP);
+        } else if destructured.is_empty() {
             let slot = code.next_slot();
             code.store(&element_descriptor, slot);
             let start = code.here();

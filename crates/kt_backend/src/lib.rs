@@ -409,6 +409,7 @@ fn compile_pass<'a>(
             module,
             &type_aliases,
             &alias_deprecations,
+            &check.local_delegates[index],
         )?;
         // `@file:JvmName` is kept on the facade (BINARY retention), before `kotlin.Metadata`.
         // Derived from kotlinc output (`@file:JvmName("Solo")`: `RuntimeInvisibleAnnotations`

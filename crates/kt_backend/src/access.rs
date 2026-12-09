@@ -40,6 +40,9 @@ pub enum Synthetic {
     StaticFieldSet { field: String, descriptor: String },
     /// A private companion property's static field on its outer class (`access$getSeparator$cp`).
     CompanionField { field: String, descriptor: String },
+    /// A private companion `var`'s static field, written by the outer class's static setter
+    /// `access$setCount$cp` (`(I)V`), as the companion's `count++` writes it.
+    CompanionFieldSet { field: String, descriptor: String },
     /// The private constructor with `descriptor`, and the names of its parameters.
     Constructor {
         descriptor: String,
@@ -69,6 +72,11 @@ pub fn field_setter_accessor(field: &str) -> String {
 /// The name of the static accessor of a private companion field: `access$getX$cp`.
 pub fn companion_field_accessor(field: &str) -> String {
     format!("access${}$cp", getter_name(field))
+}
+
+/// The name of the static setter accessor of a private companion field: `access$setX$cp`.
+pub fn companion_field_setter_accessor(field: &str) -> String {
+    format!("access${}$cp", crate::code::setter_name(field))
 }
 
 /// The descriptor of the constructor that takes the `DefaultConstructorMarker` after its parameters.
@@ -203,6 +211,42 @@ pub fn member(owner: &str, synthetic: &Synthetic, line: u32) -> MethodNode {
                 access: STATIC_ACCESS,
                 name: call_accessor(name),
                 descriptor: descriptor.clone(),
+                signature: None,
+                exceptions: Vec::new(),
+                visible_annotations: Vec::new(),
+                invisible_annotations: Vec::new(),
+                visible_parameter_annotations: Vec::new(),
+                annotable_parameters: None,
+                invisible_parameter_annotations: Vec::new(),
+                code: Some(body),
+            };
+        }
+        Synthetic::CompanionFieldSet { field, descriptor } => {
+            // Kotlin: compiler/ir/backend.jvm/lower/src/org/jetbrains/kotlin/backend/jvm/lower/SyntheticAccessorLowering.kt:SyntheticAccessorLowering
+            code.line(line);
+            code.load(descriptor, 0);
+            code.insn(Insn::Field(
+                op::PUTSTATIC,
+                owner.to_owned(),
+                field.clone(),
+                descriptor.clone(),
+            ));
+            code.op(op::RETURN);
+            let end = code.new_label();
+            code.mark(end);
+            let mut body = code.finish(end);
+            body.locals.push(LocalVariableNode {
+                name: "<set-?>".to_owned(),
+                descriptor: descriptor.clone(),
+                signature: None,
+                start,
+                end,
+                index: 0,
+            });
+            return MethodNode {
+                access: STATIC_ACCESS,
+                name: companion_field_setter_accessor(field),
+                descriptor: format!("({descriptor})V"),
                 signature: None,
                 exceptions: Vec::new(),
                 visible_annotations: Vec::new(),

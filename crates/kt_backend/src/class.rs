@@ -106,6 +106,16 @@ pub fn class<'a>(
             "class {name}: delegated properties are lowered only in classes and objects yet"
         ));
     }
+    if checked
+        .property_initializers
+        .iter()
+        .any(|initialized| initialized.delegate_accessors.is_some())
+        && (symbol.kind != ClassKind::Class || companion.is_some())
+    {
+        return Err(format!(
+            "class {name}: a property delegate of a user class is lowered only in a class without a companion yet (row 15r44a1a5)"
+        ));
+    }
     if symbol.is_value {
         return crate::value::value_class(checked, companion, source_file, facades, module);
     }
@@ -325,7 +335,14 @@ pub fn class<'a>(
         let overriding = overrides(property) || property.modality == Modality::Open;
         if delegate.is_some() && property.visibility == Visibility::Private {
             return Err(format!(
-                "class {name}: private delegated properties are not lowered yet"
+                "class {name}: private delegated properties are not lowered yet (row 15r44a1a6)"
+            ));
+        }
+        if user_delegate(checked, &property.name).is_some()
+            && (property.visibility != Visibility::Public || overriding)
+        {
+            return Err(format!(
+                "class {name}: a delegate of a non-public or open property is not lowered yet (row 15r44a1a6)"
             ));
         }
         let delegate_field = delegate
@@ -388,8 +405,8 @@ pub fn class<'a>(
                 op::ACC_PRIVATE
             };
             fields.push(FieldNode {
-                // A `var`'s field is not final.
-                access: if property.is_var {
+                // A `var`'s field is not final, but a delegate's field is always final (kotlinc).
+                access: if property.is_var && delegate.is_none() {
                     visibility_access | statics
                 } else {
                     visibility_access | op::ACC_FINAL | statics
@@ -445,8 +462,19 @@ pub fn class<'a>(
             // A `private set` of a wider property is not the default setter: its flags are the not-default
             // bit and the setter's visibility, and its `value` parameter is written (kotlinc
             // `DescriptorSerializer.propertyProto`: `accessorFlags != defaultAccessorFlags`, `!setter.isDefault`).
-            setter_flags: code::setter_flags(property),
-            setter_parameter: code::setter_parameter_name(property),
+            // A delegate's setter is not the default: its flags are the not-default bit and its visibility, and
+            // its `<set-?>` parameter is written (kotlinc, fixture `delegprop15r44a1a`).
+            setter_flags: if user_delegate(checked, &property.name).is_some() && property.is_var {
+                0x40 | (visibility_bits(property.visibility) << 1)
+            } else {
+                code::setter_flags(property)
+            },
+            setter_parameter: if user_delegate(checked, &property.name).is_some() && property.is_var
+            {
+                Some("<set-?>".to_owned())
+            } else {
+                code::setter_parameter_name(property)
+            },
             // A written getter is not the default: its flags are that and its visibility.
             getter_flags: if property.declaration.is_some_and(|d| d.getter.is_some())
                 || delegate.is_some()
@@ -810,6 +838,21 @@ pub fn class<'a>(
                 invisible_parameter_annotations: Vec::new(),
                 code: None,
             }
+        } else if let Some(accessors) = user_delegate(checked, &property.name) {
+            let (get, _) = accessor_descriptors(accessors, &property.name, descriptor)?;
+            let delegate_field = match delegate_of(checked, &property.name) {
+                Some(delegate) => delegate_descriptor(&property.name, delegate)?,
+                None => return Err(format!("{}: a delegate is missing", property.name)),
+            };
+            delegated_user_getter(
+                &name,
+                line,
+                property,
+                getter,
+                descriptor,
+                (&delegate_field, &get),
+                user_delegate_index(checked, &property.name),
+            )
         } else if delegate_of(checked, &property.name).is_some() {
             // The platform check of a `lazy` whose initializer's value is a Java call's result.
             let platform = delegate_of(checked, &property.name)
@@ -870,7 +913,28 @@ pub fn class<'a>(
             Some((setter, locals)) => {
                 custom_setter_method(&name, property, &descriptor, setter, locals, facades)?
             }
-            None => setter_method(&name, line, property, &descriptor, facades),
+            None => match user_delegate(checked, &property.name) {
+                Some(accessors) => {
+                    let (_, set) = accessor_descriptors(accessors, &property.name, &descriptor)?;
+                    let Some(set) = set else {
+                        return Err(format!("{}: a `var` has no setValue", property.name));
+                    };
+                    let delegate_field = match delegate_of(checked, &property.name) {
+                        Some(delegate) => delegate_descriptor(&property.name, delegate)?,
+                        None => return Err(format!("{}: a delegate is missing", property.name)),
+                    };
+                    delegated_user_setter(
+                        &name,
+                        line,
+                        property,
+                        &descriptor,
+                        &delegate_field,
+                        &set,
+                        user_delegate_index(checked, &property.name),
+                    )
+                }
+                None => setter_method(&name, line, property, &descriptor, facades),
+            },
         };
         method.signature = generic_property_signature(&property.ty, &class_scope, facades)?
             .map(|signature| format!("({signature})V"));
@@ -1338,6 +1402,37 @@ pub fn class<'a>(
             }
             None => methods.push(companion_initializer(&name, companion_name, field, facades)),
         }
+    }
+    // A class with a property delegated to a user class has `$$delegatedProperties`, the `KProperty` of
+    // those properties, built in `<clinit>` after its other methods. It is the class's first field.
+    let mut user_delegates: Vec<(String, String, bool)> = Vec::new();
+    for initialized in checked
+        .property_initializers
+        .iter()
+        .filter(|initialized| initialized.delegate_accessors.is_some())
+    {
+        let descriptor = code::descriptor(&initialized.symbol.ty)?;
+        let getter = crate::mangle::getter_name(&initialized.symbol.name, &initialized.symbol.ty);
+        user_delegates.push((
+            initialized.symbol.name.clone(),
+            format!("{getter}(){descriptor}"),
+            initialized.symbol.is_var,
+        ));
+    }
+    if !user_delegates.is_empty() {
+        fields.insert(
+            0,
+            FieldNode {
+                access: op::ACC_STATIC | op::ACC_FINAL | 0x1000,
+                name: DELEGATED_PROPERTIES.to_owned(),
+                descriptor: DELEGATED_PROPERTIES_DESC.to_owned(),
+                signature: Some("[Lkotlin/reflect/KProperty<Ljava/lang/Object;>;".to_owned()),
+                constant: None,
+                visible_annotations: Vec::new(),
+                invisible_annotations: Vec::new(),
+            },
+        );
+        methods.push(delegated_properties_initializer(&name, &user_delegates));
     }
     let secondary_signatures = checked
         .secondary
@@ -1939,6 +2034,13 @@ fn initialize_properties<'a>(
         // A field takes a value of its declared class (a reference of another type is cast to it).
         if pushed.starts_with('L') && descriptor.starts_with('L') && pushed != descriptor {
             code::checkcast_parameter(code, initializer, &pushed, &initialized.symbol.ty)?;
+            pushed = descriptor.clone();
+        }
+        // An array of another element class (`arrayOf(1)` pushed as `Integer[]` for `Array<out Number>`) is cast
+        // to the field's array type, as kotlinc writes it: `checkcast [Ljava/lang/Number;`. Derived from kotlinc
+        // output (probe `arrayof15u35m2c`); upstream path not fetched.
+        if pushed.starts_with('[') && descriptor.starts_with('[') && pushed != descriptor {
+            code.insn(Insn::Type(op::CHECKCAST, descriptor.clone()));
             pushed = descriptor.clone();
         }
         if pushed != descriptor && !(pushed.starts_with('L') && descriptor.starts_with('L')) {
@@ -2756,13 +2858,290 @@ fn delegate_of<'c, 'a>(checked: &'c CheckedClass<'a>, name: &str) -> Option<&'c 
         .and_then(|initialized| initialized.delegate.as_ref())
 }
 
-/// The descriptor of the field that holds a delegate: only `lazy`, a `Lazy`, is lowered.
+/// The descriptor of the field that holds a delegate: a `Lazy` for `lazy`, else the delegate's own
+/// class (a user class whose member `getValue` and `setValue` the checker resolved).
 fn delegate_descriptor(name: &str, delegate: &Expr<'_>) -> Result<String, String> {
     match delegate.ty() {
         Type::Class { id, .. } if id.internal_name() == "kotlin/Lazy" => Ok(LAZY.to_owned()),
+        Type::Class { id, .. } => Ok(format!("L{};", id.internal_name())),
         _ => Err(format!(
-            "{name}: delegates other than `lazy` are not lowered yet"
+            "{name}: delegates other than `lazy` are not lowered yet (row 15r44a1a)"
         )),
+    }
+}
+
+/// The `$$delegatedProperties` array field and its descriptor (kotlinc `PropertyReferenceLowering`).
+const DELEGATED_PROPERTIES: &str = "$$delegatedProperties";
+const DELEGATED_PROPERTIES_DESC: &str = "[Lkotlin/reflect/KProperty;";
+
+/// The member operators of a property whose delegate is a user class's (not `lazy`), as the checker
+/// resolved them.
+fn user_delegate<'c, 'a>(
+    checked: &'c CheckedClass<'a>,
+    name: &str,
+) -> Option<&'c kt_front::check::DelegateAccessors<'a>> {
+    checked
+        .property_initializers
+        .iter()
+        .find(|initialized| initialized.symbol.name == name)
+        .and_then(|initialized| initialized.delegate_accessors.as_ref())
+}
+
+/// The index of a property in `$$delegatedProperties`: the user-delegated properties in declaration
+/// order (a `lazy` delegate is not in the array; derived from kotlinc output, `Holder` in
+/// `delegprop15r44a1a`: `n` is `[2]` with `lz` between).
+fn user_delegate_index(checked: &CheckedClass<'_>, name: &str) -> usize {
+    checked
+        .property_initializers
+        .iter()
+        .filter(|initialized| initialized.delegate_accessors.is_some())
+        .position(|initialized| initialized.symbol.name == name)
+        .unwrap_or(0)
+}
+
+/// The JVM descriptors of a user delegate's `getValue` and `setValue`. Both take `(Any?, KProperty<*>)`
+/// and carry the property's own type, so no cast is needed; anything else is refused.
+/// Derived from kotlinc output (`Upper.getValue:(Ljava/lang/Object;Lkotlin/reflect/KProperty;)Ljava/lang/String;`).
+fn accessor_descriptors(
+    accessors: &kt_front::check::DelegateAccessors<'_>,
+    name: &str,
+    descriptor: &str,
+) -> Result<(String, Option<String>), String> {
+    let refuse = format!(
+        "{name}: a delegate whose accessors do not take (Any?, KProperty<*>) and the property's type is not lowered yet (row 15r44a1a7)"
+    );
+    let head = ["Ljava/lang/Object;", "Lkotlin/reflect/KProperty;"];
+    let parameters = |function: &FunctionSymbol<'_>| -> Result<Vec<String>, String> {
+        function
+            .params
+            .iter()
+            .map(|parameter| code::descriptor(&parameter.ty))
+            .collect()
+    };
+    let get = parameters(&accessors.get)?;
+    if get.len() != 2 || get[0] != head[0] || get[1] != head[1] {
+        return Err(refuse);
+    }
+    if code::descriptor(&accessors.value)? != descriptor {
+        return Err(refuse);
+    }
+    let set = match &accessors.set {
+        Some(set) => {
+            let parameters = parameters(set)?;
+            if parameters.len() != 3
+                || parameters[0] != head[0]
+                || parameters[1] != head[1]
+                || parameters[2] != descriptor
+            {
+                return Err(refuse);
+            }
+            Some(format!("({}{}{descriptor})V", head[0], head[1]))
+        }
+        None => None,
+    };
+    Ok((format!("({}{}){descriptor}", head[0], head[1]), set))
+}
+
+/// The owner of a delegate's field descriptor (`LUpper;` is `Upper`).
+fn delegate_owner(descriptor: &str) -> String {
+    descriptor[1..descriptor.len() - 1].to_owned()
+}
+
+/// The getter of a property delegated to a user class: `this.x$delegate.getValue(this,
+/// $$delegatedProperties[index])`, returned as the property's type (derived from kotlinc output).
+fn delegated_user_getter(
+    class: &str,
+    line: u32,
+    property: &kt_front::symbols::PropertySymbol<'_>,
+    getter: &str,
+    descriptor: &str,
+    (delegate, get): (&str, &str),
+    index: usize,
+) -> MethodNode {
+    let mut code = Code::default();
+    let start = code.new_label();
+    code.mark(start);
+    code.this_local(class, start);
+    code.line(line);
+    code.insn(Insn::Var(op::ALOAD, 0));
+    code.insn(Insn::Field(
+        op::GETFIELD,
+        class.to_owned(),
+        format!("{}$delegate", property.name),
+        delegate.to_owned(),
+    ));
+    code.insn(Insn::Var(op::ALOAD, 0));
+    code.insn(Insn::Field(
+        op::GETSTATIC,
+        class.to_owned(),
+        DELEGATED_PROPERTIES.to_owned(),
+        DELEGATED_PROPERTIES_DESC.to_owned(),
+    ));
+    code.push_int(index as i32);
+    code.op(op::AALOAD);
+    code.insn(Insn::Method(
+        op::INVOKEVIRTUAL,
+        delegate_owner(delegate),
+        "getValue".to_owned(),
+        get.to_owned(),
+        false,
+    ));
+    code.return_value(descriptor);
+    let end = code.new_label();
+    code.mark(end);
+    MethodNode {
+        access: getter_access(property),
+        name: getter.to_owned(),
+        descriptor: format!("(){descriptor}"),
+        signature: None,
+        exceptions: Vec::new(),
+        visible_annotations: Vec::new(),
+        invisible_annotations: nullability(&property.ty)
+            .map(annotation)
+            .into_iter()
+            .collect(),
+        visible_parameter_annotations: Vec::new(),
+        annotable_parameters: None,
+        invisible_parameter_annotations: Vec::new(),
+        code: Some(code.finish(end)),
+    }
+}
+
+/// The setter of a `var` delegated to a user class: `this.x$delegate.setValue(this,
+/// $$delegatedProperties[index], value)`. The null check of a reference value has no line, as in
+/// `setter_method`.
+fn delegated_user_setter(
+    class: &str,
+    line: u32,
+    property: &kt_front::symbols::PropertySymbol<'_>,
+    descriptor: &str,
+    delegate: &str,
+    set: &str,
+    index: usize,
+) -> MethodNode {
+    let mut code = Code::default();
+    let start = code.new_label();
+    code.mark(start);
+    code.this_local(class, start);
+    let slot = code.anonymous_parameter("<set-?>", descriptor, start);
+    if nullability(&property.ty) == Some(NOT_NULL) && descriptor.starts_with('L') {
+        code.insn(Insn::Var(op::ALOAD, i32::from(slot)));
+        code.insn(Insn::Ldc(Constant::String("<set-?>".to_owned())));
+        code.insn(Insn::Method(
+            op::INVOKESTATIC,
+            "kotlin/jvm/internal/Intrinsics".to_owned(),
+            "checkNotNullParameter".to_owned(),
+            "(Ljava/lang/Object;Ljava/lang/String;)V".to_owned(),
+            false,
+        ));
+    }
+    code.line(line);
+    code.insn(Insn::Var(op::ALOAD, 0));
+    code.insn(Insn::Field(
+        op::GETFIELD,
+        class.to_owned(),
+        format!("{}$delegate", property.name),
+        delegate.to_owned(),
+    ));
+    code.insn(Insn::Var(op::ALOAD, 0));
+    code.insn(Insn::Field(
+        op::GETSTATIC,
+        class.to_owned(),
+        DELEGATED_PROPERTIES.to_owned(),
+        DELEGATED_PROPERTIES_DESC.to_owned(),
+    ));
+    code.push_int(index as i32);
+    code.op(op::AALOAD);
+    code.load(descriptor, slot);
+    code.insn(Insn::Method(
+        op::INVOKEVIRTUAL,
+        delegate_owner(delegate),
+        "setValue".to_owned(),
+        set.to_owned(),
+        false,
+    ));
+    code.op(op::RETURN);
+    let end = code.new_label();
+    code.mark(end);
+    MethodNode {
+        access: op::ACC_PUBLIC | op::ACC_FINAL,
+        name: crate::code::setter_name(&property.name),
+        descriptor: format!("({descriptor})V"),
+        signature: None,
+        exceptions: Vec::new(),
+        visible_annotations: Vec::new(),
+        invisible_annotations: Vec::new(),
+        visible_parameter_annotations: Vec::new(),
+        annotable_parameters: None,
+        invisible_parameter_annotations: match nullability(&property.ty) {
+            Some(nullability) if descriptor.starts_with('L') || descriptor.starts_with('[') => {
+                vec![vec![annotation(nullability)]]
+            }
+            _ => Vec::new(),
+        },
+        code: Some(code.finish(end)),
+    }
+}
+
+/// The `<clinit>` that builds `$$delegatedProperties`: one `PropertyReference1Impl` (`MutablePropertyReference1Impl`
+/// for a `var`) per user-delegated property, with its class, name, getter signature and flags `0`.
+/// Derived from kotlinc output (`Holder` in `delegprop15r44a1a`); no line numbers.
+fn delegated_properties_initializer(
+    class: &str,
+    properties: &[(String, String, bool)],
+) -> MethodNode {
+    let mut code = Code::default();
+    code.push_int(properties.len() as i32);
+    code.insn(Insn::Type(
+        op::ANEWARRAY,
+        "kotlin/reflect/KProperty".to_owned(),
+    ));
+    code.insn(Insn::Var(op::ASTORE, 0));
+    for (index, (name, signature, is_var)) in properties.iter().enumerate() {
+        let reference = if *is_var {
+            "kotlin/jvm/internal/MutablePropertyReference1Impl"
+        } else {
+            "kotlin/jvm/internal/PropertyReference1Impl"
+        };
+        code.insn(Insn::Var(op::ALOAD, 0));
+        code.push_int(index as i32);
+        code.insn(Insn::Type(op::NEW, reference.to_owned()));
+        code.op(op::DUP);
+        code.insn(Insn::Ldc(Constant::Class(class.to_owned())));
+        code.insn(Insn::Ldc(Constant::String(name.clone())));
+        code.insn(Insn::Ldc(Constant::String(signature.clone())));
+        code.push_int(0);
+        code.insn(Insn::Method(
+            op::INVOKESPECIAL,
+            reference.to_owned(),
+            "<init>".to_owned(),
+            "(Ljava/lang/Class;Ljava/lang/String;Ljava/lang/String;I)V".to_owned(),
+            false,
+        ));
+        code.op(op::AASTORE);
+    }
+    code.insn(Insn::Var(op::ALOAD, 0));
+    code.insn(Insn::Field(
+        op::PUTSTATIC,
+        class.to_owned(),
+        DELEGATED_PROPERTIES.to_owned(),
+        DELEGATED_PROPERTIES_DESC.to_owned(),
+    ));
+    code.op(op::RETURN);
+    let end = code.new_label();
+    code.mark(end);
+    MethodNode {
+        access: op::ACC_STATIC,
+        name: "<clinit>".to_owned(),
+        descriptor: "()V".to_owned(),
+        signature: None,
+        exceptions: Vec::new(),
+        visible_annotations: Vec::new(),
+        invisible_annotations: Vec::new(),
+        visible_parameter_annotations: Vec::new(),
+        annotable_parameters: None,
+        invisible_parameter_annotations: Vec::new(),
+        code: Some(code.finish(end)),
     }
 }
 
@@ -2789,7 +3168,47 @@ fn has_constant_initializer(checked: &CheckedClass<'_>, name: &str) -> bool {
         .property_initializers
         .iter()
         .find(|initialized| initialized.symbol.name == name)
-        .is_some_and(|initialized| is_constant_initializer(initialized.initializer.as_ref()))
+        .is_some_and(|initialized| {
+            can_be_used_for_const_val(&initialized.symbol.ty)
+                && is_constant_initializer(initialized.initializer.as_ref())
+        })
+}
+
+/// Whether kotlinc sets `HAS_CONSTANT` for a `val` of this declared type: a non-null primitive (`Int`,
+/// `Char`, `Boolean`, `Double`, the unsigned types) or `String`. `Any`, `CharSequence`, `Comparable<String>`
+/// and `String?` do not. Derived from kotlinc output (fixture `constany15u35m2b`; `String?`, `Comparable<String>`
+/// and the numeric types checked with a scratch `Shapes` class).
+// Kotlin: compiler/fir/fir-serialization/src/org/jetbrains/kotlin/fir/serialization/FirElementSerializer.kt:serializeProperty
+// (`canBeUsedForConstVal`; its definition is not in the fetched sources, so the list above is derived from kotlinc).
+fn can_be_used_for_const_val(ty: &Type) -> bool {
+    match ty {
+        Type::Class {
+            id,
+            args,
+            nullable: false,
+            ..
+        } => {
+            args.is_empty()
+                && id.package == "kotlin"
+                && matches!(
+                    id.relative.as_str(),
+                    "Int"
+                        | "Long"
+                        | "Short"
+                        | "Byte"
+                        | "Char"
+                        | "Boolean"
+                        | "Float"
+                        | "Double"
+                        | "String"
+                        | "UInt"
+                        | "ULong"
+                        | "UShort"
+                        | "UByte"
+                )
+        }
+        _ => false,
+    }
 }
 
 /// Whether a property's initializer is a literal other than `null`: the property's `HAS_CONSTANT` flag
@@ -4482,7 +4901,7 @@ fn companion_statics<'a>(
     let field = companion_simple_name(&outer.symbol)
         .ok_or_else(|| format!("{name}: a companion is expected"))?;
     let mut statics = Vec::new();
-    let mut accessors = Vec::new();
+    let accessors: Vec<MethodNode> = Vec::new();
     let mut code = Code::default();
     code.owner = name.clone();
     code.naming_owner = Some(companion_name.clone());
@@ -4548,9 +4967,13 @@ fn companion_statics<'a>(
             CompanionStep::Property(initialized) => *initialized,
         };
         let property = &initialized.symbol;
-        if property.is_var || property.receiver.is_some() || initialized.getter.is_some() {
+        // A computed property has no field: its getter is lowered with the companion's members.
+        if initialized.initializer.is_none() && computed_property(companion, property) {
+            continue;
+        }
+        if property.receiver.is_some() || initialized.getter.is_some() {
             return Err(format!(
-                "companion {companion_name}: only read-only properties with an initializer are lowered yet"
+                "companion {companion_name}: a property with a receiver is not lowered yet (row 15r44a5f)"
             ));
         }
         if code::is_const_property(property)
@@ -4635,7 +5058,7 @@ fn companion_statics<'a>(
             access: if jvm_field {
                 op::ACC_PUBLIC | op::ACC_STATIC | if property.is_var { 0 } else { op::ACC_FINAL }
             } else {
-                op::ACC_PRIVATE | op::ACC_STATIC | op::ACC_FINAL
+                op::ACC_PRIVATE | op::ACC_STATIC | if property.is_var { 0 } else { op::ACC_FINAL }
             },
             name: property.name.clone(),
             descriptor: descriptor.clone(),
@@ -4644,29 +5067,10 @@ fn companion_statics<'a>(
             visible_annotations: Vec::new(),
             invisible_annotations: invisible.clone(),
         });
-        if !jvm_field && property.visibility != Visibility::Private {
-            let mut accessor = Code::default();
-            let accessor_start = accessor.new_label();
-            accessor.mark(accessor_start);
-            accessor.line(outer.start_line);
-            accessor.insn(Insn::Field(
-                op::GETSTATIC,
-                name.clone(),
-                property.name.clone(),
-                descriptor.clone(),
-            ));
-            accessor.return_value(&descriptor);
-            let accessor_end = accessor.new_label();
-            accessor.mark(accessor_end);
-            accessors.push(method(
-                op::ACC_PUBLIC | op::ACC_FINAL | op::ACC_STATIC | op::ACC_SYNTHETIC,
-                &format!("access$get{}$cp", capitalize_name(&property.name)),
-                format!("(){descriptor}"),
-                accessor,
-                accessor_end,
-                Vec::new(),
-                Vec::new(),
-            ));
+        // A property whose initializer is the JVM default of its type (`0`, `false`, `null`) is not
+        // stored: the field already holds it (as `initialize_properties` does for the outer class).
+        if matches!(initializer, Expr::Const { value, .. } if is_default_constant(value)) {
+            continue;
         }
         code::mark_field_line(&mut code, initializer);
         code.field_store_line = code::is_inline_call(initializer);
@@ -4969,18 +5373,32 @@ fn companion_class<'a>(
     let interface_outer = name
         .rsplit_once('$')
         .is_some_and(|(outer, _)| facades.is_interface(outer));
-    let only_any = symbol
-        .supertypes
-        .iter()
-        .all(|ty| matches!(ty, Type::Class { id, .. } if id.internal_name() == "kotlin/Any"));
-    // The properties of a companion of a value class are its value class's values, which the
-    // getters return from the outer class's static fields.
+    // The supertypes of a companion are `Any` and interfaces (`companion object : Factory<Foo>`), which the
+    // companion class implements with its bridges (`override_bridges`).
+    let only_any = symbol.supertypes.iter().all(|ty| {
+        matches!(ty, Type::Class { id, .. } if id.internal_name() == "kotlin/Any" || facades.is_interface(&id.internal_name()))
+    });
+    let class_scope = class_type_scope(symbol)?;
+    let (interfaces, interface_metadata) =
+        interface_supertypes(&symbol.supertypes, facades, &class_scope)?;
+    let signature = class_signature(
+        "java/lang/Object",
+        &symbol.supertypes,
+        facades,
+        &class_scope,
+    )?;
+    // The properties of a companion are backing fields of the outer class (`private static`), read and
+    // written through its `access$getX$cp` and `access$setX$cp` accessors (`companion_statics`).
+    // Kotlin: compiler/ir/backend.jvm/lower/src/org/jetbrains/kotlin/backend/jvm/lower/MoveCompanionObjectFieldsLowering.kt:MoveOrCopyCompanionObjectFieldsLowering.handle
+    // A computed property (a custom getter and no initializer) has no field: its getter is a method of the
+    // companion, which reads the outer class's fields (`computed_property`).
     let value_properties = symbol.properties.iter().all(|property| {
-        !property.is_var
-            && property.receiver.is_none()
-            && property
-                .declaration
-                .is_none_or(|declaration| declaration.getter.is_none())
+        property.receiver.is_none()
+            && (!code::has_custom_getter(property)
+                || computed_property(checked, property)
+                    && property.visibility != Visibility::Private)
+            && !code::has_custom_setter(property)
+            && !code::private_setter(property)
             && !matches!(&property.ty, Type::Param { .. })
     });
     // The properties of a companion may also be private delegated ones, whose delegates are in the
@@ -4990,6 +5408,37 @@ fn companion_class<'a>(
             .properties
             .iter()
             .all(|property| delegate_of(checked, &property.name).is_some());
+    if interface_outer && symbol.properties.iter().any(|property| property.is_var) {
+        return Err(format!(
+            "companion {name}: a var of the companion of an interface is not lowered yet (row 15r44a5e)"
+        ));
+    }
+    if symbol
+        .properties
+        .iter()
+        .any(|property| code::has_custom_setter(property) || code::private_setter(property))
+    {
+        return Err(format!(
+            "companion {name}: a custom or private setter of a companion property is not lowered yet (row 15r44a5a)"
+        ));
+    }
+    if symbol
+        .properties
+        .iter()
+        .any(|property| jvm_static_property(property))
+    {
+        return Err(format!(
+            "companion {name}: @JvmStatic on a companion property is not lowered yet (row 15r44a5b)"
+        ));
+    }
+    if symbol.properties.iter().any(|property| {
+        code::has_custom_getter(property)
+            && (!computed_property(checked, property) || property.visibility == Visibility::Private)
+    }) {
+        return Err(format!(
+            "companion {name}: a custom getter of a companion property with an initializer, or a private one, is not lowered yet (row 15r44a5c)"
+        ));
+    }
     if symbol.visibility != Visibility::Public
         || symbol.modality != Modality::Final
         || !symbol.type_params.is_empty()
@@ -4997,7 +5446,7 @@ fn companion_class<'a>(
         || !only_any
     {
         return Err(format!(
-            "companion {name}: only companions without properties or supertypes are lowered yet"
+            "companion {name}: only companions of a public final class, with plain properties and interfaces as supertypes, are lowered yet (row 15r44a5d)"
         ));
     }
     let outer = name
@@ -5105,6 +5554,75 @@ fn companion_class<'a>(
                         jvm_flags: 0,
                         getter_name: String::new(),
                         getter_descriptor: String::new(),
+                        setter_name: String::new(),
+                        setter_descriptor: String::new(),
+                    });
+                    continue;
+                }
+                if computed_property(checked, property) {
+                    let descriptor = code::descriptor(&property.ty)?;
+                    let mut getter = crate::mangle::getter_name(&property.name, &property.ty);
+                    if property.visibility == Visibility::Internal {
+                        getter = format!("{getter}${}", facades.module_suffix());
+                    }
+                    let line = property
+                        .declaration
+                        .map_or(checked.line, |declaration| declaration.line);
+                    let initialized = checked
+                        .property_initializers
+                        .iter()
+                        .find(|initialized| initialized.symbol.name == property.name);
+                    let mut getter_method = getter_method(
+                        &name,
+                        line,
+                        property,
+                        &getter,
+                        &descriptor,
+                        initialized.and_then(|initialized| initialized.getter.as_ref()),
+                        None,
+                        initialized.map_or(&[], |initialized| initialized.locals.as_slice()),
+                        facades,
+                    )?;
+                    getter_method.signature =
+                        generic_property_signature(&property.ty, &[], facades)?
+                            .map(|signature| format!("(){signature}"));
+                    member_methods.push((
+                        member_key(line, property_order(checked, &property.name)),
+                        vec![getter_method],
+                    ));
+                    property_signatures.push(PropertySignature {
+                        enum_constructor: false,
+                        enhanced: false,
+                        order: property
+                            .declaration
+                            .map_or(0, |declaration| declaration.order),
+                        declared: line,
+                        has_field: false,
+                        field_name: None,
+                        setter_flags: 0,
+                        setter_parameter: None,
+                        // A written getter is not the default: its flags are that and its visibility.
+                        getter_flags: 0x40 | (visibility_bits(property.visibility) << 1),
+                        arguments: code::type_argument_refs(&[], &[], &property.ty)?,
+                        type_parameter: None,
+                        field_descriptor: None,
+                        // A public property's flags are the default (518), which kotlinc leaves out (`0`).
+                        flags: match property.visibility {
+                            Visibility::Private => 514,
+                            Visibility::Protected => 516,
+                            Visibility::Internal => 512,
+                            _ => 0,
+                        },
+                        name: property.name.clone(),
+                        class_name: code::metadata_class(&property.ty)?,
+                        nullable: code::is_marked_nullable(&property.ty),
+                        alias: code::type_alias_ref(&[], &[], &property.ty)?,
+                        extension: property.ty.is_extension_function(),
+                        flexible: code::flexible_type_ref(&[], &[], &property.ty)?,
+                        backing_field_annotations: Vec::new(),
+                        jvm_flags: 0,
+                        getter_name: getter,
+                        getter_descriptor: format!("(){descriptor}"),
                         setter_name: String::new(),
                         setter_descriptor: String::new(),
                     });
@@ -5233,12 +5751,56 @@ fn companion_class<'a>(
                     getter_method.signature =
                         generic_property_signature(&property.ty, &[], facades)?
                             .map(|signature| format!("(){signature}"));
+                    // The outer class's accessors of the field are requested when the getter and the setter are
+                    // lowered, in the companion's member order (`SyntheticAccessorLowering`).
+                    let mut group = vec![getter_method];
+                    // A value class's companion accessors are written by the value class (`value.rs`).
+                    let accessors_here = !interface_outer && !code::is_value_class_name(&outer);
+                    if accessors_here {
+                        facades.request_member_at(
+                            &outer,
+                            crate::access::Synthetic::CompanionField {
+                                field: property.name.clone(),
+                                descriptor: descriptor.clone(),
+                            },
+                            line,
+                            false,
+                        );
+                    }
+                    if property.is_var {
+                        if accessors_here {
+                            facades.request_member_at(
+                                &outer,
+                                crate::access::Synthetic::CompanionFieldSet {
+                                    field: property.name.clone(),
+                                    descriptor: descriptor.clone(),
+                                },
+                                line,
+                                false,
+                            );
+                        }
+                        group.push(companion_setter(
+                            &name,
+                            &outer,
+                            property,
+                            line,
+                            &descriptor,
+                            facades,
+                        ));
+                    }
                     member_methods.push((
                         member_key(line, property_order(checked, &property.name)),
-                        vec![getter_method],
+                        group,
                     ));
                 }
-                let has_const_init = has_constant_initializer(checked, &property.name);
+                // A `var` never has `HAS_CONSTANT`; its setter is the one written when it is not private.
+                let has_const_init =
+                    has_constant_initializer(checked, &property.name) && !property.is_var;
+                let var_bits = if property.is_var {
+                    IS_VAR_BIT | HAS_SETTER_BIT
+                } else {
+                    0
+                };
                 property_signatures.push(PropertySignature {
                     enum_constructor: false,
                     enhanced: false,
@@ -5250,7 +5812,12 @@ fn companion_class<'a>(
                         .map_or(0, |declaration| declaration.order),
                     has_field: true,
                     field_name: None,
-                    setter_flags: 0,
+                    // A `@JvmField` `var` writes the default setter flags (it has no setter method).
+                    setter_flags: if jvm_field && property.is_var {
+                        DEFAULT_FLAGS
+                    } else {
+                        0
+                    },
                     setter_parameter: None,
                     getter_flags: if jvm_field { DEFAULT_FLAGS } else { 0 },
                     arguments: code::type_argument_refs(&[], &[], &property.ty)?,
@@ -5264,7 +5831,7 @@ fn companion_class<'a>(
                         || field_descriptor_written(&property.ty, &descriptor))
                     .then(|| descriptor.clone()),
                     // A `@JvmField` with a constant initializer (`"empty"`) also has `HAS_CONSTANT`.
-                    flags: if jvm_field {
+                    flags: (if jvm_field {
                         519 | if has_const_init { HAS_CONSTANT_BIT } else { 0 }
                     } else if private {
                         514 | if has_const_init { HAS_CONSTANT_BIT } else { 0 }
@@ -5272,9 +5839,11 @@ fn companion_class<'a>(
                         512 | if has_const_init { HAS_CONSTANT_BIT } else { 0 }
                     } else if has_const_init {
                         518 | HAS_CONSTANT_BIT
+                    } else if property.is_var {
+                        518
                     } else {
                         0
-                    },
+                    }) | var_bits,
                     name: property.name.clone(),
                     class_name: code::metadata_class(&property.ty)?,
                     nullable: code::is_marked_nullable(&property.ty),
@@ -5300,8 +5869,17 @@ fn companion_class<'a>(
                     } else {
                         format!("(){descriptor}")
                     },
-                    setter_name: String::new(),
-                    setter_descriptor: String::new(),
+                    // A non-private `var` names its setter (`setN(I)V`); a private one has none.
+                    setter_name: if property.is_var && !private && !jvm_field {
+                        code::setter_name(&property.name)
+                    } else {
+                        String::new()
+                    },
+                    setter_descriptor: if property.is_var && !private && !jvm_field {
+                        format!("({descriptor})V")
+                    } else {
+                        String::new()
+                    },
                 });
             }
         } else {
@@ -5333,6 +5911,8 @@ fn companion_class<'a>(
     }
     member_methods.sort_by_key(|(key, _)| *key);
     methods.extend(member_methods.into_iter().flat_map(|(_, group)| group));
+    // The bridges of the companion's overrides of its interfaces' members (`create()Object` of `create()LFoo;`).
+    override_bridges(checked, &name, &mut methods, false)?;
     // The `@JvmOverloads` wrappers are added to the end of the companion's functions.
     methods.extend(overloads);
     methods.extend(lambdas);
@@ -5363,7 +5943,7 @@ fn companion_class<'a>(
         &[],
         None,
         None,
-        &[],
+        &interface_metadata,
         0,
         Some(&ConstructorSignature {
             jvm_name: None,
@@ -5390,9 +5970,9 @@ fn companion_class<'a>(
         version: JAVA_8_MAJOR_VERSION,
         access: op::ACC_PUBLIC | op::ACC_FINAL | op::ACC_SUPER,
         name: name.clone(),
-        signature: None,
+        signature,
         super_name: Some("java/lang/Object".to_owned()),
-        interfaces: Vec::new(),
+        interfaces,
         source_file: Some(source_file.to_owned()),
         source_debug: None,
         outer: None,
@@ -6753,7 +7333,9 @@ fn anonymous_class<'a>(
                     }
             } else if property.is_var {
                 518 | IS_VAR_BIT | HAS_SETTER_BIT
-            } else if !property.is_var && is_constant_initializer(initialized.initializer.as_ref())
+            } else if !property.is_var
+                && can_be_used_for_const_val(&property.ty)
+                && is_constant_initializer(initialized.initializer.as_ref())
             {
                 // A `val` with a constant initializer carries its visibility bits with `HAS_CONSTANT`
                 // (as `const`-like named properties do, `class.rs` named class properties).
@@ -6765,6 +7347,7 @@ fn anonymous_class<'a>(
             } else {
                 0
             }) | if !property.is_var
+                && can_be_used_for_const_val(&property.ty)
                 && is_constant_initializer(initialized.initializer.as_ref())
             {
                 HAS_CONSTANT_BIT
@@ -7763,6 +8346,92 @@ fn secondary_signature<'a>(
 
 /// The visibility of an internal declaration in the metadata flags: 0.
 const INTERNAL_VISIBILITY: i32 = 0;
+
+/// A companion's property with a custom getter and no initializer (`val n: Int get() = count`): it has no
+/// backing field, and its getter is a method of the companion.
+/// Whether a property is annotated `@JvmStatic` (kotlinc writes static accessors on its outer class, not lowered yet).
+fn jvm_static_property(property: &kt_front::symbols::PropertySymbol<'_>) -> bool {
+    property.declaration.is_some_and(|declaration| {
+        declaration.modifiers.annotations.iter().any(|annotation| {
+            annotation.target.is_none() && annotation.simple_name() == Some("JvmStatic")
+        })
+    })
+}
+
+fn computed_property(
+    checked: &CheckedClass<'_>,
+    property: &kt_front::symbols::PropertySymbol<'_>,
+) -> bool {
+    code::has_custom_getter(property)
+        && checked
+            .property_initializers
+            .iter()
+            .find(|initialized| initialized.symbol.name == property.name)
+            .is_some_and(|initialized| initialized.initializer.is_none())
+}
+
+/// The setter of a companion's `var`: it passes its value to the outer class's static setter
+/// `access$setX$cp`, as its getter reads through `access$getX$cp`.
+/// Kotlin: compiler/ir/backend.jvm/lower/src/org/jetbrains/kotlin/backend/jvm/lower/SyntheticAccessorLowering.kt:SyntheticAccessorLowering
+fn companion_setter<'a>(
+    companion: &str,
+    outer: &str,
+    property: &kt_front::symbols::PropertySymbol<'_>,
+    line: u32,
+    descriptor: &str,
+    facades: &Module<'a>,
+) -> MethodNode {
+    let mut code = Code::default();
+    let start = code.new_label();
+    code.mark(start);
+    code.this_local(companion, start);
+    let slot = code.anonymous_parameter("<set-?>", descriptor, start);
+    if nullability(&property.ty) == Some(NOT_NULL) && descriptor.starts_with('L') {
+        code.insn(Insn::Var(op::ALOAD, i32::from(slot)));
+        code.insn(Insn::Ldc(Constant::String("<set-?>".to_owned())));
+        code.insn(Insn::Method(
+            op::INVOKESTATIC,
+            "kotlin/jvm/internal/Intrinsics".to_owned(),
+            "checkNotNullParameter".to_owned(),
+            "(Ljava/lang/Object;Ljava/lang/String;)V".to_owned(),
+            false,
+        ));
+    }
+    code.line(line);
+    code.load(descriptor, slot);
+    code.insn(Insn::Method(
+        op::INVOKESTATIC,
+        outer.to_owned(),
+        crate::access::companion_field_setter_accessor(&property.name),
+        format!("({descriptor})V"),
+        false,
+    ));
+    code.op(op::RETURN);
+    let end = code.new_label();
+    code.mark(end);
+    let mut setter = crate::code::setter_name(&property.name);
+    if property.visibility == Visibility::Internal {
+        setter = format!("{setter}${}", facades.module_suffix());
+    }
+    MethodNode {
+        access: op::ACC_PUBLIC | op::ACC_FINAL,
+        name: setter,
+        descriptor: format!("({descriptor})V"),
+        signature: None,
+        exceptions: Vec::new(),
+        visible_annotations: Vec::new(),
+        invisible_annotations: Vec::new(),
+        visible_parameter_annotations: Vec::new(),
+        annotable_parameters: None,
+        invisible_parameter_annotations: match nullability(&property.ty) {
+            Some(nullability) if descriptor.starts_with('L') || descriptor.starts_with('[') => {
+                vec![vec![annotation(nullability)]]
+            }
+            _ => Vec::new(),
+        },
+        code: Some(code.finish(end)),
+    }
+}
 
 /// The body of a value class companion's getter: the value of the outer class's static field, read
 /// through its `access$getX$cp` accessor.
@@ -10360,7 +11029,7 @@ fn stdlib_member(origin: Origin, owner: &Owner) -> bool {
 /// nothing), `IntArray` of a nested array, and a nullable `Int` (`kotlin/Int` maps to `I`) have it; `String`,
 /// `List<T>` and a non-null `Int` do not. A type parameter has no class id, so its field has it.
 // Kotlin: compiler/fir/fir2ir/jvm-backend/src/org/jetbrains/kotlin/fir/backend/jvm/FirJvmSerializerExtension.kt:requiresPropertySignature
-fn field_descriptor_written(ty: &Type, descriptor: &str) -> bool {
+pub(crate) fn field_descriptor_written(ty: &Type, descriptor: &str) -> bool {
     match ty {
         Type::Flexible(lower, _) => field_descriptor_written(lower, descriptor),
         Type::Class { id, .. } => class_mapper_lite(id) != descriptor,

@@ -169,6 +169,7 @@ pub fn class<'a>(
     module: Option<&str>,
     type_aliases: &[TypeAliasSignature],
     alias_deprecations: &[(String, Deprecation)],
+    local_delegates: &[kt_front::check::LocalDelegate],
 ) -> Result<ClassNode, String> {
     let mut fields = Vec::new();
     let mut methods = Vec::new();
@@ -420,6 +421,14 @@ pub fn class<'a>(
             let is_const = code::is_const_property(&property.symbol);
             Ok(kt_metadata::PackagePropertySignature {
                 flexible: code::flexible_type_ref(&[], &[], &property.symbol.ty)?,
+                // The field's descriptor is written when the class id does not map to it (`Array<Any?>`),
+                // as a class's is (`class::field_descriptor_written`).
+                // Kotlin: compiler/fir/fir2ir/jvm-backend/src/org/jetbrains/kotlin/fir/backend/jvm/FirJvmSerializerExtension.kt:requiresPropertySignature
+                field_descriptor: crate::class::field_descriptor_written(
+                    &property.symbol.ty,
+                    &descriptor,
+                )
+                .then(|| descriptor.clone()),
                 name: property.symbol.name.clone(),
                 ty: kt_metadata::ValueParameter {
                     noinline: false,
@@ -481,7 +490,40 @@ pub fn class<'a>(
             })
         })
         .collect::<Result<Vec<_>, String>>()?;
-    let (d1, d2) = encode_file_facade(&signatures, &property_signatures, type_aliases, module);
+    // The local delegated properties (`val numbers by lazy { .. }`): the file facade's `local_delegated_properties`,
+    // with the type their getter returns (`List<Int>`).
+    let local_delegates = local_delegates
+        .iter()
+        .map(
+            |local| -> Result<kt_metadata::LocalDelegatedSignature, String> {
+                let ty = &local.ty;
+                Ok(kt_metadata::LocalDelegatedSignature {
+                    name: local.name.clone(),
+                    ty: kt_metadata::ValueParameter {
+                        noinline: false,
+                        crossinline: false,
+                        name: String::new(),
+                        class_name: code::metadata_class(ty)?,
+                        nullable: code::is_marked_nullable(ty),
+                        type_parameter: None,
+                        arguments: code::type_argument_refs(&[], &[], ty)?,
+                        declares_default: false,
+                        alias: code::type_alias_ref(&[], &[], ty)?,
+                        extension: ty.is_extension_function(),
+                        vararg_element: None,
+                        flexible: None,
+                    },
+                })
+            },
+        )
+        .collect::<Result<Vec<_>, String>>()?;
+    let (d1, d2) = encode_file_facade(
+        &signatures,
+        &property_signatures,
+        type_aliases,
+        &local_delegates,
+        module,
+    );
     let metadata = metadata_annotation(FILE_FACADE_KIND, d1, d2);
     Ok(ClassNode {
         version: JAVA_8_MAJOR_VERSION,
@@ -911,6 +953,17 @@ fn generic_property_signature(
     scope: &[(kt_front::types::TypeParamId, String)],
 ) -> Result<Option<String>, String> {
     match ty {
+        // An `Array` is an array descriptor, which is generic only with a generic element (`code::has_type_arguments`,
+        // as a class's property has it); kotlinc writes no `Signature` for `Array<String>` or `Array<Any?>`.
+        // Kotlin: compiler/fir/fir2ir/jvm-backend/src/org/jetbrains/kotlin/fir/backend/jvm/FirJvmSerializerExtension.kt:requiresPropertySignature
+        kt_front::types::Type::Class { id, .. }
+            if id.internal_name() == "kotlin/Array" && !code::has_type_arguments(ty) =>
+        {
+            Ok(None)
+        }
+        kt_front::types::Type::Class { id, .. } if id.internal_name() == "kotlin/Array" => Err(
+            "a top-level property of an array of generic elements is not lowered yet (row 15u35m2a)".to_owned(),
+        ),
         kt_front::types::Type::Class { args, .. } if !args.is_empty() => {
             code::supertype_generic(ty, scope, None).map(Some)
         }

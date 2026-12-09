@@ -494,6 +494,8 @@ pub enum Statement<'a> {
         loop_key: u32,
         variable: LocalId,
         destructured: Vec<(LocalId, Expr<'a>)>,
+        /// `for ((_, _) in ..)`: no component is read, the element is cast and popped (row 15u11d).
+        discard: bool,
         iterable: Expr<'a>,
         iterator: Rc<FunctionSymbol<'a>>,
         has_next: Rc<FunctionSymbol<'a>>,

@@ -2630,6 +2630,10 @@ impl<'s, 'a> Checker<'s, 'a> {
                             LocalKind::Val,
                             property.line,
                         );
+                        self.local_delegates.push(crate::check::LocalDelegate {
+                            name: property.name.clone(),
+                            ty: value_type.clone(),
+                        });
                         self.delegate_pending = Some(crate::check::DelegatePending {
                             getter,
                             delegate: delegate_id,
@@ -2897,7 +2901,7 @@ impl<'s, 'a> Checker<'s, 'a> {
                 };
                 self.scopes.push(LocalScope::default());
                 let loop_key = self.key();
-                let (variable_id, destructured) = match variable {
+                let (variable_id, destructured, discard) = match variable {
                     ast::LoopVariable::Name { name, ty } => {
                         let ty = ty
                             .as_ref()
@@ -2906,16 +2910,12 @@ impl<'s, 'a> Checker<'s, 'a> {
                         (
                             self.declare_local(name, ty, LocalKind::LoopVariable, *line),
                             Vec::new(),
+                            false,
                         )
                     }
                     ast::LoopVariable::Destructuring(names) => {
-                        // `for ((_, _) in ..)` has no component to read, and no variable: not lowered yet.
-                        if names.iter().all(Option::is_none) {
-                            return Err(
-                                "a for loop that destructures only `_` is not lowered yet (row 15u11d)"
-                                    .to_owned(),
-                            );
-                        }
+                        // `for ((_, _) in ..)` reads no component: kotlinc casts the element and pops it (row 15u11d).
+                        let discard = names.iter().all(Option::is_none);
                         let id = self.declare_local(
                             "<loop>",
                             element.clone(),
@@ -2948,7 +2948,7 @@ impl<'s, 'a> Checker<'s, 'a> {
                                 parts.push((local, call));
                             }
                         }
-                        (id, parts)
+                        (id, parts, discard)
                     }
                 };
                 self.loops.push((loop_key, label));
@@ -2959,6 +2959,7 @@ impl<'s, 'a> Checker<'s, 'a> {
                     loop_key,
                     variable: variable_id,
                     destructured,
+                    discard,
                     iterable: iterable_checked,
                     iterator,
                     has_next,

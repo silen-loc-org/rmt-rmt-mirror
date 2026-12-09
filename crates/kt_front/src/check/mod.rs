@@ -276,6 +276,14 @@ pub fn companion_of(session: &Session<'_>, id: &ClassId) -> Option<ClassId> {
     Some(ClassId::new(id.package.clone(), outer))
 }
 
+/// A local delegated property of a file (`val numbers by lazy { .. }`), in the order it was checked: its name
+/// and the type its getter returns (the file facade's `local_delegated_properties` in the metadata).
+#[derive(Debug, Clone)]
+pub struct LocalDelegate {
+    pub name: String,
+    pub ty: Type,
+}
+
 /// A local delegated property (`val numbers by lazy { .. }`) whose getter is written after its declaration.
 pub struct DelegatePending {
     /// The property's local, which reads call the getter.
@@ -304,6 +312,8 @@ pub struct Checker<'s, 'a> {
     pub last_setter: Option<CheckedSetter<'a>>,
     /// The checked delegate of the last property, when it is written as `by expr`.
     pub last_delegate: Option<Expr<'a>>,
+    /// The `getValue` and `setValue` of the last property's delegate, when it is a user class's.
+    pub last_delegate_accessors: Option<DelegateAccessors<'a>>,
     /// The function whose body is being checked, and how many anonymous objects each function has
     /// declared, which number their classes.
     pub enclosing: Option<Rc<FunctionSymbol<'a>>>,
@@ -331,6 +341,8 @@ pub struct Checker<'s, 'a> {
     /// The getters of the local delegated properties checked so far, by the property's local: the getter
     /// function and the hidden `name$delegate` local it reads (row 15u35a).
     pub delegated_getters: HashMap<LocalId, (Rc<FunctionSymbol<'a>>, LocalId)>,
+    /// The local delegated properties checked so far, in order (their metadata, row 15u35a4).
+    pub local_delegates: Vec<LocalDelegate>,
     /// A local delegated property whose declaration was just checked: the block that holds it writes its
     /// getter after it (`Statement::DelegatedGetter`).
     pub delegate_pending: Option<DelegatePending>,
@@ -386,6 +398,8 @@ pub struct CheckedFunction<'a> {
 pub struct ModuleCheck<'a> {
     /// The typealiases of each file, by name, with the type they expand to.
     pub type_aliases: Vec<Vec<TypeAliasEntry>>,
+    /// The local delegated properties of each file, in order (`LocalDelegate`).
+    pub local_delegates: Vec<Vec<LocalDelegate>>,
     /// The errors of each file.
     pub errors: Vec<Vec<CheckError>>,
     /// The classes of each file, with their checked member functions.
@@ -436,6 +450,14 @@ pub struct AliasUse {
     pub args: Vec<TypeArg>,
 }
 
+/// The member operators of a class-property delegate written as `by expr` for a user class: its
+/// `getValue`, the value type it returns, and its `setValue` for a `var`.
+pub struct DelegateAccessors<'a> {
+    pub get: Rc<FunctionSymbol<'a>>,
+    pub value: Type,
+    pub set: Option<Rc<FunctionSymbol<'a>>>,
+}
+
 /// A top-level property after checking: its symbol, its line and its initializer, which the file
 /// facade runs in its static initializer.
 pub struct CheckedProperty<'a> {
@@ -455,6 +477,8 @@ pub struct CheckedProperty<'a> {
     pub setter: Option<CheckedSetter<'a>>,
     /// The locals of the initializer, its lambdas' parameters among them, by id.
     pub locals: Vec<Local>,
+    /// The `getValue` and `setValue` of a delegate that is not `lazy` (`delegate` is its expression).
+    pub delegate_accessors: Option<DelegateAccessors<'a>>,
 }
 
 /// The checked block of a custom setter (`set(v) { field = v }`). `field` is the backing field, a local
@@ -491,6 +515,7 @@ pub fn check_inferred<'a>(
 pub fn check_module<'a>(session: &Session<'a>) -> Result<ModuleCheck<'a>, String> {
     let mut result = ModuleCheck {
         type_aliases: Vec::new(),
+        local_delegates: Vec::new(),
         errors: Vec::new(),
         classes: Vec::new(),
         bodies: Vec::new(),
@@ -534,6 +559,9 @@ pub fn check_module<'a>(session: &Session<'a>) -> Result<ModuleCheck<'a>, String
             }
         }
         result.type_aliases.push(aliases);
+        result
+            .local_delegates
+            .push(std::mem::take(&mut checker.local_delegates));
         result.classes.push(std::mem::take(&mut checker.classes));
         result.errors.push(checker.errors);
         result.bodies.push(bodies);
@@ -562,6 +590,7 @@ impl<'s, 'a> Checker<'s, 'a> {
             last_getter_field: None,
             last_setter: None,
             last_delegate: None,
+            last_delegate_accessors: None,
             enclosing: None,
             property_scope: None,
             last_function_key: 0,
@@ -573,6 +602,7 @@ impl<'s, 'a> Checker<'s, 'a> {
             member_scope: None,
             numbering_in_lambda: 0,
             delegated_getters: HashMap::new(),
+            local_delegates: Vec::new(),
             delegate_pending: None,
             local_captures: HashMap::new(),
             context,
@@ -839,6 +869,7 @@ impl<'s, 'a> Checker<'s, 'a> {
                             getter,
                             getter_field,
                             delegate,
+                            delegate_accessors: self.last_delegate_accessors.take(),
                             setter: self.last_setter.take(),
                             locals,
                         });
@@ -1066,6 +1097,7 @@ impl<'s, 'a> Checker<'s, 'a> {
                                         delegate,
                                         setter: checker.last_setter.take(),
                                         locals,
+                                        delegate_accessors: checker.last_delegate_accessors.take(),
                                     });
                                     Ok(())
                                 },
@@ -1539,6 +1571,7 @@ impl<'s, 'a> Checker<'s, 'a> {
                             delegate: self.last_delegate.take(),
                             setter: self.last_setter.take(),
                             locals: self.locals.clone(),
+                            delegate_accessors: self.last_delegate_accessors.take(),
                         });
                     }
                 }
@@ -2313,6 +2346,7 @@ impl<'s, 'a> Checker<'s, 'a> {
         self.last_getter_field = None;
         self.last_setter = None;
         self.last_delegate = None;
+        self.last_delegate_accessors = None;
         self.scopes.push(LocalScope::default());
         if let Some(value) = &declaration.initializer {
             self.targets.push(ReturnTarget {
@@ -2338,11 +2372,13 @@ impl<'s, 'a> Checker<'s, 'a> {
             let mut checked = self.expr(delegate, None)?;
             self.assign_property_numbers(symbol, &mut checked, true);
             let delegate_type = checked.ty();
-            let value = self.delegate_value_type(&delegate_type, declaration.line)?;
+            let (value, accessors) =
+                self.member_delegate(&delegate_type, symbol.is_var, declaration.line)?;
             if !declared {
                 ty = value;
             }
             self.last_delegate = Some(checked);
+            self.last_delegate_accessors = accessors;
         }
         for accessor in [&declaration.getter, &declaration.setter]
             .into_iter()
@@ -2586,6 +2622,78 @@ impl<'s, 'a> Checker<'s, 'a> {
     }
 
     /// The type of a delegated property's value: the result of the delegate's `getValue`.
+    /// The value type of a class property's delegate and, for a user class, its member operators.
+    /// `lazy` is kept as it is (no accessors); any other delegate must have a member `getValue`
+    /// (and `setValue` for a `var`) declared in its own class, as kotlinc resolves them.
+    fn member_delegate(
+        &mut self,
+        delegate: &Type,
+        is_var: bool,
+        line: u32,
+    ) -> Result<(Type, Option<DelegateAccessors<'a>>), String> {
+        if delegate
+            .class_id()
+            .is_some_and(|id| id.package == "kotlin" && id.relative == "Lazy")
+        {
+            return Ok((self.delegate_value_type(delegate, line)?, None));
+        }
+        let Some(id) = delegate.class_id().cloned() else {
+            self.error(
+                line,
+                "a property delegate other than `lazy` is not lowered yet (row 15r44a1a3)",
+            );
+            return Ok((Type::Error, None));
+        };
+        // A `kotlin.properties` interface (`Delegates.observable`, a `ReadWriteProperty`) has an interface
+        // `getValue`, which kotlinc calls through `invokeinterface` and which is not lowered (row 15r44a1a2).
+        // A delegate whose `getValue` is an extension (`by map`, a `Map`) is row 15r44a1a3.
+        let is_class = matches!(
+            self.session.class(&id)?,
+            Some(class) if class.kind != ClassKind::Interface
+        );
+        let refuse = if !is_class && id.package == "kotlin.properties" {
+            "a property delegate that is a `kotlin.properties` interface (`Delegates.observable`, `vetoable`) is not lowered yet (row 15r44a1a2)"
+        } else {
+            "a property delegate other than `lazy` is not lowered yet (row 15r44a1a3)"
+        };
+        let operator =
+            |name: &str, params: usize| -> Result<Option<Rc<FunctionSymbol<'a>>>, String> {
+                let found = lookup::member_functions(self.session, delegate, name)?;
+                Ok(found
+                    .into_iter()
+                    .map(|member| member.symbol)
+                    .find(|function| {
+                        function.flags.operator
+                            && function.params.len() == params
+                            && matches!(&function.owner, Owner::Class(owner) if *owner == id)
+                    }))
+            };
+        let get = if is_class {
+            operator("getValue", 2)?
+        } else {
+            None
+        };
+        let set = if is_class && is_var {
+            operator("setValue", 3)?
+        } else {
+            None
+        };
+        match get {
+            Some(get) if !is_var || set.is_some() => {
+                let value = self.function_return_type(&get)?;
+                if matches!(value, Type::Error) {
+                    self.error(line, refuse);
+                    return Ok((Type::Error, None));
+                }
+                Ok((value.clone(), Some(DelegateAccessors { get, value, set })))
+            }
+            _ => {
+                self.error(line, refuse);
+                Ok((Type::Error, None))
+            }
+        }
+    }
+
     fn delegate_value_type(&mut self, delegate: &Type, line: u32) -> Result<Type, String> {
         // `lazy { ... }` is a `Lazy<T>` whose `getValue` extension returns `T`.
         if let Some(id) = delegate.class_id()

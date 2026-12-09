@@ -1949,12 +1949,21 @@ impl<'s, 'a> Checker<'s, 'a> {
                     PreValue::Integer(value) | PreValue::Generic(value, _) => {
                         // An integer literal against a variable that another argument bounds to a type the
                         // literal does not fit adds its `Int` as a lower bound too (`listOf("a", 1)`).
+                        // A variable that only an expected `out` projection bounds (`Array<out Number>` for
+                        // `arrayOf(1)`) takes the literal's `Int` too, when the bound admits `Int`: the
+                        // literal is then the element (`Integer[]`), not the bound (`Number[]`). Derived from
+                        // kotlinc output (probe `arrayof15u35m2c`); upstream path not fetched.
                         if matches!(args[index].value, PreValue::Integer(_))
                             && let Some(variable) = inference.is_variable(&target)
-                            && inference
+                            && (inference
                                 .lower_bounds(variable)
                                 .iter()
                                 .any(|ty| !integer_fits(ty))
+                                || inference.proper_upper_bound(variable).is_some_and(|upper| {
+                                    self.session
+                                        .is_subtype(&Type::simple(kotlin("Int")), &upper)
+                                        .unwrap_or(false)
+                                }))
                         {
                             inference.add_subtype(&Type::simple(kotlin("Int")), &target)?;
                         }

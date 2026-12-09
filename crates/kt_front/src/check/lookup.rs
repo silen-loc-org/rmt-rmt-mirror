@@ -1331,6 +1331,45 @@ pub fn collection_stubs<'a>(
     session: &Session<'a>,
     class: &ClassSymbol<'a>,
 ) -> Result<Vec<CollectionStub<'a>>, String> {
+    let own = own_collection_stubs(session, class)?;
+    // A stub that a source superclass already has is inherited, not written again: kotlinc adds a stub only where
+    // no non-abstract member is inherited (`class Sub : Base()` with `Base : Iterator<Int>` has no `remove`).
+    // Derived from kotlinc output, probes `i1`..`i3` (fixture foriterinh15u35j1b1).
+    // Kotlin: compiler/ir/backend.jvm/src/org/jetbrains/kotlin/backend/jvm/caches/CollectionStubComputer.kt:computeStubsForCollectionClasses
+    if own.is_empty() {
+        return Ok(own);
+    }
+    let mut inherited = Vec::new();
+    for supertype in &class.supertypes {
+        let Type::Class { id, .. } = supertype else {
+            continue;
+        };
+        let Some(superclass) = session.class(id)? else {
+            continue;
+        };
+        if superclass.kind == ClassKind::Interface
+            || !matches!(superclass.origin, Origin::Source { .. })
+        {
+            continue;
+        }
+        inherited.extend(own_collection_stubs(session, &superclass)?);
+    }
+    Ok(own
+        .into_iter()
+        .filter(|stub| {
+            !inherited.iter().any(|kept| {
+                kept.symbol.name == stub.symbol.name
+                    && kept.symbol.params.len() == stub.symbol.params.len()
+            })
+        })
+        .collect())
+}
+
+/// The stubs a class gets from its own supertypes, before those of a source superclass are left out.
+fn own_collection_stubs<'a>(
+    session: &Session<'a>,
+    class: &ClassSymbol<'a>,
+) -> Result<Vec<CollectionStub<'a>>, String> {
     if class.kind == ClassKind::Interface {
         return Ok(Vec::new());
     }
