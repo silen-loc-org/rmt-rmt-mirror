@@ -3606,6 +3606,8 @@ fn expand_call<'a>(
     let no_return_line = std::mem::take(&mut code.no_return_line);
     let stored_expansion = std::mem::take(&mut code.stored_expansion);
     let initializer_expansion = std::mem::take(&mut code.initializer_expansion);
+    let local_initializer = std::mem::take(&mut code.local_initializer);
+    let chain_inline_receiver = std::mem::take(&mut code.chain_inline_receiver);
     // Whether the expansion is the value of a condition that is jumped on.
     let in_condition = std::mem::take(&mut code.in_condition);
     let in_loop_condition = in_condition && std::mem::take(&mut code.in_loop_condition);
@@ -4465,12 +4467,31 @@ fn expand_call<'a>(
     );
     // The first value argument (the receiver, or `with`'s receiver parameter) is stored in a temporary unless it is
     // a local read in place (`xs.minOf { }`). A body with exception handlers (`use`) keeps that temporary, which its
-    // `finally` reads, so it is not eliminated. Only a statement is covered: a value-used call (`val r = with { }`,
-    // `println(with { })`) and a safe-call link have other slots (rows 15u14a3d, 15u14a3e).
+    // `finally` reads, so it is not eliminated. A statement is covered, and so is a value that is the whole initializer
+    // of a local (`val r = with { }`, `local_initializer`). A safe-call link has other slots (row 15u14a3e). Value-used
+    // in other places (a spill, a `println` argument) is not covered here: see `result_first` in `code.rs`.
     let temporary_first = matches!(passed.first(), Some(Passed::Value(value)) if !matches!(value, Expr::GetLocal { .. }));
-    let temporary_let_receiver = returns_type_param
+    // A `T`-returning call (`apply`, `also`) that is the receiver of a call in a local's initializer keeps the same
+    // gap (`val s = StringBuilder().apply { }.toString()`), which a later local takes. Derived from kotlinc output
+    // (fixture `gapapply15u14a3j4`); a `T`-returning call that is the whole initializer has none (`val s = ...apply { }`).
+    let returns_receiver_value = matches!(
+        (&function.return_type, &function.receiver),
+        (Type::Param { id: returned, .. }, Some(Type::Param { id, .. })) if id == returned
+    );
+    // The receiver of a local's initializer keeps its gap only when the body reads it once (`let`, `with`: the
+    // store is removed); a body that reads it twice (`ifEmpty`: `isEmpty()` and `else this`) keeps the temporary
+    // as a local, with no gap (derived from kotlinc output, row 15u14a3j1, project `DefaultCookieStorage.retrieve`).
+    let receiver_read_once = library
+        .code
+        .insns
+        .iter()
+        .filter(|insn| matches!(insn, Insn::Var(opcode, 0) if *opcode == op::ALOAD))
+        .count()
+        == 1;
+    let temporary_let_receiver = ((returns_type_param
+        && (call_discarded || (local_initializer && receiver_read_once)))
+        || (returns_receiver_value && chain_inline_receiver && !call_discarded))
         && function.flags.inline
-        && call_discarded
         && temporary_first
         && library.code.handlers.is_empty();
     if (receiver_is_inline_call
@@ -5838,16 +5859,30 @@ fn expand_call<'a>(
                 if locals[next].end == *label {
                     let local = locals.remove(next);
                     if !aliased.contains(&(local.index as u32)) {
-                        body_closed.push(inlined_local(
+                        let closed = inlined_local(
                             local,
                             labels[local.start],
                             labels[*label],
                             &new_slot,
                             code.frames.len() + 1,
-                        ));
+                        );
+                        code.close_library_local(closed.index, closed.start);
+                        body_closed.push(closed);
                     }
                 } else {
                     next += 1;
+                }
+            }
+            // A local is in scope from its start label: a `finally` copied inside its scope splits it.
+            for local in &locals {
+                if local.start == *label && !aliased.contains(&(local.index as u32)) {
+                    code.open_library_local(inlined_local(
+                        local,
+                        labels[*label],
+                        end,
+                        &new_slot,
+                        code.frames.len() + 1,
+                    ));
                 }
             }
             code.mark(labels[*label]);
@@ -6375,9 +6410,15 @@ fn expand_call<'a>(
                     // An `@InlineOnly` body with a jump ends with the `nop` of `inline_value` instead.
                     if (*opcode == op::ARETURN && !unit_expansion) || *opcode == op::RETURN {
                         if code.in_reference {
-                        } else if remaining_call && !library.inline_only && result_cast.is_none() {
+                        } else if !library.inline_only
+                            && result_cast.is_none()
+                            && (remaining_call
+                                || (lambda_slots.is_empty() && !unit_expansion && !value_call))
+                        {
                             // The body's `return` is a `nop` (`processReturns`), which the cleanup
-                            // keeps only when a line starts at it.
+                            // keeps only when a line starts at it, or a local starts after it (row 15u14a10c:
+                            // `println(xs.filterIsInstance<String>())`, the value's `astore` after the `nop`; probe `fi`).
+                            // Kotlin: compiler/backend/src/org/jetbrains/kotlin/codegen/inline/MethodInliner.kt:processReturns
                             code.optional_nop();
                         } else if (value_call
                             || (library.inline_only
@@ -6980,13 +7021,15 @@ fn expand_call<'a>(
     }
     for local in locals {
         if !aliased.contains(&(local.index as u32)) {
-            code.push_closed(unboxed_local(inlined_local(
+            let node = inlined_local(
                 local,
                 labels[local.start],
                 end,
                 &new_slot,
                 code.frames.len() + 1,
-            )));
+            );
+            code.close_library_local(node.index, node.start);
+            code.push_closed(unboxed_local(node));
         }
     }
     code.mark(end);
@@ -8435,8 +8478,13 @@ fn inline_lambda_body<'a>(
     } else {
         code::descriptor(&lambda.return_type).unwrap_or_else(|_| OBJECT.to_owned())
     };
-    code.lambda_returns
-        .push((lambda.key, lambda_return, lambda_result, false));
+    code.lambda_returns.push((
+        lambda.key,
+        lambda_return,
+        lambda_result,
+        false,
+        code.try_frames.len(),
+    ));
     let body_start = code.here();
     let body_base = code.next_slot();
     code.body_depth += 1;
@@ -8461,7 +8509,7 @@ fn inline_lambda_body<'a>(
     code.renumber_regions
         .push((body_start, body_end, body_base));
     let mut unit_return = None;
-    if let Some((_, _, _, true)) = code.lambda_returns.pop() {
+    if let Some((_, _, _, true, _)) = code.lambda_returns.pop() {
         if unit {
             unit_return = Some(lambda_return);
         } else {

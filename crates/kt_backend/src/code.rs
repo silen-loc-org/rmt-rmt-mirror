@@ -23,6 +23,9 @@ pub struct Frame<'a> {
     pub(crate) return_key: Option<u32>,
     pub(crate) return_label: usize,
     pub(crate) return_descriptor: String,
+    /// The `try_frames` depth when the expansion began: a `return` of it copies the `finally` blocks of the
+    /// `try`s above this depth only (row 15u22f1).
+    pub(crate) try_depth: usize,
     pub(crate) slots: HashMap<LocalId, (u16, String)>,
     pub(crate) names: HashMap<LocalId, String>,
     pub(crate) types: HashMap<LocalId, Type>,
@@ -507,6 +510,11 @@ pub struct Code<'a> {
     pub(crate) args_after_inline: bool,
     /// The number of line entries when the last `Char.code` expansion ended (see `line_return`).
     pub(crate) char_code_reset_at: Option<usize>,
+    /// The address of the value of the `return` being lowered (`Char.code` of an inline call there gets a `nop`).
+    pub(crate) return_value_at: usize,
+    /// The number of line entries when a statement's inline call with a value that is discarded was popped; the
+    /// next statement on the same line marks its line again (derived from kotlinc output, probe `a3i`).
+    pub(crate) discarded_expansion_at: Option<usize>,
     /// A line entry taken off a store that has no mark of its own, with the number of entries then:
     /// it is written at the next instruction of an expression (not a `new` or `dup`), unless
     /// another entry was written first.
@@ -656,6 +664,12 @@ pub struct Code<'a> {
     /// Whether the inline call being lowered is the initializer of a variable (a local's declaration or
     /// a safe access's receiver temporary), whose line kotlinc marks before the value's cast.
     pub(crate) initializer_expansion: bool,
+    /// Whether the inline call lowered next is the whole value of a local's declaration (`val r = with(..) { }`),
+    /// not a link of a chain: its receiver temporary's gap is kept (taken by `library::expand`).
+    pub(crate) local_initializer: bool,
+    /// Whether the value of the local being lowered is a call on an inline call (`apply { }.toString()`): the
+    /// first expansion lowered is that receiver, which keeps the gap of a value-used `T`-returning call.
+    pub(crate) chain_inline_receiver: bool,
     /// Whether the value being lowered is a Java generic call stored in a local of a platform type
     /// of a primitive wrapper (`val already = ref.get()` with `AtomicReference<Boolean>`): the local
     /// keeps the wrapper, and the value is not unboxed (`expression_value` takes it).
@@ -787,7 +801,9 @@ pub struct Code<'a> {
     /// The inlined lambdas whose body is being lowered, innermost last: the lambda's key, which a
     /// `return@label` to it names, the label after its value where such a return jumps with its
     /// value, the value's descriptor, and whether a return jumped there.
-    pub(crate) lambda_returns: Vec<(u32, usize, String, bool)>,
+    /// The inlined lambdas being lowered: the key of each, its end label, its result descriptor, whether a
+    /// `return@label` of it was lowered, and the `try_frames` depth when its body began (row 15u22f1).
+    pub(crate) lambda_returns: Vec<(u32, usize, String, bool, usize)>,
     /// The `try`s (with a `catch` or a `finally`) that the code being lowered is in, innermost last, outside
     /// the copies of their `finally` blocks. A jump out of one with a `finally` copies it before the jump
     /// (`unwind_finally`, row 15u22f).
@@ -802,6 +818,15 @@ pub struct Code<'a> {
     /// The gaps of the `finally` copies in each local variable's scope, by its slot and start label:
     /// kotlinc splits the variable's range around the copy (`splitLocalVariableRangesByFinallyBlocks`).
     local_gaps: HashMap<(i32, usize), Vec<(usize, usize)>>,
+    /// The locals of the library bodies inlined now that are in scope, with the `try` count when each one
+    /// started: a copy of a `finally` splits those declared after its `try` began (`split_library_locals_at_copy`).
+    library_open: Vec<(u32, LocalVariableNode)>,
+    /// The labels of the line entries that are not written: a `return` out of an inlined body after copies
+    /// marks its line for the passes, as kotlinc does, and kotlinc writes no entry (row 15u22f1).
+    hidden_lines: Vec<usize>,
+    /// Where the locals of a return's copies split inside an inlined body, when the value is stored before the
+    /// copies: kotlinc's split starts at the store, not after it (`copy_locals_from`, row 15u22f1).
+    copy_local_start: Option<usize>,
     /// The number of `try` bodies (with a `catch`) that the code being lowered is in.
     pub(crate) try_bodies: u32,
     /// The safe-call chain whose last link is being lowered started with an inline call's value.
@@ -2205,7 +2230,12 @@ impl<'a> Code<'a> {
                 Some(name) => name.to_owned(),
                 None => "<local>".to_owned(),
             },
-            descriptor: descriptor.to_owned(),
+            // A `Unit` local whose initializer pushed nothing is the `Unit` object (`val r = run { Unit }`).
+            descriptor: if descriptor == "V" {
+                UNIT_OBJECT.to_owned()
+            } else {
+                descriptor.to_owned()
+            },
             signature: None,
             start,
             end: usize::MAX,
@@ -2625,7 +2655,11 @@ impl<'a> Code<'a> {
         }
         let node = LocalVariableNode {
             name,
-            descriptor: descriptor.to_owned(),
+            descriptor: if descriptor == "V" {
+                UNIT_OBJECT.to_owned()
+            } else {
+                descriptor.to_owned()
+            },
             signature: None,
             start,
             end: usize::MAX,
@@ -2690,6 +2724,18 @@ impl<'a> Code<'a> {
         self.loop_depth.insert(key, self.try_frames.len());
     }
 
+    /// Hides the line entry that was written last from the table, after the passes that use it.
+    pub(crate) fn hide_last_line(&mut self) {
+        if let Some(&(label, _)) = self.lines.last() {
+            self.hidden_lines.push(label);
+        }
+    }
+
+    /// How many inlined bodies (inline function expansions, inlined lambdas, library bodies) the code is in.
+    pub(crate) fn inline_depth(&self) -> usize {
+        self.frames.len() + self.inline_lambda_depth + self.library_depth
+    }
+
     /// Whether a `try` with a `finally` is open above the `depth` of `try_frames`.
     pub(crate) fn finally_above(&self, depth: usize) -> bool {
         self.try_frames[depth.min(self.try_frames.len())..]
@@ -2704,6 +2750,35 @@ impl<'a> Code<'a> {
 
     /// Splits the local variables in scope above the `try` of `base` (the open locals when it began) around
     /// a copy of its `finally` block, which runs from `start` to `restart`.
+    /// Opens a local of an inlined library body at its start: it is in scope from there, with the `try`s begun so far.
+    pub(crate) fn open_library_local(&mut self, node: LocalVariableNode) {
+        self.library_open.push((self.try_seq, node));
+    }
+
+    /// Closes the local of an inlined library body with this slot and start.
+    pub(crate) fn close_library_local(&mut self, index: i32, start: usize) {
+        if let Some(at) = self
+            .library_open
+            .iter()
+            .position(|(_, node)| node.index == index && node.start == start)
+        {
+            self.library_open.remove(at);
+        }
+    }
+
+    /// Splits the locals of the inlined library bodies that were declared after the `try` of `try_id` began
+    /// around a copy of its `finally` block, as `split_locals_at_copy` does for the locals of `open`.
+    fn split_library_locals_at_copy(&mut self, try_id: u32, start: usize, restart: usize) {
+        for (seq, node) in &self.library_open {
+            if *seq >= try_id {
+                self.local_gaps
+                    .entry((node.index, node.start))
+                    .or_default()
+                    .push((start, restart));
+            }
+        }
+    }
+
     fn split_locals_at_copy(&mut self, base: usize, start: usize, restart: usize) {
         for node in &self.open[base.min(self.open.len())..] {
             self.local_gaps
@@ -3009,11 +3084,44 @@ impl<'a> Code<'a> {
         self.insns.push(Insn::Op(OPTIONAL_NOP));
     }
 
+    /// An optional `nop` that keeps the bookkeeping of `op(NOP)`: the last expansion's `nop` is no longer
+    /// trailing, and the carried line is written, as `op` does.
+    pub fn optional_nop_op(&mut self) {
+        self.trailing_inline_only_nop = None;
+        self.line_after_expansion = false;
+        self.write_carried_line();
+        self.insns.push(Insn::Op(OPTIONAL_NOP));
+    }
+
+    /// The `nop` that ends the last `@InlineOnly` expansion, when a discarded value is popped right
+    /// after it (labels only between): it becomes optional, so the line-range cleanup keeps it only
+    /// when it is the only instruction of its line (`with(StringBuilder()) { append("a") }; println(1)`,
+    /// probe `a3i`). Derived from kotlinc output.
+    // Kotlin: compiler/backend/src/org/jetbrains/kotlin/codegen/optimization/RedundantNopsCleanupMethodTransformer.kt:transform
+    pub fn optional_expansion_nop(&mut self) {
+        if let Some(nop) = self.trailing_inline_only_nop
+            && matches!(self.insns.get(nop), Some(Insn::Op(op::NOP)))
+            && self.insns[nop + 1..]
+                .iter()
+                .all(|insn| matches!(insn, Insn::Label(_)))
+        {
+            self.insns[nop] = Insn::Op(OPTIONAL_NOP);
+        }
+    }
+
     pub fn finish(mut self, end: usize) -> CodeNode {
         let gaps = std::mem::take(&mut self.local_gaps);
         let mut locals = Vec::new();
+        // The first part of each closed local is listed in the order of its ending; the parts after a copy's
+        // gap follow them, in reverse order (kotlinc's `splitLocalVariableRangesByFinallyBlocks` tables).
+        let mut tails = Vec::new();
         for node in std::mem::take(&mut self.closed) {
-            locals.extend(split_local(node, &gaps));
+            let mut parts = split_local(node, &gaps).into_iter();
+            locals.extend(parts.next());
+            tails.push(parts.collect::<Vec<_>>());
+        }
+        for group in tails.into_iter().rev() {
+            locals.extend(group);
         }
         for mut node in std::mem::take(&mut self.open)
             .into_iter()
@@ -3218,6 +3326,12 @@ impl<'a> Code<'a> {
         // A range with no instruction in it is not written: the class writer leaves out the exception
         // table entries of empty ranges, which a `finally` copy between two gaps leaves (`r4`).
         let handlers = drop_empty_handlers(&insns, handlers);
+        // The lines hidden by `hide_last_line` take part in the passes above, as the `nop`s they keep depend on them,
+        // and are not written.
+        let lines = lines
+            .into_iter()
+            .filter(|(label, _)| !self.hidden_lines.contains(label))
+            .collect();
         CodeNode {
             label_count: self.label_count,
             insns,
@@ -6374,6 +6488,25 @@ fn expression_inner<'a>(
             }
             Ok(wanted)
         }
+        // An `if` of type `Unit` as a value: its branches are statements, and the value is the `Unit` object
+        // pushed after the join (derived from kotlinc output, probes `a1`, `a2`, `a4`: `val w = if (c) println(1)
+        // else Unit` has `goto` after the `println`, then `getstatic kotlin/Unit.INSTANCE; astore`).
+        Expr::If {
+            condition,
+            then,
+            otherwise: Some(otherwise),
+            ty,
+            line,
+        } if is_unit_if_shape(ty, then, otherwise) => {
+            unit_if_branches(code, facades, condition, then, otherwise, *line, true)?;
+            code.insn(Insn::Field(
+                op::GETSTATIC,
+                "kotlin/Unit".to_owned(),
+                "INSTANCE".to_owned(),
+                "Lkotlin/Unit;".to_owned(),
+            ));
+            Ok("Lkotlin/Unit;".to_owned())
+        }
         Expr::If {
             condition,
             then,
@@ -7130,7 +7263,19 @@ fn expression_inner<'a>(
         Expr::NotNull { operand, .. } => {
             // `value!!`: the value is checked with `Intrinsics.checkNotNull`, which keeps it on the
             // stack.
-            let pushed = expression(code, facades, operand)?;
+            // A platform `Int!`/`Long!` Java call is pushed as its wrapper, unchecked: kotlinc checks the wrapper
+            // with `dup; checkNotNull(Object)` and reads it with `intValue`, as for a receiver (row 15r35aq17a).
+            let java_wrapper = matches!(operand.as_ref(), Expr::Call { function, .. }
+                if matches!(function.origin, Origin::Java) && function.name != "valueOf")
+                && platform_wrapper_primitive(operand).is_some();
+            // A platform local is read as its wrapper too (`aload; dup; checkNotNull; intValue`, kotlinc).
+            code.keep_platform_wrapper = matches!(operand.as_ref(), Expr::GetLocal { .. })
+                && platform_wrapper_primitive(operand).is_some();
+            code.boxed_store = java_wrapper;
+            let pushed = expression(code, facades, operand);
+            code.boxed_store = false;
+            code.keep_platform_wrapper = false;
+            let pushed = pushed?;
             // A platform `Int!` value is read as its primitive with the call's own `checkNotNullExpressionValue`
             // (its message is the call's text), so the `!!` has no check of its own here. kotlinc checks the
             // `Integer` with `checkNotNull(Object)` and no message (probe `b1`, found by row 15r35aq17a): refused.
@@ -7331,6 +7476,20 @@ fn expression_inner<'a>(
         } if symbol.name == "code"
             && matches!(&receiver.ty(), Type::Class { id, .. } if id.internal_name() == "kotlin/Char") =>
         {
+            // The receiver of `Char.code` that is an inline call is on its own line mark, written before it
+            // (row 15u14a2c: `lowercase`/`uppercaseChar` in `s110`). When the `Char.code` is the whole value of a
+            // `return`, an initializer or an expression body, the `nop` of the expansion goes before that mark
+            // (derived from kotlinc output: probes `u1`, `d`, `g1`; an operand, probe `g2`, has no `nop`).
+            if !is_constant_char_expr(receiver)
+                && matches!(receiver.as_ref(), Expr::Call { function, .. } if function.flags.inline)
+            {
+                let mapped = code.map_line(receiver.line());
+                if std::ptr::from_ref::<Expr<'_>>(expr) as usize == code.return_value_at {
+                    code.line_forced(mapped);
+                    code.optional_nop_op();
+                }
+                code.line_forced(mapped);
+            }
             expression(code, facades, receiver)?;
             // A `Char.code` of a constant (a literal, `Char.MAX_VALUE`, a `const val`) is folded by kotlinc
             // before any expansion, so it resets nothing (derived from kotlinc output: `println(1)` then
@@ -7702,11 +7861,14 @@ fn expression_inner<'a>(
                 .iter()
                 .rposition(|(key, ..)| key == target)
                 .expect("a lambda with the target is found");
-            let (label, wanted) = (
+            let (label, wanted, depth) = (
                 code.lambda_returns[index].1,
                 code.lambda_returns[index].2.clone(),
+                code.lambda_returns[index].4,
             );
             code.lambda_returns[index].3 = true;
+            // The value of the lambda's result, kept on the stack unless the lambda is `Unit`.
+            let mut returned = None;
             if let Some(value) = value {
                 let descriptor = expression(code, facades, value)?;
                 if wanted == "V" {
@@ -7718,18 +7880,51 @@ fn expression_inner<'a>(
                         && crate::lambda::boxed(&descriptor) == wanted
                     {
                         crate::lambda::box_value(code, &descriptor);
+                        returned = Some(wanted.clone());
                     } else {
                         return Err(format!(
                             "a return of {descriptor} from an inlined lambda of {wanted} is not lowered yet (line {line})"
                         ));
                     }
+                } else {
+                    returned = Some(wanted.clone());
                 }
             } else if wanted != "V" {
                 return Err(format!(
                     "a return without a value from an inlined lambda of {wanted} is not lowered yet (line {line})"
                 ));
             }
+            // The `finally` blocks of the `try`s the lambda's body is in, above its depth, are copied before
+            // the jump to its end (`unwindBlockStack`, row 15u22f1). A value jump out of them to a lambda that
+            // ends in a `try` lands one `nop` early, which is not lowered yet (row 15u22f1d).
+            let saved_temporaries = code.save_slots();
+            let unwinding = code.finally_above(depth);
+            if unwinding && returned.is_some() {
+                return Err(format!(
+                    "a return@label with a value out of a try with a finally in an inlined lambda is not lowered yet (line {line}, row 15u22f1d)"
+                ));
+            }
+            let end = unwinding.then(|| code.new_label());
+            if let Some(end) = end {
+                match &returned {
+                    Some(descriptor) => {
+                        let temp = code.temporary(descriptor);
+                        copy_locals_from_store(code, facades, descriptor, temp, depth, end)?;
+                        code.load(descriptor, temp);
+                    }
+                    None => unwind_finally(code, facades, depth, end)?,
+                }
+                // The jump to the lambda's end writes the return's line again after the copies (derived from
+                // kotlinc output, probe `lab3`: `line 5`, the `return@forEach`, at the `goto`).
+                if *line != 0 {
+                    code.line_again(*line);
+                }
+            }
             code.insn(Insn::Jump(op::GOTO, label));
+            if let Some(end) = end {
+                code.mark(end);
+            }
+            code.free_temporaries(saved_temporaries);
             Ok("V".to_owned())
         }
         // A `return` of an inline function being expanded (or of a lambda inside it) leaves the expansion with
@@ -7740,11 +7935,6 @@ fn expression_inner<'a>(
                 .iter()
                 .any(|frame| frame.return_key == Some(*target)) =>
         {
-            if code.finally_above(0) {
-                return Err(format!(
-                    "a return out of an inline function in a try with a finally is not lowered yet (line {line}, row 15u22f1)"
-                ));
-            }
             code.returns += 1;
             let frame = code
                 .frames
@@ -7752,7 +7942,7 @@ fn expression_inner<'a>(
                 .rev()
                 .find(|frame| frame.return_key == Some(*target))
                 .expect("a frame with the target is found");
-            let (label, wanted) = (frame.return_label, frame.return_descriptor.clone());
+            let (label, wanted, depth) = (frame.return_label, frame.return_descriptor.clone(), frame.try_depth);
             if let Some(value) = value {
                 let descriptor = expression(code, facades, value)?;
                 if descriptor != wanted {
@@ -7768,27 +7958,62 @@ fn expression_inner<'a>(
                     }
                 }
             }
+            // The `try`s the expansion has inside it are unwound, as kotlinc's `generateFinallyBlocksIfNeeded` does
+            // for the expanded function's own body: the `try`s around the call are not (row 15u22f1).
+            let unwinding = code.finally_above(depth);
+            let saved_temporaries = code.save_slots();
+            let end = unwinding.then(|| code.new_label());
+            if let Some(end) = end {
+                let temp = (value.is_some() && wanted != "V").then(|| code.temporary(&wanted));
+                match temp {
+                    Some(temp) => {
+                        copy_locals_from_store(code, facades, &wanted, temp, depth, end)?;
+                        code.load(&wanted, temp);
+                    }
+                    None => unwind_finally(code, facades, depth, end)?,
+                }
+            }
             code.insn(Insn::Jump(op::GOTO, label));
+            if let Some(end) = end {
+                code.mark(end);
+            }
+            code.free_temporaries(saved_temporaries);
             Ok("V".to_owned())
         }
         Expr::Return { value, line, .. } => {
-            // A return out of an inlined lambda leaves the `finally`s of the `try`s around it too: not
-            // lowered yet (row 15u22f1).
-            if code.finally_above(0)
-                && (!code.frames.is_empty() || code.inline_lambda_depth > 0 || code.library_depth > 0)
-            {
-                return Err(format!(
-                    "a return out of an inlined lambda in a try with a finally is not lowered yet (line {line}, row 15u22f1)"
-                ));
-            }
+            // A return out of an inlined lambda or an expansion leaves the `finally`s of all the `try`s around it,
+            // as a return out of a function does (row 15u22f1).
             code.returns += 1;
             // A `return Unit` of a function that returns `void` is a plain `return`: the `Unit` object is
             // not loaded (derived from kotlinc output, row 15r19q5).
             let void_result = code.function_descriptor.ends_with(")V");
+            // `return if (c) Unit else Unit` of a `void` function is the `if` as statements, then a plain `return`
+            // (derived from kotlinc output, probe `p3`: `ifeq; return`).
+            let void_if = match value.as_deref() {
+                Some(Expr::If {
+                    condition,
+                    then,
+                    otherwise: Some(otherwise),
+                    ty,
+                    line,
+                }) if void_result
+                    && !code.is_lambda
+                    && code.frames.is_empty()
+                    && is_unit_if_shape(ty, then, otherwise) =>
+                {
+                    Some((condition, then, otherwise, *line))
+                }
+                _ => None,
+            };
+            if let Some((condition, then, otherwise, line)) = void_if {
+                unit_if_branches(code, facades, condition, then, otherwise, line, false)?;
+            }
             let value = match value.as_deref() {
+                _ if void_if.is_some() => None,
                 Some(unit) if is_unit_object(unit) && void_result && !code.is_lambda && code.frames.is_empty() => None,
                 _ => value.as_ref(),
             };
+            code.return_value_at = value.map_or(0, |value| std::ptr::from_ref::<Expr<'_>>(value) as usize);
             match value {
                 Some(value) => {
                     // A platform value's not-null check holds the value in a temporary taken before the
@@ -7925,22 +8150,25 @@ fn expression_inner<'a>(
                     // The value of a return out of a `try` with a `finally` is held in a temporary while the
                     // `finally` blocks are copied, then loaded (`generateFinallyBlocksIfNeeded`). A cast or a box
                     // after the load is not lowered yet with it.
-                    let returned_to = match wanted_result_descriptor(code) {
-                        Some(wanted) => wanted,
-                        None => descriptor.clone(),
-                    };
+                    // The value is cast and boxed to the function's result before the `finally` blocks are copied,
+                    // as kotlinc materializes a return's value at the function's type first (`visitReturn`); the
+                    // temporary has that type (row 15u22f2).
                     let unwinding = code.finally_above(0);
                     if unwinding {
-                        let declared_cast = descriptor.starts_with('L')
-                            && returned_to.starts_with('L')
-                            && descriptor != returned_to
-                            && returned_to != OBJECT_DESCRIPTOR;
-                        let boxed_result = !descriptor.starts_with('L')
-                            && returned_to.starts_with('L')
-                            && crate::lambda::boxed(&descriptor) == returned_to;
-                        if descriptor == "V" || descriptor != returned_to || declared_cast || boxed_result {
+                        if descriptor == "V" {
                             return Err(format!(
                                 "a return of {descriptor} out of a try with a finally is not lowered yet (line {line}, row 15u22f2)"
+                            ));
+                        }
+                        descriptor = cast_return_value(code, value.as_ref(), descriptor);
+                        // The value must now have the function's result type, or the copies would be written
+                        // over a wrong value (row 15u22f2).
+                        if let Some(wanted) = wanted_result_descriptor_of(code)
+                            && descriptor != wanted
+                            && !(descriptor.starts_with(['L', '[']) && wanted.starts_with(['L', '[']))
+                        {
+                            return Err(format!(
+                                "a return of {descriptor} out of a try with a finally to {wanted} is not lowered yet (line {line}, row 15u22f2)"
                             ));
                         }
                     }
@@ -7955,8 +8183,7 @@ fn expression_inner<'a>(
                         {
                             code.drop_line_at_end(last);
                         }
-                        code.store(&descriptor, temp);
-                        unwind_finally(code, facades, 0, end)?;
+                        copy_locals_from_store(code, facades, &descriptor, temp, 0, end)?;
                         code.load(&descriptor, temp);
                     }
                     code.free_temporaries(saved_temporaries);
@@ -7981,35 +8208,12 @@ fn expression_inner<'a>(
                     } else if *line != 0 {
                         code.line(*line);
                     }
-                    // A value of a subclass or an implementation is cast to the declared result, as an
-                    // expression body's is (`return object : Base(..) {}`, `return sub` for `Base`);
-                    // a `null` is not (derived from kotlinc output).
-                    let declared = code
-                        .function_descriptor
-                        .rfind(')')
-                        .map(|close| code.function_descriptor[close + 1..].to_owned());
-                    if let Some(wanted) = &declared
-                        && descriptor.starts_with('L')
-                        && wanted.starts_with('L')
-                        && descriptor != *wanted
-                        && wanted != OBJECT_DESCRIPTOR
-                        && !matches!(value.as_ref(), Expr::Const { value: kt_front::fir::Constant::Null, .. })
-                    {
-                        code.insn(Insn::Type(op::CHECKCAST, wanted[1..wanted.len() - 1].to_owned()));
-                        descriptor = wanted.clone();
+                    // A return out of an inlined body after copies writes no line, as kotlinc has none (row 15u22f1).
+                    if unwinding && code.inline_depth() > 0 {
+                        code.hide_last_line();
                     }
-                    // A primitive returned from a function whose result is boxed (`Int?`) is boxed.
-                    let wanted = code
-                        .function_descriptor
-                        .rfind(')')
-                        .map(|close| code.function_descriptor[close + 1..].to_owned());
-                    if let Some(wanted) = wanted
-                        && !descriptor.starts_with('L')
-                        && wanted.starts_with('L')
-                        && crate::lambda::boxed(&descriptor) == wanted
-                    {
-                        crate::lambda::box_value(code, &descriptor);
-                        descriptor = wanted;
+                    if !unwinding {
+                        descriptor = cast_return_value(code, value.as_ref(), descriptor);
                     }
                     code.return_value(&descriptor);
                     if let Some(end) = return_end {
@@ -8020,9 +8224,13 @@ fn expression_inner<'a>(
                     let return_end = code.finally_above(0).then(|| code.new_label());
                     if let Some(end) = return_end {
                         unwind_finally(code, facades, 0, end)?;
-                        // The `return` marks its line after the copies (`visitReturn`, `markLineNumber`).
+                        // The `return` marks its line after the copies (`visitReturn`, `markLineNumber`), except
+                        // a return out of an inlined body, whose line kotlinc does not write (row 15u22f1).
                         if *line != 0 {
                             code.line(*line);
+                            if code.inline_depth() > 0 {
+                                code.hide_last_line();
+                            }
                         }
                     }
                     code.op(op::RETURN);
@@ -9971,6 +10179,14 @@ fn constant_instance(expr: &Expr<'_>, facades: &Module<'_>) -> Option<bool> {
         kt_front::fir::TypeOperator::NotIs => true,
         _ => return None,
     };
+    if let Expr::Const { value, ty, .. } = operand.as_ref()
+        && !matches!(
+            value,
+            kt_front::fir::Constant::String(_) | kt_front::fir::Constant::Null
+        )
+    {
+        return primitive_literal_instance(value, ty, target, negated);
+    }
     if bound_class(target).ok()? != "java/lang/String" {
         return None;
     }
@@ -9980,6 +10196,41 @@ fn constant_instance(expr: &Expr<'_>, facades: &Module<'_>) -> Option<bool> {
     };
     constant_string_text(operand, &lookup)?;
     Some(!negated)
+}
+
+/// A type check whose operand is a primitive literal (`1 is Number`).
+fn is_primitive_literal_check(expr: &Expr<'_>) -> bool {
+    matches!(expr, Expr::TypeOp { operand, .. }
+        if matches!(operand.as_ref(), Expr::Const { value, .. }
+            if !matches!(value, kt_front::fir::Constant::String(_) | kt_front::fir::Constant::Null)))
+}
+
+/// `1 is Number`, `1 is Any`, `1L is Comparable<*>`, `'c' is Int?`: kotlinc folds the type check of a primitive
+/// literal to `true` when the target is the literal's own class, `Any` or `Comparable`, or `Number` for a number
+/// (`iconst_1`). `1 is java.io.Serializable` is not folded (`Integer.valueOf; instanceof`), and a `!is` on a literal
+/// keeps its own shape, so both return `None` and are refused. Derived from kotlinc output (probe `a7d1`:
+/// `1 is Number`, `1 is Any`, `1 is Int`, `1 is Comparable<Int>`, `1 is Number?`, `1L is Number` fold).
+fn primitive_literal_instance(
+    value: &kt_front::fir::Constant,
+    ty: &Type,
+    target: &Type,
+    negated: bool,
+) -> Option<bool> {
+    use kt_front::fir::Constant;
+    if negated || matches!(value, Constant::String(_) | Constant::Null) {
+        return None;
+    }
+    let descriptor = descriptor(ty).ok()?;
+    if descriptor.len() != 1 {
+        return None;
+    }
+    let target_class = bound_class(target).ok()?;
+    let numeric = !matches!(descriptor.as_str(), "Z" | "C");
+    let folds = target_class == class_constant_name(&descriptor)
+        || target_class == "java/lang/Object"
+        || target_class == "java/lang/Comparable"
+        || (numeric && target_class == "java/lang/Number");
+    folds.then_some(true)
 }
 
 fn constant_comparison(expr: &Expr<'_>, facades: &Module<'_>) -> Option<bool> {
@@ -13275,6 +13526,13 @@ pub(crate) fn check_platform_receiver(
             false,
         ));
     }
+}
+
+/// Whether a local's value is a call on an inline call (`StringBuilder().apply { }.toString()`).
+fn chain_on_inline(value: &Expr<'_>) -> bool {
+    matches!(value, Expr::Call { function, dispatch: Some(receiver), .. }
+        if !function.flags.inline
+            && matches!(receiver.as_ref(), Expr::Call { function, .. } if function.flags.inline))
 }
 
 /// A platform value's not-null check (`IMPLICIT_NOTNULL`) holds the value in a temporary taken before
@@ -16738,6 +16996,31 @@ fn println<'a>(
         return Ok("V".to_owned());
     }
     let saved = code.save_slots();
+    // An `Int` value of an inline call that returns its type parameter `R` (`println(with("abc") { length })`)
+    // takes its result temporary before the call's expansion: kotlinc's receiver and marker come after it. The
+    // temporary is freed and taken again below, at the same slot. Derived from kotlinc output (fixture
+    // `gapinit15u14a3j1`: `astore_1` receiver, `istore_0` result).
+    // The first value (the receiver, or `with`'s receiver argument) is stored in a temporary: a local read in
+    // place (`xs.first { }`) and a function value inlined as it is (`runIt(c::code)`) are not.
+    let stored_first = |first: &Expr| {
+        !matches!(
+            first,
+            Expr::GetLocal { .. } | Expr::CallableReference { .. } | Expr::Lambda { .. }
+        )
+    };
+    let result_first = matches!(value, Expr::Call { function, dispatch, extension, args, .. }
+    if function.flags.inline
+        && matches!((&function.return_type, &function.receiver),
+            (Type::Param { id: returned, .. }, receiver)
+                if !matches!(receiver, Some(Type::Param { id, .. }) if id == returned))
+        && match extension.as_deref().or(dispatch.as_deref()) {
+            Some(first) => stored_first(first),
+            None => matches!(args.first(), Some(Argument::Value(first)) if stored_first(first)),
+        })
+        && descriptor(&value.ty()).is_ok_and(|d| d == "I");
+    if result_first {
+        code.temporary("I");
+    }
     code.println_call = std::ptr::from_ref(value) as usize;
     // The value goes to `println(Object)` as is: an inline call's result is not cast to its class
     // (derived from kotlinc output, `println(xs.maxByOrNull { it.length })`: no `checkcast String`).
@@ -16770,6 +17053,7 @@ fn println<'a>(
             if !matches!(function.origin, Origin::Java)
                 && let Ok(wanted) = descriptor(&value.ty())
                 && !wanted.starts_with('L')
+                && wanted != "V"
                 && pushed == crate::lambda::boxed(&wanted) =>
         {
             code.op(op::DUP);
@@ -16816,6 +17100,20 @@ fn println<'a>(
         // (`val t: String? = "abc"; println(t?.length)`) is folded to the plain call, and its `Int?` is boxed for
         // `println(Object)` (derived from kotlinc output, probe `q5a1`: `invokevirtual length; invokestatic valueOf`).
         box_for(code, &pushed, &value.ty())
+    } else {
+        pushed
+    };
+    // A `Unit` value that pushes nothing (`println(pick(true))` of a `Unit` function) is the `Unit` object after
+    // the call, as kotlinc pushes it: `invokestatic; getstatic kotlin/Unit.INSTANCE; getstatic System.out; swap`
+    // (derived from kotlinc output, probe `r19a`).
+    let pushed = if pushed == "V" && is_unit(&value.ty()) {
+        code.insn(Insn::Field(
+            op::GETSTATIC,
+            "kotlin/Unit".to_owned(),
+            "INSTANCE".to_owned(),
+            "Lkotlin/Unit;".to_owned(),
+        ));
+        "Lkotlin/Unit;".to_owned()
     } else {
         pushed
     };
@@ -17197,14 +17495,82 @@ fn cover_handler(
     });
 }
 
-/// The descriptor that the function returns, if it is a function's (not a lambda's) result.
-fn wanted_result_descriptor(code: &Code<'_>) -> Option<String> {
-    if code.is_lambda || !code.frames.is_empty() {
-        return None;
-    }
+/// The descriptor that the function returns (the expansion's own result is not a function's).
+fn wanted_result_descriptor_of(code: &Code<'_>) -> Option<String> {
     code.function_descriptor
         .rfind(')')
         .map(|close| code.function_descriptor[close + 1..].to_owned())
+}
+
+/// The value of a return, cast to the declared result and boxed for it: a value of a subclass or an
+/// implementation is cast, as an expression body's is (`return object : Base(..) {}`, `return sub` for `Base`);
+/// a `null` is not (derived from kotlinc output). A primitive returned from a function whose result is
+/// boxed (`Int?`) is boxed.
+fn cast_return_value(code: &mut Code<'_>, value: &Expr<'_>, mut descriptor: String) -> String {
+    let declared = code
+        .function_descriptor
+        .rfind(')')
+        .map(|close| code.function_descriptor[close + 1..].to_owned());
+    if let Some(wanted) = &declared
+        && descriptor.starts_with('L')
+        && wanted.starts_with('L')
+        && descriptor != *wanted
+        && wanted != OBJECT_DESCRIPTOR
+        && !matches!(
+            value,
+            Expr::Const {
+                value: kt_front::fir::Constant::Null,
+                ..
+            }
+        )
+    {
+        code.insn(Insn::Type(
+            op::CHECKCAST,
+            wanted[1..wanted.len() - 1].to_owned(),
+        ));
+        descriptor = wanted.clone();
+    }
+    // A primitive returned for a supertype of its box (`Any`, `Number`, `Comparable`, `Serializable`) is boxed to
+    // its own box, as kotlinc's `materializeAt` does (`return n` of an `Int` in a function returning `Any`).
+    if let Some(wanted) = declared
+        && !descriptor.starts_with(['L', '['])
+        && wanted.starts_with('L')
+    {
+        let boxed = crate::lambda::boxed(&descriptor);
+        if boxed == wanted
+            || matches!(
+                wanted.as_str(),
+                "Ljava/lang/Object;"
+                    | "Ljava/lang/Number;"
+                    | "Ljava/lang/Comparable;"
+                    | "Ljava/io/Serializable;"
+            )
+        {
+            crate::lambda::box_value(code, &descriptor);
+            descriptor = boxed;
+        }
+    }
+    descriptor
+}
+
+/// A return's value is stored in `temp`, then the `finally` blocks of the `try`s above `depth` are copied. Inside an
+/// inlined body the locals split from the store (kotlinc's `generateFinallyBlocksIfNeeded` stores the value before
+/// the copies, and the expansion's locals end at the store; derived from kotlinc output, probe `ref2`).
+fn copy_locals_from_store<'a>(
+    code: &mut Code<'a>,
+    facades: &Module<'a>,
+    descriptor: &str,
+    temp: u16,
+    depth: usize,
+    end: usize,
+) -> Result<(), String> {
+    let inlined = code.inline_depth() > 0;
+    let from = inlined.then(|| code.here());
+    code.store(descriptor, temp);
+    code.copy_local_start = from;
+    let copied = unwind_finally(code, facades, depth, end);
+    code.copy_local_start = None;
+    copied
 }
 
 /// A `break` or a `continue` to the loop at `depth` of `try_frames`: the `finally` blocks of the `try`s it
@@ -17257,8 +17623,16 @@ fn unwind_finally<'a>(
         }
         code.try_frames.truncate(index);
         let copied = finally_copy(code, facades, &finally);
-        let restart = code.here();
-        code.split_locals_at_copy(frame.open_base, start, restart);
+        // Inside an expansion the locals of the copy's gap end after the jump (kotlinc's inlined return).
+        let restart =
+            if code.frames.is_empty() && code.inline_lambda_depth == 0 && code.library_depth == 0 {
+                code.here()
+            } else {
+                end
+            };
+        let local_start = code.copy_local_start.unwrap_or(start);
+        code.split_locals_at_copy(frame.open_base, local_start, restart);
+        code.split_library_locals_at_copy(frame.id, local_start, restart);
         if let Err(error) = copied {
             result = Err(error);
             break;
@@ -19232,6 +19606,63 @@ fn check_branch(pushed: &str, result: &str) -> Result<(), String> {
     }
 }
 
+/// An `if` of type `Unit` whose branches are plain expressions (not blocks), lowered by `unit_if_branches`.
+fn is_unit_if_shape(ty: &Type, then: &Expr<'_>, otherwise: &Expr<'_>) -> bool {
+    is_unit(ty)
+        && !matches!(then, Expr::Block { .. })
+        && !matches!(otherwise, Expr::Block { .. })
+        // A branch that jumps (`continue`, `break`, `return`) is lowered by its `if`'s own path.
+        && !is_nothing(&then.ty())
+        && !is_nothing(&otherwise.ty())
+}
+
+/// The branches of a `Unit` `if` written as statements, with the join's `Unit` line (derived from kotlinc output,
+/// probes `a1`, `a2`, `r19a`): the condition jumps to the `else`, the `then` branch ends with a `goto` unless it
+/// returns, and the join's entry for the `if`'s line is written before the join label, so the `goto` to it stays.
+// Kotlin: compiler/ir/backend.jvm/codegen/src/org/jetbrains/kotlin/backend/jvm/codegen/ExpressionCodegen.kt:visitWhen
+pub(crate) fn unit_if_parts<'b, 'a>(
+    expr: &'b Expr<'a>,
+) -> Option<(&'b Expr<'a>, &'b Expr<'a>, &'b Expr<'a>, u32)> {
+    match expr {
+        Expr::If {
+            condition,
+            then,
+            otherwise: Some(otherwise),
+            ty,
+            line,
+        } if is_unit_if_shape(ty, then, otherwise) => Some((condition, then, otherwise, *line)),
+        _ => None,
+    }
+}
+
+pub(crate) fn unit_if_branches<'a>(
+    code: &mut Code<'a>,
+    facades: &Module<'a>,
+    condition: &Expr<'a>,
+    then: &Expr<'a>,
+    otherwise: &Expr<'a>,
+    line: u32,
+    join_line: bool,
+) -> Result<(), String> {
+    let else_label = code.new_label();
+    jump(code, facades, condition, else_label, false)?;
+    branch_line(code, then, None);
+    branch(code, facades, then)?;
+    let end = code.new_label();
+    if !ends_with_return(then) {
+        code.insn(Insn::Jump(op::GOTO, end));
+    }
+    code.mark(else_label);
+    branch_line(code, otherwise, Some(then_inline_call(then)));
+    branch(code, facades, otherwise)?;
+    // Two `Unit` branches write no code, so kotlinc has no entry at the join (`val w = if (c) Unit else Unit`).
+    if join_line && !(is_unit_object(then) && is_unit_object(otherwise)) {
+        code.line_again(line);
+    }
+    code.mark(end);
+    Ok(())
+}
+
 /// `if (condition) then else otherwise` as a statement. The condition jumps to the `else` (or the
 /// end) on its negation; the `then` branch ends with a `goto` unless it returns.
 fn if_statement<'a>(
@@ -19750,7 +20181,9 @@ fn jump<'a>(
     use kt_front::fir::{ComparisonOperator as Cmp, EqualityOperator as Eq};
     // A comparison of two constants is a constant: kotlinc folds it, so the jump is a `goto` or nothing.
     if let Some(holds) = constant_comparison(condition, facades)
-        .or_else(|| constant_instance(condition, facades))
+        .or_else(|| {
+            constant_instance(condition, facades).filter(|_| !is_primitive_literal_check(condition))
+        })
         .or_else(|| primitive_null_test(condition))
     {
         if holds == when_true {
@@ -20082,6 +20515,14 @@ fn jump<'a>(
         ) =>
         {
             let negated = matches!(operator, kt_front::fir::TypeOperator::NotIs);
+            // kotlinc pushes a primitive literal's check as `iconst_1` and tests it with `ifeq`, and its
+            // constant-condition pass keeps that jump; rmt's pass folds it, so the condition is refused.
+            if is_primitive_literal_check(condition) {
+                return Err(
+                    "a type check of a primitive literal in a condition is not lowered yet (row 15u14a7d1)"
+                        .to_owned(),
+                );
+            }
             instance_test(code, facades, operand, target)?;
             code.insn(Insn::Jump(
                 if when_true != negated {
@@ -21229,6 +21670,8 @@ fn statement_after<'a>(
         // row 15r19q5).
         Statement::Expr(expr) if is_unit_object(expr) => Ok(()),
         Statement::Expr(expr) => {
+            // A statement after a discarded inline call's value marks its line again, even on the same line.
+            let after_discard = code.discarded_expansion_at.take() == Some(code.line_count());
             if !is_empty_vararg_call(expr) && !is_unbound_class_return(expr) {
                 // A call after an iterator loop is marked again even on the loop's line (a `return` is not:
                 // derived from kotlinc output, probes ln and forslot15s4l `fun a`).
@@ -21237,7 +21680,7 @@ fn statement_after<'a>(
                 {
                     let mapped = code.map_line(expr.line());
                     code.line_forced(mapped);
-                } else if after_unit {
+                } else if after_unit || after_discard {
                     code.statement_line(expr.line());
                 } else {
                     code.line(expr.line());
@@ -21294,7 +21737,15 @@ fn statement_after<'a>(
             let inlined_nothing = is_nothing(&expr.ty())
                 && matches!(expr, Expr::Call { function, .. } if function.flags.inline && function.flags.body_class.is_some());
             if !inlined_nothing {
+                if pushed != "V" {
+                    code.optional_expansion_nop();
+                }
                 discard(code, &pushed);
+                if pushed != "V"
+                    && matches!(expr, Expr::Call { function, .. } if function.flags.inline)
+                {
+                    code.discarded_expansion_at = Some(code.line_count());
+                }
             }
             // A call of a function that returns `Nothing` is followed by kotlinc's exception for a
             // value that cannot come back, which ends the path.
@@ -21538,11 +21989,17 @@ fn statement_after<'a>(
                     code.keep_platform_wrapper = matches!(value, Expr::GetLocal { .. })
                         && matches!(code.types.get(id), Some(Type::Flexible(..)))
                         && platform_wrapper_primitive(value).is_some();
+                    code.local_initializer = code.stored_expansion;
+                    code.chain_inline_receiver = chain_on_inline(value);
+                    code.return_value_at = std::ptr::from_ref::<Expr<'_>>(value) as usize;
                     let pushed = if array_call {
                         expression_value(code, facades, value)
                     } else {
                         expression(code, facades, value)
                     };
+                    code.local_initializer = false;
+                    code.chain_inline_receiver = false;
+                    code.return_value_at = 0;
                     code.keep_platform_wrapper = false;
                     code.stored_expansion = false;
                     code.boxed_store = false;
@@ -22182,8 +22639,13 @@ fn set_local<'a>(
     // An inline call stored in a local is an expression of a statement, which kotlinc marks with its
     // line again after the expansion's return (`library::expand`).
     code.stored_expansion = matches!(value, Expr::Call { function, .. } if function.flags.inline);
+    // The value is the whole initializer of this local, not a link of a chain (`library::expand` takes it).
+    code.local_initializer = code.stored_expansion;
+    code.chain_inline_receiver = chain_on_inline(value);
     let pushed = expression(code, facades, value);
     code.stored_expansion = false;
+    code.local_initializer = false;
+    code.chain_inline_receiver = false;
     let mut pushed = pushed?;
     // A platform local (`var v = ai(n)`) holds its wrapper: a primitive assigned to it is boxed with
     // `valueOf`, as kotlinc has it (`bipush 7; Integer.valueOf; astore`; derived from kotlinc output, row 15r35aq9).
@@ -28023,6 +28485,12 @@ pub fn load_local<'a>(code: &mut Code<'a>, id: LocalId) -> Result<String, String
         return Ok(descriptor);
     }
     if let Some((slot, descriptor)) = code.slots.get(&id).cloned() {
+        // A `Unit` local whose initializer pushed nothing (`val r = run { Unit }`) holds the `Unit` object, read as
+        // `aload` of it (derived from kotlinc output, probe `r19q5b`).
+        if descriptor == "V" && code.types.get(&id).is_some_and(is_unit) {
+            code.load(UNIT_OBJECT, slot);
+            return Ok(UNIT_OBJECT.to_owned());
+        }
         code.load(&descriptor, slot);
         if code.boxed_locals.contains(&id) {
             // Unboxed at each use, as kotlinc reads a boxed parameter (`Integer.intValue`).

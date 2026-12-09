@@ -354,6 +354,7 @@ fn expand_with<'a>(
         return_key: body.return_key,
         return_label,
         return_descriptor,
+        try_depth: code.try_frames.len(),
         slots: std::mem::take(&mut code.slots),
         names: std::mem::take(&mut code.names),
         types: std::mem::take(&mut code.types),
@@ -819,14 +820,19 @@ pub fn invoke_lambda<'a>(
     } else {
         code::descriptor(&lambda_return).unwrap_or_else(|_| "Ljava/lang/Object;".to_owned())
     };
-    code.lambda_returns
-        .push((lambda.key, lambda_label, lambda_result.clone(), false));
+    code.lambda_returns.push((
+        lambda.key,
+        lambda_label,
+        lambda_result.clone(),
+        false,
+        code.try_frames.len(),
+    ));
     let value = if unit {
         lower_discarded(code, facades, &lambda.body).map(|()| "V".to_owned())
     } else {
         lower_value(code, facades, &lambda.body)
     };
-    let (_, _, _, returned_to) = code
+    let (_, _, _, returned_to, _) = code
         .lambda_returns
         .pop()
         .expect("the lambda's return target is pushed");

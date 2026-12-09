@@ -2753,6 +2753,15 @@ pub fn lower_function<'a>(
             // derived from kotlinc output, row 15r19q5).
             let pushed = if return_descriptor == "V" && code::is_unit_object(expression) {
                 "V".to_owned()
+            } else if let Some((condition, then, otherwise, line)) = code::unit_if_parts(expression)
+                && return_descriptor == "V"
+            {
+                // `fun pick(c: Boolean): Unit = if (c) Unit else Unit`: the branches are statements and the
+                // function returns `void` (derived from kotlinc output, probe `r19a`: `ifeq 4; 4: return`).
+                code::unit_if_branches(
+                    &mut code, facades, condition, then, otherwise, line, false,
+                )?;
+                "V".to_owned()
             } else {
                 // A platform wrapper returned for a nullable wrapper (`fun f(s: String): Int? = Integer.getInteger(s)`) is
                 // returned as it is: kotlinc has no check and no unboxing (derived from kotlinc output, probe `y25`:
@@ -2763,8 +2772,11 @@ pub fn lower_function<'a>(
                     && matches!(expression.ty(), kt_front::types::Type::Flexible(..))
                     && code::descriptor(&expression.ty())
                         .is_ok_and(|prim| crate::lambda::boxed(&prim) == return_descriptor);
+                code.return_value_at =
+                    std::ptr::from_ref::<kt_front::fir::Expr<'_>>(expression) as usize;
                 let lowered =
                     code::expression_returning(&mut code, facades, expression, return_descriptor);
+                code.return_value_at = 0;
                 code.boxed_store = false;
                 lowered?
             };
