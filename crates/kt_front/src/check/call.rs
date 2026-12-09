@@ -136,8 +136,11 @@ impl<'s, 'a> Checker<'s, 'a> {
                 self.pre_value(inner)?
             }
             // An integer literal takes the type of the parameter it is passed for, unless it has the
-            // `L` suffix, which makes it a `Long` (`f(2L)` does not choose `f(Int)`).
-            ast::Expr::Integer { text, .. } if !text.ends_with('L') => PreValue::Integer(value),
+            // `L` suffix, which makes it a `Long` (`f(2L)` does not choose `f(Int)`). An unsigned literal
+            // (`7u`) has its unsigned type from its suffix, so it is checked as a value (`f(7u)` of a `UInt`).
+            ast::Expr::Integer { text, .. } if !text.ends_with(['L', 'u', 'U']) => {
+                PreValue::Integer(value)
+            }
             ast::Expr::Prefix {
                 operator, operand, ..
             } if operator == "-"
@@ -2043,7 +2046,7 @@ impl<'s, 'a> Checker<'s, 'a> {
                     }
                 }
                 for variable in variables {
-                    inference.fix(variable)?;
+                    inference.fix_with_dependents(variable)?;
                 }
             }
             // The result variables with an equality bound from the expected type are fixed before the lambda is

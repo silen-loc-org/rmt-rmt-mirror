@@ -452,6 +452,32 @@ impl<'s, 'a> Inference<'s, 'a> {
         Ok(())
     }
 
+    /// Fixes a variable whose bounds are being read (a lambda's input). The variables whose declared
+    /// bound names it are fixed first when they are constrained: their fixed type then bounds it
+    /// (`reduce<S, T : S>` on a `List<Int>`: `T` is `Int` from the receiver, so `Int` bounds `S`).
+    /// Derived from kotlinc output (`reduce`'s `S` is `Int`, fixture `reduce15u17`); the upstream fixation
+    /// order was not read for this rule.
+    pub fn fix_with_dependents(&mut self, variable: TypeParamId) -> Result<(), String> {
+        let mut dependents = Vec::new();
+        for other in self.order.clone() {
+            if other == variable || self.fixed_type(other).is_some() {
+                continue;
+            }
+            let mut named = Vec::new();
+            for bound in self.session.type_param(other).bounds.clone() {
+                self.variables_in(&bound, &mut named);
+            }
+            if named.contains(&variable) {
+                dependents.push(other);
+            }
+        }
+        for other in dependents {
+            self.fix_if_constrained(other)?;
+        }
+        self.fix(variable)?;
+        Ok(())
+    }
+
     /// Fixes every variable that is not fixed yet, in the order they were made.
     pub fn fix_all(&mut self) -> Result<(), String> {
         for variable in self.order.clone() {

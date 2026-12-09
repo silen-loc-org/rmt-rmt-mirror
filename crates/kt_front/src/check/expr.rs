@@ -2364,6 +2364,18 @@ impl<'s, 'a> Checker<'s, 'a> {
         expected: Option<&Type>,
         function_body: bool,
     ) -> Result<Expr<'a>, String> {
+        self.block_in(block, expected, function_body, false)
+    }
+
+    /// A block whose scope stays open when `keep_scope` is set: the caller pops it. A `do { } while`
+    /// body's locals are in scope in its condition (`do { val next = i + 1 } while (next < n)`).
+    fn block_in(
+        &mut self,
+        block: &'a ast::Block,
+        expected: Option<&Type>,
+        function_body: bool,
+        keep_scope: bool,
+    ) -> Result<Expr<'a>, String> {
         self.scopes.push(LocalScope::default());
         self.flow.push(HashMap::new());
         let mut statements = Vec::new();
@@ -2394,7 +2406,9 @@ impl<'s, 'a> Checker<'s, 'a> {
             statements.push(checked);
         }
         self.flow.pop();
-        self.scopes.pop();
+        if !keep_scope {
+            self.scopes.pop();
+        }
         let ty = if function_body {
             Type::unit()
         } else {
@@ -2687,6 +2701,13 @@ impl<'s, 'a> Checker<'s, 'a> {
                         )
                     }
                     ast::LoopVariable::Destructuring(names) => {
+                        // `for ((_, _) in ..)` has no component to read, and no variable: not lowered yet.
+                        if names.iter().all(Option::is_none) {
+                            return Err(
+                                "a for loop that destructures only `_` is not lowered yet (row 15u11d)"
+                                    .to_owned(),
+                            );
+                        }
                         let id = self.declare_local(
                             "<loop>",
                             element.clone(),
@@ -2767,12 +2788,31 @@ impl<'s, 'a> Checker<'s, 'a> {
             } => {
                 let loop_key = self.key();
                 self.loops.push((loop_key, label));
-                let body = self.branch(body, None);
+                // The body's locals stay in scope in the condition, as kotlinc allows.
+                let block_body = matches!(&**body, ast::Expr::Block(_));
+                let body = match &**body {
+                    ast::Expr::Block(block) => {
+                        self.branch_depth += 1;
+                        let checked = self.block_in(block, None, false, true);
+                        self.branch_depth -= 1;
+                        checked
+                    }
+                    other => self.branch(other, None),
+                };
                 self.loops.pop();
-                let condition = self.expr(condition, Some(&Type::boolean()))?;
+                let checked = match body {
+                    Ok(body) => self
+                        .expr(condition, Some(&Type::boolean()))
+                        .map(|condition| (body, condition)),
+                    Err(error) => Err(error),
+                };
+                if block_body {
+                    self.scopes.pop();
+                }
+                let (body, condition) = checked?;
                 Statement::DoWhile {
                     loop_key,
-                    body: body?,
+                    body,
                     condition,
                     line: *line,
                 }
@@ -4235,6 +4275,10 @@ fn integer_literal<'a>(text: &str, expected: Option<&Type>, line: u32, negative:
         Some(digits) => (digits.to_owned(), true),
         None => (clean.clone(), false),
     };
+    // An unsigned literal (`5u`, `5uL`) is a `UInt` or a `ULong`, not a signed number: its value is
+    // the bits of the underlying `int` or `long` (derived from kotlinc output, fixture uprint15u13f1:
+    // `18000000000000000000uL` is `ULong.box-impl(-446744073709551616)`).
+    let unsigned = digits.ends_with(['u', 'U']);
     let digits = digits.trim_end_matches(['u', 'U']).to_owned();
     let value: i128 = if let Some(hex) = digits
         .strip_prefix("0x")
@@ -4253,6 +4297,44 @@ fn integer_literal<'a>(text: &str, expected: Option<&Type>, line: u32, negative:
     let expected_class = expected
         .and_then(|t| t.class_id())
         .map(|id| id.relative.clone());
+    // A `u` literal is a `UInt` unless it is above `UInt.MAX_VALUE` or the expected type is `ULong`
+    // (kotlinc's choice; derived from kotlinc output, fixtures uprint15u13f1 and umap15u13f2).
+    if unsigned {
+        // An unsigned literal of an expected `UByte` or `UShort` is a constant of the underlying `Byte` or `Short`.
+        match expected_class.as_deref() {
+            Some("UByte") if !long_suffix => {
+                return Expr::Const {
+                    value: Constant::Byte(value as u8 as i8),
+                    ty: Type::simple(kotlin("UByte")),
+                    line,
+                };
+            }
+            Some("UShort") if !long_suffix => {
+                return Expr::Const {
+                    value: Constant::Short(value as u16 as i16),
+                    ty: Type::simple(kotlin("UShort")),
+                    line,
+                };
+            }
+            _ => {}
+        }
+        let as_long = long_suffix
+            || expected_class.as_deref() == Some("ULong")
+            || value > i128::from(u32::MAX);
+        return if as_long {
+            Expr::Const {
+                value: Constant::Long(value as i64),
+                ty: Type::simple(kotlin("ULong")),
+                line,
+            }
+        } else {
+            Expr::Const {
+                value: Constant::Int(value as u32 as i32),
+                ty: Type::simple(kotlin("UInt")),
+                line,
+            }
+        };
+    }
     let (constant, name) = match expected_class.as_deref() {
         _ if long_suffix => (Constant::Long(value as i64), "Long"),
         Some("Long") => (Constant::Long(value as i64), "Long"),

@@ -525,6 +525,7 @@ pub fn inlined_class<'a>(
                                 alias: None,
                                 box_in_scope: true,
                                 erased_return: false,
+                                accumulator: false,
                                 call_line: None,
                                 fake_line: None,
                                 inline_only: false,
@@ -1984,10 +1985,40 @@ fn scan_boxes(insns: &[Insn], seeds: &[(u32, char)]) -> Option<BoxScan> {
         scan.unboxed.insert(*slot, *kind);
     }
     let mut stack: Vec<Option<char>> = Vec::new();
+    // The slots read as a reference before any box is stored in them. A box stored after such a read is
+    // read again around a loop (`reduce`'s accumulator: `aload 4` at the loop head, `Integer.valueOf; astore 4`
+    // at its end), which the linear scan does not follow, so the box stays.
+    let mut plain_reads: HashSet<i32> = HashSet::new();
+    // The slots whose last store was a plain reference.
+    let mut plain_stored: HashSet<i32> = HashSet::new();
+    // The slots stored since the last loop head: a read of a slot that is not stored again in the iteration
+    // reads what the previous one left (`reduce`'s accumulator). A loop head is a label that a jump after it
+    // goes back to.
+    let mut label_at: HashMap<usize, usize> = HashMap::new();
+    for (position, insn) in insns.iter().enumerate() {
+        if let Insn::Label(label) = insn {
+            label_at.insert(*label, position);
+        }
+    }
+    let loop_heads: HashSet<usize> = insns
+        .iter()
+        .enumerate()
+        .filter_map(|(position, insn)| match insn {
+            Insn::Jump(_, target) if label_at.get(target).is_some_and(|at| *at < position) => {
+                Some(*target)
+            }
+            _ => None,
+        })
+        .collect();
+    let mut stored_since_label: HashSet<i32> = HashSet::new();
     let mut index = 0;
     while index < insns.len() {
         match &insns[index] {
-            Insn::Label(_) => {}
+            Insn::Label(label) => {
+                if loop_heads.contains(label) {
+                    stored_since_label.clear();
+                }
+            }
             Insn::Op(opcode) => match *opcode {
                 op::NOP | code::OPTIONAL_NOP => {}
                 1..=15 => stack.push(None),
@@ -2040,13 +2071,21 @@ fn scan_boxes(insns: &[Insn], seeds: &[(u32, char)]) -> Option<BoxScan> {
                         record_box(&mut scan.unboxed, *slot, kind)?;
                         stack.push(Some(kind));
                     } else {
+                        if plain_stored.contains(slot) && !stored_since_label.contains(slot) {
+                            plain_reads.insert(*slot);
+                        }
                         stack.push(None);
                     }
                 }
                 op::ISTORE..=op::ASTORE => {
                     let value = stack.pop().flatten();
+                    stored_since_label.insert(*slot);
                     if *opcode == op::ASTORE {
                         if let Some(kind) = value {
+                            if plain_reads.contains(slot) {
+                                return None;
+                            }
+                            plain_stored.remove(slot);
                             boxed.insert(*slot, kind);
                             let store = match kind {
                                 'J' => op::LSTORE,
@@ -2056,6 +2095,7 @@ fn scan_boxes(insns: &[Insn], seeds: &[(u32, char)]) -> Option<BoxScan> {
                             scan.replaced[index] = Some(Insn::Var(store, *slot));
                             record_box(&mut scan.unboxed, *slot, kind)?;
                         } else {
+                            plain_stored.insert(*slot);
                             boxed.remove(slot);
                         }
                     } else if value.is_some() {
@@ -2427,6 +2467,8 @@ fn expand_call<'a>(
     let erased_argument = std::mem::take(&mut code.erased_inline_argument);
     let erased_result = std::mem::take(&mut code.erased_result);
     let erased_println = std::mem::take(&mut code.erased_println_result);
+    // The erased-box flag of an enclosing call is kept aside while this call's lambdas are lowered.
+    let outer_erased_box = std::mem::take(&mut code.lambda_erased_box);
     let call_discarded = std::mem::take(&mut code.call_discarded);
     let boxed_branch = std::mem::take(&mut code.boxed_branch);
     // An expansion of a library function is nested in the expansion of the caller's inline function too.
@@ -4877,6 +4919,19 @@ fn expand_call<'a>(
                             && crate::lambda::function_types(&param.ty)
                                 .is_ok_and(|(_, ret)| matches!(ret, Type::Param { .. }))
                     }),
+                    // The result is stored in a local that the body reads before the `invoke` (an accumulator of a
+                    // loop, `reduce`'s `accumulator`), and the call has no erased parameter of its own (`fold`'s
+                    // `initial`): the lambda's primitive result is boxed for that `Object` local.
+                    accumulator: !function.params.iter().any(|param| {
+                        !crate::lambda::is_function_type(&param.ty)
+                            && matches!(param.ty, Type::Param { .. })
+                    }) && matches!(
+                        insns.get(index + 1),
+                        Some(Insn::Var(op::ASTORE, slot))
+                            if insns[..index]
+                                .iter()
+                                .any(|insn| matches!(insn, Insn::Var(op::ALOAD, read) if read == slot))
+                    ),
                     call_line: Some(call_line),
                     invoke_line: last_virt,
                     extension: function.receiver.is_some(),
@@ -5162,6 +5217,10 @@ fn expand_call<'a>(
                         // So has a body whose call's line is before its moved receiver
                         // (`code.call_line_marked`).
                         if in_place_argument || no_return_line || call_line_marked {
+                        } else if code.lambda_erased_box {
+                            // A lambda's erased value that the caller unboxes is written with no line before the
+                            // unboxing (derived from kotlinc output: `xs.reduce { a, b -> a * b }` has its line
+                            // after the caller's `checkcast`/`intValue`, fixture `reduce15u17`).
                         } else if stack_spills.is_empty() {
                             // A field initializer's receiver expansion ends on the outer call's line.
                             code.line_again(field_receiver_line.unwrap_or(call_line));
@@ -5639,7 +5698,9 @@ fn expand_call<'a>(
             && lambda::function_types(&param.ty)
                 .is_ok_and(|(_, ret)| code::descriptor(&ret).is_ok_and(|d| d == "Z"))
     });
-    let lambda_value = !predicate_lambda && passed.iter().any(|p| matches!(p, Passed::Lambda(_)));
+    let erased_box = std::mem::replace(&mut code.lambda_erased_box, outer_erased_box);
+    let lambda_value =
+        !predicate_lambda && passed.iter().any(|p| matches!(p, Passed::Lambda(_))) && !erased_box;
     let unboxed_by_caller = receiver_cast.is_none()
         && result_cast.is_none()
         && !merges_values
@@ -6602,6 +6663,9 @@ struct LambdaHints<'h> {
     /// Whether the library's function type returns a type parameter, which the library reads as an erased
     /// `Object` (`minOf`'s `selector: (T) -> R`): a primitive value of the lambda is boxed.
     erased_return: bool,
+    /// The lambda's erased result is the accumulator of the call (no erased parameter but the lambdas'), which
+    /// the library stores in an `Object` local (`reduce`): a primitive result is boxed for that store.
+    accumulator: bool,
     /// The line of the call, which a `Unit` body's `nop` is on.
     call_line: Option<u32>,
     /// The virtual line of the `fake.kt` line that an inlined lambda's marker is on, in an `@InlineOnly` body.
@@ -6661,6 +6725,7 @@ fn inline_lambda_body<'a>(
         alias,
         box_in_scope,
         erased_return,
+        accumulator,
         call_line,
         fake_line,
         inline_only,
@@ -6844,6 +6909,9 @@ fn inline_lambda_body<'a>(
                         }) if crate::code::value_class_underlying(id).as_deref()
                             == Some(descriptor.as_str()) =>
                         {
+                            // The erased element is cast to the class first (`checkcast ULong; unbox-impl()J`, as
+                            // kotlinc reads it from `map { it.toULong() }.sumOf { it.toLong() }`; derived from kotlinc output).
+                            code.insn(Insn::Type(op::CHECKCAST, id.internal_name()));
                             code.insn(Insn::Method(
                                 op::INVOKEVIRTUAL,
                                 id.internal_name(),
@@ -7265,13 +7333,22 @@ fn inline_lambda_body<'a>(
         // An erased return (`erased_return`) is boxed even when the call is expected as the primitive.
         // The library reads an erased return's value as a reference when it casts it (`minOf`'s `checkcast
         // Comparable`); a body that returns it as it is (`let`) gets the primitive.
-        let read_erased =
-            erased_return && matches!(following.first(), Some(Insn::Type(op::CHECKCAST, _)));
+        // An erased return that is stored in an `Object` local (`reduce`'s accumulator) is boxed too.
+        let accumulated = erased_return
+            && accumulator
+            && matches!(following.first(), Some(Insn::Var(op::ASTORE, _)));
+        let read_erased = erased_return
+            && matches!(following.first(), Some(Insn::Type(op::CHECKCAST, _)))
+            || accumulated;
+        if accumulated && !result.starts_with('L') {
+            code.lambda_erased_box = true;
+        }
         let boxes = consumed == 0
             && !result.starts_with('L')
             && (expected != Some(result.as_str()) || read_erased);
+        // A value class result is boxed by its `box-impl`, as kotlinc boxes it (`map { it.toUInt() }`).
         if boxes && box_in_scope {
-            lambda::box_value(code, &result);
+            code::box_for(code, &result, &return_type);
         }
         // The library's cast of the `invoke` result (`checkcast Iterable` of `flatMap`'s transform) is
         // in the lambda's scope, before the library marks its line again (derived from kotlinc output:
@@ -7400,7 +7477,7 @@ fn inline_lambda_body<'a>(
             }
         }
         if boxes && !box_in_scope {
-            lambda::box_value(code, &result);
+            code::box_for(code, &result, &return_type);
         }
         // The result is kept in a slot while the spilled values are reloaded, as kotlinc restores
         // the stack (`restoreStackWithReturnValue`); only a reference over one value becomes a

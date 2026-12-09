@@ -537,6 +537,9 @@ pub struct Code<'a> {
     /// Whether the inline call being lowered is the value of `println` (`erased_result` there writes no
     /// line again after the expansion: kotlinc has the line already).
     pub(crate) erased_println_result: bool,
+    /// Set by an inline call's lambda whose erased result is boxed in the expansion (`reduce`'s accumulator
+    /// stored to an `Object` local): the expansion's value is that `Object`, not the lambda's primitive.
+    pub(crate) lambda_erased_box: bool,
     /// Whether the value being lowered is part of a condition that kotlinc generates as one (an
     /// elvis's left side), after which an inline call's line is written at once.
     pub(crate) inside_condition: bool,
@@ -2021,6 +2024,20 @@ impl<'a> Code<'a> {
     pub fn close_scope(&mut self, scope: Scope, label: usize) {
         for mut node in self.open.split_off(scope.open) {
             node.end = label;
+            self.holes.retain(|slot| *slot != node.index as u16);
+            self.closed.push(node);
+        }
+        self.next_slot = scope.slot;
+    }
+
+    /// Closes a scope whose variables that `read` does not name end at `unread`, the others at `label`.
+    pub fn close_scope_split(&mut self, scope: Scope, unread: usize, label: usize, read: &[i32]) {
+        for mut node in self.open.split_off(scope.open) {
+            node.end = if read.contains(&node.index) {
+                label
+            } else {
+                unread
+            };
             self.holes.retain(|slot| *slot != node.index as u16);
             self.closed.push(node);
         }
@@ -3713,6 +3730,12 @@ pub fn is_value_class_type(ty: &Type) -> bool {
     matches!(ty, Type::Class { id, nullable: false, .. } if value_class_underlying(id).is_some())
 }
 
+/// A value class over a primitive (`UInt`, `Duration`), whose values are the primitive. `Result` is a value
+/// class over an `Object`, which is a reference like any other, so it is not one.
+pub fn is_primitive_value_class(ty: &Type) -> bool {
+    is_value_class_type(ty) && descriptor(ty).is_ok_and(|d| !d.starts_with(['L', '[']))
+}
+
 /// Sets the upper bounds of the type parameters of the module, by id, for their erasure.
 pub fn set_type_param_bounds(params: &[kt_front::symbols::TypeParamData]) {
     TYPE_PARAM_BOUNDS.with(|table| {
@@ -3999,6 +4022,46 @@ fn expression_value<'a>(
             function.name
         ));
     }
+    // `toString()` of an unsigned value is `Integer.toUnsignedString` (`Long.toUnsignedString`), an intrinsic
+    // of kotlinc, not the class's `toString-impl`. Derived from kotlinc output, fixture uprint15u13f1:
+    // `u.toString()` of a `UInt` local is `iload_0; invokestatic Integer.toUnsignedString(I)`.
+    // The receiver's type decides: a `toString()` of `UInt` resolves to `Any.toString` in some calls.
+    if let Expr::Call {
+        dispatch: Some(receiver),
+        function,
+        args,
+        ..
+    } = expr
+        && let Type::Class {
+            id,
+            nullable: false,
+            ..
+        } = receiver.ty()
+        && matches!(id.internal_name().as_str(), "kotlin/UInt" | "kotlin/ULong")
+        && function.name == "toString"
+        && args.is_empty()
+    {
+        let class = id.internal_name();
+        let (wrapper, primitive) = if class == "kotlin/UInt" {
+            ("java/lang/Integer", "I")
+        } else {
+            ("java/lang/Long", "J")
+        };
+        let pushed = expression(code, facades, receiver)?;
+        if pushed != primitive {
+            return Err(format!(
+                "toString() of a {class} read as a {pushed} is not lowered yet (row 15u13f1)"
+            ));
+        }
+        code.insn(Insn::Method(
+            op::INVOKESTATIC,
+            wrapper.to_owned(),
+            "toUnsignedString".to_owned(),
+            format!("({primitive})Ljava/lang/String;"),
+            false,
+        ));
+        return Ok("Ljava/lang/String;".to_owned());
+    }
     if let Expr::Call {
         dispatch: Some(receiver),
         function,
@@ -4260,6 +4323,28 @@ fn expression_value<'a>(
                     matches!(wanted.as_str(), "I" | "Z" | "C" | "J" | "D" | "F")
                 })))
     {
+        // A value class result of an erased generic call is not a `Number`: `println` takes the `Object` as it
+        // is (kotlinc: `first(); getstatic; swap; println(Object)`, derived from kotlinc output, fixture
+        // uprint15u13f1 `println(listOf(5u).first())`); any other use reads it as `checkcast UInt; unbox-impl`.
+        if is_primitive_value_class(&expr.ty()) && pushed == OBJECT_DESCRIPTOR {
+            if code.println_call == std::ptr::from_ref(expr) as usize {
+                return Ok(OBJECT_DESCRIPTOR.to_owned());
+            }
+            let ty = expr.ty();
+            let Type::Class { id, .. } = &ty else {
+                unreachable!("a value class is a class type");
+            };
+            let underlying = value_class_underlying(id).unwrap_or_default();
+            code.insn(Insn::Type(op::CHECKCAST, id.internal_name()));
+            code.insn(Insn::Method(
+                op::INVOKEVIRTUAL,
+                id.internal_name(),
+                "unbox-impl".to_owned(),
+                format!("(){underlying}"),
+                false,
+            ));
+            return Ok(underlying);
+        }
         let wanted = descriptor(&expr.ty())?;
         if matches!(wanted.as_str(), "I" | "Z" | "C" | "J" | "D" | "F") {
             // The result of a Java generic member that is a statement is popped as the `Object` it is: kotlinc
@@ -4446,9 +4531,16 @@ fn expression_inner<'a>(
                 code.line(*line);
                 return array_of_nulls(code, facades, size, &expr.ty());
             }
-            if dispatch.is_none() && is_println(function) {
+            // `print` of a value class is written as `println` is (the box in a temporary, then
+            // `PrintStream.print(Object)`; derived from kotlinc output, `print(u)` of a `UInt` local).
+            let print_value_class = dispatch.is_none()
+                && function.name == "print"
+                && matches!(&function.owner, Owner::Package { package, .. } if package == "kotlin.io")
+                && matches!(args.as_slice(), [Argument::Value(value)] if is_primitive_value_class(&value.ty()));
+            if dispatch.is_none() && (is_println(function) || print_value_class) {
                 // `println` is an inline function: kotlinc forgets its last line after it.
-                let pushed = println(code, facades, args, *line);
+                let method = if print_value_class { "print" } else { "println" };
+                let pushed = println(code, facades, args, *line, method);
                 code.line_reset_at = Some(code.line_count());
                 return pushed;
             }
@@ -5333,10 +5425,10 @@ fn expression_inner<'a>(
             target,
             ..
         } => {
-            let descriptor = descriptor(target)?;
-            if !descriptor.starts_with('L') {
-                return Err("a safe cast to a primitive type is not lowered yet".to_owned());
-            }
+            // A safe cast to a primitive type is a cast to its wrapper, which is the result (derived from
+            // kotlinc output: `s as? Int` is `instanceof java/lang/Integer`, `checkcast java/lang/Integer`
+            // or `aconst_null`, as fixture safecastprim15u18 shows).
+            let descriptor = crate::lambda::boxed(&descriptor(target)?);
             // A computed operand is evaluated once, into a temporary that both pushes read.
             let temporary = match operand.as_ref() {
                 Expr::GetLocal { .. } => None,
@@ -6992,6 +7084,46 @@ fn is_literal_part(expr: &Expr<'_>) -> bool {
     )
 }
 
+/// The element descriptor of an array of a value class: the class itself (`UInt[]`, `[Lkotlin/UInt;`), not
+/// its underlying `int`, so its elements are boxed by `box-impl` (derived from kotlinc output, fixture
+/// uprint15u13f1 and sweep s15u13f1a: `listOf(u, 5u)`).
+fn value_class_element(ty: &Type) -> Option<String> {
+    match ty {
+        Type::Class { id, .. } if is_primitive_value_class(ty) => {
+            Some(format!("L{};", id.internal_name()))
+        }
+        _ => None,
+    }
+}
+
+/// A library value class part (`UInt`, `ULong`) of a string template, read as its underlying value, is
+/// its `toString-impl(underlying)` (`"$u"` is `UInt.toString-impl(I)`). Returns whether it was written.
+// Derived from kotlinc output, fixture uprint15u13f1: `iload_0; invokestatic UInt.toString-impl(I)`
+// alone, and `append(Object)` of the result inside a `StringBuilder`.
+fn value_class_part_to_string(code: &mut Code<'_>, part: &Expr<'_>, descriptor: &str) -> bool {
+    let Type::Class {
+        id,
+        nullable: false,
+        ..
+    } = part.ty()
+    else {
+        return false;
+    };
+    match value_class_underlying(&id) {
+        Some(underlying) if underlying == descriptor && is_primitive_value_class(&part.ty()) => {
+            code.insn(Insn::Method(
+                op::INVOKESTATIC,
+                id.internal_name(),
+                "toString-impl".to_owned(),
+                format!("({underlying})Ljava/lang/String;"),
+                false,
+            ));
+            true
+        }
+        _ => false,
+    }
+}
+
 /// A string template. A single value is `String.valueOf`; otherwise a `StringBuilder` gets each
 /// part: a one-character text as a `char`, other text as a `String`, and values by their type.
 fn template<'a>(
@@ -7021,6 +7153,10 @@ fn template<'a>(
         let descriptor = expression_keeping_wrapper(code, facades, single);
         code.template_part = 0;
         let descriptor = descriptor?;
+        // A library value class (`UInt`, `ULong`) alone is its `toString-impl`, with no `valueOf`.
+        if value_class_part_to_string(code, single, &descriptor) {
+            return Ok("Ljava/lang/String;".to_owned());
+        }
         // Kotlin: compiler/ir/backend.jvm/lower/src/org/jetbrains/kotlin/backend/jvm/lower/JvmStringConcatenationLowering.kt:normalizeArgument
         // and callToString: a Byte or Short is widened to Int (`valueOf(I)`); a primitive is its own `valueOf`.
         let parameter = match descriptor.as_str() {
@@ -7110,6 +7246,10 @@ fn template<'a>(
                     changed_line = true;
                 }
                 let mut descriptor = expression_keeping_wrapper(code, facades, other)?;
+                // A library value class part is appended as its `toString-impl` result, as an `Object`.
+                if value_class_part_to_string(code, other, &descriptor) {
+                    descriptor = OBJECT_DESCRIPTOR.to_owned();
+                }
                 // A part on another line than the template's: an `@InlineOnly` expansion on its own
                 // line ends with a `nop` on that line, which kotlinc does not write before the
                 // template's line (its `markLineNumberAfterInlineIfNeeded` only resets the last line).
@@ -10938,11 +11078,15 @@ pub(crate) fn vararg_array<'a>(
         && !matches!(inferred, Type::Param { .. } | Type::Error)
     {
         // The element type the call inferred (`CharSequence` for a `String` and a `StringBuilder`).
-        let wanted = descriptor(inferred)?;
-        if wanted.starts_with('L') || wanted.starts_with('[') {
-            wanted
+        if let Some(class) = value_class_element(inferred) {
+            class
         } else {
-            crate::lambda::boxed(&wanted)
+            let wanted = descriptor(inferred)?;
+            if wanted.starts_with('L') || wanted.starts_with('[') {
+                wanted
+            } else {
+                crate::lambda::boxed(&wanted)
+            }
         }
     } else if matches!(element, Type::Param { .. }) {
         match elements.first() {
@@ -10958,7 +11102,9 @@ pub(crate) fn vararg_array<'a>(
                 }
                 // A generic `vararg` of primitives is an array of their wrappers (`arrayOf(n)` is `Integer[]`,
                 // its `T` is a reference): the elements are boxed into it (derived from kotlinc output, row 15r35aq16).
-                if wanted.starts_with(['L', '[']) {
+                if let Some(class) = value_class_element(&first.ty()) {
+                    class
+                } else if wanted.starts_with(['L', '[']) {
                     wanted
                 } else {
                     crate::lambda::boxed(&wanted)
@@ -10966,6 +11112,8 @@ pub(crate) fn vararg_array<'a>(
             }
             None => OBJECT_DESCRIPTOR.to_owned(),
         }
+    } else if let Some(class) = value_class_element(element) {
+        class
     } else {
         descriptor(element)?
     };
@@ -11050,9 +11198,10 @@ pub(crate) fn vararg_array<'a>(
         {
             code.lines.pop();
         }
-        // A primitive stored in an array of references is boxed first.
+        // A primitive stored in an array of references is boxed first; a value class by its `box-impl`
+        // (`listOf(u, 5u)` of `UInt`s).
         if element_descriptor.starts_with('L') && !pushed.starts_with('L') {
-            crate::lambda::box_value(code, &pushed);
+            box_for(code, &pushed, &value.ty());
         }
         code.op(store);
     }
@@ -13592,14 +13741,15 @@ fn call_source_function<'a>(
     Ok(return_part)
 }
 
-/// `println(value)` on `System.out`. A parameter or local is loaded after `System.out`; an `Int`
-/// that is not one goes through a temporary local; any other value is computed first and `swap`
-/// puts the stream under it.
+/// `println(value)` on `System.out` (or `print`, with `method`). A parameter or local is loaded after
+/// `System.out`; an `Int` that is not one goes through a temporary local; any other value is computed
+/// first and `swap` puts the stream under it.
 fn println<'a>(
     code: &mut Code<'a>,
     facades: &Module<'a>,
     args: &[Argument<'a>],
     line: u32,
+    method: &str,
 ) -> Result<String, String> {
     let [Argument::Value(value)] = args else {
         return Err("println takes one argument in this back end".to_owned());
@@ -13620,7 +13770,7 @@ fn println<'a>(
         code.insn(Insn::Method(
             op::INVOKEVIRTUAL,
             "java/io/PrintStream".to_owned(),
-            "println".to_owned(),
+            method.to_owned(),
             format!("({parameter})V"),
             false,
         ));
@@ -13630,11 +13780,14 @@ fn println<'a>(
     // A custom setter's backing field is read as a value that is computed first (`getfield; istore_2`).
     // A local of a platform type of a primitive (`val x = Integer.valueOf(3)`) is unboxed to be passed, so it
     // goes through a temporary as a computed value does (kotlinc: `iload_0; istore_1; getstatic; iload_1`).
+    // A value class is printed as its `box-impl` (`println(Object)`), not as its underlying primitive,
+    // so it is never read by this fast path (derived from kotlinc output, fixture uprint15u13f1).
     if matches!(value, Expr::GetLocal { id, .. }
         if (code.slots.contains_key(id) || !code.captured_fields.contains_key(id))
             && !code.backing_field.as_ref().is_some_and(|field| field.local == *id))
         && !(matches!(value.ty(), Type::Flexible(..))
             && descriptor(&value.ty()).is_ok_and(|d| !d.starts_with('L')))
+        && !is_primitive_value_class(&value.ty())
     {
         out(code);
         let pushed = expression(code, facades, value)?;
@@ -13647,6 +13800,7 @@ fn println<'a>(
     // The value goes to `println(Object)` as is: an inline call's result is not cast to its class
     // (derived from kotlinc output, `println(xs.maxByOrNull { it.length })`: no `checkcast String`).
     code.erased_argument = matches!(value, Expr::Call { .. });
+    let entries_before = code.lines.len();
     let pushed = expression(code, facades, value);
     code.erased_argument = false;
     code.println_call = 0;
@@ -13687,6 +13841,15 @@ fn println<'a>(
         }
         _ => pushed,
     };
+    // A value class value is boxed by its `box-impl` before `println(Object)`. A local or a parameter is
+    // boxed into a temporary, as kotlinc does (`iload_0; box-impl; astore_1; getstatic; aload_1`); a computed
+    // value is boxed on the stack and swapped under the stream (`invokestatic direct; box-impl; getstatic; swap`).
+    let value_class = is_primitive_value_class(&value.ty()) && !pushed.starts_with('L');
+    let pushed = if value_class {
+        box_for(code, &pushed, &value.ty())
+    } else {
+        pushed
+    };
     // A value of a function of the module that is inlined ends with a `nop` (its expansion has a nested one or a
     // lambda), and kotlinc keeps such a value in a temporary too.
     let inlined_value = matches!(
@@ -13694,8 +13857,24 @@ fn println<'a>(
         Expr::Call { function, .. }
             if function.flags.inline
     );
+    // A value class local boxed for the call: kotlinc writes the line of the call where the inline body
+    // starts (at `getstatic`), not at the statement's start, since the box writes no line of its own. The
+    // statement's entry, written before the argument, is replaced (derived from kotlinc output, fixture uprint15u13f1).
+    let value_class_local = value_class && matches!(value, Expr::GetLocal { .. });
+    let statement_line = code.map_line(line);
+    if value_class_local
+        && code.lines.len() == entries_before
+        && code
+            .lines
+            .last()
+            .is_some_and(|&(_, entry)| entry == statement_line)
+        && code.pinned_line != Some(code.lines.len() - 1)
+    {
+        code.lines.pop();
+    }
     if is_primitive_int(&pushed)
         || matches!(pushed.as_str(), "J" | "D" | "F")
+        || value_class_local
         || (matches!(value, Expr::GetLocal { .. })
             && matches!(value.ty(), Type::Flexible(..))
             && width_one(&pushed))
@@ -13713,7 +13892,7 @@ fn println<'a>(
             // kotlinc marks the call's line again after an inline expansion (`line 2: 10` at
             // `getstatic`, derived from kotlinc output of `println("x".apply { })`).
             code.line_again(line);
-        } else if is_control_flow(value) {
+        } else if is_control_flow(value) || value_class_local {
             code.line(line);
         }
         out(code);
@@ -14394,10 +14573,15 @@ fn conditional_when<'a>(
     result: Option<&str>,
     exhaustive: bool,
     line: u32,
+    // A `when` over a subject copied to a temporary has no `nop` at its line (kotlinc's output of
+    // fixture whenin15u10 and of a multi-line probe), a subject-less `when` has one.
+    nop: bool,
 ) -> Result<(), String> {
     let end = code.new_label();
     code.line(line);
-    code.op(op::NOP);
+    if nop {
+        code.op(op::NOP);
+    }
     let else_index = branches
         .iter()
         .position(|branch| branch.conditions.is_empty());
@@ -14470,7 +14654,7 @@ fn when_expression<'a>(
     line: u32,
 ) -> Result<String, String> {
     let Some((temporary, value)) = subject else {
-        conditional_when(code, facades, branches, result, exhaustive, line)?;
+        conditional_when(code, facades, branches, result, exhaustive, line, true)?;
         return Ok(result.unwrap_or("V").to_owned());
     };
     // A `when` over a platform `Int!`/`Long!` is not lowered yet: kotlinc tests the wrapper for `null` at each
@@ -14627,6 +14811,27 @@ fn when_expression<'a>(
             (slot, descriptor)
         }
     };
+    // An `Int` subject over a local with a condition that is not a constant (`in 3..5`, `!in 6..9`) is not a
+    // switch: kotlinc copies the subject to a temporary and tests each condition in turn, as
+    // `if_icmpeq` for a constant and a materialized range value with `ifeq`/`ifne` (derived from kotlinc
+    // output: fixture whenin15u10, `iload_0; istore_1`, then `iload_1; iconst_1; if_icmpeq`).
+    if descriptor == "I"
+        && local
+        && named_subject.is_none()
+        && slot != u16::MAX
+        && branches
+            .iter()
+            .flat_map(|branch| branch.conditions.iter())
+            .any(|condition| case_value(condition, *temporary).is_err())
+    {
+        code.load("I", slot);
+        let copy = code.temporary("I");
+        code.store("I", copy);
+        code.alias(*temporary, copy, "I");
+        conditional_when(code, facades, branches, result, exhaustive, line, false)?;
+        code.free_temporaries(saved);
+        return Ok(result.unwrap_or("V").to_owned());
+    }
     // `when (p) { null -> null; else -> p.E }` over a local: the safe call `p?.E` on the subject
     // (`aload; dup; ifnull`). A named subject (`when (val q = p)`) is a copy of `p` in a slot of its
     // own, with its name, which the safe call reads.
@@ -15197,7 +15402,10 @@ fn instance_when<'a>(
                     *negated
                 }
                 InstanceCheck::Equals(object, negated) => {
-                    expression(code, facades, object)?;
+                    // A primitive constant is boxed before `areEqual` (derived from kotlinc output: `when (x: Any)
+                    // { 1 -> .. }` is `Integer.valueOf(1)`, then `Intrinsics.areEqual`; probe p5).
+                    let pushed = expression(code, facades, object)?;
+                    crate::lambda::box_value(code, &pushed);
                     code.insn(Insn::Method(
                         op::INVOKESTATIC,
                         "kotlin/jvm/internal/Intrinsics".to_owned(),
@@ -15318,7 +15526,11 @@ fn kotlin_name(ty: &Type, code: &Code<'_>, facades: &Module<'_>) -> Result<Strin
 }
 
 fn class_internal_name(ty: &Type) -> Result<String, String> {
-    descriptor(ty)?
+    // A primitive type is tested as its wrapper: `x is Int` is `instanceof java/lang/Integer` (derived
+    // from kotlinc output: `when (x) { is Int -> .. }` over an `Any` in fixture isprim15u9).
+    let descriptor = descriptor(ty)?;
+    let descriptor = crate::lambda::boxed(&descriptor);
+    descriptor
         .strip_prefix('L')
         .and_then(|rest| rest.strip_suffix(';'))
         .map(str::to_owned)
@@ -17570,6 +17782,77 @@ fn statement_after<'a>(
             code.mark(end);
             Ok(())
         }
+        // Kotlin: compiler/ir/backend.jvm/codegen/src/org/jetbrains/kotlin/backend/jvm/codegen/ExpressionCodegen.kt:visitDoWhileLoop
+        // The body starts at the head, which the condition jumps back to when it holds. `continue`
+        // goes to the condition, `break` past the loop. A body local that the condition reads ends with
+        // the loop, the others end where the condition starts (see `close_scope_split`).
+        Statement::DoWhile {
+            loop_key,
+            body,
+            condition,
+            line,
+        } => {
+            // The loop starts on its `do` line, written when it differs from the last line or an
+            // inline call reset it (`s03`: `println(i)` is inline, so `do` on line 1 is written again).
+            let head = code.here();
+            code.line_mark(*line);
+            let cont = code.new_label();
+            let end = code.new_label();
+            code.set_loop(*loop_key, cont, end);
+            let scope = match body {
+                Expr::Block { statements, .. } => {
+                    let scope = code.open_scope();
+                    block_statements(code, facades, statements)?;
+                    Some(scope)
+                }
+                // A body that is one expression (`do i++ while (..)`) is a statement: its value is
+                // not used, as in a block.
+                other => {
+                    self::statement(code, facades, &Statement::Expr(other.clone()))?;
+                    None
+                }
+            };
+            code.mark(cont);
+            // The condition's line is written when it differs from the last line, as kotlinc's
+            // `markLineNumber` does: `jump` writes it, and an entry that repeats the last line is dropped
+            // (derived from kotlinc output: `do i++ while (i < 3)` on one line, sweep `s03`).
+            // A local condition (`} while (flag)`) has no line of its own in `jump`: its mark is written here.
+            if let Expr::GetLocal { line, .. } = condition
+                && *line != 0
+            {
+                code.line_mark(*line);
+            }
+            let before = code.lines.len();
+            let last = code.lines.last().map(|&(_, line)| line);
+            let reset = code.line_reset_at == Some(code.line_count());
+            let condition_start = code.insns.len();
+            code.in_loop_condition = matches!(condition, Expr::Call { .. });
+            let jumped = jump(code, facades, condition, head, true);
+            code.in_loop_condition = false;
+            jumped?;
+            if code.lines.len() == before + 1
+                && !reset
+                && last.is_some_and(|last| last == code.lines[before].1)
+            {
+                code.lines.pop();
+            }
+            // The body's locals that the condition reads end with the loop; the others end where the
+            // condition starts (kotlinc's `endUnreferencedDoWhileLocals`, derived from kotlinc output:
+            // `val a = i + 1` in a body whose condition is `i < n` ends before the condition).
+            // Kotlin: compiler/ir/backend.jvm/codegen/src/org/jetbrains/kotlin/backend/jvm/codegen/ExpressionCodegen.kt:endUnreferencedDoWhileLocals
+            let read: Vec<i32> = code.insns[condition_start..]
+                .iter()
+                .filter_map(|insn| match insn {
+                    Insn::Var(_, slot) => Some(*slot),
+                    _ => None,
+                })
+                .collect();
+            code.mark(end);
+            if let Some(scope) = scope {
+                code.close_scope_split(scope, cont, end, &read);
+            }
+            Ok(())
+        }
         Statement::For {
             loop_key,
             variable,
@@ -17579,14 +17862,24 @@ fn statement_after<'a>(
             line,
             ..
         } => {
+            let Some(progression) = progression(code, facades, iterable)? else {
+                return element_loop(
+                    code,
+                    facades,
+                    *loop_key,
+                    *variable,
+                    iterable,
+                    destructured,
+                    body,
+                    *line,
+                );
+            };
             if !destructured.is_empty() {
                 return Err(
-                    "destructuring in a for loop is not lowered yet (row 15r45d)".to_owned(),
+                    "destructuring a progression in a for loop is not lowered yet (row 15u11b)"
+                        .to_owned(),
                 );
             }
-            let Some(progression) = progression(code, facades, iterable)? else {
-                return element_loop(code, facades, *loop_key, *variable, iterable, body, *line);
-            };
             progression_loop(
                 code,
                 facades,
@@ -17656,10 +17949,14 @@ fn statement_after<'a>(
             {
                 facades.note_source_reference(&code.owner, internal);
             }
+            let entry = code.slot_of(*temporary);
             for (id, call) in components {
-                let pushed = expression(code, facades, call)?;
-                // A generic component (`K` of a `Map.Entry`) is cast to its type, as it is stored.
-                checkcast_parameter(code, call, &pushed, &call.ty())?;
+                // A component of a `Map.Entry` is inline (`map_entry_component`).
+                if !map_entry_component(code, entry.clone(), call)? {
+                    let pushed = expression(code, facades, call)?;
+                    // A generic component (`K` of a `Map.Entry`) is cast to its type, as it is stored.
+                    checkcast_parameter(code, call, &pushed, &call.ty())?;
+                }
                 let descriptor = descriptor(&call.ty())?;
                 let slot = code.next_slot();
                 code.store(&descriptor, slot);
@@ -18871,22 +19168,313 @@ fn progression_loop<'a>(
     Ok(())
 }
 
+/// The cast of an element that `next()` returns, to the loop variable's type: a primitive is unboxed
+/// from its wrapper's supertype `Number` (or `Character`, `Boolean`), a reference is checked.
+// Kotlin: compiler/ir/backend.jvm/codegen/src/org/jetbrains/kotlin/backend/jvm/codegen/ExpressionCodegen.kt:visitVariable
+fn element_cast(code: &mut Code<'_>, element_descriptor: &str) -> Result<(), String> {
+    match element_descriptor {
+        "Ljava/lang/Object;" => {}
+        "I" | "J" | "D" | "F" | "S" | "B" => {
+            let (method, unboxed) = match element_descriptor {
+                "I" => ("intValue", "I"),
+                "J" => ("longValue", "J"),
+                "F" => ("floatValue", "F"),
+                "S" => ("shortValue", "S"),
+                "B" => ("byteValue", "B"),
+                _ => ("doubleValue", "D"),
+            };
+            code.insn(Insn::Type(op::CHECKCAST, "java/lang/Number".to_owned()));
+            code.insn(Insn::Method(
+                op::INVOKEVIRTUAL,
+                "java/lang/Number".to_owned(),
+                method.to_owned(),
+                format!("(){unboxed}"),
+                false,
+            ));
+        }
+        "C" => {
+            code.insn(Insn::Type(op::CHECKCAST, "java/lang/Character".to_owned()));
+            code.insn(Insn::Method(
+                op::INVOKEVIRTUAL,
+                "java/lang/Character".to_owned(),
+                "charValue".to_owned(),
+                "()C".to_owned(),
+                false,
+            ));
+        }
+        "Z" => {
+            code.insn(Insn::Type(op::CHECKCAST, "java/lang/Boolean".to_owned()));
+            code.insn(Insn::Method(
+                op::INVOKEVIRTUAL,
+                "java/lang/Boolean".to_owned(),
+                "booleanValue".to_owned(),
+                "()Z".to_owned(),
+                false,
+            ));
+        }
+        other if other.starts_with('L') => {
+            code.insn(Insn::Type(
+                op::CHECKCAST,
+                other[1..other.len() - 1].to_owned(),
+            ));
+        }
+        other => {
+            return Err(format!(
+                "a for loop over an element of {other} is not lowered yet (row 15r45d)"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// The receiver of `withIndex()` in a `for ((i, v) in list.withIndex())` that kotlinc lowers to an index
+/// loop: a `List` receiver and destructured components, both named or `_` (`WithIndexHandler`,
+/// `WithIndexLoopHeader`). `iterable` is the call; `destructured` its components.
+// Kotlin: compiler/ir/backend.common/src/org/jetbrains/kotlin/backend/common/lower/loops/handlers/WithIndexHandler.kt:WithIndexHandler
+// Kotlin: compiler/ir/backend.common/src/org/jetbrains/kotlin/backend/common/lower/loops/ForLoopsLowering.kt:visitBlock
+fn with_index_receiver<'a, 'b>(
+    iterable: &'b Expr<'a>,
+    destructured: &[(LocalId, Expr<'a>)],
+) -> Option<&'b Expr<'a>> {
+    let Expr::Call {
+        function,
+        extension: Some(receiver),
+        args,
+        ..
+    } = iterable
+    else {
+        return None;
+    };
+    let from_collections = matches!(&function.owner, Owner::Package { package, .. } if package == "kotlin.collections");
+    if function.name != "withIndex"
+        || !from_collections
+        || !args.is_empty()
+        || destructured.is_empty()
+        || descriptor(&receiver.ty()).ok()? != "Ljava/util/List;"
+    {
+        return None;
+    }
+    Some(receiver)
+}
+
+/// `for ((i, v) in list.withIndex())` over a `List`, as kotlinc lowers it: the underlying iterator is
+/// cast to `Iterable`, the index is a counter, `i` is a copy of it before the counter is incremented,
+/// and `v` is the element. The variables end with the loop.
+// Kotlin: compiler/ir/backend.common/src/org/jetbrains/kotlin/backend/common/lower/loops/WithIndexLoopHeader.kt:initializeIteration
+// Derived from kotlinc output for the component variables' scope and slots (`indexed` in fixture fordestr15u11).
+fn with_index_loop<'a>(
+    code: &mut Code<'a>,
+    facades: &Module<'a>,
+    loop_key: u32,
+    receiver: &Expr<'a>,
+    destructured: &[(LocalId, Expr<'a>)],
+    body: &Expr<'a>,
+    line: u32,
+) -> Result<(), String> {
+    // Both components are needed: `component1` is the index, `component2` the element.
+    let mut index_component = None;
+    let mut element_component = None;
+    for (id, call) in destructured {
+        let Expr::Call { function, .. } = call else {
+            return Err(
+                "this destructuring of a withIndex loop is not lowered yet (row 15u11a)".to_owned(),
+            );
+        };
+        match function.name.as_str() {
+            "component1" => index_component = Some((*id, call)),
+            "component2" => element_component = Some((*id, call)),
+            _ => {
+                return Err(
+                    "this destructuring of a withIndex loop is not lowered yet (row 15u11a)"
+                        .to_owned(),
+                );
+            }
+        }
+    }
+    let (Some((index_id, index_call)), Some((element_id, element_call))) =
+        (index_component, element_component)
+    else {
+        return Err(
+            "a withIndex loop with a `_` component is not lowered yet (row 15u11a)".to_owned(),
+        );
+    };
+    code.line(line);
+    let scope = code.open_scope();
+    let iterator = code.temporary("Ljava/util/Iterator;");
+    if expression(code, facades, receiver)? != "Ljava/util/List;" {
+        return Err(
+            "a withIndex loop over an iterable of another type is not lowered yet".to_owned(),
+        );
+    }
+    code.insn(Insn::Type(op::CHECKCAST, "java/lang/Iterable".to_owned()));
+    code.insn(Insn::Method(
+        op::INVOKEINTERFACE,
+        "java/lang/Iterable".to_owned(),
+        "iterator".to_owned(),
+        "()Ljava/util/Iterator;".to_owned(),
+        true,
+    ));
+    code.store("Ljava/util/Iterator;", iterator);
+    code.free_temporaries(iterator + 1);
+    let index = code.temporary("I");
+    code.push_int(0);
+    code.store("I", index);
+    let finish = code.new_label();
+    let head = code.here();
+    code.set_loop(loop_key, head, finish);
+    code.load("Ljava/util/Iterator;", iterator);
+    code.insn(Insn::Method(
+        op::INVOKEINTERFACE,
+        "java/util/Iterator".to_owned(),
+        "hasNext".to_owned(),
+        "()Z".to_owned(),
+        true,
+    ));
+    code.insn(Insn::Jump(op::IFEQ, finish));
+    // `val i = index` (when `i` is named), then `index++`.
+    code.load("I", index);
+    let index_descriptor = descriptor(&index_call.ty())?;
+    let slot = code.next_slot();
+    code.store(&index_descriptor, slot);
+    let start = code.here();
+    code.declare(index_id, &index_descriptor, start, false);
+    code.load("I", index);
+    code.push_int(1);
+    code.op(op::IADD);
+    code.store("I", index);
+    // `val v = iterator.next()`, cast to the element's type.
+    code.load("Ljava/util/Iterator;", iterator);
+    code.insn(Insn::Method(
+        op::INVOKEINTERFACE,
+        "java/util/Iterator".to_owned(),
+        "next".to_owned(),
+        "()Ljava/lang/Object;".to_owned(),
+        true,
+    ));
+    let element_descriptor = descriptor(&element_call.ty())?;
+    element_cast(code, &element_descriptor)?;
+    let slot = code.next_slot();
+    code.store(&element_descriptor, slot);
+    let start = code.here();
+    code.declare(element_id, &element_descriptor, start, false);
+    branch(code, facades, body)?;
+    code.insn(Insn::Jump(op::GOTO, head));
+    code.mark(finish);
+    code.close_scope(scope, finish);
+    Ok(())
+}
+
+/// A component of a `Map.Entry` value in a destructuring (`component1()`, `component2()`), which is inline:
+/// kotlinc calls `getKey` or `getValue` on the entry, marks the call's line after the expansion, and casts
+/// the value to the component's type (`checkcast Number; intValue`, `checkcast String`). Returns false
+/// for another value, which `expression` lowers. Derived from kotlinc output (`entries` in fixture
+/// fordestr15u11, and sweep `s15u11b`: the expansion's mark is before the cast, which `expression` would
+/// write after it). A component of a lambda parameter has no line, and is not handled here.
+// Kotlin: libraries/stdlib/src/kotlin/collections/Maps.kt:component1
+// Kotlin: compiler/ir/backend.jvm/codegen/src/org/jetbrains/kotlin/backend/jvm/codegen/LineNumberMapper.kt:markLineNumberAfterInlineIfNeeded
+pub(crate) fn map_entry_component<'a>(
+    code: &mut Code<'a>,
+    entry: (u16, String),
+    call: &Expr<'a>,
+) -> Result<bool, String> {
+    let (slot, entry_descriptor) = entry;
+    let Expr::Call { function, .. } = call else {
+        return Ok(false);
+    };
+    let method = match function.name.as_str() {
+        "component1" => "getKey",
+        "component2" => "getValue",
+        _ => return Ok(false),
+    };
+    if entry_descriptor != "Ljava/util/Map$Entry;" || call.line() == 0 {
+        return Ok(false);
+    }
+    code.load("Ljava/util/Map$Entry;", slot);
+    code.insn(Insn::Method(
+        op::INVOKEINTERFACE,
+        "java/util/Map$Entry".to_owned(),
+        method.to_owned(),
+        "()Ljava/lang/Object;".to_owned(),
+        true,
+    ));
+    code.line_again(call.line());
+    element_cast(code, &descriptor(&call.ty())?)?;
+    Ok(true)
+}
+
+/// The variable of a destructured `for` element: the element is stored in its temporary, which has no
+/// local variable table entry, and each named component is a local stored after it.
+/// Derived from kotlinc output (`entries`, `points` and `pairs` in fixture fordestr15u11).
+// Kotlin: compiler/ir/backend.jvm/codegen/src/org/jetbrains/kotlin/backend/jvm/codegen/ExpressionCodegen.kt:visitVariable
+fn destructure_element<'a>(
+    code: &mut Code<'a>,
+    facades: &Module<'a>,
+    variable: LocalId,
+    element_descriptor: &str,
+    destructured: &[(LocalId, Expr<'a>)],
+) -> Result<(), String> {
+    // The element's temporary takes a slot that the components follow.
+    let slot = code.temporary(element_descriptor);
+    code.store(element_descriptor, slot);
+    code.slots
+        .insert(variable, (slot, element_descriptor.to_owned()));
+    for (id, call) in destructured {
+        if !matches!(call, Expr::Call { .. }) {
+            return Err(
+                "this destructuring of a for loop is not lowered yet (row 15u11c)".to_owned(),
+            );
+        }
+        if !map_entry_component(code, (slot, element_descriptor.to_owned()), call)? {
+            let pushed = expression(code, facades, call)?;
+            checkcast_parameter(code, call, &pushed, &call.ty())?;
+        }
+        let descriptor = descriptor(&call.ty())?;
+        let slot = code.next_slot();
+        code.store(&descriptor, slot);
+        let start = code.here();
+        code.declare(*id, &descriptor, start, false);
+    }
+    Ok(())
+}
+
 /// A `for` over an `Iterable`, which calls its iterator, or over an array of references, which indexes
 /// it, as kotlinc compiles them. The loop variable is the element, cast to its class.
+#[allow(clippy::too_many_arguments)]
 fn element_loop<'a>(
     code: &mut Code<'a>,
     facades: &Module<'a>,
     loop_key: u32,
     variable: LocalId,
     iterable: &Expr<'a>,
+    destructured: &[(LocalId, Expr<'a>)],
     body: &Expr<'a>,
     line: u32,
 ) -> Result<(), String> {
     // A `String`, `CharSequence` or `StringBuilder` iterable is indexed, not iterated.
     if let Some(kind) = char_sequence_kind(iterable) {
+        if !destructured.is_empty() {
+            return Err(
+                "destructuring a for loop over a CharSequence is not lowered yet (row 15r45d)"
+                    .to_owned(),
+            );
+        }
         return char_sequence_loop(
             code, facades, loop_key, variable, iterable, kind, body, line,
         );
+    }
+    // `for ((i, v) in list.withIndex())` over a `List` is kotlinc's index loop (`WithIndexLoopHeader`).
+    if let Some(receiver) = with_index_receiver(iterable, destructured) {
+        return with_index_loop(code, facades, loop_key, receiver, destructured, body, line);
+    }
+    if !destructured.is_empty() {
+        let array = descriptor(&iterable.ty()).is_ok_and(|d| {
+            primitive_array_element(&d).is_some() || d.starts_with("[L") || d.starts_with("[[")
+        }) || matches!(&iterable.ty(), Type::Class { id, .. } if id.internal_name() == "kotlin/Array");
+        if array {
+            return Err(
+                "destructuring a for loop over an array is not lowered yet (row 15u11b)".to_owned(),
+            );
+        }
     }
     code.line(line);
     let scope = code.open_scope();
@@ -18910,7 +19498,21 @@ fn element_loop<'a>(
         },
         _ => return Err("a for loop over this iterable is not lowered yet".to_owned()),
     };
-    let element_descriptor = descriptor(&element)?;
+    // A `Map` is iterated by its entries: `Map.iterator()` is an inline extension, so kotlinc calls
+    // `entrySet().iterator()` and the element is a `Map.Entry` (derived from kotlinc output, `entries`
+    // in fixture fordestr15u11).
+    // Kotlin: libraries/stdlib/src/kotlin/collections/Maps.kt:iterator
+    let map = descriptor(&ty).is_ok_and(|d| d == "Ljava/util/Map;");
+    let element_descriptor = if map {
+        "Ljava/util/Map$Entry;".to_owned()
+    } else {
+        descriptor(&element)?
+    };
+    // Another map class (`HashMap`) has no `iterator` of its own in its class: its `Map.iterator()`
+    // extension is inline, which is not lowered yet (row 15u11e).
+    if !map && descriptor(&ty).is_ok_and(|d| d.ends_with("Map;")) {
+        return Err("a for loop over this map class is not lowered yet (row 15u11e)".to_owned());
+    }
     let finish = code.new_label();
     if is_array {
         let array_descriptor = descriptor(&ty)?;
@@ -19005,18 +19607,37 @@ fn element_loop<'a>(
             );
         }
         code.free_temporaries(iterator + 1);
-        let (opcode, owner, interface) = if owner_is_interface(facades, &class) {
-            (op::INVOKEINTERFACE, jvm_name(&class.internal_name()), true)
+        if map {
+            code.insn(Insn::Method(
+                op::INVOKEINTERFACE,
+                "java/util/Map".to_owned(),
+                "entrySet".to_owned(),
+                "()Ljava/util/Set;".to_owned(),
+                true,
+            ));
+            code.insn(Insn::Method(
+                op::INVOKEINTERFACE,
+                "java/util/Set".to_owned(),
+                "iterator".to_owned(),
+                "()Ljava/util/Iterator;".to_owned(),
+                true,
+            ));
+            // The inline expansion ends on the `for` line again (kotlinc's `markLineNumber`).
+            code.line_again(line);
         } else {
-            (op::INVOKEVIRTUAL, jvm_name(&class.internal_name()), false)
-        };
-        code.insn(Insn::Method(
-            opcode,
-            owner,
-            "iterator".to_owned(),
-            "()Ljava/util/Iterator;".to_owned(),
-            interface,
-        ));
+            let (opcode, owner, interface) = if owner_is_interface(facades, &class) {
+                (op::INVOKEINTERFACE, jvm_name(&class.internal_name()), true)
+            } else {
+                (op::INVOKEVIRTUAL, jvm_name(&class.internal_name()), false)
+            };
+            code.insn(Insn::Method(
+                opcode,
+                owner,
+                "iterator".to_owned(),
+                "()Ljava/util/Iterator;".to_owned(),
+                interface,
+            ));
+        }
         code.store("Ljava/util/Iterator;", iterator);
         let head = code.here();
         code.set_loop(loop_key, head, finish);
@@ -19040,64 +19661,33 @@ fn element_loop<'a>(
         // A primitive element is unboxed from its wrapper's supertype `Number` (or `Character`,
         // `Boolean`), as kotlinc does (`checkcast Number; intValue`).
         // Kotlin: compiler/ir/backend.jvm/codegen/src/org/jetbrains/kotlin/backend/jvm/codegen/ExpressionCodegen.kt:visitVariable
-        match element_descriptor.as_str() {
-            "Ljava/lang/Object;" => {}
-            "I" | "J" | "D" | "F" | "S" | "B" => {
-                let (method, unboxed) = match element_descriptor.as_str() {
-                    "I" => ("intValue", "I"),
-                    "J" => ("longValue", "J"),
-                    "F" => ("floatValue", "F"),
-                    "S" => ("shortValue", "S"),
-                    "B" => ("byteValue", "B"),
-                    _ => ("doubleValue", "D"),
-                };
-                code.insn(Insn::Type(op::CHECKCAST, "java/lang/Number".to_owned()));
-                code.insn(Insn::Method(
-                    op::INVOKEVIRTUAL,
-                    "java/lang/Number".to_owned(),
-                    method.to_owned(),
-                    format!("(){unboxed}"),
-                    false,
-                ));
-            }
-            "C" => {
-                code.insn(Insn::Type(op::CHECKCAST, "java/lang/Character".to_owned()));
-                code.insn(Insn::Method(
-                    op::INVOKEVIRTUAL,
-                    "java/lang/Character".to_owned(),
-                    "charValue".to_owned(),
-                    "()C".to_owned(),
-                    false,
-                ));
-            }
-            "Z" => {
-                code.insn(Insn::Type(op::CHECKCAST, "java/lang/Boolean".to_owned()));
-                code.insn(Insn::Method(
-                    op::INVOKEVIRTUAL,
-                    "java/lang/Boolean".to_owned(),
-                    "booleanValue".to_owned(),
-                    "()Z".to_owned(),
-                    false,
-                ));
-            }
-            other if other.starts_with('L') => {
-                code.insn(Insn::Type(
-                    op::CHECKCAST,
-                    other[1..other.len() - 1].to_owned(),
-                ));
-            }
-            other => {
-                return Err(format!(
-                    "a for loop over an element of {other} is not lowered yet (row 15r45d)"
-                ));
-            }
+        // A value class element (`UInt`) is unboxed by its `unbox-impl`, not as a `Number`, which it is not
+        // (derived from kotlinc output, fixture uprint15u13f1: `for (v in xs.map { it.toUInt() })`).
+        if is_primitive_value_class(&element) {
+            let Type::Class { id, .. } = &element else {
+                unreachable!("a value class element is a class type");
+            };
+            code.insn(Insn::Type(op::CHECKCAST, id.internal_name()));
+            code.insn(Insn::Method(
+                op::INVOKEVIRTUAL,
+                id.internal_name(),
+                "unbox-impl".to_owned(),
+                format!("(){element_descriptor}"),
+                false,
+            ));
+        } else {
+            element_cast(code, &element_descriptor)?;
         }
         let inner = code.open_scope();
-        let slot = code.next_slot();
-        code.store(&element_descriptor, slot);
-        let start = code.here();
-        name_inline_local(code, variable);
-        code.declare(variable, &element_descriptor, start, false);
+        if destructured.is_empty() {
+            let slot = code.next_slot();
+            code.store(&element_descriptor, slot);
+            let start = code.here();
+            name_inline_local(code, variable);
+            code.declare(variable, &element_descriptor, start, false);
+        } else {
+            destructure_element(code, facades, variable, &element_descriptor, destructured)?;
+        }
         let back = match tail_if(body) {
             Some(tail) => loop_tail_if(code, facades, tail, head)?,
             None => {
@@ -20020,6 +20610,18 @@ fn to_string_receiver<'b, 'a>(expr: &'b Expr<'a>) -> Option<&'b Expr<'a>> {
     if matches!(function.origin, kt_front::symbols::Origin::Java)
         && matches!(&function.owner, Owner::Class(class) if class.internal_name() != "java/lang/Object")
     {
+        return None;
+    }
+    // The `toString()` of an unsigned value is the class's own call, not `Any.toString`: kotlinc keeps it
+    // (`u.toString() + "x"` is `Integer.toUnsignedString(I)`, appended as a `String`; derived from kotlinc output,
+    // fixture uprint15u13f1 and sweep s15u13f1a).
+    if dispatch.as_deref().is_some_and(|receiver| {
+        matches!(
+            receiver.ty(),
+            Type::Class { id, nullable: false, .. }
+                if matches!(id.internal_name().as_str(), "kotlin/UInt" | "kotlin/ULong")
+        )
+    }) {
         return None;
     }
     match (dispatch.as_deref(), extension.as_deref(), &function.owner) {

@@ -252,7 +252,24 @@ pub fn set_library_value_class(internal: &str, underlying: Type) {
     });
 }
 
-/// The underlying type of a value class read from a library, by internal name.
+/// The underlying type of a value class read from a library, by internal name. The unsigned types of
+/// the stdlib are known before they are read: a literal (`5u`) is typed by them without a lookup.
 pub fn library_value_class(internal: &str) -> Option<Type> {
-    LIBRARY_VALUE_CLASSES.with(|table| table.borrow().get(internal).cloned())
+    LIBRARY_VALUE_CLASSES
+        .with(|table| table.borrow().get(internal).cloned())
+        .or_else(|| unsigned_underlying(internal))
+}
+
+/// The underlying type of an unsigned class of the stdlib (`UInt(val data: Int)`, `ULong(val data: Long)`).
+// Derived from the kotlin-stdlib 2.4.21 jar: `javap -p kotlin.UInt` has `private final int data`, and likewise
+// `long` for `ULong`, `byte` for `UByte`, `short` for `UShort`.
+fn unsigned_underlying(internal: &str) -> Option<Type> {
+    let name = match internal {
+        "kotlin/UInt" => "Int",
+        "kotlin/ULong" => "Long",
+        "kotlin/UByte" => "Byte",
+        "kotlin/UShort" => "Short",
+        _ => return None,
+    };
+    Some(Type::simple(crate::names::ClassId::new("kotlin", name)))
 }

@@ -640,6 +640,13 @@ pub(crate) fn checkcast_result(
         box_value(code, pushed);
         return Ok(());
     }
+    // A primitive result of another class (`it.a` for a `Comparable<*>?` result) is boxed, then cast to the
+    // result class as a reference is (derived from kotlinc output: `compareBy({ it.a })` has `Integer.valueOf`
+    // then `checkcast Comparable`).
+    if !pushed.starts_with('L') && wanted.starts_with('L') && boxed(pushed) != pushed {
+        box_value(code, pushed);
+        return checkcast_result(code, &boxed(pushed), wanted);
+    }
     if !(pushed.starts_with('L') && wanted.starts_with('L')) {
         return Err("a lambda body does not have the type of its function type".to_owned());
     }
