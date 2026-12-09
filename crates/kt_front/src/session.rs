@@ -743,6 +743,9 @@ impl<'a> Session<'a> {
         let mut scope = scope.clone();
         let type_params = self.meta_type_params(&function.type_parameters, &mut scope);
         let flags = function.flags;
+        // A function with a reified type parameter is inline: kotlinc rejects `reified` elsewhere, and
+        // a library's `isArrayOf` is stored without the inline flag (row 15u24).
+        let reified = type_params.iter().any(|id| self.type_param(*id).reified);
         FunctionSymbol {
             name: function.name.clone(),
             owner,
@@ -760,7 +763,7 @@ impl<'a> Session<'a> {
             visibility: visibility_of(m::visibility(flags)),
             modality: modality_of(m::modality(flags)),
             flags: FunctionFlags {
-                inline: m::function_flags::is_inline(flags),
+                inline: m::function_flags::is_inline(flags) || reified,
                 operator: m::function_flags::is_operator(flags),
                 infix: m::function_flags::is_infix(flags),
                 suspend: m::function_flags::is_suspend(flags),

@@ -450,6 +450,24 @@ pub fn kotlin_to_java(id: &ClassId) -> Option<&'static str> {
         ("kotlin.collections", "ListIterator" | "MutableListIterator") => "java/util/ListIterator",
         ("kotlin.collections", "Map" | "MutableMap") => "java/util/Map",
         ("kotlin.collections", "Map.Entry" | "MutableMap.MutableEntry") => "java/util/Map$Entry",
+        // Kotlin: core/compiler.common.jvm/src/org/jetbrains/kotlin/builtins/jvm/JavaToKotlinClassMap.kt:init
+        ("kotlin.concurrent.atomics", "AtomicInt") => "java/util/concurrent/atomic/AtomicInteger",
+        ("kotlin.concurrent.atomics", "AtomicLong") => "java/util/concurrent/atomic/AtomicLong",
+        ("kotlin.concurrent.atomics", "AtomicBoolean") => {
+            "java/util/concurrent/atomic/AtomicBoolean"
+        }
+        ("kotlin.concurrent.atomics", "AtomicReference") => {
+            "java/util/concurrent/atomic/AtomicReference"
+        }
+        ("kotlin.concurrent.atomics", "AtomicIntArray") => {
+            "java/util/concurrent/atomic/AtomicIntegerArray"
+        }
+        ("kotlin.concurrent.atomics", "AtomicLongArray") => {
+            "java/util/concurrent/atomic/AtomicLongArray"
+        }
+        ("kotlin.concurrent.atomics", "AtomicArray") => {
+            "java/util/concurrent/atomic/AtomicReferenceArray"
+        }
         _ => return None,
     })
 }

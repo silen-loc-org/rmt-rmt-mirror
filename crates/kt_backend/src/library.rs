@@ -1623,43 +1623,99 @@ pub(crate) fn property_lambda<'a>(
     })
 }
 
-/// The arrays of a library body that are made for a reified type parameter: kotlinc's
-/// `reifiedOperationMarker` (operation 0, `arrayOfNulls<T>`) before its `anewarray` becomes an
-/// `anewarray` of the call's type argument, which is `element`.
-fn reified_arrays(insns: &[Insn], element: Option<&Type>) -> Vec<Insn> {
-    let Some(element) = element.and_then(|ty| code::descriptor(ty).ok()) else {
-        return insns.to_vec();
-    };
-    let element = element
-        .strip_prefix('L')
-        .and_then(|rest| rest.strip_suffix(';'))
-        .map(str::to_owned)
-        .unwrap_or(element);
+/// The `reifiedOperationMarker` calls of a library body, each replaced by the call's type argument, as
+/// kotlinc's `ReifiedTypeInliner` does when it inlines the body. The marker's string names the reified
+/// parameter, which is `type_args` at its position in `function`. `arrayOfNulls<T>` and `Array<T>()`
+/// (operation 0) are an `anewarray` of the argument, `is T` (operation 3) an `instanceof` of its class,
+/// and `T::class.java` (operation 4) the class constant. Any other marker, or one that names no reified
+/// parameter of `function`, is refused: the call would throw `UnsupportedOperationException` at run time
+/// (row 15u24).
+// Kotlin: compiler/backend/src/org/jetbrains/kotlin/codegen/inline/ReifiedTypeInliner.kt:processReifyMarker
+fn reified_markers(
+    facades: &Module<'_>,
+    function: &FunctionSymbol<'_>,
+    insns: &[Insn],
+    type_args: &[Type],
+) -> Result<Vec<Insn>, String> {
+    // A body with a lambda object of its own (`Sequence.filterIsInstance`'s `filter { is R }`, the class
+    // `$filterIsInstance$1`) keeps its marker in that class, which kotlinc inlines and rmt does not.
+    let reified = function
+        .type_params
+        .iter()
+        .any(|id| facades.is_reified(*id));
+    if reified
+        && insns.iter().any(|insn| match insn {
+            Insn::Field(op::GETSTATIC, owner, _, _) | Insn::Type(op::NEW, owner) => {
+                owner.contains('$')
+            }
+            _ => false,
+        })
+    {
+        return Err(format!(
+            "{}: a reified inline function with a lambda object is not lowered yet (row 15u24)",
+            function.name
+        ));
+    }
     let mut out = Vec::with_capacity(insns.len());
     let mut index = 0;
     while index < insns.len() {
-        if let (
-            Insn::Op(op::ICONST_0),
-            Some(Insn::Ldc(Constant::String(marker))),
-            Some(Insn::Method(op::INVOKESTATIC, owner, name, _, _)),
-            Some(Insn::Type(op::ANEWARRAY, _)),
-        ) = (
-            &insns[index],
-            insns.get(index + 1),
-            insns.get(index + 2),
-            insns.get(index + 3),
-        ) && marker.ends_with('?')
+        if let Insn::Op(opcode) = &insns[index]
+            && (op::ICONST_0..=op::ICONST_5).contains(opcode)
+            && let Some(Insn::Ldc(Constant::String(marker))) = insns.get(index + 1)
+            && let Some(Insn::Method(op::INVOKESTATIC, owner, name, _, _)) = insns.get(index + 2)
             && owner == INTRINSICS
             && name == "reifiedOperationMarker"
         {
-            out.push(Insn::Type(op::ANEWARRAY, element.clone()));
-            index += 4;
+            let operation = opcode - op::ICONST_0;
+            let refused = || {
+                format!(
+                    "{}: a reified marker {operation} of {marker} is not lowered yet (row 15u24)",
+                    function.name
+                )
+            };
+            let stripped = marker.strip_suffix('?').unwrap_or(marker);
+            let argument = function
+                .type_params
+                .iter()
+                .position(|id| {
+                    facades.is_reified(*id)
+                        && facades.type_param_name(*id).as_deref() == Some(stripped)
+                })
+                .and_then(|position| type_args.get(position))
+                .ok_or_else(refused)?;
+            // `JAVA_CLASS` (operation 4): the body's `Object` class constant, cast to `Class`, is the class.
+            let class_constant = match (insns.get(index + 3), insns.get(index + 4)) {
+                (
+                    Some(Insn::Ldc(Constant::Class(object))),
+                    Some(Insn::Type(op::CHECKCAST, class)),
+                ) if object == "java/lang/Object" && class == "java/lang/Class" => {
+                    Some(code::class_literal_name(argument)?)
+                }
+                _ => None,
+            };
+            match (operation, insns.get(index + 3), class_constant) {
+                (0, Some(Insn::Type(op::ANEWARRAY, _)), _) => {
+                    out.push(Insn::Type(op::ANEWARRAY, code::bound_class(argument)?));
+                    index += 4;
+                }
+                (3, Some(Insn::Type(op::INSTANCEOF, object)), _)
+                    if object == "java/lang/Object" && !code::is_nullable(argument) =>
+                {
+                    out.push(Insn::Type(op::INSTANCEOF, code::bound_class(argument)?));
+                    index += 4;
+                }
+                (4, _, Some(name)) => {
+                    out.push(Insn::Ldc(Constant::Class(name)));
+                    index += 5;
+                }
+                _ => return Err(refused()),
+            }
             continue;
         }
         out.push(insns[index].clone());
         index += 1;
     }
-    out
+    Ok(out)
 }
 
 /// The number of local variable slots that a library method uses, from its instructions and tables.
@@ -2073,6 +2129,12 @@ fn scan_boxes(insns: &[Insn], seeds: &[u32]) -> Option<BoxScan> {
             }
             Insn::Jump(opcode, _) => {
                 match *opcode {
+                    // A boxed value that a `goto` carries to its join (`if (c) boxed else other`, a
+                    // `getOrDefault` of an `Int`) is read after the join with other values too: the
+                    // linear scan does not follow it, so the boxes stay, as kotlinc keeps them.
+                    // Derived from kotlinc output (`Result.getOrDefault` of an `Int`: `Integer.valueOf`
+                    // is kept and the join is `checkcast Number; intValue`).
+                    op::GOTO if stack.iter().any(|boxed| *boxed) => return None,
                     op::GOTO => stack.clear(),
                     153..=158 | 198 | 199 => take_plain(&mut stack, 1)?,
                     159..=166 => take_plain(&mut stack, 2)?,
@@ -4125,7 +4187,7 @@ fn expand_call<'a>(
         code,
         facades,
         function,
-        reified_arrays(&library.code.insns, type_args.first()),
+        reified_markers(facades, function, &library.code.insns, type_args)?,
         &lambda_slots,
     );
     // An `@InlineOnly` body keeps no locals, so the marker of a lambda inlined into it (`require`'s
@@ -5304,6 +5366,51 @@ fn expand_call<'a>(
         }
         index += 1;
     }
+    // An `int` that the expansion leaves in a local and the caller reads (`iload`) is no `Number`: the caller's
+    // unboxing (`checkcast Number; intValue`) after it goes. Derived from kotlinc output (probe `inlpair15u23`,
+    // `xs.sumBy { it * 2 }`: the lambda's `Int` result is stored and loaded with no unboxing). The pattern is
+    // invalid bytecode whatever the box scan does, so it is removed before the scan.
+    {
+        let mut removed_flags: Option<Vec<bool>> = None;
+        code.rewrite_insns_from(emit_start, |region| {
+            let mut removed = vec![false; region.len()];
+            let mut out = Vec::with_capacity(region.len());
+            // The next instruction after `from` that is not a label (labels stay where they are).
+            let next = |from: usize| {
+                (from + 1..region.len()).find(|&j| !matches!(region[j], Insn::Label(_)))
+            };
+            let mut index = 0;
+            while index < region.len() {
+                if removed[index] {
+                    index += 1;
+                    continue;
+                }
+                out.push(region[index].clone());
+                if let Insn::Var(op::ILOAD, _) = &region[index]
+                    && let Some(cast) = next(index)
+                    && let Some(call) = next(cast)
+                    && let Insn::Type(op::CHECKCAST, class) = &region[cast]
+                    && let Insn::Method(op::INVOKEVIRTUAL, owner, name, desc, _) = &region[call]
+                    && class == "java/lang/Number"
+                    && owner == "java/lang/Number"
+                    && name == "intValue"
+                    && desc == "()I"
+                {
+                    removed[cast] = true;
+                    removed[call] = true;
+                }
+                index += 1;
+            }
+            if !removed.iter().any(|&flag| flag) {
+                return None;
+            }
+            removed_flags = Some(removed);
+            Some(out)
+        });
+        if let Some(removed) = removed_flags {
+            code.shift_sites_after_removal(emit_start, &removed);
+        }
+    }
     let mut trailing_unbox = false;
     {
         let mut removed_flags: Option<Vec<bool>> = None;
@@ -5592,6 +5699,12 @@ fn expand_call<'a>(
                 && !(function.name == "let"
                     && !passed.iter().any(|p| matches!(p, Passed::Lambda(_)))) =>
         {
+            // An erased `T` result (`Result<Int>.getOrThrow()`) that the call is expected as an `Int` stays an
+            // `Object`: the caller reads it from its wrapper (`checkcast Number; intValue`), as kotlinc
+            // does, with the line that goes with the unboxing. A lambda's value is left to the call's use.
+            if !passed.iter().any(|p| matches!(p, Passed::Lambda(_))) && expected != "V" {
+                return Ok(OBJECT.to_owned());
+            }
             Ok(expected.to_owned())
         }
         // A function that returns its receiver (`also`) leaves the receiver on the stack, of the class it

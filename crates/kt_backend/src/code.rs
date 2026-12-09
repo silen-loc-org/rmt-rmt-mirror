@@ -3602,8 +3602,33 @@ fn renamed_builtin_method(function: &FunctionSymbol<'_>) -> Option<&'static str>
         ("kotlin/Number", "toLong") => Some("longValue"),
         ("kotlin/Number", "toFloat") => Some("floatValue"),
         ("kotlin/Number", "toDouble") => Some("doubleValue"),
+        (
+            "kotlin/concurrent/atomics/AtomicInt"
+            | "kotlin/concurrent/atomics/AtomicLong"
+            | "kotlin/concurrent/atomics/AtomicBoolean"
+            | "kotlin/concurrent/atomics/AtomicReference"
+            | "kotlin/concurrent/atomics/AtomicIntArray"
+            | "kotlin/concurrent/atomics/AtomicLongArray"
+            | "kotlin/concurrent/atomics/AtomicArray",
+            _,
+        ) => atomic_jvm_name(function.name.as_str()),
         _ => None,
     }
+}
+
+/// The JDK name of a member of a mapped atomic class (`AtomicInt.load()` is `AtomicInteger.get()`).
+// Kotlin: core/compiler.common.jvm/src/org/jetbrains/kotlin/load/java/SpecialGenericSignatures.kt:NAME_AND_SIGNATURE_TO_JVM_REPRESENTATION_NAME_MAP
+fn atomic_jvm_name(name: &str) -> Option<&'static str> {
+    Some(match name {
+        "load" | "loadAt" => "get",
+        "store" | "storeAt" => "set",
+        "exchange" | "exchangeAt" => "getAndSet",
+        "compareAndSetAt" => "compareAndSet",
+        "compareAndExchangeAt" => "compareAndExchange",
+        "fetchAndAdd" | "fetchAndAddAt" => "getAndAdd",
+        "addAndFetch" | "addAndFetchAt" => "addAndGet",
+        _ => return None,
+    })
 }
 
 /// The JVM name of a function: its name, with the mangling suffix when a parameter is a value class
@@ -3911,11 +3936,48 @@ pub fn expression<'a>(
     expression_value(code, facades, expr)
 }
 
+/// The atomic shapes that are not lowered yet, with their row: the value of an inline `fetchAndUpdate` or
+/// `updateAndFetch` of an `Int` or `Long` atomic is unboxed from an `Object` it never has (VerifyError, a panic in
+/// `frame.rs` for `Long`), and the `AtomicArray(size) { .. }` factory is `reified`, so it is not inlined.
+fn unsupported_atomic_call(function: &FunctionSymbol<'_>) -> Option<&'static str> {
+    let Owner::Package { package, .. } = &function.owner else {
+        return None;
+    };
+    if package != "kotlin.concurrent.atomics" {
+        return None;
+    }
+    match (function.name.as_str(), &function.receiver) {
+        (
+            "fetchAndUpdate" | "updateAndFetch" | "fetchAndUpdateAt" | "updateAndFetchAt",
+            Some(Type::Class { id, .. }),
+        ) if matches!(
+            id.internal_name().as_str(),
+            "kotlin/concurrent/atomics/AtomicInt"
+                | "kotlin/concurrent/atomics/AtomicLong"
+                | "kotlin/concurrent/atomics/AtomicIntArray"
+                | "kotlin/concurrent/atomics/AtomicLongArray"
+        ) =>
+        {
+            Some("15u3c1")
+        }
+        ("AtomicArray" | "AtomicIntArray" | "AtomicLongArray", None) => Some("15u3c2"),
+        _ => None,
+    }
+}
+
 fn expression_value<'a>(
     code: &mut Code<'a>,
     facades: &Module<'a>,
     expr: &Expr<'a>,
 ) -> Result<String, String> {
+    if let Expr::Call { function, .. } = expr
+        && let Some(row) = unsupported_atomic_call(function)
+    {
+        return Err(format!(
+            "`{}` of an atomic is not lowered yet (roadmap row {row})",
+            function.name
+        ));
+    }
     if let Expr::Call {
         dispatch: Some(receiver),
         function,
@@ -10100,6 +10162,18 @@ fn get_property<'a>(
 
 /// The JVM method of a built-in collection property that is not named by its getter.
 fn special_builtin_getter(class: &ClassId, name: &str) -> Option<&'static str> {
+    // The size of an atomic array is the JDK's `length()`.
+    // Kotlin: core/compiler.common.jvm/src/org/jetbrains/kotlin/load/java/SpecialGenericSignatures.kt (the atomics of its JVM builtins)
+    if name == "size"
+        && matches!(
+            class.internal_name().as_str(),
+            "kotlin/concurrent/atomics/AtomicIntArray"
+                | "kotlin/concurrent/atomics/AtomicLongArray"
+                | "kotlin/concurrent/atomics/AtomicArray"
+        )
+    {
+        return Some("length");
+    }
     if !matches!(
         class.internal_name().as_str(),
         "kotlin/collections/Map" | "kotlin/collections/MutableMap"
@@ -12576,6 +12650,7 @@ fn call_member<'a>(
     args: &[Argument<'a>],
     call_line: u32,
 ) -> Result<String, String> {
+    refuse_reified_call(facades, function)?;
     if function.flags.jvm_static && facades.companion_of(owner).is_none() {
         // A `@JvmStatic` member of an object is a static method: the object is not passed.
         return call_static_member(code, facades, function, args, call_line);
@@ -12730,6 +12805,18 @@ fn call_member<'a>(
             owner = declaring.internal_name();
         }
     }
+    // `compareAndExchange` of an atomic is the stdlib's static `AtomicIntrinsicsKt.compareAndExchange`
+    // (the JDK method is not used), with the receiver as its first parameter.
+    // Kotlin: libraries/stdlib/jvm/src/kotlin/concurrent/internal/AtomicIntrinsics.kt:compareAndExchange
+    if mask == 0
+        && opcode == op::INVOKEVIRTUAL
+        && name == "compareAndExchange"
+        && matches!(&function.owner, Owner::Class(declaring) if declaring.internal_name().starts_with("kotlin/concurrent/atomics/"))
+    {
+        descriptor = format!("(L{owner};{}", &descriptor[1..]);
+        opcode = op::INVOKESTATIC;
+        owner = "kotlin/concurrent/internal/AtomicIntrinsicsKt".to_owned();
+    }
     if mask != 0 {
         if opcode == op::INVOKESPECIAL {
             return Err(format!(
@@ -12833,6 +12920,7 @@ fn call_member_extension<'a>(
     args: &[Argument<'a>],
     call_line: u32,
 ) -> Result<String, String> {
+    refuse_reified_call(facades, function)?;
     let Owner::Class(declaring) = &function.owner else {
         return Err(format!(
             "{}: a member of a class is expected",
@@ -13002,6 +13090,7 @@ fn call_static_member<'a>(
     args: &[Argument<'a>],
     call_line: u32,
 ) -> Result<String, String> {
+    refuse_reified_call(facades, function)?;
     let Owner::Class(declaring) = &function.owner else {
         return Err(format!(
             "{}: a member of a class is expected",
@@ -13068,6 +13157,23 @@ fn java_member_descriptor(function: &FunctionSymbol<'_>) -> Result<String, Strin
 
 /// A library extension function: a static method of its facade whose first parameter is the
 /// receiver. The receiver is passed as the parameter's type, cast when it is a subclass of it.
+/// A call that is not inlined must not reach a function with a reified type parameter: its body is a stub
+/// that throws `UnsupportedOperationException` at run time, and kotlinc always inlines it.
+fn refuse_reified_call(facades: &Module<'_>, function: &FunctionSymbol<'_>) -> Result<(), String> {
+    if function.flags.inline
+        && function
+            .type_params
+            .iter()
+            .any(|id| facades.is_reified(*id))
+    {
+        return Err(format!(
+            "{}: a call of a reified inline function that is not inlined is not lowered yet (row 15u24)",
+            function.name
+        ));
+    }
+    Ok(())
+}
+
 fn call_static_extension<'a>(
     code: &mut Code<'a>,
     facades: &Module<'a>,
@@ -13077,6 +13183,7 @@ fn call_static_extension<'a>(
     args: &[Argument<'a>],
     call_line: u32,
 ) -> Result<String, String> {
+    refuse_reified_call(facades, function)?;
     let receiver_type = function.receiver.as_ref().ok_or_else(|| {
         format!(
             "{}: an extension function has a receiver type",
@@ -13115,7 +13222,17 @@ fn call_static_extension<'a>(
     if let Some(saved) = check_slots {
         code.free_temporaries(saved);
     }
-    let pushed = pushed?;
+    let mut pushed = pushed?;
+    // A primitive receiver of an erased type parameter or a reference type is boxed, as `push_argument`
+    // boxes a primitive for an object parameter (`a to a * a`, `a.to(3)` on an `Int`: the `Pair` takes
+    // `Integer`s). Derived from kotlinc output (probe `inlpair15u23`); the upstream rule was not fetched.
+    if !pushed.starts_with('L')
+        && !pushed.starts_with('[')
+        && pushed != "V"
+        && wanted.starts_with('L')
+    {
+        pushed = box_for(code, &pushed, &receiver.ty());
+    }
     check_platform_local(code, receiver, receiver_type);
     // A type-parameter receiver is not checked (`Duration.between(..).coerceAtLeast(..)`); derived from
     // kotlinc output (probe `genrecv15s8s`), the upstream rule was not fetched.
@@ -13208,6 +13325,7 @@ fn call_companion_static<'a>(
     args: &[Argument<'a>],
     call_line: u32,
 ) -> Result<String, String> {
+    refuse_reified_call(facades, function)?;
     let (outer, field) = facades
         .companion_of(companion)
         .ok_or_else(|| format!("{}: a companion is expected", function.name))?;
@@ -13364,6 +13482,7 @@ fn call_static<'a>(
     args: &[Argument<'a>],
     call_line: u32,
 ) -> Result<String, String> {
+    refuse_reified_call(facades, function)?;
     let mask = arguments_with_lines(code, facades, function, args, call_line, true, true)?;
     no_defaults(mask, &function.name)?;
     let descriptor = java_member_descriptor(function)?;
@@ -13572,7 +13691,7 @@ fn println<'a>(
         code.load(&pushed, temporary);
     } else {
         if !width_one(&pushed) {
-            return Err("println of a long or double is not lowered yet".to_owned());
+            return Err("println of a long or double is not lowered yet (row 15u22c)".to_owned());
         }
         out(code);
         code.op(op::SWAP);
@@ -16277,8 +16396,17 @@ fn emit_reified_marker(code: &mut Code<'_>, operation: i32, name: &str) {
     ));
 }
 
+/// The name of the `Class` constant of a class literal of a type: a primitive is its wrapper, and a value
+/// class is its own class.
+pub(crate) fn class_literal_name(argument: &Type) -> Result<String, String> {
+    match argument {
+        Type::Class { id, .. } if value_class_underlying(id).is_some() => Ok(id.internal_name()),
+        _ => Ok(class_constant_name(&descriptor(argument)?)),
+    }
+}
+
 /// The class of a reified type argument: a primitive is its wrapper (`Int` is `java/lang/Integer`).
-fn bound_class(argument: &Type) -> Result<String, String> {
+pub(crate) fn bound_class(argument: &Type) -> Result<String, String> {
     let descriptor = descriptor(argument)?;
     if descriptor.starts_with('L') {
         class_internal_name(argument)
@@ -19231,6 +19359,22 @@ pub fn jvm_name(internal: &str) -> String {
     }
     match internal {
         "kotlin/Any" => "java/lang/Object",
+        // Kotlin: core/compiler.common.jvm/src/org/jetbrains/kotlin/builtins/jvm/JavaToKotlinClassMap.kt:init
+        "kotlin/concurrent/atomics/AtomicInt" => "java/util/concurrent/atomic/AtomicInteger",
+        "kotlin/concurrent/atomics/AtomicLong" => "java/util/concurrent/atomic/AtomicLong",
+        "kotlin/concurrent/atomics/AtomicBoolean" => "java/util/concurrent/atomic/AtomicBoolean",
+        "kotlin/concurrent/atomics/AtomicReference" => {
+            "java/util/concurrent/atomic/AtomicReference"
+        }
+        "kotlin/concurrent/atomics/AtomicIntArray" => {
+            "java/util/concurrent/atomic/AtomicIntegerArray"
+        }
+        "kotlin/concurrent/atomics/AtomicLongArray" => {
+            "java/util/concurrent/atomic/AtomicLongArray"
+        }
+        "kotlin/concurrent/atomics/AtomicArray" => {
+            "java/util/concurrent/atomic/AtomicReferenceArray"
+        }
         "kotlin/collections/List" | "kotlin/collections/MutableList" => "java/util/List",
         "kotlin/collections/Collection" | "kotlin/collections/MutableCollection" => {
             "java/util/Collection"

@@ -3062,6 +3062,18 @@ pub fn lower_function<'a>(
             || boxed_result
             || platform_wrapper_result(&symbol.return_type)
             || nullable_primitive(&symbol.return_type)
+            // An atomic's JVM class is not the one the metadata's class mapper gives it (`AtomicInt` is
+            // `AtomicInteger`), so the signature is written.
+            // Kotlin: compiler/fir/fir2ir/jvm-backend/src/org/jetbrains/kotlin/fir/backend/jvm/FirJvmSerializerExtension.kt:requiresFunctionSignature
+            || symbol
+                .receiver
+                .iter()
+                .chain(symbol.params.iter().map(|p| &p.ty))
+                .chain(std::iter::once(&symbol.return_type))
+                .any(|ty| {
+                    ty.class_id()
+                        .is_some_and(|id| id.package == "kotlin.concurrent.atomics")
+                })
             || (symbol
                 .declaration
                 .is_some_and(|decl| decl.return_type.is_none())

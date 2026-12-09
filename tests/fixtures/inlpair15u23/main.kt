@@ -1,0 +1,22 @@
+fun main() {
+    val xs = listOf(1, 2, 3, 4, 5)
+    println(xs.zipWithNext { a, b -> b - a })
+    println(xs.partition { it > 2 })
+    println(xs.associate { it to it * it }[3])
+    val a = 2
+    println(a.to(a))
+    println(a.to(a * a))
+    val ys = listOf(1, 2, 3, 4)
+    println(ys.sumBy { it * 2 })
+    println(ys.windowed(2) { it.sum() })
+    println(ys.fold(0) { acc, x -> acc + x })
+    println(ys.foldIndexed(0) { i, acc, x -> acc + i * x })
+    println(ys.associateBy { it * 2 })
+    println(ys.associateWith { it * 2 })
+    println(ys.filterIndexed { i, x -> i > 0 && x > 1 })
+    println(ys.count { it > 1 })
+    println(ys.zip(ys) { p, q -> p + q })
+    println(ys.zipWithNext())
+    println(ys.fold(1) { acc, x -> acc * x })
+    println(ys.zipWithNext { p, q -> p * q })
+}
