@@ -3328,6 +3328,20 @@ pub fn lower_function<'a>(
                         ));
                     }
                 }
+                // A platform value of a reified class (`E::class.java.name`) returned from a reified function is cast to
+                // the return class after its check (derived from kotlinc output, probes `q1` `a1`, `a2`, `a6`: `inline fun
+                // <reified E : Any> a1(): String = E::class.java.name` is `dup; ldc; checkNotNullExpressionValue;
+                // checkcast String; areturn`); a non-reified `Class<T>` value is not (`a3`, `a5`).
+                if symbol.type_params.iter().any(|id| facades.is_reified(*id))
+                    && platform_on_reified_class(expression)
+                    && return_descriptor.starts_with('L')
+                    && return_descriptor != "Ljava/lang/Object;"
+                {
+                    code.insn(Insn::Type(
+                        op::CHECKCAST,
+                        return_descriptor[1..return_descriptor.len() - 1].to_owned(),
+                    ));
+                }
                 platform_checked = true;
             }
             if code::is_nothing(&expression.ty()) {
@@ -3456,10 +3470,13 @@ pub fn lower_function<'a>(
     }
     let code_node = code.finish(end);
 
-    // kotlinc writes no nullability annotations on the members of an anonymous object.
+    // kotlinc writes no nullability annotations on the members of an anonymous object, nor of a local
+    // class (derived from kotlinc output, probes `lc1`, `k2`: `Tick.next` and `Tick.label` have none).
     // (derived from kotlinc output: an enum entry's body is annotated, `E$A.toString` of probe `en1`.)
-    let annotated = !instance
-        .is_some_and(|class| facades.is_anonymous(class) && !facades.is_enum_entry_body(class));
+    let annotated = !instance.is_some_and(|class| {
+        (facades.is_anonymous(class) && !facades.is_enum_entry_body(class))
+            || facades.is_declared_local(class)
+    });
     // A function with a reified type parameter is synthetic, and kotlinc does not annotate it.
     let reified = symbol.type_params.iter().any(|id| facades.is_reified(*id));
     // Kotlin: compiler/ir/backend.jvm/codegen/src/org/jetbrains/kotlin/backend/jvm/codegen/FunctionCodegen.kt:calculateMethodFlags
@@ -3789,8 +3806,10 @@ pub fn lower_function<'a>(
                 .chain(symbol.params.iter().map(|p| &p.ty))
                 .chain(std::iter::once(&symbol.return_type))
                 .any(|ty| {
-                    ty.class_id()
-                        .is_some_and(|id| facades.is_anonymous(&id.internal_name()))
+                    ty.class_id().is_some_and(|id| {
+                        facades.is_anonymous(&id.internal_name())
+                            || facades.is_declared_local(&id.internal_name())
+                    })
                 })
             || boxed_result
             || platform_wrapper_result(&symbol.return_type)
@@ -4200,4 +4219,29 @@ pub(crate) fn nullable_primitive(ty: &kt_front::types::Type) -> bool {
                     "Int" | "Long" | "Boolean" | "Char" | "Double" | "Float" | "Short" | "Byte"
                 )
     )
+}
+
+/// Whether a value is read from the class of a reified type parameter (`E::class.java.name`, `E::class.java.getName()`):
+/// its receiver chain ends at a class literal of a type parameter.
+fn platform_on_reified_class(expr: &Expr<'_>) -> bool {
+    match expr {
+        Expr::ClassLiteral {
+            class: kt_front::types::Type::Param { .. },
+            bound: None,
+            ..
+        } => true,
+        Expr::GetProperty {
+            dispatch: Some(receiver),
+            ..
+        }
+        | Expr::GetProperty {
+            extension: Some(receiver),
+            ..
+        }
+        | Expr::Call {
+            dispatch: Some(receiver),
+            ..
+        } => platform_on_reified_class(receiver),
+        _ => false,
+    }
 }

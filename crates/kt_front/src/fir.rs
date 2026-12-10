@@ -462,6 +462,9 @@ pub enum Expr<'a> {
 #[derive(Clone)]
 pub enum Statement<'a> {
     Expr(Expr<'a>),
+    /// A local class declaration: its class is checked before the function, and the declaration
+    /// itself emits no code.
+    LocalClass,
     /// `val`/`var` with its initializer.
     Local {
         id: LocalId,

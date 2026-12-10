@@ -150,6 +150,26 @@ impl StringTable {
         index
     }
 
+    /// Index of the name of a local class declared in a function body (`MainKt$countDown$Tick`): a
+    /// plain string, with no class id operation, as kotlinc writes it. An anonymous class keeps the
+    /// `class_name_index` form. Derived from kotlinc output (probe `lc1`).
+    pub fn local_class_name_index(&mut self, class_name: &str) -> i32 {
+        let anonymous = class_name.rsplit('$').next().is_some_and(|last| {
+            class_name.contains('$') && last.starts_with(|c: char| c.is_ascii_digit())
+        });
+        if anonymous {
+            return self.class_name_index(class_name);
+        }
+        if let Some(&index) = self.indices.get(class_name) {
+            return index;
+        }
+        self.push_string(class_name.to_owned());
+        self.records.push(Record::default());
+        let index = i32::try_from(self.strings.len() - 1).expect("string table overflow");
+        self.indices.insert(class_name.to_owned(), index);
+        index
+    }
+
     /// Index of a class name in JVM internal form, such as `kotlin/Unit`.
     pub fn class_name_index(&mut self, class_name: &str) -> i32 {
         if let Some(&index) = self.indices.get(class_name) {

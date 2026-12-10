@@ -2953,8 +2953,31 @@ impl<'s, 'a> Checker<'s, 'a> {
                 }
             }
             ast::Statement::Declaration(ast::Declaration::Class(class)) => {
-                self.error(class.line, "local classes are not supported yet");
-                Statement::Expr(Checker::error_expr(class.line))
+                // A registered local class is checked before its function (`check_file`); here it is only
+                // in scope from its declaration on, and the declaration emits no code (derived from kotlinc
+                // output, probe `lc1`: the function's code has only `new MainKt$countDown$Tick`).
+                match self
+                    .session
+                    .module
+                    .local_classes
+                    .get(&std::ptr::from_ref(class.as_ref()))
+                    .cloned()
+                {
+                    Some(id) => {
+                        let name = crate::module::class_name(class).to_owned();
+                        if let Some(scope) = self.scopes.last_mut() {
+                            scope.classes.insert(name, id);
+                        }
+                        Statement::LocalClass
+                    }
+                    None => {
+                        self.error(
+                            class.line,
+                            "a local class is lowered only when it is a plain class declared directly in a top-level function body (row 15u37d4)",
+                        );
+                        Statement::Expr(Checker::error_expr(class.line))
+                    }
+                }
             }
             ast::Statement::Declaration(ast::Declaration::TypeAlias(alias)) => {
                 self.error(alias.line, "local typealiases are not supported");

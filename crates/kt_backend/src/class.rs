@@ -65,6 +65,9 @@ fn outer_chain(
     Ok(chain)
 }
 
+/// The `LOCAL` visibility of a local class, in the class flags of its metadata (`5 << 1`).
+const LOCAL_VISIBILITY: i32 = 5 << 1;
+
 pub fn class<'a>(
     checked: &CheckedClass<'a>,
     companion: Option<&CheckedClass<'a>>,
@@ -142,7 +145,7 @@ pub fn class<'a>(
             sealed_subclasses,
         );
     }
-    if symbol.visibility == Visibility::Local {
+    if symbol.visibility == Visibility::Local && !facades.is_declared_local(&name) {
         return anonymous_class(checked, source_file, facades, module);
     }
     if symbol.kind == ClassKind::Enum {
@@ -176,6 +179,8 @@ pub fn class<'a>(
     // A private class is package-private in the class file (no `public`), with the private
     // visibility in its metadata.
     let private = symbol.visibility == Visibility::Private;
+    // A local class of a function is public in its class file (kotlinc writes `public final`).
+    let declared_local = symbol.visibility == Visibility::Local && facades.is_declared_local(&name);
     // An inner class keeps its outer instance in `this$0`.
     let outer_name = if symbol.is_inner {
         // An inner class of a generic class needs the outer type's `Signature` on its constructor and `this$0`,
@@ -197,7 +202,8 @@ pub fn class<'a>(
         || !(symbol.modality == Modality::Final || open || abstract_class)
         || !(symbol.visibility == Visibility::Public
             || symbol.visibility == Visibility::Internal
-            || private)
+            || private
+            || declared_local)
         || !symbol.enum_entries.is_empty()
         || (superclass.is_some() && !matches!(checked.super_call, Some(Expr::New { .. })))
     {
@@ -209,8 +215,12 @@ pub fn class<'a>(
         .clone()
         .unwrap_or_else(|| "java/lang/Object".to_owned());
     // An internal class is public in the class file, and internal in its metadata (visibility 0).
+    // A local class of a function has the visibility `LOCAL` in its metadata (derived from kotlinc
+    // output, probe `lc1`: class flags `10`; upstream core/metadata/src/metadata.proto:Visibility, LOCAL = 5).
     let visibility = if private {
         PRIVATE_VISIBILITY
+    } else if declared_local {
+        LOCAL_VISIBILITY
     } else if symbol.visibility == Visibility::Internal {
         0
     } else {
@@ -493,7 +503,8 @@ pub fn class<'a>(
             field_descriptor: delegate_field.clone().or_else(|| {
                 (has_field
                     && (field_descriptor_written(&property.ty, &descriptor)
-                        || anonymous_class_type(&property.ty)))
+                        || (anonymous_class_type(&property.ty)
+                            || local_class_type(&property.ty, facades))))
                 .then(|| descriptor.clone())
             }),
             // A `var` sets the `IS_VAR` flag. A `val` with a literal initializer sets `HAS_CONSTANT`,
@@ -1598,16 +1609,46 @@ pub fn class<'a>(
         &symbol.nested,
         module,
         0,
-        false,
+        // A local class keeps its plain name in the metadata (`MainKt$countDown$Tick`).
+        facades.is_declared_local(&name),
         &class_names,
         None,
         &class_meta_annotations,
         facades.inner_outers(),
     );
+    // A local class of a function names the file facade and the function (`EnclosingMethod`); kotlinc
+    // writes the function's JVM descriptor (derived from kotlinc output, probe `lc1`: `MainKt.countDown`).
+    let local_outer = if facades.is_declared_local(&name) {
+        let enclosing = checked
+            .enclosing
+            .as_ref()
+            .ok_or_else(|| format!("class {name}: a local class without its enclosing function"))?;
+        let kt_front::symbols::Origin::Source { file } = enclosing.origin else {
+            return Err(format!("class {name}: a local class of a library function"));
+        };
+        Some((
+            facades.facade_of(file).to_owned(),
+            Some((
+                code::method_name(enclosing),
+                code::function_descriptor(enclosing)?,
+            )),
+        ))
+    } else {
+        None
+    };
     // The class itself when it is nested, then the nested classes of the class in declaration order.
     let mut inner_classes: Vec<InnerClassNode> = Vec::new();
     if symbol.is_inner {
         inner_classes.push(nested_entry(symbol));
+    } else if facades.is_declared_local(&name) {
+        // A local class lists itself, with its simple name and no outer class (derived from kotlinc
+        // output, probe `lc1`; `noparen` probe: a class that no code of its own refers to).
+        inner_classes.push(InnerClassNode {
+            name: name.clone(),
+            outer: None,
+            inner: Some(symbol.id.short_name().to_owned()),
+            access: op::ACC_PUBLIC | op::ACC_STATIC | op::ACC_FINAL,
+        });
     } else if symbol.id.relative.contains('.') {
         inner_classes.push(inner_class_entry(&symbol.id));
     }
@@ -1633,6 +1674,17 @@ pub fn class<'a>(
     // it when it lowers the class's private constructor access, after the other methods (derived from
     // kotlinc output, fixture `r15u37m_sealed_ctor`: `describe()` bridge, then `Shape(DefaultConstructorMarker)`).
     methods.extend(sealed_marker);
+    // kotlinc writes no nullability annotations in a local class (derived from kotlinc output, probes
+    // `lc1`, `k2`, `props`: no `@NotNull` on a getter, a method or a field of it).
+    if facades.is_declared_local(&name) {
+        for method in &mut methods {
+            method.invisible_annotations.clear();
+            method.invisible_parameter_annotations.clear();
+        }
+        for field in &mut fields {
+            field.invisible_annotations.clear();
+        }
+    }
     Ok(ClassNode {
         version: JAVA_8_MAJOR_VERSION,
         access: {
@@ -1657,7 +1709,7 @@ pub fn class<'a>(
         interfaces: interfaces.clone(),
         source_file: Some(source_file.to_owned()),
         source_debug: None,
-        outer: None,
+        outer: local_outer,
         copy_order: false,
         header_outer: None,
         inner_classes,
@@ -6772,7 +6824,8 @@ fn companion_class<'a>(
                     // the class id maps to another descriptor (`field_descriptor_written`).
                     // Kotlin: compiler/fir/fir2ir/jvm-backend/src/org/jetbrains/kotlin/fir/backend/jvm/FirJvmSerializerExtension.kt:requiresPropertySignature
                     field_descriptor: (crate::mangle::is_value(&property.ty)
-                        || anonymous_class_type(&property.ty)
+                        || (anonymous_class_type(&property.ty)
+                            || local_class_type(&property.ty, facades))
                         || field_descriptor_written(&property.ty, &descriptor))
                     .then(|| descriptor.clone()),
                     // A `@JvmField` with a constant initializer (`"empty"`) also has `HAS_CONSTANT`.
@@ -12218,4 +12271,11 @@ fn class_mapper_lite_table(name: &str) -> Option<String> {
 /// Whether a type is an anonymous object's class (`Spec$hidden$1`), which the field's descriptor names.
 fn anonymous_class_type(ty: &Type) -> bool {
     matches!(ty, Type::Class { id, .. } if id.relative.rsplit('$').next().is_some_and(|last| last.chars().all(|c| c.is_ascii_digit())) && id.relative.contains('$'))
+}
+
+/// A local class of a function does not map back to its JVM name either: a property of that type
+/// writes its field descriptor (derived from kotlinc output, probe `rec`: `val next: Node?` has the
+/// field descriptor `LRecKt$f$Node;`).
+fn local_class_type(ty: &Type, facades: &Module<'_>) -> bool {
+    matches!(ty, Type::Class { id, .. } if facades.is_declared_local(&id.internal_name()))
 }

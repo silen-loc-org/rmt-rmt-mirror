@@ -1895,11 +1895,17 @@ impl<'a> Session<'a> {
                 .map(|p| TypeArg::Type(Variance::Invariant, Type::param(*p)))
                 .collect(),
         );
+        // A local class of a function is local, as an anonymous object is (kotlinc's `Visibility.LOCAL`).
+        let visibility = if self.module.local_simple_names.contains_key(id) {
+            Visibility::Local
+        } else {
+            visibility_of_modifiers(modifiers, Visibility::Public)
+        };
         let skeleton = ClassSymbol {
             id: id.clone(),
             kind,
             modality,
-            visibility: visibility_of_modifiers(modifiers, Visibility::Public),
+            visibility,
             is_data: modifiers.has("data"),
             is_inner: modifiers.has("inner"),
             is_value: modifiers.has("value"),

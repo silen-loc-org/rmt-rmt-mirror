@@ -230,6 +230,8 @@ pub struct Module<'a> {
     boxed_members: std::collections::HashSet<(String, String, String)>,
     /// The internal names of the anonymous objects of the module.
     anonymous: std::collections::HashSet<String>,
+    /// The internal names of the local classes declared in function bodies.
+    declared_local: std::collections::HashSet<String>,
     /// The subclasses of enum entries with a body. They are local classes, and kotlinc annotates their members
     /// (`E$A.toString` has `@NotNull`), unlike an anonymous object's.
     enum_entry_bodies: HashSet<String>,
@@ -430,12 +432,14 @@ impl<'a> Module<'a> {
                 (class.symbol.id.internal_name(), outer)
             })
             .collect();
+        // A local class of a function is local too, but is not an anonymous object.
         let anonymous = check
             .classes
             .iter()
             .flatten()
             .filter(|class| class.symbol.visibility == kt_front::symbols::Visibility::Local)
             .map(|class| class.symbol.id.internal_name())
+            .filter(|name| !check.local_classes.contains(name))
             .collect();
         let enum_entry_bodies = check
             .classes
@@ -783,6 +787,7 @@ impl<'a> Module<'a> {
             own_nullary,
             boxed_members,
             anonymous,
+            declared_local: check.local_classes.clone(),
             enum_entry_bodies,
             synthetic: RefCell::new(Vec::new()),
             creations: RefCell::new(HashMap::new()),
@@ -1181,6 +1186,11 @@ impl<'a> Module<'a> {
     /// Whether a class is an anonymous object of the module.
     pub fn is_anonymous(&self, internal: &str) -> bool {
         self.anonymous.contains(internal)
+    }
+
+    /// Whether a class is a local class declared in a function body (not an anonymous object).
+    pub fn is_declared_local(&self, internal: &str) -> bool {
+        self.declared_local.contains(internal)
     }
 
     /// Whether a class is the subclass of an enum entry with a body.

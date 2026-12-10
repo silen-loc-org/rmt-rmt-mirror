@@ -3,8 +3,8 @@
 use std::collections::{HashMap, HashSet};
 
 use kt_parse::ast::{
-    ClassDeclaration, ClassKind, Declaration, File, FunctionDeclaration, Member,
-    PropertyDeclaration, TypeAliasDeclaration,
+    ClassDeclaration, ClassKind, Declaration, File, FunctionBody, FunctionDeclaration, Member,
+    PropertyDeclaration, Statement, TypeAliasDeclaration,
 };
 
 use crate::names::ClassId;
@@ -113,6 +113,38 @@ pub struct SourceModule<'a> {
     pub functions: HashMap<String, Vec<(usize, &'a FunctionDeclaration)>>,
     /// Top-level properties by package, with their files.
     pub properties: HashMap<String, Vec<(usize, &'a PropertyDeclaration)>>,
+    /// The local classes declared directly in the body of a top-level function, by declaration.
+    /// Each is a source class named `<facade>$<function>.<Name>` (its JVM name is
+    /// `<facade>$<function>$<Name>`, kotlinc's name for a local class).
+    pub local_classes: HashMap<*const ClassDeclaration, ClassId>,
+    /// The simple name of each local class, by its id (`Tick` for `MainKt$countDown.Tick`).
+    pub local_simple_names: HashMap<ClassId, String>,
+}
+
+/// A local class that is lowered: a plain `class` with no modifiers, type parameters or supertypes,
+/// and no nested class, companion or enum entry in its body. Other local classes stay refused.
+fn plain_local_class(class: &ClassDeclaration) -> bool {
+    class.kind == ClassKind::Class
+        && class.modifiers.keywords.is_empty()
+        && class.modifiers.annotations.is_empty()
+        && class.type_parameters.is_empty()
+        && class.constraints.is_empty()
+        && class.supertypes.is_empty()
+        && class
+            .primary_constructor
+            .as_ref()
+            .is_none_or(|primary| primary.parameters.iter().all(|p| p.default.is_none()))
+        && class.body.as_ref().is_none_or(|body| {
+            body.enum_entries.is_empty()
+                && body.members.iter().all(|m| match m {
+                    Member::Declaration(Declaration::Class(_)) => false,
+                    // A member with a default value (`$default` of the class) is not lowered yet.
+                    Member::Declaration(Declaration::Function(f)) => {
+                        f.parameters.iter().all(|p| p.default.is_none())
+                    }
+                    _ => true,
+                })
+        })
 }
 
 /// The name kotlinc gives an unnamed `companion object`.
@@ -134,6 +166,8 @@ impl<'a> SourceModule<'a> {
             typealias_declarations: HashMap::new(),
             functions: HashMap::new(),
             properties: HashMap::new(),
+            local_classes: HashMap::new(),
+            local_simple_names: HashMap::new(),
         };
         for (index, source) in files.iter().enumerate() {
             let package = source.package();
@@ -164,6 +198,7 @@ impl<'a> SourceModule<'a> {
                         if let Some(name) = &function.name {
                             module.callables.insert((package.clone(), name.clone()));
                         }
+                        module.add_local_classes(index, source, function);
                         module
                             .functions
                             .entry(package.clone())
@@ -184,6 +219,78 @@ impl<'a> SourceModule<'a> {
             }
         }
         module
+    }
+
+    /// Registers the local classes declared directly in a top-level function's block body
+    /// (`fun countDown() { class Tick(..) {..} }`). A class with a nested class, or a name that
+    /// another local class of the same function has, is not registered (it stays refused).
+    fn add_local_classes(
+        &mut self,
+        file: usize,
+        source: &SourceFile,
+        function: &'a FunctionDeclaration,
+    ) {
+        let Some(FunctionBody::Block(block)) = &function.body else {
+            return;
+        };
+        let Some(function_name) = &function.name else {
+            return;
+        };
+        // An inline, suspend or tail-recursive function, or one with a default value, is not lowered
+        // with a local class yet (kotlinc's copies and `$default` methods are not measured).
+        if ["inline", "suspend", "tailrec"]
+            .iter()
+            .any(|k| function.modifiers.keywords.iter().any(|m| m == k))
+            || function.parameters.iter().any(|p| p.default.is_some())
+        {
+            return;
+        }
+        let package = source.package();
+        let facade = source.facade_simple_name();
+        let mut names: HashSet<&str> = HashSet::new();
+        for statement in &block.statements {
+            let Statement::Declaration(Declaration::Class(class)) = statement else {
+                continue;
+            };
+            let simple = class_name(class);
+            if !plain_local_class(class) || !names.insert(simple) {
+                continue;
+            }
+            let id = ClassId::new(
+                package.clone(),
+                format!("{facade}${function_name}.{simple}"),
+            );
+            self.local_classes
+                .insert(std::ptr::from_ref(class.as_ref()), id.clone());
+            self.local_simple_names
+                .insert(id.clone(), simple.to_owned());
+            self.add_class(file, class, id, None);
+        }
+    }
+
+    /// The ids of the local classes declared directly in a function's block body.
+    pub fn local_class_ids(&self, function: &FunctionDeclaration) -> Vec<ClassId> {
+        let Some(FunctionBody::Block(block)) = &function.body else {
+            return Vec::new();
+        };
+        block
+            .statements
+            .iter()
+            .filter_map(|statement| match statement {
+                Statement::Declaration(Declaration::Class(class)) => self
+                    .local_classes
+                    .get(&std::ptr::from_ref(class.as_ref()))
+                    .cloned(),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The simple name of a source class: its local name for a local class, else its short name.
+    pub fn simple_name<'b>(&'b self, id: &'b ClassId) -> &'b str {
+        self.local_simple_names
+            .get(id)
+            .map_or_else(|| id.short_name(), String::as_str)
     }
 
     fn add_class(

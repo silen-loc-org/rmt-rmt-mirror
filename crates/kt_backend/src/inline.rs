@@ -8,8 +8,9 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 use kt_asm::opcodes as op;
+use kt_asm::symbols::Constant;
 use kt_asm::tree::Insn;
-use kt_front::fir::{Argument, Expr, Lambda, LocalId, Statement};
+use kt_front::fir::{Argument, Capture, Expr, Lambda, LocalId, Statement};
 use kt_front::symbols::FunctionSymbol;
 use kt_front::types::Type;
 
@@ -519,7 +520,11 @@ fn expand_with<'a>(
     let ends_with_lambda = unit || tail_is_lambda_call(&body.body);
     let ends_with_inline = tail
         .is_some_and(|tail| matches!(tail, Expr::Call { function, .. } if function.flags.inline));
-    if with_lambda && ends_with_lambda {
+    // A `Unit` body without a lambda parameter ends with the same `nop`, on its closing line; the call's
+    // line is not written again after it (derived from kotlinc output: `fun cond(x: Int) { println(x) }`
+    // called as a statement, probes `m7`, `r11`, `m5`, `m6`, `m8`, `r14`).
+    let unit_nop = !with_lambda && unit && ends_with_lambda;
+    if (with_lambda || unit) && ends_with_lambda {
         let end_line = code.map_line(body.end_line);
         code.line_forced(end_line);
         code.op(op::NOP);
@@ -558,10 +563,16 @@ fn expand_with<'a>(
     for name in std::mem::take(&mut code.inlined_names) {
         facades.note_inlined_reference(&code.owner, &name);
     }
+    // A reified type argument's class is named by the caller's code (its `ldc`/`checkcast` are the caller's
+    // substitution), so the caller lists its `InnerClasses` entry (derived from kotlinc output, probe `inner2`:
+    // `nameOf<Outer.In>()` lists `Outer$In` in the caller's class).
+    for name in std::mem::take(&mut code.reified_names) {
+        facades.note_source_reference(&code.owner, &name);
+    }
     code.params = frame.params;
     code.reified = outer_reified;
     code.reference_ordinal = outer_ordinal;
-    if !with_lambda && !defer_call_line {
+    if !with_lambda && !defer_call_line && !unit_nop {
         code.line_again(call_line);
     }
     // Kotlin: compiler/ir/backend.jvm/codegen/src/org/jetbrains/kotlin/backend/jvm/codegen/LineNumberMapper.kt:markLineNumberAfterInlineIfNeeded
@@ -600,6 +611,32 @@ fn callee_source(
     (callee_owner, callee_file, source)
 }
 
+/// The platform check of an inlined body's value returned for a non-null type: `dup; ldc "getName(...)";
+/// checkNotNullExpressionValue`, as the function's own method checks it (`facade.rs`).
+/// Derived from kotlinc output (probe `p2`: `inline fun <reified E : Any> nameOf(): String = E::class.java.name`
+/// inlined at `nameOf<Logout>()` is `invokevirtual getName; dup; ldc "getName(...)"; checkNotNullExpressionValue; astore_0`).
+fn check_platform_value(code: &mut Code<'_>, value: &Expr<'_>, pushed: &str, return_type: &Type) {
+    if !(pushed.starts_with('L') || pushed.starts_with('['))
+        || !matches!(return_type, Type::Class { .. })
+        || code::is_nullable(return_type)
+        || code::is_nothing(&value.ty())
+    {
+        return;
+    }
+    let Some(text) = code::platform_text(value) else {
+        return;
+    };
+    code.op(op::DUP);
+    code.insn(Insn::Ldc(Constant::String(text)));
+    code.insn(Insn::Method(
+        op::INVOKESTATIC,
+        "kotlin/jvm/internal/Intrinsics".to_owned(),
+        "checkNotNullExpressionValue".to_owned(),
+        "(Ljava/lang/Object;Ljava/lang/String;)V".to_owned(),
+        false,
+    ));
+}
+
 /// The body of an inline function: its statements, and for a value its last expression.
 fn inline_body<'a>(
     code: &mut Code<'a>,
@@ -622,6 +659,9 @@ fn inline_body<'a>(
         code.lambda_tail = tail_is_lambda_call(&body.body);
         let descriptor = expression(code, facades, &body.body);
         code.lambda_tail = false;
+        if let Ok(pushed) = &descriptor {
+            check_platform_value(code, &body.body, pushed, &body.return_type);
+        }
         return descriptor;
     };
     let unit = matches!(&body.return_type, kt_front::types::Type::Class { id, .. } if id.internal_name() == "kotlin/Unit");
@@ -655,6 +695,9 @@ fn inline_body<'a>(
     code.lambda_tail = tail_is_lambda_call(&body.body);
     let descriptor = expression(code, facades, value);
     code.lambda_tail = false;
+    if let Ok(pushed) = &descriptor {
+        check_platform_value(code, value, pushed, &body.return_type);
+    }
     if class_value && descriptor.is_ok() {
         code.line(value.line());
         code.optional_nop();
@@ -680,6 +723,19 @@ pub fn invoke_lambda<'a>(
     if !matches!(&lambda.ty, kt_front::types::Type::Class { id, .. } if id.relative.starts_with("Function"))
     {
         return Err("a lambda that is not a function type is not lowered yet".to_owned());
+    }
+    // An argument lambda that captures a local of its caller, inlined in a lambda's body (the copy of a reified
+    // function's lambda, `subscribe<Logout> { online.remove(it.user) }`), needs a field of the copy that is not
+    // written yet: the local's id is read as the copy's own (row 15u37i).
+    if code.is_lambda
+        && lambda
+            .captures
+            .iter()
+            .any(|capture| matches!(capture, Capture::Local { .. }))
+    {
+        return Err(
+            "a lambda that captures a local, inlined in a lambda body, is not lowered yet (row 15u37i)".to_owned(),
+        );
     }
     let call_virtual = code.map_line(invoke_line);
     let tail = std::mem::take(&mut code.lambda_tail);
@@ -764,6 +820,27 @@ pub fn invoke_lambda<'a>(
                 && wanted.starts_with('L')
                 && wanted != "Ljava/lang/Object;"
             {
+                code.insn(Insn::Type(
+                    op::CHECKCAST,
+                    wanted[1..wanted.len() - 1].to_owned(),
+                ));
+                descriptor = wanted;
+            } else if let Some(wanted) = parameter_types.get(index).and_then(|ty| match ty {
+                // A reified parameter's class is its type argument's (`if (e is E) l(e)`, `E := Logout`).
+                Type::Param { id, .. } => code
+                    .reified
+                    .iter()
+                    .find(|(param, _)| param == id)
+                    .and_then(|(_, argument)| code::descriptor(argument).ok()),
+                _ => code::descriptor(ty).ok(),
+            }) && wanted.starts_with('L')
+                && wanted != "Ljava/lang/Object;"
+                && descriptor.starts_with('L')
+                && descriptor != wanted
+            {
+                // A value of a superclass stored into a parameter of its subclass (a smart cast of `e` by `if (e is E)`,
+                // `e: Event` for `Logout`) is cast to the parameter's class (derived from kotlinc output, probe `m6`:
+                // `aload_1; checkcast Logout; astore_2`).
                 code.insn(Insn::Type(
                     op::CHECKCAST,
                     wanted[1..wanted.len() - 1].to_owned(),

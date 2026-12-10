@@ -399,6 +399,8 @@ pub struct CheckedFunction<'a> {
 
 /// What checking the module found, per file.
 pub struct ModuleCheck<'a> {
+    /// The internal names of the local classes declared in function bodies (`MainKt$countDown$Tick`).
+    pub local_classes: std::collections::HashSet<String>,
     /// The typealiases of each file, by name, with the type they expand to.
     pub type_aliases: Vec<Vec<TypeAliasEntry>>,
     /// The local delegated properties of each file, in order (`LocalDelegate`).
@@ -523,6 +525,12 @@ pub fn check_inferred<'a>(
 
 pub fn check_module<'a>(session: &Session<'a>) -> Result<ModuleCheck<'a>, String> {
     let mut result = ModuleCheck {
+        local_classes: session
+            .module
+            .local_simple_names
+            .keys()
+            .map(|id| id.internal_name())
+            .collect(),
         type_aliases: Vec::new(),
         local_delegates: Vec::new(),
         errors: Vec::new(),
@@ -729,6 +737,12 @@ impl<'s, 'a> Checker<'s, 'a> {
     /// The type of a written type in the current context; unresolved names are errors.
     pub fn written_type(&mut self, ty: &ast::TypeRef) -> Type {
         let before = self.session.diagnostics.borrow().len();
+        // The local classes in scope name types too (`is Tick`, `val t: Tick`): the resolver reads the
+        // last class of the context first, so the innermost local class wins over a same-named class.
+        let saved_context = self.context.clone();
+        for scope in &self.scopes {
+            self.context.classes.extend(scope.classes.values().cloned());
+        }
         let result = match self.session.type_of(ty, &self.context) {
             Ok(ty) => ty,
             Err(error) => {
@@ -736,6 +750,7 @@ impl<'s, 'a> Checker<'s, 'a> {
                 Type::Error
             }
         };
+        self.context = saved_context;
         let new: Vec<_> = self.session.diagnostics.borrow()[before..].to_vec();
         for diagnostic in new {
             self.error(diagnostic.line, diagnostic.message);
@@ -842,6 +857,40 @@ impl<'s, 'a> Checker<'s, 'a> {
                         .cloned();
                     if let Some(symbol) = symbol {
                         bodies += 1;
+                        // The local classes of the body are checked first, with the function as
+                        // their enclosing method (`EnclosingMethod`).
+                        let local_ids = self.session.module.local_class_ids(function.as_ref());
+                        if !local_ids.is_empty() {
+                            let saved = self.enclosing.replace(Rc::clone(&symbol));
+                            // The local classes see each other by name, and no local of the body.
+                            let classes = local_ids
+                                .iter()
+                                .map(|id| {
+                                    let name = self.session.module.local_simple_names[id].clone();
+                                    (name, id.clone())
+                                })
+                                .collect();
+                            let saved_scopes = std::mem::replace(
+                                &mut self.scopes,
+                                vec![LocalScope {
+                                    classes,
+                                    ..LocalScope::default()
+                                }],
+                            );
+                            let errors = self.errors.len();
+                            for id in &local_ids {
+                                bodies += self.check_class(id)?;
+                            }
+                            // A local class's error is a refusal of the local class as a whole: a use of
+                            // a local of the function (a capture) is not lowered yet (row 15u37d3).
+                            for error in &mut self.errors[errors..] {
+                                error
+                                    .message
+                                    .push_str(" (in a local class of a function, row 15u37d3)");
+                            }
+                            self.scopes = saved_scopes;
+                            self.enclosing = saved;
+                        }
                         let (body, _) = self.check_function(&symbol)?;
                         let (parameter_aliases, return_alias) =
                             self.declared_aliases(function, &symbol);
@@ -1219,7 +1268,11 @@ impl<'s, 'a> Checker<'s, 'a> {
                 .map_or(declaration.line, |primary| primary.line),
             deprecated: crate::deprecation::deprecated(&declaration.modifiers),
             binary_annotations: binary_class_annotations(&declaration.modifiers),
-            enclosing: None,
+            enclosing: if self.session.module.local_simple_names.contains_key(id) {
+                self.enclosing.clone()
+            } else {
+                None
+            },
             super_call,
             delegates,
             super_locals,
@@ -2637,7 +2690,10 @@ impl<'s, 'a> Checker<'s, 'a> {
         let Some(class) = self.session.class(id)? else {
             return Ok(ty);
         };
-        if class.visibility != crate::symbols::Visibility::Local {
+        // Only an anonymous object is approximated; a local class of a function is named as declared.
+        if class.visibility != crate::symbols::Visibility::Local
+            || self.session.module.local_simple_names.contains_key(id)
+        {
             return Ok(ty);
         }
         Ok(class

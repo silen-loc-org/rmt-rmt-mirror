@@ -475,7 +475,7 @@ pub fn encode_class(
     }
     // A nested class is named by its class id (`LMode$Memory;`); a local class keeps its plain name.
     let fq_name = if local {
-        strings.class_name_index(internal_name)
+        strings.local_class_name_index(internal_name)
     } else {
         strings.nested_class_index(internal_name)
     };

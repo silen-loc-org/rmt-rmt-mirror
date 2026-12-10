@@ -6095,6 +6095,8 @@ fn expand_call<'a>(
         .map(str::to_owned);
     let erased_line = generic_result && erased_result && !erased_println;
     let mut value_dropped = false;
+    // A discarded call's value that is dropped by its expansion (`discarded_result`): nothing is left to cast.
+    let mut discarded_generic = false;
     // The receiver the body returns as a discarded `Unit` expansion's value: its load is written, then
     // becomes a `nop` after the expansion (`discarded_unit_receiver`).
     let mut discarded_receiver_load = false;
@@ -7032,6 +7034,7 @@ fn expand_call<'a>(
                 let discarded_result = discarded_return || discarded_jump;
                 if discarded_result {
                     value_dropped = true;
+                    discarded_generic = result_cast.is_some();
                 }
                 // The receiver that a `Unit` expansion (`apply { println(n) }`) returns as a statement is loaded,
                 // then popped: a pure push under a pop becomes `nop`. Kotlin:
@@ -7543,7 +7546,14 @@ fn expand_call<'a>(
             other => code.check_before_cast = other,
         }
     }
-    if let Some(expected) = receiver_cast.as_deref().or(result_cast.as_deref()) {
+    // A generic result whose value a discarded call drops is not cast after the expansion: nothing is left to cast
+    // (derived from kotlinc output: `adj.getOrPut(b) { mutableListOf() }` as a statement, probes `e9`, `e2`).
+    let result_cast_used = if discarded_generic {
+        None
+    } else {
+        result_cast.as_deref()
+    };
+    if let Some(expected) = receiver_cast.as_deref().or(result_cast_used) {
         let class = if expected.starts_with('[') {
             expected.to_owned()
         } else {
@@ -7574,6 +7584,9 @@ fn expand_call<'a>(
             // The body's line is before the receiver's load that it took (`code.call_line_marked`).
         } else if line_before_cast || initializer_line {
             // Written before the cast (above).
+        } else if discarded_generic {
+            // A discarded value that the expansion drops writes no line after it: kotlinc's `getOrPut` statement
+            // ends with `nop; goto; nop; nop` and the next line (derived from kotlinc output, probes `e9`, `l3`).
         } else if receiver_cast.is_some()
             || result_cast.is_some()
             || erased_line

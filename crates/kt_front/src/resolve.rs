@@ -67,7 +67,9 @@ pub struct Resolver<'a> {
 #[derive(Default, Clone)]
 struct Scope {
     type_parameters: Vec<String>,
-    local_classes: Vec<String>,
+    /// The local classes of the enclosing blocks, by simple name: the registered id of a local
+    /// class of a top-level function (`MainKt$countDown.Tick`), else `<local>`.
+    local_classes: Vec<(String, ClassId)>,
     /// The classes the reference is in, outermost first.
     classes: Vec<ClassId>,
 }
@@ -183,11 +185,11 @@ impl<'a> Resolver<'a> {
         if scope.type_parameters.iter().rev().any(|p| p == name) {
             return Ok(Some(Classifier::TypeParameter(name.to_owned())));
         }
-        if scope.local_classes.iter().any(|c| c == name) {
-            return Ok(Some(Classifier::Class(ClassId::new("<local>", name))));
+        if let Some((_, id)) = scope.local_classes.iter().rev().find(|(c, _)| c == name) {
+            return Ok(Some(Classifier::Class(id.clone())));
         }
         for class in scope.classes.iter().rev() {
-            if class.short_name() == name && self.module.classes.contains_key(class) {
+            if self.module.simple_name(class) == name && self.module.classes.contains_key(class) {
                 return Ok(Some(Classifier::Class(class.clone())));
             }
             if let Some(found) = self.nested_classifier(class, name, depth)? {
@@ -618,7 +620,14 @@ impl Walker<'_, '_> {
         let mut scope = scope.clone();
         for statement in &block.statements {
             if let Statement::Declaration(Declaration::Class(class)) = statement {
-                scope.local_classes.push(class_name(class).to_owned());
+                let id = self
+                    .resolver
+                    .module
+                    .local_classes
+                    .get(&std::ptr::from_ref(class.as_ref()))
+                    .cloned()
+                    .unwrap_or_else(|| ClassId::new("<local>", class_name(class)));
+                scope.local_classes.push((class_name(class).to_owned(), id));
             }
         }
         for statement in &block.statements {

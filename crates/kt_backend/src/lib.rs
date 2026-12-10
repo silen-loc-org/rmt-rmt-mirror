@@ -166,6 +166,21 @@ fn compile_pass<'a>(
                         inner: Some(entry),
                         access: kt_asm::opcodes::ACC_STATIC | kt_asm::opcodes::ACC_FINAL,
                     },
+                    // A local class of a function is listed with its simple name and no outer class
+                    // (derived from kotlinc output, probe `lc1`).
+                    None if check
+                        .local_classes
+                        .contains(&class.symbol.id.internal_name()) =>
+                    {
+                        kt_asm::tree::InnerClassNode {
+                            name: class.symbol.id.internal_name(),
+                            outer: None,
+                            inner: Some(class.symbol.id.short_name().to_owned()),
+                            access: kt_asm::opcodes::ACC_PUBLIC
+                                | kt_asm::opcodes::ACC_STATIC
+                                | kt_asm::opcodes::ACC_FINAL,
+                        }
+                    }
                     None => kt_asm::tree::InnerClassNode {
                         name: class.symbol.id.internal_name(),
                         outer: None,

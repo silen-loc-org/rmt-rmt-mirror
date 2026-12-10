@@ -276,7 +276,7 @@ impl<'l> Captures<'l> {
                 self.declare(*id);
                 self.optional(value.as_ref());
             }
-            Statement::DelegatedGetter { .. } => {}
+            Statement::DelegatedGetter { .. } | Statement::LocalClass => {}
             Statement::Destructuring {
                 temporary,
                 value,
@@ -658,7 +658,7 @@ impl SharedWrites {
                 }
                 self.optional(value.as_ref());
             }
-            Statement::DelegatedGetter { .. } => {}
+            Statement::DelegatedGetter { .. } | Statement::LocalClass => {}
             Statement::Destructuring {
                 value, components, ..
             } => {

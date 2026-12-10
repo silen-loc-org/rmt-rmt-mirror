@@ -454,6 +454,9 @@ pub struct Code<'a> {
     /// The nested classes that the code of a source inline function's expansion names, which the
     /// expansion's end hands to the module (`Module::note_inlined_reference`).
     pub(crate) inlined_names: Vec<String>,
+    /// The nested classes that a reified type argument of the expansion names (`Outer$In` for `nameOf<Outer.In>()`),
+    /// which the caller's code names, not the body: the expansion's end lists them as the caller's own references.
+    pub(crate) reified_names: Vec<String>,
     /// The names of the caller's locals, for a lambda body of a call-site copy (`lower_lambda_invoke`): the
     /// call-site lambda's parameters and locals are in the caller's id space, which collides with the copy's
     /// own ids, so they are swapped in while the lambda's body runs (`swap_names_with_caller`).
@@ -6478,7 +6481,7 @@ fn expression_inner<'a>(
                     return Ok(OBJECT_DESCRIPTOR.to_owned());
                 }
                 Some(ReifiedOperand::Bound(argument)) => {
-                    reified_cast(code, facades, &argument, true)?;
+                    reified_cast(code, facades, &argument, true, true)?;
                     // `as?` is nullable: a primitive's wrapper is the value.
                     return Ok(format!("L{};", bound_class(&argument)?));
                 }
@@ -6577,7 +6580,7 @@ fn expression_inner<'a>(
                             "an `as` of a {pushed} value to another reified type is not lowered yet (row 15u36l)"
                         ));
                     }
-                    reified_cast(code, facades, &argument, false)?;
+                    reified_cast(code, facades, &argument, false, is_nullable(&operand.ty()))?;
                     let wanted = descriptor(&argument)?;
                     if wanted.starts_with('L') {
                         return Ok(wanted);
@@ -7995,32 +7998,39 @@ fn expression_inner<'a>(
         } => {
             // The `when` of a statement has no value, though the front end types it by its branches
             // (`when { c -> i++; else -> n++ }` is `Int`), so its branches are lowered as statements. Only a `when`
-            // without a subject, and only with increments, blocks and `Nothing` branches (derived from kotlinc output):
-            // when all branches have its type, an increment is `iinc` alone (probe f1a); when the types mix, an
-            // increment's value is loaded and popped (probes f2 v1, v4, v6, f3 m1: `iload_1; iinc 1, 1; pop`), and a
-            // block ending with an increment is not lowered there. Over a subject, or with other branches, refused.
+            // with a subject or without, and only with increments, blocks, `Unit` and `Nothing` branches (derived from
+            // kotlinc output): when all branches that are not `Nothing` have its type, an increment is `iinc` alone
+            // (probes f1a, f3b, g1); when the types mix, an increment's value is loaded and popped, a block's last
+            // increment too (probes f2 v1, v4, v6, f3 m1, f3a, g3, g6: `iload_1; iinc 1, 1; pop`). Other branches refused.
             let statement_when = std::mem::take(&mut code.discarded_when)
-                && subject.is_none()
                 && !is_unit(ty)
                 && !is_nothing(ty);
             let shape_ok = |branch: &kt_front::fir::WhenBranch<'a>| {
                 matches!(branch.body, Expr::IncDec { .. } | Expr::Block { .. })
                     || is_nothing(&branch.body.ty())
+                    || is_unit(&branch.body.ty())
             };
-            let same_type = branches.iter().all(|branch| branch.body.ty() == *ty);
-            let ends_with_increment = |body: &Expr<'a>| {
-                matches!(body, Expr::Block { statements, .. }
-                    if matches!(statements.last(), Some(Statement::Expr(Expr::IncDec { .. }))))
-            };
-            let discarded = statement_when
-                && branches.iter().all(shape_ok)
-                && (same_type
-                    || branches.iter().all(|branch| !ends_with_increment(&branch.body)));
+            // A `Nothing` branch (`else -> throw`) has every type, so it does not make the types differ.
+            let same_type = branches
+                .iter()
+                .filter(|branch| !is_nothing(&branch.body.ty()))
+                .all(|branch| branch.body.ty() == *ty);
+            let discarded = statement_when && branches.iter().all(shape_ok);
             let popped_start = code.value_popped_bodies.len();
             if discarded && !same_type {
+                // Mixed types: each increment's value is loaded and popped, a block's last increment too
+                // (derived from kotlinc output, probes `g3`, `g1`: `iload_3; iinc 3, 1; pop`).
                 for branch in branches {
-                    if matches!(branch.body, Expr::IncDec { .. }) {
-                        code.value_popped_bodies.push(std::ptr::from_ref(&branch.body) as usize);
+                    match &branch.body {
+                        Expr::IncDec { .. } => {
+                            code.value_popped_bodies.push(std::ptr::from_ref(&branch.body) as usize);
+                        }
+                        Expr::Block { statements, .. } => {
+                            if let Some(Statement::Expr(last @ Expr::IncDec { .. })) = statements.last() {
+                                code.value_popped_bodies.push(std::ptr::from_ref(last) as usize);
+                            }
+                        }
+                        _ => {}
                     }
                 }
             }
@@ -11389,6 +11399,9 @@ fn class_literal<'a>(
                 }
                 _ => class_constant_name(&descriptor(&argument)?),
             };
+            if name.contains('$') {
+                code.reified_names.push(name.clone());
+            }
             code.insn(Insn::Ldc(Constant::Class(name)));
             return Ok(());
         }
@@ -11450,10 +11463,14 @@ fn class_constant_name(descriptor: &str) -> String {
         "F" => "java/lang/Float",
         "D" => "java/lang/Double",
         other if other.starts_with('[') => return other.to_owned(),
+        // Strips one `L` and one `;` (a descriptor's own), never the class name's own `L` (`LLogout;` is `Logout`).
+        // Derived from kotlinc output: `inline fun <reified E : Any> nameOf(): String = E::class.java.name`
+        // at `nameOf<Logout>()` is `ldc class Logout`, not `ogout`.
         other => {
             return other
-                .trim_start_matches('L')
-                .trim_end_matches(';')
+                .strip_prefix('L')
+                .and_then(|rest| rest.strip_suffix(';'))
+                .unwrap_or(other)
                 .to_owned();
         }
     }
@@ -15614,6 +15631,19 @@ pub fn checkcast_parameter<'a>(
     ) {
         return Ok(());
     }
+    // A reified type parameter of the inlined function is its type argument's class: a value of a superclass is
+    // cast to it, as a value of the argument's class would be (derived from kotlinc output, probe `m6`: the lambda
+    // of `subscribe<Logout>` takes `e as Logout` after `if (e is E)`, `aload_1; checkcast Logout; astore_2`).
+    let reified_argument = match parameter {
+        Type::Param { id, .. } => code
+            .reified
+            .iter()
+            .find(|(param, _)| param == id)
+            .map(|(_, argument)| argument.clone())
+            .filter(|argument| matches!(descriptor(argument), Ok(d) if d.starts_with('L'))),
+        _ => None,
+    };
+    let parameter = reified_argument.as_ref().unwrap_or(parameter);
     let target = descriptor(parameter)?;
     let Some(internal) = target
         .strip_prefix('L')
@@ -22460,8 +22490,12 @@ fn reified_cast(
     facades: &Module<'_>,
     argument: &Type,
     safe: bool,
+    operand_nullable: bool,
 ) -> Result<(), String> {
     let class = bound_class(argument)?;
+    if class.contains('$') {
+        code.reified_names.push(class.clone());
+    }
     if safe {
         let found = code.new_label();
         code.op(op::DUP);
@@ -22470,7 +22504,10 @@ fn reified_cast(
         code.op(op::POP);
         code.op(op::ACONST_NULL);
         code.mark(found);
-    } else if !is_nullable(argument) {
+    } else if !is_nullable(argument) && operand_nullable {
+        // The null check is written only for a nullable operand: `x: Any` is `checkcast` alone (derived from kotlinc
+        // output, probes `as2` `a`/`b`: `aload_0; checkcast Logout`). For `x: Any?` it is `dup; ifnonnull`, then the
+        // `NullPointerException` (probe `as3` `e`).
         let found = code.new_label();
         let message = format!(
             "null cannot be cast to non-null type {}",
@@ -23433,7 +23470,7 @@ fn statement_after<'a>(
         )
         .map(|_| ()),
         // A local function is lowered with its file's methods, before the body that calls it.
-        Statement::Function { .. } => Ok(()),
+        Statement::Function { .. } | Statement::LocalClass => Ok(()),
         // A `Unit` object that nothing uses is not evaluated: `{ Unit }`, `{ side(); Unit }` and a
         // `Unit` branch of an `if` statement write no instruction (derived from kotlinc output,
         // row 15r19q5).
@@ -23459,7 +23496,10 @@ fn statement_after<'a>(
             // The value of a call that is a statement is discarded, which its expansion does not load.
             code.statement_call = matches!(expr, Expr::Call { .. });
             code.discarded_java_call = std::ptr::from_ref(expr) as usize;
-            code.statement_increment = matches!(expr, Expr::IncDec { .. });
+            code.statement_increment = matches!(expr, Expr::IncDec { .. })
+                && !code
+                    .value_popped_bodies
+                    .contains(&(std::ptr::from_ref(expr) as usize));
             // A safe inline call is nullable, so a wide value of its lambda is boxed (`body?.use { it.copyTo(o) }`).
             code.boxed_branch |=
                 matches!(expr, Expr::Call { safe: true, function, .. } if function.flags.inline);
