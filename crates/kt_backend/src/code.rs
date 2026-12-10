@@ -1936,12 +1936,15 @@ impl<'a> Code<'a> {
         }
         // A call after an inline expansion (its end `nop` or an `@InlineOnly` trailing `nop`) marks its line again (kotlinc's last line is unknown
         // after an expansion), so that a `nop` before it keeps its own line.
+        // A constant too (`i.let { 1L } * 5L`: the `ldc2_w` after the end `nop` has the line again; derived from kotlinc output, probe `Qg`).
         // Kotlin: compiler/ir/backend.jvm/codegen/src/org/jetbrains/kotlin/backend/jvm/codegen/LineNumberMapper.kt:markLineNumberAfterInlineIfNeeded
-        if matches!(insn, Insn::Method(..) | Insn::Field(op::PUTSTATIC, ..))
-            && let last_real = self
-                .insns
-                .iter()
-                .rposition(|insn| !matches!(insn, Insn::Label(_)))
+        if matches!(
+            insn,
+            Insn::Method(..) | Insn::Field(op::PUTSTATIC, ..) | Insn::Ldc(..)
+        ) && let last_real = self
+            .insns
+            .iter()
+            .rposition(|insn| !matches!(insn, Insn::Label(_)))
             && (last_real.is_some() && last_real == self.expansion_end_nop
                 || last_real.is_some() && last_real == self.trailing_inline_only_nop)
             && let Some(&(_, line)) = self.lines.last()
@@ -4744,17 +4747,42 @@ fn expression_value<'a>(
     facades: &Module<'a>,
     expr: &Expr<'a>,
 ) -> Result<String, String> {
-    // `also` on a primitive receiver keeps the receiver boxed and its value is read back as the primitive, so the
-    // value is a VerifyError when a call takes it as its receiver (`5.also { }.let { it + 1L }`, `5.also { } + 1L`,
-    // `x.also { }.toLong()`; measured with the guard off, row 15u36o2). Refused until lowered.
-    if let Expr::Call { dispatch, extension, .. } = expr
+    // A primitive `also` as the receiver of a call is lowered for the calls whose bytes are identical with kotlinc
+    // (`toLong`, `toInt`, `toDouble`, `toFloat`, `toShort`, `toByte`, `plus`, `minus`, `times`; probes `m1`..`m10`)
+    // and for `run` (row 15u36o3: it runs correctly, its bytes differ, row 15u36o3a). Any other call is refused:
+    // `let` (the receiver's slots differ) and `toString` (an extra line entry before `String.valueOf`), row 15u36o2c.
+    if let Expr::Call { dispatch, extension, function: outer, .. } = expr
+        && !matches!(
+            outer.name.as_str(),
+            "run" | "toLong" | "toInt" | "toDouble" | "toFloat" | "toShort" | "toByte" | "plus" | "minus" | "times"
+        )
         && [dispatch.as_deref(), extension.as_deref()]
             .into_iter()
             .flatten()
             .any(|receiver| matches!(receiver, Expr::Call { function, .. } if function.name == "also" && function.flags.inline)
                 && descriptor(&receiver.ty()).is_ok_and(|d| !d.starts_with(['L', '['])))
     {
-        return Err("a primitive receiver of `also` that is the receiver of a call is not lowered yet (row 15u36o2)".to_owned());
+        return Err("a primitive receiver of `also` that is the receiver of a call is not lowered yet (row 15u36o2c)".to_owned());
+    }
+    // A primitive `also` as the right operand of an arithmetic operator (`1L + 5.also { }`) is not identical:
+    // kotlinc stores the `Unit` of the empty lambda and reads the receiver's copy in another order (row 15u36o2d).
+    if let Expr::Call {
+        function,
+        dispatch: Some(dispatch),
+        args,
+        ..
+    } = expr
+        && matches!(function.name.as_str(), "plus" | "minus" | "times")
+        && descriptor(&dispatch.ty()).is_ok_and(|d| d == "I" || d == "J" || d == "D")
+        && args.iter().any(|argument| {
+            matches!(argument, Argument::Value(Expr::Call { function, .. })
+            if function.name == "also" && function.flags.inline)
+        })
+    {
+        return Err(
+            "a primitive `also` as the operand of an operator is not lowered yet (row 15u36o2d)"
+                .to_owned(),
+        );
     }
     // The erased flag of a call's value is taken before its receiver and arguments are lowered, so a call of
     // the receiver does not take it: `println(runCatching { 5 }.getOrNull())` passes `getOrNull`'s erased value
@@ -11394,6 +11422,27 @@ fn is_initialized<'a>(
     symbol: &kt_front::symbols::PropertySymbol<'a>,
     dispatch: Option<&Expr<'a>>,
 ) -> Result<String, String> {
+    push_initialized_field(code, facades, symbol, dispatch)?;
+    let null = code.new_label();
+    let end = code.new_label();
+    code.insn(Insn::Jump(op::IFNULL, null));
+    code.push_int(1);
+    code.insn(Insn::Jump(op::GOTO, end));
+    code.mark(null);
+    code.push_int(0);
+    code.mark(end);
+    Ok("Z".to_owned())
+}
+
+/// The backing field of a `lateinit` property that `::name.isInitialized` tests, pushed (`getfield` of `this`, or
+/// `getstatic` of the file's facade). The test itself is `ifnull`, as a value or as a jump (`jump`).
+// Kotlin: compiler/ir/backend.jvm/lower/src/org/jetbrains/kotlin/backend/jvm/lower/LateinitLowering.kt:LateinitLowering
+fn push_initialized_field<'a>(
+    code: &mut Code<'a>,
+    facades: &Module<'a>,
+    symbol: &kt_front::symbols::PropertySymbol<'a>,
+    dispatch: Option<&Expr<'a>>,
+) -> Result<(), String> {
     let descriptor = descriptor(&symbol.ty)?;
     match &symbol.owner {
         Owner::Class(class) => {
@@ -11459,15 +11508,7 @@ fn is_initialized<'a>(
             ));
         }
     }
-    let null = code.new_label();
-    let end = code.new_label();
-    code.insn(Insn::Jump(op::IFNULL, null));
-    code.push_int(1);
-    code.insn(Insn::Jump(op::GOTO, end));
-    code.mark(null);
-    code.push_int(0);
-    code.mark(end);
-    Ok("Z".to_owned())
+    Ok(())
 }
 
 /// A read of a `val` of a source class. Inside the class it is the field (`getfield`); elsewhere the
@@ -21734,6 +21775,21 @@ fn jump<'a>(
             ));
             Ok(())
         }
+        // `::name.isInitialized` in a condition is a `null` test of the backing field that jumps on the field
+        // (`ifnull`), as `x != null` does, not a value that is tested after (derived from kotlinc output, probes
+        // `Sh` and `Si` of row 15u36x).
+        Expr::IsInitialized {
+            property: kt_front::fir::PropertyTarget::Property(symbol),
+            dispatch,
+            ..
+        } => {
+            push_initialized_field(code, facades, symbol, dispatch.as_deref())?;
+            code.insn(Insn::Jump(
+                if when_true { op::IFNONNULL } else { op::IFNULL },
+                label,
+            ));
+            Ok(())
+        }
         Expr::Call {
             function,
             dispatch: Some(operand),
@@ -25179,6 +25235,10 @@ fn push_size<'a>(
         if !pushed.starts_with('[') {
             return Err("`indices` of this value is not lowered yet (row 15r45d)".to_owned());
         }
+        // An array of arrays is cast to `Object[]` for its length, as `.size` is (derived from kotlinc output, probe `Rj`).
+        if pushed.starts_with("[[") {
+            code.insn(Insn::Type(op::CHECKCAST, "[Ljava/lang/Object;".to_owned()));
+        }
         code.op(op::ARRAYLENGTH);
     } else if sized == Sized::Chars {
         // `"ab".indices` reads `CharSequence.length` of the `String`, as kotlinc does; a `CharSequence` receiver is
@@ -27491,6 +27551,12 @@ fn element_loop<'a>(
         code.push_int(0);
         code.store("I", index);
         code.load(&array_descriptor, array);
+        // An array of arrays (`Array<IntArray>`) is cast to `Object[]` for the length, in the loop's header only
+        // (`aload_0; checkcast [Object; arraylength`; the element read has no cast). Derived from kotlinc output
+        // (probes `Rf` and `Ra` of row 15u36aa; the same cast as `.size`).
+        if array_descriptor.starts_with("[[") {
+            code.insn(Insn::Type(op::CHECKCAST, "[Ljava/lang/Object;".to_owned()));
+        }
         code.op(op::ARRAYLENGTH);
         let length = code.temporary("I");
         code.store("I", length);

@@ -1,13 +1,15 @@
-//! A suspend lambda: the class of `sequence { .. }`, a `RestrictedSuspendLambda` state machine (rows
-//! 15u35f2a, 15u35f2a2, 15u35f2b, 15u35f2d). Three bodies are built (`Shape`): a straight list of
-//! `yield(<constant of Int, Long or String>)` calls (`Shape::Yields`), a counter loop
-//! `var i = c; while (true) { yield(i); i++ }` over `Int` with `i` spilled to `I$0` (`Shape::Counter`), and
-//! a `for (x in list) yield(x * c)` over a captured `List<Int>`, with the list in the field `$list`
-//! (`Shape::Iterate`). Every other suspend lambda is refused naming its row (`lambda.rs:lambda_with`).
+//! A suspend lambda: the class of `sequence { .. }` or `iterator { .. }`, a `RestrictedSuspendLambda` state
+//! machine (rows 15u35f2a, 15u35f2a2, 15u35f2b, 15u35f2b1, 15u35f2d, 15u35f2e, 15u35f2f). Three bodies are built
+//! (`Shape`): a straight list of `yield(<constant of Int, Long or String>)` and `yieldAll(<Int source>)` calls
+//! (`Shape::Yields`), a counter loop `var i = c; while (true) { yield(i or i * c); i++ or i += c }` over `Int` with
+//! `i` spilled to `I$0` (`Shape::Counter`), and a `for (x in list) yield(x * c)` over a captured `List<Int>`, with
+//! the list in the field `$list` (`Shape::Iterate`). Every other suspend lambda is refused naming its row
+//! (`lambda.rs:lambda_with`, `suspend.rs:open_row`).
 //!
 //! The class, its methods, the state labels and the line numbers are derived from kotlinc 2.4.21 output
 //! (fixtures `seqyield15u35f2`, `seqconst15u35f2a`, `seqstr15u35f2a2`, `seqlong15u35f2a2`,
-//! `seqexpr15u35f2a2`, `seqspill15u35f2b`, `seqcapture15u35f2d`). Upstream, at 9180ce6a7a7d3627f88b424717583f28ddca052d,
+//! `seqexpr15u35f2a2`, `seqspill15u35f2b`, `seqcapture15u35f2d`, `seqyieldall15u35f2e`, `seqiter15u35f2f`).
+//! Upstream, at 9180ce6a7a7d3627f88b424717583f28ddca052d,
 //! compiler/backend/src/org/jetbrains/kotlin/codegen/coroutines/CoroutineTransformerMethodVisitor.kt:
 //! `generateStateMachinesTableswitch` (the `tableswitch` on `label`), `generateSpillAndUnspill` (the
 //! `L$0` spill and reload), `writeDebugMetadata` (the `DebugMetadata` annotation, version 2).
@@ -80,6 +82,17 @@ pub(crate) enum YieldValue {
     Int(i32),
     Long(i64),
     String(String),
+    /// `yieldAll(..)` of a constant `Int` source (row 15u35f2e): the `Iterable` or `Sequence` overload.
+    All(Source),
+}
+
+/// The source of a `yieldAll(..)`: `listOf(c, ..)` (an `Iterable`, from a vararg array), `c1..c2` (an
+/// `IntRange`) or `sequenceOf(c, ..)` (a `Sequence`, from a vararg array). Derived from kotlinc 2.4.21 output
+/// (probes `yall1` to `yall4`, fixture `seqyieldall15u35f2e`).
+pub(crate) enum Source {
+    List(Vec<i32>),
+    Range(i32, i32),
+    Sequence(Vec<i32>),
 }
 
 /// The yields of a suspend lambda: the line and the value of each, and the line of its end.
@@ -91,6 +104,9 @@ pub(crate) struct Yields {
     pub lines: Vec<u32>,
     pub values: Vec<YieldValue>,
     pub end_line: u32,
+    /// The name of the builder function (`sequence`, or `iterator` for row 15u35f2f): the scope's name is
+    /// `$this$<builder>`.
+    pub builder: String,
 }
 
 /// The shape of a suspend lambda that is the body of `sequence { .. }`, which the state machine of its
@@ -158,6 +174,10 @@ pub(crate) struct Counter {
     pub name: String,
     /// The value `i` starts from.
     pub init: i32,
+    /// `Some(c)` for `yield(i * c)`, `None` for `yield(i)` (row 15u35f2b1).
+    pub times: Option<i32>,
+    /// What `i` adds in each loop: `1` for `i++`, `c` for `i += c` (`iinc`, row 15u35f2b1).
+    pub step: i32,
 }
 
 /// The element type of `sequence { .. }` (its receiver is `SequenceScope<T>`, `T` non-null `Int`, `Long`
@@ -168,7 +188,10 @@ fn sequence_element(lambda: &Lambda<'_>) -> Option<Element> {
     let suspend_arity = matches!(&lambda.ty, Type::Class { meta, args, .. } if meta.is_suspend() && args.len() == 3);
     if !suspend_arity
         || lambda.parameters.len() != 1
-        || lambda.receiver_name.as_deref() != Some("sequence")
+        || !matches!(
+            lambda.receiver_name.as_deref(),
+            Some("sequence" | "iterator")
+        )
     {
         return None;
     }
@@ -219,10 +242,12 @@ pub(crate) fn sequence_shape(
     else {
         return None;
     };
-    if let Some(counter) = counter_loop(lambda, element, statements, names) {
+    // The loops name the scope `$this$sequence`, so they are built for `sequence` only (row 15u35f2f).
+    let sequence = lambda.receiver_name.as_deref() == Some("sequence");
+    if sequence && let Some(counter) = counter_loop(lambda, element, statements, names) {
         return Some(Shape::Counter(counter));
     }
-    if let Some(iterate) = iterate_loop(lambda, element, statements, *end_line, names) {
+    if sequence && let Some(iterate) = iterate_loop(lambda, element, statements, *end_line, names) {
         return Some(Shape::Iterate(iterate));
     }
     straight_yields(lambda, element, statements, *end_line).map(Shape::Yields)
@@ -349,7 +374,9 @@ fn iterate_loop(
     })
 }
 
-/// `var i = <Int constant>; while (true) { yield(i); i++ }` over `Int` (row 15u35f2b).
+/// `var i = <Int constant>; while (true) { yield(i); i++ }` over `Int` (row 15u35f2b). Row 15u35f2b1 adds the
+/// value `yield(i * c)` and the step `i += c` (`iinc`), measured with probes `expr` and `plus` (kotlinc 2.4.21:
+/// the value is computed after the scope is loaded, `iload; iconst; imul; boxInt`; the spill of `i` is the same).
 fn counter_loop(
     lambda: &Lambda<'_>,
     element: Element,
@@ -401,13 +428,7 @@ fn counter_loop(
             line: yield_line,
             ..
         }),
-        Statement::Expr(Expr::IncDec {
-            target,
-            prefix: false,
-            ty,
-            line: inc_line,
-            ..
-        }),
+        Statement::Expr(step),
     ] = body.as_slice()
     else {
         return None;
@@ -419,23 +440,166 @@ fn counter_loop(
     let [Argument::Value(yielded)] = args.as_slice() else {
         return None;
     };
-    let is_int = matches!(ty, Type::Class { id, .. } if id.internal_name() == INT);
-    if !is_yield || !reads_local(yielded) || !reads_local(target) || !is_int {
+    if !is_yield {
         return None;
     }
+    let times = if reads_local(yielded) {
+        None
+    } else {
+        Some(local_times(yielded, id)?)
+    };
+    let (step, inc_line) = counter_step(step, id)?;
     Some(Counter {
         line: lambda.line,
         var_line: *var_line,
         loop_line: *loop_line,
         yield_line: *yield_line,
-        inc_line: *inc_line,
+        inc_line,
         name: names.get(id)?.clone(),
         init,
+        times,
+        step,
     })
 }
 
+/// `i * c` of a local `i` (`id`) and an `Int` constant `c`, as `yield(i * c)` (row 15u35f2b1).
+fn local_times(expr: &Expr<'_>, id: &LocalId) -> Option<i32> {
+    let Expr::Call {
+        function,
+        dispatch: Some(receiver),
+        args,
+        ..
+    } = expr
+    else {
+        return None;
+    };
+    let [
+        Argument::Value(Expr::Const {
+            value: FirConstant::Int(factor),
+            ..
+        }),
+    ] = args.as_slice()
+    else {
+        return None;
+    };
+    let is_times = function.name == "times"
+        && matches!(&function.owner, Owner::Class(class) if class.internal_name() == INT);
+    let reads = matches!(receiver.as_ref(), Expr::GetLocal { id: read, .. } if read == id);
+    (is_times && reads).then_some(*factor)
+}
+
+/// The step and the line of the statement after the suspension point of `counter_loop`: `i++` (postfix
+/// `inc` of `Int`, step 1) or `i += c` (`i = i + c` of a local, `c` in `-128..=127`, an `iinc`).
+fn counter_step(statement: &Expr<'_>, id: &LocalId) -> Option<(i32, u32)> {
+    match statement {
+        Expr::IncDec {
+            target,
+            function,
+            prefix: false,
+            ty,
+            line,
+        } => {
+            let is_int = matches!(ty, Type::Class { id, .. } if id.internal_name() == INT);
+            let reads = matches!(target.as_ref(), Expr::GetLocal { id: read, .. } if read == id);
+            (is_int && reads && function.name == "inc").then_some((1, *line))
+        }
+        Expr::SetLocal {
+            id: set,
+            value,
+            line,
+        } => {
+            let Expr::Call {
+                function,
+                dispatch: Some(receiver),
+                args,
+                ..
+            } = value.as_ref()
+            else {
+                return None;
+            };
+            let [
+                Argument::Value(Expr::Const {
+                    value: FirConstant::Int(delta),
+                    ..
+                }),
+            ] = args.as_slice()
+            else {
+                return None;
+            };
+            let is_plus = function.name == "plus"
+                && matches!(&function.owner, Owner::Class(class) if class.internal_name() == INT);
+            let reads = matches!(receiver.as_ref(), Expr::GetLocal { id: read, .. } if read == id);
+            (is_plus && reads && set == id && (-128..=127).contains(delta))
+                .then_some((*delta, *line))
+        }
+        _ => None,
+    }
+}
+
+/// The element of a `yieldAll` argument's source, which is an `Int` constant or a list of them.
+fn int_constant_of(expr: &Expr<'_>) -> Option<i32> {
+    match crate::code::const_property_value_in(expr, &|_| None)? {
+        kt_asm::symbols::Constant::Int(value) => Some(value),
+        _ => None,
+    }
+}
+
+/// The vararg elements of a call to a stdlib `vararg` function of `facade` (`CollectionsKt.listOf`), two or
+/// more `Int` constants (the one-element overloads are not measured yet).
+fn vararg_ints(args: &[Argument<'_>]) -> Option<Vec<i32>> {
+    let [Argument::Vararg(elements, _)] = args else {
+        return None;
+    };
+    if elements.len() < 2 {
+        return None;
+    }
+    let mut values = Vec::with_capacity(elements.len());
+    for (spread, element) in elements {
+        if *spread {
+            return None;
+        }
+        values.push(int_constant_of(element)?);
+    }
+    Some(values)
+}
+
+/// The source of `yieldAll(..)` (row 15u35f2e): `listOf(c, c, ..)`, `c1..c2`, or `sequenceOf(c, c, ..)`.
+fn yield_all_source(value: &Expr<'_>) -> Option<Source> {
+    match value {
+        Expr::Call { function, args, .. }
+            if function.name == "listOf"
+                && matches!(&function.owner, Owner::Package { facade: Some(facade), .. } if facade == "kotlin/collections/CollectionsKt") =>
+        {
+            vararg_ints(args).map(Source::List)
+        }
+        Expr::Call { function, args, .. }
+            if function.name == "sequenceOf"
+                && matches!(&function.owner, Owner::Package { facade: Some(facade), .. } if facade == "kotlin/sequences/SequencesKt") =>
+        {
+            vararg_ints(args).map(Source::Sequence)
+        }
+        Expr::Call {
+            function,
+            dispatch: Some(start),
+            args,
+            ..
+        } if function.name == "rangeTo"
+            && matches!(&function.owner, Owner::Class(class) if class.internal_name() == INT) =>
+        {
+            let [Argument::Value(end)] = args.as_slice() else {
+                return None;
+            };
+            Some(Source::Range(
+                int_constant_of(start)?,
+                int_constant_of(end)?,
+            ))
+        }
+        _ => None,
+    }
+}
+
 /// The yields of a suspend lambda whose body is a straight list of `yield(<constant of the element type>)`
-/// calls (row 15u35f2a, 15u35f2a2).
+/// calls (row 15u35f2a, 15u35f2a2), and of `yieldAll(<source>)` calls over `Int` (row 15u35f2e).
 fn straight_yields(
     lambda: &Lambda<'_>,
     element: Element,
@@ -451,6 +615,7 @@ fn straight_yields(
         lines: Vec::new(),
         values: Vec::new(),
         end_line,
+        builder: lambda.receiver_name.clone()?,
     };
     for statement in statements {
         let Statement::Expr(Expr::Call {
@@ -462,28 +627,37 @@ fn straight_yields(
         else {
             return None;
         };
-        let is_yield = function.name == "yield"
-            && matches!(&function.owner, Owner::Class(id) if id.internal_name() == SCOPE);
+        let is_scope = matches!(&function.owner, Owner::Class(id) if id.internal_name() == SCOPE);
         let [Argument::Value(value)] = args.as_slice() else {
             return None;
         };
-        if !is_yield {
+        if !is_scope {
             return None;
         }
-        // A constant of the element type, folded as kotlinc folds it (`yield(1 + 2)` is `3`,
-        // `yield("y" + "z")` is `"yz"`).
-        let value = match element {
-            Element::String => {
-                YieldValue::String(crate::code::constant_string_text(value, &|_| None)?)
+        let value = match function.name.as_str() {
+            "yield" => {
+                // A constant of the element type, folded as kotlinc folds it (`yield(1 + 2)` is `3`,
+                // `yield("y" + "z")` is `"yz"`).
+                match element {
+                    Element::String => {
+                        YieldValue::String(crate::code::constant_string_text(value, &|_| None)?)
+                    }
+                    _ => match (
+                        element,
+                        crate::code::const_property_value_in(value, &|_| None)?,
+                    ) {
+                        (Element::Int, kt_asm::symbols::Constant::Int(value)) => {
+                            YieldValue::Int(value)
+                        }
+                        (Element::Long, kt_asm::symbols::Constant::Long(value)) => {
+                            YieldValue::Long(value)
+                        }
+                        _ => return None,
+                    },
+                }
             }
-            _ => match (
-                element,
-                crate::code::const_property_value_in(value, &|_| None)?,
-            ) {
-                (Element::Int, kt_asm::symbols::Constant::Int(value)) => YieldValue::Int(value),
-                (Element::Long, kt_asm::symbols::Constant::Long(value)) => YieldValue::Long(value),
-                _ => return None,
-            },
+            "yieldAll" if element == Element::Int => YieldValue::All(yield_all_source(value)?),
+            _ => return None,
         };
         yields.lines.push(*line);
         yields.values.push(value);
@@ -681,6 +855,15 @@ fn constructor(class: &str, captured: Option<&Iterate>) -> MethodNode {
 /// `yield`, and returns `COROUTINE_SUSPENDED` when the call suspends.
 fn invoke_suspend_yields(class: &str, yields: &Yields) -> MethodNode {
     let count = yields.values.len();
+    // The vararg array of a `listOf`/`sequenceOf` source is local 3, so the marker is local 4 (probes `yall1`, `yall4`).
+    let arrays = yields.values.iter().any(|value| {
+        matches!(
+            value,
+            YieldValue::All(Source::List(_) | Source::Sequence(_))
+        )
+    });
+    let marker = if arrays { 4 } else { 3 };
+    let scope_name = format!("$this${}", yields.builder);
     let stmt_line = |index: usize| {
         if index < count {
             yields.lines[index]
@@ -705,7 +888,7 @@ fn invoke_suspend_yields(class: &str, yields: &Yields) -> MethodNode {
     b.mark(body);
     // The state machine's own lines are the lambda's line (`line 1`).
     b.line(body, yields.line);
-    b.var(op::ASTORE, 3);
+    b.var(op::ASTORE, marker);
     b.var(op::ALOAD, 0);
     b.field(op::GETFIELD, class, "label", "I");
     let states: Vec<usize> = (0..=count).map(|_| b.label()).collect();
@@ -746,6 +929,7 @@ fn invoke_suspend_yields(class: &str, yields: &Yields) -> MethodNode {
         // The value is pushed as its element type, and boxed as `Boxing` boxes it (`boxInt`, `boxLong`);
         // a `String` is already a reference.
         match &yields.values[index] {
+            YieldValue::All(source) => yield_all_value(&mut b, source),
             YieldValue::Int(value) => {
                 b.int(*value);
                 b.method(
@@ -768,6 +952,13 @@ fn invoke_suspend_yields(class: &str, yields: &Yields) -> MethodNode {
         }
         b.var(op::ALOAD, 0);
         b.type_insn(op::CHECKCAST, CONTINUATION);
+        // A point on the same line as the point before it gets a line entry of its own, where the spill starts
+        // (derived from kotlinc output, probes `ll`, `ld`, `iter`, `yall2`: `yield(1); yield(2)` on one line).
+        if index >= 1 && yields.lines[index] == yields.lines[index - 1] {
+            let spill = b.label();
+            b.mark(spill);
+            b.line(spill, yields.lines[index]);
+        }
         b.var(op::ALOAD, 0);
         b.var(op::ALOAD, 2);
         // The scope is not used after the last suspension point, so its spilled copy is nulled.
@@ -783,14 +974,28 @@ fn invoke_suspend_yields(class: &str, yields: &Yields) -> MethodNode {
         b.var(op::ALOAD, 0);
         b.int(index as i32 + 1);
         b.field(op::PUTFIELD, class, "label", "I");
-        b.method(op::INVOKEVIRTUAL, SCOPE, "yield", YIELD_DESC);
+        match &yields.values[index] {
+            YieldValue::All(Source::Sequence(_)) => b.method(
+                op::INVOKEVIRTUAL,
+                SCOPE,
+                "yieldAll",
+                "(Lkotlin/sequences/Sequence;Lkotlin/coroutines/Continuation;)Ljava/lang/Object;",
+            ),
+            YieldValue::All(_) => b.method(
+                op::INVOKEVIRTUAL,
+                SCOPE,
+                "yieldAll",
+                "(Ljava/lang/Iterable;Lkotlin/coroutines/Continuation;)Ljava/lang/Object;",
+            ),
+            _ => b.method(op::INVOKEVIRTUAL, SCOPE, "yield", YIELD_DESC),
+        }
         b.op(op::DUP);
-        b.var(op::ALOAD, 3);
+        b.var(op::ALOAD, marker);
         b.jump(op::IF_ACMPNE, pops[index]);
         let ret = b.label();
         b.mark(ret);
         b.line(ret, yields.line);
-        b.var(op::ALOAD, 3);
+        b.var(op::ALOAD, marker);
         b.op(op::ARETURN);
     }
     b.mark(default);
@@ -811,7 +1016,7 @@ fn invoke_suspend_yields(class: &str, yields: &Yields) -> MethodNode {
     b.local("this", &format!("L{class};"), 0, start, end);
     b.local("$result", OBJECT_DESC, 1, start, end);
     b.local(
-        "$this$sequence",
+        &scope_name,
         "Lkotlin/sequences/SequenceScope;",
         2,
         body,
@@ -824,6 +1029,61 @@ fn invoke_suspend_yields(class: &str, yields: &Yields) -> MethodNode {
         None,
         b.finish(),
     )
+}
+
+/// The value of a `yieldAll` point, pushed after the scope (`Source`): a vararg array in local 3 (`listOf`,
+/// `sequenceOf`), or an `IntRange`; an `Iterable` is cast to `Iterable` (kotlinc's cast of the argument).
+/// Derived from kotlinc 2.4.21 output (probes `yall1` to `yall3`).
+fn yield_all_value(b: &mut Body, source: &Source) {
+    match source {
+        Source::List(values) | Source::Sequence(values) => {
+            b.int(values.len() as i32);
+            b.type_insn(op::ANEWARRAY, "java/lang/Integer");
+            b.var(op::ASTORE, 3);
+            for (index, value) in values.iter().enumerate() {
+                b.var(op::ALOAD, 3);
+                b.int(index as i32);
+                b.int(*value);
+                b.method(
+                    op::INVOKESTATIC,
+                    "kotlin/coroutines/jvm/internal/Boxing",
+                    "boxInt",
+                    "(I)Ljava/lang/Integer;",
+                );
+                b.op(op::AASTORE);
+            }
+            b.var(op::ALOAD, 3);
+            if let Source::Sequence(_) = source {
+                b.method(
+                    op::INVOKESTATIC,
+                    "kotlin/sequences/SequencesKt",
+                    "sequenceOf",
+                    "([Ljava/lang/Object;)Lkotlin/sequences/Sequence;",
+                );
+            } else {
+                b.method(
+                    op::INVOKESTATIC,
+                    "kotlin/collections/CollectionsKt",
+                    "listOf",
+                    "([Ljava/lang/Object;)Ljava/util/List;",
+                );
+                b.type_insn(op::CHECKCAST, "java/lang/Iterable");
+            }
+        }
+        Source::Range(start, end) => {
+            b.type_insn(op::NEW, "kotlin/ranges/IntRange");
+            b.op(op::DUP);
+            b.int(*start);
+            b.int(*end);
+            b.method(
+                op::INVOKESPECIAL,
+                "kotlin/ranges/IntRange",
+                "<init>",
+                "(II)V",
+            );
+            b.type_insn(op::CHECKCAST, "java/lang/Iterable");
+        }
+    }
 }
 
 /// `invokeSuspend(Object)` of a counter loop (`Shape::Counter`): `i` is the field `I$0` across the suspension
@@ -885,9 +1145,14 @@ fn invoke_suspend_counter(class: &str, counter: &Counter) -> MethodNode {
     let point = b.label();
     b.mark(point);
     b.line(point, counter.yield_line);
-    // The suspension point: the scope and `i` (boxed) are the arguments; `i` and the scope are spilled first.
+    // The suspension point: the scope and the value (`i`, or `i * c`, boxed) are the arguments; `i` and the
+    // scope are spilled first.
     b.var(op::ALOAD, 2);
     b.var(op::ILOAD, 3);
+    if let Some(times) = counter.times {
+        b.int(times);
+        b.op(op::IMUL);
+    }
     b.method(
         op::INVOKESTATIC,
         "kotlin/coroutines/jvm/internal/Boxing",
@@ -933,7 +1198,7 @@ fn invoke_suspend_counter(class: &str, counter: &Counter) -> MethodNode {
     b.mark(pop);
     b.line(pop, counter.inc_line);
     b.op(op::POP);
-    b.insns.push(Insn::Iinc(3, 1));
+    b.insns.push(Insn::Iinc(3, counter.step));
     b.jump(op::GOTO, head);
     b.mark(default);
     b.line(default, counter.line);
@@ -1290,7 +1555,7 @@ fn string_array(values: Vec<String>) -> AnnotationValue {
     AnnotationValue::Array(values.into_iter().map(AnnotationValue::String).collect())
 }
 
-fn int_array(values: &[u32]) -> AnnotationValue {
+fn int_array(values: &[i64]) -> AnnotationValue {
     AnnotationValue::Array(
         values
             .iter()
@@ -1308,34 +1573,34 @@ fn debug_metadata(class: &str, source_file: &str, shape: &Shape) -> AnnotationNo
     let (lines, next_lines, points, fields, names) = match shape {
         Shape::Yields(yields) => {
             let count = yields.values.len();
-            let next_lines: Vec<u32> = (0..count)
-                .map(|index| {
-                    yields
-                        .lines
-                        .get(index + 1)
-                        .copied()
-                        .unwrap_or(yields.end_line)
+            // The point's next line is the next statement's; the last one's is the lambda's end, or `-1` when the end
+            // is on the last statement's line (derived from kotlinc output, probes `la`, `le`, `ll`, `ld`, `lb`).
+            let next_lines: Vec<i64> = (0..count)
+                .map(|index| match yields.lines.get(index + 1) {
+                    Some(line) => i64::from(*line),
+                    None if yields.end_line == yields.lines[count - 1] => -1,
+                    None => i64::from(yields.end_line),
                 })
                 .collect();
             (
-                yields.lines.clone(),
+                yields.lines.iter().map(|line| i64::from(*line)).collect(),
                 next_lines,
-                (0..count as u32).collect(),
+                (0..count as i64).collect(),
                 vec!["L$0".to_owned(); count],
-                vec!["$this$sequence".to_owned(); count],
+                vec![format!("$this${}", yields.builder); count],
             )
         }
         Shape::Counter(counter) => (
-            vec![counter.yield_line],
-            vec![counter.inc_line],
+            vec![i64::from(counter.yield_line)],
+            vec![i64::from(counter.inc_line)],
             vec![0, 0],
             vec!["L$0".to_owned(), "I$0".to_owned()],
             vec!["$this$sequence".to_owned(), counter.name.clone()],
         ),
         // The point's next line is the lambda's end: the loop goes back to `for` (fixture `seqcapture15u35f2d`).
         Shape::Iterate(iterate) => (
-            vec![iterate.for_line],
-            vec![iterate.end_line],
+            vec![i64::from(iterate.for_line)],
+            vec![i64::from(iterate.end_line)],
             vec![0, 0],
             vec!["L$0".to_owned(), "I$0".to_owned()],
             vec!["$this$sequence".to_owned(), iterate.name.clone()],
@@ -1520,4 +1785,80 @@ pub(crate) fn sequence_lambda<'a>(
     ));
     code.insn(Insn::Type(op::CHECKCAST, FUNCTION2.to_owned()));
     Ok(format!("L{FUNCTION2};"))
+}
+
+/// The open row that a suspend lambda is refused under (row 15u35f2g): the most specific row of the shape
+/// that is not built, `15u35f2` when none is. `in_property` is a lambda of a property's initializer; `nested`
+/// is a lambda inside another lambda or an inline function's body.
+pub(crate) fn open_row(lambda: &Lambda<'_>, in_property: bool, nested: bool) -> &'static str {
+    if in_property {
+        return "15u35f2a1";
+    }
+    if nested {
+        return "15u35f2a3";
+    }
+    let builder = lambda.receiver_name.as_deref();
+    let element = sequence_element(lambda);
+    if matches!(builder, Some("sequence" | "iterator")) && element.is_none() {
+        return "15u35f2a2a";
+    }
+    if !lambda.captures.is_empty() {
+        return "15u35f2d1";
+    }
+    let Expr::Block { statements, .. } = lambda.body.as_ref() else {
+        return "15u35f2";
+    };
+    // The locals of the body, its loops, and its `yieldAll` calls (`locals` counts the loop bodies' locals too).
+    let mut locals = 0;
+    let mut has_for = false;
+    let mut has_while = false;
+    let mut yield_all = false;
+    for statement in statements {
+        match statement {
+            Statement::Local { .. } => locals += 1,
+            Statement::For { .. } => has_for = true,
+            Statement::While { body, .. } | Statement::DoWhile { body, .. } => {
+                has_while = true;
+                if let Expr::Block { statements, .. } = body {
+                    locals += statements
+                        .iter()
+                        .filter(|statement| matches!(statement, Statement::Local { .. }))
+                        .count();
+                }
+            }
+            Statement::Expr(Expr::Call { function, .. }) if function.name == "yieldAll" => {
+                yield_all = true;
+            }
+            _ => {}
+        }
+    }
+    let loops = has_for || has_while;
+    if builder == Some("iterator") && (loops || locals > 0) {
+        // The state machine of `iterator { }` with a loop or a local is not built (the scope is `$this$iterator`).
+        return "15u35f2f1";
+    }
+    if yield_all {
+        // A `yieldAll` of an element type other than `Int` (row 15u35f2e1), or of a source that is not built
+        // (row 15u35f2e2: a variable, a one-element `listOf`, `until`, an `Iterator`).
+        return if element == Some(Element::Int) {
+            "15u35f2e2"
+        } else {
+            "15u35f2e1"
+        };
+    }
+    if has_for {
+        return "15u35f2b3";
+    }
+    if has_while {
+        return match locals {
+            0 => "15u35f2b3",
+            1 => "15u35f2b1",
+            _ => "15u35f2b2",
+        };
+    }
+    // A local live across a suspension point without a loop (`var i = 1; yield(i * 2); i++`), not measured yet.
+    if locals > 0 {
+        return "15u35f2b";
+    }
+    "15u35f2"
 }

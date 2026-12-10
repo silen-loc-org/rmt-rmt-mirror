@@ -1122,6 +1122,32 @@ fn unboxed_result(insns: &[Insn], invoke: usize) -> &[Insn] {
     }
 }
 
+/// Whether the value that a `return` returns is a lambda's `invoke`, read as it is, or unboxed after it
+/// (`checkcast Number; longValue`: `LongArray.getOrElse` with a `Long` lambda). Derived from kotlinc output
+/// (probe `Qk` of row 15u36ac): the body's `return` then has its `nop` as the `invoke` does.
+fn lambda_invoke_before_return(before: &[Insn]) -> bool {
+    let is_invoke = |insn: Option<&Insn>| {
+        matches!(
+            insn,
+            Some(Insn::Method(op::INVOKEINTERFACE, owner, name, _, _))
+                if owner.starts_with("kotlin/jvm/functions/Function") && name == "invoke"
+        )
+    };
+    let mut real = before
+        .iter()
+        .rev()
+        .filter(|insn| !matches!(insn, Insn::Label(_)));
+    match real.next() {
+        Some(Insn::Method(op::INVOKEVIRTUAL, owner, name, _, _))
+            if name.ends_with("Value") && owner.starts_with("java/lang/") =>
+        {
+            matches!(real.next(), Some(Insn::Type(op::CHECKCAST, cast)) if cast == owner)
+                && is_invoke(real.next())
+        }
+        other => is_invoke(other),
+    }
+}
+
 /// The label of the copy that a label of the library's body becomes: created at its first use.
 fn copy_label(code: &mut Code<'_>, labels: &mut HashMap<usize, usize>, label: usize) -> usize {
     *labels.entry(label).or_insert_with(|| code.new_label())
@@ -4655,7 +4681,9 @@ fn expand_call<'a>(
             function.name
         ));
     }
-    let primitive_let_receiver = matches!(function.name.as_str(), "let" | "run")
+    // `also` on a primitive is lowered like `let` and `run` here: its receiver is not boxed, and its `it` copy and its
+    // result read the receiver's primitive slot (`retyped` below). Derived from kotlinc output (`also15u36o2a`).
+    let primitive_let_receiver = matches!(function.name.as_str(), "let" | "run" | "also")
         && receiver.is_some()
         && matches!(passed.last(), Some(Passed::Lambda(lambda))
             if lambda::function_types(&lambda.ty)
@@ -4692,28 +4720,6 @@ fn expand_call<'a>(
                     .to_owned(),
             );
         }
-    }
-    // `also` on a primitive receiver keeps the receiver boxed (`Integer.valueOf`, `astore`), and its value is read
-    // back as the primitive: `val q = 5.also { }; println(q + 1L)` is a VerifyError (`iload` of an `Object`, `i2l`),
-    // and so is `5.also { }.let { it + 1L }`. Measured with the guard off (probes `r1`..`r8`, `b`): a local initializer
-    // and the receiver of a call are BAD; a `println` argument, a statement and a `return` value of a parameter
-    // or a call are identical or correct. Refused in the local-initializer position here, and in the receiver
-    // position by `expression_value` (row 15u36o2); the other positions stay lowered.
-    if function.name == "also"
-        && local_initializer
-        && receiver.is_some()
-        && !call_discarded
-        && matches!(passed.last(), Some(Passed::Lambda(lambda)) if lambda::function_types(&lambda.ty).ok().and_then(|(params, _)| params.first().cloned()).and_then(|ty| code::descriptor(&ty).ok()).is_some_and(|d| !d.starts_with(['L', '['])))
-    {
-        return Err("a primitive receiver of `also` in a local's initializer is not lowered yet (row 15u36o2)".to_owned());
-    }
-    // A `run` on a primitive that is the result of an inline call (`5.let { }.also { }.run { }`): the result of
-    // `also` on a primitive is read boxed (row 15u36o2, a VerifyError without `run`). Refused until lowered (row 15u36o3).
-    if primitive_let_receiver
-        && function.name == "run"
-        && matches!(receiver, Some(Expr::Call { function, .. }) if function.flags.inline)
-    {
-        return Err("a primitive receiver of `run` that is the result of an inline call is not lowered yet (row 15u36o3)".to_owned());
     }
     // Stored unboxed (not in place), a `Long` or `Double` receiver takes two slots where the library's
     // `Object` takes one (`v.let { it + 1 }` on a `Long`: the marker follows `it` in slots 2 and 3).
@@ -5981,6 +5987,16 @@ fn expand_call<'a>(
     // primitive, and the slot is loaded as it (`use { it.read() }`).
     let mut primitive_result: Option<String> = None;
     let mut retyped: HashMap<u32, String> = HashMap::new();
+    // A primitive `also` keeps its receiver in its primitive slot: the body's loads of the receiver (the `it` copy,
+    // and the value it returns) are `iload`/`lload`, as kotlinc writes them (derived from kotlinc output, fixtures
+    // `also15u36o2a` and `also15u36o2b`; no inline source read yet).
+    if function.name == "also"
+        && primitive_let_receiver
+        && let Some(Passed::Value(value)) = passed.first()
+        && let Ok(prim) = code::descriptor(&value.ty())
+    {
+        retyped.insert(0, prim);
+    }
     let mut line_after_lambda_written = false;
     let mut pending: Option<Rc<Lambda<'a>>> = None;
     // A body that returns its receiver (`else this` of `ifEmpty`) has the erasure of the receiver's type
@@ -6725,7 +6741,17 @@ fn expand_call<'a>(
                     // A value returned after a call that yields a value ends with a `nop`; a `Unit`
                     // lambda's expansion does not.
                     // An `@InlineOnly` body with a jump ends with the `nop` of `inline_value` instead.
-                    if (*opcode == op::ARETURN && !unit_expansion) || *opcode == op::RETURN {
+                    // A primitive `return` of an `@InlineOnly` body with jumps, after a lambda's value (`getOrElse`
+                    // with a `Long` lambda), has the same `nop` (derived from kotlinc output, probe `Qk`).
+                    let primitive_lambda_return = *opcode != op::ARETURN
+                        && library.inline_only
+                        && has_jumps
+                        && !lambda_slots.is_empty()
+                        && lambda_invoke_before_return(&insns[..index]);
+                    if (*opcode == op::ARETURN && !unit_expansion)
+                        || *opcode == op::RETURN
+                        || primitive_lambda_return
+                    {
                         if code.in_reference {
                         } else if !library.inline_only
                             && result_cast.is_none()
@@ -6799,11 +6825,7 @@ fn expand_call<'a>(
                                     && (result_cast.is_some()
                                         || (result == OBJECT
                                             && expected.as_ref().is_some_and(|e| e.len() == 1))))
-                                    && matches!(
-                                        insns[..index].iter().rev().find(|insn| !matches!(insn, Insn::Label(_))),
-                                        Some(Insn::Method(op::INVOKEINTERFACE, owner, name, _, _))
-                                            if owner.starts_with("kotlin/jvm/functions/Function") && name == "invoke"
-                                    ))
+                                    && lambda_invoke_before_return(&insns[..index]))
                         {
                             // The line after the lambda (`MethodInliner`'s end label) and the
                             // `nop` of the body's `return`, which the cleanup keeps only when the
@@ -7585,14 +7607,24 @@ fn expand_call<'a>(
     // The load that ends a discarded `Unit` expansion becomes a `nop`: kotlinc loads it and pops it, and
     // the pop becomes a `nop` (Kotlin: compiler/backend/.../boxing/PopBackwardPropagationTransformer.kt:combineWithPop).
     // Done after the emitted code is final, so the lambda's receiver-copy decisions still read the load.
+    // A wide load is not a pure push: it stays and is popped (`pop2`, see below).
     if discarded_receiver_load
         && let Some(index) = code
             .insns()
             .iter()
             .rposition(|insn| !matches!(insn, Insn::Label(_)))
-        && matches!(code.insns()[index], Insn::Var(op::ALOAD, _))
+        && matches!(
+            code.insns()[index],
+            Insn::Var(op::ALOAD | op::ILOAD | op::LLOAD | op::DLOAD, _)
+        )
     {
-        code.replace_insn(index, Insn::Op(op::NOP));
+        // A wide result is not a pure push: kotlinc keeps the load and pops it (`lload_0; pop2`, a `Long` or `Double`
+        // receiver, derived from kotlinc output: `5L.also { println(it) }` as a statement).
+        if matches!(code.insns()[index], Insn::Var(op::LLOAD | op::DLOAD, _)) {
+            code.op(op::POP2);
+        } else {
+            code.replace_insn(index, Insn::Op(op::NOP));
+        }
     }
     // A jumping expansion whose result is cast (generic) leaves its line to the return (kotlinc writes
     // no line again there); a non-generic one writes its return line (derived from kotlinc output:
@@ -9625,7 +9657,20 @@ fn lambda_body_value<'a>(
             code.statement_call = discarded_value(lambda, value);
             let pushed = expression(code, facades, value);
             code.statement_call = false;
-            pushed
+            // A function value's call that ends a `Unit` lambda is coerced to `Unit` and discarded: its erased
+            // `Object` is popped, not unboxed (`repeat(2) { step() }` with `val step = { tick(2) }`; derived from
+            // kotlinc output, probe `Pc` of row 15u36w; the statement form is row 15r19q4).
+            let pushed = pushed?;
+            if is_unit_result(lambda)
+                && crate::code::is_function_invoke(value)
+                && !pushed.starts_with(['L', '['])
+                && code.drop_unbox()
+            {
+                code.drop_discarded_result_cast();
+                Ok("Ljava/lang/Object;".to_owned())
+            } else {
+                Ok(pushed)
+            }
         }
         other => {
             code.line(other.line());

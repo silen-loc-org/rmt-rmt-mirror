@@ -770,7 +770,14 @@ fn lambda_with<'a>(
             && code.initializer_copy.is_none()
     });
     if suspend && yields.is_none() {
-        return Err("a suspend lambda is not lowered yet (row 15u35f2)".to_owned());
+        let in_property = code.class_scope.is_some() || code.initializer_copy.is_some();
+        let nested = !(code.frames.is_empty()
+            && code.lambda_scope.is_empty()
+            && !code.is_lambda
+            && !code.anonymous_class
+            && !code.public_inline);
+        let row = crate::suspend::open_row(lambda, in_property, nested);
+        return Err(format!("a suspend lambda is not lowered yet (row {row})"));
     }
     // A lambda is on the line of the call around it, or on its own line outside a call (and as a SAM
     // conversion), marked before its captured values are loaded.
