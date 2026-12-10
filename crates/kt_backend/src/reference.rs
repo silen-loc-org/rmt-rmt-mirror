@@ -2482,7 +2482,13 @@ fn build_lambda_class<'a>(
         .iter()
         .map(code::descriptor)
         .collect::<Result<Vec<_>, _>>()?;
-    let return_descriptor = lambda_return(&ret)?;
+    // A class lambda's `invoke` overrides the generic `FunctionN.invoke`, so its primitive result is the
+    // wrapper (`invoke(I)Integer`), and a `Unit` result is `void` (`invoke(I)V`). Derived from kotlinc
+    // output (probes `k1`-`k7`, `c3`-`c5`); the upstream rule was not fetched.
+    let return_descriptor = match &ret {
+        Type::Class { id, .. } if id.internal_name() == "kotlin/Unit" => "V".to_owned(),
+        _ => boxed(&lambda_return(&ret)?),
+    };
     let method_descriptor = format!("({}){return_descriptor}", descriptors.concat());
     let erased = lambda_erased(lambda, parameters.len())?;
 
@@ -3217,10 +3223,13 @@ fn lower_lambda_invoke<'a>(
             _ => code::generic_type_signature(ty, &code.type_names)?,
         });
     }
-    let generic_method = format!(
-        "({generic}){}",
-        code::generic_type_signature(generic_ret, &code.type_names)?
-    );
+    // The result of a class lambda's `invoke` is the wrapper of a primitive (`invoke(I)Integer`), so its
+    // signature is the wrapper too, and the method has no `Signature` of its own (probes `k1`, `k4`).
+    let mut ret_signature = code::generic_type_signature(generic_ret, &code.type_names)?;
+    if return_descriptor.starts_with('L') && !ret_signature.starts_with('L') {
+        ret_signature = boxed(&ret_signature);
+    }
+    let generic_method = format!("({generic}){ret_signature}");
     if generic_method != method_descriptor {
         invoke.signature = Some(generic_method);
     }

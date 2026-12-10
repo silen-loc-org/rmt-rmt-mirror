@@ -2029,6 +2029,20 @@ impl<'s, 'a> Checker<'s, 'a> {
                 let collection = self.expr(right, None)?;
                 let mut call =
                     self.operator_call(collection, "contains", vec![left], None, line)?;
+                let left_nullable = matches!(&call, Expr::Call { args, .. }
+                    if matches!(args.as_slice(), [Argument::Value(value)] if value.ty().is_marked_nullable()));
+                // A nullable element over a collection (`s in listOf("a")` with `s: String?`) is kotlinc's
+                // `CollectionsKt.contains(Iterable, Object)`; rmt resolves a `kotlin.ranges` extension with a
+                // type-parameter receiver instead (a `checkcast ClosedRange` that fails at run time). Refused
+                // until that resolution is lowered (row 15u39b).
+                if let Expr::Call { function, .. } = &call
+                    && left_nullable
+                    && matches!(&function.owner, Owner::Package { package, .. } if package == "kotlin.ranges")
+                {
+                    return Err(format!(
+                        "`in` of a nullable value over a collection is not lowered yet (row 15u39b) (line {line})"
+                    ));
+                }
                 // The `contains` of an `in` operator has kotlinc's origin `IN` (`RangeContainsLowering` lowers only that).
                 if let Expr::Call { in_operator, .. } = &mut call {
                     *in_operator = true;

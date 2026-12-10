@@ -3710,8 +3710,16 @@ pub fn lower_function<'a>(
         },
     };
     let signature = FunctionSignature {
+        // An inner class's `fields.type_params` already has the outer class's parameters (they come first), so only
+        // the enclosing classes of a class that is not inner add theirs (probe `p5`: `R` is `TP#1` after `T`).
         type_parameter_offset: fields.type_params.len() as u32
-            + instance.map_or(0, code::enclosing_type_parameter_count),
+            + instance.map_or(0, |class| {
+                if facades.is_inner(class) {
+                    0
+                } else {
+                    code::enclosing_type_parameter_count(class)
+                }
+            }),
         annotations: meta_annotations,
         order: symbol
             .declaration

@@ -2124,6 +2124,7 @@ impl<'s, 'a> Checker<'s, 'a> {
         // A lambda whose body throws has the type `Nothing`, but its result is the variable it was checked
         // against: it gets the variable's solved type once the call is fixed.
         let mut diverging: Vec<(usize, Type)> = Vec::new();
+        let mut nullable_results: Vec<(usize, Type)> = Vec::new();
         // The parameter types written in a lambda bound the expected ones as soon as the candidate
         // is resolved, before any lambda is analyzed: FIR adds the lambda's function type (written
         // parameter types, a fresh result) as a subtype of the parameter's type when it
@@ -2275,6 +2276,14 @@ impl<'s, 'a> Checker<'s, 'a> {
                 && matches!(&lambda_expr, Expr::Lambda(value) if is_nothing(&value.return_type))
             {
                 diverging.push((index, result));
+            } else if let Some((_, _, result)) = function_type_parts(&target)
+                && matches!(result, Type::Param { nullable: true, .. })
+                && inference.is_variable(&result).is_some()
+                && matches!(&lambda_expr, Expr::Lambda(value) if !nullable_type(&value.return_type))
+            {
+                // A lambda whose expected result is `T?` has that nullable result, whatever its
+                // body's type is (`generateSequence { 7 }` is `() -> Int?`, as kotlinc types it).
+                nullable_results.push((index, result));
             }
             checked[index] = Some(lambda_expr);
         }
@@ -2292,6 +2301,21 @@ impl<'s, 'a> Checker<'s, 'a> {
             let mut value = (**lambda).clone();
             if let Some((receiver, inputs, _)) = function_type_parts(&value.ty) {
                 let result = inference.apply(&result);
+                value.ty = Type::function(receiver, inputs, result.clone());
+                value.return_type = result;
+                checked[index] = Some(Expr::Lambda(Rc::new(value)));
+            }
+        }
+        for (index, result) in nullable_results {
+            let Some(Expr::Lambda(lambda)) = &checked[index] else {
+                continue;
+            };
+            let result = inference.apply(&result);
+            if !nullable_type(&result) {
+                continue;
+            }
+            let mut value = (**lambda).clone();
+            if let Some((receiver, inputs, _)) = function_type_parts(&value.ty) {
                 value.ty = Type::function(receiver, inputs, result.clone());
                 value.return_type = result;
                 checked[index] = Some(Expr::Lambda(Rc::new(value)));
@@ -2810,6 +2834,14 @@ const CHECKED_MAPPED_RECEIVERS: &[&str] = &[
 ];
 
 /// The key under which a call is recorded as unconstrained: the callee's address and the line.
+/// Whether a type is nullable: a class or a type variable marked `?`.
+fn nullable_type(ty: &Type) -> bool {
+    matches!(
+        ty,
+        Type::Class { nullable: true, .. } | Type::Param { nullable: true, .. }
+    )
+}
+
 fn call_key(expr: &Expr<'_>) -> Option<(usize, u32)> {
     match expr {
         Expr::Call { function, line, .. } => Some((Rc::as_ptr(function) as usize, *line)),

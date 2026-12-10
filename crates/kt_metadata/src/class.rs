@@ -462,6 +462,9 @@ pub fn encode_class(
     annotations: &[MetaAnnotation],
     // The outer class of each inner class of the module, which a type of an inner class is written with.
     outers: &HashMap<String, String>,
+    // The id of the first type parameter: an inner class's own parameters come after the outer class's, which
+    // kotlinc numbers first (`V` is `TP#1` after `U` in `Outer<U>.Wrap<V>`, probe `u5b`). Zero otherwise.
+    type_parameter_base: i32,
 ) -> (Vec<String>, Vec<String>) {
     let mut strings = StringTable::with_outers(outers);
     let mut class = Message::new();
@@ -482,7 +485,7 @@ pub fn encode_class(
     class.int32(FIELD_CLASS_FQ_NAME, fq_name);
     for (id, (name, variance, bounds)) in type_parameters.iter().enumerate() {
         let mut parameter = Message::new();
-        parameter.int32(FIELD_TYPE_PARAMETER_ID, id as i32);
+        parameter.int32(FIELD_TYPE_PARAMETER_ID, type_parameter_base + id as i32);
         parameter.int32(FIELD_TYPE_PARAMETER_NAME, strings.string_index(name));
         // The variance is written unless it is invariant, which is the default (`2`).
         if *variance != VARIANCE_INVARIANT {

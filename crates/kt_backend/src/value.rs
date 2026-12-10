@@ -700,6 +700,7 @@ pub fn value_class<'a>(
             arguments: Vec::new(),
         }],
         facades.inner_outers(),
+        0,
     );
     Ok(ClassNode {
         version: JAVA_8_MAJOR_VERSION,

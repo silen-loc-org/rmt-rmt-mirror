@@ -562,6 +562,7 @@ pub(crate) fn lower_body<'a>(
             }
             let pushed =
                 crate::code::expression_returning(code, facades, value, return_descriptor)?;
+            let pushed = keep_boxed_function_result(code, value, pushed, return_descriptor);
             if let Some(scope) = scope {
                 let end = code.here();
                 code.close_scope(scope, end);
@@ -595,6 +596,8 @@ pub(crate) fn lower_body<'a>(
                 expression_body,
                 return_descriptor,
             )?;
+            let pushed =
+                keep_boxed_function_result(code, expression_body, pushed, return_descriptor);
             checked_platform_return(code, expression_body, &pushed, return_descriptor);
             if return_descriptor == "V" {
                 discard(code, &pushed);
@@ -638,6 +641,31 @@ pub(crate) fn lower_body<'a>(
 
 /// The value of a lambda body, cast to the result of its function type when it is a reference of
 /// another type (a `String` for a `CharSequence` result, as kotlinc casts it).
+/// The result of a function value's call returned as its wrapper (`{ l(x) }` of a class lambda whose
+/// `invoke` returns `Integer`) is kept boxed: kotlinc does not unbox it to box it again, it casts the
+/// `Object` the call returns to the wrapper (derived from kotlinc output, probe `k1`).
+fn keep_boxed_function_result<'a>(
+    code: &mut Code<'a>,
+    value: &Expr<'a>,
+    pushed: String,
+    wanted: &str,
+) -> String {
+    let wrapper = boxed(&pushed);
+    if wanted.starts_with('L')
+        && !pushed.starts_with(['L', '['])
+        && wrapper == wanted
+        && crate::code::is_function_invoke(value)
+        && code.drop_unbox()
+    {
+        code.insn(Insn::Type(
+            op::CHECKCAST,
+            wrapper[1..wrapper.len() - 1].to_owned(),
+        ));
+        return wrapper;
+    }
+    pushed
+}
+
 pub(crate) fn checkcast_result(
     code: &mut Code<'_>,
     pushed: &str,
@@ -742,17 +770,20 @@ pub fn lambda<'a>(
     facades: &Module<'a>,
     lambda: &Lambda<'a>,
 ) -> Result<String, String> {
-    lambda_with(code, facades, lambda, false)
+    lambda_with(code, facades, lambda, false, false)
 }
 
 /// `boxed_inputs`: the lambda is the function value of a wrapper (`sam_via_function`), whose primitive
 /// parameters are their wrappers in its method (`Integer` for the `V = Int` of `HashMap<String, Int>`),
-/// each use unboxing them (derived from kotlinc output, `mapint15s4i9`).
+/// each use unboxing them (derived from kotlinc output, `mapint15s4i9`). `boxed_result`: the same
+/// wrapper's SAM returns a type parameter, so the method returns the wrapper (`Integer` for
+/// `computeIfAbsent(key) { it.length }`, `main$lambda$12(String)Integer`; derived from kotlinc output).
 fn lambda_with<'a>(
     code: &mut Code<'a>,
     facades: &Module<'a>,
     lambda: &Lambda<'a>,
     boxed_inputs: bool,
+    boxed_result: bool,
 ) -> Result<String, String> {
     // A suspend lambda (`sequence { yield(1) }`) is a state machine class, which only the shapes of its
     // rows build; the others are refused naming the row.
@@ -806,7 +837,13 @@ fn lambda_with<'a>(
         plain.sam = None;
         plain.sam_via_function = false;
         // The function value's parameter types are the front end's (`check/call.rs`, the SAM conversion of an argument).
-        let function = lambda_with(code, facades, &plain, true)?;
+        let function = lambda_with(
+            code,
+            facades,
+            &plain,
+            true,
+            returns_type_parameter(&sam.return_type),
+        )?;
         let result = if returns_type_parameter(&sam.return_type) {
             let (_, ret) = function_types(&lambda.ty)?;
             Some(boxed(&code::descriptor(&ret)?))
@@ -1022,9 +1059,17 @@ fn lambda_with<'a>(
     } else {
         &params[..]
     };
-    for (id, ty) in lambda.parameters.iter().zip(declared) {
+    for (index, (id, ty)) in lambda.parameters.iter().zip(declared).enumerate() {
         let mut descriptor = code::descriptor(ty)?;
-        if boxed_inputs && boxed(&descriptor) != descriptor {
+        // A SAM conversion's parameter that the SAM declares as a type parameter (`Comparator<Int>`'s
+        // `compare(T, T)`) is the wrapper in the lambda's method (`main$lambda$0(Integer, Integer)`;
+        // derived from kotlinc output, `z33`).
+        let generic_input = lambda.sam.as_ref().is_some_and(|(_, sam)| {
+            sam.params
+                .get(index)
+                .is_some_and(|parameter| returns_type_parameter(&parameter.ty))
+        });
+        if (boxed_inputs || generic_input) && boxed(&descriptor) != descriptor {
             descriptor = boxed(&descriptor);
             body.boxed_locals.insert(*id);
         }
@@ -1094,7 +1139,7 @@ fn lambda_with<'a>(
         .is_some_and(|(_, sam)| returns_type_parameter(&sam.return_type));
     let return_descriptor = if sam_void {
         "V".to_owned()
-    } else if generic_sam_result {
+    } else if generic_sam_result || boxed_result {
         boxed(&lambda_return(&ret)?)
     } else {
         lambda_return(&ret)?

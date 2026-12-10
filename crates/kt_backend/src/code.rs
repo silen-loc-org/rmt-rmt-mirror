@@ -4892,12 +4892,13 @@ fn expression_value<'a>(
     // A primitive `also` as the receiver of a call is lowered for the calls whose bytes are identical with kotlinc
     // (`toLong`, `toInt`, `toDouble`, `toFloat`, `toShort`, `toByte`, `plus`, `minus`, `times`; probes `m1`..`m10`),
     // for `toString` (its `String.valueOf` gets a line entry of its own, see the primitive `toString` below; row 15u36o2c),
-    // and for `run` (row 15u36o3: it runs correctly, its bytes differ, row 15u36o3a). Any other call is refused:
-    // `let` (the receiver's slots differ), row 15u36o2c.
+    // and for `run` (row 15u36o3: it runs correctly, its bytes differ, row 15u36o3a), and for `let`, which
+    // `library.rs:expand_call` lowers in a `val` initializer or a statement for `Int` and `Char` and refuses elsewhere
+    // (row 15u36o2c1). Any other call is refused here, row 15u36o2c.
     if let Expr::Call { dispatch, extension, function: outer, .. } = expr
         && !matches!(
             outer.name.as_str(),
-            "run" | "toString" | "toLong" | "toInt" | "toDouble" | "toFloat" | "toShort" | "toByte" | "plus" | "minus" | "times"
+            "run" | "let" | "toString" | "toLong" | "toInt" | "toDouble" | "toFloat" | "toShort" | "toByte" | "plus" | "minus" | "times"
         )
         && [dispatch.as_deref(), extension.as_deref()]
             .into_iter()
@@ -5674,6 +5675,15 @@ fn expression_inner<'a>(
             if dispatch.is_none() && (is_println(function) || print_call) {
                 // `println` is an inline function: kotlinc forgets its last line after it.
                 let method = if print_call { "print" } else { "println" };
+                // A `kotlin.Result` value is printed boxed (`Success(2)`); rmt passes the unboxed `Object`
+                // (row 15u39c, the same as a `kotlin.Result` given to an `Any` parameter).
+                if let [Argument::Value(value)] = args.as_slice()
+                    && matches!(value.ty(), Type::Class { id, nullable: false, .. } if id.internal_name() == "kotlin/Result")
+                {
+                    return Err(format!(
+                        "a `kotlin.Result` value given to `{method}` is not boxed yet (row 15u39c)"
+                    ));
+                }
                 let pushed = println(code, facades, args, *line, method);
                 code.line_reset_at = Some(code.line_count());
                 return pushed;
@@ -6310,7 +6320,22 @@ fn expression_inner<'a>(
                 && function.name == "not"
                 && args.is_empty()
             {
-                expression(code, facades, receiver)?;
+                let pushed = expression(code, facades, receiver)?;
+                // A `Boolean` read from a type parameter (`!pair.second` of `Pair<String, Boolean>`) is the erased
+                // `Object`: it is cast and unboxed first (`checkcast Boolean; booleanValue`), as kotlinc has it
+                // (derived from kotlinc output, probe `z1`: `invokevirtual Pair.getSecond; checkcast; booleanValue; ifne`).
+                if pushed == OBJECT_DESCRIPTOR
+                    && matches!(receiver.ty(), Type::Class { id, nullable: false, .. } if id.internal_name() == "kotlin/Boolean")
+                {
+                    code.insn(Insn::Type(op::CHECKCAST, "java/lang/Boolean".to_owned()));
+                    code.insn(Insn::Method(
+                        op::INVOKEVIRTUAL,
+                        "java/lang/Boolean".to_owned(),
+                        "booleanValue".to_owned(),
+                        "()Z".to_owned(),
+                        false,
+                    ));
+                }
                 let is_false = code.new_label();
                 let end = code.new_label();
                 code.insn(Insn::Jump(op::IFNE, is_false));
@@ -14676,6 +14701,18 @@ pub fn push_argument<'a>(
     {
         return Err(format!(
             "a function value given to the Java interface method {} is not lowered yet (row 15s4i16h)",
+            function.name
+        ));
+    }
+    // A `kotlin.Result` value given to a parameter of type `Any` is boxed by kotlinc (`Result.box-impl`); rmt passes
+    // the unboxed `Object`, so `println(runCatching { 1 }.map { it + 1 })` prints `2`, not `Success(2)`. Refused until
+    // the boxing is lowered (row 15u39c).
+    if let Some(parameter) = function.params.get(index)
+        && matches!(value.ty(), Type::Class { id, nullable: false, .. } if id.internal_name() == "kotlin/Result")
+        && matches!(&parameter.ty, Type::Class { id, .. } if id.internal_name() == "kotlin/Any")
+    {
+        return Err(format!(
+            "a `kotlin.Result` value given to the `Any` parameter of {} is not boxed yet (row 15u39c)",
             function.name
         ));
     }

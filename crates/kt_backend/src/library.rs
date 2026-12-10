@@ -4711,6 +4711,24 @@ fn expand_call<'a>(
                 .and_then(|(params, _)| params.first().cloned())
                 .and_then(|ty| code::descriptor(&ty).ok())
                 .is_some_and(|d| !d.starts_with(['L', '['])));
+    // A `let` on a primitive `also` (`5.also { }.let { it + 1L }`) is identical with kotlinc only as a statement or a
+    // `val` initializer, and only for an `Int` or `Char` receiver (probe grid of 138 shapes, `target/probe/grid`:
+    // `li`/`vi`/`lc`/`vc` stmt and val identical; `Long` and `Double` differ in slots; arguments, returns, chains
+    // differ, the `Long` and `Double` operand is BAD). Derived from kotlinc output (probe `p1`). Other positions are
+    // refused (row 15u36o2c1; the operand also row 15u36o2d).
+    if primitive_let_receiver
+        && function.name == "let"
+        && let Some(Expr::Call { function: also, .. }) = receiver
+        && also.name == "also"
+        && also.flags.inline
+        && !((call_discarded || local_initializer)
+            && receiver
+                .is_some_and(|r| matches!(code::descriptor(&r.ty()).as_deref(), Ok("I" | "C"))))
+    {
+        return Err(
+            "a primitive `also` as the receiver of `let` in this position is not lowered yet (row 15u36o2c1)".to_owned(),
+        );
+    }
     // A `run` on a primitive lowered in place (the receiver goes into the lambda's slot). Byte-identical with
     // kotlinc only in a statement or a `val` initializer, measured on a grid of receiver x body x position
     // (row 15u22c5): a `Unit` result in a `val` differs, and so does a bare `this` as a statement, which kotlinc
@@ -5405,6 +5423,18 @@ fn expand_call<'a>(
                 && !lambda_slots.is_empty()
             {
                 code.line(call_line);
+            }
+            // kotlinc writes the receiver's line again at the store of a `let` parameter whose receiver is an inlined
+            // `also` on a primitive (`5.also { }.let { it + 1L }`: `line 2` at the `iload` and at the `istore`; derived
+            // from kotlinc output, probe `p1`, row 15u36o2c1).
+            if index == 0
+                && primitive_let_receiver
+                && function.name == "let"
+                && library.inline_only
+                && !lambda_slots.is_empty()
+                && matches!(receiver, Some(Expr::Call { function: f, .. }) if f.name == "also" && f.flags.inline)
+            {
+                code.line_again(call_line);
             }
             // An argument that is an `@InlineOnly` expansion ends with its line entry; kotlinc resets
             // the last line after inlining and writes it again at the next expression's mark, past the

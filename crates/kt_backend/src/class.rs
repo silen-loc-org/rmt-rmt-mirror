@@ -78,7 +78,24 @@ pub fn class<'a>(
 ) -> Result<ClassNode, String> {
     let symbol = &checked.symbol;
     let name = symbol.id.internal_name();
-    let class_scope = class_type_scope(symbol)?;
+    // The class's own type parameters are its header's `<...>`. An inner class of a generic class also reads its
+    // outer class's type parameters in its members and supertypes, with the outer's names (derived from kotlinc
+    // output, probe `u2`: `Iterator<TT;>`, `()TT;`, and no `<T>` on the class; row 15u38u2).
+    let own_scope = class_type_scope(symbol)?;
+    // An inner class's supertypes name the outer type parameters by ID (`TP#0` in kotlinc's metadata, probe `b13`),
+    // and its own by name, as a named class does; so the outer scope is also the ID scope of its supertypes.
+    let outer_scope = if symbol.is_inner {
+        facades.class_type_scope(&code::outer_class_name(&symbol.id)?)
+    } else {
+        Vec::new()
+    };
+    // The outer's parameters come first: kotlinc's metadata numbers an inner class's own `V` after the outer `U`
+    // (`TP#1`, probe `u5b`).
+    let class_scope: Vec<_> = outer_scope
+        .iter()
+        .cloned()
+        .chain(own_scope.iter().cloned())
+        .collect();
     // The locals of the function that a local class's members read (row 15u37d3).
     let local_captures = if facades.is_declared_local(&name) {
         local_captures(checked, &class_scope, facades)?
@@ -226,29 +243,11 @@ pub fn class<'a>(
                 "class {name}: an inner class of an inner class of a generic class is not lowered yet (row 15u38u4)"
             ));
         }
-        if !outer_scope.is_empty() {
-            if !symbol.type_params.is_empty() {
-                return Err(format!(
-                    "class {name}: an inner class with type parameters of its own in a generic class is not lowered yet (row 15u38u5)"
-                ));
-            }
-            if facades.in_generic_inner_signature(&symbol.id.internal_name()) {
-                return Err(format!(
-                    "class {name}: an inner class of a generic class named by a signature (`Outer<U>.In`) is not lowered yet (row 15u38u3)"
-                ));
-            }
-            if !checked.secondary.is_empty() {
-                return Err(format!(
-                    "class {name}: a secondary constructor of an inner class of a generic class is not lowered yet (row 15u38u6)"
-                ));
-            }
-            let outer_ids: Vec<kt_front::types::TypeParamId> =
-                outer_scope.iter().map(|(id, _)| *id).collect();
-            if class_mentions_params(symbol, &outer_ids) {
-                return Err(format!(
-                    "class {name}: an inner class of a generic class that reads the outer type parameters is not lowered yet (row 15u38u2)"
-                ));
-            }
+        if !outer_scope.is_empty() && facades.in_generic_inner_signature(&symbol.id.internal_name())
+        {
+            return Err(format!(
+                "class {name}: an inner class of a generic class named by a signature (`Outer<U>.In`) is not lowered yet (row 15u38u3)"
+            ));
         }
         Some(outer)
     } else {
@@ -1135,12 +1134,36 @@ pub fn class<'a>(
         }
     }
     for secondary in &checked.secondary {
-        let mut group = vec![secondary_constructor(
-            &name,
-            secondary,
-            facades,
-            outer_name.as_deref(),
-        )?];
+        let mut constructor =
+            secondary_constructor(&name, secondary, facades, outer_name.as_deref())?;
+        // A secondary constructor of an inner class of a generic class has a `Signature` without the outer instance
+        // (derived from kotlinc output, probe `u6`: `Outer$In(LOuter;Ljava/lang/String;)V` with `(Ljava/lang/String;)V`).
+        if outer_name
+            .as_deref()
+            .is_some_and(|outer| !facades.class_type_scope(outer).is_empty())
+        {
+            if secondary
+                .symbol
+                .params
+                .iter()
+                .any(|parameter| parameter.vararg_element.is_some())
+            {
+                return Err(format!(
+                    "class {name}: a secondary constructor with a vararg of an inner class of a generic class is not lowered yet (row 15u38u6v)"
+                ));
+            }
+            let mut text = String::from("(");
+            for parameter in &secondary.symbol.params {
+                text.push_str(&code::parameter_generic_descriptor(
+                    &parameter.ty,
+                    &class_scope,
+                    facades,
+                )?);
+            }
+            text.push_str(")V");
+            constructor.signature = Some(text);
+        }
+        let mut group = vec![constructor];
         if secondary.defaults.iter().any(Option::is_some) {
             let sec_params: Vec<&kt_front::symbols::ValueParam> =
                 secondary.symbol.params.iter().collect();
@@ -1512,11 +1535,11 @@ pub fn class<'a>(
         .collect::<Result<Vec<_>, String>>()?;
     let super_name_metadata = superclass.unwrap_or_else(|| "kotlin/Any".to_owned());
     let superclass_arguments = match superclass_type {
-        Some(ty) => code::type_argument_refs(&[], &class_scope, ty)?,
+        Some(ty) => code::type_argument_refs(&outer_scope, &class_scope, ty)?,
         None => Vec::new(),
     };
     let superclass_alias = match superclass_type {
-        Some(ty) => code::type_alias_ref(&[], &class_scope, ty)?,
+        Some(ty) => code::type_alias_ref(&outer_scope, &class_scope, ty)?,
         None => None,
     };
     // The outer class of an inner superclass, written as the supertype's outer type.
@@ -1525,8 +1548,14 @@ pub fn class<'a>(
         None => None,
     };
     let (mut interfaces, interface_metadata) =
-        interface_supertypes(&symbol.supertypes, facades, &class_scope)?;
-    let mut signature = class_signature(&super_name, &symbol.supertypes, facades, &class_scope)?;
+        interface_supertypes_in(&symbol.supertypes, facades, &outer_scope, &class_scope)?;
+    let mut signature = class_signature(
+        &super_name,
+        &symbol.supertypes,
+        facades,
+        &own_scope,
+        &class_scope,
+    )?;
     // A class implementing a read-only Kotlin collection interface carries `KMappedMarker` in its
     // JVM interfaces list and generic `Signature` (not in `kotlin.Metadata`).
     let has_readonly_collection = interfaces.iter().any(|i| {
@@ -1707,6 +1736,7 @@ pub fn class<'a>(
         None,
         &class_meta_annotations,
         facades.inner_outers(),
+        outer_scope.len() as i32,
     );
     // A local class of a function names the file facade and the function (`EnclosingMethod`); kotlinc
     // writes the function's JVM descriptor (derived from kotlinc output, probe `lc1`: `MainKt.countDown`).
@@ -4196,6 +4226,7 @@ fn interface_class<'a>(
         &symbol.supertypes,
         facades,
         &class_scope,
+        &class_scope,
     )?;
     if symbol.visibility != Visibility::Public
         || !symbol.constructors.is_empty()
@@ -4540,6 +4571,7 @@ fn interface_class<'a>(
         None,
         &iface_meta_annotations,
         facades.inner_outers(),
+        0,
     );
     let mut inner_classes = Vec::new();
     if symbol.id.relative.contains('.') {
@@ -5118,6 +5150,7 @@ fn enum_class<'a>(
         None,
         &[],
         facades.inner_outers(),
+        0,
     );
     let mut inner_classes = Vec::new();
     if symbol.id.relative.contains('.') {
@@ -6461,6 +6494,7 @@ fn companion_class<'a>(
         &symbol.supertypes,
         facades,
         &class_scope,
+        &class_scope,
     )?;
     let super_name = superclass
         .clone()
@@ -7234,6 +7268,7 @@ fn companion_class<'a>(
         None,
         &[],
         facades.inner_outers(),
+        0,
     );
     Ok(ClassNode {
         version: JAVA_8_MAJOR_VERSION,
@@ -7940,52 +7975,6 @@ fn generic_needed(ty: &Type, scope: &[(kt_front::types::TypeParamId, String)]) -
 }
 
 /// The type parameters of a class, with their names. A bound is not lowered yet.
-/// Whether a signature of the class (its supertypes, constructors, functions and properties) mentions one of
-/// `params`, a type parameter of an outer class (row 15u38u2). A function's own type parameters are not among them.
-fn class_mentions_params(
-    symbol: &kt_front::symbols::ClassSymbol<'_>,
-    params: &[kt_front::types::TypeParamId],
-) -> bool {
-    fn mentions(ty: &Type, params: &[kt_front::types::TypeParamId]) -> bool {
-        match ty {
-            Type::Param { id, .. } => params.contains(id),
-            Type::Class { args, .. } => args.iter().any(|arg| match arg {
-                kt_front::types::TypeArg::Type(_, inner) => mentions(inner, params),
-                kt_front::types::TypeArg::Star => false,
-            }),
-            Type::Flexible(lower, upper) => mentions(lower, params) || mentions(upper, params),
-            Type::Error => false,
-        }
-    }
-    let function_mentions = |function: &kt_front::symbols::FunctionSymbol<'_>| {
-        function
-            .params
-            .iter()
-            .any(|param| mentions(&param.ty, params))
-            || mentions(&function.return_type, params)
-            || function
-                .receiver
-                .as_ref()
-                .is_some_and(|receiver| mentions(receiver, params))
-    };
-    symbol.supertypes.iter().any(|ty| mentions(ty, params))
-        || symbol
-            .constructors
-            .iter()
-            .any(|constructor| function_mentions(constructor))
-        || symbol
-            .functions
-            .iter()
-            .any(|function| function_mentions(function))
-        || symbol.properties.iter().any(|property| {
-            mentions(&property.ty, params)
-                || property
-                    .receiver
-                    .as_ref()
-                    .is_some_and(|receiver| mentions(receiver, params))
-        })
-}
-
 fn class_type_scope(
     symbol: &kt_front::symbols::ClassSymbol<'_>,
 ) -> Result<Vec<(kt_front::types::TypeParamId, String)>, String> {
@@ -8027,18 +8016,21 @@ fn metadata_type_parameters(
 
 /// The `Signature` of a class with its type parameters declared (`<T:Ljava/lang/Object;>`), then its
 /// supertypes. Without type parameters, it is the supertypes' signature alone.
+/// The class header's `Signature`: `header` (the class's own type parameters) in `<...>`, and the supertypes
+/// written in `scope`, which also holds the outer class's type parameters of an inner class.
 fn class_signature(
     superclass: &str,
     supertypes: &[Type],
     facades: &Module<'_>,
+    header: &[(kt_front::types::TypeParamId, String)],
     scope: &[(kt_front::types::TypeParamId, String)],
 ) -> Result<Option<String>, String> {
     let base = supertype_signature(superclass, supertypes, facades, scope)?;
-    if scope.is_empty() {
+    if header.is_empty() {
         return Ok(base);
     }
     let mut text = String::from("<");
-    for (id, name) in scope {
+    for (id, name) in header {
         text.push_str(&crate::facade::type_parameter_signature(
             name,
             &facades.type_param_bounds(*id),
@@ -8948,6 +8940,7 @@ fn anonymous_class<'a>(
         None,
         &[],
         facades.inner_outers(),
+        0,
     );
     // An object made by a property initializer of an anonymous object is enclosed by that object's
     // constructor, whose descriptor is known once the object is lowered (an empty descriptor here,
