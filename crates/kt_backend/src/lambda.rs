@@ -758,16 +758,23 @@ fn lambda_with<'a>(
     // rows build; the others are refused naming the row.
     // Kotlin: compiler/backend/src/org/jetbrains/kotlin/codegen/coroutines/CoroutineTransformerMethodVisitor.kt
     let suspend = matches!(&lambda.ty, Type::Class { meta, .. } if meta.is_suspend());
+    // A top-level property's initializer (`val top = sequence { .. }`, row 15u35f2a1): the lambda is named
+    // after the property and enclosed by the facade alone (kotlinc writes `EnclosingMethod` with no method).
+    let top_level_property = code
+        .initializer_copy
+        .as_ref()
+        .is_some_and(|(kind, method)| kind == "special" && method == "<clinit>")
+        && code.class_scope.is_some()
+        && matches!(code.scope_enclosing, Some(None));
     let yields = crate::suspend::sequence_shape(lambda, &code.names).filter(|_| {
         code.frames.is_empty()
             && code.lambda_scope.is_empty()
             && !code.is_lambda
             && !code.anonymous_class
             && !code.public_inline
-            // A lambda of a property's initializer is enclosed by no method (kotlinc writes no
-            // `EnclosingMethod` for it), which is not built yet.
-            && code.class_scope.is_none()
-            && code.initializer_copy.is_none()
+            // A lambda of a member property's initializer, or of an inlined copy, is not built yet (row 15u35f2a1).
+            && (top_level_property
+                || (code.class_scope.is_none() && code.initializer_copy.is_none()))
     });
     if suspend && yields.is_none() {
         let in_property = code.class_scope.is_some() || code.initializer_copy.is_some();

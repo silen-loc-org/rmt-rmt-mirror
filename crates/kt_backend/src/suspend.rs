@@ -21,7 +21,9 @@ use kt_asm::tree::{
     AnnotationNode, ClassNode, CodeNode, FieldNode, InnerClassNode, Insn, LocalVariableNode,
     MethodNode,
 };
-use kt_front::fir::{Argument, Capture, Constant as FirConstant, Expr, Lambda, LocalId, Statement};
+use kt_front::fir::{
+    Argument, Capture, Constant as FirConstant, EqualityOperator, Expr, Lambda, LocalId, Statement,
+};
 use kt_front::symbols::Owner;
 use kt_front::types::{Type, TypeArg};
 use kt_metadata::METADATA_VERSION;
@@ -40,6 +42,9 @@ const FUNCTION2: &str = "kotlin/jvm/functions/Function2";
 const INT: &str = "kotlin/Int";
 const LONG: &str = "kotlin/Long";
 const STRING: &str = "kotlin/String";
+const DOUBLE: &str = "kotlin/Double";
+const CHAR: &str = "kotlin/Char";
+const BOOLEAN: &str = "kotlin/Boolean";
 const UNIT_DESC: &str = "Lkotlin/Unit;";
 const LIST_DESC: &str = "Ljava/util/List;";
 const YIELD_DESC: &str = "(Ljava/lang/Object;Lkotlin/coroutines/Continuation;)Ljava/lang/Object;";
@@ -55,6 +60,9 @@ pub(crate) enum Element {
     Int,
     Long,
     String,
+    Double,
+    Char,
+    Boolean,
 }
 
 impl Element {
@@ -64,6 +72,9 @@ impl Element {
             Element::Int => INT,
             Element::Long => LONG,
             Element::String => STRING,
+            Element::Double => DOUBLE,
+            Element::Char => CHAR,
+            Element::Boolean => BOOLEAN,
         }
     }
 
@@ -73,6 +84,9 @@ impl Element {
             Element::Int => "java/lang/Integer",
             Element::Long => "java/lang/Long",
             Element::String => "java/lang/String",
+            Element::Double => "java/lang/Double",
+            Element::Char => "java/lang/Character",
+            Element::Boolean => "java/lang/Boolean",
         }
     }
 }
@@ -82,6 +96,12 @@ pub(crate) enum YieldValue {
     Int(i32),
     Long(i64),
     String(String),
+    /// A `Double` constant (`ldc2_w`, `Boxing.boxDouble`), row 15u35f2a2a.
+    Double(f64),
+    /// A `Char` constant (pushed as an `int`, `Boxing.boxChar`), row 15u35f2a2a.
+    Char(u16),
+    /// A `Boolean` constant (`iconst_0` or `iconst_1`, `Boxing.boxBoolean`), row 15u35f2a2a.
+    Boolean(bool),
     /// `yieldAll(..)` of a constant `Int` source (row 15u35f2e): the `Iterable` or `Sequence` overload.
     All(Source),
 }
@@ -178,6 +198,9 @@ pub(crate) struct Counter {
     pub times: Option<i32>,
     /// What `i` adds in each loop: `1` for `i++`, `c` for `i += c` (`iinc`, row 15u35f2b1).
     pub step: i32,
+    /// `Some(k)` for `if (i % k == 0) yield(i)`: the suspension point is guarded by the remainder (row 15u35f2b3).
+    /// `yield_line` is then the line of the `if`.
+    pub guard: Option<i32>,
 }
 
 /// The element type of `sequence { .. }` (its receiver is `SequenceScope<T>`, `T` non-null `Int`, `Long`
@@ -221,6 +244,12 @@ fn sequence_element(lambda: &Lambda<'_>) -> Option<Element> {
         Some(Element::Long)
     } else if name == STRING {
         Some(Element::String)
+    } else if name == DOUBLE {
+        Some(Element::Double)
+    } else if name == CHAR {
+        Some(Element::Char)
+    } else if name == BOOLEAN {
+        Some(Element::Boolean)
     } else {
         None
     }
@@ -421,16 +450,23 @@ fn counter_loop(
     else {
         return None;
     };
-    let [
-        Statement::Expr(Expr::Call {
-            function,
-            args,
-            line: yield_line,
+    let [first, Statement::Expr(step)] = body.as_slice() else {
+        return None;
+    };
+    // `yield(..)` as the statement, or `if (i % k == 0) yield(..)` (row 15u35f2b3): the guard's line is the
+    // suspension point's line.
+    let (call, guard, yield_line) = match first {
+        Statement::Expr(Expr::If {
+            condition,
+            then,
+            otherwise: None,
+            line,
             ..
-        }),
-        Statement::Expr(step),
-    ] = body.as_slice()
-    else {
+        }) => (then.as_ref(), Some(divisible_guard(condition, id)?), *line),
+        Statement::Expr(call @ Expr::Call { line, .. }) => (call, None, *line),
+        _ => return None,
+    };
+    let Expr::Call { function, args, .. } = call else {
         return None;
     };
     let is_yield = function.name == "yield"
@@ -453,13 +489,60 @@ fn counter_loop(
         line: lambda.line,
         var_line: *var_line,
         loop_line: *loop_line,
-        yield_line: *yield_line,
+        yield_line,
         inc_line,
         name: names.get(id)?.clone(),
         init,
         times,
         step,
+        guard,
     })
+}
+
+/// `i % k == 0` of a local `i` (`id`) and an `Int` constant `k`, the condition of `if (i % k == 0) yield(i)`
+/// (row 15u35f2b3). Derived from kotlinc 2.4.21 output (fixture `seqcond15u35f2b3`): `iload; iconst k; irem;
+/// ifne` jumps past the suspension point.
+fn divisible_guard(condition: &Expr<'_>, id: &LocalId) -> Option<i32> {
+    let Expr::Equality {
+        operator: EqualityOperator::Equals,
+        left,
+        right,
+        ..
+    } = condition
+    else {
+        return None;
+    };
+    if !matches!(
+        right.as_ref(),
+        Expr::Const {
+            value: FirConstant::Int(0),
+            ..
+        }
+    ) {
+        return None;
+    }
+    let Expr::Call {
+        function,
+        dispatch: Some(receiver),
+        args,
+        ..
+    } = left.as_ref()
+    else {
+        return None;
+    };
+    let [
+        Argument::Value(Expr::Const {
+            value: FirConstant::Int(divisor),
+            ..
+        }),
+    ] = args.as_slice()
+    else {
+        return None;
+    };
+    let is_rem = function.name == "rem"
+        && matches!(&function.owner, Owner::Class(class) if class.internal_name() == INT);
+    let reads = matches!(receiver.as_ref(), Expr::GetLocal { id: read, .. } if read == id);
+    (is_rem && reads).then_some(*divisor)
 }
 
 /// `i * c` of a local `i` (`id`) and an `Int` constant `c`, as `yield(i * c)` (row 15u35f2b1).
@@ -642,6 +725,32 @@ fn straight_yields(
                     Element::String => {
                         YieldValue::String(crate::code::constant_string_text(value, &|_| None)?)
                     }
+                    // `Double`, `Char` and `Boolean` literals (row 15u35f2a2a). `0.0` and `1.0` are `dconst`
+                    // (not built), so they are refused.
+                    Element::Double => {
+                        match crate::code::const_property_value_in(value, &|_| None)? {
+                            kt_asm::symbols::Constant::Double(value)
+                                if value.to_bits() != 0.0f64.to_bits() && value != 1.0 =>
+                            {
+                                YieldValue::Double(value)
+                            }
+                            _ => return None,
+                        }
+                    }
+                    Element::Char => match value {
+                        Expr::Const {
+                            value: FirConstant::Char(value),
+                            ..
+                        } => YieldValue::Char(*value),
+                        _ => return None,
+                    },
+                    Element::Boolean => match value {
+                        Expr::Const {
+                            value: FirConstant::Boolean(value),
+                            ..
+                        } => YieldValue::Boolean(*value),
+                        _ => return None,
+                    },
                     _ => match (
                         element,
                         crate::code::const_property_value_in(value, &|_| None)?,
@@ -949,6 +1058,33 @@ fn invoke_suspend_yields(class: &str, yields: &Yields) -> MethodNode {
                 );
             }
             YieldValue::String(value) => b.insns.push(Insn::Ldc(Constant::String(value.clone()))),
+            YieldValue::Double(value) => {
+                b.insns.push(Insn::Ldc(Constant::Double(*value)));
+                b.method(
+                    op::INVOKESTATIC,
+                    "kotlin/coroutines/jvm/internal/Boxing",
+                    "boxDouble",
+                    "(D)Ljava/lang/Double;",
+                );
+            }
+            YieldValue::Char(value) => {
+                b.int(i32::from(*value));
+                b.method(
+                    op::INVOKESTATIC,
+                    "kotlin/coroutines/jvm/internal/Boxing",
+                    "boxChar",
+                    "(C)Ljava/lang/Character;",
+                );
+            }
+            YieldValue::Boolean(value) => {
+                b.int(i32::from(*value));
+                b.method(
+                    op::INVOKESTATIC,
+                    "kotlin/coroutines/jvm/internal/Boxing",
+                    "boxBoolean",
+                    "(Z)Ljava/lang/Boolean;",
+                );
+            }
         }
         b.var(op::ALOAD, 0);
         b.type_insn(op::CHECKCAST, CONTINUATION);
@@ -1145,6 +1281,14 @@ fn invoke_suspend_counter(class: &str, counter: &Counter) -> MethodNode {
     let point = b.label();
     b.mark(point);
     b.line(point, counter.yield_line);
+    // `if (i % k == 0)`: the remainder is tested first, and a non-zero one jumps past the suspension point.
+    let skip = b.label();
+    if let Some(divisor) = counter.guard {
+        b.var(op::ILOAD, 3);
+        b.int(divisor);
+        b.op(op::IREM);
+        b.jump(op::IFNE, skip);
+    }
     // The suspension point: the scope and the value (`i`, or `i * c`, boxed) are the arguments; `i` and the
     // scope are spilled first.
     b.var(op::ALOAD, 2);
@@ -1198,6 +1342,7 @@ fn invoke_suspend_counter(class: &str, counter: &Counter) -> MethodNode {
     b.mark(pop);
     b.line(pop, counter.inc_line);
     b.op(op::POP);
+    b.mark(skip);
     b.insns.push(Insn::Iinc(3, counter.step));
     b.jump(op::GOTO, head);
     b.mark(default);
@@ -1667,9 +1812,13 @@ fn state_machine_class(name: &str, code: &Code<'_>, source_file: &str, shape: &S
         interfaces: vec![FUNCTION2.to_owned()],
         source_file: Some(source_file.to_owned()),
         source_debug: None,
+        // A top-level property's initializer encloses the class by the facade alone (row 15u35f2a1).
         outer: Some((
             code.owner.clone(),
-            Some((code.function_name.clone(), code.function_descriptor.clone())),
+            match code.scope_enclosing {
+                Some(None) => None,
+                _ => Some((code.function_name.clone(), code.function_descriptor.clone())),
+            },
         )),
         header_outer: None,
         copy_order: false,
@@ -1787,12 +1936,25 @@ pub(crate) fn sequence_lambda<'a>(
     Ok(format!("L{FUNCTION2};"))
 }
 
+/// Whether `expr` is a call with a lambda literal as an argument (`(2 until n).none { .. }`, row 15u35f2b3c).
+fn takes_lambda(expr: &Expr<'_>) -> bool {
+    matches!(
+        expr,
+        Expr::Call { args, .. }
+            if args
+                .iter()
+                .any(|argument| matches!(argument, Argument::Value(Expr::Lambda(_))))
+    )
+}
+
 /// The open row that a suspend lambda is refused under (row 15u35f2g): the most specific row of the shape
 /// that is not built, `15u35f2` when none is. `in_property` is a lambda of a property's initializer; `nested`
 /// is a lambda inside another lambda or an inline function's body.
 pub(crate) fn open_row(lambda: &Lambda<'_>, in_property: bool, nested: bool) -> &'static str {
     if in_property {
-        return "15u35f2a1";
+        // A property that is not top-level (a member `val`, a delegate, a `sequence` nested in an inline call of
+        // a property's initializer), not measured (row 15u35f2a1a).
+        return "15u35f2a1a";
     }
     if nested {
         return "15u35f2a3";
@@ -1800,7 +1962,8 @@ pub(crate) fn open_row(lambda: &Lambda<'_>, in_property: bool, nested: bool) -> 
     let builder = lambda.receiver_name.as_deref();
     let element = sequence_element(lambda);
     if matches!(builder, Some("sequence" | "iterator")) && element.is_none() {
-        return "15u35f2a2a";
+        // An element type other than `Int`, `Long`, `String`, `Double`, `Char` and `Boolean` (row 15u35f2a2c).
+        return "15u35f2a2c";
     }
     if !lambda.captures.is_empty() {
         return "15u35f2d1";
@@ -1846,6 +2009,23 @@ pub(crate) fn open_row(lambda: &Lambda<'_>, in_property: bool, nested: bool) -> 
             "15u35f2e1"
         };
     }
+    // A `while` whose `if` takes a lambda (`if ((2 until n).none { n % it == 0 }) yield(n)`, row 15u35f2b3c): the
+    // inlined call's locals, and the `var` the lambda reads, which is boxed (`Ref$IntRef`).
+    let inline_in_loop = statements.iter().any(|statement| match statement {
+        Statement::While {
+            body: Expr::Block { statements, .. },
+            ..
+        } => statements.iter().any(|statement| {
+            matches!(
+                statement,
+                Statement::Expr(Expr::If { condition, .. }) if takes_lambda(condition)
+            )
+        }),
+        _ => false,
+    });
+    if inline_in_loop {
+        return "15u35f2b3c";
+    }
     if has_for {
         return "15u35f2b3";
     }
@@ -1859,6 +2039,13 @@ pub(crate) fn open_row(lambda: &Lambda<'_>, in_property: bool, nested: bool) -> 
     // A local live across a suspension point without a loop (`var i = 1; yield(i * 2); i++`), not measured yet.
     if locals > 0 {
         return "15u35f2b";
+    }
+    // A `Double`, `Char` or `Boolean` value that is not a built constant (`0.0`, `1.0`, an expression), not measured.
+    if matches!(
+        element,
+        Some(Element::Double | Element::Char | Element::Boolean)
+    ) {
+        return "15u35f2a2b";
     }
     "15u35f2"
 }

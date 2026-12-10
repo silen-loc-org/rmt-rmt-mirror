@@ -4813,7 +4813,10 @@ fn expand_call<'a>(
         == 1;
     let temporary_let_receiver = ((returns_type_param
         && (call_discarded || (local_initializer && receiver_read_once)))
-        || (returns_receiver_value && chain_inline_receiver && !call_discarded))
+        || (returns_receiver_value
+            && chain_inline_receiver
+            && !call_discarded
+            && !primitive_let_receiver))
         && function.flags.inline
         && temporary_first
         && library.code.handlers.is_empty();

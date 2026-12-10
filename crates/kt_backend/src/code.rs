@@ -1515,6 +1515,28 @@ impl<'a> Code<'a> {
         false
     }
 
+    /// Whether the code after the expansion's end `nop` is only labels, `nop`s and a `goto` to a label
+    /// that follows it (`Qa`: the expansion's `goto end` jumps past the `nop`, the cleanup of the jump
+    /// removes it, as kotlinc has it). Such a `nop` is the last instruction of the expansion.
+    fn only_nops_after(&self, nop: Option<usize>) -> bool {
+        let Some(index) = nop else { return false };
+        if !self
+            .insns
+            .get(index)
+            .is_some_and(|insn| matches!(insn, Insn::Op(op::NOP | OPTIONAL_NOP)))
+        {
+            return false;
+        }
+        let tail = &self.insns[index + 1..];
+        tail.iter().enumerate().all(|(at, insn)| match insn {
+            Insn::Label(_) | Insn::Op(op::NOP | OPTIONAL_NOP) => true,
+            Insn::Jump(op::GOTO, target) => tail[at + 1..]
+                .iter()
+                .any(|later| matches!(later, Insn::Label(label) if label == target)),
+            _ => false,
+        })
+    }
+
     pub fn ends_with_nop(&self) -> bool {
         matches!(
             self.insns
@@ -1940,13 +1962,17 @@ impl<'a> Code<'a> {
         // Kotlin: compiler/ir/backend.jvm/codegen/src/org/jetbrains/kotlin/backend/jvm/codegen/LineNumberMapper.kt:markLineNumberAfterInlineIfNeeded
         if matches!(
             insn,
-            Insn::Method(..) | Insn::Field(op::PUTSTATIC, ..) | Insn::Ldc(..)
+            Insn::Method(..)
+                | Insn::Field(op::PUTSTATIC, ..)
+                | Insn::Ldc(..)
+                | Insn::Var(op::ILOAD, _)
         ) && let last_real = self
             .insns
             .iter()
             .rposition(|insn| !matches!(insn, Insn::Label(_)))
             && (last_real.is_some() && last_real == self.expansion_end_nop
-                || last_real.is_some() && last_real == self.trailing_inline_only_nop)
+                || last_real.is_some() && last_real == self.trailing_inline_only_nop
+                || self.only_nops_after(self.expansion_end_nop))
             && let Some(&(_, line)) = self.lines.last()
         {
             let label = self.here();
@@ -4748,13 +4774,14 @@ fn expression_value<'a>(
     expr: &Expr<'a>,
 ) -> Result<String, String> {
     // A primitive `also` as the receiver of a call is lowered for the calls whose bytes are identical with kotlinc
-    // (`toLong`, `toInt`, `toDouble`, `toFloat`, `toShort`, `toByte`, `plus`, `minus`, `times`; probes `m1`..`m10`)
+    // (`toLong`, `toInt`, `toDouble`, `toFloat`, `toShort`, `toByte`, `plus`, `minus`, `times`; probes `m1`..`m10`),
+    // for `toString` (its `String.valueOf` gets a line entry of its own, see the primitive `toString` below; row 15u36o2c),
     // and for `run` (row 15u36o3: it runs correctly, its bytes differ, row 15u36o3a). Any other call is refused:
-    // `let` (the receiver's slots differ) and `toString` (an extra line entry before `String.valueOf`), row 15u36o2c.
+    // `let` (the receiver's slots differ), row 15u36o2c.
     if let Expr::Call { dispatch, extension, function: outer, .. } = expr
         && !matches!(
             outer.name.as_str(),
-            "run" | "toLong" | "toInt" | "toDouble" | "toFloat" | "toShort" | "toByte" | "plus" | "minus" | "times"
+            "run" | "toString" | "toLong" | "toInt" | "toDouble" | "toFloat" | "toShort" | "toByte" | "plus" | "minus" | "times"
         )
         && [dispatch.as_deref(), extension.as_deref()]
             .into_iter()
@@ -5640,6 +5667,10 @@ fn expression_inner<'a>(
                 && matches!(primitive.as_str(), "I" | "J" | "D" | "F" | "C" | "Z")
             {
                 expression(code, facades, receiver)?;
+                // kotlinc writes the `String.valueOf` call on its own line after an inlined `also` receiver (row 15u36o2c).
+                if matches!(receiver.as_ref(), Expr::Call { function: f, .. } if f.name == "also" && f.flags.inline) {
+                    code.line_again(expr.line());
+                }
                 code.insn(Insn::Method(
                     op::INVOKESTATIC,
                     "java/lang/String".to_owned(),
