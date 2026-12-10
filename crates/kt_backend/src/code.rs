@@ -2871,6 +2871,23 @@ impl<'a> Code<'a> {
         false
     }
 
+    /// Removes the `nop` (or the optional `nop`) that ends the code so far, if there is one (labels after it
+    /// stay), and says whether it did.
+    pub fn drop_last_optional_nop(&mut self) -> bool {
+        let Some(at) = self
+            .insns
+            .iter()
+            .rposition(|insn| !matches!(insn, Insn::Label(_)))
+        else {
+            return false;
+        };
+        if matches!(self.insns[at], Insn::Op(op::NOP | OPTIONAL_NOP)) {
+            self.insns.remove(at);
+            return true;
+        }
+        false
+    }
+
     /// The number of instructions so far, which names the place of the next one.
     pub fn insn_count(&self) -> usize {
         self.insns.len()
@@ -12042,6 +12059,11 @@ fn set_package_property<'a>(
     // `lateinit` property is assigned through its setter, which kotlinc calls (fixture `lateinit15r19m`).
     let lateinit_setter =
         symbol.is_lateinit && symbol.visibility != kt_front::symbols::Visibility::Private;
+    // A delegated top-level property has no field: it is assigned through its setter, which calls the delegate
+    // (derived from kotlinc output, probe `d1`: `total = 5` is `setTotal(5)`).
+    let delegated = symbol
+        .declaration
+        .is_some_and(|declaration| declaration.delegate.is_some());
     if through_setter {
         code.insn(Insn::Method(
             op::INVOKESTATIC,
@@ -12050,7 +12072,7 @@ fn set_package_property<'a>(
             format!("({descriptor})V"),
             false,
         ));
-    } else if file == code.file && !has_custom_setter(symbol) && !lateinit_setter {
+    } else if file == code.file && !has_custom_setter(symbol) && !lateinit_setter && !delegated {
         code.insn(Insn::Field(
             op::PUTSTATIC,
             facade,
@@ -12441,6 +12463,18 @@ fn increment_member<'a>(
     if !is_numeric_primitive(&descriptor) {
         return Err(refused("15r44e"));
     }
+    // The receiver of an inline lambda (`apply { k++ }`, `run { this.k++ }`) inside the class is its own instance, which
+    // kotlinc reads through the field (`getfield`) where rmt calls the accessors. Not measured, so refused (row 15r44c8b).
+    if matches!(
+        receiver,
+        Expr::This {
+            target: kt_front::fir::ThisTarget::Receiver(_),
+            ..
+        }
+    ) && code.this_class.as_deref() == Some(owner_name.as_str())
+    {
+        return Err(refused("15r44c8b"));
+    }
     // A companion's `var` lives in a static field of its outer class (rows 15r44a5, 15r44a5g, 15r44a5i).
     if let Some((outer, _)) = facades.companion_of(&owner_name) {
         return increment_companion(
@@ -12703,7 +12737,18 @@ fn increment_companion<'a>(
         receiver,
         Expr::This { .. } | Expr::Object { .. } | Expr::GetLocal { .. }
     );
-    if !receiver_ok {
+    // A call or a property read as the receiver (`make().n++`, `h.c.n++`) is a value that kotlinc evaluates once,
+    // before the access (row 15r44a5g). A safe call's receiver is a null test, not lowered yet (row 15r44a2a).
+    let value_receiver = match receiver {
+        Expr::Call { safe, .. } | Expr::GetProperty { safe, .. } => {
+            if *safe {
+                return Err(refused("15r44a2a"));
+            }
+            true
+        }
+        _ => false,
+    };
+    if !receiver_ok && !value_receiver {
         return Err(refused("15r44a5g"));
     }
     let descriptor = descriptor(&symbol.ty)?;
@@ -12713,12 +12758,9 @@ fn increment_companion<'a>(
     // goes through the accessors; any other access goes through the companion's accessors.
     // A `@JvmField` companion property is a public static field of the outer class, read and written from anywhere.
     let jvm_field = is_jvm_field(symbol);
-    // A `@JvmField` companion property used from outside its outer class: a prefix form is not measured yet
-    // (kotlinc drops the companion receiver of `++Outer.raw` in a value, row 15r44a5h).
+    // A `@JvmField` companion property used from other code takes its prefix form with the receiver popped first,
+    // as the postfix one does (derived from kotlinc output, probes `h1`, `h2`; row 15r44a5h).
     let in_companion = code.this_class.as_deref() == Some(companion);
-    if jvm_field && code.owner != outer && !in_companion && prefix {
-        return Err(refused("15r44a5h"));
-    }
     // The companion of an interface owns its field: its own code reads and writes it directly, on the companion
     // (derived from kotlinc output, probe `e`-based fixture `compiface15r44a5e`: `n++` is `getstatic I$Companion.n`).
     let interface_outer = facades.is_interface(outer);
@@ -12730,12 +12772,51 @@ fn increment_companion<'a>(
         outer.to_owned()
     };
     let through_accessors = !direct && private;
+    // A value receiver is evaluated and popped before the access when the access takes no receiver: the outer class's
+    // own `getstatic`, or a `@JvmField` field used from other code. Derived from kotlinc output (probes `g2`, `g3`,
+    // `g8`, `h1`, `h2`): `make().raw++` is `invokestatic make; pop; getstatic raw; istore; ...`. From outside the companion
+    // or inside it, the value goes to a temporary that the accessors load (probes `g1`, `g3`: `invokestatic make;
+    // astore; aload; getN; istore; aload; iload; iconst_1; iadd; setN`). Other shapes are not measured (row 15r44a5g1).
+    let pop_first = value_receiver
+        && (code.owner == outer && !interface_outer
+            || jvm_field && code.owner != outer && !in_companion);
+    let temp_receiver = value_receiver
+        && !pop_first
+        && !direct
+        && !through_accessors
+        && !interface_outer
+        && !(private_setter(symbol) && !has_custom_setter(symbol));
+    if value_receiver && !pop_first && !temp_receiver {
+        return Err(refused("15r44a5g1"));
+    }
     let delta: i32 = if function == "inc" { 1 } else { -1 };
     let saved = code.save_slots();
+    if pop_first {
+        expression(code, facades, receiver)?;
+        code.op(op::POP);
+        // kotlinc keeps a slot for the receiver's temporary, unused, so the value's temporary is the next one
+        // (derived from kotlinc output, probe `g2`: `make().raw++` in `main` stores its old value in `istore_1`).
+        let receiver_descriptor = self::descriptor(&receiver.ty())?;
+        let _receiver_slot = code.temporary(&receiver_descriptor);
+    }
+    // The temporary of a value receiver is taken before the value's, and freed with it (as `increment_member`).
+    let receiver_temp = if temp_receiver {
+        expression(code, facades, receiver)?;
+        let receiver_descriptor = self::descriptor(&receiver.ty())?;
+        let slot = code.temporary(&receiver_descriptor);
+        code.store(&receiver_descriptor, slot);
+        Some((receiver_descriptor, slot))
+    } else {
+        None
+    };
     // The receiver of a `@JvmField` companion property is evaluated and popped where a receiver would load
     // (derived from kotlinc output: `Outer.raw++` is `getstatic raw; istore; getstatic Companion; pop; iload; ...`).
     let load_receiver = |code: &mut Code<'a>, facades: &Module<'a>| -> Result<(), String> {
-        if jvm_field && code.owner != outer && !in_companion {
+        if let Some((receiver_descriptor, slot)) = &receiver_temp {
+            code.load(receiver_descriptor, *slot);
+        } else if pop_first {
+            // The value was evaluated and popped before the access.
+        } else if jvm_field && code.owner != outer && !in_companion {
             expression(code, facades, receiver)?;
             code.op(op::POP);
         } else if !direct && !through_accessors {
@@ -13199,6 +13280,83 @@ fn increment_object_local<'a>(
     Some(Ok(descriptor))
 }
 
+/// `++c`, `c--` on a shared local that an anonymous object reads through its `$c` field (row 15r44g3): each access
+/// loads the cell from the field (`aload_0; getfield $c`), then reads or writes its `element`. Derived from kotlinc
+/// output (probe `k2`, in `object : S { override fun go() { ++c; c--; val before = c++; big++; return ++c } }`): a
+/// prefix statement is `cell; cell; getfield element; +1; putfield; cell; getfield; pop`, a postfix statement is
+/// `cell; getfield element; istore tmp; cell; iload tmp; -1; iadd; putfield`, and a postfix value loads `tmp` after
+/// the store. The element's kind sets the add and the temporary (`add_increment`), as a shared local's does.
+/// Row 15r44g3a; the increment of a shared local's cell in the enclosing function is `increment_local` below.
+#[allow(clippy::too_many_arguments)]
+fn increment_captured_cell<'a>(
+    code: &mut Code<'a>,
+    id: LocalId,
+    cell: &str,
+    function: &str,
+    prefix: bool,
+    discarded: bool,
+    line: u32,
+) -> Result<String, String> {
+    let (class, element) = cell_element(cell);
+    if !matches!(element.as_str(), "I" | "J" | "S" | "B" | "C" | "D" | "F") {
+        return Err(format!(
+            "line {line}: increment of a shared local of this kind is not lowered yet (row 15r44g2)"
+        ));
+    }
+    let delta: i32 = if function == "inc" { 1 } else { -1 };
+    let wide = matches!(element.as_str(), "J" | "D");
+    let saved = code.save_slots();
+    let element_field = |code: &mut Code<'a>| {
+        code.insn(Insn::Field(
+            op::GETFIELD,
+            class.clone(),
+            "element".to_owned(),
+            element.clone(),
+        ));
+    };
+    if prefix {
+        load_captured_cell(code, id)?;
+        load_captured_cell(code, id)?;
+        element_field(code);
+        add_increment(code, &element, delta);
+        code.insn(Insn::Field(
+            op::PUTFIELD,
+            class.clone(),
+            "element".to_owned(),
+            element.clone(),
+        ));
+        load_captured_cell(code, id)?;
+        element_field(code);
+        if discarded {
+            code.op(if wide { op::POP2 } else { op::POP });
+            code.free_temporaries(saved);
+            return Ok("V".to_owned());
+        }
+        code.free_temporaries(saved);
+        return Ok(element);
+    }
+    load_captured_cell(code, id)?;
+    element_field(code);
+    let temporary = code.temporary(&element);
+    code.store(&element, temporary);
+    load_captured_cell(code, id)?;
+    code.load(&element, temporary);
+    add_increment(code, &element, delta);
+    code.insn(Insn::Field(
+        op::PUTFIELD,
+        class,
+        "element".to_owned(),
+        element.clone(),
+    ));
+    if discarded {
+        code.free_temporaries(saved);
+        return Ok("V".to_owned());
+    }
+    code.load(&element, temporary);
+    code.free_temporaries(saved);
+    Ok(element)
+}
+
 /// Captured locals stay refused (row 15r44b), other types (user `inc`) stay refused (row 15r44e).
 fn increment_local<'a>(
     code: &mut Code<'a>,
@@ -13211,6 +13369,14 @@ fn increment_local<'a>(
 ) -> Result<String, String> {
     let refused =
         || format!("line {line}: increment of this local is not lowered yet (row 15r44e)");
+    // A shared local that an anonymous object reads through its own `$c` field (row 15r44g3) is incremented in
+    // the cell the field holds.
+    if !code.slots.contains_key(&id)
+        && let Some((_, cell)) = code.captured_fields.get(&id).cloned()
+        && is_cell(&cell)
+    {
+        return increment_captured_cell(code, id, &cell, function, prefix, discarded, line);
+    }
     let Some((slot, descriptor)) = code.slots.get(&id).cloned() else {
         return Err(format!(
             "line {line}: increment of a captured local is not lowered yet (row 15r44b)"
@@ -13313,6 +13479,11 @@ fn increment_local<'a>(
         return Err(refused());
     }
     let delta: i32 = if function == "inc" { 1 } else { -1 };
+    if is_cell(&descriptor) {
+        return Err(format!(
+            "line {line}: increment of a shared local in an inlined lambda of an anonymous object is not lowered yet (row 15r44g3b)"
+        ));
+    }
     if !matches!(descriptor.as_str(), "I" | "J" | "D" | "F" | "S" | "B" | "C") {
         return Err(refused());
     }
@@ -23812,10 +23983,32 @@ fn statement_after<'a>(
                     // branch on line 80; derived from kotlinc output, `DefaultCookieStorage.store`).
                     // Kotlin: compiler/ir/backend.jvm/codegen/src/org/jetbrains/kotlin/backend/jvm/codegen/ExpressionCodegen.kt:visitVariable
                     let slot = code.temporary("Ljava/lang/Object;");
-                    let descriptor = expression(code, facades, value)?;
-                    if !descriptor.starts_with(['L', '[']) {
+                    let mut value_descriptor = expression(code, facades, value)?;
+                    if !value_descriptor.starts_with(['L', '[']) {
                         return Err("destructuring a primitive is not lowered yet".to_owned());
                     }
+                    // The erased result of a generic call (`List<Triple<..>>.get(1)`) is cast to the value's class
+                    // before its components are read: kotlinc writes `invokeinterface get; checkcast kotlin/Triple;
+                    // astore_1`, rmt wrote no cast and failed verification (probe `p3`, derived from kotlinc output).
+                    if value_descriptor == OBJECT_DESCRIPTOR
+                        && let Ok(wanted) = self::descriptor(&value.ty())
+                        && wanted.starts_with('L')
+                        && wanted != OBJECT_DESCRIPTOR
+                        && !matches!(
+                            value,
+                            Expr::Const {
+                                value: kt_front::fir::Constant::Null,
+                                ..
+                            }
+                        )
+                    {
+                        code.insn(Insn::Type(
+                            op::CHECKCAST,
+                            wanted[1..wanted.len() - 1].to_owned(),
+                        ));
+                        value_descriptor = wanted;
+                    }
+                    let descriptor = value_descriptor;
                     // The declaration's line is marked again at the temporary's store, as a
                     // local's is (`val (a, b) = m?.destructured ?: throw ..`, a value that ends on
                     // another line).

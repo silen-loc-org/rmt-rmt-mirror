@@ -364,7 +364,12 @@ fn copy_captured_lambdas<'a>(
                         .as_ref()
                         .map(|(_, enclosing)| enclosing.clone())
                         .or_else(|| code.enclosing_method.clone()),
-                    descriptor: code.function_descriptor.clone(),
+                    // A copy in a static initializer is enclosed by `<clinit>`, whose descriptor is `()V`
+                    // (derived from kotlinc output: `Config$special$$inlined$vetoable$1`, probe `c1`).
+                    descriptor: match code.initializer_copy.as_ref() {
+                        Some((_, enclosing)) if enclosing == "<clinit>" => "()V".to_owned(),
+                        _ => code.function_descriptor.clone(),
+                    },
                     callee: function.name.clone(),
                     file: code.file,
                     names: code.names.clone(),
@@ -1398,7 +1403,11 @@ fn substitute_signature(signature: &str, arguments: &[(String, Type)]) -> Result
                 Some((_, ty)) => {
                     // A primitive type argument is its wrapper class in a generic signature.
                     let descriptor = crate::lambda::boxed(&crate::code::descriptor(ty)?);
-                    if !descriptor.starts_with('L') || !descriptor.ends_with(';') {
+                    // An array is its descriptor in a signature (`ObservableProperty<[I>` for an `IntArray`,
+                    // derived from kotlinc output, fixture `valtypes15r44a1a2b`).
+                    if !descriptor.starts_with('[')
+                        && (!descriptor.starts_with('L') || !descriptor.ends_with(';'))
+                    {
                         return Err(format!(
                             "{signature}: the type argument {ty:?} of {name} is not a class (row 15u21)"
                         ));
@@ -9611,13 +9620,11 @@ fn lambda_body_value<'a>(
             };
             // The value of the inlined lambda is discarded by its call (`run { x++ }` as a statement): an increment
             // of a local there is lowered as a statement, and no value is loaded (derived from kotlinc output, row 15r44c).
-            let discarded_tail = code.lambda_discarded
-                && matches!(value, Expr::IncDec { target, .. } if matches!(target.as_ref(), Expr::GetLocal { .. }));
+            let discarded_tail = code.lambda_discarded && matches!(value, Expr::IncDec { .. });
             // A wide last `x++` (`Long`, `Double`) is a value the call discards: it is returned, and the call pops it
             // (`pop2`), with no `nop` after it, as kotlinc has it (derived from kotlinc output, probes `c4l`, `c4dt`, `c4lp`).
             let wide_tail = discarded_tail
-                && matches!(value, Expr::IncDec { target, .. } if matches!(target.as_ref(), Expr::GetLocal { id, .. }
-                    if code.types.get(id).is_some_and(|ty| matches!(crate::code::descriptor(ty).as_deref(), Ok("J" | "D")))));
+                && matches!(value, Expr::IncDec { ty, .. } if matches!(crate::code::descriptor(ty).as_deref(), Ok("J" | "D")));
             block_statements(code, facades, rest)?;
             if wide_tail {
                 code.line(value.line());

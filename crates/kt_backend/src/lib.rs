@@ -215,9 +215,22 @@ fn compile_pass<'a>(
             if let Ok(class) = &mut lowered {
                 shared.finalize_lambda_lines(index, class);
             }
-            let smap = lowered.as_ref().ok().and_then(|class| {
-                source_map(&shared, index, &class.name, &source_file, file.lines)
-            });
+            // kotlinc writes no `SourceDebugExtension` for an object whose `Delegates` property is copied into its
+            // static initializer (probe `c1`, `Config`; the copy keeps its own map).
+            let static_copy = checked.symbol.kind == kt_front::symbols::ClassKind::Object
+                && checked.property_initializers.iter().any(|initialized| {
+                    initialized
+                        .delegate_accessors
+                        .as_ref()
+                        .is_some_and(|accessors| accessors.interface)
+                });
+            let smap = lowered
+                .as_ref()
+                .ok()
+                .filter(|_| !static_copy)
+                .and_then(|class| {
+                    source_map(&shared, index, &class.name, &source_file, file.lines)
+                });
             shared.end_body(index, stash);
             let mut class = lowered?;
             // The subclass of an enum entry with a body has the entry's constructor (`Op$PLUS(String, int)`).
@@ -448,7 +461,14 @@ fn compile_pass<'a>(
             Scan::Rest,
         );
         shared.finalize_lambda_lines(index, &mut class);
-        let smap = source_map(&shared, index, &facade, &source_file, file.lines);
+        // kotlinc writes no `SourceDebugExtension` for a file facade whose `Delegates` property is copied into its
+        // static initializer (probe `d1`, as for an object, probe `c1`).
+        let static_copy = properties.iter().any(facade::interface_delegate);
+        let smap = if static_copy {
+            None
+        } else {
+            source_map(&shared, index, &facade, &source_file, file.lines)
+        };
         attach_source_map(&mut class, smap);
         outputs.push(Output {
             path: format!("{facade}.class"),

@@ -20,6 +20,30 @@ use kt_metadata::{
 use std::rc::Rc;
 
 const LAZY: &str = "Lkotlin/Lazy;";
+/// The `ReadWriteProperty` of a top-level `var` delegated to `Delegates.observable` or `vetoable`.
+const READ_WRITE: &str = "Lkotlin/properties/ReadWriteProperty;";
+const DELEGATED_PROPERTIES: &str = "$$delegatedProperties";
+const DELEGATED_PROPERTIES_DESC: &str = "[Lkotlin/reflect/KProperty;";
+
+/// Whether a top-level property's delegate is a `kotlin.properties` interface (`Delegates.observable`,
+/// `vetoable`), read through `ReadWriteProperty` and listed in `$$delegatedProperties`.
+pub(crate) fn interface_delegate(property: &CheckedProperty<'_>) -> bool {
+    property.delegate.is_some()
+        && property
+            .delegate_accessors
+            .as_ref()
+            .is_some_and(|accessors| accessors.interface)
+}
+
+/// The index of a top-level property in `$$delegatedProperties`: the non-`lazy` delegates in declaration
+/// order (derived from kotlinc output, probe `d1`: `total` is 0, `flag` is 1).
+fn delegated_index(properties: &[CheckedProperty<'_>], name: &str) -> usize {
+    properties
+        .iter()
+        .filter(|property| interface_delegate(property))
+        .position(|property| property.symbol.name == name)
+        .unwrap_or(0)
+}
 
 use crate::code::{self, Code, Fields};
 
@@ -180,6 +204,19 @@ pub fn class<'a>(
     // order, so a property's initializer lambda sits among the functions' (`first$lambda$0`,
     // `handler$lambda$0`, `second$lambda$0`).
     let mut lambda_groups: LambdaGroups = Vec::new();
+    // The `$$delegatedProperties` array of the `Delegates` properties is the first field (derived from kotlinc
+    // output, probe `d1`).
+    if properties.iter().any(interface_delegate) {
+        fields.push(FieldNode {
+            access: op::ACC_STATIC | op::ACC_FINAL | op::ACC_SYNTHETIC,
+            name: DELEGATED_PROPERTIES.to_owned(),
+            descriptor: DELEGATED_PROPERTIES_DESC.to_owned(),
+            signature: Some("[Lkotlin/reflect/KProperty<Ljava/lang/Object;>;".to_owned()),
+            constant: None,
+            visible_annotations: Vec::new(),
+            invisible_annotations: Vec::new(),
+        });
+    }
     for property in properties {
         let descriptor = code::descriptor(&property.symbol.ty)?;
         let line = property
@@ -193,6 +230,41 @@ pub fn class<'a>(
                 .declaration
                 .map_or(0, |declaration| declaration.order),
         );
+        if interface_delegate(property) {
+            // A `Delegates.observable` or `vetoable` `var` keeps its `ReadWriteProperty` in a field, with a getter
+            // and a setter that call it with `null` as `thisRef` (derived from kotlinc output, probe `d1`).
+            if property.symbol.visibility == Visibility::Private {
+                return Err(format!(
+                    "{}: a private top-level `Delegates` property is not lowered yet (row 15r44a1a2d1)",
+                    property.symbol.name
+                ));
+            }
+            if property.symbol.receiver.is_some() {
+                return Err(format!(
+                    "{}: a top-level extension `Delegates` property is not lowered yet (row 15r44a1a2d2)",
+                    property.symbol.name
+                ));
+            }
+            fields.push(FieldNode {
+                access: op::ACC_PRIVATE | op::ACC_STATIC | op::ACC_FINAL,
+                name: format!("{}$delegate", property.symbol.name),
+                descriptor: READ_WRITE.to_owned(),
+                signature: None,
+                constant: None,
+                visible_annotations: Vec::new(),
+                // The `ReadWriteProperty` is not null, as the `Lazy` is (derived from kotlinc output, probe `d1`).
+                invisible_annotations: vec![annotation(NOT_NULL)],
+            });
+            let index = delegated_index(properties, &property.symbol.name);
+            members.push((
+                key,
+                vec![
+                    delegated_interface_accessor(facade, property, &descriptor, index, false)?,
+                    delegated_interface_accessor(facade, property, &descriptor, index, true)?,
+                ],
+            ));
+            continue;
+        }
         if property.delegate.is_some() {
             // A delegated property keeps its delegate in a `Lazy` field, and reads it through `getValue`.
             fields.push(FieldNode {
@@ -448,8 +520,20 @@ pub fn class<'a>(
                 private,
                 // A `private set` of a wider property: the not-default flags and the `value` parameter
                 // (kotlinc `DescriptorSerializer.propertyProto`, as for a member, `class.rs`).
-                setter_flags: code::setter_flags(&property.symbol),
-                setter_parameter: code::setter_parameter_name(&property.symbol),
+                // A `Delegates` `var`'s setter is not the default: its flags are the not-default bit and its visibility
+                // (as the class's delegate setter, derived from kotlinc output, probe `d1`).
+                setter_flags: if interface_delegate(property) && property.symbol.is_var {
+                    0x40 | (crate::class::visibility_bits(property.symbol.visibility) << 1)
+                } else {
+                    code::setter_flags(&property.symbol)
+                },
+                // A `var` delegated to a `ReadWriteProperty` writes its setter's parameter `<set-?>`, as the class's
+                // setter does (derived from kotlinc output, probe `d1`).
+                setter_parameter: if interface_delegate(property) && property.symbol.is_var {
+                    Some("<set-?>".to_owned())
+                } else {
+                    code::setter_parameter_name(&property.symbol)
+                },
                 declared: property
                     .symbol
                     .declaration
@@ -480,6 +564,7 @@ pub fn class<'a>(
                     0
                 },
                 delegated: property.delegate.is_some(),
+                delegate_descriptor: interface_delegate(property).then(|| READ_WRITE.to_owned()),
                 getter: ((!private || code::has_custom_getter(&property.symbol)) && !is_const)
                     .then(|| {
                         (
@@ -547,6 +632,166 @@ pub fn class<'a>(
 }
 
 /// The static getter of a top-level property that is not private: `getX()` returns the field.
+/// The getter (`setter` false) or the setter of a top-level `var` delegated to a `ReadWriteProperty`: the
+/// delegate's `getValue` or `setValue` with `null` as `thisRef` and `$$delegatedProperties[index]` as the
+/// property (derived from kotlinc output, probe `d1`, `getTotal`, `setTotal`). The value is cast from, or
+/// boxed to, `Object` as the class's accessors do (`class::interface_value_cast`).
+fn delegated_interface_accessor(
+    facade: &str,
+    property: &CheckedProperty<'_>,
+    descriptor: &str,
+    index: usize,
+    setter: bool,
+) -> Result<MethodNode, String> {
+    crate::class::interface_value_cast(&property.symbol.name, descriptor)?;
+    let mut code = Code::default();
+    code.owner = facade.to_owned();
+    let start = code.new_label();
+    code.mark(start);
+    let slot = setter.then(|| code.anonymous_parameter("<set-?>", descriptor, start));
+    if let Some(slot) = slot {
+        // The null check of a non-null reference value has no line (as in `property_setter`).
+        if nullability(&property.symbol.ty) == Some(NOT_NULL)
+            && (descriptor.starts_with('L') || descriptor.starts_with('['))
+        {
+            code.insn(Insn::Var(op::ALOAD, i32::from(slot)));
+            code.insn(Insn::Ldc(Constant::String("<set-?>".to_owned())));
+            code.insn(Insn::Method(
+                op::INVOKESTATIC,
+                "kotlin/jvm/internal/Intrinsics".to_owned(),
+                "checkNotNullParameter".to_owned(),
+                "(Ljava/lang/Object;Ljava/lang/String;)V".to_owned(),
+                false,
+            ));
+        }
+    }
+    code.line(property.line);
+    code.insn(Insn::Field(
+        op::GETSTATIC,
+        facade.to_owned(),
+        format!("{}$delegate", property.symbol.name),
+        READ_WRITE.to_owned(),
+    ));
+    code.op(op::ACONST_NULL);
+    code.insn(Insn::Field(
+        op::GETSTATIC,
+        facade.to_owned(),
+        DELEGATED_PROPERTIES.to_owned(),
+        DELEGATED_PROPERTIES_DESC.to_owned(),
+    ));
+    code.push_int(index as i32);
+    code.op(op::AALOAD);
+    if let Some(slot) = slot {
+        code.load(descriptor, slot);
+        crate::lambda::box_value(&mut code, descriptor);
+        code.insn(Insn::Method(
+            op::INVOKEINTERFACE,
+            "kotlin/properties/ReadWriteProperty".to_owned(),
+            "setValue".to_owned(),
+            "(Ljava/lang/Object;Lkotlin/reflect/KProperty;Ljava/lang/Object;)V".to_owned(),
+            true,
+        ));
+        code.op(op::RETURN);
+    } else {
+        code.insn(Insn::Method(
+            op::INVOKEINTERFACE,
+            "kotlin/properties/ReadWriteProperty".to_owned(),
+            "getValue".to_owned(),
+            "(Ljava/lang/Object;Lkotlin/reflect/KProperty;)Ljava/lang/Object;".to_owned(),
+            true,
+        ));
+        crate::lambda::unbox_result(&mut code, descriptor)?;
+        code.return_value(descriptor);
+    }
+    let end = code.new_label();
+    code.mark(end);
+    let (name, method_descriptor) = match slot {
+        Some(_) => (
+            crate::code::setter_name(&property.symbol.name),
+            format!("({descriptor})V"),
+        ),
+        None => (
+            crate::mangle::getter_name(&property.symbol.name, &property.symbol.ty),
+            format!("(){descriptor}"),
+        ),
+    };
+    let annotation_class = nullability(&property.symbol.ty);
+    Ok(MethodNode {
+        access: op::ACC_PUBLIC | op::ACC_STATIC | op::ACC_FINAL,
+        name,
+        descriptor: method_descriptor,
+        signature: None,
+        exceptions: Vec::new(),
+        visible_annotations: Vec::new(),
+        invisible_annotations: match slot {
+            None => annotation_class.map(annotation).into_iter().collect(),
+            Some(_) => Vec::new(),
+        },
+        visible_parameter_annotations: Vec::new(),
+        annotable_parameters: None,
+        invisible_parameter_annotations: match slot {
+            Some(_) => annotation_class
+                .map(|class| vec![vec![annotation(class)]])
+                .unwrap_or_default(),
+            None => Vec::new(),
+        },
+        code: Some(code.finish(end)),
+    })
+}
+
+/// The `$$delegatedProperties` array of a file facade's `Delegates` properties, built first in the static
+/// initializer: a `MutablePropertyReference0Impl` (flags `1`, a top-level property) for each, in declaration
+/// order (derived from kotlinc output, probe `d1`).
+fn emit_delegated_properties(
+    code: &mut Code<'_>,
+    facade: &str,
+    properties: &[CheckedProperty<'_>],
+) {
+    let delegated: Vec<&CheckedProperty<'_>> = properties
+        .iter()
+        .filter(|property| interface_delegate(property))
+        .collect();
+    code.push_int(delegated.len() as i32);
+    code.insn(Insn::Type(
+        op::ANEWARRAY,
+        "kotlin/reflect/KProperty".to_owned(),
+    ));
+    code.insn(Insn::Var(op::ASTORE, 0));
+    for (index, property) in delegated.iter().enumerate() {
+        let signature = format!(
+            "{}(){}",
+            crate::mangle::getter_name(&property.symbol.name, &property.symbol.ty),
+            code::descriptor(&property.symbol.ty).unwrap_or_default()
+        );
+        code.insn(Insn::Var(op::ALOAD, 0));
+        code.push_int(index as i32);
+        code.insn(Insn::Type(
+            op::NEW,
+            "kotlin/jvm/internal/MutablePropertyReference0Impl".to_owned(),
+        ));
+        code.op(op::DUP);
+        code.insn(Insn::Ldc(Constant::Class(facade.to_owned())));
+        code.insn(Insn::Ldc(Constant::String(property.symbol.name.clone())));
+        code.insn(Insn::Ldc(Constant::String(signature)));
+        code.push_int(1);
+        code.insn(Insn::Method(
+            op::INVOKESPECIAL,
+            "kotlin/jvm/internal/MutablePropertyReference0Impl".to_owned(),
+            "<init>".to_owned(),
+            "(Ljava/lang/Class;Ljava/lang/String;Ljava/lang/String;I)V".to_owned(),
+            false,
+        ));
+        code.op(op::AASTORE);
+    }
+    code.insn(Insn::Var(op::ALOAD, 0));
+    code.insn(Insn::Field(
+        op::PUTSTATIC,
+        facade.to_owned(),
+        DELEGATED_PROPERTIES.to_owned(),
+        DELEGATED_PROPERTIES_DESC.to_owned(),
+    ));
+}
+
 /// The getter of a delegated top-level property: an extension's receiver is checked and is the first
 /// parameter, and the value is the `getValue` of the `Lazy` field.
 fn delegated_property_getter<'a>(
@@ -1000,6 +1245,9 @@ fn property_initializer<'a>(
     code.function_descriptor = "()V".to_owned();
     let start = code.new_label();
     code.mark(start);
+    if properties.iter().any(interface_delegate) {
+        emit_delegated_properties(&mut code, facade, properties);
+    }
     if let Some(file) = properties
         .iter()
         .find_map(|property| match property.symbol.origin {
@@ -1039,26 +1287,45 @@ fn property_initializer<'a>(
             let saved = code.save_slots();
             code.set_names(&property.locals);
             code.lambda_count = 0;
+            // A `Delegates.observable` delegate has no lambda class, so its markers are named after the property
+            // (`$i$a$-observable-MainKt$total$2`), not `total_delegate` (derived from kotlinc output, probe `d1`).
             let function = std::mem::replace(
                 &mut code.function_name,
-                format!("{}_delegate", property.symbol.name),
+                if interface_delegate(property) {
+                    property.symbol.name.clone()
+                } else {
+                    format!("{}_delegate", property.symbol.name)
+                },
             );
+            // The copy's markers count from the property's own (`$2`: the first number is taken by the delegate).
+            let saved_markers = code.method_markers;
+            if interface_delegate(property) {
+                let base = code.marker_base();
+                code.marker_counts.insert(base, 1);
+            }
             // Its classes are named after the property (`MainKt$X$2`) and enclosed by the facade alone.
             code.class_scope = Some(property.symbol.name.clone());
             code.scope_enclosing = Some(None);
+            // A `Delegates.observable` copy is named `special`, enclosed by the static initializer (derived from
+            // kotlinc output, probe `d1`: `MainKt$special$$inlined$observable$1`, `EnclosingMethod` `<clinit>`).
+            let copy = interface_delegate(property).then(|| {
+                code.initializer_copy
+                    .replace(("special".to_owned(), "<clinit>".to_owned()))
+            });
             let pushed = code::expression(&mut code, facades, delegate);
+            if let Some(copy) = copy {
+                code.method_markers = saved_markers;
+                code.initializer_copy = copy;
+                // The copy's value has no `nop` before the static store (derived from kotlinc output, probe `d1`:
+                // `checkcast; putstatic`, where a class's constructor has `checkcast; nop; putfield`).
+                code.drop_last_optional_nop();
+            }
             code.pinned_line = pinned;
             code.class_scope = None;
             code.scope_enclosing = None;
             code.function_name = function;
             let pushed = pushed?;
-            if pushed != LAZY {
-                if pushed == "Lkotlin/properties/ReadWriteProperty;" {
-                    return Err(format!(
-                        "{}: a top-level `Delegates` property is not lowered yet (row 15r44a1a2d)",
-                        property.symbol.name
-                    ));
-                }
+            if pushed != LAZY && !(pushed == READ_WRITE && interface_delegate(property)) {
                 return Err(format!(
                     "{}: the delegate does not have the type of the delegate field",
                     property.symbol.name
@@ -1068,7 +1335,7 @@ fn property_initializer<'a>(
                 op::PUTSTATIC,
                 facade.to_owned(),
                 format!("{}$delegate", property.symbol.name),
-                LAZY.to_owned(),
+                pushed,
             ));
             code.free_temporaries(saved);
             continue;
@@ -1141,6 +1408,11 @@ fn property_initializer<'a>(
             descriptor,
         ));
         code.free_temporaries(saved);
+    }
+    // A static initializer that builds `$$delegatedProperties` has no line table (derived from kotlinc output,
+    // probe `d1`, as an object's does, fixture `delegprop15r44a1a5`).
+    if properties.iter().any(interface_delegate) {
+        code.drop_all_lines();
     }
     code.op(op::RETURN);
     let end = code.new_label();

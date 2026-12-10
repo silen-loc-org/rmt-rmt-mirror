@@ -2381,7 +2381,21 @@ impl<'s, 'a> Checker<'s, 'a> {
             self.last_initializer = Some(checked);
         }
         if let Some(delegate) = &declaration.delegate {
-            let mut checked = self.expr(delegate, None)?;
+            // `Delegates.observable(null)` of a declared `var` takes its type argument from the property's type
+            // (`String?`, not `Nothing?`): kotlinc infers it from the expected `ReadWriteProperty<*, T>` (row
+            // 15r44a1a2e; `ReadWriteProperty<in T, V>`, `observable` returns `ReadWriteProperty<Any?, V>`).
+            let expected_delegate = (declared && symbol.is_var && is_observable_of_null(delegate))
+                .then(|| Type::Class {
+                    id: ClassId::new("kotlin.properties", "ReadWriteProperty"),
+                    args: vec![
+                        TypeArg::Star,
+                        TypeArg::Type(Variance::Invariant, symbol.ty.clone()),
+                    ],
+                    nullable: false,
+                    extension: false,
+                    meta: Default::default(),
+                });
+            let mut checked = self.expr(delegate, expected_delegate.as_ref())?;
             self.assign_property_numbers(symbol, &mut checked, true);
             let delegate_type = checked.ty();
             let inline_delegate = is_delegates_inline(&checked);
@@ -3024,6 +3038,24 @@ pub struct LoopFlow {
     pub depth: usize,
     pub stored: std::collections::HashSet<LocalId>,
     pub early: Vec<LocalId>,
+}
+
+/// Whether a delegate is `Delegates.observable(null)` or `vetoable(null)`, the one call whose type argument
+/// is inferred from the property's declared type (row 15r44a1a2e).
+fn is_observable_of_null(delegate: &kt_parse::ast::Expr) -> bool {
+    use kt_parse::ast::Expr as Ast;
+    let Ast::Call {
+        callee, arguments, ..
+    } = delegate
+    else {
+        return false;
+    };
+    let Ast::Member { receiver, name, .. } = &**callee else {
+        return false;
+    };
+    matches!(&**receiver, Ast::Name { name: owner, .. } if owner == "Delegates")
+        && (name == "observable" || name == "vetoable")
+        && matches!(arguments.as_slice(), [argument] if argument.name.is_none() && matches!(argument.value, Ast::Null { .. }))
 }
 
 /// Whether a delegate expression is a call of `Delegates.observable` or `Delegates.vetoable`, the inline

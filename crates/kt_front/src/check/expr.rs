@@ -2300,6 +2300,8 @@ impl<'s, 'a> Checker<'s, 'a> {
         for entry in entries {
             let mut conditions = Vec::new();
             let mut on_true = HashMap::new();
+            // `is A, is B ->` on a subject: the targets, whose common supertype is the smart cast.
+            let mut is_targets: Vec<Type> = Vec::new();
             // The conditions see what the failed branches before them ruled out.
             let mut before: HashMap<FlowKey, Type> = HashMap::new();
             for falses in &accumulated_false {
@@ -2348,9 +2350,13 @@ impl<'s, 'a> Checker<'s, 'a> {
                     (ast::WhenCondition::Is { negated, ty }, Some((id, _, key))) => {
                         let target = self.written_type(ty);
                         if !*negated {
-                            on_true.insert(FlowKey::Local(*id), target.clone());
-                            if let Some(key) = key {
-                                on_true.insert(key.clone(), target.clone());
+                            if entry.conditions.len() == 1 {
+                                on_true.insert(FlowKey::Local(*id), target.clone());
+                                if let Some(key) = key {
+                                    on_true.insert(key.clone(), target.clone());
+                                }
+                            } else {
+                                is_targets.push(target.clone());
                             }
                         }
                         Expr::TypeOp {
@@ -2381,6 +2387,21 @@ impl<'s, 'a> Checker<'s, 'a> {
                     }
                 }
                 conditions.push(checked);
+            }
+            // Every condition is a positive `is`: the subject is smart cast to the common supertype
+            // of the targets. Derived from kotlinc output (probe `p2`, `f3`: `is Num, is Var -> e`
+            // returns the subject as `Expr` with no `checkcast`); the upstream rule is not fetched.
+            if entry.conditions.len() > 1
+                && is_targets.len() == entry.conditions.len()
+                && let Some((id, _, key)) = &subject_checked
+            {
+                let wanted = self.session.common_supertype(&is_targets)?;
+                if !matches!(wanted, Type::Error) {
+                    on_true.insert(FlowKey::Local(*id), wanted.clone());
+                    if let Some(key) = key {
+                        on_true.insert(key.clone(), wanted);
+                    }
+                }
             }
             self.flow.pop();
             if entry.conditions.is_empty() {
@@ -3760,16 +3781,8 @@ impl<'s, 'a> Checker<'s, 'a> {
         self.branch_depth = saved_branch_depth;
         self.lambda_depth -= 1;
         let mut body = block_result?;
-        // An increment of a local that is the lambda's result is lowered as kotlinc does (row 15r44c). An
-        // increment of a property as the result is not lowered yet (row 15r44c8: the receiver lambda's slot base differs).
-        if let Expr::Block { statements, .. } = &body
-            && let Some(Statement::Expr(Expr::IncDec { target, line, .. })) = statements.last()
-            && !matches!(target.as_ref(), Expr::GetLocal { .. })
-        {
-            return Err(format!(
-                "line {line}: an increment of this target as the result of a lambda is not lowered yet (row 15r44c)"
-            ));
-        }
+        // An increment as the lambda's result is lowered for a local (row 15r44c) and for a property (row 15r44c8, probes
+        // `c8`, `c9`): the backend keeps the value or discards it as kotlinc does.
         if let Expr::Block { statements, .. } = &mut body {
             statements.splice(0..0, destructured);
         }

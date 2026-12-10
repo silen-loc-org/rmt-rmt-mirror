@@ -106,6 +106,19 @@ pub fn class<'a>(
             "class {name}: delegated properties are lowered only in classes and objects yet"
         ));
     }
+    // A `Delegates.observable` or `vetoable` property of a companion is not measured (row 15r44a1a2c1).
+    if symbol.kind == ClassKind::Companion
+        && checked.property_initializers.iter().any(|initialized| {
+            initialized
+                .delegate_accessors
+                .as_ref()
+                .is_some_and(|accessors| accessors.interface)
+        })
+    {
+        return Err(format!(
+            "class {name}: a `Delegates` property of a companion is not lowered yet (row 15r44a1a2c1)"
+        ));
+    }
     if checked
         .property_initializers
         .iter()
@@ -2044,14 +2057,27 @@ fn initialize_properties<'a>(
                 .delegate_accessors
                 .as_ref()
                 .is_some_and(|accessors| accessors.interface);
-            // An object's `Delegates` property (its copy in `<clinit>`) has no SMAP in kotlinc's output (probe
-            // `s2`); refused until measured (row 15r44a1a2c).
-            if interface && statics {
+            // An array literal (`intArrayOf(1, 2)`) as the initial value of a `Delegates` property: kotlinc keeps
+            // the array in the initial value's temporary slot, rmt in a new one, so the bytes differ (probe
+            // `b3`, `b4` with a constructor parameter is identical). Refused until measured (row 15r44a1a2f).
+            if interface
+                && let kt_front::fir::Expr::Call { args, .. } = delegate
+                && args.iter().any(|argument| {
+                    matches!(
+                        argument,
+                        kt_front::fir::Argument::Value(kt_front::fir::Expr::Call { ty, .. })
+                            if code::descriptor(ty).is_ok_and(|d| d.starts_with('['))
+                    )
+                })
+            {
                 return Err(format!(
-                    "{}: a `Delegates` property of an object is not lowered yet (row 15r44a1a2c)",
+                    "{}: an array literal as the initial value of a `Delegates` property is not lowered yet (row 15r44a1a2f)",
                     initialized.symbol.name
                 ));
             }
+            // An object's `Delegates` property (its copy in `<clinit>`) has no SMAP in kotlinc's output (probe
+            // `s2`); refused until measured (row 15r44a1a2c1).
+
             // A `Delegates.observable` delegate has no lambda class, so its markers are named after the
             // property (`$i$a$-observable-Thermostat$target$2`), not `target_delegate`.
             let function = std::mem::replace(
@@ -3247,20 +3273,20 @@ fn delegated_user_setter(
     }
 }
 
-/// The value type of a `Delegates.observable` or `vetoable` property, as the `ReadWriteProperty` holds
-/// it: the erasure of `Object` is cast back (`checkcast Number; intValue` for an `Int`, `checkcast` of
-/// the class for a reference type). Other types are refused (row 15r44a1a2b).
-fn interface_value_cast(name: &str, descriptor: &str) -> Result<MapValueCast, String> {
+/// Whether a `Delegates.observable` or `vetoable` property holds a value that is read back from the
+/// `ReadWriteProperty` as kotlinc reads it: `Int`, `Long`, `Double`, `Float` (`checkcast Number` and the
+/// primitive accessor), `Boolean` (`checkcast Boolean; booleanValue`), `Char` (`checkcast Character;
+/// charValue`), a class, and a primitive array (`checkcast [I`). `Object` (an `Any` property), `Byte` and
+/// `Short` are refused (row 15r44a1a2b1). Derived from kotlinc output (fixture `valtypes15r44a1a2b`); the casts are those of
+/// `lambda::unbox_result`, which kotlinc writes for a lambda's
+/// erased parameter.
+pub(crate) fn interface_value_cast(name: &str, descriptor: &str) -> Result<(), String> {
     match descriptor {
-        "I" => Ok((
-            Some(("java/lang/Number", "intValue", "()I")),
-            "java/lang/Number".to_owned(),
-        )),
-        _ if descriptor.starts_with('L') && descriptor != "Ljava/lang/Object;" => {
-            Ok((None, descriptor[1..descriptor.len() - 1].to_owned()))
-        }
+        "I" | "J" | "D" | "F" | "Z" | "C" => Ok(()),
+        _ if descriptor.starts_with('L') && descriptor != "Ljava/lang/Object;" => Ok(()),
+        _ if descriptor.starts_with('[') => Ok(()),
         _ => Err(format!(
-            "{name}: a `Delegates` property of this type is not lowered yet (row 15r44a1a2b)"
+            "{name}: a `Delegates` property of this type is not lowered yet (row 15r44a1a2b1)"
         )),
     }
 }
@@ -3279,7 +3305,7 @@ fn delegated_interface_getter(
     index: usize,
     object: bool,
 ) -> Result<MethodNode, String> {
-    let (unbox, cast) = interface_value_cast(&property.name, descriptor)?;
+    interface_value_cast(&property.name, descriptor)?;
     let mut code = Code::default();
     let start = code.new_label();
     code.mark(start);
@@ -3302,16 +3328,7 @@ fn delegated_interface_getter(
         "(Ljava/lang/Object;Lkotlin/reflect/KProperty;)Ljava/lang/Object;".to_owned(),
         true,
     ));
-    code.insn(Insn::Type(op::CHECKCAST, cast));
-    if let Some((owner, method, unbox_descriptor)) = unbox {
-        code.insn(Insn::Method(
-            op::INVOKEVIRTUAL,
-            owner.to_owned(),
-            method.to_owned(),
-            unbox_descriptor.to_owned(),
-            false,
-        ));
-    }
+    crate::lambda::unbox_result(&mut code, descriptor)?;
     code.return_value(descriptor);
     let end = code.new_label();
     code.mark(end);
@@ -3347,19 +3364,16 @@ fn delegated_interface_setter(
     index: usize,
     object: bool,
 ) -> Result<MethodNode, String> {
-    if descriptor != "I" && !descriptor.starts_with('L') {
-        return Err(format!(
-            "{}: a `Delegates` property of this type is not lowered yet (row 15r44a1a2b)",
-            property.name
-        ));
-    }
+    interface_value_cast(&property.name, descriptor)?;
     let mut code = Code::default();
     let start = code.new_label();
     code.mark(start);
     code.this_local(class, start);
     let slot = code.anonymous_parameter("<set-?>", descriptor, start);
     // The null check of a non-null reference value has no line (as in `delegated_user_setter`).
-    if nullability(&property.ty) == Some(NOT_NULL) && descriptor.starts_with('L') {
+    if nullability(&property.ty) == Some(NOT_NULL)
+        && (descriptor.starts_with('L') || descriptor.starts_with('['))
+    {
         code.insn(Insn::Var(op::ALOAD, i32::from(slot)));
         code.insn(Insn::Ldc(Constant::String("<set-?>".to_owned())));
         code.insn(Insn::Method(
@@ -3382,15 +3396,7 @@ fn delegated_interface_setter(
     code.push_int(index as i32);
     code.op(op::AALOAD);
     code.load(descriptor, slot);
-    if descriptor == "I" {
-        code.insn(Insn::Method(
-            op::INVOKESTATIC,
-            "java/lang/Integer".to_owned(),
-            "valueOf".to_owned(),
-            "(I)Ljava/lang/Integer;".to_owned(),
-            false,
-        ));
-    }
+    crate::lambda::box_value(&mut code, descriptor);
     code.insn(Insn::Method(
         op::INVOKEINTERFACE,
         "kotlin/properties/ReadWriteProperty".to_owned(),
@@ -3412,7 +3418,7 @@ fn delegated_interface_setter(
         visible_parameter_annotations: Vec::new(),
         annotable_parameters: None,
         invisible_parameter_annotations: match nullability(&property.ty) {
-            Some(nullability) if descriptor.starts_with('L') => {
+            Some(nullability) if descriptor.starts_with('L') || descriptor.starts_with('[') => {
                 vec![vec![annotation(nullability)]]
             }
             _ => Vec::new(),
@@ -3560,7 +3566,9 @@ fn delegated_map_setter(
     code.mark(start);
     code.this_local(class, start);
     let slot = code.anonymous_parameter("<set-?>", descriptor, start);
-    if nullability(&property.ty) == Some(NOT_NULL) && descriptor.starts_with('L') {
+    if nullability(&property.ty) == Some(NOT_NULL)
+        && (descriptor.starts_with('L') || descriptor.starts_with('['))
+    {
         code.insn(Insn::Var(op::ALOAD, i32::from(slot)));
         code.insn(Insn::Ldc(Constant::String("<set-?>".to_owned())));
         code.insn(Insn::Method(
@@ -5791,7 +5799,7 @@ fn companion_statics<'a>(
             if pushed != LAZY {
                 if pushed == "Lkotlin/properties/ReadWriteProperty;" {
                     return Err(format!(
-                        "{}: a `Delegates` property of a companion is not lowered yet (row 15r44a1a2c)",
+                        "{}: a `Delegates` property of a companion is not lowered yet (row 15r44a1a2c1)",
                         property.name
                     ));
                 }

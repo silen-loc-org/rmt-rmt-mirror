@@ -825,6 +825,8 @@ pub struct PackagePropertySignature {
     pub getter_flags: i32,
     /// Whether the property is delegated (`IS_DELEGATED`): its field is `<name>$delegate`, a `Lazy`.
     pub delegated: bool,
+    /// The descriptor of the delegate field when it is not a `Lazy` (`ReadWriteProperty` of `Delegates.observable`).
+    pub delegate_descriptor: Option<String>,
     /// A platform type (`DateTimeFormatter!`), written whole in place of `ty`.
     pub flexible: Option<TypeArgRef>,
     /// The backing field's descriptor, when kotlinc writes it (`Array<Any?>` maps to no class, so its
@@ -994,16 +996,34 @@ fn facade_property_message(
         .as_ref()
         .map(|(name, descriptor)| crate::class::method_signature(strings, name, descriptor));
     let mut jvm = Message::new();
+    // A delegate's field is numbered after the setter's names (kotlinc numbers `getX`, `setX`, then
+    // `x$delegate`, with `ReadWriteProperty` for `Delegates.observable`; derived from kotlinc output).
+    let setter = property
+        .setter
+        .as_ref()
+        .map(|(name, descriptor)| crate::class::method_signature(strings, name, descriptor));
     if property.delegated {
+        if let Some(getter) = getter {
+            jvm.message(FIELD_PROPERTY_JVM_GETTER, getter);
+        }
+        if let Some(setter) = setter {
+            jvm.message(FIELD_PROPERTY_JVM_SETTER, setter);
+        }
         jvm.message(
             FIELD_PROPERTY_JVM_FIELD,
             crate::class::method_signature(
                 strings,
                 &format!("{}$delegate", property.name),
-                "Lkotlin/Lazy;",
+                property
+                    .delegate_descriptor
+                    .as_deref()
+                    .unwrap_or("Lkotlin/Lazy;"),
             ),
         );
-    } else if property.has_field {
+        message.message(FIELD_PROPERTY_JVM_SIGNATURE, jvm);
+        return message;
+    }
+    if property.has_field {
         let mut field = Message::new();
         if let Some(descriptor) = &property.field_descriptor {
             field.int32(
@@ -1016,11 +1036,8 @@ fn facade_property_message(
     if let Some(getter) = getter {
         jvm.message(FIELD_PROPERTY_JVM_GETTER, getter);
     }
-    if let Some((name, descriptor)) = &property.setter {
-        jvm.message(
-            FIELD_PROPERTY_JVM_SETTER,
-            crate::class::method_signature(strings, name, descriptor),
-        );
+    if let Some(setter) = setter {
+        jvm.message(FIELD_PROPERTY_JVM_SETTER, setter);
     }
     message.message(FIELD_PROPERTY_JVM_SIGNATURE, jvm);
     message
