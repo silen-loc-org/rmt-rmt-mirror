@@ -593,6 +593,10 @@ pub struct Code<'a> {
     /// Whether the inline call lowered next is the initializer of a temporary (a spread array):
     /// kotlinc's `visitVariable` marks the initializer's line before the value is cast to its type.
     pub(crate) initializer_value: bool,
+    /// Whether the inline call lowered next is a spread argument of a `SpreadBuilder` (`addSpread(Object)`):
+    /// its erased array result is passed as an `Object`, so kotlinc keeps no `checkcast` to the array type
+    /// (derived from kotlinc 2.4.21 output: `with(vararg more)` of `Bag(*contents.toTypedArray(), *more)`).
+    pub(crate) object_spread: bool,
     /// Whether the next call is the value of a statement (set by the statement, taken by the call).
     pub(crate) statement_call: bool,
     /// The address of the expression statement being lowered, when it is a call (`statement_after`),
@@ -5480,6 +5484,25 @@ fn expression_inner<'a>(
         code.push_int(value);
         return Ok("I".to_owned());
     }
+    // `Double.equals(Double)` of two constants is folded to a `Boolean` (`(-0.0).equals(0.0)` is `iconst_0`, `NaN`
+    // equals `NaN`). Derived from kotlinc output: fixture `dbleq15u38k`.
+    // Kotlin: compiler/ir/ir.interpreter/src/org/jetbrains/kotlin/ir/interpreter/transformer/IrConstTransformer.kt:runConstOptimizations
+    if let Expr::Call {
+        function,
+        dispatch: Some(receiver),
+        extension: None,
+        args,
+        safe: false,
+        ..
+    } = expr
+        && matches!(&function.owner, Owner::Class(class) if class.internal_name() == "kotlin/Double")
+        && function.name == "equals"
+        && let [Argument::Value(other)] = args.as_slice()
+        && let Some(value) = double_equals_fold(receiver, other, facades)
+    {
+        code.push_int(i32::from(value));
+        return Ok("Z".to_owned());
+    }
     if let Expr::Call { .. } | Expr::GetProperty { .. } = expr
         && let Some(value) = folded_string_call(expr, facades)
     {
@@ -6198,6 +6221,10 @@ fn expression_inner<'a>(
                 }
                 let pushed = platform_receiver(code, facades, receiver, &source)?;
                 let pushed = unbox_platform_operand(code, pushed, receiver, &source, false)?;
+                // An erased receiver of a primitive type (`e.value.toDouble()` of a `Map.Entry<String, Int>`) is read
+                // as its primitive first: `checkcast Number; intValue; i2d`, derived from kotlinc output (probes `n1`,
+                // `d1`..`d3`).
+                let pushed = erased_number_read(code, receiver, &pushed, &source);
                 // A receiver that is a `Char.code` read reset kotlinc's last line, so the conversion's line is
                 // marked again before its instruction (`h xor ch.code.toLong()` has `line 8: 34` at the `i2l`,
                 // derived from kotlinc output: probe `s2`, sweep `a19`).
@@ -6698,6 +6725,21 @@ fn expression_inner<'a>(
                 // parameter's erasure only, after the null check: its own cast goes (derived from
                 // kotlinc output).
                 let mut pushed = pushed;
+                // A primitive value cast to a type parameter is boxed first, then cast to its erasure (`raw.toInt()
+                // as T` is `invokestatic Integer.valueOf; checkcast Object`; derived from kotlinc output, probe `d1`,
+                // the `MapDelegate` of the delegate row 15u38aa). A primitive is not null, so no check.
+                let boxed_primitive = !pushed.starts_with('L') && !pushed.starts_with('[');
+                if boxed_primitive {
+                    // A non-null bound (`T : Number`) gets kotlinc's `checkNotNull` on the box, then the operand is
+                    // loaded and boxed again (probe `d3`, `Num.wrap`): not lowered yet (row 15u38aa3).
+                    if !is_nullable(target) {
+                        return Err(
+                            "an `as` of a primitive value to a type parameter with a non-null bound is not lowered yet (row 15u38aa3)"
+                                .to_owned(),
+                        );
+                    }
+                    pushed = crate::lambda::box_value(code, &pushed);
+                }
                 let length = code.insns.len();
                 if length >= 2
                     && matches!(&code.insns[length - 1], Insn::Type(op::CHECKCAST, _))
@@ -6708,7 +6750,7 @@ fn expression_inner<'a>(
                     code.insns.pop();
                     pushed = OBJECT_DESCRIPTOR.to_owned();
                 }
-                if !is_nullable(target) && operand_nullable {
+                if !is_nullable(target) && operand_nullable && !boxed_primitive {
                     // A local is loaded again after the check, where a call's value is duplicated.
                     let reload = match (operand.as_ref(), code.insns().last()) {
                         (Expr::GetLocal { .. }, Some(Insn::Var(op::ALOAD, slot))) => Some(*slot),
@@ -8123,7 +8165,24 @@ fn expression_inner<'a>(
                 .iter()
                 .filter(|branch| !is_nothing(&branch.body.ty()))
                 .all(|branch| branch.body.ty() == *ty);
-            let discarded = statement_when && branches.iter().all(shape_ok);
+            // A mixed-type statement `when` takes any branch: each branch's value is discarded as a statement's is
+            // (`when (x) { is A -> l.add(1); is B -> s.append('c'); else -> println() }`, probes `u1`, `u2`).
+            // A mixed-type statement `when` with a `Nothing` branch (`else -> break`) is an expression of the common
+            // type `Any`: each value is boxed and joined, and the joined value is popped once (derived from kotlinc
+            // output, probes `u5`, `u7`: `Boolean.valueOf; goto end; ... end: pop`). Other shapes are per branch.
+            let joined = statement_when
+                && !same_type
+                && branches.iter().any(|branch| is_nothing(&branch.body.ty()))
+                && branches
+                    .iter()
+                    .filter(|branch| !is_nothing(&branch.body.ty()))
+                    .all(|branch| {
+                        !matches!(branch.body, Expr::Block { .. } | Expr::IncDec { .. })
+                            && !is_unit(&branch.body.ty())
+                    });
+            let discarded = statement_when
+                && !joined
+                && (!same_type || branches.iter().all(shape_ok));
             let popped_start = code.value_popped_bodies.len();
             if discarded && !same_type {
                 // Mixed types: each increment's value is loaded and popped, a block's last increment too
@@ -8142,7 +8201,9 @@ fn expression_inner<'a>(
                     }
                 }
             }
-            let result = if discarded || is_unit(ty) || is_nothing(ty) {
+            let result = if joined {
+                Some(OBJECT_DESCRIPTOR.to_owned())
+            } else if discarded || is_unit(ty) || is_nothing(ty) {
                 None
             } else {
                 Some(descriptor(ty)?)
@@ -10513,6 +10574,21 @@ fn constant_number(expr: &Expr<'_>, facades: &Module<'_>) -> Option<ConstantNumb
     }
 }
 
+/// The value of `Double.equals(Double)` on two `Double` constants: `Double.equals` compares the bits, with every
+/// `NaN` equal to every other, so `-0.0` and `0.0` differ. Derived from kotlinc output (fixture `dbleq15u38k`).
+fn double_equals_fold(receiver: &Expr<'_>, other: &Expr<'_>, facades: &Module<'_>) -> Option<bool> {
+    if descriptor(&receiver.ty()).ok()? != "D" || descriptor(&other.ty()).ok()? != "D" {
+        return None;
+    }
+    let ConstantNumber::Floating(a) = constant_number(receiver, facades)? else {
+        return None;
+    };
+    let ConstantNumber::Floating(b) = constant_number(other, facades)? else {
+        return None;
+    };
+    Some((a.is_nan() && b.is_nan()) || a.to_bits() == b.to_bits())
+}
+
 /// The value of a comparison (`==`, `!=`, `<`, ...) of two numeric constants, which kotlinc folds to a
 /// `Boolean`. A `NaN` operand is unordered: every comparison of it is false, but `!=`.
 // Kotlin: compiler/ir/ir.interpreter/src/org/jetbrains/kotlin/ir/interpreter/transformer/IrConstTransformer.kt:runConstOptimizations
@@ -10928,6 +11004,38 @@ fn erased_primitive_read<'a>(
         false,
     ));
     Ok(Some(wanted.to_owned()))
+}
+
+/// A value of a type parameter, erased to `Object`, read as the primitive `kind` of its type (`I`, `J`, `F` or `D`):
+/// `checkcast Number` and the `xValue()` of that kind, as kotlinc reads it before a conversion. Returns `pushed`
+/// unchanged when the value is not such a read.
+// Derived from kotlinc output (probes `n1`, `m2` of the `b23` sweep: `getValue; checkcast Number; intValue; i2d`;
+// `d1`..`d3`: `doubleValue`, `longValue`, `floatValue`).
+fn erased_number_read<'a>(
+    code: &mut Code<'a>,
+    expr: &Expr<'a>,
+    pushed: &str,
+    kind: &str,
+) -> String {
+    let (method, descriptor) = match kind {
+        "I" => ("intValue", "()I"),
+        "J" => ("longValue", "()J"),
+        "F" => ("floatValue", "()F"),
+        "D" => ("doubleValue", "()D"),
+        _ => return pushed.to_owned(),
+    };
+    if pushed != OBJECT_DESCRIPTOR || (!is_erased_property(expr) && !is_erased_call(expr)) {
+        return pushed.to_owned();
+    }
+    code.insn(Insn::Type(op::CHECKCAST, "java/lang/Number".to_owned()));
+    code.insn(Insn::Method(
+        op::INVOKEVIRTUAL,
+        "java/lang/Number".to_owned(),
+        method.to_owned(),
+        descriptor.to_owned(),
+        false,
+    ));
+    kind.to_owned()
 }
 
 /// A `Long` operator on primitive longs: the right side is a `Long`, or an `Int` that is widened.
@@ -15507,7 +15615,10 @@ fn spread_array<'a>(
     code.store(&builder, slot);
     for (spread, value) in elements {
         code.load(&builder, slot);
-        expression(code, facades, value)?;
+        code.object_spread = *spread;
+        let pushed = expression(code, facades, value);
+        code.object_spread = false;
+        pushed?;
         code.insn(Insn::Method(
             op::INVOKEVIRTUAL,
             BUILDER.to_owned(),
@@ -17416,6 +17527,38 @@ pub(crate) fn owner_is_interface(facades: &Module<'_>, id: &kt_front::names::Cla
     facades.is_interface(&id.internal_name())
 }
 
+/// The element name of a primitive iterator class of `kotlin/collections` (`kotlin/collections/DoubleIterator`
+/// is `Double`, whose `nextDouble` is the method `next()` calls), for `next()` on that class.
+fn primitive_iterator_element(class: &str) -> Option<&'static str> {
+    Some(match class {
+        "kotlin/collections/ByteIterator" => "Byte",
+        "kotlin/collections/ShortIterator" => "Short",
+        "kotlin/collections/IntIterator" => "Int",
+        "kotlin/collections/LongIterator" => "Long",
+        "kotlin/collections/FloatIterator" => "Float",
+        "kotlin/collections/DoubleIterator" => "Double",
+        "kotlin/collections/CharIterator" => "Char",
+        "kotlin/collections/BooleanIterator" => "Boolean",
+        _ => return None,
+    })
+}
+
+/// The descriptor letter of a primitive array class and the name of its iterator class in `kotlin/collections`
+/// (`kotlin/DoubleArray` is `D`, `kotlin/collections/DoubleIterator`), for `iterator()` of the array.
+fn primitive_array_iterator(array: &str) -> Option<(char, &'static str)> {
+    Some(match array {
+        "kotlin/ByteArray" => ('B', "kotlin/collections/ByteIterator"),
+        "kotlin/ShortArray" => ('S', "kotlin/collections/ShortIterator"),
+        "kotlin/IntArray" => ('I', "kotlin/collections/IntIterator"),
+        "kotlin/LongArray" => ('J', "kotlin/collections/LongIterator"),
+        "kotlin/FloatArray" => ('F', "kotlin/collections/FloatIterator"),
+        "kotlin/DoubleArray" => ('D', "kotlin/collections/DoubleIterator"),
+        "kotlin/CharArray" => ('C', "kotlin/collections/CharIterator"),
+        "kotlin/BooleanArray" => ('Z', "kotlin/collections/BooleanIterator"),
+        _ => return None,
+    })
+}
+
 fn call_member<'a>(
     code: &mut Code<'a>,
     facades: &Module<'a>,
@@ -17426,33 +17569,38 @@ fn call_member<'a>(
     call_line: u32,
 ) -> Result<String, String> {
     refuse_reified_call(facades, function)?;
-    // `iterator()` of a primitive array (`data.iterator()` on a `DoubleArray`): kotlinc calls the static
-    // `ArrayIteratorsKt.iterator`, rmt would `invokevirtual kotlin/DoubleArray.iterator` (a class that does
-    // not exist at run time). Not lowered yet (row 15u38a).
-    if function.name == "iterator"
-        && args.is_empty()
-        && matches!(receiver.ty(), Type::Class { id, .. } if matches!(id.internal_name().as_str(), "kotlin/ByteArray" | "kotlin/ShortArray" | "kotlin/IntArray" | "kotlin/LongArray" | "kotlin/FloatArray" | "kotlin/DoubleArray" | "kotlin/CharArray" | "kotlin/BooleanArray"))
-    {
-        return Err("`iterator()` of a primitive array is not lowered yet (row 15u38a)".to_owned());
-    }
-    // A member of an interface bound of a type parameter with several bounds (`value.compareTo(..)` or
-    // `value > other` of `T : Number, T : Comparable<T>`): the receiver is erased to its first bound, and
-    // kotlinc casts it to the bound that declares the member first (`checkcast java/lang/Comparable`,
-    // `invokeinterface Comparable.compareTo`), where rmt calls `Number.compareTo` (NoSuchMethodError at run
-    // time). Not lowered yet (row 15u38b).
-    if let Owner::Class(declaring) = &function.owner
-        && owner_is_interface(facades, declaring)
-        && declaring.internal_name() != "kotlin/Any"
-        && let Type::Param { id, .. } = receiver.ty()
-        && TYPE_PARAM_BOUNDS.with(|table| table.borrow().get(id.0 as usize).map_or(0, Vec::len)) > 1
-        && erased_class(&receiver.ty())
-            .is_none_or(|first| first.internal_name() != declaring.internal_name())
-    {
-        return Err(format!(
-            "a member `{}` of a second bound of a type parameter is not lowered yet (row 15u38b)",
-            function.name
-        ));
-    }
+    // `iterator()` of a primitive array (`data.iterator()` on a `DoubleArray`) is the static
+    // `ArrayIteratorsKt.iterator([D)DoubleIterator` of the stdlib, with the array as its only argument
+    // (derived from kotlinc output, row 15u38a: `getfield data; invokestatic kotlin/jvm/internal/
+    // ArrayIteratorsKt.iterator:([D)Lkotlin/collections/DoubleIterator;`, probes `a`, `a2`, `a3`).
+    // rmt would `invokevirtual kotlin/DoubleArray.iterator`, a class that does not exist at run time.
+    let array_iterator = match receiver.ty() {
+        Type::Class { id, .. } if function.name == "iterator" && args.is_empty() => {
+            primitive_array_iterator(&id.internal_name())
+        }
+        _ => None,
+    };
+    // A member of an interface bound of a type parameter with several bounds (`value.compareTo(..)` of
+    // `T : Number, T : Comparable<T>`): the receiver is erased to its first bound, and kotlinc casts it to the
+    // bound that declares the member before the arguments (`getfield value:Number; checkcast
+    // java/lang/Comparable; aload_1; ..; invokeinterface Comparable.compareTo:(Ljava/lang/Object;)I`; derived
+    // from kotlinc output, row 15u38b, probe `c1`). The erasure of the first bound is not a subtype of the
+    // declaring interface, so the cast is needed (a first bound that implements it would also run: a
+    // `checkcast` to an interface the object has).
+    let second_bound = match (&function.owner, receiver.ty()) {
+        (Owner::Class(declaring), Type::Param { id, .. })
+            if owner_is_interface(facades, declaring)
+                && declaring.internal_name() != "kotlin/Any"
+                && TYPE_PARAM_BOUNDS
+                    .with(|table| table.borrow().get(id.0 as usize).map_or(0, Vec::len))
+                    > 1
+                && erased_class(&receiver.ty())
+                    .is_none_or(|first| first.internal_name() != declaring.internal_name()) =>
+        {
+            Some(declaring.internal_name())
+        }
+        _ => None,
+    };
     if function.flags.jvm_static && facades.companion_of(owner).is_none() {
         // A `@JvmStatic` member of an object is a static method: the object is not passed.
         return call_static_member(code, facades, function, args, call_line);
@@ -17540,8 +17688,21 @@ fn call_member<'a>(
             }
         }
     }
+    if let Some(declaring) = &second_bound {
+        code.insn(Insn::Type(op::CHECKCAST, jvm_name(declaring)));
+    }
     if call_line != 0 && call_line != receiver.line() && !implicit_receiver {
         code.line(call_line);
+    }
+    if let Some((array, iterator)) = array_iterator {
+        code.insn(Insn::Method(
+            op::INVOKESTATIC,
+            "kotlin/jvm/internal/ArrayIteratorsKt".to_owned(),
+            "iterator".to_owned(),
+            format!("([{array})L{iterator};"),
+            false,
+        ));
+        return Ok(format!("L{iterator};"));
     }
     code.args_after_inline =
         matches!(receiver, Expr::Call { function, .. } if function.flags.inline);
@@ -17600,10 +17761,25 @@ fn call_member<'a>(
             None => (op::INVOKEVIRTUAL, owner.to_owned()),
         },
     };
+    // The member of the second bound is called on that bound (see `second_bound`).
+    if let Some(declaring) = &second_bound {
+        opcode = op::INVOKEINTERFACE;
+        owner = jvm_name(declaring);
+    }
     // A private member is called directly, with `invokespecial`, from its own class (as kotlinc
     // calls it). From another class it is called through the owner's static accessor, which takes
     // the receiver as its first argument.
     let mut name = method_name(function);
+    // `next()` of a primitive iterator (`it.next()` on a `DoubleIterator`, the result of `iterator()` of a
+    // `DoubleArray`) is `nextDouble()D`, the method the class declares for its element type (derived from
+    // kotlinc output, row 15u38a, probe `a2`: `invokevirtual kotlin/collections/DoubleIterator.nextDouble:()D`).
+    if name == "next"
+        && args.is_empty()
+        && let Some(primitive) = erased_class(&receiver.ty())
+            .and_then(|id| primitive_iterator_element(&id.internal_name()))
+    {
+        name = format!("next{primitive}");
+    }
     // A private member with defaults is called through its `$default` method, which is static.
     if function.visibility == kt_front::symbols::Visibility::Private
         && mask == 0
@@ -19609,6 +19785,14 @@ fn store_value<'a>(
     result: &str,
     slot: Option<u16>,
 ) -> Result<(), String> {
+    // A part of type `Nothing` whose value is an inlined call (`try { error("x") }`, `error` expands to
+    // `athrow`) leaves no value: the code after it is unreachable, and the part has no store (derived from
+    // kotlinc output, probe `t5`: `ldc; astore; new IllegalStateException; ..; athrow`, then the handler).
+    let value = if value == "Ljava/lang/Void;" && is_nothing(&part.ty()) {
+        "V"
+    } else {
+        value
+    };
     match slot {
         Some(slot) if value == result || (value.starts_with('L') && result.starts_with('L')) => {
             if value != result && result != OBJECT_DESCRIPTOR && !ends_with_null(part) {
@@ -19839,6 +20023,16 @@ pub(crate) fn when_branch<'a>(
                 crate::lambda::box_value(code, &pushed);
                 code.insn(Insn::Type(op::CHECKCAST, "java/lang/Number".to_owned()));
                 pushed = descriptor.to_owned();
+            }
+            // A primitive value of a `when` whose result is `Object` (a mixed statement `when` joined as `Any`) is boxed
+            // by its wrapper (`Boolean.valueOf`).
+            if matches!(
+                pushed.as_str(),
+                "I" | "J" | "F" | "D" | "Z" | "C" | "B" | "S"
+            ) && descriptor == OBJECT_DESCRIPTOR
+            {
+                crate::lambda::box_value(code, &pushed);
+                pushed = OBJECT_DESCRIPTOR.to_owned();
             }
             if pushed != descriptor
                 && !(pushed.starts_with('L') && descriptor.starts_with('L'))
@@ -21841,6 +22035,35 @@ pub(crate) fn ends_with_return<'a>(expr: &Expr<'a>) -> bool {
 
 /// Jumps to `label` when the condition is `when_true`, and falls through otherwise. Comparisons of
 /// `Int` and `Boolean` values are one `if_icmp`; `&&` and `||` jump as kotlinc does.
+/// A `Long` range whose other bound is an `Int` constant (`0..ID_MASK`, `Int.rangeTo(Long)`, or
+/// `lo..5` on a `Long`): the constant is a `Long` (`lconst_0`), kotlinc widens it (derived from kotlinc output,
+/// row 15u38y, probe `y2`: `in 0..ID_MASK` is `lconst_0; lload_1; lcmp`, `ldc2_w 16777216l; lcmp`).
+fn long_bound_widening(low: &Expr<'_>, high: &Expr<'_>) -> bool {
+    let int = |expr: &Expr<'_>| descriptor(&expr.ty()).as_deref() == Ok("I");
+    let long = |expr: &Expr<'_>| descriptor(&expr.ty()).as_deref() == Ok("J");
+    (int(low) && int_constant(low).is_some() && long(high))
+        || (long(low) && int(high) && int_constant(high).is_some())
+}
+
+/// The value of an `Int` or `Long` bound that is a constant: a literal, or a folded one (`ID_MASK`).
+fn integral_bound(expr: &Expr<'_>, facades: &Module<'_>) -> Option<i64> {
+    let value = match folded_call(expr, facades) {
+        Some(Constant::Long(value)) => value,
+        Some(Constant::Int(value)) => i64::from(value),
+        _ => match expr {
+            Expr::Const {
+                value: kt_front::fir::Constant::Long(value),
+                ..
+            } => *value,
+            _ => i64::from(int_constant(expr)?),
+        },
+    };
+    match descriptor(&expr.ty()).as_deref() {
+        Ok("I" | "J") => Some(value),
+        _ => None,
+    }
+}
+
 /// The bounds of an `Int` range literal `lo..hi`, when the range is one.
 /// The value and bounds of `x in lo..hi` on `Int`s (`contains` of a `rangeTo` of `Int`s with one `Int` argument).
 fn int_range_contains<'r, 'a>(
@@ -21889,7 +22112,9 @@ fn int_range_value<'a>(
 ) -> Result<String, String> {
     // A `Long` range (`1L..5L`) compares as `long`s with `lcmp; ifXX`, as an `Int` range compares with `if_icmpXX`.
     // Derived from kotlinc output (fixture whenchar15u34: `lconst_1; lload_2; lcmp; ifgt`, `ldc2_w 6l; lcmp; ifge`).
-    let elem = if matches!(descriptor(&low.ty()).as_deref(), Ok("J")) {
+    let elem = if matches!(descriptor(&low.ty()).as_deref(), Ok("J"))
+        || matches!(descriptor(&high.ty()).as_deref(), Ok("J"))
+    {
         "J"
     } else {
         "I"
@@ -21909,8 +22134,18 @@ fn int_range_value<'a>(
     let value_plain = matches!(value, Expr::GetLocal { .. })
         || (matches!(value, Expr::This { .. }) && !code.is_lambda);
     let saved = code.save_slots();
+    // An `Int` constant bound of a `Long` range is pushed as a `Long` constant.
+    let widened = |code: &mut Code<'a>, bound: &Expr<'a>| -> Result<String, String> {
+        match integral_bound(bound, facades) {
+            Some(value) if elem == "J" && descriptor(&bound.ty()).as_deref() == Ok("I") => {
+                push_constant(code, &Constant::Long(value), "J");
+                Ok("J".to_owned())
+            }
+            _ => expression(code, facades, bound),
+        }
+    };
     let bound_temporary = |code: &mut Code<'a>, bound: &Expr<'a>| -> Result<u16, String> {
-        let pushed = expression(code, facades, bound)?;
+        let pushed = widened(code, bound)?;
         if pushed != elem && !(elem == "I" && pushed == "C") {
             return Err(
                 "a range check of a value that is not an Int is not lowered yet (row 15r35aq10)"
@@ -21951,7 +22186,7 @@ fn int_range_value<'a>(
                 code.load(elem, slot);
                 Ok(())
             }
-            None => expression(code, facades, low).map(|_| ()),
+            None => widened(code, low).map(|_| ()),
         }
     };
     let push_value = |code: &mut Code<'a>| -> Result<(), String> {
@@ -21969,7 +22204,7 @@ fn int_range_value<'a>(
                 code.load(elem, slot);
                 Ok(())
             }
-            None => expression(code, facades, high).map(|_| ()),
+            None => widened(code, high).map(|_| ()),
         }
     };
     let below = code.new_label();
@@ -21982,16 +22217,14 @@ fn int_range_value<'a>(
     // The upper test of `x in lo..hi` jumps when `x > hi` (`if_icmpgt`). Both tests push `0`, at different blocks.
     let high_test = |code: &mut Code<'a>, target: usize| -> Result<(), String> {
         if elem == "J" {
-            match high {
-                Expr::Const {
-                    value: kt_front::fir::Constant::Long(bound),
-                    ..
-                } => {
+            let constant = integral_bound(high, facades);
+            match constant {
+                Some(bound) => {
                     // `bound + 1` is kotlinc's constant (`-1` gives `lconst_0; lcmp; ifge`); a `Long.MAX_VALUE` bound
                     // cannot take one more, so it is compared as it is (`lload; ldc2_w 9223372036854775807; lcmp; ifgt`).
                     // Derived from kotlinc output: probes `34b1` (`in 1L..-1L`) and `34b2` (`in 0L..Long.MAX_VALUE`).
-                    if *bound == i64::MAX {
-                        push_constant(code, &Constant::Long(*bound), "J");
+                    if bound == i64::MAX {
+                        push_constant(code, &Constant::Long(bound), "J");
                         compare_and_jump(code, elem, op::IF_ICMPGT, target);
                     } else {
                         push_constant(code, &Constant::Long(bound + 1), "J");
@@ -22078,7 +22311,7 @@ fn int_range_bounds<'r, 'a>(range: &'r Expr<'a>) -> Option<(&'r Expr<'a>, &'r Ex
         // A `Char` range (`c in 'a'..'z'`) is compared as `int`s, as an `Int` range is.
         } if function.name == "rangeTo"
             && matches!(descriptor(&low.ty()).as_deref(), Ok("I" | "C" | "J"))
-            && matches!(args.as_slice(), [Argument::Value(high)] if descriptor(&high.ty()) == descriptor(&low.ty())) =>
+            && matches!(args.as_slice(), [Argument::Value(high)] if descriptor(&high.ty()) == descriptor(&low.ty()) || long_bound_widening(low, high)) =>
         {
             let [Argument::Value(high)] = args.as_slice() else {
                 return None;
@@ -24642,13 +24875,25 @@ pub fn setter_end_line<'a>(code: &mut Code<'a>, body: &Expr<'a>, expression: boo
 /// (`66` for a `private set`). A setter with a body is not the default whatever its visibility
 /// (kotlinc `DescriptorSerializer.propertyProto`, derived from kotlinc output, fixtures `cvar15r19f`, `setbody15r19j`).
 pub fn setter_flags(property: &kt_front::symbols::PropertySymbol<'_>) -> i32 {
+    // The accessor's modality is the property's: an `override` or `open` setter is open (`0x10`), an
+    // abstract one abstract (`0x20`). Derived from kotlinc output: `b08` (`DoubleCounter.step`, setter
+    // flags `0x54` = not default, open, protected).
+    let modality = if property.modality == kt_front::symbols::Modality::Abstract {
+        2 << 4
+    } else if property.modality == kt_front::symbols::Modality::Open
+        || crate::class::overrides(property)
+    {
+        1 << 4
+    } else {
+        0
+    };
     if has_custom_setter(property) {
         let visibility = setter_visibility(property).unwrap_or(property.visibility);
-        return 0x40 | (crate::class::visibility_bits(visibility) << 1);
+        return 0x40 | modality | (crate::class::visibility_bits(visibility) << 1);
     }
     match setter_visibility(property) {
         Some(visibility) if visibility != property.visibility => {
-            0x40 | (crate::class::visibility_bits(visibility) << 1)
+            0x40 | modality | (crate::class::visibility_bits(visibility) << 1)
         }
         _ => 0,
     }
@@ -28176,8 +28421,17 @@ fn element_loop<'a>(
                 Type::simple(kt_front::names::ClassId::new("kotlin", "Any"))
             }
             Some(TypeArg::Type(_, element)) => element.clone(),
+            // `for (x in items)` over a `List<*>` (or any `Iterable<*>`) iterates `Any?`: the element is
+            // read as `Object` with no `checkcast` (derived from kotlinc 2.4.21 output, probe `x1`).
+            // A star-projected `Map` has its entries as the element, not lowered yet (row 15u38x1).
             Some(TypeArg::Star) => {
-                return Err("a for loop over a star-projected type is not lowered yet".to_owned());
+                if descriptor(&ty).is_ok_and(|d| d.ends_with("Map;")) {
+                    return Err(
+                        "a for loop over a star-projected Map is not lowered yet (row 15u38x1)"
+                            .to_owned(),
+                    );
+                }
+                Type::nullable_any()
             }
         },
         _ => return Err("a for loop over this iterable is not lowered yet".to_owned()),

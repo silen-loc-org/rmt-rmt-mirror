@@ -204,18 +204,53 @@ pub fn class<'a>(
     let declared_local = symbol.visibility == Visibility::Local && facades.is_declared_local(&name);
     // An inner class keeps its outer instance in `this$0`.
     let outer_name = if symbol.is_inner {
-        // An inner class of a generic class needs the outer type's `Signature` on its constructor and `this$0`,
-        // which is not written yet (row 15u20c1). So does an inner class that extends an inner class, whose
-        // superclass constructor takes the outer instance (row 15u20e1).
-        if !facades
-            .class_type_scope(&code::outer_class_name(&symbol.id)?)
-            .is_empty()
-        {
+        let outer = code::outer_class_name(&symbol.id)?;
+        let outer_scope = facades.class_type_scope(&outer);
+        // An inner class of a generic class keeps the outer type's arguments in its `this$0` and constructor
+        // `Signature` (derived from kotlinc output, probe `g2`: `LOuter<TU;>;`, `(I)V`). Written for an inner class
+        // of a class that is not inner itself, with no type parameters of its own, which reads none of the outer
+        // class's type parameters and whose outer type no signature of the module names (`Outer<U>.In` as a
+        // result is not written yet, row 15u38u3).
+        // The outer types of an enclosing inner chain are named too: `Outer<U>.Mid` is the outer of `Outer$Mid$Leaf`'s
+        // `this$0` (probe `u4`), so a chain with a generic class is refused where the outer class is inner.
+        let generic_enclosing =
+            outer_chain(&symbol.id, facades)?
+                .iter()
+                .any(|(_, _, descriptor)| {
+                    !facades
+                        .class_type_scope(&descriptor[1..descriptor.len() - 1])
+                        .is_empty()
+                });
+        if generic_enclosing && facades.is_inner(&outer) {
             return Err(format!(
-                "class {name}: an inner class of a generic class is not lowered yet (row 15u20c1)"
+                "class {name}: an inner class of an inner class of a generic class is not lowered yet (row 15u38u4)"
             ));
         }
-        Some(code::outer_class_name(&symbol.id)?)
+        if !outer_scope.is_empty() {
+            if !symbol.type_params.is_empty() {
+                return Err(format!(
+                    "class {name}: an inner class with type parameters of its own in a generic class is not lowered yet (row 15u38u5)"
+                ));
+            }
+            if facades.in_generic_inner_signature(&symbol.id.internal_name()) {
+                return Err(format!(
+                    "class {name}: an inner class of a generic class named by a signature (`Outer<U>.In`) is not lowered yet (row 15u38u3)"
+                ));
+            }
+            if !checked.secondary.is_empty() {
+                return Err(format!(
+                    "class {name}: a secondary constructor of an inner class of a generic class is not lowered yet (row 15u38u6)"
+                ));
+            }
+            let outer_ids: Vec<kt_front::types::TypeParamId> =
+                outer_scope.iter().map(|(id, _)| *id).collect();
+            if class_mentions_params(symbol, &outer_ids) {
+                return Err(format!(
+                    "class {name}: an inner class of a generic class that reads the outer type parameters is not lowered yet (row 15u38u2)"
+                ));
+            }
+        }
+        Some(outer)
     } else {
         None
     };
@@ -292,13 +327,6 @@ pub fn class<'a>(
         {
             return Err(format!(
                 "class {name}: only properties with an initializer or a constructor parameter are lowered yet"
-            ));
-        }
-    }
-    for parameter in &parameters {
-        if parameter.vararg_element.is_some() {
-            return Err(format!(
-                "class {name}: vararg parameters are not lowered yet"
             ));
         }
     }
@@ -799,12 +827,27 @@ pub fn class<'a>(
     };
     // The outer instance is a final synthetic field, after the class's other fields (derived from
     // kotlinc output: `final Outer this$0;` is last in `Outer$In`).
+    // The outer type of an inner class of a generic class has the outer's type parameters as arguments
+    // (derived from kotlinc output, probe `g2`: `this$0` is `LOuter<TU;>;`).
+    let outer_signature = outer_name.as_deref().and_then(|outer| {
+        let scope = facades.class_type_scope(outer);
+        (!scope.is_empty()).then(|| {
+            format!(
+                "L{outer}<{}>;",
+                scope
+                    .iter()
+                    .map(|(_, name)| format!("T{name};"))
+                    .collect::<String>()
+            )
+        })
+    });
+    let outer_signature_needed = outer_signature.is_some();
     if let Some(outer) = &outer_name {
         fields.push(FieldNode {
             access: op::ACC_FINAL | op::ACC_SYNTHETIC,
             name: "this$0".to_owned(),
             descriptor: format!("L{outer};"),
-            signature: None,
+            signature: outer_signature,
             constant: None::<Constant>,
             visible_annotations: Vec::new(),
             invisible_annotations: Vec::new(),
@@ -828,12 +871,15 @@ pub fn class<'a>(
         outer_name.as_deref(),
         &local_captures,
     )?;
+    // A constructor of an inner class of a generic class has a `Signature` without the outer instance
+    // (derived from kotlinc output, probe `g2`: `(I)V`).
     if parameters
         .iter()
         .any(|parameter| generic_needed(&parameter.ty, &class_scope))
         || local_captures
             .iter()
             .any(|capture| capture.generic.is_some())
+        || outer_signature_needed
     {
         let mut text = String::from("(");
         for capture in &local_captures {
@@ -2569,10 +2615,19 @@ fn constructor_method<'a>(
     let lambdas = std::mem::take(&mut code.lambdas);
     Ok((
         MethodNode {
-            access: if private {
+            // Kotlin: compiler/ir/backend.jvm/codegen/src/org/jetbrains/kotlin/backend/jvm/codegen/FunctionCodegen.kt:calculateMethodFlags
+            // (`ACC_VARARGS` only when the last parameter is the `vararg`)
+            access: (if private {
                 op::ACC_PRIVATE
             } else {
                 op::ACC_PUBLIC
+            }) | if parameters
+                .last()
+                .is_some_and(|parameter| parameter.vararg_element.is_some())
+            {
+                op::ACC_VARARGS
+            } else {
+                0
             },
             name: "<init>".to_owned(),
             descriptor: descriptor.to_owned(),
@@ -2670,7 +2725,7 @@ fn custom_setter_method<'a>(
     }
     let access = if code::private_setter(property) || property.visibility == Visibility::Private {
         op::ACC_PRIVATE | op::ACC_FINAL
-    } else if code::setter_visibility(property) == Some(Visibility::Protected) {
+    } else if setter_access_visibility(property) == Visibility::Protected {
         op::ACC_PROTECTED
             | if overrides(property) || property.modality == Modality::Open {
                 0
@@ -2756,7 +2811,7 @@ fn setter_method(
     MethodNode {
         // An `override` or `open` property's setter is not `final`, as its getter.
         // A `protected set` is a protected setter (kotlinc: `protected final setProt`).
-        access: (if code::setter_visibility(property) == Some(Visibility::Protected) {
+        access: (if setter_access_visibility(property) == Visibility::Protected {
             op::ACC_PROTECTED
         } else {
             op::ACC_PUBLIC
@@ -3102,13 +3157,20 @@ fn delegated_getter<'a>(
 }
 
 /// Whether a property is an `override`, which is open, and whose getter is not final.
-fn overrides(property: &kt_front::symbols::PropertySymbol<'_>) -> bool {
+pub(crate) fn overrides(property: &kt_front::symbols::PropertySymbol<'_>) -> bool {
     property
         .declaration
         .is_some_and(|declaration| declaration.modifiers.has("override"))
         || property
             .constructor_parameter
             .is_some_and(|parameter| parameter.modifiers.has("override"))
+}
+
+/// The visibility of a setter: its own `private` or `protected` modifier, else the property's visibility
+/// (a `protected open var` has a `protected` setter; an `override` inherits it, as its getter does).
+/// Derived from kotlinc output: `b08` (`Counter.setStep`, `DoubleCounter.setStep`).
+fn setter_access_visibility(property: &kt_front::symbols::PropertySymbol<'_>) -> Visibility {
+    code::setter_visibility(property).unwrap_or(property.visibility)
 }
 
 /// The access of a getter: visibility matches the property (`protected` -> `ACC_PROTECTED`), and
@@ -3255,9 +3317,14 @@ fn user_delegate_index(checked: &CheckedClass<'_>, name: &str) -> usize {
         .unwrap_or(0)
 }
 
-/// The JVM descriptors of a user delegate's `getValue` and `setValue`. Both take `(Any?, KProperty<*>)`
-/// and carry the property's own type, so no cast is needed; anything else is refused.
-/// Derived from kotlinc output (`Upper.getValue:(Ljava/lang/Object;Lkotlin/reflect/KProperty;)Ljava/lang/String;`).
+/// The JVM descriptors of a user delegate's `getValue` and `setValue`. Both take `(Any?, KProperty<*>)`, or
+/// `(Any?, Any?)` (the second parameter is the `KProperty`, whatever its declared type). A `getValue` of a
+/// generic `T` returns `Object`, and the getter casts it to the property's type (`checkcast`, or for an
+/// `Int`, `checkcast Number; intValue`); a `setValue` of a generic `T` takes `Object`, and an `Int` value is
+/// boxed (`Integer.valueOf`). Derived from kotlinc output (`Upper.getValue:(Ljava/lang/Object;Lkotlin/reflect/
+/// KProperty;)Ljava/lang/String;`; probe `d1`: `MapDelegate.getValue:(Ljava/lang/Object;Ljava/lang/Object;)
+/// Ljava/lang/Object;`, `checkcast Number; intValue` for `Int`, `Integer.valueOf` before `setValue`).
+/// Anything else is refused.
 fn accessor_descriptors(
     accessors: &kt_front::check::DelegateAccessors<'_>,
     name: &str,
@@ -3278,27 +3345,35 @@ fn accessor_descriptors(
         return Err(refuse);
     };
     let get = parameters(get_function)?;
-    if get.len() != 2 || get[0] != head[0] || get[1] != head[1] {
+    if get.len() != 2 || get[0] != head[0] || (get[1] != head[0] && get[1] != head[1]) {
         return Err(refuse);
     }
-    if code::descriptor(&accessors.value)? != descriptor {
+    let returned = code::descriptor(&get_function.return_type)?;
+    let generic_result = returned == OBJECT_DESCRIPTOR && descriptor != OBJECT_DESCRIPTOR;
+    let castable =
+        descriptor == "I" || (descriptor.starts_with('L') && descriptor != OBJECT_DESCRIPTOR);
+    if returned != descriptor && !(generic_result && castable) {
         return Err(refuse);
     }
     let set = match &accessors.set {
         Some(set) => {
             let parameters = parameters(set)?;
+            let value_ok = parameters[2] == descriptor || parameters[2] == OBJECT_DESCRIPTOR;
             if parameters.len() != 3
                 || parameters[0] != head[0]
-                || parameters[1] != head[1]
-                || parameters[2] != descriptor
+                || (parameters[1] != head[0] && parameters[1] != head[1])
+                || !value_ok
             {
                 return Err(refuse);
             }
-            Some(format!("({}{}{descriptor})V", head[0], head[1]))
+            Some(format!(
+                "({}{}{})V",
+                parameters[0], parameters[1], parameters[2]
+            ))
         }
         None => None,
     };
-    Ok((format!("({}{}){descriptor}", head[0], head[1]), set))
+    Ok((format!("({}{}){returned}", get[0], get[1]), set))
 }
 
 /// The owner of a delegate's field descriptor (`LUpper;` is `Upper`).
@@ -3362,6 +3437,27 @@ fn delegated_user_getter(
         get.to_owned(),
         false,
     ));
+    // A generic `getValue` returns `Object`: the property's type is cast to, as kotlinc does (`checkcast
+    // java/lang/String`; an `Int` is `checkcast java/lang/Number; intValue`; probe `d1`, `Settings.getTheme`
+    // and `getVolume`).
+    let returned = &get[get
+        .rfind(')')
+        .expect("a descriptor has a closing parenthesis")
+        + 1..];
+    if returned != descriptor {
+        if descriptor == "I" {
+            code.insn(Insn::Type(op::CHECKCAST, "java/lang/Number".to_owned()));
+            code.insn(Insn::Method(
+                op::INVOKEVIRTUAL,
+                "java/lang/Number".to_owned(),
+                "intValue".to_owned(),
+                "()I".to_owned(),
+                false,
+            ));
+        } else {
+            code.insn(Insn::Type(op::CHECKCAST, delegate_owner(descriptor)));
+        }
+    }
     code.return_value(descriptor);
     let end = code.new_label();
     code.mark(end);
@@ -3429,6 +3525,14 @@ fn delegated_user_setter(
     code.push_int(index as i32);
     code.op(op::AALOAD);
     code.load(descriptor, slot);
+    // A generic `setValue` takes `Object`: a primitive value is boxed first (`Integer.valueOf`, probe `d1`).
+    if set
+        .split(')')
+        .next()
+        .is_some_and(|parameters| parameters.ends_with(OBJECT_DESCRIPTOR))
+    {
+        crate::lambda::box_value(&mut code, descriptor);
+    }
     code.insn(Insn::Method(
         op::INVOKEVIRTUAL,
         delegate_owner(delegate),
@@ -7836,6 +7940,52 @@ fn generic_needed(ty: &Type, scope: &[(kt_front::types::TypeParamId, String)]) -
 }
 
 /// The type parameters of a class, with their names. A bound is not lowered yet.
+/// Whether a signature of the class (its supertypes, constructors, functions and properties) mentions one of
+/// `params`, a type parameter of an outer class (row 15u38u2). A function's own type parameters are not among them.
+fn class_mentions_params(
+    symbol: &kt_front::symbols::ClassSymbol<'_>,
+    params: &[kt_front::types::TypeParamId],
+) -> bool {
+    fn mentions(ty: &Type, params: &[kt_front::types::TypeParamId]) -> bool {
+        match ty {
+            Type::Param { id, .. } => params.contains(id),
+            Type::Class { args, .. } => args.iter().any(|arg| match arg {
+                kt_front::types::TypeArg::Type(_, inner) => mentions(inner, params),
+                kt_front::types::TypeArg::Star => false,
+            }),
+            Type::Flexible(lower, upper) => mentions(lower, params) || mentions(upper, params),
+            Type::Error => false,
+        }
+    }
+    let function_mentions = |function: &kt_front::symbols::FunctionSymbol<'_>| {
+        function
+            .params
+            .iter()
+            .any(|param| mentions(&param.ty, params))
+            || mentions(&function.return_type, params)
+            || function
+                .receiver
+                .as_ref()
+                .is_some_and(|receiver| mentions(receiver, params))
+    };
+    symbol.supertypes.iter().any(|ty| mentions(ty, params))
+        || symbol
+            .constructors
+            .iter()
+            .any(|constructor| function_mentions(constructor))
+        || symbol
+            .functions
+            .iter()
+            .any(|function| function_mentions(function))
+        || symbol.properties.iter().any(|property| {
+            mentions(&property.ty, params)
+                || property
+                    .receiver
+                    .as_ref()
+                    .is_some_and(|receiver| mentions(receiver, params))
+        })
+}
+
 fn class_type_scope(
     symbol: &kt_front::symbols::ClassSymbol<'_>,
 ) -> Result<Vec<(kt_front::types::TypeParamId, String)>, String> {

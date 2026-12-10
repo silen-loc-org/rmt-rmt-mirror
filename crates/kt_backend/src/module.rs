@@ -217,6 +217,9 @@ pub struct Module<'a> {
     interfaces: std::collections::HashSet<String>,
     /// The inner classes of the module, each with its outer class (JVM internal names).
     inner_classes: std::collections::HashMap<String, String>,
+    /// The inner classes of a generic class that a signature of the module names (a parameter, a result, a
+    /// property or a supertype `Outer<U>.In`): kotlinc writes the outer type's arguments there (row 15u38u3).
+    generic_inner_signatures: HashSet<String>,
     /// Whether each library class named as a supertype is an interface, from its class file.
     library_interfaces: RefCell<HashMap<String, bool>>,
     /// The default methods (with a body) of each interface of the module: name and descriptor.
@@ -432,6 +435,7 @@ impl<'a> Module<'a> {
                 (class.symbol.id.internal_name(), outer)
             })
             .collect();
+        let generic_inner_signatures = generic_inner_signature_classes(check, &inner_classes);
         // A local class of a function is local too, but is not an anonymous object.
         let anonymous = check
             .classes
@@ -781,6 +785,7 @@ impl<'a> Module<'a> {
             inlined_names: RefCell::new(HashMap::new()),
             interfaces,
             inner_classes,
+            generic_inner_signatures,
             library_interfaces: RefCell::new(HashMap::new()),
             interface_defaults,
             class_members,
@@ -1804,6 +1809,11 @@ impl<'a> Module<'a> {
         self.inner_classes.contains_key(internal)
     }
 
+    /// Whether a signature of the module names this inner class of a generic class (row 15u38u3).
+    pub fn in_generic_inner_signature(&self, internal: &str) -> bool {
+        self.generic_inner_signatures.contains(internal)
+    }
+
     /// The outer class of each inner class of the module, as JVM internal names.
     pub fn inner_outers(&self) -> &std::collections::HashMap<String, String> {
         &self.inner_classes
@@ -2258,4 +2268,88 @@ fn inline_body<'a>(function: &CheckedFunction<'a>) -> Option<InlineBody<'a>> {
             other => other.line(),
         },
     })
+}
+
+/// The inner classes of a generic class (`class Outer<U> { inner class In }`) that a signature of the module
+/// names: a supertype, a property, a parameter or a result (`Outer<U>.In`). kotlinc writes the outer type's
+/// arguments in those signatures, which is not written yet (row 15u38u3). Only a class's own signatures and
+/// the top-level ones are read; a local `val` of the type writes no signature (probe `g2`).
+fn generic_inner_signature_classes(
+    check: &ModuleCheck<'_>,
+    inner: &HashMap<String, String>,
+) -> HashSet<String> {
+    let generic: HashSet<String> = check
+        .classes
+        .iter()
+        .flatten()
+        .filter(|class| !class.symbol.type_params.is_empty())
+        .map(|class| class.symbol.id.internal_name())
+        .collect();
+    let generic_inner: HashSet<&String> = inner
+        .iter()
+        .filter(|(_, outer)| generic.contains(*outer))
+        .map(|(name, _)| name)
+        .collect();
+    let mut found = HashSet::new();
+    if generic_inner.is_empty() {
+        return found;
+    }
+    fn visit(ty: &Type, generic_inner: &HashSet<&String>, found: &mut HashSet<String>) {
+        match ty {
+            Type::Class { id, args, .. } => {
+                let name = id.internal_name();
+                if generic_inner.contains(&name) {
+                    found.insert(name);
+                }
+                for arg in args {
+                    if let kt_front::types::TypeArg::Type(_, inner) = arg {
+                        visit(inner, generic_inner, found);
+                    }
+                }
+            }
+            Type::Flexible(lower, upper) => {
+                visit(lower, generic_inner, found);
+                visit(upper, generic_inner, found);
+            }
+            Type::Param { .. } | Type::Error => {}
+        }
+    }
+    // A constructor's `return_type` is its class, which no signature names (only the parameters are).
+    let visit_function =
+        |function: &FunctionSymbol<'_>, found: &mut HashSet<String>, result: bool| {
+            for param in &function.params {
+                visit(&param.ty, &generic_inner, found);
+            }
+            if result {
+                visit(&function.return_type, &generic_inner, found);
+            }
+            if let Some(receiver) = &function.receiver {
+                visit(receiver, &generic_inner, found);
+            }
+        };
+    for class in check.classes.iter().flatten() {
+        let symbol = &class.symbol;
+        for supertype in &symbol.supertypes {
+            visit(supertype, &generic_inner, &mut found);
+        }
+        for constructor in &symbol.constructors {
+            visit_function(constructor, &mut found, false);
+        }
+        for function in &symbol.functions {
+            visit_function(function, &mut found, true);
+        }
+        for property in &symbol.properties {
+            visit(&property.ty, &generic_inner, &mut found);
+            if let Some(receiver) = &property.receiver {
+                visit(receiver, &generic_inner, &mut found);
+            }
+        }
+    }
+    for function in check.functions.iter().flatten() {
+        visit_function(&function.symbol, &mut found, true);
+    }
+    for property in check.properties.iter().flatten() {
+        visit(&property.symbol.ty, &generic_inner, &mut found);
+    }
+    found
 }

@@ -3906,6 +3906,7 @@ fn expand_call<'a>(
     let uninitialized_below = std::mem::take(&mut code.uninitialized_below);
     let stacked_call_line = std::mem::take(&mut code.stacked_call_line);
     let initializer_value = std::mem::take(&mut code.initializer_value);
+    let object_spread = std::mem::take(&mut code.object_spread);
     let no_return_line = std::mem::take(&mut code.no_return_line);
     let stored_expansion = std::mem::take(&mut code.stored_expansion);
     let initializer_expansion = std::mem::take(&mut code.initializer_expansion);
@@ -6097,7 +6098,8 @@ fn expand_call<'a>(
         && expected
             .as_deref()
             .is_some_and(|expected| expected.starts_with("[L") && expected != result)
-        && !code.in_reference;
+        && !code.in_reference
+        && !object_spread;
     let result_cast: Option<String> = expected
         .as_deref()
         .filter(|_| (generic_result && !erased_result) || array_result)
@@ -9521,8 +9523,9 @@ fn unboxing(result: &str, following: &[Insn]) -> Option<()> {
         {
             Some(())
         }
-        // A generic result read as a `Number` (`thenComparator`'s `comparison(a, b)` of an `Int`): the
-        // inlined body's primitive is the value as it is (derived from kotlinc output, the copy has no box).
+        // A generic result read as a `Number` (`thenComparator`'s `comparison(a, b)` of an `Int`, `maxOf { it.weight }`
+        // of a `Double`): the inlined body's primitive is the value as it is (derived from kotlinc output, the copy has
+        // no box; fixture `r15u38t_maxof`). `Long` is not measured here (fixture `getorelsenop15u36ac` keeps it out).
         [
             Insn::Type(op::CHECKCAST, cast),
             Insn::Method(op::INVOKEVIRTUAL, owner, name, descriptor, _),
@@ -9531,7 +9534,7 @@ fn unboxing(result: &str, following: &[Insn]) -> Option<()> {
             && owner == "java/lang/Number"
             && name == method
             && descriptor == method_descriptor
-            && result == "I" =>
+            && matches!(result, "I" | "D") =>
         {
             Some(())
         }

@@ -863,6 +863,13 @@ fn lambda_with<'a>(
             name
         }
         None => {
+            // A lambda in a local's initializer takes a number of the local's markers, which the inline calls
+            // after it count on from (`val averages = xs.filter { }.groupBy { }` numbers `groupBy` as `$2`).
+            // Derived from kotlinc output: fixture `lamnum15u38i`.
+            if code.marker_local.is_some() && code.marker_scope.is_empty() {
+                let marker_base = code.marker_base();
+                *code.marker_counts.entry(marker_base).or_insert(0) += 1;
+            }
             let ordinal = if !code.is_lambda
                 && !code.anonymous_class
                 && code.frames.is_empty()

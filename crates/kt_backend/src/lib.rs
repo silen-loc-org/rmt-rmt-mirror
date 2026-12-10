@@ -1114,6 +1114,28 @@ fn push_inlined(
                 shared,
                 Scan::All,
             );
+            // A copy of a library's anonymous object lists no library nested class that its inlined code
+            // refers to (`Map$Entry` in the `checkcast` of `compareByDescending`'s selector), only one a class
+            // literal names (`ldc`, `Intrinsics$Kotlin` in `enumBox`). Derived from kotlinc output: 8 copies
+            // with `Map$Entry` have no entry, 15 copies with an `ldc` of `Intrinsics$Kotlin` have it
+            // (probes: the sweep's `b03`, `b27`, `A24`, `A05`, `Z06`; the corpus `enumBox`, `ev`).
+            let literal: Vec<String> = class
+                .methods
+                .iter()
+                .filter_map(|method| method.code.as_ref())
+                .flat_map(|code| code.insns.iter())
+                .filter_map(|insn| match insn {
+                    kt_asm::tree::Insn::Ldc(kt_asm::symbols::Constant::Class(name)) => {
+                        Some(name.clone())
+                    }
+                    _ => None,
+                })
+                .collect();
+            class.inner_classes.retain(|entry| {
+                entry.name == class.name
+                    || literal.contains(&entry.name)
+                    || shared.library_inner_class(&entry.name).is_none()
+            });
             sort_inner_classes(&mut class, shared);
             outputs.push(Output {
                 path: format!("{}.class", class.name),
