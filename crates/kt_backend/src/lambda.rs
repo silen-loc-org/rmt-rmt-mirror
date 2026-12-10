@@ -660,6 +660,13 @@ fn box_lambda_result<'a>(
         && crate::code::is_non_null_result(&value.ty())
     {
         crate::code::box_for(code, &pushed, &value.ty())
+    } else if wanted == "Ljava/lang/Object;"
+        && !pushed.starts_with(['L', '['])
+        && crate::code::primitive_value_class_box(&value.ty()).is_some()
+    {
+        // A value class over a primitive that a lambda returns as an `Object` is boxed by its `box-impl`, not by its
+        // wrapper (`{ it }` for `(Qty) -> Any` returns `Qty`; derived from kotlinc output, probe `u1`).
+        crate::code::box_for(code, &pushed, &value.ty())
     } else {
         pushed
     }
@@ -693,6 +700,23 @@ pub(crate) fn checkcast_result(
     wanted: &str,
 ) -> Result<(), String> {
     if pushed == wanted {
+        return Ok(());
+    }
+    // The underlying value of a value class over a primitive that a lambda returns as its box: `box-impl` (derived from
+    // kotlinc output, probe `gr_qty`).
+    if let Some(class) = wanted
+        .strip_prefix('L')
+        .and_then(|rest| rest.strip_suffix(';'))
+        && !pushed.starts_with('L')
+        && code::module_value_class_underlying(class).as_deref() == Some(pushed)
+    {
+        code.insn(Insn::Method(
+            op::INVOKESTATIC,
+            class.to_owned(),
+            "box-impl".to_owned(),
+            format!("({pushed})L{class};"),
+            false,
+        ));
         return Ok(());
     }
     // A primitive result of a lambda whose SAM returns a type parameter is boxed (`Integer.valueOf`).
@@ -806,20 +830,9 @@ fn lambda_with<'a>(
     boxed_inputs: bool,
     boxed_result: bool,
 ) -> Result<String, String> {
-    // A lambda that takes a value class over a primitive (`{ it.n }` for `(Step) -> Int`, `Step(Int)`): kotlinc
-    // keeps the value class in the method's descriptor (`main$lambda$0(Step)`) and unboxes at each use; the
-    // underlying type is written here,
-    // which fails when a generic call passes the boxed value (`app(Step(2)) { .. }`, ClassCastException). Refused
-    // (row 15u40e), not written with the wrong descriptor.
-    if let Ok((params, _)) = function_types(&lambda.ty)
-        && params.iter().any(code::is_primitive_value_class)
-        && !lambda.from_reference
-    {
-        return Err(format!(
-            "{}: a lambda with a value class parameter is not lowered yet (row 15u40e)",
-            code.function_name
-        ));
-    }
+    // A lambda that takes a value class over a primitive (`{ it.units * 2 }` for `(Qty) -> Int`) takes the box in its
+    // method (`main$lambda$0(Qty)`), and unboxes it at each use (row 15u40e; derived from kotlinc output, probe `gp_qty`).
+    // A function reference of one (row 15u39e10g) is the same method, through its class's bridge.
     // A suspend lambda (`sequence { yield(1) }`) is a state machine class, which only the shapes of its
     // rows build; the others are refused naming the row.
     // Kotlin: compiler/backend/src/org/jetbrains/kotlin/codegen/coroutines/CoroutineTransformerMethodVisitor.kt
@@ -1099,6 +1112,14 @@ fn lambda_with<'a>(
     };
     for (index, (id, ty)) in lambda.parameters.iter().zip(declared).enumerate() {
         let mut descriptor = code::descriptor(ty)?;
+        // A value class over a primitive is the box in a lambda's method (`main$lambda$0(Qty)`), unboxed at each use.
+        if let Type::Class { id: class_id, .. } = ty
+            && let Some(boxed_class) = code::primitive_value_class_box(ty)
+            && let Some(underlying) = code::value_class_underlying(class_id)
+        {
+            descriptor = boxed_class;
+            body.value_class_locals.insert(*id, underlying);
+        }
         // A SAM conversion's parameter that the SAM declares as a type parameter (`Comparator<Int>`'s
         // `compare(T, T)`) is the wrapper in the lambda's method (`main$lambda$0(Integer, Integer)`;
         // derived from kotlinc output, `z33`).
@@ -1137,8 +1158,10 @@ fn lambda_with<'a>(
         let Some((slot, descriptor)) = body.slots.get(id).cloned() else {
             continue;
         };
+        // A value class over a primitive is never null, and kotlinc checks no entry for it (derived from kotlinc output, probe `gp_qty`).
         if descriptor.starts_with('L')
             && !platform_parameters
+            && !body.value_class_locals.contains_key(id)
             && (matches!(
                 ty,
                 Type::Class {
@@ -1178,15 +1201,24 @@ fn lambda_with<'a>(
     // A value class of the module returned for the SAM's type parameter (`Maker<Name> { Name("m") }` of
     // `fun interface Maker<T> { fun make(seed: Int): T }`) must leave boxed, as the call site reads it with
     // `checkcast Name; unbox-impl`; the method returned the underlying `String` (ClassCastException). Refused
-    // (row 15u40c5; derived from kotlinc output).
-    if generic_sam_result && code::is_value_class_type(&ret) && code::is_module_value_class(&ret) {
+    // (row 15u40c5a: kotlinc writes a class with `make-<hash>` and a `box-impl` bridge; derived from kotlinc output).
+    // A primitive underlying (`Qty`) is the box in the method, as a lambda's result (row 15u40c5).
+    if generic_sam_result
+        && code::is_module_value_class(&ret)
+        && code::primitive_value_class_box(&ret).is_none()
+        && code::is_value_class_type(&ret)
+    {
         return Err(format!(
-            "{}: a SAM lambda that returns a value class for a type parameter is not lowered yet (row 15u40c5)",
+            "{}: a SAM lambda that returns a value class over a reference for a type parameter is not lowered yet (row 15u40c5a)",
             code.function_name
         ));
     }
     let return_descriptor = if sam_void {
         "V".to_owned()
+    } else if let Some(class_descriptor) = code::primitive_value_class_box(&ret) {
+        // A value class over a primitive returned by a lambda, or as a SAM's type parameter, is the box (`main$lambda$0(I)LQty;`,
+        // boxed by its `box-impl`; derived from kotlinc output, probes `gr_qty`, `gs_qty`).
+        class_descriptor
     } else if generic_sam_result || boxed_result {
         boxed(&lambda_return(&ret)?)
     } else {

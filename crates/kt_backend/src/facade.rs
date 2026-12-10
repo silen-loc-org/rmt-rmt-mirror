@@ -3445,6 +3445,8 @@ pub fn lower_function<'a>(
                 && !crate::code::is_non_null_result(&expression.ty())
                 && !crate::code::same_value_class(&symbol.return_type, &expression.ty())
                 && !matches!(symbol.return_type, kt_front::types::Type::Param { .. })
+                && !crate::code::value_boxed_as(&expression.ty(), return_descriptor)
+                && !crate::code::is_boxed_nullable_primitive(&expression.ty())
             {
                 // A value class body of a function that returns another type (`fun f(l: Label?): Any? = l`) is boxed
                 // by kotlinc, which is not lowered yet (row 15u40f).
@@ -3452,6 +3454,12 @@ pub fn lower_function<'a>(
                     "{}: a value class body of a function that returns another type is not boxed yet (row 15u40f)",
                     symbol.name
                 ));
+            } else if crate::code::value_boxed_as(&expression.ty(), return_descriptor) {
+                // A value class body returned as another reference type (`fun f(q: Qty): Any = q`) is boxed by its
+                // `box-impl` and returned, as kotlinc does (derived from kotlinc output, probe grid, row 15u40f).
+                crate::code::box_checked(&mut code, &pushed, &expression.ty());
+                code::closing_line_of(&mut code, expression);
+                code.return_value(return_descriptor);
             } else if pushed == return_descriptor {
                 // After a platform check, the closing line is written only when it is another line
                 // than the check's (`Sha.hmac`'s `run { }` ends on its own line).

@@ -10028,15 +10028,9 @@ pub(crate) fn override_bridges(
         // A bridge that takes a value class parameter unboxes it (`checkcast Raw; unbox-impl`), and one that returns
         // a value class boxes its result (`box-impl`) (derived from kotlinc 2.4.21 output, fixture `bridge15u40c`: `SkuHandler`
         // bridges `handle(Object)` and `get()Object` of `Handler<Sku>`, `QtyHandler` of `Handler<Qty>`).
-        // A nullable value class parameter is unboxed by a null check (`dup; ifnull`), which is not lowered yet (row 15u40c2).
-        if own.params.iter().any(|p| {
-            matches!(&p.ty, Type::Class { id, nullable: true, .. } if code::value_class_underlying(id).is_some())
-        }) {
-            return Err(format!(
-                "{}: a bridge of an override that takes a nullable value class parameter is not lowered yet (row 15u40c2)",
-                own.name
-            ));
-        }
+        // A nullable value class over a reference (`Sku?` is its `String`) is unboxed by a null check: the bridge is
+        // marked with `?` and unboxed by `nullable_unbox` (row 15u40c2). A nullable one over a primitive is its box, so
+        // it is only cast (`checkcast Qty`).
         let unboxed: Vec<Option<String>> = own
             .params
             .iter()
@@ -10046,6 +10040,11 @@ pub(crate) fn override_bridges(
                     nullable: false,
                     ..
                 } if code::value_class_underlying(id).is_some() => Some(id.internal_name()),
+                Type::Class {
+                    id, nullable: true, ..
+                } if code::value_class_underlying(id).is_some_and(|d| d.starts_with('L')) => {
+                    Some(format!("?{}", id.internal_name()))
+                }
                 _ => None,
             })
             .collect();
@@ -10056,6 +10055,7 @@ pub(crate) fn override_bridges(
         // The bridge is on the line where the class starts, its first annotation's.
         // The bridge calls the override by its own JVM name: mangled when it takes or returns a value class.
         let invoke = if unboxed.iter().any(Option::is_some)
+            || own.params.iter().any(|p| code::is_any_value_class(&p.ty))
             || boxed_result.is_some()
             || code::is_any_value_class(&own.return_type)
         {
@@ -10145,6 +10145,29 @@ fn override_bridge(
     )
 }
 
+/// A bridge's argument of a nullable value class over a reference (`Sku?`, the bridge's `Object` cast to `Sku`): `checkcast
+/// Sku; dup; ifnull null; unbox-impl; goto end; null: pop; aconst_null; end:`, as kotlinc writes it (derived from kotlinc
+/// output, probe `c2`, `SkuHandler.handle(Object)` of `Handler<Sku?>`; row 15u40c2).
+fn nullable_unbox(code: &mut Code<'_>, value: &str, underlying: &str) {
+    let null = code.new_label();
+    let end = code.new_label();
+    code.insn(Insn::Type(op::CHECKCAST, value.to_owned()));
+    code.op(op::DUP);
+    code.insn(Insn::Jump(op::IFNULL, null));
+    code.insn(Insn::Method(
+        op::INVOKEVIRTUAL,
+        value.to_owned(),
+        "unbox-impl".to_owned(),
+        format!("(){underlying}"),
+        false,
+    ));
+    code.insn(Insn::Jump(op::GOTO, end));
+    code.mark(null);
+    code.op(op::POP);
+    code.op(op::ACONST_NULL);
+    code.mark(end);
+}
+
 /// `override_bridge` for an override that takes value classes or returns one: `unboxed[i]` is the value class of the
 /// override's parameter `i` (unboxed by `checkcast; unbox-impl`), and `boxed_result` is the value class result, boxed by
 /// `box-impl`. Derived from kotlinc 2.4.21 output (fixture `bridge15u40c`).
@@ -10185,7 +10208,11 @@ fn override_bridge_with(
         .enumerate()
     {
         code.load(parameter, *slot);
-        if let Some(Some(value)) = unboxed.get(index) {
+        if let Some(Some(value)) = unboxed.get(index)
+            && let Some(nullable) = value.strip_prefix('?')
+        {
+            nullable_unbox(&mut code, nullable, wanted);
+        } else if let Some(Some(value)) = unboxed.get(index) {
             // The argument is cast to the value class, then unboxed by its `unbox-impl`, as kotlinc writes it (derived from
             // kotlinc 2.4.21 output, fixture `bridge15u40c`; upstream `BridgeLowering.kt` was not fetched).
             code.insn(Insn::Type(op::CHECKCAST, value.clone()));
@@ -11294,6 +11321,12 @@ pub(crate) fn function_bridge_named(
     code.insn(Insn::Var(op::ALOAD, 0));
     for (index, (slot, parameter)) in slots.iter().zip(parameters).enumerate() {
         code.insn(Insn::Var(op::ALOAD, i32::from(*slot)));
+        if let Some(Some(value)) = unboxed.get(index)
+            && let Some(nullable) = value.strip_prefix('?')
+        {
+            nullable_unbox(&mut code, nullable, parameter);
+            continue;
+        }
         if let Some(Some(value)) = unboxed.get(index) {
             code.insn(Insn::Type(op::CHECKCAST, value.clone()));
             code.insn(Insn::Method(

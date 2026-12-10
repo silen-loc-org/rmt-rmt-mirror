@@ -74,6 +74,20 @@ fn is_enum_value_of(function: &FunctionSymbol<'_>) -> bool {
 /// Whether an unbound reference to the function is lowered as the lambda that calls it, rather than
 /// as a synthetic class: a top-level function, an extension, a static member, or a member with a
 /// primitive (or value class) parameter or result, which the class does not take.
+/// Whether an unbound reference to a member function takes a value class of the module among its parameters
+/// (`Box::sz` for `fun sz(k: Sku)`): kotlinc writes its reference class with `INSTANCE`, whose `invoke` unboxes
+/// the value class argument (`checkcast Sku; unbox-impl`) and calls the mangled member. Derived from kotlinc
+/// output, probe `gm_sku`.
+pub fn is_unbound_member_with_value_class(function: &FunctionSymbol<'_>) -> bool {
+    matches!(function.owner, Owner::Class(_))
+        && function.receiver.is_none()
+        && !function.flags.is_static
+        && function
+            .params
+            .iter()
+            .any(|parameter| code::is_module_value_class(&parameter.ty))
+}
+
 pub fn needs_lambda(function: &FunctionSymbol<'_>) -> bool {
     if is_static_reference(function)
         || is_library_reference(function)
@@ -1732,7 +1746,7 @@ fn reference_class<'a>(
     } else {
         vec![(format!("L{};", class.owner), true)]
     };
-    let unboxed: Vec<Option<String>> = parameters
+    let mut unboxed: Vec<Option<String>> = parameters
         .iter()
         .enumerate()
         .map(|(index, _)| (index == 0 && value_receiver.is_some()).then(|| class.owner.to_owned()))
@@ -1772,6 +1786,18 @@ fn reference_class<'a>(
         // A primitive parameter is not null-checked.
         let non_null = !code::is_nullable(ty) && is_reference(&value_descriptor);
         parameters.push((value_descriptor, non_null));
+        // A value class parameter of the function type is passed to the mangled `invoke` as its underlying value, so the
+        // bridge casts the erased argument to the class and unboxes it (`checkcast Qty; unbox-impl`, as kotlinc writes
+        // it; derived from kotlinc output, probe `gt_qty`).
+        unboxed.resize(parameters.len() - 1, None);
+        unboxed.push(match ty {
+            Type::Class {
+                id,
+                nullable: false,
+                ..
+            } if code::value_class_underlying(id).is_some() => Some(id.internal_name()),
+            _ => None,
+        });
     }
     // The function type's result is an object: a unit member's result is `Unit`, and a primitive's is
     // its wrapper.

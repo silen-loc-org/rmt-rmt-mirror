@@ -8987,10 +8987,15 @@ fn inline_lambda_body<'a>(
             // A module value class with a reference underlying read by a lambda parameter from an erased element
             // (`xs.forEach { }` over `List<Sku>`): the element is cast to the class and unboxed, as kotlinc does
             // (`checkcast Sku; unbox-impl()Ljava/lang/String;`, derived from kotlinc output, probe `e10a`).
+            // A non-null `kotlin.Result` element is stored boxed, so a lambda parameter of `Result` reads it with
+            // `checkcast kotlin/Result; unbox-impl` (derived from kotlinc output, `listOf(r).map { it.getOrDefault("d") }`
+            // and `count { it.isFailure }`; row 15u39c5a, 15u39c5b).
+            // A `kotlin.Result` parameter whose value is not known to be unboxed (a `fold` accumulator is, its initial
+            // value is stored unboxed) is read from an erased element, so it is unboxed here.
             if !known
-                && parameters
-                    .get(index)
-                    .is_some_and(code::is_module_value_class)
+                && parameters.get(index).is_some_and(|parameter| {
+                    code::is_module_value_class(parameter) || code::is_non_null_result(parameter)
+                })
                 && let Some(kt_front::types::Type::Class {
                     id,
                     nullable: false,
