@@ -1,6 +1,7 @@
-//! Value classes (`@JvmInline value class`) with one property of type `String`: the class is
-//! `final`, its property is a `private final` field, and the members that kotlinc gives it are the
-//! static `-impl` functions over the underlying value, which the instance members call.
+//! Value classes (`@JvmInline value class`) over a non-null `String`, `Long`, `Int` or `IntArray` with one
+//! read-only property: the class is `final`, its property is a `private final` field, and the members that
+//! kotlinc gives it are the static `-impl` functions over the underlying value, which the instance members
+//! call. The members of the class are static methods too, with the underlying value as their first parameter.
 
 use kt_asm::opcodes as op;
 use kt_asm::symbols::Constant;
@@ -23,8 +24,34 @@ const NOT_NULL: &str = "Lorg/jetbrains/annotations/NotNull;";
 const STRING: &str = "Ljava/lang/String;";
 const STRING_BUILDER: &str = "java/lang/StringBuilder";
 const INTRINSICS: &str = "kotlin/jvm/internal/Intrinsics";
+const OBJECT: &str = "Ljava/lang/Object;";
 /// The class flag of an annotated class (`hasAnnotations`).
 const HAS_ANNOTATIONS: i32 = 1;
+
+/// The underlying value of a value class: its descriptor and its class (the metadata's name for it).
+/// Derived from kotlinc output for `String` (fixtures `value15g4b18a`, `vctemplate15u5c2`), `Long`
+/// (`value15u39e`), `Int` (`value15u39eint`) and `IntArray` (`value15u39earr`).
+fn underlying_of(ty: &Type) -> Option<(&'static str, &'static str)> {
+    match ty {
+        Type::Class {
+            id,
+            nullable: false,
+            ..
+        } => match id.internal_name().as_str() {
+            "kotlin/String" => Some((STRING, "kotlin/String")),
+            "kotlin/Long" => Some(("J", "kotlin/Long")),
+            "kotlin/Int" => Some(("I", "kotlin/Int")),
+            "kotlin/IntArray" => Some(("[I", "kotlin/IntArray")),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Whether the underlying value is a reference (a `String` or an array), which is checked as non-null.
+fn is_reference(descriptor: &str) -> bool {
+    descriptor.starts_with(['L', '['])
+}
 
 pub fn value_class<'a>(
     checked: &CheckedClass<'a>,
@@ -36,19 +63,67 @@ pub fn value_class<'a>(
     let symbol = &checked.symbol;
     let name = symbol.id.internal_name();
     let simple = symbol.id.relative.clone();
-    let underlying = match symbol.properties.as_slice() {
-        [property] if !property.is_var && property.receiver.is_none() => property,
+    // The first property is the underlying value; the others are computed read-only properties, each
+    // with a getter body and no backing field (`val version: Int get() = raw ushr 28`).
+    let (underlying, computed) = match symbol.properties.split_first() {
+        Some((property, rest))
+            if !property.is_var
+                && property.receiver.is_none()
+                && rest
+                    .iter()
+                    .all(|property| !property.is_var && property.receiver.is_none()) =>
+        {
+            (property, rest)
+        }
         _ => {
             return Err(format!(
-                "value class {name}: one read-only property is lowered yet"
+                "value class {name}: a read-only property with a receiver or a var is not lowered yet (row 15u39e1b)"
             ));
         }
     };
+    // The getter bodies of the computed properties, in declaration order.
+    let mut computed_getters = Vec::new();
+    for property in computed {
+        let initialized = checked
+            .property_initializers
+            .iter()
+            .find(|initialized| initialized.symbol.name == property.name);
+        let body = initialized.and_then(|initialized| initialized.getter.clone());
+        let (Some(initialized), Some(_)) = (initialized, body) else {
+            return Err(format!(
+                "value class {name}: a property {} with no getter body is not lowered yet (row 15u39e1a)",
+                property.name
+            ));
+        };
+        if initialized.initializer.is_some() {
+            return Err(format!(
+                "value class {name}: a property {} with a backing field is not lowered yet (row 15u39e1a)",
+                property.name
+            ));
+        }
+        let mut getter = crate::class::interface_getters(checked)
+            .into_iter()
+            .find(|function| {
+                function.symbol.name == crate::mangle::getter_name(&property.name, &property.ty)
+            })
+            .ok_or_else(|| {
+                format!(
+                    "value class {name}: the getter of {} is unknown",
+                    property.name
+                )
+            })?;
+        getter.body.locals = initialized.locals.clone();
+        computed_getters.push(getter);
+    }
     let property = &underlying.name;
-    let string = matches!(
-        &underlying.ty,
-        Type::Class { id, nullable: false, .. } if id.internal_name() == "kotlin/String"
-    );
+    let (descriptor, class_name) = match underlying_of(&underlying.ty) {
+        Some((descriptor, class_name)) => (descriptor, class_name),
+        None => {
+            return Err(format!(
+                "value class {name}: only public final classes over a non-null String, Long, Int or IntArray are lowered yet (row 15u39e8)"
+            ));
+        }
+    };
     let companion_ok = companion.is_none_or(|companion| {
         companion.property_initializers.iter().all(|initialized| {
             initialized.getter.is_none()
@@ -57,20 +132,37 @@ pub fn value_class<'a>(
                 && matches!(&initialized.symbol.ty, Type::Class { id, nullable: false, .. } if code::value_class_underlying(id).is_some())
         })
     });
-    if !string
-        || !companion_ok
+    if !companion_ok
+        || (companion.is_some() && descriptor != STRING)
         || symbol.modality != Modality::Final
         || !symbol.type_params.is_empty()
         || symbol.nested.len() != usize::from(companion.is_some())
         || symbol.companion.is_some() != companion.is_some()
-        || !checked.functions.is_empty()
         || symbol.visibility != Visibility::Public
     {
         return Err(format!(
-            "value class {name}: only public final classes over a non-null String are lowered yet"
+            "value class {name}: only public final classes over a non-null String, Long, Int or IntArray are lowered yet, and a companion only over a String (row 15u39e3)"
         ));
     }
+    // An override of `equals` or `hashCode` is not lowered yet. An override of `toString` is the class's
+    // static `toString-impl` in place of the synthesized one (derived from kotlinc output, `Heading` of
+    // the sweep program `c35`: the user's body is `toString-impl(I)`, the instance `toString()` calls it).
+    if let Some(function) = checked
+        .functions
+        .iter()
+        .find(|function| matches!(function.symbol.name.as_str(), "equals" | "hashCode"))
+    {
+        return Err(format!(
+            "value class {name}: an override of {} is not lowered yet (row 15u39e4)",
+            function.symbol.name
+        ));
+    }
+    let overrides_to_string = checked
+        .functions
+        .iter()
+        .any(|function| function.symbol.name == "toString" && function.symbol.params.is_empty());
     let line = checked.line;
+    let reference = is_reference(descriptor);
     let getter = format!("get{}", capitalize(property));
     let class_descriptor = format!("L{name};");
 
@@ -90,11 +182,15 @@ pub fn value_class<'a>(
     fields.push(FieldNode {
         access: op::ACC_PRIVATE | op::ACC_FINAL,
         name: property.clone(),
-        descriptor: STRING.to_owned(),
+        descriptor: descriptor.to_owned(),
         signature: None,
         constant: None::<Constant>,
         visible_annotations: Vec::new(),
-        invisible_annotations: vec![annotation(NOT_NULL)],
+        invisible_annotations: if reference {
+            vec![annotation(NOT_NULL)]
+        } else {
+            Vec::new()
+        },
     });
     // The companion's properties are static fields of the class, holding the underlying values.
     let companion_properties: Vec<_> = companion
@@ -114,7 +210,7 @@ pub fn value_class<'a>(
 
     let mut methods = Vec::new();
 
-    // `getValue()`: the underlying value, checked as non-null.
+    // `getValue()`: the underlying value, checked as non-null when it is a reference.
     let mut c = Code::default();
     let start = c.new_label();
     c.mark(start);
@@ -125,78 +221,153 @@ pub fn value_class<'a>(
         op::GETFIELD,
         name.clone(),
         property.clone(),
-        STRING.to_owned(),
+        descriptor.to_owned(),
     ));
-    c.return_value(STRING);
+    c.return_value(descriptor);
     let end = c.new_label();
     c.mark(end);
     methods.push(method(
         op::ACC_PUBLIC | op::ACC_FINAL,
         &getter,
-        format!("(){STRING}"),
+        format!("(){descriptor}"),
         c,
         end,
-        vec![annotation(NOT_NULL)],
+        if reference {
+            vec![annotation(NOT_NULL)]
+        } else {
+            Vec::new()
+        },
         Vec::new(),
     ));
 
-    // `toString-impl(value)`: `Name(value=...)`.
-    let mut c = Code::default();
-    let start = c.new_label();
-    c.mark(start);
-    c.anonymous_parameter("arg0", STRING, start);
-    c.insn(Insn::Type(op::NEW, STRING_BUILDER.to_owned()));
-    c.op(op::DUP);
-    c.insn(Insn::Method(
-        op::INVOKESPECIAL,
-        STRING_BUILDER.to_owned(),
-        "<init>".to_owned(),
-        "()V".to_owned(),
-        false,
-    ));
-    c.insn(Insn::Ldc(Constant::String(format!("{simple}({property}="))));
-    append(&mut c, STRING);
-    c.insn(Insn::Var(op::ALOAD, 0));
-    append(&mut c, STRING);
-    c.push_int(i32::from(b')'));
-    append(&mut c, "C");
-    c.insn(Insn::Method(
-        op::INVOKEVIRTUAL,
-        STRING_BUILDER.to_owned(),
-        "toString".to_owned(),
-        format!("(){STRING}"),
-        false,
-    ));
-    c.return_value(STRING);
-    let end = c.new_label();
-    c.mark(end);
-    methods.push(method(
-        op::ACC_PUBLIC | op::ACC_STATIC,
-        "toString-impl",
-        format!("({STRING}){STRING}"),
-        c,
-        end,
-        Vec::new(),
-        Vec::new(),
-    ));
+    // The computed properties' getters: static methods over the underlying value (`getVersion-impl(I)I`),
+    // whose metadata is a property with the getter's name (kotlinc writes no descriptor for it).
+    let mut computed_signatures = Vec::new();
+    for getter in &computed_getters {
+        let fields = code::Fields {
+            value_underlying: Some(descriptor.to_owned()),
+            ..code::Fields::default()
+        };
+        let (method, produced, _) =
+            crate::facade::lower_function(getter, facades, Some(&name), &fields)?;
+        if !produced.is_empty() {
+            return Err(format!(
+                "value class {name}: a lambda in the getter {} is not lowered yet (row 15u39e7)",
+                method.name
+            ));
+        }
+        let property = computed
+            .iter()
+            .find(|property| {
+                crate::mangle::getter_name(&property.name, &property.ty) == getter.symbol.name
+            })
+            .ok_or_else(|| format!("value class {name}: a computed property is unknown"))?;
+        computed_signatures.push(property_signature_of(
+            property,
+            &method.name,
+            &method.descriptor,
+        )?);
+        methods.push(method);
+    }
+
+    // The class's own member functions: each is a static method over the underlying value, named by its
+    // mangling (`plus-Xx5qc34`) or `-impl` (`isNegative-impl`), lowered as any member, with `this` as its
+    // first parameter (`Code::value_this`).
+    let mut signatures = Vec::new();
+    for function in &checked.functions {
+        // The override of `Any.toString` is a library override, whose metadata has the return value status.
+        let fields = code::Fields {
+            value_underlying: Some(descriptor.to_owned()),
+            library_override: function.symbol.name == "toString"
+                && function.symbol.params.is_empty(),
+            ..code::Fields::default()
+        };
+        let (method, produced, signature) =
+            crate::facade::lower_function(function, facades, Some(&name), &fields)?;
+        if !produced.is_empty() {
+            return Err(format!(
+                "value class {name}: a lambda in member {} is not lowered yet (row 15u39e7)",
+                function.symbol.name
+            ));
+        }
+        methods.push(method);
+        signatures.push(signature);
+    }
+
+    // `toString-impl(value)`: `Name(value=...)`, unless the class declares its own.
+    if !overrides_to_string {
+        let mut c = Code::default();
+        let start = c.new_label();
+        c.mark(start);
+        let slot = c.anonymous_parameter("arg0", descriptor, start);
+        c.insn(Insn::Type(op::NEW, STRING_BUILDER.to_owned()));
+        c.op(op::DUP);
+        c.insn(Insn::Method(
+            op::INVOKESPECIAL,
+            STRING_BUILDER.to_owned(),
+            "<init>".to_owned(),
+            "()V".to_owned(),
+            false,
+        ));
+        c.insn(Insn::Ldc(Constant::String(format!("{simple}({property}="))));
+        append(&mut c, STRING);
+        c.load(descriptor, slot);
+        append_value(&mut c, descriptor);
+        c.push_int(i32::from(b')'));
+        append(&mut c, "C");
+        c.insn(Insn::Method(
+            op::INVOKEVIRTUAL,
+            STRING_BUILDER.to_owned(),
+            "toString".to_owned(),
+            format!("(){STRING}"),
+            false,
+        ));
+        c.return_value(STRING);
+        let end = c.new_label();
+        c.mark(end);
+        methods.push(method(
+            op::ACC_PUBLIC | op::ACC_STATIC,
+            "toString-impl",
+            format!("({descriptor}){STRING}"),
+            c,
+            end,
+            Vec::new(),
+            Vec::new(),
+        ));
+    }
 
     // `toString()`.
     let mut c = Code::default();
     let start = c.new_label();
     c.mark(start);
     c.this_local(&name, start);
+    // The class's own `toString` is written on its line, and its result is not null (derived from kotlinc output,
+    // `Heading.toString()` of an override: `line 4: 0` and `@NotNull`).
+    let override_line = checked
+        .functions
+        .iter()
+        .find(|function| function.symbol.name == "toString" && function.symbol.params.is_empty())
+        .map(|function| {
+            function
+                .symbol
+                .declaration
+                .map_or(0, |declaration| declaration.line)
+        });
+    if let Some(line) = override_line {
+        c.line(line);
+    }
     c.insn(Insn::Var(op::ALOAD, 0));
     c.insn(Insn::Field(
         op::GETFIELD,
         name.clone(),
         property.clone(),
-        STRING.to_owned(),
+        descriptor.to_owned(),
     ));
     c.insn(Insn::Method(
         op::INVOKESTATIC,
         name.clone(),
         "toString-impl".to_owned(),
-        format!("({STRING}){STRING}"),
+        format!("({descriptor}){STRING}"),
         false,
     ));
     c.return_value(STRING);
@@ -208,7 +379,11 @@ pub fn value_class<'a>(
         format!("(){STRING}"),
         c,
         end,
-        Vec::new(),
+        if override_line.is_some() {
+            vec![annotation(NOT_NULL)]
+        } else {
+            Vec::new()
+        },
         Vec::new(),
     ));
 
@@ -216,22 +391,53 @@ pub fn value_class<'a>(
     let mut c = Code::default();
     let start = c.new_label();
     c.mark(start);
-    c.anonymous_parameter("arg0", STRING, start);
-    c.insn(Insn::Var(op::ALOAD, 0));
-    c.insn(Insn::Method(
-        op::INVOKEVIRTUAL,
-        "java/lang/String".to_owned(),
-        "hashCode".to_owned(),
-        "()I".to_owned(),
-        false,
-    ));
+    let slot = c.anonymous_parameter("arg0", descriptor, start);
+    match descriptor {
+        STRING => {
+            c.insn(Insn::Var(op::ALOAD, i32::from(slot)));
+            c.insn(Insn::Method(
+                op::INVOKEVIRTUAL,
+                "java/lang/String".to_owned(),
+                "hashCode".to_owned(),
+                "()I".to_owned(),
+                false,
+            ));
+        }
+        "J" | "I" => {
+            // Derived from kotlinc output: `Long.hashCode(J)I` and `Integer.hashCode(I)I`.
+            c.load(descriptor, slot);
+            let owner = if descriptor == "J" {
+                "java/lang/Long"
+            } else {
+                "java/lang/Integer"
+            };
+            c.insn(Insn::Method(
+                op::INVOKESTATIC,
+                owner.to_owned(),
+                "hashCode".to_owned(),
+                format!("({descriptor})I"),
+                false,
+            ));
+        }
+        _ => {
+            // Derived from kotlinc output (`Row3`): `Arrays.hashCode([I)I`.
+            c.load(descriptor, slot);
+            c.insn(Insn::Method(
+                op::INVOKESTATIC,
+                "java/util/Arrays".to_owned(),
+                "hashCode".to_owned(),
+                format!("({descriptor})I"),
+                false,
+            ));
+        }
+    }
     c.return_value("I");
     let end = c.new_label();
     c.mark(end);
     methods.push(method(
         op::ACC_PUBLIC | op::ACC_STATIC,
         "hashCode-impl",
-        format!("({STRING})I"),
+        format!("({descriptor})I"),
         c,
         end,
         Vec::new(),
@@ -248,13 +454,13 @@ pub fn value_class<'a>(
         op::GETFIELD,
         name.clone(),
         property.clone(),
-        STRING.to_owned(),
+        descriptor.to_owned(),
     ));
     c.insn(Insn::Method(
         op::INVOKESTATIC,
         name.clone(),
         "hashCode-impl".to_owned(),
-        format!("({STRING})I"),
+        format!("({descriptor})I"),
         false,
     ));
     c.return_value("I");
@@ -274,38 +480,57 @@ pub fn value_class<'a>(
     let mut c = Code::default();
     let start = c.new_label();
     c.mark(start);
-    c.anonymous_parameter("arg0", STRING, start);
-    c.anonymous_parameter("other", "Ljava/lang/Object;", start);
+    let slot_value = c.anonymous_parameter("arg0", descriptor, start);
+    let slot_other = c.anonymous_parameter("other", OBJECT, start);
     let is_instance = c.new_label();
     let unequal = c.new_label();
-    c.insn(Insn::Var(op::ALOAD, 1));
+    c.insn(Insn::Var(op::ALOAD, i32::from(slot_other)));
     c.insn(Insn::Type(op::INSTANCEOF, name.clone()));
     c.insn(Insn::Jump(op::IFNE, is_instance));
     c.push_int(0);
     c.return_value("I");
     c.mark(is_instance);
-    c.insn(Insn::Var(op::ALOAD, 1));
+    c.insn(Insn::Var(op::ALOAD, i32::from(slot_other)));
     c.insn(Insn::Type(op::CHECKCAST, name.clone()));
     c.insn(Insn::Method(
         op::INVOKEVIRTUAL,
         name.clone(),
         "unbox-impl".to_owned(),
-        format!("(){STRING}"),
+        format!("(){descriptor}"),
         false,
     ));
-    c.insn(Insn::Var(op::ALOAD, 0));
-    c.op(op::SWAP);
-    c.insn(Insn::Method(
-        op::INVOKESTATIC,
-        INTRINSICS.to_owned(),
-        "areEqual".to_owned(),
-        "(Ljava/lang/Object;Ljava/lang/Object;)Z".to_owned(),
-        false,
-    ));
-    c.insn(Insn::Jump(op::IFNE, unequal));
-    c.push_int(0);
-    c.return_value("I");
-    c.mark(unequal);
+    if reference {
+        c.insn(Insn::Var(op::ALOAD, i32::from(slot_value)));
+        c.op(op::SWAP);
+        c.insn(Insn::Method(
+            op::INVOKESTATIC,
+            INTRINSICS.to_owned(),
+            "areEqual".to_owned(),
+            "(Ljava/lang/Object;Ljava/lang/Object;)Z".to_owned(),
+            false,
+        ));
+        c.insn(Insn::Jump(op::IFNE, unequal));
+        c.push_int(0);
+        c.return_value("I");
+        c.mark(unequal);
+    } else {
+        // The other value is stored in a temporary, and compared with the value (derived from kotlinc
+        // output: `lstore_3; lload_0; lload_3; lcmp; ifeq`, `istore_2; iload_0; iload_2; if_icmpeq`).
+        let temporary = c.temporary(descriptor);
+        c.store(descriptor, temporary);
+        c.load(descriptor, slot_value);
+        c.load(descriptor, temporary);
+        let equal = c.new_label();
+        if descriptor == "J" {
+            c.op(op::LCMP);
+            c.insn(Insn::Jump(op::IFEQ, equal));
+        } else {
+            c.insn(Insn::Jump(op::IF_ICMPEQ, equal));
+        }
+        c.push_int(0);
+        c.return_value("I");
+        c.mark(equal);
+    }
     c.push_int(1);
     c.return_value("I");
     let end = c.new_label();
@@ -313,7 +538,7 @@ pub fn value_class<'a>(
     methods.push(method(
         op::ACC_PUBLIC | op::ACC_STATIC,
         "equals-impl",
-        format!("({STRING}Ljava/lang/Object;)Z"),
+        format!("({descriptor}{OBJECT})Z"),
         c,
         end,
         Vec::new(),
@@ -325,20 +550,20 @@ pub fn value_class<'a>(
     let start = c.new_label();
     c.mark(start);
     c.this_local(&name, start);
-    c.anonymous_parameter("other", "Ljava/lang/Object;", start);
+    c.anonymous_parameter("other", OBJECT, start);
     c.insn(Insn::Var(op::ALOAD, 0));
     c.insn(Insn::Field(
         op::GETFIELD,
         name.clone(),
         property.clone(),
-        STRING.to_owned(),
+        descriptor.to_owned(),
     ));
     c.insn(Insn::Var(op::ALOAD, 1));
     c.insn(Insn::Method(
         op::INVOKESTATIC,
         name.clone(),
         "equals-impl".to_owned(),
-        format!("({STRING}Ljava/lang/Object;)Z"),
+        format!("({descriptor}{OBJECT})Z"),
         false,
     ));
     c.return_value("I");
@@ -359,7 +584,7 @@ pub fn value_class<'a>(
     let start = c.new_label();
     c.mark(start);
     c.this_local(&name, start);
-    let slot = c.anonymous_parameter(property, STRING, start);
+    let slot = c.anonymous_parameter(property, descriptor, start);
     c.line(line);
     c.insn(Insn::Var(op::ALOAD, 0));
     c.insn(Insn::Method(
@@ -370,12 +595,12 @@ pub fn value_class<'a>(
         false,
     ));
     c.insn(Insn::Var(op::ALOAD, 0));
-    c.insn(Insn::Var(op::ALOAD, i32::from(slot)));
+    c.load(descriptor, slot);
     c.insn(Insn::Field(
         op::PUTFIELD,
         name.clone(),
         property.clone(),
-        STRING.to_owned(),
+        descriptor.to_owned(),
     ));
     c.op(op::RETURN);
     let end = c.new_label();
@@ -383,54 +608,61 @@ pub fn value_class<'a>(
     methods.push(method(
         op::ACC_PRIVATE | op::ACC_SYNTHETIC,
         "<init>",
-        format!("({STRING})V"),
+        format!("({descriptor})V"),
         c,
         end,
         Vec::new(),
         Vec::new(),
     ));
 
-    // `constructor-impl(value)`: the value, checked as non-null.
+    // `constructor-impl(value)`: the value, checked as non-null when it is a reference.
     let mut c = Code::default();
     let start = c.new_label();
     c.mark(start);
-    c.anonymous_parameter(property, STRING, start);
-    c.insn(Insn::Var(op::ALOAD, 0));
-    c.insn(Insn::Ldc(Constant::String(property.clone())));
-    c.insn(Insn::Method(
-        op::INVOKESTATIC,
-        INTRINSICS.to_owned(),
-        "checkNotNullParameter".to_owned(),
-        "(Ljava/lang/Object;Ljava/lang/String;)V".to_owned(),
-        false,
-    ));
-    c.insn(Insn::Var(op::ALOAD, 0));
-    c.return_value(STRING);
+    let slot = c.anonymous_parameter(property, descriptor, start);
+    if reference {
+        c.insn(Insn::Var(op::ALOAD, i32::from(slot)));
+        c.insn(Insn::Ldc(Constant::String(property.clone())));
+        c.insn(Insn::Method(
+            op::INVOKESTATIC,
+            INTRINSICS.to_owned(),
+            "checkNotNullParameter".to_owned(),
+            "(Ljava/lang/Object;Ljava/lang/String;)V".to_owned(),
+            false,
+        ));
+    }
+    c.load(descriptor, slot);
+    c.return_value(descriptor);
     let end = c.new_label();
     c.mark(end);
+    let (visible, parameter_annotations) = if reference {
+        (vec![annotation(NOT_NULL)], vec![vec![annotation(NOT_NULL)]])
+    } else {
+        (Vec::new(), Vec::new())
+    };
     methods.push(method(
         op::ACC_PUBLIC | op::ACC_STATIC,
         "constructor-impl",
-        format!("({STRING}){STRING}"),
+        format!("({descriptor}){descriptor}"),
         c,
         end,
-        vec![annotation(NOT_NULL)],
-        vec![vec![annotation(NOT_NULL)]],
+        visible,
+        parameter_annotations,
     ));
 
     // `box-impl(v)`: the class over the value.
     let mut c = Code::default();
     let start = c.new_label();
     c.mark(start);
-    c.anonymous_parameter("v", STRING, start);
+    let slot = c.anonymous_parameter("v", descriptor, start);
     c.insn(Insn::Type(op::NEW, name.clone()));
     c.op(op::DUP);
-    c.insn(Insn::Var(op::ALOAD, 0));
+    c.load(descriptor, slot);
     c.insn(Insn::Method(
         op::INVOKESPECIAL,
         name.clone(),
         "<init>".to_owned(),
-        format!("({STRING})V"),
+        format!("({descriptor})V"),
         false,
     ));
     c.return_value(&class_descriptor);
@@ -439,7 +671,7 @@ pub fn value_class<'a>(
     methods.push(method(
         op::ACC_PUBLIC | op::ACC_FINAL | op::ACC_STATIC | op::ACC_SYNTHETIC,
         "box-impl",
-        format!("({STRING}){class_descriptor}"),
+        format!("({descriptor}){class_descriptor}"),
         c,
         end,
         Vec::new(),
@@ -456,15 +688,15 @@ pub fn value_class<'a>(
         op::GETFIELD,
         name.clone(),
         property.clone(),
-        STRING.to_owned(),
+        descriptor.to_owned(),
     ));
-    c.return_value(STRING);
+    c.return_value(descriptor);
     let end = c.new_label();
     c.mark(end);
     methods.push(method(
         op::ACC_PUBLIC | op::ACC_FINAL | op::ACC_SYNTHETIC,
         "unbox-impl",
-        format!("(){STRING}"),
+        format!("(){descriptor}"),
         c,
         end,
         Vec::new(),
@@ -475,24 +707,44 @@ pub fn value_class<'a>(
     let mut c = Code::default();
     let start = c.new_label();
     c.mark(start);
-    c.anonymous_parameter("p1", STRING, start);
-    c.anonymous_parameter("p2", STRING, start);
-    c.insn(Insn::Var(op::ALOAD, 0));
-    c.insn(Insn::Var(op::ALOAD, 1));
-    c.insn(Insn::Method(
-        op::INVOKESTATIC,
-        INTRINSICS.to_owned(),
-        "areEqual".to_owned(),
-        "(Ljava/lang/Object;Ljava/lang/Object;)Z".to_owned(),
-        false,
-    ));
-    c.return_value("I");
+    let first = c.anonymous_parameter("p1", descriptor, start);
+    let second = c.anonymous_parameter("p2", descriptor, start);
+    if reference {
+        c.insn(Insn::Var(op::ALOAD, i32::from(first)));
+        c.insn(Insn::Var(op::ALOAD, i32::from(second)));
+        c.insn(Insn::Method(
+            op::INVOKESTATIC,
+            INTRINSICS.to_owned(),
+            "areEqual".to_owned(),
+            "(Ljava/lang/Object;Ljava/lang/Object;)Z".to_owned(),
+            false,
+        ));
+        c.return_value("I");
+    } else {
+        // Derived from kotlinc output: `lcmp; ifne; iconst_1; goto; iconst_0; ireturn` (`if_icmpne` for `I`).
+        let unequal = c.new_label();
+        let end_label = c.new_label();
+        c.load(descriptor, first);
+        c.load(descriptor, second);
+        if descriptor == "J" {
+            c.op(op::LCMP);
+            c.insn(Insn::Jump(op::IFNE, unequal));
+        } else {
+            c.insn(Insn::Jump(op::IF_ICMPNE, unequal));
+        }
+        c.push_int(1);
+        c.insn(Insn::Jump(op::GOTO, end_label));
+        c.mark(unequal);
+        c.push_int(0);
+        c.mark(end_label);
+        c.return_value("I");
+    }
     let end = c.new_label();
     c.mark(end);
     methods.push(method(
         op::ACC_PUBLIC | op::ACC_FINAL | op::ACC_STATIC,
         "equals-impl0",
-        format!("({STRING}{STRING})Z"),
+        format!("({descriptor}{descriptor})Z"),
         c,
         end,
         Vec::new(),
@@ -589,7 +841,7 @@ pub fn value_class<'a>(
         vararg_element: None,
         flexible: None,
         name: property.clone(),
-        class_name: "kotlin/String".to_owned(),
+        class_name: class_name.to_owned(),
         nullable: false,
         type_parameter: None,
         arguments: Vec::new(),
@@ -597,7 +849,7 @@ pub fn value_class<'a>(
     };
     let constructor = ConstructorSignature {
         parameters: vec![parameter],
-        descriptor: format!("({STRING}){STRING}"),
+        descriptor: format!("({descriptor}){descriptor}"),
         jvm_name: Some("constructor-impl".to_owned()),
         flags: DEFAULT_FLAGS,
         annotations: Vec::new(),
@@ -617,7 +869,7 @@ pub fn value_class<'a>(
         field_descriptor: None,
         flags: 0,
         name: property.clone(),
-        class_name: "kotlin/String".to_owned(),
+        class_name: class_name.to_owned(),
         nullable: false,
         alias: None,
         extension: false,
@@ -625,13 +877,14 @@ pub fn value_class<'a>(
         backing_field_annotations: Vec::new(),
         jvm_flags: 0,
         getter_name: getter.clone(),
-        getter_descriptor: format!("(){STRING}"),
+        getter_descriptor: format!("(){descriptor}"),
         setter_name: String::new(),
         setter_descriptor: String::new(),
         annotations: Vec::new(),
         synthetic_method: None,
     };
-    let functions = vec![
+    let mut functions = signatures;
+    functions.extend([
         mangled_function(
             "equals",
             vec![ValueParameter {
@@ -651,7 +904,7 @@ pub fn value_class<'a>(
             "kotlin/Boolean",
             OPERATOR_FUNCTION,
             "equals-impl",
-            format!("({STRING}Ljava/lang/Object;)Z"),
+            format!("({descriptor}{OBJECT})Z"),
         ),
         mangled_function(
             "hashCode",
@@ -659,17 +912,21 @@ pub fn value_class<'a>(
             "kotlin/Int",
             0,
             "hashCode-impl",
-            format!("({STRING})I"),
+            format!("({descriptor})I"),
         ),
-        mangled_function(
+    ]);
+    if !overrides_to_string {
+        functions.push(mangled_function(
             "toString",
             Vec::new(),
             "kotlin/String",
             0,
             "toString-impl",
-            format!("({STRING}){STRING}"),
-        ),
-    ];
+            format!("({descriptor}){STRING}"),
+        ));
+    }
+    let mut property_signatures = vec![property_signature];
+    property_signatures.extend(computed_signatures);
     let (d1, d2) = encode_class(
         &name,
         DEFAULT_FLAGS + HAS_ANNOTATIONS + VALUE_CLASS,
@@ -681,7 +938,7 @@ pub fn value_class<'a>(
         0,
         Some(&constructor),
         &[],
-        std::slice::from_ref(&property_signature),
+        &property_signatures,
         &functions,
         &[],
         &[],
@@ -727,6 +984,49 @@ pub fn value_class<'a>(
     })
 }
 
+/// A computed property of a value class: a property with no field, whose getter is the static `-impl`
+/// method of the class (`version` with `getVersion-impl`). Derived from kotlinc output (fixture
+/// `value15u39e1`: `getVersion-impl` with the descriptor `(I)I`, which the string table shares).
+fn property_signature_of(
+    property: &kt_front::symbols::PropertySymbol<'_>,
+    getter_name: &str,
+    getter_descriptor: &str,
+) -> Result<PropertySignature, String> {
+    Ok(PropertySignature {
+        enum_constructor: false,
+        enhanced: false,
+        order: property
+            .declaration
+            .map_or(0, |declaration| declaration.order),
+        declared: property
+            .declaration
+            .map_or(0, |declaration| declaration.line),
+        has_field: false,
+        field_name: None,
+        setter_flags: 0,
+        setter_parameter: None,
+        getter_flags: 0x40 | (crate::class::visibility_bits(property.visibility) << 1),
+        arguments: code::type_argument_refs(&[], &[], &property.ty)?,
+        type_parameter: None,
+        field_descriptor: None,
+        flags: 0,
+        name: property.name.clone(),
+        class_name: code::metadata_class(&property.ty)?,
+        nullable: code::is_marked_nullable(&property.ty),
+        alias: code::type_alias_ref(&[], &[], &property.ty)?,
+        extension: property.ty.is_extension_function(),
+        flexible: code::flexible_type_ref(&[], &[], &property.ty)?,
+        backing_field_annotations: Vec::new(),
+        jvm_flags: 0,
+        getter_name: getter_name.to_owned(),
+        getter_descriptor: getter_descriptor.to_owned(),
+        setter_name: String::new(),
+        setter_descriptor: String::new(),
+        annotations: Vec::new(),
+        synthetic_method: None,
+    })
+}
+
 /// A synthesized member over the underlying value: its metadata names the static `-impl` method.
 fn mangled_function(
     name: &str,
@@ -756,6 +1056,23 @@ fn append(code: &mut Code<'_>, descriptor: &str) {
         format!("({descriptor})L{STRING_BUILDER};"),
         false,
     ));
+}
+
+/// Appends the value on the stack. An array is appended as `Arrays.toString` of it (derived from kotlinc
+/// output: `Row3.toString-impl`).
+fn append_value(code: &mut Code<'_>, descriptor: &str) {
+    if descriptor.starts_with('[') {
+        code.insn(Insn::Method(
+            op::INVOKESTATIC,
+            "java/util/Arrays".to_owned(),
+            "toString".to_owned(),
+            format!("({descriptor}){STRING}"),
+            false,
+        ));
+        append(code, STRING);
+    } else {
+        append(code, descriptor);
+    }
 }
 
 fn capitalize(name: &str) -> String {

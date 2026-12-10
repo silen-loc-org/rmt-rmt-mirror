@@ -922,6 +922,17 @@ pub fn class<'a>(
     // The members of the class are in the order of their declarations, as kotlinc writes them: a
     // property's getter and setter, a secondary constructor (with its `$default`), a function (with
     // its `$default`), each at its line.
+    // The outer instance of an inner class's getter is its `this$0` field, as its methods read it.
+    let getter_fields = Fields {
+        outer: if symbol.is_inner {
+            let outer = code::outer_class_name(&symbol.id)?;
+            Some((outer.clone(), "this$0".to_owned(), format!("L{outer};")))
+        } else {
+            None
+        },
+        outer_chain: outer_chain(&symbol.id, facades)?,
+        ..Fields::default()
+    };
     let mut groups: Vec<((u32, u32), Vec<MethodNode>)> = Vec::new();
     let mut property_groups: std::collections::HashMap<String, usize> =
         std::collections::HashMap::new();
@@ -1032,6 +1043,7 @@ pub fn class<'a>(
                 getter_field,
                 getter_locals,
                 None,
+                Some(&getter_fields),
                 facades,
             )?
         };
@@ -2555,6 +2567,11 @@ fn constructor_method<'a>(
             format!("L{outer};"),
         ));
     }
+    // The initializers read the outer instance from the field just stored, as kotlinc does (`aload_0; getfield
+    // this$0; invokevirtual Tree.getLabel`; derived from kotlinc output, probe `i7`: `val owner = label` of an inner class).
+    if let (Some(outer), Some(_)) = (outer, outer_slot) {
+        code.outer_field = Some((outer.to_owned(), "this$0".to_owned(), format!("L{outer};")));
+    }
     // An inner superclass takes this class's outer instance, from its own slot (kotlinc's `aload_0; aload_1;
     // iconst_5; invokespecial Outer$A.<init>(LOuter;I)V`).
     let super_outer = outer_slot.zip(outer);
@@ -2902,12 +2919,22 @@ fn getter_method<'a>(
     getter_field: Option<kt_front::fir::LocalId>,
     locals: &[kt_front::fir::Local],
     companion_outer: Option<&str>,
+    captured: Option<&Fields>,
     facades: &Module<'a>,
 ) -> Result<MethodNode, String> {
     let mut code = Code::default();
     let start = code.new_label();
     code.mark(start);
     code.this_local(class, start);
+    // A getter of an anonymous object reads the values it captures through its fields, as a method does.
+    if let Some(fields) = captured {
+        code.captured_fields = fields.captured.clone();
+        code.captured_types = fields.captured_types.clone();
+        code.anonymous_class = fields.anonymous_class;
+        code.receiver_fields = fields.receivers.clone();
+        code.outer_field = fields.outer.clone();
+        code.outer_chain = fields.outer_chain.clone();
+    }
     // A getter's inline lambdas are methods named `_get_<name>_$lambda$n` of the class, and its markers
     // are named after the property (derived from kotlinc output, fixture `getlambda15r19o`).
     code.owner = class.to_owned();
@@ -4921,6 +4948,7 @@ fn enum_class<'a>(
             None,
             &[],
             None,
+            None,
             facades,
         )?;
         getter.signature = generic_property_signature(&property.ty, &[], facades)?
@@ -4949,6 +4977,7 @@ fn enum_class<'a>(
             initialized.and_then(|initialized| initialized.getter.as_ref()),
             initialized.and_then(|initialized| initialized.getter_field),
             initialized.map_or(&[], |initialized| initialized.locals.as_slice()),
+            None,
             None,
             facades,
         )?;
@@ -6706,6 +6735,7 @@ fn companion_class<'a>(
                         None,
                         initialized.map_or(&[], |initialized| initialized.locals.as_slice()),
                         None,
+                        None,
                         facades,
                     )?;
                     getter_method.signature =
@@ -6904,6 +6934,7 @@ fn companion_class<'a>(
                             initialized.getter_field,
                             &initialized.locals,
                             Some(&outer),
+                            None,
                             facades,
                         )?,
                         None => {
@@ -8586,24 +8617,35 @@ fn anonymous_class<'a>(
                 initialized.symbol.name
             ));
         }
-        if initialized.initializer.is_none() {
+        // A property without an initializer is a computed one: it has no field, and its getter is written.
+        // Without a getter it is not written (not lowered).
+        let computed = initialized.initializer.is_none();
+        if computed && initialized.getter.is_none() {
             continue;
         }
         let property = &initialized.symbol;
         let descriptor = code::descriptor(&property.ty)?;
-        property_fields.push(FieldNode {
-            access: if property.is_var {
-                op::ACC_PRIVATE
-            } else {
-                op::ACC_PRIVATE | op::ACC_FINAL
-            },
-            name: property.name.clone(),
-            descriptor: descriptor.clone(),
-            signature: generic_property_signature(&property.ty, &enclosing_scope, facades)?,
-            constant: None::<Constant>,
-            visible_annotations: Vec::new(),
-            invisible_annotations: Vec::new(),
-        });
+        if computed && property.is_var {
+            return Err(format!(
+                "{}: a `var` with a computed getter in an anonymous object is not lowered yet (row 15u39h2)",
+                property.name
+            ));
+        }
+        if !computed {
+            property_fields.push(FieldNode {
+                access: if property.is_var {
+                    op::ACC_PRIVATE
+                } else {
+                    op::ACC_PRIVATE | op::ACC_FINAL
+                },
+                name: property.name.clone(),
+                descriptor: descriptor.clone(),
+                signature: generic_property_signature(&property.ty, &enclosing_scope, facades)?,
+                constant: None::<Constant>,
+                visible_annotations: Vec::new(),
+                invisible_annotations: Vec::new(),
+            });
+        }
         let private = property.visibility == Visibility::Private;
         let overriding = overrides(property);
         property_signatures.push(PropertySignature {
@@ -8614,18 +8656,25 @@ fn anonymous_class<'a>(
             order: property
                 .declaration
                 .map_or(0, |declaration| declaration.order),
-            has_field: true,
+            has_field: !computed,
             field_name: None,
             setter_flags: 0,
             setter_parameter: None,
-            getter_flags: 0,
+            // A written getter is not the default: its flags are that and its visibility (as a named class's).
+            getter_flags: if computed {
+                0x40 | (visibility_bits(property.visibility) << 1)
+                    | if overriding { OPEN_BITS } else { 0 }
+            } else {
+                0
+            },
             arguments: code::type_argument_refs(&enclosing_scope, &[], &property.ty)?,
             type_parameter: code::type_parameter_reference(&enclosing_scope, &[], &property.ty),
             // An anonymous class's type does not map back to its descriptor, which is written, and so is
             // a descriptor the class id does not map to (`field_descriptor_written`).
             // Kotlin: compiler/fir/fir2ir/jvm-backend/src/org/jetbrains/kotlin/fir/backend/jvm/FirJvmSerializerExtension.kt:requiresPropertySignature
-            field_descriptor: (anonymous_class_type(&property.ty)
-                || field_descriptor_written(&property.ty, &descriptor))
+            field_descriptor: (!computed
+                && (anonymous_class_type(&property.ty)
+                    || field_descriptor_written(&property.ty, &descriptor)))
             .then(|| descriptor.clone()),
             // A `val` with a literal initializer sets `HAS_CONSTANT` (as a named class's does, `has_constant_initializer`).
             flags: (if private {
@@ -8763,7 +8812,8 @@ fn anonymous_class<'a>(
     )?;
     let mut methods = vec![constructor];
     for initialized in &checked.property_initializers {
-        if initialized.initializer.is_none() || initialized.symbol.visibility == Visibility::Private
+        if initialized.symbol.visibility == Visibility::Private
+            || (initialized.initializer.is_none() && initialized.getter.is_none())
         {
             continue;
         }
@@ -8771,16 +8821,23 @@ fn anonymous_class<'a>(
         let descriptor = code::descriptor(&property.ty)?;
         let getter = crate::mangle::getter_name(&property.name, &property.ty);
         let line = property.declaration.map_or(initialized.line, |d| d.line);
+        // A computed getter is written from its expression, reading the captured values through the object's fields.
+        let computed = initialized.initializer.is_none();
         let mut method = getter_method(
             &name,
             line,
             property,
             &getter,
             &descriptor,
+            if computed {
+                initialized.getter.as_ref()
+            } else {
+                None
+            },
             None,
+            &initialized.locals,
             None,
-            &[],
-            None,
+            Some(&fields),
             facades,
         )?;
         method.invisible_annotations.clear();

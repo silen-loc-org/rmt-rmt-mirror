@@ -1521,14 +1521,9 @@ impl<'s, 'a> Checker<'s, 'a> {
                                     ast::TypeArgument::Type { ty, .. } => self.written_type(ty),
                                 })
                                 .collect();
-                            let ty = Type::class(
-                                id.clone(),
-                                class
-                                    .type_params
-                                    .iter()
-                                    .map(|p| TypeArg::Type(Variance::Invariant, Type::param(*p)))
-                                    .collect(),
-                            );
+                            // The class is named without type arguments: they come from the written
+                            // arguments or the call's inference, not from the class's own parameters.
+                            let ty = Type::class(id.clone(), Vec::new());
                             let constructors = class.constructors.clone();
                             return self.resolve_constructor_call(
                                 &constructors,
@@ -1596,14 +1591,16 @@ impl<'s, 'a> Checker<'s, 'a> {
         if let Some(symbol) = self.session.class(&nested)?
             && !matches!(symbol.kind, ClassKind::Object | ClassKind::Companion)
         {
-            let ty = Type::class(
-                nested.clone(),
-                symbol
-                    .type_params
-                    .iter()
-                    .map(|p| TypeArg::Type(Variance::Invariant, Type::param(*p)))
-                    .collect(),
-            );
+            // A nested class named without type arguments (`Outer.G(..)`) has its arguments inferred, as
+            // a top-level class does; written type arguments (`Outer.G<Int>(..)`) are passed on.
+            let ty = Type::class(nested.clone(), Vec::new());
+            let explicit: Vec<Type> = type_arguments
+                .iter()
+                .map(|argument| match argument {
+                    ast::TypeArgument::Star => Type::nullable_any(),
+                    ast::TypeArgument::Type { ty, .. } => self.written_type(ty),
+                })
+                .collect();
             if symbol.kind == ClassKind::Interface {
                 // A SAM constructor of a nested functional interface.
                 return self.resolve_call(
@@ -1623,7 +1620,7 @@ impl<'s, 'a> Checker<'s, 'a> {
                 arguments,
                 trailing,
                 expected,
-                &[],
+                &explicit,
                 line,
             );
         }
@@ -2035,13 +2032,20 @@ impl<'s, 'a> Checker<'s, 'a> {
                 // `CollectionsKt.contains(Iterable, Object)`; rmt resolves a `kotlin.ranges` extension with a
                 // type-parameter receiver instead (a `checkcast ClosedRange` that fails at run time). Refused
                 // until that resolution is lowered (row 15u39b).
-                if let Expr::Call { function, .. } = &call
-                    && left_nullable
-                    && matches!(&function.owner, Owner::Package { package, .. } if package == "kotlin.ranges")
+                if matches!(&call, Expr::Call { function, .. }
+                    if left_nullable && matches!(&function.owner, Owner::Package { package, .. } if package == "kotlin.ranges"))
                 {
-                    return Err(format!(
-                        "`in` of a nullable value over a collection is not lowered yet (row 15u39b) (line {line})"
-                    ));
+                    // kotlinc resolves a nullable element to the `Iterable<T>.contains` extension of kotlin.collections
+                    // (`CollectionsKt.contains(Iterable, Object)` after `checkcast java/lang/Iterable`, derived from
+                    // kotlinc output, probe `in` of row 15u39b): the call is rebuilt on it.
+                    match self.iterable_contains_call(&call, line)? {
+                        Some(rebuilt) => call = rebuilt,
+                        None => {
+                            return Err(format!(
+                                "`in` of a nullable value over a collection is not lowered yet (row 15u39b) (line {line})"
+                            ));
+                        }
+                    }
                 }
                 // The `contains` of an `in` operator has kotlinc's origin `IN` (`RangeContainsLowering` lowers only that).
                 if let Expr::Call { in_operator, .. } = &mut call {
@@ -2093,6 +2097,54 @@ impl<'s, 'a> Checker<'s, 'a> {
     }
 
     /// `!value`, as the call of `Boolean.not`.
+    /// The `contains` of an `in` over a collection of a nullable element, as kotlin.collections' `Iterable<T>.contains`
+    /// extension: `call` (a kotlin.ranges extension) with the same receiver and argument. `None` when that extension is
+    /// not found.
+    fn iterable_contains_call(
+        &mut self,
+        call: &Expr<'a>,
+        line: u32,
+    ) -> Result<Option<Expr<'a>>, String> {
+        let Expr::Call {
+            extension,
+            dispatch,
+            args,
+            ..
+        } = call
+        else {
+            return Ok(None);
+        };
+        let Some(receiver) = extension.as_ref().or(dispatch.as_ref()) else {
+            return Ok(None);
+        };
+        let [Argument::Value(element)] = args.as_slice() else {
+            return Ok(None);
+        };
+        let package = self.session.package("kotlin.collections")?;
+        let Some(contains) = package.functions.get("contains").and_then(|candidates| {
+            candidates.iter().find(|function| {
+                function.params.len() == 1
+                    && matches!(&function.receiver, Some(Type::Class { id, .. })
+                        if id.internal_name() == "kotlin/collections/Iterable")
+            })
+        }) else {
+            return Ok(None);
+        };
+        let element_type = element.ty();
+        Ok(Some(Expr::Call {
+            function: Rc::clone(contains),
+            dispatch: None,
+            extension: Some(receiver.clone()),
+            type_args: vec![element_type.clone()],
+            args: vec![Argument::Value(element.clone())],
+            safe: false,
+            in_operator: true,
+            ty: Type::boolean(),
+            line,
+            end_line: line,
+        }))
+    }
+
     fn not(&mut self, value: Expr<'a>, line: u32) -> Result<Expr<'a>, String> {
         let not = lookup::member_functions(self.session, &Type::boolean(), "not")?
             .into_iter()

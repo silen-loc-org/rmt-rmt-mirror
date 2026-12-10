@@ -3808,6 +3808,25 @@ pub fn expand<'a>(
     args: &[Argument<'a>],
     call_line: u32,
 ) -> Result<String, String> {
+    // A value class of the module that reaches a type parameter of the inlined body (`xs.fold(Sku("")) { .. }`,
+    // `xs.filter { .. }` over `List<Sku>`, `q.let { it }`) must be boxed with `box-impl` wherever the body sees
+    // it as `T`, and unboxed where the lambda reads it. The expansion passes the underlying value instead (it
+    // printed `a` where kotlinc prints `Sku(code=a)`, and a `VerifyError` for `fold` over a value class over
+    // `Int`; derived from kotlinc output, sweep `c01`), so it is refused (row 15u39e10).
+    if !function.type_params.is_empty() {
+        let mentions = |ty: &Type| mentions_module_value_class(ty);
+        let in_args = args.iter().any(|argument| match argument {
+            kt_front::fir::Argument::Value(value) => mentions(&value.ty()),
+            _ => false,
+        });
+        if type_args.iter().any(mentions) || receiver.is_some_and(|r| mentions(&r.ty())) || in_args
+        {
+            return Err(format!(
+                "{}: an inline library call over a value class of the module is not boxed yet (row 15u39e10)",
+                function.name
+            ));
+        }
+    }
     // Whether a library expansion is open around this one: the lambdas inside it reserve their spills.
     code.library_depth += 1;
     // A later expansion among a constructor's arguments has its `new; dup` under it too.
@@ -3823,6 +3842,23 @@ pub fn expand<'a>(
     }
     code.library_depth -= 1;
     expanded
+}
+
+/// Whether a type is, or has among its type arguments, a value class of the module.
+pub fn mentions_module_value_class(ty: &Type) -> bool {
+    match ty {
+        Type::Class { args, .. } => {
+            code::is_module_value_class(ty)
+                || args.iter().any(|arg| match arg {
+                    kt_front::types::TypeArg::Type(_, inner) => mentions_module_value_class(inner),
+                    kt_front::types::TypeArg::Star => false,
+                })
+        }
+        Type::Flexible(lower, upper) => {
+            mentions_module_value_class(lower) || mentions_module_value_class(upper)
+        }
+        _ => false,
+    }
 }
 
 /// The values an inlined lambda's method takes: the lambda's captures, and the captures of the local

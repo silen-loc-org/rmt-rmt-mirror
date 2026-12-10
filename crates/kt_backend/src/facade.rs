@@ -2891,6 +2891,12 @@ pub fn lower_function<'a>(
         &fields.local_captures,
         fields.local_this.as_deref().unwrap_or_default(),
     )?;
+    // A member of a value class is static, and its `this` is its first parameter, of the underlying
+    // descriptor (derived from kotlinc output: `Flags.has-impl(II)Z`, `Cents.plus-Xx5qc34(JJ)J`).
+    let descriptor = match &fields.value_underlying {
+        Some(underlying) => format!("({underlying}{}", &descriptor[1..]),
+        None => descriptor,
+    };
     // The result of an override of a generic member is boxed when it is a primitive.
     let returned = descriptor[descriptor
         .rfind(')')
@@ -2913,8 +2919,9 @@ pub fn lower_function<'a>(
     // A `@JvmStatic` member of a class is a static method of it, without a receiver.
     // A `@JvmStatic` member of a companion is an instance method of the companion; the outer class has
     // its static method.
-    let is_static = instance.is_some_and(|class| facades.companion_of(class).is_none())
-        && symbol.flags.jvm_static;
+    let is_static = fields.value_underlying.is_some()
+        || (instance.is_some_and(|class| facades.companion_of(class).is_none())
+            && symbol.flags.jvm_static);
     let open = instance.is_some() && !is_static && symbol.modality == Modality::Open;
     let effective_visibility = if fields.protected_override {
         Visibility::Protected
@@ -3018,6 +3025,10 @@ pub fn lower_function<'a>(
             ..
         }
     );
+    code.returns_result = matches!(
+        &symbol.return_type,
+        kt_front::types::Type::Class { id, nullable: false, .. } if id.internal_name() == "kotlin/Result"
+    );
     if let Origin::Source { file } = &symbol.origin {
         code.file = *file;
     }
@@ -3036,6 +3047,12 @@ pub fn lower_function<'a>(
         code.receiver_name = Some(symbol.name.clone());
     }
     let mut parameter_annotations = Vec::new();
+    if let Some(underlying) = &fields.value_underlying {
+        let slot = code.anonymous_parameter("arg0", underlying, start);
+        code.value_this = Some((slot, underlying.clone()));
+        // The receiver is written without a `@NotNull` (derived from kotlinc output: `Row3.get-impl([II)I`).
+        parameter_annotations.push(Vec::new());
+    }
     for capture in &fields.local_captures {
         // The enclosing member's `this` is the parameter `this$0` (kotlinc names it so); the body reads
         // `this` from its slot, as a member's `this` is read.
@@ -3414,6 +3431,15 @@ pub fn lower_function<'a>(
                     code::closing_line_of(&mut code, expression);
                     code.op(op::RETURN);
                 }
+            } else if crate::code::is_non_null_result(&expression.ty())
+                && !crate::code::is_non_null_result(&symbol.return_type)
+            {
+                // A `kotlin.Result` body of a function that returns another type is boxed by kotlinc, which is not
+                // lowered yet (`fun f(r: Result<String>): Any = r`, row 15u39c2).
+                return Err(format!(
+                    "{}: a `kotlin.Result` body of a function that does not return `Result` is not boxed yet (row 15u39c2)",
+                    symbol.name
+                ));
             } else if pushed == return_descriptor {
                 // After a platform check, the closing line is written only when it is another line
                 // than the check's (`Sha.hmac`'s `run { }` ends on its own line).
@@ -3479,6 +3505,18 @@ pub fn lower_function<'a>(
                     return_descriptor,
                     true,
                 )?;
+                code::closing_line_of(&mut code, expression);
+                code.return_value(return_descriptor);
+            } else if pushed == "Ljava/lang/Object;"
+                && matches!(return_descriptor, "I" | "J" | "F" | "D")
+                && (code::is_erased_property(expression) || code::is_erased_call(expression))
+            {
+                // An erased value of a type parameter read as a primitive result (`= W(3).v` of a `W<Int>`):
+                // `checkcast Number; intValue; ireturn`, as a `val` of that type is read (row 15u38u5f, the
+                // inner class of row 15u38u5 too).
+                let read =
+                    code::erased_number_read(&mut code, expression, &pushed, return_descriptor);
+                debug_assert_eq!(read, return_descriptor);
                 code::closing_line_of(&mut code, expression);
                 code.return_value(return_descriptor);
             } else {
@@ -3656,6 +3694,9 @@ pub fn lower_function<'a>(
             } else if is_static {
                 if private {
                     op::ACC_PRIVATE | op::ACC_STATIC | op::ACC_FINAL
+                } else if fields.value_underlying.is_some() && symbol.flags.is_override {
+                    // An override in a value class is not final (derived from kotlinc output: `Heading.toString-impl`).
+                    op::ACC_PUBLIC | op::ACC_STATIC
                 } else {
                     op::ACC_PUBLIC | op::ACC_STATIC | op::ACC_FINAL
                 }
@@ -3839,6 +3880,9 @@ pub fn lower_function<'a>(
         return_flexible: code::flexible_type_ref(&fields.type_params, &scope, &symbol.return_type)?,
         jvm_descriptor: (has_vararg
             || erases_type_parameter(symbol, &scope)
+            // A member of a value class is a static `-impl` method, whose descriptor the metadata names (derived
+            // from kotlinc output: `Cents.isNegative-impl(J)Z`).
+            || fields.value_underlying.is_some()
             || (value_mangled
                 && symbol
                     .receiver
@@ -3901,7 +3945,8 @@ pub fn lower_function<'a>(
         flags: visibility_flags(effective_visibility)
             | if abstract_member {
                 ABSTRACT_MODALITY
-            } else if open {
+            } else if open || (fields.value_underlying.is_some() && symbol.flags.is_override) {
+                // An override in a value class is open in the metadata (derived from kotlinc output, `Heading.toString`).
                 OPEN_MODALITY
             } else {
                 0

@@ -322,6 +322,9 @@ pub struct Checker<'s, 'a> {
     pub enclosing: Option<Rc<FunctionSymbol<'a>>>,
     /// The class and the name of the member property whose initializer is being checked.
     pub property_scope: Option<(ClassId, String)>,
+    /// Set while the members of an anonymous object are checked: its accessors see the locals of the
+    /// code around it (captured by the object), where a class's accessors see none.
+    pub in_anonymous_members: bool,
     /// The key of the receiver of the function checked last, when it is an extension.
     pub last_function_key: u32,
     pub anonymous_count: HashMap<String, u32>,
@@ -385,6 +388,9 @@ pub struct Checker<'s, 'a> {
     pub lambda_callee: Option<String>,
     /// Calls whose type variables were fixed without constraints: (callee address, line).
     pub unconstrained: std::collections::HashSet<(usize, u32)>,
+    /// Generic calls whose arguments are all integer literals (`listOf(1, 2)`): their type is an integer literal
+    /// type, approximated by the parameter they are passed for (see `Checker::integer_call`).
+    pub integer_calls: std::collections::HashSet<(usize, u32)>,
     /// How deep inference of implicit types has nested, to stop cycles.
     depth: usize,
 }
@@ -629,6 +635,7 @@ impl<'s, 'a> Checker<'s, 'a> {
             last_delegate_accessors: None,
             enclosing: None,
             property_scope: None,
+            in_anonymous_members: false,
             last_function_key: 0,
             anonymous_count: HashMap::new(),
             lambda_ordinals: HashMap::new(),
@@ -661,6 +668,7 @@ impl<'s, 'a> Checker<'s, 'a> {
             lambda_result_bound: None,
             lambda_callee: None,
             unconstrained: std::collections::HashSet::new(),
+            integer_calls: std::collections::HashSet::new(),
             depth: 0,
         }
     }
@@ -1636,6 +1644,7 @@ impl<'s, 'a> Checker<'s, 'a> {
         line: u32,
     ) -> Result<(ClassId, usize, Vec<Capture>), String> {
         let property_owner = self.property_scope.as_ref().map(|(class, _)| class.clone());
+        let saved_in_anonymous = std::mem::replace(&mut self.in_anonymous_members, true);
         let saved_lambda_depth = std::mem::replace(&mut self.lambda_depth, 0);
         let saved_branch_depth = std::mem::replace(&mut self.branch_depth, 0);
         let owner = Owner::Class(id.clone());
@@ -1792,10 +1801,50 @@ impl<'s, 'a> Checker<'s, 'a> {
             })
             .collect();
         let function_bodies: Vec<&Body<'a>> = checked_functions.iter().map(|f| &f.body).collect();
+        // The accessors of the properties are member functions of the object: their captures are the
+        // object's too. A getter's backing `field` and a setter's `value` and `field` are its own locals.
+        let accessor_bodies: Vec<(u32, Body<'a>)> = property_initializers
+            .iter()
+            .flat_map(|property: &CheckedProperty<'a>| {
+                let getter = property.getter.as_ref().map(|getter| {
+                    (
+                        property.line,
+                        Body {
+                            locals: Vec::new(),
+                            parameters: property.getter_field.into_iter().collect(),
+                            defaults: Vec::new(),
+                            body: Some(getter.clone()),
+                            receiver_key: None,
+                            return_key: None,
+                        },
+                    )
+                });
+                let setter = property.setter.as_ref().map(|setter| {
+                    (
+                        property.line,
+                        Body {
+                            locals: Vec::new(),
+                            parameters: vec![setter.value, setter.field],
+                            defaults: Vec::new(),
+                            body: Some(setter.body.clone()),
+                            receiver_key: None,
+                            return_key: None,
+                        },
+                    )
+                });
+                getter.into_iter().chain(setter)
+            })
+            .collect();
+        // The accessors are methods too: a value they read is a field of the object.
+        let method_bodies: Vec<&Body<'a>> = function_bodies
+            .iter()
+            .copied()
+            .chain(accessor_bodies.iter().map(|(_, body)| body))
+            .collect();
         let method_captures = Captures::of_members(
             &self.locals,
             id.clone(),
-            &function_bodies,
+            &method_bodies,
             0,
             &member_receivers,
             &self.local_captures,
@@ -1839,6 +1888,9 @@ impl<'s, 'a> Checker<'s, 'a> {
         for func in &checked_functions {
             let line = func.symbol.declaration.map_or(u32::MAX, |d| d.line);
             ordered_bodies.push((3, line, &func.body));
+        }
+        for (line, body) in &accessor_bodies {
+            ordered_bodies.push((3, *line, body));
         }
         ordered_bodies.sort_by_key(|(tier, line, _)| (*tier, *line));
         let direct = ordered_bodies
@@ -1902,6 +1954,7 @@ impl<'s, 'a> Checker<'s, 'a> {
         });
         self.lambda_depth = saved_lambda_depth;
         self.branch_depth = saved_branch_depth;
+        self.in_anonymous_members = saved_in_anonymous;
         let passed = captures.into_iter().map(|(capture, _)| capture).collect();
         Ok((id, bodies, passed))
     }
@@ -2633,8 +2686,13 @@ impl<'s, 'a> Checker<'s, 'a> {
                     FunctionBody::Expression(value) => Some(value),
                     FunctionBody::Block(_) => returned,
                 };
-                // An accessor sees the property, not the constructor parameters around it.
-                let outer_scopes = std::mem::take(&mut self.scopes);
+                // An accessor sees the property, not the constructor parameters around it. An accessor of an
+                // anonymous object sees the locals around it, which the object captures.
+                let outer_scopes = if self.in_anonymous_members {
+                    self.scopes.clone()
+                } else {
+                    std::mem::take(&mut self.scopes)
+                };
                 self.scopes.push(LocalScope::default());
                 let mut value_local = None;
                 if let Some(parameter) = &accessor.parameter {

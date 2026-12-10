@@ -177,7 +177,7 @@ impl<'s, 'a> Checker<'s, 'a> {
             other => {
                 let before = self.errors.len();
                 let checked = self.expr(other, None)?;
-                if self.is_unconstrained(&checked) {
+                if self.is_unconstrained(&checked) || self.is_integer_call(&checked) {
                     // It is checked again with the parameter's type; the errors of this first,
                     // context-free check do not count.
                     self.errors.truncate(before);
@@ -198,6 +198,11 @@ impl<'s, 'a> Checker<'s, 'a> {
 
     pub fn is_unconstrained(&self, expr: &Expr<'a>) -> bool {
         call_key(expr).is_some_and(|key| self.unconstrained.contains(&key))
+    }
+
+    /// Whether a call's type comes from integer literal arguments only (`listOf(1, 2)`).
+    pub fn is_integer_call(&self, expr: &Expr<'a>) -> bool {
+        call_key(expr).is_some_and(|key| self.integer_calls.contains(&key))
     }
 
     /// The implicit receivers in the tower, innermost first, with their depth.
@@ -1596,6 +1601,9 @@ impl<'s, 'a> Checker<'s, 'a> {
                                     _ => true,
                                 }
                             }
+                            _ if self.is_integer_call(provisional) => {
+                                self.integer_class_fits(&provisional.ty(), &target)?
+                            }
                             _ => self.class_fits(&provisional.ty(), &target)?,
                         }
                     }
@@ -1902,6 +1910,14 @@ impl<'s, 'a> Checker<'s, 'a> {
             ..
         } = chosen;
         let _ = receiver;
+        // A generic call whose value arguments are all integer literals has an integer literal type: it takes the
+        // `Long` (or other integer) type of the parameter it is passed for, as `listOf(1, 2)` of a `List<Long>`.
+        // Kotlin: compiler/resolution.common/src/org/jetbrains/kotlin/resolve/calls/inference/components/ResultTypeResolver.kt:approximateToSuperTypeOrSelf
+        let integer_call = !candidate.function.type_params.is_empty()
+            && !args.is_empty()
+            && args
+                .iter()
+                .all(|arg| matches!(arg.value, PreValue::Integer(_)));
         // A function without a declared return type has the type of its body, which FIR resolves
         // before the call is completed, so the expected type bounds its variables before the
         // arguments are checked (`BiDiMapping({ it }, { it })` for a `BiDiMapping<String, T>`).
@@ -2681,6 +2697,9 @@ impl<'s, 'a> Checker<'s, 'a> {
             if fell_back {
                 self.mark_unconstrained(&call);
             }
+            if integer_call && let Some(key) = call_key(&call) {
+                self.integer_calls.insert(key);
+            }
             return Ok(wrap(call, frozen));
         }
         if candidate.sam.is_some() {
@@ -2700,13 +2719,19 @@ impl<'s, 'a> Checker<'s, 'a> {
                 }
                 value = Expr::Lambda(Rc::new(converted));
             }
-            return Ok(Expr::TypeOp {
+            let converted = Expr::TypeOp {
                 operator: crate::fir::TypeOperator::SmartCast,
                 operand: Box::new(value),
                 target: return_type.clone(),
                 ty: return_type,
                 line,
-            });
+            };
+            // A SAM constructor whose type argument was fixed without constraints (`Listener { .. }` with no
+            // expected type) is checked again with the parameter's type, as a generic call is.
+            if fell_back {
+                self.mark_unconstrained(&converted);
+            }
+            return Ok(converted);
         }
         let call = Expr::Call {
             function: candidate.function,
@@ -2722,6 +2747,9 @@ impl<'s, 'a> Checker<'s, 'a> {
         };
         if fell_back {
             self.mark_unconstrained(&call);
+        }
+        if integer_call && let Some(key) = call_key(&call) {
+            self.integer_calls.insert(key);
         }
         Ok(wrap(call, frozen))
     }
@@ -2764,6 +2792,43 @@ impl<'s, 'a> Checker<'s, 'a> {
 
     /// Whether a value of type `have` can be passed for `want` when only the classes count (the
     /// value's own type arguments are not settled yet).
+    /// Whether a call of integer literals (`listOf(1, 2)`, of `List<Int>` before its check) fits a parameter of the same
+    /// class whose arguments are integer types: an `Int` argument of the literal is any integer type there. The call is
+    /// then checked against the parameter, which takes that type (derived from kotlinc output and
+    /// `ResultTypeResolver.kt:approximateToSuperTypeOrSelf`).
+    fn integer_class_fits(&self, have: &Type, want: &Type) -> Result<bool, String> {
+        if let (
+            Type::Class {
+                id: have_id,
+                args: have_args,
+                ..
+            },
+            Type::Class {
+                id: want_id,
+                args: want_args,
+                ..
+            },
+        ) = (have, want)
+            && have_id == want_id
+            && have_args.len() == want_args.len()
+        {
+            let fits = have_args.iter().zip(want_args).all(|(h, w)| match (h, w) {
+                (TypeArg::Type(_, h), TypeArg::Type(_, w)) => {
+                    (h.is_class(&kotlin("Int"))
+                        && ["Int", "Long", "Short", "Byte"]
+                            .iter()
+                            .any(|n| w.is_class(&kotlin(n))))
+                        || h == w
+                }
+                _ => false,
+            });
+            if fits {
+                return Ok(true);
+            }
+        }
+        self.class_fits(have, want)
+    }
+
     fn class_fits(&self, have: &Type, want: &Type) -> Result<bool, String> {
         let want = match want {
             Type::Flexible(lower, _) => lower.as_ref().clone(),
@@ -2848,6 +2913,19 @@ fn call_key(expr: &Expr<'_>) -> Option<(usize, u32)> {
         Expr::New {
             constructor, line, ..
         } => Some((Rc::as_ptr(constructor) as usize, *line)),
+        // A SAM constructor (`Listener { .. }`) is its lambda, converted to the interface's method.
+        Expr::TypeOp {
+            operator: crate::fir::TypeOperator::SmartCast,
+            operand,
+            line,
+            ..
+        } => match operand.as_ref() {
+            Expr::Lambda(lambda) => lambda
+                .sam
+                .as_ref()
+                .map(|(_, method)| (Rc::as_ptr(method) as usize, *line)),
+            _ => None,
+        },
         _ => None,
     }
 }

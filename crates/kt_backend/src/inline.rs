@@ -69,6 +69,31 @@ fn expand_with<'a>(
     let body = facades
         .inline(callee)
         .ok_or_else(|| format!("{}: not an inline function", callee.name))?;
+    // A value class of the module given to a type parameter of the inlined body is not boxed yet: the body
+    // passed the underlying value where kotlinc boxes it (`twice(Sku("a")) { .. }` with `inline fun <T>
+    // twice(t: T, f: (T) -> T)`: a `ClassCastException`; derived from kotlinc output), so it is refused
+    // (row 15u39e10), as `library::expand` does for a library call.
+    if !callee.type_params.is_empty() {
+        let mentions = crate::library::mentions_module_value_class;
+        let in_args = args.iter().any(|argument| match argument {
+            Argument::Value(value) => mentions(&value.ty()),
+            _ => false,
+        });
+        // A type argument alone moves no value when the body takes none and returns no `T`
+        // (`classOf<Id>()` reads only the reified class; fixture reifiedvalue15g6bi).
+        let values_move = !callee.params.is_empty()
+            || receiver.is_some()
+            || matches!(callee.return_type, Type::Param { .. });
+        if (values_move && type_args.iter().any(mentions))
+            || receiver.is_some_and(|r| mentions(&r.ty()))
+            || in_args
+        {
+            return Err(format!(
+                "{}: an inline call over a value class of the module is not boxed yet (row 15u39e10)",
+                callee.name
+            ));
+        }
+    }
     facades.note_generated(callee);
     // The receiver of an `@InlineOnly` library call writes no call line at its end: kotlinc writes
     // it after the library body stores the receiver (`loadMetaResource<T>(..).reader()`: the line is
