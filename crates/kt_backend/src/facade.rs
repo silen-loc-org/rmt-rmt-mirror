@@ -572,7 +572,7 @@ pub fn class<'a>(
                 .then(|| {
                     (
                         code::setter_name(&property.symbol.name),
-                        format!("({descriptor})V"),
+                        format!("({}{descriptor})V", receiver_desc.as_deref().unwrap_or("")),
                     )
                 }),
                 has_field: !(property.getter.is_some() && property.initializer.is_none()),
@@ -975,6 +975,40 @@ fn custom_property_setter<'a>(
     let start = code.new_label();
     code.mark(start);
     code.set_names(&property.locals);
+    // An extension property's setter takes the receiver first, as its getter does: `$this$name`, checked
+    // as `<this>` and read by the body's implicit receiver (fixture `r15u37k3_ext_var_setter`, derived from
+    // kotlinc output: `setCents(LMoney;I)V`, the same checks as the getter's).
+    let receiver_desc = property
+        .symbol
+        .receiver
+        .as_ref()
+        .map(code::descriptor)
+        .transpose()?;
+    let mut parameter_annotations = Vec::new();
+    if let (Some(receiver_ty), Some(receiver_desc)) = (&property.symbol.receiver, &receiver_desc) {
+        let local_name = format!("$this${}", property.symbol.name);
+        let receiver_slot = code.anonymous_parameter(&local_name, receiver_desc, start);
+        code.receiver = Some(receiver_slot);
+        parameter_annotations.push(
+            nullability(receiver_ty)
+                .map(annotation)
+                .into_iter()
+                .collect::<Vec<_>>(),
+        );
+        if property.symbol.visibility != Visibility::Private
+            && nullability(receiver_ty) == Some(NOT_NULL)
+        {
+            code.insn(Insn::Var(op::ALOAD, i32::from(receiver_slot)));
+            code.insn(Insn::Ldc(Constant::String("<this>".to_owned())));
+            code.insn(Insn::Method(
+                op::INVOKESTATIC,
+                "kotlin/jvm/internal/Intrinsics".to_owned(),
+                "checkNotNullParameter".to_owned(),
+                "(Ljava/lang/Object;Ljava/lang/String;)V".to_owned(),
+                false,
+            ));
+        }
+    }
     code.parameter(setter.value, descriptor, start);
     let slot = code
         .slots
@@ -1021,6 +1055,15 @@ fn custom_property_setter<'a>(
     code.mark(end);
     let private =
         code::private_setter(&property.symbol) || property.symbol.visibility == Visibility::Private;
+    let value_annotations: Vec<_> = nullability.map(annotation).into_iter().collect();
+    let invisible_parameter_annotations = if receiver_desc.is_some() {
+        parameter_annotations.push(value_annotations);
+        parameter_annotations
+    } else {
+        nullability
+            .map(|annotation_class| vec![vec![annotation(annotation_class)]])
+            .unwrap_or_default()
+    };
     Ok(MethodNode {
         access: if private {
             op::ACC_PRIVATE | op::ACC_STATIC | op::ACC_FINAL
@@ -1028,16 +1071,14 @@ fn custom_property_setter<'a>(
             op::ACC_PUBLIC | op::ACC_STATIC | op::ACC_FINAL
         },
         name: code::setter_name(&property.symbol.name),
-        descriptor: format!("({descriptor})V"),
+        descriptor: format!("({}{descriptor})V", receiver_desc.as_deref().unwrap_or("")),
         signature: None,
         exceptions: Vec::new(),
         visible_annotations: Vec::new(),
         invisible_annotations: Vec::new(),
         visible_parameter_annotations: Vec::new(),
         annotable_parameters: None,
-        invisible_parameter_annotations: nullability
-            .map(|annotation_class| vec![vec![annotation(annotation_class)]])
-            .unwrap_or_default(),
+        invisible_parameter_annotations,
         code: Some(code.finish(end)),
     })
 }

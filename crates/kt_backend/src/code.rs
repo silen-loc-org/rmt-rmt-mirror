@@ -1323,6 +1323,26 @@ impl<'a> Code<'a> {
         }
     }
 
+    /// Drops the line entry of `line` that the expansion wrote at the end of the code, when only an optional
+    /// `nop` (one kotlinc's cleanup may drop) follows the entry's label; see `drop_line_at_end`.
+    pub fn drop_line_at_end_past_optional_nop(&mut self, line: u32) {
+        let Some(&(label, entry)) = self.lines.last() else {
+            return;
+        };
+        if entry != line {
+            return;
+        }
+        let at_end = self
+            .insns
+            .iter()
+            .rev()
+            .take_while(|insn| matches!(insn, Insn::Label(_) | Insn::Op(OPTIONAL_NOP)))
+            .any(|insn| matches!(insn, Insn::Label(found) if *found == label));
+        if at_end {
+            self.lines.pop();
+        }
+    }
+
     /// The instructions written so far.
     pub(crate) fn insns(&self) -> &[Insn] {
         &self.insns
@@ -2406,6 +2426,35 @@ impl<'a> Code<'a> {
     /// Closes the scope of an inlined lambda: its parameters (the variables that start at
     /// `parameters`) are listed after its other locals, as the table of the lambda's own method
     /// lists them.
+    /// The number of closed local variable entries so far.
+    pub fn closed_count(&self) -> usize {
+        self.closed.len()
+    }
+
+    /// A `nop` written after the locals that an expansion closed at its end: kotlinc's table keeps those
+    /// locals' scopes over it (`$i$f$sortBy` of a `sortBy { }` statement ends after the `nop`), so the
+    /// entries of `closed[from..]` that end at the current position end after the `nop`
+    /// (derived from kotlinc output, probe `p1`).
+    pub fn nop_keeping_scopes(&mut self, from: usize) {
+        let ends: Vec<usize> = self
+            .insns
+            .iter()
+            .rev()
+            .take_while(|insn| matches!(insn, Insn::Label(_)))
+            .filter_map(|insn| match insn {
+                Insn::Label(label) => Some(*label),
+                _ => None,
+            })
+            .collect();
+        self.op(op::NOP);
+        let after = self.here();
+        for node in self.closed.iter_mut().skip(from) {
+            if ends.contains(&node.end) {
+                node.end = after;
+            }
+        }
+    }
+
     pub fn close_lambda_scope(&mut self, scope: Scope, label: usize, parameters: usize) {
         let mut nodes = self.open.split_off(scope.open);
         let (mut params, others): (Vec<_>, Vec<_>) =
@@ -3896,39 +3945,73 @@ fn optimize_temporary_vals(
             _ => {}
         }
     }
+    // The instruction index of each label, to tell whether a local's range covers a store.
+    let label_at: HashMap<usize, usize> = insns
+        .iter()
+        .enumerate()
+        .filter_map(|(index, insn)| match insn {
+            Insn::Label(label) => Some((*label, index)),
+            _ => None,
+        })
+        .collect();
     let mut removed: HashSet<usize> = HashSet::new();
     for (slot, at) in &uses {
-        if *slot < i32::from(parameter_end)
-            || at.len() != 2
-            || locals.iter().any(|local| local.index == *slot)
-        {
+        if *slot < i32::from(parameter_end) {
             continue;
         }
-        let (store, load) = (at[0], at[1]);
-        if !matches!(insns[store], Insn::Var(op::ASTORE, _))
-            || !matches!(insns[load], Insn::Var(op::ALOAD, _))
-        {
-            continue;
-        }
-        // Only a safe call's receiver, which the safe-call simplification left as `aload t; dup;
-        // ifnull` (an inlined parameter's store, `astore t; aload t` of `by lazy`'s `getValue`, is
-        // kept by kotlinc; derived from kotlinc output).
-        if !matches!(insns.get(load + 1), Some(Insn::Op(op::DUP)))
-            || !matches!(
-                insns.get(load + 2),
-                Some(Insn::Jump(op::IFNULL | op::IFNONNULL, _))
-            )
-        {
-            continue;
-        }
-        let clear = insns[store + 1..load].iter().all(|insn| match insn {
-            Insn::Label(label) => !targets.contains(label),
-            Insn::Op(op::NOP) => true,
-            _ => false,
-        });
-        if clear {
-            removed.insert(store);
-            removed.insert(load);
+        // kotlinc removes a temporary per variable, not per slot: a slot that an ended expansion's local
+        // used earlier does not keep this temporary (derived from kotlinc output: `pairs.maxByOrNull { }?.first`
+        // after an inlined `forEach`, probes `u13`, `u2`).
+        for (position, &store) in at.iter().enumerate() {
+            if !matches!(insns[store], Insn::Var(op::ASTORE, _)) {
+                continue;
+            }
+            // The next use of the slot is the load of the same value.
+            let Some(&load) = at.get(position + 1) else {
+                continue;
+            };
+            if !matches!(insns[load], Insn::Var(op::ALOAD, _)) {
+                continue;
+            }
+            // The value is read once: the slot's next use after the load is a store (or none), so no other read
+            // of the value follows (`at` holds the slot's uses in order).
+            if at
+                .get(position + 2)
+                .is_some_and(|&after| !matches!(insns[after], Insn::Var(op::ASTORE, _)))
+            {
+                continue;
+            }
+            // A named local of the slot whose range reaches the load keeps the temporary (`val headerAge = ..`
+            // stored, then read: its store is the `astore`, which its range starts after).
+            if locals.iter().any(|local| {
+                local.index == *slot
+                    && label_at
+                        .get(&local.start)
+                        .zip(label_at.get(&local.end))
+                        .is_some_and(|(&from, &to)| from <= load && store < to)
+            }) {
+                continue;
+            }
+            // Only a safe call's reference receiver, which the safe-call simplification left as `aload t; dup;
+            // ifnull` (an inlined parameter's store, `astore t; aload t` of `by lazy`'s `getValue`, is
+            // kept by kotlinc; derived from kotlinc output).
+            if !matches!(insns.get(load + 1), Some(Insn::Op(op::DUP)))
+                || !matches!(
+                    insns.get(load + 2),
+                    Some(Insn::Jump(op::IFNULL | op::IFNONNULL, _))
+                )
+            {
+                continue;
+            }
+            let clear = insns[store + 1..load].iter().all(|insn| match insn {
+                Insn::Label(label) => !targets.contains(label),
+                Insn::Op(op::NOP) => true,
+                _ => false,
+            });
+            if clear {
+                removed.insert(store);
+                removed.insert(load);
+            }
         }
     }
     if removed.is_empty() {
@@ -6115,6 +6198,13 @@ fn expression_inner<'a>(
                 }
                 let pushed = platform_receiver(code, facades, receiver, &source)?;
                 let pushed = unbox_platform_operand(code, pushed, receiver, &source, false)?;
+                // A receiver that is a `Char.code` read reset kotlinc's last line, so the conversion's line is
+                // marked again before its instruction (`h xor ch.code.toLong()` has `line 8: 34` at the `i2l`,
+                // derived from kotlinc output: probe `s2`, sweep `a19`).
+                if *line != 0 && code.char_code_reset_at == Some(code.line_count()) {
+                    let mapped = code.map_line(*line);
+                    code.line_mark(mapped);
+                }
                 convert_primitive(code, &pushed, target);
                 return Ok(target.to_owned());
             }
@@ -6415,8 +6505,18 @@ fn expression_inner<'a>(
             ty,
             line,
             outer,
+            captured,
             ..
-        } => new_instance(code, facades, constructor, args, ty, *line, outer.as_deref()),
+        } => new_instance(
+            code,
+            facades,
+            constructor,
+            args,
+            ty,
+            *line,
+            outer.as_deref(),
+            captured,
+        ),
         Expr::TypeOp {
             operator: kt_front::fir::TypeOperator::SmartCast,
             operand,
@@ -7982,10 +8082,18 @@ fn expression_inner<'a>(
         Expr::SetProperty {
             property,
             dispatch,
+            extension,
             value,
             ..
         } => {
-            set_property(code, facades, property, dispatch.as_deref(), value)?;
+            set_property(
+                code,
+                facades,
+                property,
+                dispatch.as_deref(),
+                extension.as_deref(),
+                value,
+            )?;
             Ok("V".to_owned())
         }
         Expr::When {
@@ -11728,6 +11836,7 @@ fn set_property<'a>(
     facades: &Module<'a>,
     property: &kt_front::fir::PropertyTarget<'a>,
     dispatch: Option<&Expr<'a>>,
+    extension: Option<&Expr<'a>>,
     value: &Expr<'a>,
 ) -> Result<(), String> {
     if let kt_front::fir::PropertyTarget::Property(symbol) = property
@@ -11749,7 +11858,7 @@ fn set_property<'a>(
         && matches!(symbol.origin, Origin::Source { .. })
         && let Owner::Package { .. } = &symbol.owner
     {
-        return set_package_property(code, facades, symbol, dispatch, value);
+        return set_package_property(code, facades, symbol, dispatch, extension, value);
     }
     let kt_front::fir::PropertyTarget::JavaAccessor {
         setter: Some(setter),
@@ -12075,6 +12184,7 @@ fn set_package_property<'a>(
     facades: &Module<'a>,
     symbol: &kt_front::symbols::PropertySymbol<'a>,
     dispatch: Option<&Expr<'a>>,
+    extension: Option<&Expr<'a>>,
     value: &Expr<'a>,
 ) -> Result<(), String> {
     if dispatch.is_some() {
@@ -12093,6 +12203,35 @@ fn set_package_property<'a>(
         .get(file)
         .ok_or_else(|| format!("{}: the file of the property is unknown", symbol.name))?
         .clone();
+    // An extension property has no field: its setter takes the receiver first, then the value
+    // (`aload_0; sipush 700; invokestatic setCents(LMoney;I)V`, fixture `r15u37k3_ext_var_setter`, derived
+    // from kotlinc output).
+    if let Some(receiver) = extension {
+        let receiver_descriptor = match &symbol.receiver {
+            Some(ty) => descriptor(ty)?,
+            None => return Err(format!("{}: a property without a receiver", symbol.name)),
+        };
+        let pushed = expression(code, facades, receiver)?;
+        if pushed != receiver_descriptor {
+            checkcast_parameter(
+                code,
+                receiver,
+                &pushed,
+                symbol.receiver.as_ref().expect("checked above"),
+            )?;
+        }
+        let value_descriptor = descriptor(&symbol.ty)?;
+        let pushed = expression(code, facades, value)?;
+        checkcast_parameter(code, value, &pushed, &symbol.ty)?;
+        code.insn(Insn::Method(
+            op::INVOKESTATIC,
+            facade,
+            setter_name(&symbol.name),
+            format!("({receiver_descriptor}{value_descriptor})V"),
+            false,
+        ));
+        return Ok(());
+    }
     let descriptor = descriptor(&symbol.ty)?;
     // A private top-level property assigned from another class of its file goes through the facade's
     // static setter (`access$setHidden$p`, fixture `lateinit15r19q_d`). kotlinc requests that setter
@@ -16939,6 +17078,7 @@ fn remove_redundant_nops(
         .collect()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn new_instance<'a>(
     code: &mut Code<'a>,
     facades: &Module<'a>,
@@ -16947,6 +17087,7 @@ fn new_instance<'a>(
     ty: &Type,
     call_line: u32,
     outer: Option<&Expr<'a>>,
+    captured: &[Expr<'a>],
 ) -> Result<String, String> {
     let Owner::Class(class) = &constructor.owner else {
         return Err("a constructor of a class is expected".to_owned());
@@ -16999,6 +17140,32 @@ fn new_instance<'a>(
             ));
         }
         None => parameters,
+    };
+    // A local class's captured locals are passed first, after `new; dup` (row 15u37d3): their descriptors
+    // come before the parameters' (derived from kotlinc output, probe `cap2`: `new; dup; aload_1; iload_2;
+    // iload_0; iconst_3; invokespecial <init>(String, int, int, int)`).
+    let captured_parameters;
+    let parameters = if captured.is_empty() {
+        parameters
+    } else {
+        if outer.is_some() {
+            return Err(format!(
+                "{}: a local class with an outer instance and captured locals is not lowered yet (row 15u37d3b)",
+                constructor.name
+            ));
+        }
+        if args.iter().any(|argument| matches!(argument, Argument::Value(value) if has_inline_lambda_call(facades, value))) {
+            return Err(format!(
+                "{}: a local class with captured locals and an inline call argument is not lowered yet (row 15u37d3b)",
+                constructor.name
+            ));
+        }
+        let mut descriptors = String::new();
+        for value in captured {
+            descriptors.push_str(&self::descriptor(&value.ty())?);
+        }
+        captured_parameters = format!("({descriptors}{}", &parameters[1..]);
+        captured_parameters.as_str()
     };
     // A static method of the class (a companion property's lambda, lowered in the class) calls its own
     // private constructor directly, with no accessor (derived from kotlinc output: `MimeTypes`'s
@@ -17152,6 +17319,9 @@ fn new_instance<'a>(
     if let Some(outer) = outer {
         expression(code, facades, outer)?;
     }
+    for value in captured {
+        expression(code, facades, value)?;
+    }
     let mask = arguments_with_lines(code, facades, constructor, args, call_line, true, false)?;
     if private_access {
         // A private constructor called from another class goes through the constructor that the
@@ -17256,6 +17426,33 @@ fn call_member<'a>(
     call_line: u32,
 ) -> Result<String, String> {
     refuse_reified_call(facades, function)?;
+    // `iterator()` of a primitive array (`data.iterator()` on a `DoubleArray`): kotlinc calls the static
+    // `ArrayIteratorsKt.iterator`, rmt would `invokevirtual kotlin/DoubleArray.iterator` (a class that does
+    // not exist at run time). Not lowered yet (row 15u38a).
+    if function.name == "iterator"
+        && args.is_empty()
+        && matches!(receiver.ty(), Type::Class { id, .. } if matches!(id.internal_name().as_str(), "kotlin/ByteArray" | "kotlin/ShortArray" | "kotlin/IntArray" | "kotlin/LongArray" | "kotlin/FloatArray" | "kotlin/DoubleArray" | "kotlin/CharArray" | "kotlin/BooleanArray"))
+    {
+        return Err("`iterator()` of a primitive array is not lowered yet (row 15u38a)".to_owned());
+    }
+    // A member of an interface bound of a type parameter with several bounds (`value.compareTo(..)` or
+    // `value > other` of `T : Number, T : Comparable<T>`): the receiver is erased to its first bound, and
+    // kotlinc casts it to the bound that declares the member first (`checkcast java/lang/Comparable`,
+    // `invokeinterface Comparable.compareTo`), where rmt calls `Number.compareTo` (NoSuchMethodError at run
+    // time). Not lowered yet (row 15u38b).
+    if let Owner::Class(declaring) = &function.owner
+        && owner_is_interface(facades, declaring)
+        && declaring.internal_name() != "kotlin/Any"
+        && let Type::Param { id, .. } = receiver.ty()
+        && TYPE_PARAM_BOUNDS.with(|table| table.borrow().get(id.0 as usize).map_or(0, Vec::len)) > 1
+        && erased_class(&receiver.ty())
+            .is_none_or(|first| first.internal_name() != declaring.internal_name())
+    {
+        return Err(format!(
+            "a member `{}` of a second bound of a type parameter is not lowered yet (row 15u38b)",
+            function.name
+        ));
+    }
     if function.flags.jvm_static && facades.companion_of(owner).is_none() {
         // A `@JvmStatic` member of an object is a static method: the object is not passed.
         return call_static_member(code, facades, function, args, call_line);
@@ -18702,6 +18899,12 @@ fn println<'a>(
         let temporary = code.temporary(&pushed);
         if inlined_value {
             code.drop_line_at_end(line);
+            // A `Boolean` expansion (`isEmpty()`) ends its branches with an optional `nop` that kotlinc's cleanup drops,
+            // so the entry before it goes too (derived from kotlinc output: probes `v1`, `q3`; an `Int` one, `with(..) { length }`,
+            // keeps its entry).
+            if pushed == "Z" {
+                code.drop_line_at_end_past_optional_nop(line);
+            }
         }
         code.store(&pushed, temporary);
         if inlined_value {

@@ -290,6 +290,9 @@ pub enum Expr<'a> {
         /// The outer instance of an inner class (`Outer(4).In()`, `In()` inside `Outer`), passed
         /// before the arguments (row 15u20).
         outer: Option<Box<Expr<'a>>>,
+        /// The values a local class takes from its function (its captured locals, in the class's
+        /// capture order), passed before the arguments (row 15u37d3). Empty for other classes.
+        captured: Vec<Expr<'a>>,
     },
     GetProperty {
         property: PropertyTarget<'a>,

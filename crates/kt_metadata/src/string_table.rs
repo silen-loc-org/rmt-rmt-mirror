@@ -147,6 +147,12 @@ impl StringTable {
         });
         let index = i32::try_from(self.strings.len() - 1).expect("string table overflow");
         self.indices.insert(class_name.to_owned(), index);
+        // A nested class is also named by its JVM name (`C$Companion`, the form a type's class has), which is
+        // the same string: a function returning its own companion writes no second `LC$Companion;` (fixture
+        // `r15r44a5g2_comp_self`, derived from kotlinc output).
+        self.indices
+            .entry(class_name.replace('.', "$"))
+            .or_insert(index);
         index
     }
 

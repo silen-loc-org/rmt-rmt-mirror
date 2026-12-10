@@ -2643,6 +2643,7 @@ impl<'s, 'a> Checker<'s, 'a> {
             }
         };
         if candidate.constructor_class.is_some() {
+            let captured = self.local_class_captured(&candidate.function.owner, line)?;
             let call = Expr::New {
                 constructor: candidate.function,
                 type_args,
@@ -2651,6 +2652,7 @@ impl<'s, 'a> Checker<'s, 'a> {
                 line,
                 end_line: line,
                 outer,
+                captured,
             };
             if fell_back {
                 self.mark_unconstrained(&call);

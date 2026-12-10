@@ -2966,8 +2966,9 @@ impl<'s, 'a> Checker<'s, 'a> {
                     Some(id) => {
                         let name = crate::module::class_name(class).to_owned();
                         if let Some(scope) = self.scopes.last_mut() {
-                            scope.classes.insert(name, id);
+                            scope.classes.insert(name, id.clone());
                         }
+                        self.local_bodies += self.check_local_class(&id)?;
                         Statement::LocalClass
                     }
                     None => {
@@ -4114,6 +4115,7 @@ impl<'s, 'a> Checker<'s, 'a> {
             line,
             end_line,
             outer,
+            captured,
         } = call
         else {
             return Ok(call);
@@ -4139,6 +4141,7 @@ impl<'s, 'a> Checker<'s, 'a> {
             line,
             end_line,
             outer,
+            captured,
         })
     }
 

@@ -2019,8 +2019,9 @@ impl<'a> Session<'a> {
                     Member::Declaration(Declaration::Property(property)) => {
                         let mut symbol =
                             self.source_property(property, owner.clone(), &context, origin, kind)?;
-                        if inherits_protected(self, property, &supertypes)? {
-                            symbol.visibility = Visibility::Protected;
+                        if let Some(inherited) = inherited_visibility(self, property, &supertypes)?
+                        {
+                            symbol.visibility = inherited;
                         }
                         properties.push(Rc::new(symbol));
                     }
@@ -2650,26 +2651,29 @@ fn annotation_string_arg(modifiers: &Modifiers, name: &str) -> Option<String> {
     }
 }
 
-/// Whether an `override` property with no visibility modifier inherits `protected` from the
-/// overridden properties of its supertypes: the widest of their visibilities, when the declaration's own
-/// is unknown (`FirStatusResolver.resolveVisibility`, upstream commit 9180ce6a,
-/// `compiler/fir/resolve/src/org/jetbrains/kotlin/fir/resolve/transformers/FirStatusResolver.kt`). A public
-/// overridden property wins over a protected one. Only `protected` is handled here; an `internal`
-/// overridden property keeps the default (row 15u37n2).
-fn inherits_protected(
+/// The visibility an `override` property with no visibility modifier inherits from the overridden
+/// properties of its supertypes: the widest of their visibilities, when the declaration's own is
+/// unknown (`FirStatusResolver.resolveVisibility`, upstream commit 9180ce6a,
+/// `compiler/fir/resolve/src/org/jetbrains/kotlin/fir/resolve/transformers/FirStatusResolver.kt`). A
+/// public overridden property wins over the others. `protected` and `internal` are inherited as
+/// they are; a `protected` and an `internal` overridden property are incomparable upstream
+/// (`Visibilities.compare` gives `null`), so that case is refused (row 15u37n2a). `None` keeps the
+/// default `public`.
+fn inherited_visibility(
     session: &Session<'_>,
     property: &PropertyDeclaration,
     supertypes: &[Type],
-) -> Result<bool, String> {
+) -> Result<Option<Visibility>, String> {
     let modifiers = &property.modifiers;
     if !modifiers.has("override")
         || ["private", "protected", "internal", "public"]
             .iter()
             .any(|modifier| modifiers.has(modifier))
     {
-        return Ok(false);
+        return Ok(None);
     }
     let mut protected = false;
+    let mut internal = false;
     for supertype in supertypes {
         for (id, _) in crate::check::lookup::hierarchy(session, supertype)? {
             let Some(class) = session.class(&id)? else {
@@ -2682,14 +2686,23 @@ fn inherits_protected(
                     && candidate.visibility != Visibility::Private
             }) {
                 match candidate.visibility {
-                    Visibility::Public => return Ok(false),
+                    Visibility::Public => return Ok(None),
                     Visibility::Protected => protected = true,
+                    Visibility::Internal => internal = true,
                     _ => {}
                 }
             }
         }
     }
-    Ok(protected)
+    match (protected, internal) {
+        (true, true) => Err(format!(
+            "override of `{}` with protected and internal overridden properties is not supported yet (row 15u37n2a)",
+            property.name
+        )),
+        (true, false) => Ok(Some(Visibility::Protected)),
+        (false, true) => Ok(Some(Visibility::Internal)),
+        (false, false) => Ok(None),
+    }
 }
 
 fn visibility_of_modifiers(modifiers: &Modifiers, default: Visibility) -> Visibility {

@@ -79,6 +79,12 @@ pub fn class<'a>(
     let symbol = &checked.symbol;
     let name = symbol.id.internal_name();
     let class_scope = class_type_scope(symbol)?;
+    // The locals of the function that a local class's members read (row 15u37d3).
+    let local_captures = if facades.is_declared_local(&name) {
+        local_captures(checked, &class_scope, facades)?
+    } else {
+        Vec::new()
+    };
     // The methods of an inner class read the outer instance from `this$0`.
     let class_fields = Fields {
         type_params: class_scope.clone(),
@@ -89,6 +95,21 @@ pub fn class<'a>(
             None
         },
         outer_chain: outer_chain(&symbol.id, facades)?,
+        captured: local_captures
+            .iter()
+            .filter(|capture| capture.field)
+            .map(|capture| {
+                (
+                    capture.id,
+                    (capture.name.clone(), capture.descriptor.clone()),
+                )
+            })
+            .collect(),
+        captured_types: local_captures
+            .iter()
+            .filter(|capture| capture.field)
+            .map(|capture| (capture.id, capture.ty.clone()))
+            .collect(),
         ..Fields::default()
     };
     let class_names = metadata_type_parameters(symbol, facades, &class_scope)?;
@@ -644,8 +665,13 @@ pub fn class<'a>(
         .as_deref()
         .map(|outer| format!("L{outer};"))
         .unwrap_or_default();
+    // A local class's captured locals come before its parameters (`MainKt$f$A.<init>(I, I)V` takes `$k`, then `n`).
+    let captured_descriptors: String = local_captures
+        .iter()
+        .map(|capture| capture.descriptor.as_str())
+        .collect();
     let constructor_descriptor = format!(
-        "({outer_descriptor}{})V",
+        "({outer_descriptor}{captured_descriptors}{})V",
         parameters
             .iter()
             .map(|parameter| code::descriptor(&parameter.ty))
@@ -733,6 +759,19 @@ pub fn class<'a>(
         .take_while(|field| field.access & op::ACC_STATIC != 0)
         .count();
     fields.splice(delegate_at..delegate_at, delegate_fields);
+    // A captured local that a member reads is a `final synthetic` field after the class's other fields, in
+    // capture order (derived from kotlinc output, probe `cap2`: `n`, then `$s`, `$z`, `$k`).
+    for capture in local_captures.iter().filter(|capture| capture.field) {
+        fields.push(FieldNode {
+            access: op::ACC_FINAL | op::ACC_SYNTHETIC,
+            name: capture.name.clone(),
+            descriptor: capture.descriptor.clone(),
+            signature: capture.field_signature.clone(),
+            constant: None::<Constant>,
+            visible_annotations: Vec::new(),
+            invisible_annotations: Vec::new(),
+        });
+    }
     let constructor_initializers: &[kt_front::check::CheckedProperty<'_>] = if object {
         &[]
     } else {
@@ -787,12 +826,19 @@ pub fn class<'a>(
         facades,
         private_constructor || mangled_constructor,
         outer_name.as_deref(),
+        &local_captures,
     )?;
     if parameters
         .iter()
         .any(|parameter| generic_needed(&parameter.ty, &class_scope))
+        || local_captures
+            .iter()
+            .any(|capture| capture.generic.is_some())
     {
         let mut text = String::from("(");
+        for capture in &local_captures {
+            text.push_str(capture.generic.as_deref().unwrap_or(&capture.descriptor));
+        }
         for parameter in &parameters {
             text.push_str(&code::parameter_generic_descriptor(
                 &parameter.ty,
@@ -2292,6 +2338,52 @@ fn initialize_properties<'a>(
 }
 
 #[allow(clippy::too_many_arguments)]
+/// A local the members of a local class read (row 15u37d3): its constructor parameter `$name`, which is
+/// the first parameters, and its `final synthetic` field when a member reads it.
+pub(crate) struct LocalCapture {
+    pub id: kt_front::fir::LocalId,
+    pub name: String,
+    pub ty: Type,
+    pub descriptor: String,
+    /// The generic signature of the parameter, if its type has type arguments.
+    pub generic: Option<String>,
+    pub field: bool,
+    pub field_signature: Option<String>,
+}
+
+/// The captured locals of a local class, in capture order (`checked.captures`).
+fn local_captures(
+    checked: &CheckedClass<'_>,
+    class_scope: &TypeScope,
+    facades: &Module<'_>,
+) -> Result<Vec<LocalCapture>, String> {
+    let name = checked.symbol.id.internal_name();
+    checked
+        .captures
+        .iter()
+        .map(|(capture, field)| match capture {
+            Capture::Local {
+                id,
+                name: local,
+                ty,
+                shared: false,
+            } => Ok(LocalCapture {
+                id: *id,
+                name: format!("${local}"),
+                ty: ty.clone(),
+                descriptor: code::descriptor(ty)?,
+                generic: parameter_generic_signature(ty, facades)?,
+                field: *field,
+                field_signature: generic_property_signature(ty, class_scope, facades)?,
+            }),
+            _ => Err(format!(
+                "{name}: a local class that captures a `this`, a receiver or a shared local is not lowered yet (row 15u37d3b)"
+            )),
+        })
+        .collect()
+}
+
+#[allow(clippy::too_many_arguments)]
 fn constructor_method<'a>(
     class: &str,
     file: usize,
@@ -2308,6 +2400,7 @@ fn constructor_method<'a>(
     facades: &Module<'a>,
     private: bool,
     outer: Option<&str>,
+    captured: &[LocalCapture],
 ) -> Result<(MethodNode, Vec<MethodNode>), String> {
     let mut code = Code::default();
     code.owner = class.to_owned();
@@ -2315,6 +2408,15 @@ fn constructor_method<'a>(
     let start = code.new_label();
     code.mark(start);
     code.this_local(class, start);
+    // The captured locals of a local class come first, each in its own slot, and read as the local there
+    // (derived from kotlinc output, probe `cap2`: `<init>(String, int, int, int)` takes `$s`, `$z`, `$k`, `n`).
+    let captured_slots: Vec<u16> = captured
+        .iter()
+        .map(|capture| code.anonymous_parameter(&capture.name, &capture.descriptor, start))
+        .collect();
+    for (capture, slot) in captured.iter().zip(&captured_slots) {
+        code.alias(capture.id, *slot, &capture.descriptor);
+    }
     // The outer instance comes first, in its own slot, after `this` (`Outer$In.<init>(LOuter;)V`).
     let outer_slot =
         outer.map(|outer| code.anonymous_parameter("this$0", &format!("L{outer};"), start));
@@ -2345,6 +2447,21 @@ fn constructor_method<'a>(
                 "checkNotNullParameter".to_owned(),
                 "(Ljava/lang/Object;Ljava/lang/String;)V".to_owned(),
                 false,
+            ));
+        }
+    }
+    // A captured local that a member reads is stored in its field before the superclass call (kotlinc's
+    // `aload_0; iload_2; putfield $z; aload_0; invokespecial Object.<init>`), and the constructor's line is
+    // marked after the stores, at the call (derived from kotlinc output, probe `cap2`: `line 6: 15`).
+    for (capture, slot) in captured.iter().zip(&captured_slots) {
+        if capture.field {
+            code.insn(Insn::Var(op::ALOAD, 0));
+            code.load(&capture.descriptor, *slot);
+            code.insn(Insn::Field(
+                op::PUTFIELD,
+                class.to_owned(),
+                capture.name.clone(),
+                capture.descriptor.clone(),
             ));
         }
     }
@@ -6344,6 +6461,7 @@ fn companion_class<'a>(
             facades,
             true,
             None,
+            &[],
         )?
         .0,
     ];

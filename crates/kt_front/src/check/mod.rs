@@ -248,6 +248,7 @@ fn without_lifted<'a>(call: &Expr<'a>, lifted: &[(LocalId, Type)]) -> Expr<'a> {
             line,
             end_line,
             outer,
+            captured,
         } => Expr::New {
             constructor: constructor.clone(),
             type_args: type_args.clone(),
@@ -262,6 +263,7 @@ fn without_lifted<'a>(call: &Expr<'a>, lifted: &[(LocalId, Type)]) -> Expr<'a> {
             line: *line,
             end_line: *end_line,
             outer: outer.as_ref().map(|outer| Box::new(value(outer, lifted))),
+            captured: captured.iter().map(|expr| value(expr, lifted)).collect(),
         },
         other => other.clone(),
     }
@@ -349,6 +351,15 @@ pub struct Checker<'s, 'a> {
     pub delegate_pending: Option<DelegatePending>,
     /// The captures of each local function checked so far, by the checker's key.
     pub local_captures: HashMap<u32, Vec<Capture>>,
+    /// The local classes checked so far, by id: the locals of the function that their members read
+    /// (their captures, in order), and the function they are declared in (row 15u37d3).
+    pub local_class_captures: HashMap<ClassId, LocalClassCaptures<'a>>,
+    /// The local classes whose body is being checked, innermost last.
+    pub local_classes_in_progress: Vec<ClassId>,
+    /// The local classes constructed in their own body, whose captures are not known yet (row 15u37d3b).
+    pub local_class_self_calls: std::collections::HashSet<ClassId>,
+    /// The bodies of the local classes, checked at their declarations.
+    pub local_bodies: usize,
     pub context: TypeContext,
     pub locals: Vec<Local>,
     /// Set for the left side of an elvis that is a safe access: its known receiver is folded by the elvis
@@ -395,6 +406,14 @@ pub struct CheckedFunction<'a> {
     /// type. The metadata records them; the types themselves are the expanded ones.
     pub parameter_aliases: Vec<Option<AliasUse>>,
     pub return_alias: Option<AliasUse>,
+}
+
+/// The captures of a local class: the locals of its function that its members read, in order, and
+/// the function it is declared in (a constructor call must be made in that function's body).
+#[derive(Clone)]
+pub struct LocalClassCaptures<'a> {
+    pub captures: Vec<Capture>,
+    pub function: Option<Rc<FunctionSymbol<'a>>>,
 }
 
 /// What checking the module found, per file.
@@ -622,6 +641,10 @@ impl<'s, 'a> Checker<'s, 'a> {
             local_delegates: Vec::new(),
             delegate_pending: None,
             local_captures: HashMap::new(),
+            local_class_captures: HashMap::new(),
+            local_classes_in_progress: Vec::new(),
+            local_class_self_calls: std::collections::HashSet::new(),
+            local_bodies: 0,
             context,
             locals: Vec::new(),
             keep_safe_access: false,
@@ -857,40 +880,6 @@ impl<'s, 'a> Checker<'s, 'a> {
                         .cloned();
                     if let Some(symbol) = symbol {
                         bodies += 1;
-                        // The local classes of the body are checked first, with the function as
-                        // their enclosing method (`EnclosingMethod`).
-                        let local_ids = self.session.module.local_class_ids(function.as_ref());
-                        if !local_ids.is_empty() {
-                            let saved = self.enclosing.replace(Rc::clone(&symbol));
-                            // The local classes see each other by name, and no local of the body.
-                            let classes = local_ids
-                                .iter()
-                                .map(|id| {
-                                    let name = self.session.module.local_simple_names[id].clone();
-                                    (name, id.clone())
-                                })
-                                .collect();
-                            let saved_scopes = std::mem::replace(
-                                &mut self.scopes,
-                                vec![LocalScope {
-                                    classes,
-                                    ..LocalScope::default()
-                                }],
-                            );
-                            let errors = self.errors.len();
-                            for id in &local_ids {
-                                bodies += self.check_class(id)?;
-                            }
-                            // A local class's error is a refusal of the local class as a whole: a use of
-                            // a local of the function (a capture) is not lowered yet (row 15u37d3).
-                            for error in &mut self.errors[errors..] {
-                                error
-                                    .message
-                                    .push_str(" (in a local class of a function, row 15u37d3)");
-                            }
-                            self.scopes = saved_scopes;
-                            self.enclosing = saved;
-                        }
                         let (body, _) = self.check_function(&symbol)?;
                         let (parameter_aliases, return_alias) =
                             self.declared_aliases(function, &symbol);
@@ -943,7 +932,72 @@ impl<'s, 'a> Checker<'s, 'a> {
                 Declaration::TypeAlias(_) => {}
             }
         }
-        Ok((bodies, functions))
+        Ok((bodies + self.local_bodies, functions))
+    }
+
+    /// Checks a local class at its declaration, in the body of its function: its members read the
+    /// function's locals (captures), so the class is checked with them in scope (row 15u37d3).
+    pub fn check_local_class(&mut self, id: &ClassId) -> Result<usize, String> {
+        self.local_classes_in_progress.push(id.clone());
+        let errors = self.errors.len();
+        let result = self.check_class(id);
+        // The initializers and the superclass call of a local class do not see the function's locals yet
+        // (their captures are not lowered, row 15u37d3a): an error there names that row.
+        for error in &mut self.errors[errors..] {
+            error
+                .message
+                .push_str(" (in a local class of a function, row 15u37d3a)");
+        }
+        self.local_classes_in_progress.pop();
+        result
+    }
+
+    /// The values a constructor call of a local class takes from its function: its captured locals, as
+    /// reads of the function's locals (row 15u37d3). A call in the class's own body, or in a lambda or
+    /// another class, is not lowered yet when the class captures a local.
+    pub fn local_class_captured(
+        &mut self,
+        owner: &Owner,
+        line: u32,
+    ) -> Result<Vec<Expr<'a>>, String> {
+        let Owner::Class(id) = owner else {
+            return Ok(Vec::new());
+        };
+        if self.local_classes_in_progress.contains(id) {
+            self.local_class_self_calls.insert(id.clone());
+            return Ok(Vec::new());
+        }
+        let Some(known) = self.local_class_captures.get(id) else {
+            return Ok(Vec::new());
+        };
+        if known.captures.is_empty() {
+            return Ok(Vec::new());
+        }
+        let same_function = match (&self.enclosing, &known.function) {
+            (Some(current), Some(declared)) => Rc::ptr_eq(current, declared),
+            _ => false,
+        };
+        if self.lambda_depth > 0 || !same_function {
+            return Err(format!(
+                "{}: a local class that captures a local is constructed only in the body of its function, not in a lambda or a class (row 15u37d3b)",
+                id.internal_name()
+            ));
+        }
+        let captures = known.captures.clone();
+        captures
+            .iter()
+            .map(|capture| match capture {
+                Capture::Local { id, ty, .. } => Ok(Expr::GetLocal {
+                    id: *id,
+                    ty: ty.clone(),
+                    line,
+                }),
+                _ => Err(format!(
+                    "{}: a local class that captures a `this` is not lowered yet (row 15u37d3b)",
+                    id.internal_name()
+                )),
+            })
+            .collect()
     }
 
     /// The tower elements a class adds for its members, outermost first: the statics and
@@ -1231,6 +1285,12 @@ impl<'s, 'a> Checker<'s, 'a> {
         }
         self.tower = saved_tower;
         self.context = saved_context;
+        // A local class's captures: the function's locals that its members read (row 15u37d3).
+        let captures = if self.session.module.local_simple_names.contains_key(id) {
+            self.local_class_captures_of(id, &checked_functions)?
+        } else {
+            Vec::new()
+        };
         let overrides = self.overrides(&class)?;
         let property_overrides = self.property_overrides(&class)?;
         let collection_stubs = lookup::collection_stubs(self.session, &class)?;
@@ -1279,7 +1339,7 @@ impl<'s, 'a> Checker<'s, 'a> {
             super_captures: Vec::new(),
             super_params: Vec::new(),
             functions: checked_functions,
-            captures: Vec::new(),
+            captures,
             constructor_defaults,
             property_initializers,
             init_blocks,
@@ -1288,6 +1348,68 @@ impl<'s, 'a> Checker<'s, 'a> {
             entry_locals,
         });
         Ok(bodies)
+    }
+
+    /// The captures of a local class, from its member functions: the function's locals they read, in
+    /// the order they are first read, each with a field (`(capture, needs_field)`). A `var` (a `Ref`
+    /// cell) and a `this` are not lowered yet (rows 15u37d3b, 15u37d3c). The initializers do not see
+    /// the function's locals (`with_constructor_parameters`), so they capture nothing.
+    fn local_class_captures_of(
+        &mut self,
+        id: &ClassId,
+        functions: &[CheckedFunction<'a>],
+    ) -> Result<Vec<(Capture, bool)>, String> {
+        let bodies: Vec<&Body<'a>> = functions.iter().map(|f| &f.body).collect();
+        let captures = Captures::of_members(
+            &self.locals,
+            id.clone(),
+            &bodies,
+            0,
+            &[],
+            &self.local_captures,
+        );
+        refuse_shared_member_writes(&bodies, &captures)?;
+        for capture in &captures {
+            match capture {
+                Capture::Local {
+                    id: local, shared, ..
+                } => {
+                    let var = self
+                        .locals
+                        .get(*local as usize)
+                        .is_some_and(|l| l.kind == LocalKind::Var);
+                    if *shared || var {
+                        return Err(format!(
+                            "{}: a `var` captured by a local class is kept in a `Ref` cell, not lowered yet (row 15u37d3c)",
+                            id.internal_name()
+                        ));
+                    }
+                }
+                _ => {
+                    return Err(format!(
+                        "{}: a local class that captures a `this` or a receiver is not lowered yet (row 15u37d3b)",
+                        id.internal_name()
+                    ));
+                }
+            }
+        }
+        if !captures.is_empty() && self.local_class_self_calls.contains(id) {
+            return Err(format!(
+                "{}: a local class that captures a local is constructed in its own body, not lowered yet (row 15u37d3b)",
+                id.internal_name()
+            ));
+        }
+        self.local_class_captures.insert(
+            id.clone(),
+            LocalClassCaptures {
+                captures: captures.clone(),
+                function: self.enclosing.clone(),
+            },
+        );
+        Ok(captures
+            .into_iter()
+            .map(|capture| (capture, true))
+            .collect())
     }
 
     /// Runs `f` with the primary constructor's parameters in a local scope.

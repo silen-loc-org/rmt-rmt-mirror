@@ -727,11 +727,12 @@ pub fn invoke_lambda<'a>(
     // An argument lambda that captures a local of its caller, inlined in a lambda's body (the copy of a reified
     // function's lambda, `subscribe<Logout> { online.remove(it.user) }`), needs a field of the copy that is not
     // written yet: the local's id is read as the copy's own (row 15u37i).
+    // A copy of an inline function takes the locals that its lambda parameter's lambda captures, as fields
+    // (`$online$inlined`, reference.rs:build_lambda_class); any other lambda body does not, and is refused.
     if code.is_lambda
-        && lambda
-            .captures
-            .iter()
-            .any(|capture| matches!(capture, Capture::Local { .. }))
+        && lambda.captures.iter().any(|capture| {
+            matches!(capture, Capture::Local { id, .. } if !code.captured_fields.contains_key(id))
+        })
     {
         return Err(
             "a lambda that captures a local, inlined in a lambda body, is not lowered yet (row 15u37i)".to_owned(),
@@ -853,6 +854,22 @@ pub fn invoke_lambda<'a>(
         }
         stored_arguments.reverse();
     }
+    // In a copy, the captured locals of the lambda are its fields: the copy's own locals are numbered in the
+    // inline function's ids, which those of the caller share, so the copy's slots of these ids are hidden while
+    // the lambda's body is lowered (derived from kotlinc output, `subscribecap15u37i`).
+    let hidden: Vec<(LocalId, (u16, String))> = if code.is_lambda && code.frames.is_empty() {
+        lambda
+            .captures
+            .iter()
+            .filter_map(|capture| match capture {
+                Capture::Local { id, .. } if code.captured_fields.contains_key(id) => Some(*id),
+                _ => None,
+            })
+            .filter_map(|id| code.slots.remove(&id).map(|slot| (id, slot)))
+            .collect()
+    } else {
+        Vec::new()
+    };
     code.swap_with_caller();
     // The lambda's body is a declaration of its own: no call is around its lambdas.
     let anchor = code.lambda_anchor.take();
@@ -1063,6 +1080,7 @@ pub fn invoke_lambda<'a>(
             }
         }
         code.swap_with_caller();
+        code.slots.extend(hidden);
         code.lambda_anchor = anchor;
         return Ok(value);
     }
@@ -1079,6 +1097,7 @@ pub fn invoke_lambda<'a>(
         code.op(op::NOP);
     }
     code.swap_with_caller();
+    code.slots.extend(hidden);
     code.lambda_anchor = anchor;
     Ok(value)
 }

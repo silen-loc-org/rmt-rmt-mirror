@@ -2415,6 +2415,7 @@ pub(crate) fn reference_lambda<'a>(
             line,
             end_line: line,
             outer: None,
+            captured: Vec::new(),
         }
     } else {
         let (dispatch, extension) = match (&function.owner, function.receiver.is_some()) {
@@ -3871,6 +3872,7 @@ fn expand_call<'a>(
     // The erased-box flag of an enclosing call is kept aside while this call's lambdas are lowered.
     let outer_erased_box = std::mem::take(&mut code.lambda_erased_box);
     let call_discarded = std::mem::take(&mut code.call_discarded);
+    let closed_before = code.closed_count();
     let boxed_branch = std::mem::take(&mut code.boxed_branch);
     // An expansion of a library function is nested in the expansion of the caller's inline function too.
     code.expansions += 1;
@@ -4146,6 +4148,13 @@ fn expand_call<'a>(
     // A function with a body of its own that returns a value of its own (`map { }`'s list) is not a
     // `Unit` expansion for its `Unit` lambda.
     let returns_value = !library.inline_only && !descriptor.ends_with(")V");
+    // A `void` library function with a lambda parameter whose value is not `Unit` (`sortBy { }`): its body's `return`
+    // writes no line of its own (derived from kotlinc output, probe `p1`).
+    let void_with_lambda = !library.inline_only
+        && !returns_value
+        && passed
+            .iter()
+            .any(|parameter| matches!(parameter, Passed::Lambda(_)));
     let unit_expansion = !returns_value
         && passed.iter().any(|parameter| match parameter {
             Passed::Lambda(lambda) => lambda::function_types(&lambda.ty)
@@ -6346,6 +6355,18 @@ fn expand_call<'a>(
                     }
                     _ => false,
                 });
+            // A lambda with a receiver (`run { }`) that hoists a captured local of a local class's member: kotlinc
+            // copies the receiver before the hoist, and rmt copies it after the cast (the same order differs in an
+            // anonymous object, probe `p9`). Refused for a local class (row 15u37d3d).
+            if hoists_captured
+                && lambda.receiver.is_some()
+                && facades.is_declared_local(&code.owner)
+            {
+                return Err(format!(
+                    "{}: an inline lambda with a receiver that reads a local captured by a local class is not lowered yet (row 15u37d3d)",
+                    code.owner
+                ));
+            }
             let alias = match insns.get(index.wrapping_sub(1)) {
                 Some(Insn::Var(op::ALOAD, slot))
                     if (lambda.receiver.is_some() || lambda.parameters.len() == 1)
@@ -6905,7 +6926,7 @@ fn expand_call<'a>(
                             && !library.inline_only
                             && expected.as_ref().is_some_and(|e| e.len() == 1)
                             && result == OBJECT)
-                        && !(*opcode == op::RETURN && unit_expansion)
+                        && !(*opcode == op::RETURN && (unit_expansion || void_with_lambda))
                         && !(*opcode == op::RETURN
                             && library.inline_only
                             && lambda_slots.is_empty())
@@ -7089,6 +7110,22 @@ fn expand_call<'a>(
                         code.insn(Insn::Type(op::CHECKCAST, "java/util/Collection".to_owned()));
                         pushed = "Ljava/util/Collection;".to_owned();
                     }
+                    // A `String` value that is no local, given for a `CharSequence` receiver (`w().isEmpty()`, `(w() + "y").isEmpty()`,
+                    // `"lit".isEmpty()`), is cast to it where the body reads it; a local `String` is not (derived from kotlinc
+                    // output: probes `qa`, `qc`, `qi` of row 15u37q).
+                    if pushed == "Ljava/lang/String;"
+                        && library.inline_only
+                        && !matches!(expr, Expr::GetLocal { .. })
+                        && descriptors
+                            .first()
+                            .is_some_and(|d| d == "Ljava/lang/CharSequence;")
+                    {
+                        code.insn(Insn::Type(
+                            op::CHECKCAST,
+                            "java/lang/CharSequence".to_owned(),
+                        ));
+                        pushed = "Ljava/lang/CharSequence;".to_owned();
+                    }
                     // An erased generic result (`l.first()`) is cast to its type first, as kotlinc
                     // materializes the call at its type.
                     if pushed == OBJECT
@@ -7096,6 +7133,18 @@ fn expand_call<'a>(
                         && wanted.starts_with('L')
                         && wanted != OBJECT
                     {
+                        // An erased result given for a `CharSequence` receiver is cast to it, not to its own
+                        // `String` (`x[0].isEmpty()`, `x.ifEmpty { "z" }.isEmpty()`; derived from kotlinc output).
+                        let wanted = if library.inline_only
+                            && !matches!(expr, Expr::GetLocal { .. })
+                            && descriptors
+                                .first()
+                                .is_some_and(|d| d == "Ljava/lang/CharSequence;")
+                        {
+                            "Ljava/lang/CharSequence;".to_owned()
+                        } else {
+                            wanted
+                        };
                         code.insn(Insn::Type(
                             op::CHECKCAST,
                             wanted[1..wanted.len() - 1].to_owned(),
@@ -7596,6 +7645,19 @@ fn expand_call<'a>(
             code.line_again_after_nop(call_line);
         } else if merged_primitive {
             // Written before the value is unboxed (above), and again after it.
+        } else if !library.inline_only
+            && !returns_value
+            && !unit_expansion
+            && call_discarded
+            && passed
+                .iter()
+                .any(|parameter| matches!(parameter, Passed::Lambda(_)))
+        {
+            // A `Unit` library function whose lambda returns a value, called as a statement (`sortBy { }`,
+            // `sortByDescending { }`): kotlinc ends the body's closing line with a `nop`, and the next
+            // statement's line follows it; the call's line is not written again (derived from kotlinc output,
+            // probes `p1`, sweep `a12`: `line 31: 31`, `nop`, `line 11: 32`; the nop's upstream origin not traced).
+            code.nop_keeping_scopes(closed_before);
         } else if unboxed_by_caller {
             // A body's erased value that the caller unboxes (`first { }` on `Int`): kotlinc writes no line
             // before the unboxing, only the next one after it (derived from kotlinc output, fixture `inlslots15u13a`).

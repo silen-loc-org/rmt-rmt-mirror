@@ -2497,10 +2497,44 @@ fn build_lambda_class<'a>(
     // them with a null signature.
     // Kotlin: compiler/backend/src/org/jetbrains/kotlin/codegen/inline/AnonymousObjectTransformer.kt:generateConstructorAndFields
     let generic_captures = public && copy_of.is_none();
+    // The captured locals of the lambda parameters' lambdas that the copy takes (`inlined_captures`), which the
+    // call reads in the caller's frame.
+    let mut inlined_captures: Vec<kt_front::fir::LocalId> = Vec::new();
     for capture in &lambda.captures {
         match capture {
-            // A lambda parameter of the inline function being expanded is not a field of the copy.
-            Capture::Local { id, .. } if code.params.contains_key(id) => {}
+            // A lambda parameter of the inline function being expanded is not a field of the copy, but the
+            // locals that the argument's lambda captures are: the copy takes them as `$<name>$inlined`, after
+            // the captures before it (derived from kotlinc output, `subscribecap15u37i`: `final synthetic
+            // $online$inlined`, passed by the call as `aload_1`).
+            // Kotlin: compiler/backend/src/org/jetbrains/kotlin/codegen/inline/AnonymousObjectTransformer.kt:generateConstructorAndFields (derived from kotlinc output)
+            Capture::Local { id, .. } if code.params.contains_key(id) => {
+                if copy_of.is_some()
+                    && let Some((_, argument)) = code.params.get(id).cloned()
+                {
+                    for inner in &argument.captures {
+                        let Capture::Local {
+                            id: inner_id,
+                            name: inner_name,
+                            ty: inner_ty,
+                            ..
+                        } = inner
+                        else {
+                            continue;
+                        };
+                        if code.params.contains_key(inner_id)
+                            || captured.iter().any(|(known, _, _)| known == inner_id)
+                        {
+                            continue;
+                        }
+                        // The caller's local is not in this expansion's slots: its type is the capture's.
+                        let descriptor = code::descriptor(inner_ty)?;
+                        field_signatures.push(descriptor.clone());
+                        parameter_signatures.push(descriptor.clone());
+                        captured.push((*inner_id, format!("${inner_name}$inlined"), descriptor));
+                        inlined_captures.push(*inner_id);
+                    }
+                }
+            }
             Capture::Local {
                 id, name: local, ..
             } => {
@@ -2697,7 +2731,13 @@ fn build_lambda_class<'a>(
         } else {
             field.as_str()
         };
-        slots.push(init.anonymous_parameter(parameter, descriptor, start));
+        // The copy's constructor lists no parameter of an inlined capture in its table (kotlinc's `<init>` of
+        // `MainKt$main$$inlined$subscribe$1` has `this` only; derived from kotlinc output, `subscribecap15u37i`).
+        if inlined_captures.contains(id) {
+            slots.push(init.unlisted_parameter(descriptor));
+        } else {
+            slots.push(init.anonymous_parameter(parameter, descriptor, start));
+        }
     }
     for ((_, field, descriptor), slot) in captured.iter().zip(&slots) {
         init.insn(Insn::Var(op::ALOAD, 0));
@@ -2925,6 +2965,13 @@ fn build_lambda_class<'a>(
                 crate::code::load_current_this(code)?;
             } else if let Some((_, key, ty)) = receivers.iter().find(|(at, _, _)| *at == index) {
                 crate::code::load_receiver(code, *key, ty)?;
+            } else if inlined_captures.contains(id) {
+                // The caller's local of an inlined argument's lambda is read in the caller's frame (its id is the
+                // caller's, which the expansion's own locals may share).
+                code.swap_with_caller();
+                let loaded = crate::code::load_local(code, *id);
+                code.swap_with_caller();
+                loaded?;
             } else {
                 crate::code::load_local(code, *id)?;
             }
