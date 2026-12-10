@@ -2478,9 +2478,17 @@ fn build_lambda_class<'a>(
     let (generic_parameters_ty, generic_ret) = function_types(&lambda_ty)?;
     let interface = lambda_interface(lambda, &lambda_ty)?;
     let interface_name = interface[1..interface.len() - 1].to_owned();
+    // A parameter of type `Nothing` is `java.lang.Void`, as kotlinc declares it (`invoke(Ljava/lang/Void;)`).
+    // Kotlin: compiler/ir/backend.jvm/src/org/jetbrains/kotlin/backend/jvm/mapping/MethodSignatureMapper.kt:mapType (derived from kotlinc output, probe `j2`)
     let descriptors = parameters
         .iter()
-        .map(code::descriptor)
+        .map(|ty| {
+            if code::is_nothing(ty) {
+                Ok("Ljava/lang/Void;".to_owned())
+            } else {
+                code::descriptor(ty)
+            }
+        })
         .collect::<Result<Vec<_>, _>>()?;
     // A class lambda's `invoke` overrides the generic `FunctionN.invoke`, so its primitive result is the
     // wrapper (`invoke(I)Integer`), and a `Unit` result is `void` (`invoke(I)V`). Derived from kotlinc
@@ -2846,11 +2854,40 @@ fn build_lambda_class<'a>(
             op::ACC_FINAL | op::ACC_SUPER
         },
         name: name.clone(),
-        signature: (public || value)
+        // A class lambda with a `Nothing` result has no generic signature: its supertype has `Nothing` in an
+        // `out` position (`hasNothingInNonContravariantPosition`). A `Nothing` parameter is `in`, so its
+        // signature is written (`Function1<*Ljava/lang/Integer;>`, derived from kotlinc output, probe `j2`).
+        // Kotlin: compiler/ir/backend.jvm/src/org/jetbrains/kotlin/backend/jvm/mapping/IrTypeMapper.kt:writeGenericType
+        signature: (public || value || !code::is_nothing(&ret))
             .then(|| {
                 let supertype = match &lambda.sam {
                     Some((owner, _)) => {
                         sam_supertype(facades, &owner.internal_name(), &interface_name)
+                    }
+                    // A `Nothing` parameter is `in Nothing`, which kotlinc writes as `*` (derived from kotlinc
+                    // output, probe `j2`: `Function1<*Ljava/lang/Integer;>`).
+                    None if parameters.iter().any(code::is_nothing) => {
+                        // A type argument is a wrapper or a reference (`Int` is `Integer`).
+                        let argument = |ty: &Type| -> Result<String, String> {
+                            let text =
+                                code::generic_argument_descriptor(ty, &code.type_names, facades)?;
+                            Ok(if text.starts_with(['L', '[']) {
+                                text
+                            } else {
+                                boxed(&text)
+                            })
+                        };
+                        let mut text = format!("Ljava/lang/Object;L{interface_name}<");
+                        for parameter in &parameters {
+                            if code::is_nothing(parameter) {
+                                text.push('*');
+                            } else {
+                                text.push_str(&argument(parameter)?);
+                            }
+                        }
+                        text.push_str(&argument(&ret)?);
+                        text.push_str(">;");
+                        text
                     }
                     None => format!(
                         "Ljava/lang/Object;{}",
@@ -2944,6 +2981,11 @@ fn build_lambda_class<'a>(
             &name,
             reified || signature_reifies,
         );
+    }
+    // The outer class lists the lambda's class even where its code is dead (after `TODO()`, `f<Nothing, Int>(TODO()) { 1 }`),
+    // as kotlinc's class file does: the class is generated when the lambda is met (derived from kotlinc output, probe `j2`).
+    if !code.inline_refs.contains(&name) {
+        code.inline_refs.push(name.clone());
     }
     facades.add_synthetic(class);
 

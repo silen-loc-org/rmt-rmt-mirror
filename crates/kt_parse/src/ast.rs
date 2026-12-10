@@ -231,6 +231,8 @@ pub struct Accessor {
     pub return_type: Option<TypeRef>,
     pub body: Option<FunctionBody>,
     pub line: u32,
+    /// The line of the last token of the accessor (the end of an expression body).
+    pub end_line: u32,
 }
 
 #[derive(Debug, Clone, PartialEq)]

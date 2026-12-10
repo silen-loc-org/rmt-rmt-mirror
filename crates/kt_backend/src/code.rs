@@ -281,6 +281,11 @@ pub(crate) struct BackingField {
 /// The instructions of a method under construction.
 #[derive(Default)]
 pub struct Code<'a> {
+    /// The line entry (label, line) that a declaration's empty array (`val s = sortedSetOf<String>()`) would
+    /// start: kotlinc writes that line at the call that takes the array, not before it (`insn`).
+    pub(crate) pending_invoke_line: Option<(usize, u32)>,
+    /// Whether the statement being lowered is a declaration (`Statement::Local`), see `pending_invoke_line`.
+    pub(crate) declaring_local: bool,
     /// The state of a `tailrec` function's body: its loop head and tail calls (`tailrec.rs`).
     pub(crate) tailrec: Option<crate::tailrec::TailRec<'a>>,
     /// The backing field of a custom setter: its block's `field` local is read and stored as the field,
@@ -579,6 +584,9 @@ pub struct Code<'a> {
     /// Set by `push_argument` for a value given to an erased parameter (`to(A, B)`'s `Object`): the
     /// generic result of an inline call there is not cast to its class (`erased_result`).
     pub(crate) erased_argument: bool,
+    /// Set by an inline expansion for a module value class given directly to a type parameter of the inlined
+    /// user function: `push_argument` leaves it unboxed (kotlinc substitutes the type argument in the body).
+    pub(crate) inline_unboxed_argument: bool,
     /// Set by `platform_equality` for a local of a platform type compared with a primitive: the local is
     /// read as its wrapper, without the unboxing a read does (the `null` test needs the wrapper).
     pub(crate) keep_platform_wrapper: bool,
@@ -628,6 +636,11 @@ pub struct Code<'a> {
     /// The `var` locals written inside an inlined lambda (not shared): kotlinc stores their zero value before
     /// their initializer (derived from kotlinc output, row 15r44c1). Set from `Local::inline_referenced` by `set_names`.
     pub(crate) defaulted_locals: HashSet<LocalId>,
+    /// The `val` locals whose initializer is a call. kotlinc checks a `val` of this kind on an `as` to a non-null type
+    /// (`checkNotNull`), but not a constructor's value nor a parameter (derived from kotlinc output, probes `h1`, `h4`).
+    /// Set by the local's declaration, the `val`s by `set_names`.
+    pub(crate) val_locals: HashSet<LocalId>,
+    pub(crate) call_vals: HashSet<LocalId>,
     /// Whether the increment lowered next is the last statement of an inlined lambda whose value is discarded (its
     /// postfix keeps the old value in a temporary, row 15r44c).
     pub(crate) inline_tail_increment: bool,
@@ -1931,6 +1944,18 @@ impl<'a> Code<'a> {
     }
 
     pub fn insn(&mut self, insn: Insn) {
+        if let Some((label, line)) = self.pending_invoke_line
+            && matches!(insn, Insn::Method(..))
+        {
+            self.pending_invoke_line = None;
+            // The entry the array would start is replaced by the entry at the call.
+            if let Some(index) = self.lines.iter().position(|(found, _)| *found == label)
+                && self.pinned_line != Some(index)
+            {
+                self.lines.remove(index);
+            }
+            self.line(line);
+        }
         // kotlinc compiles a source inline function in its own class's codegen and copies its
         // bytecode, so the caller lists no `InnerClasses` entry for a class that only the body names
         // (`LensGet$Companion` in `ZipkinTraces`), as for a library body.
@@ -2234,6 +2259,12 @@ impl<'a> Code<'a> {
             .iter()
             .enumerate()
             .filter(|(_, local)| local.shared)
+            .map(|(index, _)| index as LocalId)
+            .collect();
+        self.val_locals = locals
+            .iter()
+            .enumerate()
+            .filter(|(_, local)| matches!(local.kind, kt_front::fir::LocalKind::Val))
             .map(|(index, _)| index as LocalId)
             .collect();
         self.defaulted_locals = locals
@@ -4601,6 +4632,29 @@ pub fn is_module_value_class(ty: &Type) -> bool {
     matches!(ty, Type::Class { id, .. } if VALUE_CLASSES.with(|table| table.borrow().contains_key(&id.internal_name())))
 }
 
+/// The underlying descriptor of a non-null value class of the module given directly to a type parameter of an
+/// inlined user function (`twice(Sku("a")) { .. }` with `inline fun <T> twice(t: T, ..)`). kotlinc inlines the
+/// body with the type argument substituted, so the value stays its underlying value in the body's locals and
+/// is boxed only where it is passed as an `Object` (derived from kotlinc output, probe `e10p1`).
+pub fn inline_unboxed_underlying(parameter: &ValueParam, value: &Expr<'_>) -> Option<String> {
+    match (&parameter.ty, value.ty()) {
+        (
+            Type::Param { .. },
+            ty @ Type::Class {
+                nullable: false, ..
+            },
+        ) if parameter.vararg_element.is_none() && is_module_value_class(&ty) => {
+            // Only a reference underlying (`String`) is lowered here: a primitive one (`Int`, `Long`) is kotlinc's
+            // boxed `Qty` in the body's locals (`id(q)`: `box-impl; astore`), not yet written (row 15u39e10b).
+            match &ty {
+                Type::Class { id, .. } => value_class_underlying(id).filter(|d| d.starts_with('L')),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
 /// Whether a type is a non-null value class of the module: its values are the underlying value.
 pub fn is_value_class_type(ty: &Type) -> bool {
     matches!(ty, Type::Class { id, nullable: false, .. } if value_class_underlying(id).is_some())
@@ -4610,6 +4664,21 @@ pub fn is_value_class_type(ty: &Type) -> bool {
 /// class over an `Object`, which is a reference like any other, so it is not one.
 pub fn is_primitive_value_class(ty: &Type) -> bool {
     is_value_class_type(ty) && descriptor(ty).is_ok_and(|d| !d.starts_with(['L', '[']))
+}
+
+/// A value class type, nullable or not: a nullable one is boxed, as its `Object` value.
+pub fn is_any_value_class(ty: &Type) -> bool {
+    matches!(ty, Type::Class { id, .. } if value_class_underlying(id).is_some())
+}
+
+/// A value class over an array (`Row3(val v: IntArray)`), which a local of another type boxes as a primitive one does.
+pub fn is_array_value_class(ty: &Type) -> bool {
+    is_value_class_type(ty) && descriptor(ty).is_ok_and(|d| d.starts_with('['))
+}
+
+/// Whether `declared` is the class of the value class `ty`, nullable or not (`val n: W? = W("cd")`).
+pub fn same_value_class(declared: &Type, ty: &Type) -> bool {
+    matches!((declared, ty), (Type::Class { id: a, .. }, Type::Class { id: b, .. }) if a == b)
 }
 
 /// Sets the upper bounds of the type parameters of the module, by id, for their erasure.
@@ -6695,10 +6764,16 @@ fn expression_inner<'a>(
                 // A boxed value class (`Duration?`) smart cast to its non-null type is unboxed with the
                 // class's `unbox-impl`, not with its underlying wrapper (derived from kotlinc output:
                 // `req.maxAge?.let { age > it }` reads `Duration.unbox-impl()J`).
+                // A value class read through `is` (`x is Flags` then `x.bits`) is the erased `Object`, which is cast
+                // to the class first (`checkcast Flags; unbox-impl`, derived from kotlinc output, fixture `isvalue15u40b`).
                 if let Type::Class { id, nullable: false, .. } = target
                     && value_class_underlying(id).as_deref() == Some(wanted.as_str())
-                    && pushed == format!("L{};", id.internal_name())
+                    && (pushed == format!("L{};", id.internal_name())
+                        || pushed == OBJECT_DESCRIPTOR)
                 {
+                    if pushed == OBJECT_DESCRIPTOR {
+                        code.insn(Insn::Type(op::CHECKCAST, id.internal_name()));
+                    }
                     code.insn(Insn::Method(
                         op::INVOKEVIRTUAL,
                         id.internal_name(),
@@ -6733,6 +6808,21 @@ fn expression_inner<'a>(
             "line {}: a `kotlin.Result` cast to another type is not boxed yet (row 15u39c4)",
             expr.line()
         )),
+        // `l as Any` of a value class is boxed by kotlinc, which is not lowered yet (row 15u40f).
+        Expr::TypeOp {
+            operator: kt_front::fir::TypeOperator::As | kt_front::fir::TypeOperator::SafeAs,
+            operand,
+            target,
+            ..
+        } if is_any_value_class(&operand.ty())
+            && !is_value_class_type(target)
+            && !matches!(target, Type::Param { .. }) =>
+        {
+            Err(format!(
+                "line {}: a value class cast to another type is not boxed yet (row 15u40f)",
+                expr.line()
+            ))
+        }
         Expr::TypeOp {
             operator: kt_front::fir::TypeOperator::SafeAs,
             operand,
@@ -6817,6 +6907,9 @@ fn expression_inner<'a>(
             let operand_nullable = !matches!(operand.as_ref(), Expr::GetLocal { .. } | Expr::This { .. })
                 || matches!(operand.ty(), Type::Flexible(..))
                 || is_nullable(&operand.ty());
+            // A `val` of a non-null type whose initializer is a call is checked too (kotlinc, probe `h1`).
+            let call_checked = !wanted.starts_with('[')
+                && matches!(operand.as_ref(), Expr::GetLocal { id, .. } if code.call_vals.contains(id));
             match reified_operand(code, facades, target) {
                 // Kotlin: compiler/backend/src/org/jetbrains/kotlin/codegen/inline/ReifiedTypeInliner.kt:processReifyMarker
                 // (operation 1 is `AS`; the `checkcast Object` stays until inlining).
@@ -6950,8 +7043,16 @@ fn expression_inner<'a>(
                 }
                 return primitive_cast(code, facades, operand, target, &wanted, &pushed, operand_nullable);
             }
-            if !is_nullable(target) && operand_nullable {
-                code.op(op::DUP);
+            if !is_nullable(target) && (operand_nullable || call_checked) {
+                // A checked `val` is loaded again after the check (probe `h1`: `aload_0; ldc; checkNotNull; aload_0;
+                // checkcast Iterable`); any other value is duplicated.
+                let reload = match (operand.as_ref(), code.insns().last()) {
+                    (Expr::GetLocal { .. }, Some(Insn::Var(op::ALOAD, slot))) if call_checked => Some(*slot),
+                    _ => None,
+                };
+                if reload.is_none() {
+                    code.op(op::DUP);
+                }
                 code.insn(Insn::Ldc(Constant::String(format!(
                     "null cannot be cast to non-null type {}",
                     kotlin_name(target, code, facades)?
@@ -6963,6 +7064,9 @@ fn expression_inner<'a>(
                     "(Ljava/lang/Object;Ljava/lang/String;)V".to_owned(),
                     false,
                 ));
+                if let Some(slot) = reload {
+                    code.insn(Insn::Var(op::ALOAD, slot));
+                }
             }
             if pushed != wanted {
                 // An array's internal name is its descriptor (`[Ljava/lang/Object;`).
@@ -8306,7 +8410,7 @@ fn expression_inner<'a>(
             dispatch,
             extension,
             value,
-            ..
+            line,
         } => {
             set_property(
                 code,
@@ -8315,6 +8419,7 @@ fn expression_inner<'a>(
                 dispatch.as_deref(),
                 extension.as_deref(),
                 value,
+                *line,
             )?;
             Ok("V".to_owned())
         }
@@ -8400,8 +8505,8 @@ fn expression_inner<'a>(
             code.value_popped_bodies.truncate(popped_start);
             lowered
         }
-        Expr::SetLocal { id, value, .. } => {
-            set_local(code, facades, *id, value)?;
+        Expr::SetLocal { id, value, line } => {
+            set_local(code, facades, *id, value, *line)?;
             Ok("V".to_owned())
         }
         Expr::Break { loop_key, .. } => {
@@ -8602,6 +8707,25 @@ fn expression_inner<'a>(
         Expr::Return { value, line, .. } => {
             // A `kotlin.Result` returned as a type other than `Result` is boxed by kotlinc (`return r` of a function
             // that returns `Any` is `aload_0; box-impl; areturn`), which is not lowered yet (row 15u39c2).
+            // A value class returned from a method that returns another descriptor (`return l` in a function of
+            // return type `Any`) is boxed by kotlinc, which is not lowered yet (row 15u40f).
+            if !code.is_lambda
+                && let Some(value) = value.as_deref()
+                && is_any_value_class(&value.ty())
+                && !is_non_null_result(&value.ty())
+                && code.function_descriptor.rfind(')').is_some_and(|close| {
+                    // A nullable value class is its box (`LLabel;`), a non-null one its underlying value.
+                    let expected = match &value.ty() {
+                        Type::Class { id, nullable: true, .. } => Ok(format!("L{};", jvm_name(&id.internal_name()))),
+                        other => descriptor(other),
+                    };
+                    expected.is_ok_and(|expected| code.function_descriptor[close + 1..] != expected)
+                })
+            {
+                return Err(format!(
+                    "line {line}: a value class returned as another type is not boxed yet (row 15u40f)"
+                ));
+            }
             if !code.is_lambda
                 && !code.returns_result
                 && let Some(value) = value.as_deref()
@@ -12190,6 +12314,7 @@ fn set_property<'a>(
     dispatch: Option<&Expr<'a>>,
     extension: Option<&Expr<'a>>,
     value: &Expr<'a>,
+    line: u32,
 ) -> Result<(), String> {
     if let kt_front::fir::PropertyTarget::Property(symbol) = property
         && symbol.origin != Origin::Java
@@ -12197,7 +12322,7 @@ fn set_property<'a>(
     {
         // A property of a class set on a receiver read from a type parameter (`nested.value.value = 5` of
         // `Box<Box<Int>>`) is cast to the receiver's class by `set_source_property` (row 15u36i2).
-        return set_source_property(code, facades, symbol, owner, dispatch, value);
+        return set_source_property(code, facades, symbol, owner, dispatch, value, line);
     }
     // The other forms of a store on an erased receiver are not cast yet (row 15u36i2).
     if let Some(receiver) = dispatch
@@ -12210,7 +12335,7 @@ fn set_property<'a>(
         && matches!(symbol.origin, Origin::Source { .. })
         && let Owner::Package { .. } = &symbol.owner
     {
-        return set_package_property(code, facades, symbol, dispatch, extension, value);
+        return set_package_property(code, facades, symbol, dispatch, extension, value, line);
     }
     let kt_front::fir::PropertyTarget::JavaAccessor {
         setter: Some(setter),
@@ -12319,6 +12444,7 @@ fn set_source_property<'a>(
     owner: &ClassId,
     dispatch: Option<&Expr<'a>>,
     value: &Expr<'a>,
+    line: u32,
 ) -> Result<(), String> {
     let receiver =
         dispatch.ok_or_else(|| format!("the property {} needs a receiver", symbol.name))?;
@@ -12433,6 +12559,7 @@ fn set_source_property<'a>(
         load_setter_receiver(code, facades, receiver, owner)?;
         let pushed = expression(code, facades, value)?;
         checkcast_parameter(code, value, &pushed, &symbol.ty)?;
+        mark_store_line(code, value, line);
         code.insn(Insn::Field(
             op::PUTFIELD,
             owner_name,
@@ -12538,6 +12665,7 @@ fn set_package_property<'a>(
     dispatch: Option<&Expr<'a>>,
     extension: Option<&Expr<'a>>,
     value: &Expr<'a>,
+    line: u32,
 ) -> Result<(), String> {
     if dispatch.is_some() {
         return Err(format!(
@@ -12606,6 +12734,7 @@ fn set_package_property<'a>(
     }
     let pushed = expression(code, facades, value)?;
     checkcast_parameter(code, value, &pushed, &symbol.ty)?;
+    mark_store_line(code, value, line);
     // A private `lateinit` property is assigned in its own class only (fixture `lateinit15r19m`).
     // A top-level property with a custom setter is assigned through the setter, in its file too. A public
     // `lateinit` property is assigned through its setter, which kotlinc calls (fixture `lateinit15r19m`).
@@ -14849,6 +14978,7 @@ pub fn push_argument<'a>(
     index: usize,
     argument: &Argument<'a>,
 ) -> Result<bool, String> {
+    let unboxed_inline = std::mem::take(&mut code.inline_unboxed_argument);
     let value = match argument {
         Argument::Value(value) => value,
         Argument::Default => {
@@ -14873,6 +15003,22 @@ pub fn push_argument<'a>(
         } => &**operand,
         other => other,
     };
+    // A value class value given to a parameter of another class type (`takeAny(Label("p"))` with `Any?`) is boxed by
+    // kotlinc (`box-impl`), which is not lowered yet (row 15u40f). Library parameters are left as they are.
+    if matches!(function.origin, Origin::Source { .. })
+        && is_any_value_class(&value.ty())
+        && !is_primitive_value_class(&value.ty())
+        && !is_array_value_class(&value.ty())
+        && !is_non_null_result(&value.ty())
+        && function.params.get(index).is_some_and(|parameter| {
+            matches!(&parameter.ty, Type::Class { id, .. } if value_class_underlying(id).is_none())
+        })
+    {
+        return Err(format!(
+            "{}: a value class given to a parameter of another class type is not boxed yet (row 15u40f)",
+            function.name
+        ));
+    }
     // Platform `Int!` values given to an erased type parameter (`listOf(m.get(k))`, `id(local)`): kotlinc passes a
     // call's value unread and unboxes and reboxes a local, which is not lowered yet (row 15s4i17).
     if let Some(parameter) = function.params.get(index)
@@ -14990,6 +15136,7 @@ pub fn push_argument<'a>(
     // A value class passed for a type parameter (`listOf(Name("a"))`) is boxed (`box-impl`).
     if let Some(parameter) = function.params.get(index)
         && matches!(parameter.ty, Type::Param { .. })
+        && !unboxed_inline
         && let Type::Class {
             id,
             nullable: false,
@@ -15604,6 +15751,17 @@ fn flatten_array_of_spreads<'s, 'a>(
     }
 }
 
+/// The element descriptor of a `vararg` whose elements are `null` (`listOf(null, null)`, a `Nothing?`):
+/// kotlinc makes the array of `java/lang/Void`, not of the `V` of `Nothing` (derived from kotlinc 2.4.21
+/// output: `anewarray java/lang/Void` for `listOf(null, null)`).
+fn nothing_as_void(descriptor: String) -> String {
+    if descriptor == "V" {
+        "Ljava/lang/Void;".to_owned()
+    } else {
+        descriptor
+    }
+}
+
 /// The array of a `vararg` parameter: an empty one is `anewarray` of no elements; otherwise the
 /// array is kept in a temporary while each element is stored, as kotlinc does. Reference elements
 /// only; spread arguments (`*array`) are not lowered yet.
@@ -15666,7 +15824,7 @@ pub(crate) fn vararg_array<'a>(
         if let Some(class) = value_class_element(inferred) {
             class
         } else {
-            let wanted = descriptor(inferred)?;
+            let wanted = nothing_as_void(descriptor(inferred)?);
             if wanted.starts_with('L') || wanted.starts_with('[') {
                 wanted
             } else {
@@ -15676,7 +15834,7 @@ pub(crate) fn vararg_array<'a>(
     } else if matches!(element, Type::Param { .. }) {
         match elements.first() {
             Some((_, first)) => {
-                let wanted = descriptor(&first.ty())?;
+                let wanted = nothing_as_void(descriptor(&first.ty())?);
                 for (_, value) in elements {
                     if descriptor(&value.ty())? != wanted {
                         return Err(format!(
@@ -15731,6 +15889,16 @@ pub(crate) fn vararg_array<'a>(
         }
     };
     if elements.is_empty() {
+        // The line that starts the statement is written at the call that takes the empty array, not before the
+        // array (derived from kotlinc output: `val out = sortedSetOf<String>()` has its line at the `invokestatic`,
+        // `arrayOf<String>()` likewise; probes `t1`, `t6`, `t7`, `t9` of target/scratch/p15u39t).
+        if code.declaring_local
+            && let Some(&(label, line)) = code.lines.last()
+            && matches!(code.insns.last(), Some(Insn::Label(found)) if *found == label)
+            && code.pinned_line != Some(code.lines.len() - 1)
+        {
+            code.pending_invoke_line = Some((label, line));
+        }
         code.push_int(0);
         new_array(code);
         return Ok(());
@@ -21080,7 +21248,13 @@ fn int_when<'a>(
     result: Option<&str>,
     subject_mark: Option<u32>,
 ) -> Result<(), String> {
-    code.alias(temporary, slot, "I");
+    // A `Char` local switched on as an `int` keeps its `Char` descriptor: the switch reads the local's slot, and the
+    // local is still read as a `char` (a template appends `append(C)`, row 15u39e2a). Derived from kotlinc output, probe `e2a`.
+    let descriptor = match code.slots.get(&temporary) {
+        Some((_, descriptor)) if descriptor == "C" => "C",
+        _ => "I",
+    };
+    code.alias(temporary, slot, descriptor);
     // The `when`'s line, marked after a stacked subject: a single case's `nop` carries it (kotlinc's
     // `visitWhen` emits the `nop` for `IrStatementOrigin.WHEN`; the entry keeps it from cleanup).
     let mark_subject = |code: &mut Code<'a>, single: bool| {
@@ -21661,6 +21835,13 @@ fn class_internal_name(ty: &Type) -> Result<String, String> {
     // for an `Array<*>` (derived from kotlinc output, row 15u36n: `when (x: Any) { is IntArray -> .. }`, fixture `isarr15u36n`).
     if descriptor.starts_with('[') {
         return Ok(descriptor);
+    }
+    // A value class is tested by its own class, its boxed form: `x is Label` is `instanceof Label`, not the
+    // `instanceof String` of its underlying value (derived from kotlinc 2.4.21 output, probe `t1`).
+    if let Type::Class { id, .. } = ty
+        && value_class_underlying(id).is_some()
+    {
+        return Ok(jvm_name(&id.internal_name()));
     }
     let descriptor = crate::lambda::boxed(&descriptor);
     descriptor
@@ -24139,7 +24320,14 @@ pub fn statement<'a>(
     statement: &Statement<'a>,
 ) -> Result<(), String> {
     let after_unit = std::mem::take(&mut code.after_unit);
+    // A declaration or a `return` (not an assignment) whose value starts with an empty array takes its line at the call.
+    code.declaring_local = matches!(
+        statement,
+        Statement::Local { .. } | Statement::Expr(Expr::Return { .. })
+    );
     let result = statement_after(code, facades, statement, after_unit);
+    code.declaring_local = false;
+    code.pending_invoke_line = None;
     code.after_unit = matches!(statement, Statement::Expr(expr) if is_unit(&expr.ty()));
     code.after_call_statement = matches!(
         statement,
@@ -24327,6 +24515,11 @@ fn statement_after<'a>(
             value: Some(value),
             line: declaration_line,
         } => {
+            // Only a call's value: a constant initializer makes the `val` a smart cast to its type, so the cast is no
+            // check (`val s: Any = "str"; s as String`, sweep `s75`).
+            if code.val_locals.contains(id) && matches!(value, Expr::Call { .. }) {
+                code.call_vals.insert(*id);
+            }
             // A `kotlin.Result` stored in a local of another type (`val a: Any? = r`) is boxed by kotlinc, which is
             // not lowered yet (row 15u39c3). A local of type `Result` is not boxed.
             if is_non_null_result(&value.ty())
@@ -24337,6 +24530,20 @@ fn statement_after<'a>(
             {
                 return Err(format!(
                     "line {declaration_line}: a `kotlin.Result` stored in a local of another type is not boxed yet (row 15u39c3)"
+                ));
+            }
+            // A value class stored in a local of another class type (`val a: Any = l`) is boxed by kotlinc, which is
+            // not lowered yet (row 15u40f). A local of the value class (or of a type parameter) is not boxed.
+            if is_any_value_class(&value.ty())
+                && !is_primitive_value_class(&value.ty())
+                && !is_array_value_class(&value.ty())
+                && code.types.get(id).is_some_and(|declared| {
+                    !matches!(declared, Type::Param { .. })
+                        && !same_value_class(declared, &value.ty())
+                })
+            {
+                return Err(format!(
+                    "line {declaration_line}: a value class stored in a local of another type is not boxed yet (row 15u40f)"
                 ));
             }
             // `val r: IntProgression = 0..n`: the declared type is wider than the initializer's `IntRange`, which
@@ -25248,11 +25455,21 @@ pub fn has_custom_setter(property: &kt_front::symbols::PropertySymbol<'_>) -> bo
         .is_some_and(|setter| setter.body.is_some())
 }
 
+/// The line of an assignment is written again at its store when its value is an `if` or a `when`: the store
+/// follows the branches, which may be on other lines (`cur = if (n < 2) n + 1` / `else n + 2`). A declaration
+/// is not (derived from kotlinc output, rows 15u39r, probes `r2`, `s4`, `r1b`).
+fn mark_store_line<'a>(code: &mut Code<'a>, value: &Expr<'a>, line: u32) {
+    if matches!(value, Expr::If { .. } | Expr::When { .. }) {
+        code.line(line);
+    }
+}
+
 fn set_local<'a>(
     code: &mut Code<'a>,
     facades: &Module<'a>,
     id: LocalId,
     value: &Expr<'a>,
+    line: u32,
 ) -> Result<(), String> {
     // `t = t?.plus("y")`, `t = t?.uppercase()`: a safe call on the local it assigns reads its receiver in place or
     // from a temporary, as in its value form (rows 15u36ah, 15u36ah1: `String.plus` and calls without arguments
@@ -25376,6 +25593,10 @@ fn set_local<'a>(
             "an assignment of {pushed} to {descriptor} is not lowered yet (row 15u4a)"
         ));
     }
+    // An assignment whose value is an `if` or a `when` that spans lines is on its own line again at the store, after
+    // the branches (`cur = if (n < 2) n + 1` / `else n + 2`: `line 4` at the `istore`). A declaration (`val x = if ..`)
+    // is not (derived from kotlinc output, rows 15u39r, probes `r2`, `s4`, `s5`).
+    mark_store_line(code, value, line);
     code.store(&descriptor, slot);
     Ok(())
 }

@@ -440,6 +440,29 @@ impl<'s, 'a> Checker<'s, 'a> {
                         })
                         .collect(),
                 );
+                // A smart-cast value also has its declared type's members: the smart cast is an intersection of
+                // both (`(logger as Iterable<String>).toList()` then `logger.prefix()` on a `Logger`). The cast
+                // type's members come first. Derived from kotlinc output, probe `h1`: a member of the declared
+                // type is called on the declared local without a `checkcast`.
+                if let Expr::TypeOp {
+                    operator: crate::fir::TypeOperator::SmartCast,
+                    operand,
+                    ..
+                } = value
+                {
+                    let declared = operand.as_ref().clone();
+                    let members = lookup::member_functions(self.session, &declared.ty(), name)?;
+                    levels.push(
+                        members
+                            .into_iter()
+                            .map(|member| Candidate {
+                                substitution: member.substitution,
+                                dispatch: Some(declared.clone()),
+                                ..plain(member.symbol)
+                            })
+                            .collect(),
+                    );
+                }
                 // An inner class constructed through this instance (`Outer(4).In()`, `this.In()`).
                 levels.push(self.inner_constructors(value, name)?);
                 // A member property of function type: `value.property(args)`.

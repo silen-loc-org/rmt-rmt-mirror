@@ -72,24 +72,73 @@ fn expand_with<'a>(
     // A value class of the module given to a type parameter of the inlined body is not boxed yet: the body
     // passed the underlying value where kotlinc boxes it (`twice(Sku("a")) { .. }` with `inline fun <T>
     // twice(t: T, f: (T) -> T)`: a `ClassCastException`; derived from kotlinc output), so it is refused
-    // (row 15u39e10), as `library::expand` does for a library call.
+    // (row 15u39e10a), as `library::expand` does for a library call.
     if !callee.type_params.is_empty() {
         let mentions = crate::library::mentions_module_value_class;
-        let in_args = args.iter().any(|argument| match argument {
-            Argument::Value(value) => mentions(&value.ty()),
-            _ => false,
-        });
+        // A value argument given directly to a type parameter is kept as its underlying value (lowered below); a
+        // lambda is inlined, so its function type's mention of the class is not a value of the call.
+        let unboxed = |index: usize, value: &Expr<'_>| {
+            callee
+                .params
+                .get(index)
+                .and_then(|parameter| code::inline_unboxed_underlying(parameter, value))
+                .is_some()
+        };
+        let in_args = args
+            .iter()
+            .enumerate()
+            .any(|(index, argument)| match argument {
+                Argument::Value(Expr::Lambda(_)) => false,
+                Argument::Value(value) => mentions(&value.ty()) && !unboxed(index, value),
+                _ => false,
+            });
+        let any_unboxed = args.iter().enumerate().any(
+            |(index, argument)| matches!(argument, Argument::Value(value) if unboxed(index, value)),
+        );
         // A type argument alone moves no value when the body takes none and returns no `T`
         // (`classOf<Id>()` reads only the reified class; fixture reifiedvalue15g6bi).
         let values_move = !callee.params.is_empty()
             || receiver.is_some()
             || matches!(callee.return_type, Type::Param { .. });
-        if (values_move && type_args.iter().any(mentions))
+        // A body that returns an `Object` other than the type parameter (`wrap(t) { it }: Any`) boxes the value
+        // inside the body, which is not lowered (row 15u39e10b).
+        let unboxed_result_only = any_unboxed
+            && !matches!(callee.return_type, Type::Param { .. })
+            && code::descriptor(&callee.return_type).is_ok_and(|d| d == "Ljava/lang/Object;");
+        // kotlinc boxes such a value at the argument store when the body returns it (`id(t) = t`: `t$iv` is an
+        // `Object`; `pick(a, b, c)`: `a$iv` is boxed, `b$iv` not). The rule is not measured, so it is refused.
+        let returned_unboxed = args
+            .iter()
+            .enumerate()
+            .any(|(index, argument)| match argument {
+                Argument::Value(value) => {
+                    unboxed(index, value)
+                        && body
+                            .parameters
+                            .get(index)
+                            .is_some_and(|id| returns_local(&body.body, &[*id]))
+                }
+                _ => false,
+            });
+        // Each refused shape names its row: a receiver (15u39e10d), a value the body returns (15u39e10b), a body
+        // that returns `Any` (15u39e10e), and any other shape (a primitive underlying, a type argument) (15u39e10c).
+        let row = if receiver.is_some_and(|r| mentions(&r.ty())) {
+            "15u39e10d"
+        } else if returned_unboxed {
+            "15u39e10b"
+        } else if unboxed_result_only {
+            "15u39e10e"
+        } else {
+            "15u39e10c"
+        };
+        if (values_move && !any_unboxed && type_args.iter().any(mentions))
             || receiver.is_some_and(|r| mentions(&r.ty()))
             || in_args
+            || unboxed_result_only
+            || returned_unboxed
         {
             return Err(format!(
-                "{}: an inline call over a value class of the module is not boxed yet (row 15u39e10)",
+                "{}: an inline call over a value class of the module is not boxed yet (row {row})",
                 callee.name
             ));
         }
@@ -236,7 +285,14 @@ fn expand_with<'a>(
                     .params
                     .get(index)
                     .ok_or_else(|| format!("{}: an argument has no parameter", callee.name))?;
-                let descriptor = code::parameter_descriptor(parameter)?;
+                // A module value class given to a type parameter of the body stays its underlying value (kotlinc
+                // inlines the substituted body, see `inline_unboxed_underlying`).
+                let unboxed = code::inline_unboxed_underlying(parameter, value);
+                let descriptor = match &unboxed {
+                    Some(underlying) => underlying.clone(),
+                    None => code::parameter_descriptor(parameter)?,
+                };
+                code.inline_unboxed_argument = unboxed.is_some();
                 // A reference on a line of its own has that line (its instance is read there).
                 if let Expr::CallableReference { line, .. } = value
                     && *line != 0
@@ -456,6 +512,24 @@ fn expand_with<'a>(
     code.user_inline_depth -= 1;
     code.lambda_anchor = anchor;
     let mut value = value?;
+    // A type parameter returned by the body whose argument is a value class kept unboxed (`pick(Sku(..), ..)`)
+    // is the underlying value: the body's `if` is typed `Object` by the erasure, but its value is the `String`.
+    if value == "Ljava/lang/Object;"
+        && let Type::Param { id: returned, .. } = &callee.return_type
+        && let Some(underlying) =
+            callee
+                .params
+                .iter()
+                .zip(args)
+                .find_map(|(parameter, argument)| match (&parameter.ty, argument) {
+                    (Type::Param { id, .. }, Argument::Value(v)) if id == returned => {
+                        code::inline_unboxed_underlying(parameter, v)
+                    }
+                    _ => None,
+                })
+    {
+        value = underlying;
+    }
     // The body's value is coerced to the function's return type inside the body, as the function's
     // own bytecode does (`LensBuilder.required$default` returns `Lens`, `composite` a `BiDiLens`).
     // Kotlin: compiler/ir/backend.jvm/codegen/src/org/jetbrains/kotlin/backend/jvm/codegen/PromisedValue.kt:materializeAt
@@ -823,13 +897,24 @@ pub fn invoke_lambda<'a>(
                     "a default or vararg argument of a lambda is not lowered yet".to_owned(),
                 );
             };
-            let descriptor = match expression(code, facades, value) {
+            let mut descriptor = match expression(code, facades, value) {
                 Ok(descriptor) => descriptor,
                 Err(error) => {
                     code.operands.truncate(operands_before);
                     return Err(error);
                 }
             };
+            // A value of a type parameter (`Object`) given to a lambda parameter of a primitive type (`it: Double`
+            // when `T := Double`) is unboxed as it is pushed, `checkcast Number; doubleValue` (derived from kotlinc
+            // output, probe `inv`: an inline `f(x)` with `f: (T) -> R`, `T := Double`).
+            if descriptor == "Ljava/lang/Object;"
+                && let Some(wanted) = parameter_types.get(index)
+                && let Ok(wanted) = code::descriptor(wanted)
+                && wanted.len() == 1
+                && wanted != "V"
+            {
+                descriptor = crate::lambda::unbox_result(code, &wanted)?;
+            }
             code.operands.push(descriptor.clone());
             evaluated.push((index, descriptor));
         }
@@ -1138,6 +1223,23 @@ fn inline_tail<'b, 'a>(body: &'b Expr<'a>) -> Option<&'b Expr<'a>> {
             _ => None,
         },
         other => Some(other),
+    }
+}
+
+/// Whether an inline body's value is one of the locals (the parameter itself, or a branch of an `if` or a `return`).
+fn returns_local(expr: &Expr<'_>, locals: &[LocalId]) -> bool {
+    match expr {
+        Expr::GetLocal { id, .. } => locals.contains(id),
+        Expr::If {
+            then,
+            otherwise: Some(otherwise),
+            ..
+        } => returns_local(then, locals) || returns_local(otherwise, locals),
+        Expr::Return {
+            value: Some(value), ..
+        } => returns_local(value, locals),
+        Expr::Block { .. } => inline_tail(expr).is_some_and(|tail| returns_local(tail, locals)),
+        _ => false,
     }
 }
 

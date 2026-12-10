@@ -785,6 +785,20 @@ fn lambda_with<'a>(
     boxed_inputs: bool,
     boxed_result: bool,
 ) -> Result<String, String> {
+    // A lambda that takes a value class over a primitive (`{ it.n }` for `(Step) -> Int`, `Step(Int)`): kotlinc
+    // keeps the value class in the method's descriptor (`main$lambda$0(Step)`) and unboxes at each use; the
+    // underlying type is written here,
+    // which fails when a generic call passes the boxed value (`app(Step(2)) { .. }`, ClassCastException). Refused
+    // (row 15u40e), not written with the wrong descriptor.
+    if let Ok((params, _)) = function_types(&lambda.ty)
+        && params.iter().any(code::is_primitive_value_class)
+        && !lambda.from_reference
+    {
+        return Err(format!(
+            "{}: a lambda with a value class parameter is not lowered yet (row 15u40e)",
+            code.function_name
+        ));
+    }
     // A suspend lambda (`sequence { yield(1) }`) is a state machine class, which only the shapes of its
     // rows build; the others are refused naming the row.
     // Kotlin: compiler/backend/src/org/jetbrains/kotlin/codegen/coroutines/CoroutineTransformerMethodVisitor.kt
@@ -959,7 +973,10 @@ fn lambda_with<'a>(
             if code::value_class_underlying(id).is_some_and(|u| u.starts_with('L') || u.starts_with('[')))
     };
     if class_form
-        && (code::is_nothing(&ret) || params.iter().any(value_conflict) || value_conflict(&ret))
+        && (code::is_nothing(&ret)
+            || params.iter().any(code::is_nothing)
+            || params.iter().any(value_conflict)
+            || value_conflict(&ret))
     {
         return crate::reference::nothing_lambda_class(code, facades, lambda, number, ordinal);
     }

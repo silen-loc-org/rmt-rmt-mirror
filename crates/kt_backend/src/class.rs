@@ -11,7 +11,7 @@ use kt_front::check::{CheckedClass, CheckedFunction};
 use kt_front::fir::{Capture, Expr};
 use kt_front::symbols::FunctionSymbol;
 use kt_front::symbols::{ClassKind, Modality, Origin, Owner, Visibility};
-use kt_front::types::{Type, Variance};
+use kt_front::types::{Type, TypeArg, Variance};
 use kt_metadata::{
     ABSTRACT_MODALITY, COMPANION_KIND, ConstructorSignature, DEFAULT_FLAGS, DELEGATION_MEMBER,
     ENUM_HAS_ENTRIES, ENUM_KIND, FUN_INTERFACE, FunctionSignature, INTERFACE_JVM_FLAGS,
@@ -7399,27 +7399,37 @@ pub fn default_impls<'a>(
         let signature =
             default_impls_signature(&function.symbol, &receiver_type, &class_scope, facades)?;
         let return_nullability = crate::facade::nullability(&function.symbol.return_type);
-        // A getter has no declaration of its own: its property's line is the method's.
+        // A getter has no declaration of its own: the line of its `get` is the method's line, and its
+        // expression's line is the line of the `areturn` when that differs (derived from kotlinc output:
+        // the forwarder of `get() = ..` split over lines, probes `v6`, `v7`, `target/scratch/p15u39o`).
+        let getter = symbol.properties.iter().find(|property| {
+            crate::mangle::getter_name(&property.name, &property.ty) == function.symbol.name
+        });
+        let getter_line = getter.and_then(|property| {
+            property
+                .declaration
+                .and_then(|d| d.getter.as_ref().map(|accessor| accessor.line))
+                .or_else(|| property.declaration.map(|d| d.line))
+        });
         let line = function
             .symbol
             .declaration
             .map(|declaration| declaration.line)
-            .or_else(|| {
-                symbol
-                    .properties
-                    .iter()
-                    .find(|property| {
-                        crate::mangle::getter_name(&property.name, &property.ty)
-                            == function.symbol.name
-                    })
-                    .map(|property| property.declaration.map_or(checked.line, |d| d.line))
-            })
+            .or(getter_line)
             .unwrap_or(checked.line);
-        let end_line = function
-            .symbol
-            .declaration
-            .filter(|d| d.end_line > d.line)
-            .map(|d| d.end_line);
+        let end_line = match function.symbol.declaration {
+            Some(d) => (d.end_line > d.line).then_some(d.end_line),
+            // An expression body's `areturn` is on the line where the expression ends (a block body's
+            // `return` is written on its statement, not here).
+            None if getter.is_some() && !matches!(function.body.body, Some(Expr::Block { .. })) => {
+                getter
+                    .and_then(|property| property.declaration)
+                    .and_then(|d| d.getter.as_ref())
+                    .map(|accessor| accessor.end_line)
+                    .filter(|end| *end != line)
+            }
+            None => None,
+        };
         let mut method = default_impls_method(
             &interface,
             &code::method_name(&function.symbol),
@@ -8086,6 +8096,37 @@ fn class_signature(
     Ok(Some(text))
 }
 
+/// Whether a supertype has `Nothing` as an argument in a position that is not `in` (`Box<Nothing>` of `Box<out T>`).
+/// Derived from kotlinc output (probe `j2`: `Bad : Box<Nothing>` has no `Signature`).
+fn has_nothing_out(ty: &Type, facades: &Module<'_>) -> bool {
+    let Type::Class { id, args, .. } = ty else {
+        return false;
+    };
+    let class = facades.class_variance(id);
+    args.iter().enumerate().any(|(index, argument)| {
+        let TypeArg::Type(projection, argument) = argument else {
+            return false;
+        };
+        let declared = class
+            .parameters
+            .get(index)
+            .copied()
+            .unwrap_or(Variance::Invariant);
+        let effective = if declared == Variance::Invariant || *projection == declared {
+            if declared == Variance::Invariant {
+                *projection
+            } else {
+                declared
+            }
+        } else if *projection == Variance::Invariant {
+            declared
+        } else {
+            Variance::Out
+        };
+        effective != Variance::In && code::is_nothing(argument)
+    })
+}
+
 fn supertype_signature(
     superclass: &str,
     supertypes: &[Type],
@@ -8098,17 +8139,21 @@ fn supertype_signature(
             |ty| matches!(ty, Type::Class { id, .. } if facades.is_interface(&id.internal_name())),
         )
         .collect();
-    // A generic superclass (`Factory<String>`) is written in the signature as well.
+    // A generic superclass (`Factory<String>`) is written in the signature as well. A supertype with `Nothing`
+    // in an `out` position (`Box<Nothing>` of `Box<out T>`) is written as its class, without arguments.
+    // Kotlin: compiler/ir/backend.jvm/src/org/jetbrains/kotlin/backend/jvm/mapping/IrTypeMapper.kt:writeGenericType
     let generic_superclass = supertypes.iter().find(|ty| {
         matches!(ty, Type::Class { id, args, .. }
             if !facades.is_interface(&id.internal_name())
                 && id.internal_name() != "kotlin/Any"
                 && !args.is_empty())
+            && !has_nothing_out(ty, facades)
     });
     if generic_superclass.is_none()
-        && !interfaces
-            .iter()
-            .any(|ty| matches!(ty, Type::Class { args, .. } if !args.is_empty()))
+        && !interfaces.iter().any(|ty| {
+            matches!(ty, Type::Class { args, .. } if !args.is_empty())
+                && !has_nothing_out(ty, facades)
+        })
     {
         return Ok(None);
     }
@@ -8117,7 +8162,14 @@ fn supertype_signature(
         None => format!("L{superclass};"),
     };
     for ty in interfaces {
-        text.push_str(&code::supertype_generic(ty, scope, Some(facades))?);
+        if has_nothing_out(ty, facades) {
+            let Type::Class { id, .. } = ty else {
+                continue;
+            };
+            text.push_str(&format!("L{};", code::jvm_name(&id.internal_name())));
+        } else {
+            text.push_str(&code::supertype_generic(ty, scope, Some(facades))?);
+        }
     }
     Ok(Some(text))
 }
@@ -9957,13 +10009,24 @@ fn override_bridges(
             }
         }
         let erased = code::function_descriptor(overridden)?;
-        let method = code::method_name(own);
+        // The bridge has the overridden member's name, not the override's: an override that takes a value
+        // class is mangled (`map-nM0gMns(String)`), its bridge is `map(Object)`, as kotlinc writes it (derived
+        // from kotlinc 2.4.21 output, `class Parse : Mapper<Raw, Int>` with `Raw` a value class).
+        let method = code::method_name(overridden);
         if erased == target
             || methods
                 .iter()
                 .any(|known| known.name == method && known.descriptor == erased)
         {
             continue;
+        }
+        // A bridge that takes a value class parameter unboxes it (`checkcast Raw; unbox-impl`), which is not
+        // lowered yet: refused, not written with the underlying type's cast (row 15u40c).
+        if own.params.iter().any(|p| code::is_value_class_type(&p.ty)) {
+            return Err(format!(
+                "{}: a bridge of an override that takes a value class parameter is not lowered yet (row 15u40c)",
+                own.name
+            ));
         }
         // The bridge's parameters are copies of the overridden member's (`copyParametersWithErasure(this, bridge.overridden)`
         // in upstream `BridgeLowering.kt:addBridge`), so their local names are the overridden member's: `p0`, `p1` for a Java one.

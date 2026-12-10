@@ -3431,6 +3431,17 @@ pub fn lower_function<'a>(
                     code::closing_line_of(&mut code, expression);
                     code.op(op::RETURN);
                 }
+            } else if crate::code::is_any_value_class(&expression.ty())
+                && !crate::code::is_non_null_result(&expression.ty())
+                && !crate::code::same_value_class(&symbol.return_type, &expression.ty())
+                && !matches!(symbol.return_type, kt_front::types::Type::Param { .. })
+            {
+                // A value class body of a function that returns another type (`fun f(l: Label?): Any? = l`) is boxed
+                // by kotlinc, which is not lowered yet (row 15u40f).
+                return Err(format!(
+                    "{}: a value class body of a function that returns another type is not boxed yet (row 15u40f)",
+                    symbol.name
+                ));
             } else if crate::code::is_non_null_result(&expression.ty())
                 && !crate::code::is_non_null_result(&symbol.return_type)
             {

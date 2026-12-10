@@ -892,6 +892,7 @@ impl Parser {
                     return_type: None,
                     body: None,
                     line,
+                    end_line: line,
                 },
             ));
         }
@@ -935,6 +936,7 @@ impl Parser {
                 return_type,
                 body,
                 line,
+                end_line: self.last_line(),
             },
         ))
     }

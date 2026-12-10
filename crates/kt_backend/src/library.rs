@@ -3812,7 +3812,7 @@ pub fn expand<'a>(
     // `xs.filter { .. }` over `List<Sku>`, `q.let { it }`) must be boxed with `box-impl` wherever the body sees
     // it as `T`, and unboxed where the lambda reads it. The expansion passes the underlying value instead (it
     // printed `a` where kotlinc prints `Sku(code=a)`, and a `VerifyError` for `fold` over a value class over
-    // `Int`; derived from kotlinc output, sweep `c01`), so it is refused (row 15u39e10).
+    // `Int`; derived from kotlinc output, sweep `c01`), so it is refused (row 15u39e10a).
     if !function.type_params.is_empty() {
         let mentions = |ty: &Type| mentions_module_value_class(ty);
         let in_args = args.iter().any(|argument| match argument {
@@ -3822,7 +3822,7 @@ pub fn expand<'a>(
         if type_args.iter().any(mentions) || receiver.is_some_and(|r| mentions(&r.ty())) || in_args
         {
             return Err(format!(
-                "{}: an inline library call over a value class of the module is not boxed yet (row 15u39e10)",
+                "{}: an inline library call over a value class of the module is not boxed yet (row 15u39e10a)",
                 function.name
             ));
         }

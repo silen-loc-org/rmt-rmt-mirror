@@ -144,6 +144,15 @@ pub fn value_class<'a>(
             "value class {name}: only public final classes over a non-null String, Long, Int or IntArray are lowered yet, and a companion only over a String (row 15u39e3)"
         ));
     }
+    // A value class that implements an interface (`Comparable<Priority>`) needs the interface on the boxed class
+    // and an instance method per override, which are not lowered yet: refused (row 15u40d).
+    if symbol.supertypes.iter().any(|supertype| {
+        !matches!(supertype, Type::Class { id, .. } if id.internal_name() == "kotlin/Any")
+    }) {
+        return Err(format!(
+            "value class {name}: a value class that implements an interface is not lowered yet (row 15u40d)"
+        ));
+    }
     // An override of `equals` or `hashCode` is not lowered yet. An override of `toString` is the class's
     // static `toString-impl` in place of the synthesized one (derived from kotlinc output, `Heading` of
     // the sweep program `c35`: the user's body is `toString-impl(I)`, the instance `toString()` calls it).
