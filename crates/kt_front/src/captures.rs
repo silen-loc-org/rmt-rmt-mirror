@@ -515,6 +515,19 @@ pub fn refuse_shared_writes(body: &mut Body<'_>) -> Result<(), String> {
     if let Some(value) = &body.body {
         scan.expr(value);
     }
+    // A `lateinit` local that a closure captures is kept in a `Ref` cell with its check (row 15u40k1), not lowered yet; so is one an inline lambda writes or reads (`inline_references`).
+    for id in scan.captured.iter().chain(&scan.inline_references) {
+        if body
+            .locals
+            .get(*id as usize)
+            .is_some_and(|local| local.lateinit)
+        {
+            return Err(
+                "a lateinit local captured by a closure is not lowered yet (row 15u40k1)"
+                    .to_owned(),
+            );
+        }
+    }
     for id in &scan.captured {
         if let Some(local) = body.locals.get_mut(*id as usize)
             && local.kind == LocalKind::Var

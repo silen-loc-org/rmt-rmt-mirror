@@ -5,7 +5,7 @@
 
 use kt_asm::opcodes as op;
 use kt_asm::symbols::Constant;
-use kt_asm::tree::{ClassNode, FieldNode, Insn};
+use kt_asm::tree::{ClassNode, FieldNode, Insn, MethodNode};
 use kt_front::check::CheckedClass;
 use kt_front::symbols::{Modality, Visibility};
 use kt_front::types::Type;
@@ -144,15 +144,21 @@ pub fn value_class<'a>(
             "value class {name}: only public final classes over a non-null String, Long, Int or IntArray are lowered yet, and a companion only over a String (row 15u39e3)"
         ));
     }
-    // A value class that implements an interface (`Comparable<Priority>`) needs the interface on the boxed class
-    // and an instance method per override, which are not lowered yet: refused (row 15u40d).
+    // A value class that implements an interface other than `Comparable` needs its members lowered as the
+    // interface's (default methods, property getters), which is not lowered yet: refused (row 15u40d).
+    // `Comparable<Self>` is lowered: the boxed class implements it, and its `compareTo` bridge unboxes the
+    // argument (derived from kotlinc 2.4.21 output, fixture `comparable15u40d`: `compareTo(Object)I` calls `compareTo-90DV6F4(I)I`).
     if symbol.supertypes.iter().any(|supertype| {
-        !matches!(supertype, Type::Class { id, .. } if id.internal_name() == "kotlin/Any")
+        !matches!(supertype, Type::Class { id, .. } if matches!(id.internal_name().as_str(), "kotlin/Any" | "kotlin/Comparable"))
     }) {
         return Err(format!(
-            "value class {name}: a value class that implements an interface is not lowered yet (row 15u40d)"
+            "value class {name}: a value class that implements an interface other than Comparable is not lowered yet (row 15u40d)"
         ));
     }
+    let (interfaces, interface_metadata) =
+        crate::class::interface_supertypes_in(&symbol.supertypes, facades, &[], &[])?;
+    let signature =
+        crate::class::class_signature("java/lang/Object", &symbol.supertypes, facades, &[], &[])?;
     // An override of `equals` or `hashCode` is not lowered yet. An override of `toString` is the class's
     // static `toString-impl` in place of the synthesized one (derived from kotlinc output, `Heading` of
     // the sweep program `c35`: the user's body is `toString-impl(I)`, the instance `toString()` calls it).
@@ -299,7 +305,23 @@ pub fn value_class<'a>(
                 function.symbol.name
             ));
         }
+        let wrapper = overrides_comparable(checked, function).then(|| {
+            let names: Vec<String> = function
+                .symbol
+                .params
+                .iter()
+                .map(|parameter| parameter.name.clone())
+                .collect();
+            let line = function
+                .symbol
+                .declaration
+                .map_or(0, |declaration| declaration.line);
+            instance_override(&name, property, descriptor, &method, &names, line)
+        });
         methods.push(method);
+        if let Some(wrapper) = wrapper {
+            methods.push(wrapper?);
+        }
         signatures.push(signature);
     }
 
@@ -943,7 +965,7 @@ pub fn value_class<'a>(
         &[],
         None,
         None,
-        &[],
+        &interface_metadata,
         0,
         Some(&constructor),
         &[],
@@ -968,13 +990,16 @@ pub fn value_class<'a>(
         facades.inner_outers(),
         0,
     );
+    // The bridges of the overrides of the interfaces come last (`compareTo(Object)I` after the members, derived from
+    // kotlinc output).
+    crate::class::override_bridges(checked, &name, &mut methods, false)?;
     Ok(ClassNode {
         version: JAVA_8_MAJOR_VERSION,
         access: op::ACC_PUBLIC | op::ACC_FINAL | op::ACC_SUPER,
         name,
-        signature: None,
+        signature,
         super_name: Some("java/lang/Object".to_owned()),
-        interfaces: Vec::new(),
+        interfaces,
         source_file: Some(source_file.to_owned()),
         source_debug: None,
         outer: None,
@@ -991,6 +1016,114 @@ pub fn value_class<'a>(
         fields,
         methods,
     })
+}
+
+/// Whether a member of a value class overrides `Comparable.compareTo`, which the boxed class implements.
+fn overrides_comparable(
+    checked: &CheckedClass<'_>,
+    function: &kt_front::check::CheckedFunction<'_>,
+) -> bool {
+    checked.overrides.iter().any(|(own, overridden)| {
+        std::rc::Rc::ptr_eq(own, &function.symbol)
+            && matches!(&overridden.owner, kt_front::symbols::Owner::Class(class) if class.internal_name() == "kotlin/Comparable")
+    })
+}
+
+/// The instance method of a value class's override of an interface member, which calls the static `-impl` method with
+/// the underlying value of `this` as its first argument. Derived from kotlinc 2.4.21 output (fixture `comparable15u40d`):
+/// `compareTo-90DV6F4(I)I` is `aload_0; getfield raw; iload_1; invokestatic compareTo-90DV6F4(II)I; ireturn`, `public`,
+/// on the first line of its body. A reference parameter is checked first, as the static method checks it
+/// (`checkNotNullParameter(other, "other")`, derived from kotlinc output, fixture `comparable15u40d`). An array one is not lowered yet
+/// (row 15u40d2).
+fn instance_override(
+    class: &str,
+    property: &str,
+    underlying: &str,
+    method: &MethodNode,
+    names: &[String],
+    line: u32,
+) -> Result<MethodNode, String> {
+    let parameters = crate::class::descriptor_parameters(&method.descriptor);
+    let (first, rest) = parameters.split_first().ok_or_else(|| {
+        format!(
+            "value class {class}: {} takes no underlying value",
+            method.name
+        )
+    })?;
+    if first != underlying || rest.iter().any(|parameter| parameter.starts_with('[')) {
+        return Err(format!(
+            "value class {class}: an override {} with an array parameter is not lowered yet (row 15u40d2)",
+            method.name
+        ));
+    }
+    let close = method.descriptor.rfind(')').unwrap_or(0);
+    let result = method.descriptor[close + 1..].to_owned();
+    let mut c = Code::default();
+    let start = c.new_label();
+    c.mark(start);
+    c.this_local(class, start);
+    let mut slots = Vec::new();
+    for (index, parameter) in rest.iter().enumerate() {
+        let fallback = format!("p{}", index + 2);
+        let local_name = names.get(index).unwrap_or(&fallback);
+        slots.push(c.anonymous_parameter(local_name, parameter, start));
+    }
+    for ((index, parameter), slot) in rest.iter().enumerate().zip(&slots) {
+        if is_reference(parameter) {
+            let fallback = format!("p{}", index + 2);
+            let local_name = names.get(index).unwrap_or(&fallback);
+            c.insn(Insn::Var(op::ALOAD, i32::from(*slot)));
+            c.insn(Insn::Ldc(Constant::String(local_name.clone())));
+            c.insn(Insn::Method(
+                op::INVOKESTATIC,
+                INTRINSICS.to_owned(),
+                "checkNotNullParameter".to_owned(),
+                "(Ljava/lang/Object;Ljava/lang/String;)V".to_owned(),
+                false,
+            ));
+        }
+    }
+    c.line(line);
+    c.insn(Insn::Var(op::ALOAD, 0));
+    c.insn(Insn::Field(
+        op::GETFIELD,
+        class.to_owned(),
+        property.to_owned(),
+        underlying.to_owned(),
+    ));
+    for (parameter, slot) in rest.iter().zip(&slots) {
+        c.load(parameter, *slot);
+    }
+    c.insn(Insn::Method(
+        op::INVOKESTATIC,
+        class.to_owned(),
+        method.name.clone(),
+        method.descriptor.clone(),
+        false,
+    ));
+    c.return_value(&result);
+    let end = c.new_label();
+    c.mark(end);
+    // A reference parameter is `@NotNull`, as the static method's (derived from kotlinc output, fixture `comparable15u40d`).
+    let parameter_annotations = rest
+        .iter()
+        .map(|parameter| {
+            if is_reference(parameter) {
+                vec![annotation(NOT_NULL)]
+            } else {
+                Vec::new()
+            }
+        })
+        .collect();
+    Ok(crate::data::method(
+        op::ACC_PUBLIC,
+        &method.name,
+        format!("({}){result}", rest.concat()),
+        c,
+        end,
+        Vec::new(),
+        parameter_annotations,
+    ))
 }
 
 /// A computed property of a value class: a property with no field, whose getter is the static `-impl`

@@ -1254,6 +1254,72 @@ impl<'s, 'a> Checker<'s, 'a> {
         )
     }
 
+    /// The type arguments of a builder call written without them (`buildList { add(x) }`, `buildMap { put(k, v) }`):
+    /// the element (key, value) type is the one type of the arguments of the `add`/`put` calls of the lambda, which
+    /// kotlinc's builder inference takes as the constraints (row 15u40i). A lambda of other shapes (other statements,
+    /// non-simple arguments) keeps the call's own inference (`None`). Mixed types are refused, not guessed.
+    // Kotlin: compiler/fir/resolve/src/org/jetbrains/kotlin/fir/resolve/inference/PostponedArgumentsAnalyzer.kt:analyzeLambda
+    fn builder_type_args(
+        &mut self,
+        name: &str,
+        trailing: &'a ast::Lambda,
+        line: u32,
+    ) -> Result<Option<Vec<Type>>, String> {
+        let (method, arity) = match name {
+            "buildList" => ("add", 1),
+            _ => ("put", 2),
+        };
+        let mut columns: Vec<Vec<Type>> = vec![Vec::new(); arity];
+        for statement in &trailing.body.statements {
+            let ast::Statement::Expression(ast::Expr::Call {
+                callee,
+                type_arguments,
+                arguments: calls,
+                trailing_lambda: None,
+                ..
+            }) = statement
+            else {
+                return Ok(None);
+            };
+            let ast::Expr::Name {
+                name: callee_name, ..
+            } = callee.as_ref()
+            else {
+                return Ok(None);
+            };
+            if callee_name != method || !type_arguments.is_empty() || calls.len() != arity {
+                return Ok(None);
+            }
+            if calls.iter().any(|argument| {
+                argument.name.is_some()
+                    || argument.spread
+                    || !is_simple_builder_argument(&argument.value)
+            }) {
+                return Ok(None);
+            }
+            for (column, argument) in columns.iter_mut().zip(calls) {
+                let ty = self.expr(&argument.value, None)?.ty();
+                if matches!(ty, Type::Error) || is_nothing(&ty) {
+                    return Ok(None);
+                }
+                column.push(ty);
+            }
+        }
+        let mut found = Vec::new();
+        for column in columns {
+            let Some(first) = column.first() else {
+                return Ok(None);
+            };
+            if column.iter().any(|ty| ty != first) {
+                return Err(format!(
+                    "line {line}: `{name}` whose calls take arguments of different types is not inferred (row 15u40i)"
+                ));
+            }
+            found.push(first.clone());
+        }
+        Ok(Some(found))
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn resolve_call_in_flow(
         &mut self,
@@ -1266,13 +1332,25 @@ impl<'s, 'a> Checker<'s, 'a> {
         line: u32,
     ) -> Result<Expr<'a>, String> {
         let args = self.pre_arguments(arguments, trailing)?;
-        let explicit_type_args: Vec<Type> = type_arguments
+        let mut explicit_type_args: Vec<Type> = type_arguments
             .iter()
             .map(|argument| match argument {
                 ast::TypeArgument::Star => Type::nullable_any(),
                 ast::TypeArgument::Type { ty, .. } => self.written_type(ty),
             })
             .collect();
+        // A builder call without a type argument and without an expected type takes its type arguments from its lambda.
+        if let Some(lambda) = trailing
+            && type_arguments.is_empty()
+            && expected.is_none()
+            && matches!(
+                (name, arguments.len()),
+                ("buildList", 0 | 1) | ("buildMap", 0)
+            )
+            && let Some(found) = self.builder_type_args(name, lambda, line)?
+        {
+            explicit_type_args = found;
+        }
         let safe = matches!(explicit, Explicit::Value { safe: true, .. });
         // A safe call sees the receiver as non-null.
         let explicit = match explicit {
@@ -3344,4 +3422,34 @@ fn has_in_projection(ty: &Type) -> bool {
         arg,
         TypeArg::Type(Variance::In, bound) if !is_non_null_any(bound)
     )))
+}
+
+/// A simple argument of a builder call's `add`/`put` (row 15u40i): a literal, a name, or a call of simple arguments
+/// (checking one creates no lambda or local).
+fn is_simple_builder_argument(expr: &ast::Expr) -> bool {
+    match expr {
+        ast::Expr::Integer { .. }
+        | ast::Expr::Real { .. }
+        | ast::Expr::Char { .. }
+        | ast::Expr::Boolean { .. }
+        | ast::Expr::Null { .. }
+        | ast::Expr::Name { .. } => true,
+        ast::Expr::String { parts, .. } => parts
+            .iter()
+            .all(|part| matches!(part, ast::StringPart::Text(_))),
+        ast::Expr::Call {
+            callee,
+            arguments,
+            trailing_lambda: None,
+            ..
+        } => {
+            matches!(callee.as_ref(), ast::Expr::Name { .. })
+                && arguments.iter().all(|argument| {
+                    argument.name.is_none()
+                        && !argument.spread
+                        && is_simple_builder_argument(&argument.value)
+                })
+        }
+        _ => false,
+    }
 }

@@ -563,6 +563,7 @@ pub(crate) fn lower_body<'a>(
             let pushed =
                 crate::code::expression_returning(code, facades, value, return_descriptor)?;
             let pushed = keep_boxed_function_result(code, value, pushed, return_descriptor);
+            let pushed = box_lambda_result(code, value, pushed, return_descriptor);
             if let Some(scope) = scope {
                 let end = code.here();
                 code.close_scope(scope, end);
@@ -598,6 +599,7 @@ pub(crate) fn lower_body<'a>(
             )?;
             let pushed =
                 keep_boxed_function_result(code, expression_body, pushed, return_descriptor);
+            let pushed = box_lambda_result(code, expression_body, pushed, return_descriptor);
             checked_platform_return(code, expression_body, &pushed, return_descriptor);
             if return_descriptor == "V" {
                 discard(code, &pushed);
@@ -644,6 +646,25 @@ pub(crate) fn lower_body<'a>(
 /// The result of a function value's call returned as its wrapper (`{ l(x) }` of a class lambda whose
 /// `invoke` returns `Integer`) is kept boxed: kotlinc does not unbox it to box it again, it casts the
 /// `Object` the call returns to the wrapper (derived from kotlinc output, probe `k1`).
+/// A non-null `kotlin.Result` that a lambda returns is boxed by its `box-impl`: the lambda's method hands the boxed
+/// `Result` to its caller, as kotlinc's lambda methods return `kotlin.Result` (`{ s -> mk(s) }` as `(String) -> Result<String>` returns the boxed `Result`; derived from kotlinc
+/// output, probe `c5_orDefault`: `orDefault$lambda$0` returns `kotlin.Result`, and its value is boxed).
+fn box_lambda_result<'a>(
+    code: &mut Code<'a>,
+    value: &Expr<'a>,
+    pushed: String,
+    wanted: &str,
+) -> String {
+    if (wanted == "Lkotlin/Result;" || wanted == "Ljava/lang/Object;")
+        && pushed == "Ljava/lang/Object;"
+        && crate::code::is_non_null_result(&value.ty())
+    {
+        crate::code::box_for(code, &pushed, &value.ty())
+    } else {
+        pushed
+    }
+}
+
 fn keep_boxed_function_result<'a>(
     code: &mut Code<'a>,
     value: &Expr<'a>,
@@ -1154,6 +1175,16 @@ fn lambda_with<'a>(
         .sam
         .as_ref()
         .is_some_and(|(_, sam)| returns_type_parameter(&sam.return_type));
+    // A value class of the module returned for the SAM's type parameter (`Maker<Name> { Name("m") }` of
+    // `fun interface Maker<T> { fun make(seed: Int): T }`) must leave boxed, as the call site reads it with
+    // `checkcast Name; unbox-impl`; the method returned the underlying `String` (ClassCastException). Refused
+    // (row 15u40c5; derived from kotlinc output).
+    if generic_sam_result && code::is_value_class_type(&ret) && code::is_module_value_class(&ret) {
+        return Err(format!(
+            "{}: a SAM lambda that returns a value class for a type parameter is not lowered yet (row 15u40c5)",
+            code.function_name
+        ));
+    }
     let return_descriptor = if sam_void {
         "V".to_owned()
     } else if generic_sam_result || boxed_result {
@@ -1880,7 +1911,14 @@ pub fn invoke<'a>(
                 function.name
             ));
         }
-        let boxed = box_value(code, &pushed);
+        // A value class of the module is boxed by its `box-impl` (`f(Sku("a"))`: `constructor-impl; box-impl;
+        // invokeinterface Function1.invoke`; derived from kotlinc output, row 15u39e10h); before, the bare
+        // `String` reached the lambda, which casts it to `Sku` (ClassCastException).
+        let boxed = if kept_boxed {
+            box_value(code, &pushed)
+        } else {
+            code::box_for(code, &pushed, &value.ty())
+        };
         code.operands.push(boxed);
     }
     code.operands.truncate(operands_before);
@@ -1912,6 +1950,26 @@ pub fn invoke<'a>(
         } if id.internal_name() == "kotlin/Unit" => "V".to_owned(),
         other => code::descriptor(other)?,
     };
+    // A value class of the module comes back boxed: `checkcast Sku; unbox-impl` (derived from kotlinc output,
+    // row 15u39e10h).
+    if let Type::Class {
+        id,
+        nullable: false,
+        ..
+    } = &ret
+        && code::is_module_value_class(&ret)
+        && let Some(underlying) = code::value_class_underlying(id)
+    {
+        code.insn(Insn::Type(op::CHECKCAST, id.internal_name()));
+        code.insn(Insn::Method(
+            op::INVOKEVIRTUAL,
+            id.internal_name(),
+            "unbox-impl".to_owned(),
+            format!("(){underlying}"),
+            false,
+        ));
+        return Ok(underlying);
+    }
     unbox_result(code, &result)
 }
 

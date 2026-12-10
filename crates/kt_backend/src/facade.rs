@@ -3341,6 +3341,16 @@ pub fn lower_function<'a>(
                 code.boxed_store = false;
                 lowered?
             };
+            // A non-null `kotlin.Result` body of a function that does not return `Result` is boxed by its `box-impl`
+            // (`fun f(r: Result<String>): Any = r` is `aload_0; box-impl; areturn`; derived from kotlinc output, row 15u39c2).
+            let pushed = if return_descriptor != "V"
+                && crate::code::is_non_null_result(&expression.ty())
+                && !crate::code::is_non_null_result(&symbol.return_type)
+            {
+                crate::code::box_for(&mut code, &pushed, &expression.ty())
+            } else {
+                pushed
+            };
             code.check_before_cast = None;
             let checked_before_cast = std::mem::take(&mut code.checked_before_cast);
             let check = check.map(|check| check.end(&mut code));
@@ -3440,15 +3450,6 @@ pub fn lower_function<'a>(
                 // by kotlinc, which is not lowered yet (row 15u40f).
                 return Err(format!(
                     "{}: a value class body of a function that returns another type is not boxed yet (row 15u40f)",
-                    symbol.name
-                ));
-            } else if crate::code::is_non_null_result(&expression.ty())
-                && !crate::code::is_non_null_result(&symbol.return_type)
-            {
-                // A `kotlin.Result` body of a function that returns another type is boxed by kotlinc, which is not
-                // lowered yet (`fun f(r: Result<String>): Any = r`, row 15u39c2).
-                return Err(format!(
-                    "{}: a `kotlin.Result` body of a function that does not return `Result` is not boxed yet (row 15u39c2)",
                     symbol.name
                 ));
             } else if pushed == return_descriptor {

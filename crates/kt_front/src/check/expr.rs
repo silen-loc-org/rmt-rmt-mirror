@@ -2925,6 +2925,17 @@ impl<'s, 'a> Checker<'s, 'a> {
                     },
                     property.line,
                 );
+                // A `lateinit var` local has no initializer (row 15u40k): its reads are checked, and its value is
+                // `null` until the first store. Other shapes are refused, not written.
+                if property.modifiers.has("lateinit") {
+                    if !property.mutable || value.is_some() || property.delegate.is_some() {
+                        return Err(format!(
+                            "line {}: this lateinit local is not lowered yet (row 15u40k)",
+                            property.line
+                        ));
+                    }
+                    self.locals[id as usize].lateinit = true;
+                }
                 // A `val` initialized with `null` is known to be `null` after its store: kotlinc folds a
                 // `== null` test of it (`val h: Holder? = null; h == null` is `iconst_1`). Derived from
                 // kotlinc output (`meta15r42`); the local itself is still stored.

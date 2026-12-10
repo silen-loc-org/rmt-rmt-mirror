@@ -710,6 +710,7 @@ impl<'s, 'a> Checker<'s, 'a> {
             inline_referenced: false,
             known_null: None,
             start_null: false,
+            lateinit: false,
         });
         id
     }

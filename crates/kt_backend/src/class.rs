@@ -7925,7 +7925,7 @@ fn interface_supertypes(
     interface_supertypes_in(supertypes, facades, &[], scope)
 }
 
-fn interface_supertypes_in(
+pub(crate) fn interface_supertypes_in(
     supertypes: &[Type],
     facades: &Module<'_>,
     class_scope: &[(kt_front::types::TypeParamId, String)],
@@ -8016,7 +8016,7 @@ fn generic_needed(ty: &Type, scope: &[(kt_front::types::TypeParamId, String)]) -
 }
 
 /// The type parameters of a class, with their names. A bound is not lowered yet.
-fn class_type_scope(
+pub(crate) fn class_type_scope(
     symbol: &kt_front::symbols::ClassSymbol<'_>,
 ) -> Result<Vec<(kt_front::types::TypeParamId, String)>, String> {
     Ok(symbol
@@ -8059,7 +8059,7 @@ fn metadata_type_parameters(
 /// supertypes. Without type parameters, it is the supertypes' signature alone.
 /// The class header's `Signature`: `header` (the class's own type parameters) in `<...>`, and the supertypes
 /// written in `scope`, which also holds the outer class's type parameters of an inner class.
-fn class_signature(
+pub(crate) fn class_signature(
     superclass: &str,
     supertypes: &[Type],
     facades: &Module<'_>,
@@ -9957,6 +9957,8 @@ pub(crate) fn overrides_generic_primitive(
 ) -> bool {
     function.symbol.flags.is_override
         && matches!(function.symbol.return_type, Type::Class { .. })
+        // A value class result is its underlying value, which a bridge boxes; it is not a wrapper (fixture `bridge15u40c`).
+        && !crate::code::is_value_class_type(&function.symbol.return_type)
         && crate::code::descriptor(&function.symbol.return_type)
             .is_ok_and(|d| matches!(d.as_str(), "I" | "J" | "D" | "F" | "Z" | "C" | "B" | "S"))
         && checked.overrides.iter().any(|(own, overridden)| {
@@ -9989,7 +9991,7 @@ fn inherits_operator(checked: &CheckedClass<'_>, function: &CheckedFunction<'_>)
         })
 }
 
-fn override_bridges(
+pub(crate) fn override_bridges(
     checked: &CheckedClass<'_>,
     name: &str,
     methods: &mut Vec<MethodNode>,
@@ -9998,7 +10000,10 @@ fn override_bridges(
     for (own, overridden) in &checked.overrides {
         let mut target = code::function_descriptor(own)?;
         // An override of a generic member returns the wrapper of its primitive result (`overrides_generic_primitive`).
-        if matches!(overridden.return_type, Type::Param { .. }) {
+        // A value class result is its underlying value, not a wrapper: the bridge boxes it (`box-impl`).
+        if matches!(overridden.return_type, Type::Param { .. })
+            && !code::is_value_class_type(&own.return_type)
+        {
             let close = target.rfind(')').unwrap_or(0);
             let result = target[close + 1..].to_owned();
             if matches!(
@@ -10020,26 +10025,55 @@ fn override_bridges(
         {
             continue;
         }
-        // A bridge that takes a value class parameter unboxes it (`checkcast Raw; unbox-impl`), which is not
-        // lowered yet: refused, not written with the underlying type's cast (row 15u40c).
-        if own.params.iter().any(|p| code::is_value_class_type(&p.ty)) {
+        // A bridge that takes a value class parameter unboxes it (`checkcast Raw; unbox-impl`), and one that returns
+        // a value class boxes its result (`box-impl`) (derived from kotlinc 2.4.21 output, fixture `bridge15u40c`: `SkuHandler`
+        // bridges `handle(Object)` and `get()Object` of `Handler<Sku>`, `QtyHandler` of `Handler<Qty>`).
+        // A nullable value class parameter is unboxed by a null check (`dup; ifnull`), which is not lowered yet (row 15u40c2).
+        if own.params.iter().any(|p| {
+            matches!(&p.ty, Type::Class { id, nullable: true, .. } if code::value_class_underlying(id).is_some())
+        }) {
             return Err(format!(
-                "{}: a bridge of an override that takes a value class parameter is not lowered yet (row 15u40c)",
+                "{}: a bridge of an override that takes a nullable value class parameter is not lowered yet (row 15u40c2)",
                 own.name
             ));
         }
+        let unboxed: Vec<Option<String>> = own
+            .params
+            .iter()
+            .map(|p| match &p.ty {
+                Type::Class {
+                    id,
+                    nullable: false,
+                    ..
+                } if code::value_class_underlying(id).is_some() => Some(id.internal_name()),
+                _ => None,
+            })
+            .collect();
+        let boxed_result = code::is_value_class_type(&own.return_type).then_some(&own.return_type);
         // The bridge's parameters are copies of the overridden member's (`copyParametersWithErasure(this, bridge.overridden)`
         // in upstream `BridgeLowering.kt:addBridge`), so their local names are the overridden member's: `p0`, `p1` for a Java one.
         let param_names: Vec<String> = overridden.params.iter().map(|p| p.name.clone()).collect();
         // The bridge is on the line where the class starts, its first annotation's.
-        let mut bridge = override_bridge(
+        // The bridge calls the override by its own JVM name: mangled when it takes or returns a value class.
+        let invoke = if unboxed.iter().any(Option::is_some)
+            || boxed_result.is_some()
+            || code::is_any_value_class(&own.return_type)
+        {
+            code::method_name(own)
+        } else {
+            method.clone()
+        };
+        let mut bridge = override_bridge_with(
             name,
             checked.start_line,
             &method,
+            &invoke,
             &erased,
             &target,
             &param_names,
             interface,
+            &unboxed,
+            boxed_result,
         )?;
         // It declares the overridden member's `@Throws` (derived from kotlinc output).
         bridge.exceptions = overridden
@@ -10097,6 +10131,36 @@ fn override_bridge(
     param_names: &[String],
     interface: bool,
 ) -> Result<MethodNode, String> {
+    override_bridge_with(
+        class,
+        line,
+        name,
+        name,
+        erased,
+        target,
+        param_names,
+        interface,
+        &[],
+        None,
+    )
+}
+
+/// `override_bridge` for an override that takes value classes or returns one: `unboxed[i]` is the value class of the
+/// override's parameter `i` (unboxed by `checkcast; unbox-impl`), and `boxed_result` is the value class result, boxed by
+/// `box-impl`. Derived from kotlinc 2.4.21 output (fixture `bridge15u40c`).
+#[allow(clippy::too_many_arguments)]
+fn override_bridge_with(
+    class: &str,
+    line: u32,
+    name: &str,
+    invoke: &str,
+    erased: &str,
+    target: &str,
+    param_names: &[String],
+    interface: bool,
+    unboxed: &[Option<String>],
+    boxed_result: Option<&Type>,
+) -> Result<MethodNode, String> {
     let parameters = descriptor_parameters(erased);
     let target_parameters = descriptor_parameters(target);
     let mut code = Code::default();
@@ -10114,9 +10178,25 @@ fn override_bridge(
         slots.push(code.anonymous_parameter(local_name, parameter, start));
     }
     code.insn(Insn::Var(op::ALOAD, 0));
-    for ((slot, parameter), wanted) in slots.iter().zip(&parameters).zip(&target_parameters) {
+    for (index, ((slot, parameter), wanted)) in slots
+        .iter()
+        .zip(&parameters)
+        .zip(&target_parameters)
+        .enumerate()
+    {
         code.load(parameter, *slot);
-        if parameter != wanted {
+        if let Some(Some(value)) = unboxed.get(index) {
+            // The argument is cast to the value class, then unboxed by its `unbox-impl`, as kotlinc writes it (derived from
+            // kotlinc 2.4.21 output, fixture `bridge15u40c`; upstream `BridgeLowering.kt` was not fetched).
+            code.insn(Insn::Type(op::CHECKCAST, value.clone()));
+            code.insn(Insn::Method(
+                op::INVOKEVIRTUAL,
+                value.clone(),
+                "unbox-impl".to_owned(),
+                format!("(){wanted}"),
+                false,
+            ));
+        } else if parameter != wanted {
             match wanted
                 .strip_prefix('L')
                 .and_then(|rest| rest.strip_suffix(';'))
@@ -10183,13 +10263,15 @@ fn override_bridge(
             op::INVOKEVIRTUAL
         },
         class.to_owned(),
-        name.to_owned(),
+        invoke.to_owned(),
         target.to_owned(),
         interface,
     ));
     let target_ret = &target[target.rfind(')').unwrap_or(0) + 1..];
     let erased_ret = &erased[erased.rfind(')').unwrap_or(0) + 1..];
-    if target_ret != erased_ret
+    if let Some(ty) = boxed_result {
+        code::box_for(&mut code, target_ret, ty);
+    } else if target_ret != erased_ret
         && erased_ret != "Ljava/lang/Object;"
         && let Some(internal) = erased_ret
             .strip_prefix('L')
@@ -10905,7 +10987,7 @@ fn throwing_stub(
 }
 
 /// The descriptors of the parameters of a method descriptor, in order.
-fn descriptor_parameters(descriptor: &str) -> Vec<String> {
+pub(crate) fn descriptor_parameters(descriptor: &str) -> Vec<String> {
     let inner = &descriptor[1..descriptor.rfind(')').unwrap_or(1)];
     let bytes = inner.as_bytes();
     let mut parameters = Vec::new();

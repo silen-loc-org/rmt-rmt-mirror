@@ -3814,12 +3814,16 @@ pub fn expand<'a>(
     // printed `a` where kotlinc prints `Sku(code=a)`, and a `VerifyError` for `fold` over a value class over
     // `Int`; derived from kotlinc output, sweep `c01`), so it is refused (row 15u39e10a).
     if !function.type_params.is_empty() {
-        let mentions = |ty: &Type| mentions_module_value_class(ty);
-        let in_args = args.iter().any(|argument| match argument {
-            kt_front::fir::Argument::Value(value) => mentions(&value.ty()),
-            _ => false,
-        });
-        if type_args.iter().any(mentions) || receiver.is_some_and(|r| mentions(&r.ty())) || in_args
+        let mut mentioned: Vec<Type> = type_args.to_vec();
+        mentioned.extend(receiver.map(|r| r.ty()));
+        mentioned.extend(args.iter().filter_map(|argument| match argument {
+            kt_front::fir::Argument::Value(value) => Some(value.ty()),
+            _ => None,
+        }));
+        let mentions_any = mentioned.iter().any(mentions_module_value_class);
+        if mentions_any
+            && !(mentioned.iter().all(lifted_position)
+                && lifted_function(function.name.as_str(), &mentioned))
         {
             return Err(format!(
                 "{}: an inline library call over a value class of the module is not boxed yet (row 15u39e10a)",
@@ -3842,6 +3846,96 @@ pub fn expand<'a>(
     }
     code.library_depth -= 1;
     expanded
+}
+
+/// The library inline functions over a value class of the module that are lowered (row 15u39e10a). Each one is
+/// measured on the grid `target/e10a/grid` (probes of `List<Sku>`, `List<Qty>`, `List<Cents>`), derived from kotlinc
+/// output. A function that is not listed is refused, as are shapes outside `lifted_position`.
+const LIFTED_FUNCTIONS: &[&str] = &[
+    "listOf",
+    "associateBy",
+    "filter",
+    "find",
+    "firstOrNull",
+    "forEach",
+    "fold",
+    "getOrElse",
+    "groupBy",
+    "ifEmpty",
+    "let",
+    "map",
+    "mapNotNull",
+    "maxByOrNull",
+    "onEach",
+    "reduce",
+    "runCatching",
+    "sortedBy",
+    "takeIf",
+    "run",
+    "with",
+];
+
+/// The functions whose value class of a primitive underlying (`Qty(val units: Int)`) is not lowered yet: the
+/// boxing of their erased locals and results differs from kotlinc (`VerifyError` of `fold`, `Integer` cast of
+/// `mapNotNull`, `takeIf`); refused naming row 15u39e10a.
+const PRIMITIVE_UNLOWERED: &[&str] = &["fold", "mapNotNull", "reduce", "takeIf"];
+
+/// Whether a library inline function is lowered over these value-class type arguments.
+fn lifted_function(name: &str, mentioned: &[Type]) -> bool {
+    if !LIFTED_FUNCTIONS.contains(&name) {
+        return false;
+    }
+    let primitive = mentioned.iter().any(primitive_argument);
+    !(primitive && PRIMITIVE_UNLOWERED.contains(&name))
+}
+
+/// Whether a value class of a primitive underlying is among a type's arguments (`List<Qty>`).
+fn primitive_argument(ty: &Type) -> bool {
+    match ty {
+        Type::Class { id, args, .. } => {
+            (code::is_module_value_class(ty)
+                && code::value_class_underlying(id).is_some_and(|d| !d.starts_with('L')))
+                || args.iter().any(|arg| match arg {
+                    kt_front::types::TypeArg::Type(_, inner) => primitive_argument(inner),
+                    kt_front::types::TypeArg::Star => false,
+                })
+        }
+        Type::Flexible(lower, upper) => primitive_argument(lower) || primitive_argument(upper),
+        _ => false,
+    }
+}
+
+/// Whether a type is one the lowered library shapes take: a value class of the module itself, or a collection
+/// (`List`, `Iterable`, `Set`, `Collection`, `Array`, `Result`) whose arguments are such types or do not mention a
+/// value class. A value class inside another class (`IndexedValue<Sku>`, `Pair<Sku, _>`) is refused.
+fn lifted_position(ty: &Type) -> bool {
+    if !mentions_module_value_class(ty) {
+        return true;
+    }
+    match ty {
+        Type::Class { .. } if code::is_module_value_class(ty) => true,
+        Type::Class { id, args, .. } => {
+            let internal = id.internal_name();
+            matches!(
+                internal.as_str(),
+                "kotlin/collections/List"
+                    | "kotlin/collections/MutableList"
+                    | "kotlin/collections/Iterable"
+                    | "kotlin/collections/Collection"
+                    | "kotlin/collections/Set"
+                    | "kotlin/Array"
+                    | "kotlin/Result"
+            ) || internal
+                .strip_prefix("kotlin/Function")
+                .is_some_and(|n| n.parse::<u32>().is_ok())
+                && args.iter().all(|arg| match arg {
+                    kt_front::types::TypeArg::Type(_, inner) => lifted_position(inner),
+                    kt_front::types::TypeArg::Star => true,
+                })
+        }
+        Type::Flexible(lower, upper) => lifted_position(lower) && lifted_position(upper),
+        _ => false,
+    }
 }
 
 /// Whether a type is, or has among its type arguments, a value class of the module.
@@ -5385,6 +5479,21 @@ fn expand_call<'a>(
                 // derived from kotlinc output).
                 if primitive_let_receiver && index == 0 && !pushed.starts_with(['L', '[']) {
                     pushed
+                } else if erasure == OBJECT
+                    && (index > 0 || receiver.is_none() && function.name != "with")
+                    && matches!(
+                        value.ty(),
+                        Type::Class {
+                            nullable: false,
+                            ..
+                        }
+                    )
+                    && code::is_module_value_class(&value.ty())
+                {
+                    // A module value class given for an erased local is boxed by its `box-impl` (`fold(Qty(0))`:
+                    // `constructor-impl; box-impl; astore`, derived from kotlinc output, probe `e10a`).
+                    code::box_for(code, &pushed, &value.ty());
+                    OBJECT.to_owned()
                 } else if !pushed.starts_with('L') && !pushed.starts_with('[') && erasure == OBJECT
                 {
                     // The box of an `Int`, `Long` or `Double` (`box_value`) that an erased local takes.
@@ -8875,7 +8984,30 @@ fn inline_lambda_body<'a>(
                 || element_of_source
                 || hints_param_sources.get(index).and_then(|s| s.as_deref())
                     == Some(descriptor.as_str());
-            if descriptor != OBJECT && !known {
+            // A module value class with a reference underlying read by a lambda parameter from an erased element
+            // (`xs.forEach { }` over `List<Sku>`): the element is cast to the class and unboxed, as kotlinc does
+            // (`checkcast Sku; unbox-impl()Ljava/lang/String;`, derived from kotlinc output, probe `e10a`).
+            if !known
+                && parameters
+                    .get(index)
+                    .is_some_and(code::is_module_value_class)
+                && let Some(kt_front::types::Type::Class {
+                    id,
+                    nullable: false,
+                    ..
+                }) = parameters.get(index)
+                && crate::code::value_class_underlying(id).as_deref() == Some(descriptor.as_str())
+                && descriptor.starts_with('L')
+            {
+                code.insn(Insn::Type(op::CHECKCAST, id.internal_name()));
+                code.insn(Insn::Method(
+                    op::INVOKEVIRTUAL,
+                    id.internal_name(),
+                    "unbox-impl".to_owned(),
+                    format!("(){descriptor}"),
+                    false,
+                ));
+            } else if descriptor != OBJECT && !known {
                 // An array is cast by its descriptor, a class by its name.
                 let class = if descriptor.starts_with('[') {
                     descriptor.clone()
@@ -9327,7 +9459,16 @@ fn inline_lambda_body<'a>(
             Some(Insn::Method(op::INVOKESTATIC, owner, name, _, _))
                 if owner == "kotlin/Result" && name == "constructor-impl"
         );
+        // A module value class with a reference underlying returned as `R` (`map { it }` over `List<Sku>`, `let { it }`)
+        // is boxed by its `box-impl` where the value leaves the lambda as an `Object` (derived from kotlinc output,
+        // probe `e10a`: `aload; box-impl; astore` for `let`, `box-impl; invokeinterface add` for `map`).
+        let value_result = consumed == 0
+            && result.starts_with('L')
+            && code::is_module_value_class(&return_type)
+            && matches!(&return_type, Type::Class { id, .. }
+                if code::value_class_underlying(id).as_deref() == Some(result.as_str()));
         let boxes = boxes
+            || value_result
             || consumed == 0
                 && into_generic
                 && result == "Ljava/lang/Object;"
