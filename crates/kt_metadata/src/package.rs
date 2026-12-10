@@ -14,6 +14,7 @@ const FIELD_PACKAGE_FUNCTION: u32 = 3;
 const FIELD_PACKAGE_PROPERTY: u32 = 4;
 const FIELD_PROPERTY_NAME: u32 = 2;
 const FIELD_PROPERTY_RETURN_TYPE: u32 = 3;
+const FIELD_PROPERTY_TYPE_PARAMETER: u32 = 4;
 const FIELD_PROPERTY_RECEIVER_TYPE: u32 = 5;
 const FIELD_PROPERTY_FLAGS: u32 = 11;
 const FIELD_PROPERTY_GETTER_FLAGS: u32 = 7;
@@ -832,6 +833,9 @@ pub struct PackagePropertySignature {
     /// The backing field's descriptor, when kotlinc writes it (`Array<Any?>` maps to no class, so its
     /// field is `[Ljava/lang/Object;`); the field's name is the property's, which is left out.
     pub field_descriptor: Option<String>,
+    /// The property's own type parameters (`<T>` of `val <T> List<T>.middle: T?`), in declaration order;
+    /// they are numbered after the class's, which a file facade's property has none of (ids from 0).
+    pub type_parameters: Vec<TypeParameterSignature>,
 }
 
 /// The `Type` message of an alias's expansion: its class and type arguments.
@@ -956,6 +960,25 @@ fn facade_property_message(
             None => value_type_message(strings, &property.ty),
         },
     );
+    // The type parameters are numbered after the return type, which names them first, and before the
+    // receiver (derived from kotlinc output, sweep `s15u37l`: `"firstValue", "V", "K"` for `val <K, V>
+    // Map<K, V>.firstValue: V?`).
+    // Kotlin: core/metadata/src/metadata.proto:Property.type_parameter (field 4)
+    for (index, parameter) in property.type_parameters.iter().enumerate() {
+        let mut type_parameter = Message::new();
+        type_parameter.int32(FIELD_TYPE_PARAMETER_ID, index as i32);
+        type_parameter.int32(
+            FIELD_TYPE_PARAMETER_NAME,
+            strings.string_index(&parameter.name),
+        );
+        for bound in &parameter.upper_bounds {
+            type_parameter.message(
+                FIELD_TYPE_PARAMETER_UPPER_BOUND,
+                bound_message(strings, bound),
+            );
+        }
+        message.message(FIELD_PROPERTY_TYPE_PARAMETER, type_parameter);
+    }
     if let Some(receiver) = &property.receiver {
         message.message(
             FIELD_PROPERTY_RECEIVER_TYPE,

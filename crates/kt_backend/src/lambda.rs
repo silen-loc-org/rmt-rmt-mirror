@@ -1744,8 +1744,11 @@ pub fn invoke<'a>(
     // The receiver stays on the stack while the arguments are lowered: an inline call among them spills it.
     let operands_before = code.operands.len();
     code.operands.push(receiver_descriptor.clone());
-    // A property of a function type is cast to its interface before it is invoked, as kotlinc casts it.
-    if matches!(receiver, Expr::GetProperty { .. })
+    // A property of a function type is cast to its interface before it is invoked, as kotlinc casts it. So is a call
+    // whose generic result is erased to `Object` (`ops.getValue("+")(2, 2)`: `checkcast Function2` after
+    // `MapsKt.getValue`; derived from kotlinc output, probe h1a).
+    if (matches!(receiver, Expr::GetProperty { .. })
+        || (receiver_descriptor == "Ljava/lang/Object;" && matches!(receiver, Expr::Call { .. })))
         && receiver_descriptor.starts_with('L')
         && receiver_descriptor != interface
     {

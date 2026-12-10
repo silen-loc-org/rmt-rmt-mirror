@@ -242,6 +242,9 @@ pub struct Fields {
     /// The values of the code around a local function that its body takes: parameters before the
     /// others, in order.
     pub local_captures: Vec<Capture>,
+    /// The class whose `this` a local function of one of its members takes as a parameter (its
+    /// `Capture::This`), set with `local_captures`.
+    pub local_this: Option<String>,
     /// The declared types of the captured locals of an anonymous object, by id (`Code::captured_types`).
     pub captured_types: HashMap<LocalId, Type>,
 }
@@ -600,6 +603,12 @@ pub struct Code<'a> {
     /// Whether the increment lowered next is a statement (its value is discarded): a postfix `count++`
     /// then loads no value after its store (`increment_property`).
     pub(crate) statement_increment: bool,
+    /// Whether the `when` lowered next is a statement, whose value is discarded (kotlinc lowers its branches as
+    /// statements: `when { c -> i++; else -> n++ }` in a loop has `iinc` in each branch, no value).
+    pub(crate) discarded_when: bool,
+    /// The addresses of the increment branches of a discarded `when` whose branches mix types: their value is
+    /// loaded and popped by the branch (not an `iinc` alone), as kotlinc does (`branch`).
+    pub(crate) value_popped_bodies: Vec<usize>,
     /// How many inlined lambda bodies the code being lowered is in. An increment there is not an `iinc`: kotlinc
     /// lowers it as an assignment with a temporary (derived from kotlinc output, row 15r44c).
     pub(crate) inline_lambda_depth: usize,
@@ -5442,8 +5451,9 @@ fn expression_inner<'a>(
             function,
             dispatch: Some(range),
             args,
+            in_operator,
             ..
-        } if int_range_contains(&function.name, range, args).is_some() => {
+        } if int_range_contains(&function.name, range, args, *in_operator).is_some() => {
             condition_value(code, facades, expr)
         }
         Expr::Const { value, line, .. } => {
@@ -7208,6 +7218,7 @@ fn expression_inner<'a>(
                 line: *line,
                 copy_line: false,
                 nothing: is_nothing(ty),
+                statement_value: None,
             },
         ),
         Expr::GetProperty {
@@ -7982,12 +7993,43 @@ fn expression_inner<'a>(
             line,
             ..
         } => {
-            let result = if is_unit(ty) || is_nothing(ty) {
+            // The `when` of a statement has no value, though the front end types it by its branches
+            // (`when { c -> i++; else -> n++ }` is `Int`), so its branches are lowered as statements. Only a `when`
+            // without a subject, and only with increments, blocks and `Nothing` branches (derived from kotlinc output):
+            // when all branches have its type, an increment is `iinc` alone (probe f1a); when the types mix, an
+            // increment's value is loaded and popped (probes f2 v1, v4, v6, f3 m1: `iload_1; iinc 1, 1; pop`), and a
+            // block ending with an increment is not lowered there. Over a subject, or with other branches, refused.
+            let statement_when = std::mem::take(&mut code.discarded_when)
+                && subject.is_none()
+                && !is_unit(ty)
+                && !is_nothing(ty);
+            let shape_ok = |branch: &kt_front::fir::WhenBranch<'a>| {
+                matches!(branch.body, Expr::IncDec { .. } | Expr::Block { .. })
+                    || is_nothing(&branch.body.ty())
+            };
+            let same_type = branches.iter().all(|branch| branch.body.ty() == *ty);
+            let ends_with_increment = |body: &Expr<'a>| {
+                matches!(body, Expr::Block { statements, .. }
+                    if matches!(statements.last(), Some(Statement::Expr(Expr::IncDec { .. }))))
+            };
+            let discarded = statement_when
+                && branches.iter().all(shape_ok)
+                && (same_type
+                    || branches.iter().all(|branch| !ends_with_increment(&branch.body)));
+            let popped_start = code.value_popped_bodies.len();
+            if discarded && !same_type {
+                for branch in branches {
+                    if matches!(branch.body, Expr::IncDec { .. }) {
+                        code.value_popped_bodies.push(std::ptr::from_ref(&branch.body) as usize);
+                    }
+                }
+            }
+            let result = if discarded || is_unit(ty) || is_nothing(ty) {
                 None
             } else {
                 Some(descriptor(ty)?)
             };
-            when_expression(
+            let lowered = when_expression(
                 code,
                 facades,
                 subject.as_ref(),
@@ -7995,7 +8037,9 @@ fn expression_inner<'a>(
                 result.as_deref(),
                 *exhaustive,
                 *line,
-            )
+            );
+            code.value_popped_bodies.truncate(popped_start);
+            lowered
         }
         Expr::SetLocal { id, value, .. } => {
             set_local(code, facades, *id, value)?;
@@ -13678,7 +13722,7 @@ fn set_java_property<'a>(
     }
     let named = receiver_class(receiver).unwrap_or_else(|| class.clone());
     let interface = owner_is_interface(facades, &named);
-    let setter = format!("set{}", symbol.name[..1].to_uppercase() + &symbol.name[1..]);
+    let setter = setter_name(&symbol.name);
     code.insn(Insn::Method(
         if interface {
             op::INVOKEINTERFACE
@@ -14239,6 +14283,13 @@ fn special_builtin_getter(class: &ClassId, name: &str) -> Option<&'static str> {
 /// The JVM name of the getter of a property: `get` and the name with a capital first letter.
 /// The JVM name of a property's setter: `setX`.
 pub fn setter_name(property: &str) -> String {
+    // `setOn` for `isOn`: the setter drops the `is` prefix (`JvmAbi.setterName`, commit 9180ce6a).
+    if let Some(rest) = property
+        .strip_prefix("is")
+        .filter(|_| crate::mangle::starts_with_is_prefix(property))
+    {
+        return format!("set{rest}");
+    }
     let mut chars = property.chars();
     match chars.next() {
         Some(first) => format!("set{}{}", first.to_uppercase(), chars.as_str()),
@@ -14275,6 +14326,7 @@ pub fn private_setter(property: &kt_front::symbols::PropertySymbol<'_>) -> bool 
 pub fn getter_name(property: &str) -> String {
     let mut chars = property.chars();
     match chars.next() {
+        _ if crate::mangle::starts_with_is_prefix(property) => property.to_owned(),
         Some(first) => format!("get{}{}", first.to_uppercase(), chars.as_str()),
         None => "get".to_owned(),
     }
@@ -18141,9 +18193,14 @@ fn call_local<'a>(
             Capture::Local { id, .. } => {
                 load_capture(code, *id)?;
             }
-            _ => {
+            // The enclosing member's `this`: the caller's own `this` (a parameter of the caller when it is a
+            // local function too).
+            Capture::This => {
+                load_current_this(code)?;
+            }
+            Capture::Receiver { .. } => {
                 return Err(format!(
-                    "{}: a local function that takes a receiver or `this` is not lowered yet",
+                    "{}: a local function that takes a receiver is not lowered yet",
                     function.name
                 ));
             }
@@ -18165,7 +18222,7 @@ fn call_local<'a>(
     let mask = arguments(code, facades, function, args)?;
     no_defaults(mask, &function.name)?;
     let descriptor =
-        crate::facade::with_local_captures(&function_descriptor(function)?, &captures)?;
+        crate::facade::with_local_captures(&function_descriptor(function)?, &captures, &owner)?;
     code.insn(Insn::Method(
         op::INVOKESTATIC,
         owner,
@@ -18883,6 +18940,9 @@ struct TryParts<'r, 'a> {
     copy_line: bool,
     /// Whether the `try` has type `Nothing` (its value is `V`, but kotlinc still takes a slot for it).
     nothing: bool,
+    /// The descriptor of a statement `try` whose type is not `Unit` nor `Nothing` (the common supertype
+    /// of its parts, `Any` for an `Int` body and a `Unit` catch): kotlinc takes a temporary for its value.
+    statement_value: Option<String>,
 }
 
 fn try_expression<'a>(
@@ -19110,6 +19170,7 @@ fn try_expression_lowered<'a>(
         line,
         copy_line,
         nothing,
+        statement_value,
     } = parts;
     let start = code.new_label();
     code.mark(start);
@@ -19158,9 +19219,9 @@ fn try_expression_lowered<'a>(
     if in_body {
         code.try_bodies += 1;
     }
-    // The locals of a `try` body that returns end with the body: a `catch` takes their slots again
-    // (derived from kotlinc output, `compslot15s4`).
-    let body_scope = (in_body && ends_with_return(body)).then(|| code.open_scope());
+    // The locals of a `try` body end with the body, so a `catch` takes their slots again: a statement's body
+    // always, a value's only when it returns (derived from kotlinc output, `compslot15s4`, probes `h1`, `h2`).
+    let body_scope = (result == "V" || ends_with_return(body)).then(|| code.open_scope());
     code.branch_block = block_body;
     let value = part_value(code, facades, body, result);
     code.branch_block = false;
@@ -19168,6 +19229,14 @@ fn try_expression_lowered<'a>(
         code.try_bodies -= 1;
     }
     let value = value?;
+    // The body's locals end with the body, before its value's temporary is taken: a body that returns
+    // leaves the temporary the slot of its first local (derived from kotlinc output, probe `t4`: `left` in
+    // slot 1, the catch parameter in slot 2, where the body's `nothing` temporary takes slot 1 after the block).
+    // Kotlin: compiler/ir/backend.jvm/codegen/src/org/jetbrains/kotlin/backend/jvm/codegen/ExpressionCodegen.kt:visitTryWithInfo
+    let body_end = code.new_label();
+    if let Some(scope) = body_scope {
+        code.close_scope(scope, body_end);
+    }
     // The value's temporary is allocated once the body's value is generated, not before it
     // (Kotlin: compiler/ir/backend.jvm/codegen/src/org/jetbrains/kotlin/backend/jvm/codegen/ExpressionCodegen.kt:visitTryWithInfo,
     // `aTry.tryResult.accept(this, data)`, then `frameMap.enterTemp(tryAsmType)`). The body's own
@@ -19183,11 +19252,21 @@ fn try_expression_lowered<'a>(
         value_slot = Some(code.temporary("Ljava/lang/Void;"));
     }
     store_value(code, body, &value, result, value_slot)?;
-    let body_end = code.new_label();
     code.mark(body_end);
-    if let Some(scope) = body_scope {
-        code.close_scope(scope, body_end);
-    }
+    // A statement `try` whose type is not `Unit` takes a temporary for its value after the body, as the
+    // expression does (Kotlin: compiler/ir/backend.jvm/codegen/src/org/jetbrains/kotlin/backend/jvm/codegen/ExpressionCodegen.kt:visitTryWithInfo,
+    // `savedValue = frameMap.enterTemp(tryAsmType)`). Its store is dead and kotlinc's optimizer drops it, so the
+    // slot goes unless a later local takes it (`removeUnusedLocalVariables`, which the method's unused slots
+    // go through); the catch parameters come after it. Derived from kotlinc output and `-Xno-optimize`:
+    // `e1` (`try { eval(e3, env) } catch (ex: UnboundVar) { println(ex.message) }` after `val env`, a `try` of type
+    // `Any`) has `astore 6` for `ex` in the unoptimized code, and `astore 5` after the optimizer when the slot
+    // stays unused, `astore 6` when a later `istore 5` keeps it (`e2`, `f2`). The unused slot goes at the method
+    // level, as kotlinc's `removeUnusedLocalVariables` drops it (compiler/backend/src/org/jetbrains/kotlin/codegen/optimization/common/Util.kt).
+    let statement_saved = statement_value.as_deref().map(|descriptor| {
+        let saved = code.save_slots();
+        code.temporary(descriptor);
+        saved
+    });
     // The gaps of the body's jumps out of its `finally`s: the catch clauses leave them out (kotlinc's
     // `tryBlockGaps`, taken before the normal exit's copy).
     let body_gaps = code.try_gaps.get(&id).cloned().unwrap_or_default();
@@ -19268,6 +19347,9 @@ fn try_expression_lowered<'a>(
         if result != "V" {
             code.load(result, slot);
         }
+    }
+    if let Some(saved) = statement_saved {
+        code.free_temporaries(saved);
     }
     Ok(result.to_owned())
 }
@@ -19823,6 +19905,16 @@ fn when_expression<'a>(
         return Ok(result.unwrap_or("V").to_owned());
     }
     let subject_scope = named_subject.as_ref().map(|_| code.open_scope());
+    // An `Int` subject that is not a local and is read by a range condition (`in 0..50`) is stored to a temporary
+    // (named or not), as the range reads it more than once: kotlinc's `istore_2; iload_2; if_icmpgt` for a named
+    // `val v = scores[i]`, a property `m.total` and an expression `scores[i]` (derived from kotlinc output: fixture
+    // whenrange15u37c). Each range is then tested as for a local subject.
+    let range_temp = !local
+        && descriptor(&value.ty()).is_ok_and(|d| d == "I")
+        && branches
+            .iter()
+            .flat_map(|branch| branch.conditions.iter())
+            .any(|condition| case_value(condition, *temporary).is_err());
     let (slot, descriptor) = match &**value {
         _ if this_slot.is_some() => this_slot.clone().expect("the subject is a this in a slot"),
         // A shared local's slot holds its `Ref` cell, not its value (row 15r44g): read it as an expression.
@@ -19835,6 +19927,7 @@ fn when_expression<'a>(
         // switches on the value without a temporary (`when (size) { 0 -> .. }`).
         other
             if named_subject.is_none()
+                && !range_temp
                 && crate::code::descriptor(&other.ty()).is_ok_and(|d| d == "I") =>
         {
             // An erased generic member (`pair.first` of a `Pair<Int, _>`) is unboxed to its `Int` first, as kotlinc
@@ -19877,8 +19970,8 @@ fn when_expression<'a>(
     // kotlinc output, fixture whenchar15u34); a `Long` equality is not measured and is refused below.
     let conditions = || branches.iter().flat_map(|branch| branch.conditions.iter());
     let long_ranges_only = conditions().all(|condition| {
-        matches!(condition, Expr::Call { function, dispatch: Some(range), args, .. }
-            if int_range_contains(function.name.as_ref(), range, args).is_some())
+        matches!(condition, Expr::Call { function, dispatch: Some(range), args, in_operator, .. }
+            if int_range_contains(function.name.as_ref(), range, args, *in_operator).is_some())
     });
     // A `Long` subject with constant conditions (`1L, 2L -> ..`) is tested the same way: `lload_0; lstore_2`, then
     // `lload_2; lconst_1; lcmp; ifeq` per constant, the last of a branch `ifne` to the next check. Derived from
@@ -19902,8 +19995,8 @@ fn when_expression<'a>(
                 right,
                 ..
             } if matches!(&**right, Expr::Const { value: kt_front::fir::Constant::Long(_), .. }))
-                || matches!(leaf, Expr::Call { function, dispatch: Some(range), args, .. }
-                    if int_range_contains(function.name.as_ref(), range, args).is_some()
+                || matches!(leaf, Expr::Call { function, dispatch: Some(range), args, in_operator, .. }
+                    if int_range_contains(function.name.as_ref(), range, args, *in_operator).is_some()
                         && matches!(self::descriptor(&range_low(range).ty()).as_deref(), Ok("J")))
         })
     });
@@ -19920,6 +20013,18 @@ fn when_expression<'a>(
         code.store(&descriptor, copy);
         code.alias(*temporary, copy, &descriptor);
         conditional_when(code, facades, branches, result, exhaustive, line, false)?;
+        code.free_temporaries(saved);
+        return Ok(result.unwrap_or("V").to_owned());
+    }
+    // An `Int` subject stored by `range_temp` is read in place: its temporary is an alias of the slot, with no copy
+    // (kotlinc reads `iload_2` for each range of `when (val v = scores[i])`).
+    if range_temp && slot != u16::MAX && descriptor == "I" {
+        code.alias(*temporary, slot, "I");
+        conditional_when(code, facades, branches, result, exhaustive, line, false)?;
+        if let Some(scope) = subject_scope {
+            let end = code.here();
+            code.close_scope(scope, end);
+        }
         code.free_temporaries(saved);
         return Ok(result.unwrap_or("V").to_owned());
     }
@@ -21308,6 +21413,7 @@ fn compare_call<'a>(
         type_args: Vec::new(),
         args: vec![Argument::Value(right.clone())],
         safe: false,
+        in_operator: false,
         ty: Type::int(),
         line,
         end_line: line,
@@ -21333,13 +21439,16 @@ fn condition_value<'a>(
         function,
         dispatch: Some(range),
         args,
+        in_operator,
         ..
     } = expr
-        && int_range_contains(function.name.as_ref(), range, args).is_some()
+        && int_range_contains(function.name.as_ref(), range, args, *in_operator).is_some()
     {
         let (value, low, high) =
-            int_range_contains(function.name.as_ref(), range, args).expect("checked by the guard");
-        return int_range_value(code, facades, value, low, high);
+            int_range_contains(function.name.as_ref(), range, args, *in_operator)
+                .expect("checked by the guard");
+        let exclusive = matches!(&**range, Expr::Call { function, .. } if matches!(function.name.as_ref(), "until" | "rangeUntil"));
+        return int_range_value(code, facades, value, low, high, exclusive);
     }
     // A `double` or `float` `==` is itself the value: the boolean that the compare makes, as kotlinc
     // has it (the `if` and the `!=` jump on that boolean instead).
@@ -21426,7 +21535,10 @@ fn branch<'a>(code: &mut Code<'a>, facades: &Module<'a>, expr: &Expr<'a>) -> Res
             code.call_discarded = true;
             // A postfix increment that is the whole branch (`while (i < n) i++`) is a statement: its value is
             // not loaded (as `statement` does for an increment statement).
-            code.statement_increment = matches!(other, Expr::IncDec { .. });
+            code.statement_increment = matches!(other, Expr::IncDec { .. })
+                && !code
+                    .value_popped_bodies
+                    .contains(&(std::ptr::from_ref(other) as usize));
             let pushed = expression(code, facades, other);
             code.statement_increment = false;
             code.call_discarded = false;
@@ -21502,8 +21614,11 @@ fn int_range_contains<'r, 'a>(
     name: &str,
     range: &'r Expr<'a>,
     args: &'r [Argument<'a>],
+    in_operator: bool,
 ) -> Option<(&'r Expr<'a>, &'r Expr<'a>, &'r Expr<'a>)> {
-    if name != "contains" {
+    // Only the `in` operator's `contains` is lowered (kotlinc's `RangeContainsLowering` takes origin `IN`/`NOT_IN`);
+    // an explicit `.contains(x)` stays a call.
+    if name != "contains" || !in_operator {
         return None;
     }
     let [Argument::Value(value)] = args else {
@@ -21537,9 +21652,8 @@ fn int_range_value<'a>(
     value: &Expr<'a>,
     low: &Expr<'a>,
     high: &Expr<'a>,
+    exclusive: bool,
 ) -> Result<String, String> {
-    // A value that is not a local is computed once, into a temporary read by both comparisons.
-    // A receiver of the function (`this in 'a'..'z'` in a `Char` extension) is a parameter too.
     // A `Long` range (`1L..5L`) compares as `long`s with `lcmp; ifXX`, as an `Int` range compares with `if_icmpXX`.
     // Derived from kotlinc output (fixture whenchar15u34: `lconst_1; lload_2; lcmp; ifgt`, `ldc2_w 6l; lcmp; ifge`).
     let elem = if matches!(descriptor(&low.ty()).as_deref(), Ok("J")) {
@@ -21547,9 +21661,44 @@ fn int_range_value<'a>(
     } else {
         "I"
     };
-    let temporary = if matches!(value, Expr::GetLocal { .. })
-        || (matches!(value, Expr::This { .. }) && !code.is_lambda)
-    {
+    // A constant or a local is read where it is needed; any other operand is computed once, into a temporary
+    // read by each comparison. A receiver of the function (`this in 'a'..'z'` in a `Char` extension) is a parameter too.
+    // kotlinc evaluates the bounds into temporaries before the value, and a bound is kept in one only when a
+    // later operand is computed (derived from kotlinc output, probes `v1` (`p.x in lo..hi`: `getfield lo; istore_2;
+    // getfield hi; istore_3; getX; istore 4`, `p.x in 0..hi`: `hi` in `istore_2`, `g` (`x in lo..hi` with a local
+    // `x`): `lo` in `istore_2`, `hi` read in place).
+    // A bound that kotlinc folds to a constant (`6 * 60`) is a constant here too (derived from kotlinc output,
+    // sweep `s15u37c`: `in 6 * 60 until 12 * 60` reads `sipush 360` in place).
+    let plain = |expr: &Expr<'a>| {
+        matches!(expr, Expr::Const { .. } | Expr::GetLocal { .. })
+            || folded_call(expr, facades).is_some()
+    };
+    let value_plain = matches!(value, Expr::GetLocal { .. })
+        || (matches!(value, Expr::This { .. }) && !code.is_lambda);
+    let saved = code.save_slots();
+    let bound_temporary = |code: &mut Code<'a>, bound: &Expr<'a>| -> Result<u16, String> {
+        let pushed = expression(code, facades, bound)?;
+        if pushed != elem && !(elem == "I" && pushed == "C") {
+            return Err(
+                "a range check of a value that is not an Int is not lowered yet (row 15r35aq10)"
+                    .to_owned(),
+            );
+        }
+        let slot = code.temporary(elem);
+        code.store(elem, slot);
+        Ok(slot)
+    };
+    let low_slot = if !plain(low) && (!plain(high) || !value_plain) {
+        Some(bound_temporary(code, low)?)
+    } else {
+        None
+    };
+    let high_slot = if !plain(high) && !value_plain {
+        Some(bound_temporary(code, high)?)
+    } else {
+        None
+    };
+    let value_slot = if value_plain {
         None
     } else {
         let pushed = expression(code, facades, value)?;
@@ -21563,8 +21712,17 @@ fn int_range_value<'a>(
         code.store(elem, slot);
         Some(slot)
     };
+    let push_low = |code: &mut Code<'a>| -> Result<(), String> {
+        match low_slot {
+            Some(slot) => {
+                code.load(elem, slot);
+                Ok(())
+            }
+            None => expression(code, facades, low).map(|_| ()),
+        }
+    };
     let push_value = |code: &mut Code<'a>| -> Result<(), String> {
-        match temporary {
+        match value_slot {
             Some(slot) => {
                 code.load(elem, slot);
                 Ok(())
@@ -21572,49 +21730,90 @@ fn int_range_value<'a>(
             None => expression(code, facades, value).map(|_| ()),
         }
     };
+    let push_high = |code: &mut Code<'a>| -> Result<(), String> {
+        match high_slot {
+            Some(slot) => {
+                code.load(elem, slot);
+                Ok(())
+            }
+            None => expression(code, facades, high).map(|_| ()),
+        }
+    };
     let below = code.new_label();
     let above = code.new_label();
     let end = code.new_label();
-    expression(code, facades, low)?;
-    push_value(code)?;
-    compare_and_jump(code, elem, op::IF_ICMPGT, below);
-    push_value(code)?;
-    if elem == "J" {
-        match high {
-            Expr::Const {
-                value: kt_front::fir::Constant::Long(bound),
-                ..
-            } => {
-                // `bound + 1` is kotlinc's constant (`-1` gives `lconst_0; lcmp; ifge`); a `Long.MAX_VALUE` bound
-                // cannot take one more, so it is compared as it is (`lload; ldc2_w 9223372036854775807; lcmp; ifgt`).
-                // Derived from kotlinc output: probes `34b1` (`in 1L..-1L`) and `34b2` (`in 0L..Long.MAX_VALUE`).
-                if *bound == i64::MAX {
-                    push_constant(code, &Constant::Long(*bound), "J");
-                    compare_and_jump(code, elem, op::IF_ICMPGT, above);
-                } else {
-                    push_constant(code, &Constant::Long(bound + 1), "J");
-                    compare_and_jump(code, elem, op::IF_ICMPGE, above);
+    // A local value against a bound read in place (`x in lo..hi` with `lo` in a temporary) compares the upper
+    // bound first (derived from kotlinc output, probe `v3` `p3`: `iload_1; getfield hi; if_icmpgt`, then `iload_2;
+    // iload_1; if_icmpgt`), while a computed value compares the lower bound first (probes `v1` `b` and `f`).
+    let high_first = value_slot.is_none() && low_slot.is_some();
+    // The upper test of `x in lo..hi` jumps when `x > hi` (`if_icmpgt`). Both tests push `0`, at different blocks.
+    let high_test = |code: &mut Code<'a>, target: usize| -> Result<(), String> {
+        if elem == "J" {
+            match high {
+                Expr::Const {
+                    value: kt_front::fir::Constant::Long(bound),
+                    ..
+                } => {
+                    // `bound + 1` is kotlinc's constant (`-1` gives `lconst_0; lcmp; ifge`); a `Long.MAX_VALUE` bound
+                    // cannot take one more, so it is compared as it is (`lload; ldc2_w 9223372036854775807; lcmp; ifgt`).
+                    // Derived from kotlinc output: probes `34b1` (`in 1L..-1L`) and `34b2` (`in 0L..Long.MAX_VALUE`).
+                    if *bound == i64::MAX {
+                        push_constant(code, &Constant::Long(*bound), "J");
+                        compare_and_jump(code, elem, op::IF_ICMPGT, target);
+                    } else {
+                        push_constant(code, &Constant::Long(bound + 1), "J");
+                        compare_and_jump(code, elem, op::IF_ICMPGE, target);
+                    }
+                }
+                _ => {
+                    push_high(code)?;
+                    compare_and_jump(code, elem, op::IF_ICMPGT, target);
                 }
             }
-            _ => {
-                expression(code, facades, high)?;
-                compare_and_jump(code, elem, op::IF_ICMPGT, above);
+        } else if exclusive {
+            // `lo until hi`: `x >= hi` is outside. A constant `hi` is pushed as it is, `0` is `ifge` (derived from kotlinc
+            // output: `in 0 until n` is `iload_2; iload_1; if_icmpge`, `in 0 until 360` is `sipush 360; if_icmpge`,
+            // `in 0 until 0` is `iload_1; ifge`).
+            match int_constant(high) {
+                Some(0) => code.insn(Insn::Jump(op::IFGE, target)),
+                Some(bound) => {
+                    code.push_int(bound);
+                    code.insn(Insn::Jump(op::IF_ICMPGE, target));
+                }
+                None => {
+                    push_high(code)?;
+                    code.insn(Insn::Jump(op::IF_ICMPGE, target));
+                }
+            }
+        } else {
+            match int_constant(high) {
+                Some(bound) if bound < i32::MAX && bound + 1 == 0 => {
+                    code.insn(Insn::Jump(op::IFGE, target));
+                }
+                Some(bound) if bound < i32::MAX => {
+                    code.push_int(bound + 1);
+                    code.insn(Insn::Jump(op::IF_ICMPGE, target));
+                }
+                _ => {
+                    push_high(code)?;
+                    code.insn(Insn::Jump(op::IF_ICMPGT, target));
+                }
             }
         }
+        Ok(())
+    };
+    if high_first {
+        push_value(code)?;
+        high_test(code, below)?;
+        push_low(code)?;
+        push_value(code)?;
+        compare_and_jump(code, elem, op::IF_ICMPGT, above);
     } else {
-        match int_constant(high) {
-            Some(bound) if bound < i32::MAX && bound + 1 == 0 => {
-                code.insn(Insn::Jump(op::IFGE, above));
-            }
-            Some(bound) if bound < i32::MAX => {
-                code.push_int(bound + 1);
-                code.insn(Insn::Jump(op::IF_ICMPGE, above));
-            }
-            _ => {
-                expression(code, facades, high)?;
-                code.insn(Insn::Jump(op::IF_ICMPGT, above));
-            }
-        }
+        push_low(code)?;
+        push_value(code)?;
+        compare_and_jump(code, elem, op::IF_ICMPGT, below);
+        push_value(code)?;
+        high_test(code, above)?;
     }
     code.push_int(1);
     code.insn(Insn::Jump(op::GOTO, end));
@@ -21624,6 +21823,7 @@ fn int_range_value<'a>(
     code.mark(below);
     code.push_int(0);
     code.mark(end);
+    code.free_temporaries(saved);
     Ok("Z".to_owned())
 }
 
@@ -21651,6 +21851,25 @@ fn int_range_bounds<'r, 'a>(range: &'r Expr<'a>) -> Option<(&'r Expr<'a>, &'r Ex
                 return None;
             };
             Some((&**low, high))
+        }
+        // `lo until hi` on `Int`s is a range whose high bound is excluded: `int_range_value` tests it with `>= hi`.
+        // The infix `until` is an extension of `Int` (`0 until n`: `extension`); `..<` is a member (`dispatch`).
+        Expr::Call {
+            function,
+            dispatch,
+            extension,
+            args,
+            ..
+        } if matches!(function.name.as_ref(), "until" | "rangeUntil")
+            && dispatch.is_some() != extension.is_some()
+            && let Some(low) = dispatch.as_deref().or(extension.as_deref())
+            && matches!(descriptor(&low.ty()).as_deref(), Ok("I"))
+            && matches!(args.as_slice(), [Argument::Value(high)] if descriptor(&high.ty()).as_deref() == Ok("I")) =>
+        {
+            let [Argument::Value(high)] = args.as_slice() else {
+                return None;
+            };
+            Some((low, high))
         }
         _ => None,
     }
@@ -21737,8 +21956,9 @@ fn jump<'a>(
             function,
             dispatch: Some(range),
             args,
+            in_operator,
             ..
-        } if int_range_contains(function.name.as_ref(), range, args).is_some() => {
+        } if int_range_contains(function.name.as_ref(), range, args, *in_operator).is_some() => {
             condition_value(code, facades, condition)?;
             code.insn(Insn::Jump(
                 if when_true { op::IFNE } else { op::IFEQ },
@@ -23206,6 +23426,9 @@ fn statement_after<'a>(
                 line: *line,
                 copy_line: false,
                 nothing: is_nothing(ty),
+                statement_value: (!is_unit(ty) && !is_nothing(ty))
+                    .then(|| descriptor(ty))
+                    .transpose()?,
             },
         )
         .map(|_| ()),
@@ -23241,7 +23464,9 @@ fn statement_after<'a>(
             code.boxed_branch |=
                 matches!(expr, Expr::Call { safe: true, function, .. } if function.flags.inline);
             code.elvis_statement = matches!(expr, Expr::Elvis { .. });
+            code.discarded_when = matches!(expr, Expr::When { .. });
             let pushed = expression(code, facades, expr);
+            code.discarded_when = false;
             code.statement_call = false;
             code.discarded_java_call = 0;
             code.statement_increment = false;
@@ -23522,6 +23747,7 @@ fn statement_after<'a>(
                         line: *line,
                         copy_line: true,
                         nothing: false,
+                        statement_value: None,
                     },
                 )?,
                 _ => {
@@ -27403,6 +27629,7 @@ fn destructure_element<'a>(
                 type_args,
                 args,
                 safe,
+                in_operator: _,
                 ty,
                 line,
                 end_line,
@@ -27440,6 +27667,7 @@ fn destructure_element<'a>(
                 type_args: type_args.clone(),
                 args: args.clone(),
                 safe: *safe,
+                in_operator: false,
                 ty: ty.clone(),
                 line: *line,
                 end_line: *end_line,
@@ -27722,9 +27950,25 @@ fn element_loop<'a>(
     let map_class = map_descriptor.as_deref().is_some_and(|d| {
         matches!(
             d,
-            "Ljava/util/HashMap;" | "Ljava/util/LinkedHashMap;" | "Ljava/util/TreeMap;"
+            "Ljava/util/HashMap;"
+                | "Ljava/util/LinkedHashMap;"
+                | "Ljava/util/TreeMap;"
+                | "Ljava/util/SortedMap;"
+                | "Ljava/util/NavigableMap;"
         )
     });
+    // A `SortedMap` or `NavigableMap` with a primitive value (`for ((k, v) in m)` with `m: SortedMap<String, Int>`)
+    // gets the value's type as a primitive, where kotlinc keeps the platform `Integer` of `getValue` (derived from
+    // kotlinc output, probe `s5`; a `HashMap` of the same value matches). Refused until the front's nullability is
+    // fixed (row 15u37j1).
+    if matches!(
+        map_descriptor.as_deref(),
+        Some("Ljava/util/SortedMap;" | "Ljava/util/NavigableMap;")
+    ) && matches!(&ty, Type::Class { args, .. }
+        if matches!(args.get(1), Some(TypeArg::Type(_, value)) if descriptor(value).is_ok_and(|d| d.len() == 1)))
+    {
+        return Err("a for loop over a SortedMap or NavigableMap with a primitive value is not lowered yet (row 15u37j1)".to_owned());
+    }
     let element_descriptor = if map || map_class {
         "Ljava/util/Map$Entry;".to_owned()
     } else {
@@ -30452,6 +30696,7 @@ fn safe_call_with<'a>(
             type_args: type_args.clone(),
             args: args.clone(),
             safe: false,
+            in_operator: false,
             ty: call_ty.clone(),
             line: *line,
             end_line: *line,
@@ -30550,6 +30795,7 @@ fn null_when_as_safe_call<'a>(
         type_args: type_args.clone(),
         args: args.clone(),
         safe: true,
+        in_operator: false,
         // The `when`'s value is the call's, made nullable by the null branch.
         ty: second.body.ty().with_nullable(true),
         line: *call_line,
@@ -31496,6 +31742,7 @@ fn array_constructor<'a>(
                 type_args: Vec::new(),
                 args,
                 safe: false,
+                in_operator: false,
                 ty: function.return_type.clone(),
                 line,
                 end_line: line,
@@ -31530,6 +31777,7 @@ fn array_constructor<'a>(
                     line,
                 })],
                 safe: false,
+                in_operator: false,
                 ty: function.return_type.clone(),
                 line,
                 end_line: line,

@@ -2430,6 +2430,7 @@ pub(crate) fn reference_lambda<'a>(
             type_args,
             args,
             safe: false,
+            in_operator: false,
             ty: ret.clone(),
             line,
             end_line: line,

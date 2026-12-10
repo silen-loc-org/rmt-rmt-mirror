@@ -457,6 +457,23 @@ pub fn class<'a>(
     let property_signatures = properties
         .iter()
         .map(|property| {
+            let (names, scope) = property_scope(&property.symbol)?;
+            let type_parameters = names
+                .into_iter()
+                .zip(&property.symbol.type_params)
+                .map(|(name, id)| {
+                    Ok(kt_metadata::TypeParameterSignature {
+                        name,
+                        reified: false,
+                        upper_bounds: metadata_bounds(
+                            &facades.type_param_bounds(*id),
+                            &[],
+                            &scope,
+                            facades.written_bounds(*id),
+                        )?,
+                    })
+                })
+                .collect::<Result<Vec<_>, String>>()?;
             let descriptor = code::descriptor(&property.symbol.ty)?;
             let receiver_desc = property
                 .symbol
@@ -479,10 +496,10 @@ pub fn class<'a>(
                         name: "<this>".to_owned(),
                         class_name: code::metadata_class(recv)?,
                         nullable: code::is_marked_nullable(recv),
-                        type_parameter: None,
-                        arguments: code::type_argument_refs(&[], &[], recv)?,
+                        type_parameter: type_parameter_name(&[], &scope, recv),
+                        arguments: code::type_argument_refs(&[], &scope, recv)?,
                         declares_default: false,
-                        alias: code::type_alias_ref(&[], &[], recv)?,
+                        alias: code::type_alias_ref(&[], &scope, recv)?,
                         extension: recv.is_extension_function(),
                         vararg_element: None,
                         flexible: None,
@@ -492,7 +509,7 @@ pub fn class<'a>(
             let private = property.symbol.visibility == Visibility::Private;
             let is_const = code::is_const_property(&property.symbol);
             Ok(kt_metadata::PackagePropertySignature {
-                flexible: code::flexible_type_ref(&[], &[], &property.symbol.ty)?,
+                flexible: code::flexible_type_ref(&[], &scope, &property.symbol.ty)?,
                 // The field's descriptor is written when the class id does not map to it (`Array<Any?>`),
                 // as a class's is (`class::field_descriptor_written`).
                 // Kotlin: compiler/fir/fir2ir/jvm-backend/src/org/jetbrains/kotlin/fir/backend/jvm/FirJvmSerializerExtension.kt:requiresPropertySignature
@@ -508,15 +525,16 @@ pub fn class<'a>(
                     name: String::new(),
                     class_name: code::metadata_class(&property.symbol.ty)?,
                     nullable: code::is_marked_nullable(&property.symbol.ty),
-                    type_parameter: None,
-                    arguments: code::type_argument_refs(&[], &[], &property.symbol.ty)?,
+                    type_parameter: type_parameter_name(&[], &scope, &property.symbol.ty),
+                    arguments: code::type_argument_refs(&[], &scope, &property.symbol.ty)?,
                     declares_default: false,
-                    alias: code::type_alias_ref(&[], &[], &property.symbol.ty)?,
+                    alias: code::type_alias_ref(&[], &scope, &property.symbol.ty)?,
                     extension: property.symbol.ty.is_extension_function(),
                     vararg_element: None,
                     flexible: None,
                 },
                 receiver,
+                type_parameters,
                 private,
                 // A `private set` of a wider property: the not-default flags and the `value` parameter
                 // (kotlinc `DescriptorSerializer.propertyProto`, as for a member, `class.rs`).
@@ -1150,19 +1168,39 @@ fn property_getter<'a>(
     }
     let end = code.new_label();
     code.mark(end);
-    let signature = if let Some(ret_sig) = generic_property_signature(&property.symbol.ty, &[])? {
+    // The getter is a method of its own: its type parameters are declared on it, as a function's are
+    // (`<T:Ljava/lang/Object;>(Ljava/util/List<+TT;>;)TT;` for `val <T> List<T>.middle: T?`; derived from
+    // kotlinc output, sweep `a36`).
+    let (names, scope) = property_scope(&property.symbol)?;
+    let ret_sig = generic_property_signature(&property.symbol.ty, &scope)?;
+    let receiver_generic = property
+        .symbol
+        .receiver
+        .as_ref()
+        .is_some_and(code::has_type_arguments);
+    let signature = if names.is_empty() && ret_sig.is_none() && !receiver_generic {
+        None
+    } else {
+        let mut text = String::new();
+        if !names.is_empty() {
+            text.push('<');
+            for (name, id) in names.iter().zip(&property.symbol.type_params) {
+                text.push_str(&type_parameter_signature(
+                    name,
+                    &facades.type_param_bounds(*id),
+                    &scope,
+                    facades,
+                )?);
+            }
+            text.push('>');
+        }
         let recv_sig = match &property.symbol.receiver {
-            Some(recv) => code::parameter_generic_descriptor(recv, &[], facades)?,
+            Some(recv) => code::parameter_generic_descriptor(recv, &scope, facades)?,
             None => String::new(),
         };
-        Some(format!("({recv_sig}){ret_sig}"))
-    } else if let Some(recv) = &property.symbol.receiver
-        && code::has_type_arguments(recv)
-    {
-        let recv_sig = code::parameter_generic_descriptor(recv, &[], facades)?;
-        Some(format!("({recv_sig}){descriptor}"))
-    } else {
-        None
+        text.push_str(&format!("({recv_sig})"));
+        text.push_str(ret_sig.as_deref().unwrap_or(descriptor));
+        Some(text)
     };
     let private = property.symbol.visibility == Visibility::Private;
     let lambdas = std::mem::take(&mut code.lambdas);
@@ -1537,14 +1575,54 @@ pub fn annotation(descriptor: &str) -> AnnotationNode {
 /// parameters, before the receiver and the declared ones. A shared local's parameter is its `Ref`
 /// cell (row 15r44g3).
 // Kotlin: compiler/ir/backend.common/src/org/jetbrains/kotlin/backend/common/lower/LocalDeclarationsLowering.kt:createTransformedValueParameters
-pub fn with_local_captures(descriptor: &str, captures: &[Capture]) -> Result<String, String> {
+pub fn with_local_captures(
+    descriptor: &str,
+    captures: &[Capture],
+    this_class: &str,
+) -> Result<String, String> {
     let mut prefix = String::new();
     for capture in captures {
-        if let Capture::Local { ty, shared, .. } = capture {
-            prefix.push_str(&code::captured_descriptor(ty, *shared)?);
+        match capture {
+            Capture::Local { ty, shared, .. } => {
+                prefix.push_str(&code::captured_descriptor(ty, *shared)?);
+            }
+            // The `this` of the enclosing member is a parameter of the local function, in the order of
+            // its first use with the other captured values (`L<class>;`).
+            Capture::This => prefix.push_str(&format!("L{this_class};")),
+            Capture::Receiver { .. } => {}
         }
     }
     Ok(format!("({prefix}{}", &descriptor[1..]))
+}
+
+/// The type of the `this` of the class `class` that a local function of one of its members captures: the
+/// class with its own type parameters as arguments (`Graph<T>`, the `Signature` writes `LGraph<TT;>;`).
+fn this_capture_type(facades: &Module<'_>, class: &str) -> kt_front::types::Type {
+    use kt_front::types::{Type, TypeArg, TypeMeta, Variance};
+    let scope = facades.class_type_scope(class);
+    let (package, relative) = match class.rfind('/') {
+        Some(index) => (class[..index].replace('/', "."), &class[index + 1..]),
+        None => (String::new(), class),
+    };
+    Type::Class {
+        id: kt_front::names::ClassId::new(package, relative.replace('$', ".")),
+        args: scope
+            .iter()
+            .map(|(id, _)| {
+                TypeArg::Type(
+                    Variance::Invariant,
+                    Type::Param {
+                        id: *id,
+                        nullable: false,
+                        meta: TypeMeta::default(),
+                    },
+                )
+            })
+            .collect(),
+        nullable: false,
+        extension: false,
+        meta: TypeMeta::default(),
+    }
 }
 
 /// The `$default` method of a top-level function with defaults: it takes the arguments, an `int`
@@ -2394,7 +2472,7 @@ fn top_level_signature<'a>(
 
 fn generic_signature<'a>(
     symbol: &FunctionSymbol<'a>,
-    names: &[String],
+    names: &[(kt_front::types::TypeParamId, String)],
     scope: &[(kt_front::types::TypeParamId, String)],
     captured: &[(kt_front::types::Type, bool)],
     module: &Module<'a>,
@@ -2435,7 +2513,7 @@ fn generic_signature<'a>(
     let mut text = String::new();
     if !names.is_empty() {
         text.push('<');
-        for (name, id) in names.iter().zip(&symbol.type_params) {
+        for (id, name) in names {
             text.push_str(&type_parameter_signature(
                 name,
                 &module.type_param_bounds(*id),
@@ -2607,6 +2685,47 @@ fn type_parameter_names<'a>(symbol: &FunctionSymbol<'a>) -> Result<Vec<String>, 
         .collect())
 }
 
+/// The type parameters of a property by id and name.
+type PropertyScope = Vec<(kt_front::types::TypeParamId, String)>;
+
+/// The names of a property's own type parameters with their ids, the scope that its types refer to them
+/// by (`<T>` of `val <T> List<T>.middle`).
+fn property_scope<'a>(
+    symbol: &kt_front::symbols::PropertySymbol<'a>,
+) -> Result<(Vec<String>, PropertyScope), String> {
+    let names = property_type_parameter_names(symbol)?;
+    let scope = symbol
+        .type_params
+        .iter()
+        .copied()
+        .zip(names.iter().cloned())
+        .collect();
+    Ok((names, scope))
+}
+
+/// The names of a property's own type parameters, in declaration order (`<T>` of `val <T> List<T>.middle`).
+fn property_type_parameter_names<'a>(
+    symbol: &kt_front::symbols::PropertySymbol<'a>,
+) -> Result<Vec<String>, String> {
+    if symbol.type_params.is_empty() {
+        return Ok(Vec::new());
+    }
+    let declaration = symbol
+        .declaration
+        .ok_or_else(|| format!("{}: a generic property needs its declaration", symbol.name))?;
+    if declaration.type_parameters.len() != symbol.type_params.len() {
+        return Err(format!(
+            "{}: the type parameters do not match the declaration",
+            symbol.name
+        ));
+    }
+    Ok(declaration
+        .type_parameters
+        .iter()
+        .map(|parameter| parameter.name.clone())
+        .collect())
+}
+
 /// Whether a bound is `Any` (or `Any?`), which kotlinc leaves out of the metadata and writes as
 /// `Ljava/lang/Object;` in a `Signature`.
 fn is_any_bound(bound: &kt_front::types::Type) -> bool {
@@ -2694,9 +2813,43 @@ pub fn lower_function<'a>(
             .copied()
             .zip(names.iter().cloned()),
     );
+    // A local function that takes its member's `this` has the class's type parameters as its own: kotlinc
+    // copies all of them, in declaration order (`<A, B>` for `Pair2<A, B>`, probe `lf3`). A local with
+    // type parameters of its own is refused (not measured).
+    let takes_this = fields
+        .local_captures
+        .iter()
+        .any(|capture| matches!(capture, Capture::This));
+    let implicit: Vec<(kt_front::types::TypeParamId, String)> = match fields.local_this.as_deref() {
+        Some(class) if takes_this => {
+            if !symbol.type_params.is_empty() {
+                return Err(format!(
+                    "{}: a local function with type parameters that takes `this` is not lowered yet",
+                    symbol.name
+                ));
+            }
+            facades.class_type_scope(class)
+        }
+        _ => Vec::new(),
+    };
+    scope.extend(implicit.iter().cloned());
+    let declared: Vec<(kt_front::types::TypeParamId, String)> = symbol
+        .type_params
+        .iter()
+        .copied()
+        .zip(names.iter().cloned())
+        .collect();
+    let type_params = if implicit.is_empty() {
+        declared
+    } else {
+        implicit
+    };
 
-    let descriptor =
-        with_local_captures(&code::function_descriptor(symbol)?, &fields.local_captures)?;
+    let descriptor = with_local_captures(
+        &code::function_descriptor(symbol)?,
+        &fields.local_captures,
+        fields.local_this.as_deref().unwrap_or_default(),
+    )?;
     // The result of an override of a generic member is boxed when it is a primitive.
     let returned = descriptor[descriptor
         .rfind(')')
@@ -2774,10 +2927,13 @@ pub fn lower_function<'a>(
                 parameter_aliases: Vec::new(),
                 return_alias: None,
             };
-            if captures
-                .iter()
-                .any(|capture| !matches!(capture, Capture::Local { .. }))
-            {
+            // The `this` of a member is a parameter of the local function (kotlinc, probe `dfs$visit`).
+            // Only a local of a member is lowered this way; `this` in a top-level function has no class.
+            if captures.iter().any(|capture| match capture {
+                Capture::Local { .. } => false,
+                Capture::This => instance.is_none(),
+                Capture::Receiver { .. } => true,
+            }) {
                 return Err(format!(
                     "{}: a local function that takes a receiver or `this` is not lowered yet",
                     local.name
@@ -2787,6 +2943,7 @@ pub fn lower_function<'a>(
                 local_name: Some(name.clone()),
                 local_owner: Some(owner.clone()),
                 local_captures: captures.clone(),
+                local_this: instance.map(str::to_owned),
                 ..Fields::default()
             };
             // Registered before its body is lowered, so that a call of the local inside its own
@@ -2839,6 +2996,15 @@ pub fn lower_function<'a>(
     }
     let mut parameter_annotations = Vec::new();
     for capture in &fields.local_captures {
+        // The enclosing member's `this` is the parameter `this$0` (kotlinc names it so); the body reads
+        // `this` from its slot, as a member's `this` is read.
+        if let Capture::This = capture {
+            let class = fields.local_this.clone().unwrap_or_default();
+            let slot = code.anonymous_parameter("this$0", &format!("L{class};"), start);
+            code.this_class = Some(class.to_owned());
+            code.this_slot = Some(slot);
+            parameter_annotations.push(Vec::new());
+        }
         if let Capture::Local {
             id,
             name,
@@ -3397,14 +3563,17 @@ pub fn lower_function<'a>(
     };
     // The values a local function captures are its leading parameters, in the `Signature` as in its
     // descriptor.
-    let captured_types: Vec<(kt_front::types::Type, bool)> = fields
-        .local_captures
-        .iter()
-        .filter_map(|capture| match capture {
-            Capture::Local { ty, shared, .. } => Some((ty.clone(), *shared)),
-            _ => None,
-        })
-        .collect();
+    let mut captured_types: Vec<(kt_front::types::Type, bool)> = Vec::new();
+    for capture in &fields.local_captures {
+        match capture {
+            Capture::Local { ty, shared, .. } => captured_types.push((ty.clone(), *shared)),
+            Capture::This => {
+                let class = fields.local_this.as_deref().unwrap_or_default();
+                captured_types.push((this_capture_type(facades, class), false));
+            }
+            Capture::Receiver { .. } => {}
+        }
+    }
     let method = MethodNode {
         access: varargs
             | if symbol.flags.synchronized {
@@ -3452,7 +3621,7 @@ pub fn lower_function<'a>(
             },
         name: fields.local_name.clone().unwrap_or(jvm_method_name),
         descriptor,
-        signature: generic_signature(symbol, &names, &scope, &captured_types, facades)?,
+        signature: generic_signature(symbol, &type_params, &scope, &captured_types, facades)?,
         exceptions: symbol
             .flags
             .throws

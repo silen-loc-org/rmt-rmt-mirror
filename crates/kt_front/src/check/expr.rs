@@ -103,6 +103,7 @@ impl<'s, 'a> Checker<'s, 'a> {
                     line,
                 })],
                 safe: false,
+                in_operator: false,
                 ty: declared.clone(),
                 line,
                 end_line: line,
@@ -668,8 +669,89 @@ impl<'s, 'a> Checker<'s, 'a> {
 
     /// For `x is List<*>` style checks where the written type has fewer arguments than the class,
     /// nothing changes; a written type is used as is.
-    fn complete_star_arguments(&self, target: &Type, _value: &Type) -> Result<Type, String> {
-        Ok(target.clone())
+    /// The type arguments of a generic class named without them in an `is` check (`is Full`), as kotlinc infers them
+    /// from the subject: the subject's own arguments when it is the class, else the arguments that the class's
+    /// supertype of the subject's class takes (`Full<X> : Box<X>` checked on a `Box<R>` gives `Full<R>`). Derived from
+    /// kotlinc output (probes g3 b2, b3: `f(value)` with `value: R` of the smart cast); a class whose arguments are not
+    /// all determined stays as written.
+    fn complete_star_arguments(&self, target: &Type, value: &Type) -> Result<Type, String> {
+        let Type::Class {
+            id,
+            args,
+            nullable,
+            extension,
+            meta,
+        } = target
+        else {
+            return Ok(target.clone());
+        };
+        let Some(class) = self.session.class(id)? else {
+            return Ok(target.clone());
+        };
+        let params = class.type_params.clone();
+        let bare = args.is_empty() || args.iter().all(|arg| matches!(arg, TypeArg::Star));
+        if params.is_empty() || !bare || args.len() != params.len() && !args.is_empty() {
+            return Ok(target.clone());
+        }
+        let Type::Class {
+            id: subject_id,
+            args: subject_args,
+            ..
+        } = value.clone().with_nullable(false)
+        else {
+            return Ok(target.clone());
+        };
+        // A subject of the class itself makes the check statically true, which kotlinc drops (no `instanceof`): not
+        // lowered, so the target stays as written (row 15u37g2).
+        let solved: Option<Vec<TypeArg>> = if &subject_id == id {
+            None
+        } else {
+            let own = Type::Class {
+                id: id.clone(),
+                args: params
+                    .iter()
+                    .map(|param| {
+                        TypeArg::Type(
+                            Variance::Invariant,
+                            Type::Param {
+                                id: *param,
+                                nullable: false,
+                                meta: Default::default(),
+                            },
+                        )
+                    })
+                    .collect(),
+                nullable: false,
+                extension: false,
+                meta: Default::default(),
+            };
+            match self.session.supertype_of_class(&own, &subject_id)? {
+                Some(Type::Class {
+                    args: super_args, ..
+                }) if super_args.len() == subject_args.len() => {
+                    let mut found: Vec<Option<TypeArg>> = vec![None; params.len()];
+                    for (super_arg, subject_arg) in super_args.iter().zip(&subject_args) {
+                        if let TypeArg::Type(_, Type::Param { id: param, .. }) = super_arg
+                            && let Some(index) = params.iter().position(|p| p == param)
+                        {
+                            found[index] = Some(subject_arg.clone());
+                        }
+                    }
+                    found.into_iter().collect()
+                }
+                _ => None,
+            }
+        };
+        Ok(match solved {
+            Some(args) => Type::Class {
+                id: id.clone(),
+                args,
+                nullable: *nullable,
+                extension: *extension,
+                meta: meta.clone(),
+            },
+            None => target.clone(),
+        })
     }
 
     fn enclosing_class(&self) -> Option<ClassId> {
@@ -1945,7 +2027,12 @@ impl<'s, 'a> Checker<'s, 'a> {
             }
             "in" | "!in" => {
                 let collection = self.expr(right, None)?;
-                let call = self.operator_call(collection, "contains", vec![left], None, line)?;
+                let mut call =
+                    self.operator_call(collection, "contains", vec![left], None, line)?;
+                // The `contains` of an `in` operator has kotlinc's origin `IN` (`RangeContainsLowering` lowers only that).
+                if let Expr::Call { in_operator, .. } = &mut call {
+                    *in_operator = true;
+                }
                 if operator == "!in" {
                     self.not(call, line)?
                 } else {
@@ -2005,6 +2092,7 @@ impl<'s, 'a> Checker<'s, 'a> {
                 type_args: Vec::new(),
                 args: Vec::new(),
                 safe: false,
+                in_operator: false,
                 ty: Type::boolean(),
                 line,
                 end_line: line,
@@ -2349,6 +2437,8 @@ impl<'s, 'a> Checker<'s, 'a> {
                     }
                     (ast::WhenCondition::Is { negated, ty }, Some((id, _, key))) => {
                         let target = self.written_type(ty);
+                        let target =
+                            self.complete_star_arguments(&target, &self.local_type(*id))?;
                         if !*negated {
                             if entry.conditions.len() == 1 {
                                 on_true.insert(FlowKey::Local(*id), target.clone());
@@ -2553,7 +2643,11 @@ impl<'s, 'a> Checker<'s, 'a> {
             line,
         }));
         let _ = id;
-        let call = self.operator_call(collection, "contains", vec![name], None, line)?;
+        let mut call = self.operator_call(collection, "contains", vec![name], None, line)?;
+        // The `in` condition of a `when` (origin `IN`, see the `in` operator above).
+        if let Expr::Call { in_operator, .. } = &mut call {
+            *in_operator = true;
+        }
         // Replace the temporary read with the element itself.
         Ok(replace_local(call, id, element))
     }
@@ -5102,10 +5196,12 @@ fn replace_local<'a>(expr: Expr<'a>, id: LocalId, value: Expr<'a>) -> Expr<'a> {
             type_args,
             args,
             safe,
+            in_operator,
             ty,
             line,
             end_line,
         } => Expr::Call {
+            in_operator,
             function,
             dispatch: dispatch.map(|d| Box::new(replace_local(*d, id, value.clone()))),
             extension: extension.map(|e| Box::new(replace_local(*e, id, value.clone()))),

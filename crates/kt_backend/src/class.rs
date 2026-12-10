@@ -1077,6 +1077,7 @@ pub fn class<'a>(
     });
     let mut invoke_descriptor = None;
     let mut overloads = Vec::new();
+    let mut local_methods: Vec<MethodNode> = Vec::new();
     // The `@JvmOverloads` constructors of the primary constructor come first among the overloads.
     let primary = &symbol.constructors[0];
     if primary.flags.jvm_overloads && checked.constructor_defaults.iter().any(Option::is_some) {
@@ -1121,7 +1122,13 @@ pub fn class<'a>(
             .declaration
             .map_or(checked.line, |declaration| declaration.line);
         let mut group = vec![method];
-        lambdas.extend(produced);
+        for lambda in produced {
+            if facades.is_local_function_method(&name, &lambda.name) {
+                local_methods.push(lambda);
+            } else {
+                lambdas.push(lambda);
+            }
+        }
         let mut default_methods = crate::facade::default_method(function, facades, Some(&name))?;
         if !default_methods.is_empty() {
             group.push(default_methods.remove(0));
@@ -1133,6 +1140,9 @@ pub fn class<'a>(
     }
     groups.sort_by_key(|(key, _)| *key);
     methods.extend(groups.into_iter().flat_map(|(_, group)| group));
+    // The local functions of the members follow them (kotlinc writes `dfs$visit` after the members and
+    // before `Graph()`, probe `lf4`).
+    methods.extend(local_methods);
     // The `@JvmOverloads` wrappers are added to the end of the class's functions.
     methods.extend(overloads);
     let invoke_bridge =
@@ -1325,13 +1335,15 @@ pub fn class<'a>(
         None
     };
     methods.extend(lambdas);
-    if sealed || mangled_constructor {
-        methods.push(sealed_marker_constructor(
+    let sealed_marker = if sealed || mangled_constructor {
+        Some(sealed_marker_constructor(
             &name,
             &parameters,
             &constructor_descriptor,
-        )?);
-    }
+        )?)
+    } else {
+        None
+    };
     // The static bridges of a companion's `@JvmStatic` members come before the bridges of overrides,
     // which kotlinc makes later (`Uri.of` before `compareTo(Object)`).
     if let Some(companion_checked) = companion {
@@ -1616,6 +1628,11 @@ pub fn class<'a>(
         visible_annotations.push(deprecation.class_file.clone());
     }
     visible_annotations.push(metadata_annotation(CLASS_KIND, d1, d2));
+    // The synthetic marker constructor of a sealed class (or of a class with a value class parameter)
+    // is the class's last method, after the inherited default forwarders and the bridges: kotlinc adds
+    // it when it lowers the class's private constructor access, after the other methods (derived from
+    // kotlinc output, fixture `r15u37m_sealed_ctor`: `describe()` bridge, then `Shape(DefaultConstructorMarker)`).
+    methods.extend(sealed_marker);
     Ok(ClassNode {
         version: JAVA_8_MAJOR_VERSION,
         access: {

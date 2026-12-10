@@ -274,6 +274,8 @@ pub enum Expr<'a> {
         args: Vec<Argument<'a>>,
         /// `?.`: the call is skipped when the explicit receiver is `null`.
         safe: bool,
+        /// The `contains` of an `in` or `!in` operator (kotlinc's origin `IN`/`NOT_IN`); an explicit `.contains(x)` is not.
+        in_operator: bool,
         ty: Type,
         line: u32,
         end_line: u32,

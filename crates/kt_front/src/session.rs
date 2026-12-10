@@ -1907,7 +1907,7 @@ impl<'a> Session<'a> {
             type_params: type_params.clone(),
             type_param_names: Vec::new(),
             type_params_bounded: false,
-            supertypes,
+            supertypes: supertypes.clone(),
             companion: self.module.companion(id),
             nested: self
                 .module
@@ -2011,13 +2011,12 @@ impl<'a> Session<'a> {
                         )?));
                     }
                     Member::Declaration(Declaration::Property(property)) => {
-                        properties.push(Rc::new(self.source_property(
-                            property,
-                            owner.clone(),
-                            &context,
-                            origin,
-                            kind,
-                        )?));
+                        let mut symbol =
+                            self.source_property(property, owner.clone(), &context, origin, kind)?;
+                        if inherits_protected(self, property, &supertypes)? {
+                            symbol.visibility = Visibility::Protected;
+                        }
+                        properties.push(Rc::new(symbol));
                     }
                     Member::SecondaryConstructor(constructor) => {
                         has_secondary = true;
@@ -2643,6 +2642,48 @@ fn annotation_string_arg(modifiers: &Modifiers, name: &str) -> Option<String> {
         }
         _ => None,
     }
+}
+
+/// Whether an `override` property with no visibility modifier inherits `protected` from the
+/// overridden properties of its supertypes: the widest of their visibilities, when the declaration's own
+/// is unknown (`FirStatusResolver.resolveVisibility`, upstream commit 9180ce6a,
+/// `compiler/fir/resolve/src/org/jetbrains/kotlin/fir/resolve/transformers/FirStatusResolver.kt`). A public
+/// overridden property wins over a protected one. Only `protected` is handled here; an `internal`
+/// overridden property keeps the default (row 15u37n2).
+fn inherits_protected(
+    session: &Session<'_>,
+    property: &PropertyDeclaration,
+    supertypes: &[Type],
+) -> Result<bool, String> {
+    let modifiers = &property.modifiers;
+    if !modifiers.has("override")
+        || ["private", "protected", "internal", "public"]
+            .iter()
+            .any(|modifier| modifiers.has(modifier))
+    {
+        return Ok(false);
+    }
+    let mut protected = false;
+    for supertype in supertypes {
+        for (id, _) in crate::check::lookup::hierarchy(session, supertype)? {
+            let Some(class) = session.class(&id)? else {
+                continue;
+            };
+            for candidate in class.properties.iter().filter(|candidate| {
+                candidate.name == property.name
+                    && !candidate.is_static
+                    && candidate.receiver.is_none()
+                    && candidate.visibility != Visibility::Private
+            }) {
+                match candidate.visibility {
+                    Visibility::Public => return Ok(false),
+                    Visibility::Protected => protected = true,
+                    _ => {}
+                }
+            }
+        }
+    }
+    Ok(protected)
 }
 
 fn visibility_of_modifiers(modifiers: &Modifiers, default: Visibility) -> Visibility {

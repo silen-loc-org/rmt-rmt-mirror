@@ -2689,6 +2689,7 @@ impl<'s, 'a> Checker<'s, 'a> {
             type_args,
             args: call_args,
             safe: false,
+            in_operator: false,
             ty: return_type,
             line,
             end_line: line,
@@ -3058,6 +3059,7 @@ pub fn make_safe(call: Expr<'_>) -> Expr<'_> {
             type_args,
             args,
             safe: true,
+            in_operator: false,
             ty: if is_nothing(&ty) {
                 ty
             } else {

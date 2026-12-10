@@ -87,11 +87,23 @@ fn base64_url(bytes: &[u8]) -> String {
     text
 }
 
+/// Whether a property name starts with `is` followed by a non-lowercase character (`isOn`, `is_x`,
+/// `is1`; not `island`, `is`). Derived from `JvmAbi.startsWithIsPrefix` (upstream
+/// `core/compiler.common.jvm/src/org/jetbrains/kotlin/load/java/JvmAbi.kt`, commit 9180ce6a).
+pub fn starts_with_is_prefix(property: &str) -> bool {
+    match property.strip_prefix("is") {
+        Some(rest) => rest.chars().next().is_some_and(|c| !c.is_ascii_lowercase()),
+        None => false,
+    }
+}
+
 /// The JVM name of a property's getter: `get` and the name, with the mangling suffix when the
-/// property's type is a value class (`getBR-IiDvf-w`).
+/// property's type is a value class (`getBR-IiDvf-w`). A name with the `is` prefix is its own getter
+/// name (`isZero`). Upstream: `JvmAbi.getterName` (`JvmAbi.kt`, commit 9180ce6a).
 pub fn getter_name(property: &str, ty: &Type) -> String {
     let mut chars = property.chars();
     let base = match chars.next() {
+        _ if starts_with_is_prefix(property) => property.to_owned(),
         Some(first) => format!("get{}{}", first.to_uppercase(), chars.as_str()),
         None => "get".to_owned(),
     };
