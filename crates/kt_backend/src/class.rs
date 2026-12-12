@@ -3054,6 +3054,9 @@ fn getter_method<'a>(
         // field, static in an object (fixture `getblock15r19k`).
         Some(expr) => {
             // A getter's body is on the line of its expression or `return` (kotlinc, fixture `getblock15r19k`).
+            // Its locals are named as a block getter's are: an inlined lambda's `it` is in the table
+            // (kotlinc `47 8 6 it LItem;` in `Bundle.getCents`, `sumOf { it.cents }`; derived from kotlinc output, row 15u41k3).
+            code.set_names(locals);
             code.line(expr.line());
             code.backing_field = getter_field.map(|local| code::BackingField {
                 local,
@@ -4627,10 +4630,21 @@ fn can_be_used_for_const_val(ty: &Type) -> bool {
 /// Whether a property's initializer is a literal other than `null`: the property's `HAS_CONSTANT` flag
 /// (for a `val`; a `var` never has it).
 fn is_constant_initializer(initializer: Option<&Expr<'_>>) -> bool {
-    matches!(
-        initializer,
-        Some(Expr::Const { value, .. }) if !matches!(value, kt_front::fir::Constant::Null)
-    )
+    match initializer {
+        Some(Expr::Const { value, .. }) => !matches!(value, kt_front::fir::Constant::Null),
+        // A string template of literals and `const val`s is folded to a constant too (`"$APP $MAJOR"`),
+        // so the `val` has `HAS_CONSTANT`. Derived from kotlinc output (fixture `compmeta15u41k9`).
+        Some(Expr::Template { parts, .. }) => parts.iter().all(|part| match part {
+            Expr::Const { value, .. } => !matches!(value, kt_front::fir::Constant::Null),
+            Expr::GetProperty {
+                property: kt_front::fir::PropertyTarget::Property(symbol),
+                extension: None,
+                ..
+            } => code::is_const_property(symbol),
+            _ => false,
+        }),
+        _ => false,
+    }
 }
 
 /// The getters of an interface's properties, as functions of the interface: an abstract getter for a
@@ -10079,6 +10093,23 @@ fn anonymous_class<'a>(
                 .map(|descriptor| ("<init>".to_owned(), descriptor.to_owned()));
             (enclosing, method)
         }),
+    };
+    // No nullability annotations on the members of an anonymous object (see `class`), the setter of a
+    // `var` included (fixture `anonann15u41k8`: `MainKt$make$1.setV` and `MoneyRange$iterator$1.setCurrent`).
+    let field_nodes = if facades.is_enum_entry_body(&name) {
+        field_nodes
+    } else {
+        for method in &mut methods {
+            method.invisible_annotations.clear();
+            method.invisible_parameter_annotations.clear();
+        }
+        field_nodes
+            .into_iter()
+            .map(|mut field| {
+                field.invisible_annotations.clear();
+                field
+            })
+            .collect()
     };
     Ok(ClassNode {
         version: JAVA_8_MAJOR_VERSION,

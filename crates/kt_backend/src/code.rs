@@ -674,6 +674,8 @@ pub struct Code<'a> {
     pub(crate) boxed_branch: bool,
     /// Whether the expression lowered next is an elvis that is a statement (its value is discarded).
     pub(crate) elvis_statement: bool,
+    /// Whether the expression lowered next is a cast that is a statement (its value is discarded).
+    pub(crate) as_statement: bool,
     /// Whether the safe access lowered next is the left side of an elvis statement.
     pub(crate) safe_discard: bool,
     /// Whether the call being lowered is the value of a statement, whose value is discarded.
@@ -7162,6 +7164,30 @@ fn expression_inner<'a>(
             code.mark(end);
             Ok(descriptor)
         }
+        // `x as Int` after `x is Int` (the operand is a smart cast of an `Any` value): kotlinc casts the unsmart-cast
+        // value to the wrapper and unboxes it, without the smart cast's unboxing first. A local is not checked (its
+        // smart cast is known), a property read is checked with `checkNotNull` (derived from kotlinc output, probe
+        // asprim15u41k6, `smart`: `aload_0; checkcast Integer; intValue`; `smartProp`: `getPayload; dup; ldc;
+        // checkNotNull; checkcast Integer; intValue`). An implicit smart-cast read stays `checkcast Number` (fixture
+        // isprim15u9).
+        Expr::TypeOp {
+            operator: kt_front::fir::TypeOperator::As,
+            operand,
+            target,
+            ..
+        } if matches!(operand.as_ref(), Expr::TypeOp { operator: kt_front::fir::TypeOperator::SmartCast, operand: inner, .. }
+            if !matches!(inner.ty(), Type::Param { .. })
+                && descriptor(&inner.ty()).is_ok_and(|d| d == OBJECT_DESCRIPTOR))
+            && descriptor(target).is_ok_and(|d| matches!(d.as_str(), "I" | "J" | "D" | "F" | "S" | "B" | "C" | "Z")) =>
+        {
+            let Expr::TypeOp { operand: inner, .. } = operand.as_ref() else {
+                unreachable!("guarded above")
+            };
+            let pushed = expression(code, facades, inner)?;
+            let wanted = descriptor(target)?;
+            let nullable = !matches!(inner.as_ref(), Expr::GetLocal { .. } | Expr::This { .. });
+            primitive_cast(code, facades, inner, target, &wanted, &pushed, nullable)
+        }
         Expr::TypeOp {
             operator: kt_front::fir::TypeOperator::As,
             operand,
@@ -7169,6 +7195,7 @@ fn expression_inner<'a>(
             ..
         } => {
             // `x as T` checks a non-null `T` with `Intrinsics.checkNotNull`, then casts.
+            let discarded_as = std::mem::take(&mut code.as_statement);
             let pushed = expression(code, facades, operand)?;
             let wanted = descriptor(target)?;
             // A local or parameter of a non-null type is cast without the null check (kotlinc,
@@ -7365,8 +7392,13 @@ fn expression_inner<'a>(
             if !is_nullable(target) && (operand_nullable || call_checked) {
                 // A checked `val` is loaded again after the check (probe `h1`: `aload_0; ldc; checkNotNull; aload_0;
                 // checkcast Iterable`); any other value is duplicated.
+                // A nullable parameter or local is loaded again when the cast's value is used (derived from kotlinc
+                // output, probe asprim15u41k6, `toStringCast`: `aload_0; ldc; checkNotNull; aload_0; checkcast String`).
+                // A cast that is a statement keeps the `dup` (fixture jclass15r27, `other as Status;` in `equals`).
                 let reload = match (operand.as_ref(), code.insns().last()) {
-                    (Expr::GetLocal { .. }, Some(Insn::Var(op::ALOAD, slot))) if call_checked => Some(*slot),
+                    (Expr::GetLocal { .. }, Some(Insn::Var(op::ALOAD, slot))) if call_checked || !discarded_as => {
+                        Some(*slot)
+                    }
                     _ => None,
                 };
                 if reload.is_none() {
@@ -25610,8 +25642,16 @@ fn statement_after<'a>(
             code.boxed_branch |=
                 matches!(expr, Expr::Call { safe: true, function, .. } if function.flags.inline);
             code.elvis_statement = matches!(expr, Expr::Elvis { .. });
+            code.as_statement = matches!(
+                expr,
+                Expr::TypeOp {
+                    operator: kt_front::fir::TypeOperator::As,
+                    ..
+                }
+            );
             code.discarded_when = matches!(expr, Expr::When { .. });
             let pushed = expression(code, facades, expr);
+            code.as_statement = false;
             code.discarded_when = false;
             code.statement_call = false;
             code.discarded_java_call = 0;
