@@ -3258,6 +3258,10 @@ fn box_kind(owner: &str, descriptor: &str) -> Option<char> {
         ("java/lang/Long", "(J)Ljava/lang/Long;") => Some('J'),
         ("java/lang/Double", "(D)Ljava/lang/Double;") => Some('D'),
         ("java/lang/Character", "(C)Ljava/lang/Character;") => Some('C'),
+        ("java/lang/Boolean", "(Z)Ljava/lang/Boolean;") => Some('Z'),
+        ("java/lang/Short", "(S)Ljava/lang/Short;") => Some('S'),
+        ("java/lang/Byte", "(B)Ljava/lang/Byte;") => Some('B'),
+        ("java/lang/Float", "(F)Ljava/lang/Float;") => Some('F'),
         _ => None,
     }
 }
@@ -3268,6 +3272,10 @@ fn unbox_accessor(kind: char) -> (&'static str, &'static str) {
         'J' => ("longValue", "()J"),
         'D' => ("doubleValue", "()D"),
         'C' => ("charValue", "()C"),
+        'Z' => ("booleanValue", "()Z"),
+        'S' => ("shortValue", "()S"),
+        'B' => ("byteValue", "()B"),
+        'F' => ("floatValue", "()F"),
         _ => ("intValue", "()I"),
     }
 }
@@ -3424,6 +3432,7 @@ fn scan_boxes(
                         let load = match kind {
                             'J' => op::LLOAD,
                             'D' => op::DLOAD,
+                            'F' => op::FLOAD,
                             _ => op::ILOAD,
                         };
                         scan.replaced[index] = Some(vec![Insn::Var(load, *slot)]);
@@ -3449,6 +3458,7 @@ fn scan_boxes(
                             let store = match kind {
                                 'J' => op::LSTORE,
                                 'D' => op::DSTORE,
+                                'F' => op::FSTORE,
                                 _ => op::ISTORE,
                             };
                             scan.replaced[index] = Some(vec![Insn::Var(store, *slot)]);
@@ -3478,6 +3488,8 @@ fn scan_boxes(
                         // both go.
                         let box_owner = if kind == 'C' {
                             "java/lang/Character"
+                        } else if kind == 'Z' {
+                            "java/lang/Boolean"
                         } else {
                             "java/lang/Number"
                         };
@@ -3915,6 +3927,7 @@ const LIFTED_FUNCTIONS: &[&str] = &[
     "forEach",
     "fold",
     "getOrElse",
+    "getOrPut",
     "groupBy",
     "ifEmpty",
     "let",
@@ -3984,6 +3997,7 @@ fn lifted_position(ty: &Type) -> bool {
                     | "kotlin/collections/Map"
                     | "kotlin/collections/MutableMap"
                     | "java/util/LinkedHashMap"
+                    | "java/util/HashMap"
             ) || internal
                 .strip_prefix("kotlin/Function")
                 .is_some_and(|n| n.parse::<u32>().is_ok())
@@ -5615,6 +5629,11 @@ fn expand_call<'a>(
                         "I" => Some('I'),
                         "J" => Some('J'),
                         "D" => Some('D'),
+                        "Z" => Some('Z'),
+                        "S" => Some('S'),
+                        "B" => Some('B'),
+                        "F" => Some('F'),
+                        "C" => Some('C'),
                         _ => None,
                     };
                     if let Some(kind) = kind {

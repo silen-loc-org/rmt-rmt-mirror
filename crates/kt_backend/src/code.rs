@@ -4779,10 +4779,13 @@ pub fn inline_unboxed_underlying(parameter: &ValueParam, value: &Expr<'_>) -> Op
                 nullable: false, ..
             },
         ) if parameter.vararg_element.is_none() && is_module_value_class(&ty) => {
-            // Only a reference underlying (`String`) is lowered here: a primitive one (`Int`, `Long`) is kotlinc's
-            // boxed `Qty` in the body's locals (`id(q)`: `box-impl; astore`), not yet written (row 15u39e10b).
+            // A primitive underlying (`Int`, `Long`, `Double`) stays primitive in the body's locals (`twice(q) { .. }`:
+            // `iload; istore`; derived from kotlinc output, probes `a3`, `a5`). An array underlying is not lowered.
+            // A body that returns the parameter boxes it at the argument store (`id(q)`), see `expand_with`.
             match &ty {
-                Type::Class { id, .. } => value_class_underlying(id).filter(|d| d.starts_with('L')),
+                Type::Class { id, .. } => {
+                    value_class_underlying(id).filter(|d| d.starts_with('L') || d.len() == 1)
+                }
                 _ => None,
             }
         }
@@ -4861,6 +4864,13 @@ pub fn descriptor(ty: &Type) -> Result<String, String> {
                 // kotlinc output, row 15u39c5b).
                 Some(TypeArg::Type(_, element)) if is_non_null_result(element) => {
                     "Lkotlin/Result;".to_owned()
+                }
+                // An `Array<Tag>` of a value class of the module holds the boxes `LTag;`, not the underlying
+                // value (derived from kotlinc output, row 15u39e10i2: `fun names(tags: Array<Tag>)` is `([LTag;)`).
+                Some(TypeArg::Type(_, element @ Type::Class { id, .. }))
+                    if is_module_value_class(element) =>
+                {
+                    format!("L{};", id.internal_name())
                 }
                 // An `Array<Int>` holds the wrappers: `Array<T>` is a reference array, so `Integer[]` (derived
                 // from kotlinc output, `arrayOf(n)` of an `Int` is `Integer[]`).
@@ -6310,12 +6320,19 @@ fn expression_inner<'a>(
                 expr,
             ) && matches!(
                 class.internal_name().as_str(),
-                "kotlin/Int" | "kotlin/Long" | "kotlin/Short" | "kotlin/Byte" | "kotlin/Char" | "kotlin/Float" | "kotlin/Double"
+                "kotlin/Int" | "kotlin/Long" | "kotlin/Short" | "kotlin/Byte" | "kotlin/Char" | "kotlin/Float" | "kotlin/Double" | "kotlin/Boolean"
             ) && let (Ok(left), Ok(right)) = (descriptor(&receiver.ty()), descriptor(&other.ty()))
                 && let Some(kind) = compare_kind(&left, &right)
             {
                 let pushed = expression(code, facades, receiver)?;
-                if !numeric_pushed(&pushed) {
+                // A `Boolean` wrapper (a smart-cast `Boolean?` of a safe call, an erased `List<Boolean?>` element) is
+                // read with `booleanValue` before the compare (derived from kotlinc output, probe `bc`: `c` and `d`).
+                let pushed = if kind == "Z" && pushed == crate::lambda::boxed("Z") {
+                    unbox_wrapper(code, "Z")
+                } else {
+                    pushed
+                };
+                if !numeric_pushed(&pushed) && pushed != "Z" {
                     return Err("a `compareTo` on a boxed operand is not lowered yet (row 15r44f2)".to_owned());
                 }
                 convert_to_kind(code, &pushed, kind);
@@ -6323,7 +6340,12 @@ fn expression_inner<'a>(
                 let pushed = expression(code, facades, other);
                 code.operands.pop();
                 let pushed = pushed?;
-                if !numeric_pushed(&pushed) {
+                let pushed = if kind == "Z" && pushed == crate::lambda::boxed("Z") {
+                    unbox_wrapper(code, "Z")
+                } else {
+                    pushed
+                };
+                if !numeric_pushed(&pushed) && pushed != "Z" {
                     return Err("a `compareTo` on a boxed operand is not lowered yet (row 15r44f2)".to_owned());
                 }
                 convert_to_kind(code, &pushed, kind);
@@ -6331,6 +6353,9 @@ fn expression_inner<'a>(
                     "I" => ("kotlin/jvm/internal/Intrinsics", "(II)I"),
                     "J" => ("kotlin/jvm/internal/Intrinsics", "(JJ)I"),
                     "F" => ("java/lang/Float", "(FF)I"),
+                    // Kotlin: compiler/ir/backend.jvm/codegen/src/org/jetbrains/kotlin/backend/jvm/intrinsics/CompareTo.kt
+                    // (derived from kotlinc output, probe `bc`: `a(x, y)` is `iload_0; iload_1; Boolean.compare(ZZ)I`)
+                    "Z" => ("java/lang/Boolean", "(ZZ)I"),
                     _ => ("java/lang/Double", "(DD)I"),
                 };
                 code.insn(Insn::Method(
@@ -8201,6 +8226,32 @@ fn expression_inner<'a>(
                 if target != "java/lang/Object" {
                     code.insn(Insn::Type(op::CHECKCAST, target.clone()));
                     descriptor = format!("L{target};");
+                    // A nullable value class of the module over a reference (`Sku?` is its `String`) read from an erased
+                    // `Object` (`m[k] ?: Sku("f")`) is unboxed null-safely after the cast, as the `as Sku?` cast is
+                    // (`dup; ifnull; unbox-impl; goto; pop; aconst_null`). Derived from kotlinc output, probe a11.
+                    if let Some(underlying) = module_value_class_underlying(&target)
+                        .filter(|u| u.starts_with('L'))
+                        && matches!(left.ty(), Type::Class { nullable: true, .. })
+                        && is_module_value_class(&left.ty())
+                    {
+                        let null = code.new_label();
+                        let end = code.new_label();
+                        code.op(op::DUP);
+                        code.insn(Insn::Jump(op::IFNULL, null));
+                        code.insn(Insn::Method(
+                            op::INVOKEVIRTUAL,
+                            target.clone(),
+                            "unbox-impl".to_owned(),
+                            format!("(){underlying}"),
+                            false,
+                        ));
+                        code.insn(Insn::Jump(op::GOTO, end));
+                        code.mark(null);
+                        code.op(op::POP);
+                        code.op(op::ACONST_NULL);
+                        code.mark(end);
+                        descriptor = underlying;
+                    }
                 }
             }
             // A primitive elvis over an erased `Object` (`m[k] ?: 0` on a `Map<String, Int>`): the left value
@@ -8229,6 +8280,38 @@ fn expression_inner<'a>(
                 let wrapper = crate::lambda::boxed(&wanted);
                 code.insn(Insn::Type(op::CHECKCAST, wrapper[1..wrapper.len() - 1].to_owned()));
                 descriptor = wrapper;
+            }
+            // A nullable value class of the module over a primitive (`Pct?` is its box `LPct;`) with a right value of its
+            // underlying primitive (`p ?: Pct(3)`): the left value is unboxed by `unbox-impl` where it is not null, and the
+            // right value is computed where it is, as `Pct(3)` is `constructor-impl`. The elvis is the primitive (derived
+            // from kotlinc output, probe a4: `dup; ifnull; unbox-impl; goto; pop; iconst_3; constructor-impl`).
+            if let Ok(wanted) = self::descriptor(&expr.ty())
+                && !wanted.starts_with('L')
+                && wanted != "V"
+                && let Type::Class { id, nullable: true, .. } = left.ty()
+                && is_module_value_class(&left.ty())
+                && module_value_class_underlying(&id.internal_name()).as_deref() == Some(wanted.as_str())
+                && descriptor == format!("L{};", id.internal_name())
+                && (is_nothing(&right.ty())
+                    || self::descriptor(&right.ty()).is_ok_and(|right| right == wanted))
+            {
+                let null = code.new_label();
+                let end = code.new_label();
+                code.op(op::DUP);
+                code.insn(Insn::Jump(op::IFNULL, null));
+                code.insn(Insn::Method(
+                    op::INVOKEVIRTUAL,
+                    id.internal_name(),
+                    "unbox-impl".to_owned(),
+                    format!("(){wanted}"),
+                    false,
+                ));
+                code.insn(Insn::Jump(op::GOTO, end));
+                code.mark(null);
+                code.op(op::POP);
+                elvis_right_value(code, facades, right)?;
+                code.mark(end);
+                return Ok(wanted);
             }
             // A primitive elvis over a wrapper (`(length ?: 0L).toInt()` with `length: Long?`): the
             // left value is unboxed where it is not null, and the right primitive is computed where it
@@ -8266,7 +8349,7 @@ fn expression_inner<'a>(
                 code.insn(Insn::Jump(op::GOTO, end));
                 code.mark(null);
                 code.op(op::POP);
-                expression(code, facades, right)?;
+                elvis_right_value(code, facades, right)?;
                 code.mark(end);
                 return Ok(wanted);
             }
@@ -10752,6 +10835,9 @@ fn folded_number(expr: &Expr<'_>, lookup: ConstLookup<'_>) -> Option<Constant> {
     if let Some(sign) = folded_compare(expr, lookup) {
         return Some(Constant::Int(sign));
     }
+    if let Some(sign) = folded_boolean_compare(expr) {
+        return Some(Constant::Int(sign));
+    }
     let value = match expr {
         Expr::Const { value, .. } => match value {
             kt_front::fir::Constant::Int(n) => Constant::Int(*n),
@@ -11067,8 +11153,48 @@ fn java_compare_f32(a: f32, b: f32) -> i32 {
     bits(a).cmp(&bits(b)) as i32
 }
 
+/// The sign of `Boolean.compareTo` of two constants: `true.compareTo(false)` is `1`, folded as kotlinc folds it
+/// (derived from kotlinc output, probe `bc`: `b()` is `iconst_1`; a sum of such calls folds as a whole, sweep
+/// `s15r44f3`).
+fn folded_boolean_compare(expr: &Expr<'_>) -> Option<i32> {
+    let Expr::Call {
+        function,
+        dispatch: Some(receiver),
+        extension: None,
+        args,
+        ..
+    } = expr
+    else {
+        return None;
+    };
+    if function.name != "compareTo"
+        || !matches!(&function.owner, Owner::Class(class) if class.internal_name() == "kotlin/Boolean")
+    {
+        return None;
+    }
+    let [Argument::Value(argument)] = args.as_slice() else {
+        return None;
+    };
+    match (&**receiver, argument) {
+        (
+            Expr::Const {
+                value: kt_front::fir::Constant::Boolean(left),
+                ..
+            },
+            Expr::Const {
+                value: kt_front::fir::Constant::Boolean(right),
+                ..
+            },
+        ) => Some(left.cmp(right) as i32),
+        _ => None,
+    }
+}
+
 /// The value of a folded numeric expression read through a symbol lookup of the module's constants.
 fn folded_call(expr: &Expr<'_>, facades: &Module<'_>) -> Option<Constant> {
+    if let Some(sign) = folded_boolean_compare(expr) {
+        return Some(Constant::Int(sign));
+    }
     let lookup = |symbol: &kt_front::symbols::PropertySymbol<'_>| {
         if symbol.origin == Origin::Java {
             let Owner::Class(class) = &symbol.owner else {
@@ -11883,6 +12009,7 @@ fn constant_comparison(expr: &Expr<'_>, facades: &Module<'_>) -> Option<bool> {
 fn compare_kind(left: &str, right: &str) -> Option<&'static str> {
     match (left, right) {
         ("C", "C") => Some("I"),
+        ("Z", "Z") => Some("Z"),
         _ => promoted_kind(left, right),
     }
 }
@@ -15789,6 +15916,15 @@ pub fn getter_name(property: &str) -> String {
     }
 }
 
+/// The type of a parameter without its platform flexibility (`K!` of a Java generic is `K`).
+fn parameter_bound(ty: &Type) -> &Type {
+    if let Type::Flexible(lower, _) = ty {
+        parameter_bound(lower)
+    } else {
+        ty
+    }
+}
+
 /// Pushes one argument for the parameter at `index` of a function, as a call passes it. Returns
 /// whether the argument is a default, whose placeholder is passed with its bit set in the mask.
 pub fn push_argument<'a>(
@@ -15961,8 +16097,9 @@ pub fn push_argument<'a>(
     let function_invoke = function.name == "invoke"
         && matches!(&function.owner, Owner::Class(class)
             if class.internal_name().strip_prefix("kotlin/Function").is_some_and(|n| n.parse::<u32>().is_ok()));
+    // A platform parameter of a Java generic (`Map.put(K, V)`) is a flexible `K!`: its lower bound is the type parameter.
     if let Some(parameter) = function.params.get(index)
-        && (matches!(parameter.ty, Type::Param { .. }) || function_invoke)
+        && (matches!(parameter_bound(&parameter.ty), Type::Param { .. }) || function_invoke)
         && !unboxed_inline
         && let Type::Class {
             id,
@@ -16077,6 +16214,7 @@ pub fn push_argument<'a>(
         // a reference is cast to the erasure of the parameter (its first bound).
         // A primitive passed for a reference parameter (a type parameter, or a nullable `Int?`) is boxed.
         if !pushed.starts_with('L')
+            && !unboxed_inline
             && (matches!(parameter.ty, Type::Param { .. })
                 || descriptor(&parameter.ty)?.starts_with('L'))
         {
@@ -21322,6 +21460,29 @@ impl Code<'_> {
     }
 }
 
+/// A call of a function returning `Nothing` that is not an inlined body: kotlinc ends its path with a
+/// `KotlinNothingValueException` (see `nothing_value_exception`).
+fn ends_with_nothing_exception(body: &Expr<'_>) -> bool {
+    matches!(body, Expr::Call { function, .. } if !(function.flags.inline && function.flags.body_class.is_some()))
+        && is_nothing(&body.ty())
+}
+
+/// The right side of an elvis whose left value is a primitive (`n ?: abort(..)`): a call of a function returning
+/// `Nothing` is discarded and followed by kotlinc's `KotlinNothingValueException`, which ends the path, so the
+/// join gets only the left value's stack (derived from kotlinc output, `parsePort` in sweep `d37`).
+fn elvis_right_value<'a>(
+    code: &mut Code<'a>,
+    facades: &Module<'a>,
+    right: &Expr<'a>,
+) -> Result<String, String> {
+    let pushed = expression(code, facades, right)?;
+    if matches!(right, Expr::Call { .. }) && is_nothing(&right.ty()) {
+        discard(code, &pushed);
+        nothing_value_exception(code);
+    }
+    Ok(pushed)
+}
+
 /// The end of a path that a call of a function returning `Nothing` does not leave: kotlinc throws a
 /// `KotlinNothingValueException` after the call, as the code after it is unreachable.
 fn nothing_value_exception(code: &mut Code<'_>) {
@@ -21416,6 +21577,15 @@ pub(crate) fn when_branch<'a>(
             // The locals of a branch's block end where its value is computed, before the jump to
             // the end, as in an `if` branch (`if_expression`): kotlinc lowers a `when` to `if`s
             // (`bytesRead` in http4k `GZippingInputStream.read`, `64 19 4 bytesRead`).
+            // A branch that is a call of a function returning `Nothing` (`else -> abort(..)`) is discarded and ends the path
+            // with kotlinc's `KotlinNothingValueException`, as a statement does; the `when` gets no value from it (derived
+            // from kotlinc output, `lengthOf` in sweep `d37`).
+            if ends_with_nothing_exception(body) {
+                let pushed = expression(code, facades, body)?;
+                discard(code, &pushed);
+                nothing_value_exception(code);
+                return Ok(());
+            }
             code.branch_block = matches!(body, Expr::Block { .. });
             let pushed = expression(code, facades, body);
             code.branch_block = false;
@@ -21575,7 +21745,10 @@ fn conditional_when<'a>(
         }
         when_branch(code, facades, &branch.body, result)?;
         let falls_into_end = else_index.is_none() && Some(index) == last_check && !exhaustive;
-        if !ends_with_return(&branch.body) && !falls_into_end {
+        if !ends_with_return(&branch.body)
+            && !ends_with_nothing_exception(&branch.body)
+            && !falls_into_end
+        {
             drop_branch_call_line(code, &branch.body);
             code.insn(Insn::Jump(op::GOTO, end));
         }
@@ -22338,7 +22511,10 @@ fn int_when<'a>(
                 code.line(branch.line);
             }
             when_branch(code, facades, &branch.body, result)?;
-            if !ends_with_return(&branch.body) && !exit_is_next(index) {
+            if !ends_with_return(&branch.body)
+                && !ends_with_nothing_exception(&branch.body)
+                && !exit_is_next(index)
+            {
                 code.insn(Insn::Jump(op::GOTO, end));
             }
         }
@@ -22560,7 +22736,7 @@ fn string_when<'a>(
             code.line(branch.line);
         }
         when_branch(code, facades, &branch.body, result)?;
-        if !ends_with_return(&branch.body) {
+        if !ends_with_return(&branch.body) && !ends_with_nothing_exception(&branch.body) {
             drop_branch_call_line(code, &branch.body);
             code.insn(Insn::Jump(op::GOTO, end));
         }
@@ -22691,6 +22867,25 @@ fn instance_when<'a>(
                     code.insn(Insn::Type(op::INSTANCEOF, class.clone()));
                     *negated
                 }
+                InstanceCheck::Param(target, negated) => {
+                    match reified_operand(code, facades, target) {
+                        // Kotlin: compiler/backend/src/org/jetbrains/kotlin/codegen/inline/ReifiedTypeInliner.kt:processReifyMarker
+                        // (operation 3 is `IS`; a reified `T` of a function compiled on its own is a marker and `Object`).
+                        Some(ReifiedOperand::Marker(name)) => {
+                            emit_reified_marker(code, 3, &name);
+                            code.insn(Insn::Type(op::INSTANCEOF, "java/lang/Object".to_owned()));
+                        }
+                        Some(ReifiedOperand::Bound(argument)) if !is_nullable(&argument) => {
+                            code.insn(Insn::Type(op::INSTANCEOF, bound_class(&argument)?));
+                        }
+                        _ => {
+                            return Err(
+                                "a `when` branch on a nullable or unbound type parameter is not lowered yet".to_owned(),
+                            );
+                        }
+                    }
+                    *negated
+                }
                 InstanceCheck::Equals(object, negated) => {
                     // A primitive constant is boxed before `areEqual` (derived from kotlinc output: `when (x: Any)
                     // { 1 -> .. }` is `Integer.valueOf(1)`, then `Intrinsics.areEqual`; probe p5).
@@ -22718,7 +22913,10 @@ fn instance_when<'a>(
         }
         when_branch(code, facades, &branch.body, result)?;
         let falls_into_end = else_index.is_none() && Some(index) == last_check && !exhaustive;
-        if !ends_with_return(&branch.body) && !falls_into_end {
+        if !ends_with_return(&branch.body)
+            && !ends_with_nothing_exception(&branch.body)
+            && !falls_into_end
+        {
             drop_branch_call_line(code, &branch.body);
             code.insn(Insn::Jump(op::GOTO, end));
         }
@@ -22858,6 +23056,8 @@ fn class_internal_name(ty: &Type) -> Result<String, String> {
 enum InstanceCheck<'r, 'a> {
     /// `is C` (or `!is C` when negated).
     Type(String, bool),
+    /// `is T` of a type parameter (or `!is T`): a reified `T` is its marker or class, as `instance_test` writes it.
+    Param(Type, bool),
     /// `== obj` (or `!=` when negated): `Intrinsics.areEqual` with the object.
     Equals(&'r Expr<'a>, bool),
 }
@@ -22878,6 +23078,9 @@ fn instance_check<'r, 'a>(
                 kt_front::fir::TypeOperator::NotIs => true,
                 _ => return Err("a when condition other than `is` is not lowered yet".to_owned()),
             };
+            if let Type::Param { .. } = target {
+                return Ok(InstanceCheck::Param(target.clone(), negated));
+            }
             Ok(InstanceCheck::Type(class_internal_name(target)?, negated))
         }
         Expr::Equality {
@@ -24315,11 +24518,23 @@ fn jump<'a>(
                     code.line_mark(mapped);
                 }
             };
-            if let Some(compare) = wide_compare(
+            let compare = wide_compare(
                 &descriptor,
                 matches!(operator, Cmp::Greater | Cmp::GreaterOrEqual),
-            ) {
-                code.op(compare);
+            );
+            // `Boolean`s order as `false < true`: `Boolean.compare(ZZ)I`, then the jump on its `int`, as kotlinc
+            // has it (derived from kotlinc output, probe `bc`: `e(x, y)` is `iload_0; iload_1; Boolean.compare; ifge`).
+            if compare.is_some() || descriptor == "Z" {
+                match compare {
+                    Some(compare) => code.op(compare),
+                    None => code.insn(Insn::Method(
+                        op::INVOKESTATIC,
+                        "java/lang/Boolean".to_owned(),
+                        "compare".to_owned(),
+                        "(ZZ)I".to_owned(),
+                        false,
+                    )),
+                }
                 mark_again(code);
                 let opcode = match (operator, when_true) {
                     (Cmp::Less, true) | (Cmp::GreaterOrEqual, false) => op::IFLT,
@@ -24723,6 +24938,13 @@ pub(crate) fn class_literal_name(argument: &Type) -> Result<String, String> {
 
 /// The class of a reified type argument: a primitive is its wrapper (`Int` is `java/lang/Integer`).
 pub(crate) fn bound_class(argument: &Type) -> Result<String, String> {
+    // A value class is its own class, boxed: `is T` with `T = Qty` is `instanceof Qty`, not its underlying `Integer`
+    // (derived from kotlinc output, probe `k2`).
+    if let Type::Class { id, .. } = argument
+        && value_class_underlying(id).is_some()
+    {
+        return Ok(id.internal_name());
+    }
     let descriptor = descriptor(argument)?;
     if descriptor.starts_with('L') {
         class_internal_name(argument)

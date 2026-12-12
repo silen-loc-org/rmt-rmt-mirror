@@ -89,17 +89,16 @@ fn expand_with<'a>(
             .enumerate()
             .any(|(index, argument)| match argument {
                 Argument::Value(Expr::Lambda(_)) => false,
-                Argument::Value(value) => mentions(&value.ty()) && !unboxed(index, value),
+                Argument::Value(value) => {
+                    mentions(&value.ty())
+                        && !unboxed(index, value)
+                        && !code::is_primitive_value_class(&value.ty())
+                }
                 _ => false,
             });
         let any_unboxed = args.iter().enumerate().any(
             |(index, argument)| matches!(argument, Argument::Value(value) if unboxed(index, value)),
         );
-        // A type argument alone moves no value when the body takes none and returns no `T`
-        // (`classOf<Id>()` reads only the reified class; fixture reifiedvalue15g6bi).
-        let values_move = !callee.params.is_empty()
-            || receiver.is_some()
-            || matches!(callee.return_type, Type::Param { .. });
         // A body that returns an `Object` other than the type parameter (`wrap(t) { it }: Any`) boxes the value
         // inside the body, which is not lowered (row 15u39e10b).
         let unboxed_result_only = any_unboxed
@@ -131,8 +130,9 @@ fn expand_with<'a>(
         } else {
             "15u39e10c"
         };
-        if (values_move && !any_unboxed && type_args.iter().any(mentions))
-            || receiver.is_some_and(|r| mentions(&r.ty()))
+        // A type argument alone is not refused: a reified `T` is its class (`is T` is `instanceof Qty`, fixture
+        // `vcinline15u39e10c`), and a `T` that moves no value needs no box.
+        if receiver.is_some_and(|r| mentions(&r.ty()))
             || in_args
             || unboxed_result_only
             || returned_unboxed
