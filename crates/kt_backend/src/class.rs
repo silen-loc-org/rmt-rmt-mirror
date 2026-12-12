@@ -166,8 +166,8 @@ pub fn class<'a>(
             "class {name}: delegated properties are lowered only in classes and objects yet"
         ));
     }
-    // A `Delegates` property of a companion is lowered only as `observable` of an `Int` (row 15r44a1a2c2); a
-    // `vetoable` or another type is refused (row 15r44a1a2c4).
+    // A `Delegates` property of a companion is lowered as `observable` or `vetoable` of a reference or primitive
+    // type (rows 15r44a1a2c2, 15r44a1a2c4); a `private` one is refused (row 15r44a1a2c9).
     if symbol.kind == ClassKind::Companion
         && checked.property_initializers.iter().any(|initialized| {
             initialized
@@ -178,7 +178,7 @@ pub fn class<'a>(
         && !companion_delegates_lowered(checked)
     {
         return Err(format!(
-            "class {name}: a `Delegates` property of a companion is not lowered yet (row 15r44a1a2c4)"
+            "class {name}: a `Delegates` property of a companion is not lowered yet (rows 15r44a1a2c9, 15r44a1a2b1)"
         ));
     }
     if checked
@@ -3331,6 +3331,20 @@ fn companion_interface_setter(
     code.mark(start);
     code.this_local(companion, start);
     let slot = code.anonymous_parameter("<set-?>", descriptor, start);
+    // The null check of a non-null reference value has no line (as in `delegated_interface_setter`).
+    if nullability(&property.ty) == Some(NOT_NULL)
+        && (descriptor.starts_with('L') || descriptor.starts_with('['))
+    {
+        code.insn(Insn::Var(op::ALOAD, i32::from(slot)));
+        code.insn(Insn::Ldc(Constant::String("<set-?>".to_owned())));
+        code.insn(Insn::Method(
+            op::INVOKESTATIC,
+            "kotlin/jvm/internal/Intrinsics".to_owned(),
+            "checkNotNullParameter".to_owned(),
+            "(Ljava/lang/Object;Ljava/lang/String;)V".to_owned(),
+            false,
+        ));
+    }
     code.line(line);
     code.insn(Insn::Method(
         op::INVOKESTATIC,
@@ -3370,7 +3384,12 @@ fn companion_interface_setter(
         invisible_annotations: Vec::new(),
         visible_parameter_annotations: Vec::new(),
         annotable_parameters: None,
-        invisible_parameter_annotations: Vec::new(),
+        invisible_parameter_annotations: match nullability(&property.ty) {
+            Some(nullability) if descriptor.starts_with('L') || descriptor.starts_with('[') => {
+                vec![vec![annotation(nullability)]]
+            }
+            _ => Vec::new(),
+        },
         code: Some(code.finish(end)),
     }
 }
@@ -3565,8 +3584,9 @@ const DELEGATED_PROPERTIES: &str = "$$delegatedProperties";
 const DELEGATED_PROPERTIES_DESC: &str = "[Lkotlin/reflect/KProperty;";
 const READ_WRITE_PROPERTY: &str = "Lkotlin/properties/ReadWriteProperty;";
 
-/// Whether a companion's `Delegates` properties are all lowered: `Delegates.observable` of an `Int`,
-/// public, with no `private` set (row 15r44a1a2c2). Derived from kotlinc output (probe `compdeleg15r44a1a2c2`).
+/// Whether a companion's `Delegates` properties are all lowered: `Delegates.observable` or `vetoable` of a type
+/// `interface_value_cast` accepts, public, with no `private` set (rows 15r44a1a2c2, 15r44a1a2c4). Derived from
+/// kotlinc output (probes `compdeleg15r44a1a2c2`, `compveto15r44a1a2c4`).
 fn companion_delegates_lowered(checked: &CheckedClass<'_>) -> bool {
     checked
         .property_initializers
@@ -3581,12 +3601,27 @@ fn companion_delegates_lowered(checked: &CheckedClass<'_>) -> bool {
             accessors.interface
                 && initialized.symbol.visibility != Visibility::Private
                 && !code::private_setter(&initialized.symbol)
-                && code::descriptor(&initialized.symbol.ty).is_ok_and(|d| d == "I")
+                && code::descriptor(&initialized.symbol.ty)
+                    .is_ok_and(|d| interface_value_cast(&initialized.symbol.name, &d).is_ok())
                 && matches!(
                     initialized.delegate.as_ref(),
-                    Some(Expr::Call { function, .. }) if function.name == "observable"
+                    Some(Expr::Call { function, .. }) if matches!(function.name.as_str(), "observable" | "vetoable")
                 )
         })
+}
+
+/// The boxed type of a descriptor as a generic type argument (`I` is `Ljava/lang/Integer;`, a reference
+/// is itself). Derived from kotlinc output (probes `compdeleg15r44a1a2c4`, `c4` variants).
+fn boxed_signature(descriptor: &str) -> String {
+    match descriptor {
+        "I" => "Ljava/lang/Integer;".to_owned(),
+        "J" => "Ljava/lang/Long;".to_owned(),
+        "D" => "Ljava/lang/Double;".to_owned(),
+        "F" => "Ljava/lang/Float;".to_owned(),
+        "Z" => "Ljava/lang/Boolean;".to_owned(),
+        "C" => "Ljava/lang/Character;".to_owned(),
+        _ => descriptor.to_owned(),
+    }
 }
 
 /// The member operators of a property whose delegate is a user class's (not `lazy`), as the checker
@@ -6377,10 +6412,10 @@ fn companion_statics<'a>(
                 access: op::ACC_PRIVATE | op::ACC_STATIC | op::ACC_FINAL,
                 name: format!("{}$delegate", property.name),
                 descriptor: READ_WRITE_PROPERTY.to_owned(),
-                signature: Some(
-                    "Lkotlin/properties/ReadWriteProperty<Ljava/lang/Object;Ljava/lang/Integer;>;"
-                        .to_owned(),
-                ),
+                signature: Some(format!(
+                    "Lkotlin/properties/ReadWriteProperty<Ljava/lang/Object;{}>;",
+                    boxed_signature(&code::descriptor(&property.ty)?)
+                )),
                 constant: None::<Constant>,
                 visible_annotations: Vec::new(),
                 invisible_annotations: vec![annotation(NOT_NULL)],

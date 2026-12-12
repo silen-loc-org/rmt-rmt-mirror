@@ -765,6 +765,10 @@ pub struct Code<'a> {
     /// The descriptors of the values that an enclosing operation has pushed and not yet consumed, bottom
     /// first: an inline lambda call under them spills them while its body runs, as kotlinc does.
     pub(crate) operands: Vec<String>,
+    /// Whether an operator has its left operand on the stack while its right operand is lowered (the
+    /// `Long` operators, which do not push `operands`); it keeps a call's line from moving before its
+    /// first constant argument (`line_before_non_load`).
+    pub(crate) left_pushed: bool,
     /// Whether the next lambda call is the last expression of an inline body, which its value ends with.
     pub(crate) lambda_tail: bool,
     /// The number of `return`s lowered so far, which tells whether a lambda body returns.
@@ -1871,6 +1875,13 @@ impl<'a> Code<'a> {
     }
 
     fn move_line_before_loads(&mut self, line: u32, in_place: bool) -> bool {
+        // A value of an enclosing operation is already on the stack (`a - minOf(b, 0)`: the `a` load
+        // comes first). kotlinc keeps the statement's entry at the statement start then, and writes the
+        // call's line only after the expansion (derived from kotlinc output: `return a - minOf(b, 0)` has
+        // `line 2: 0` and `line 2: 6`, `return minOf(b, 0)` has `line 2: 1`, probes p1 of 15u41a1).
+        if !self.operands.is_empty() || self.left_pushed {
+            return false;
+        }
         let mapped = self.map_line(line);
         let Some(&(label, last)) = self.lines.last() else {
             return false;
@@ -6034,7 +6045,7 @@ fn expression_inner<'a>(
                     class.internal_name().as_str(),
                     "kotlin/Int" | "kotlin/Short" | "kotlin/Byte" | "kotlin/Long" | "kotlin/Float" | "kotlin/Double"
                 )
-                && let Some(pushed) = mixed_arithmetic(code, facades, receiver, &function.name, argument)?
+                && let Some(pushed) = mixed_arithmetic(code, facades, receiver, &function.name, argument, expr.line())?
             {
                 return Ok(pushed);
             }
@@ -11202,6 +11213,7 @@ fn mixed_arithmetic<'a>(
     receiver: &Expr<'a>,
     name: &str,
     argument: &Expr<'a>,
+    line: u32,
 ) -> Result<Option<String>, String> {
     if !matches!(name, "plus" | "minus" | "times" | "div" | "rem") {
         return Ok(None);
@@ -11235,6 +11247,7 @@ fn mixed_arithmetic<'a>(
         _ => double_operator(name),
     }
     .ok_or_else(|| format!("`{name}` of these operands is not lowered yet (row 15r44f)"))?;
+    let entries_before = code.lines.len();
     let pushed = expression(code, facades, receiver)?;
     if !numeric_pushed(&pushed) {
         return Err(format!(
@@ -11242,6 +11255,19 @@ fn mixed_arithmetic<'a>(
         ));
     }
     convert_to_kind(code, &pushed, kind);
+    // The operator's line is written again after a receiver that expanded inline, after its conversion and
+    // before the argument: the entry the expansion wrote before the conversion moves there (derived from
+    // kotlinc output: `kotlin.math.abs(twice) / 2.0` has `line 2: 0, 2: 5` (`ldc2_w 2.0`), not an entry at
+    // the `l2d`; sweep `e27`, fixture `lines15u41l1`).
+    if line != 0 && expands_inline(receiver) {
+        let mapped = code.map_line(line);
+        if code.lines.len() > entries_before
+            && code.lines.last().is_some_and(|&(_, last)| last == mapped)
+        {
+            code.lines.pop();
+        }
+        code.line_again(line);
+    }
     code.operands.push(kind.to_owned());
     let pushed = expression(code, facades, argument);
     code.operands.pop();
@@ -11817,7 +11843,10 @@ fn long_operation<'a>(
         code.op(opcode);
         return Ok("J".to_owned());
     }
-    let argument_pushed = expression(code, facades, argument)?;
+    let left_pushed = std::mem::replace(&mut code.left_pushed, true);
+    let argument_pushed = expression(code, facades, argument);
+    code.left_pushed = left_pushed;
+    let argument_pushed = argument_pushed?;
     // A shift distance is an `int` and is not read as a `Long` (the helper would emit `longValue`).
     let argument_pushed = if shift {
         argument_pushed

@@ -3514,8 +3514,15 @@ impl<'s, 'a> Checker<'s, 'a> {
             let combined = self.operator_call(target_value, name, vec![value], None, line)?;
             return self.store(target, combined, line);
         }
+        // A property target takes its type as the expected type of the value: `acc.limit = 1000` of a `Long`
+        // property is a `Long` constant, as kotlinc writes it (row 15u41e1; the `Int` literal was pushed as `I` and
+        // the `(J)V` setter then underflowed). Index targets keep no expected type.
         let expected = match target {
-            ast::Expr::Name { name, .. } => self.lookup_local(name).map(|id| self.local_type(id)),
+            ast::Expr::Name { name, .. } => match self.lookup_local(name) {
+                Some(id) => Some(self.local_type(id)),
+                None => self.expr(target, None).ok().map(|t| t.ty()),
+            },
+            ast::Expr::Member { .. } => self.expr(target, None).ok().map(|t| t.ty()),
             _ => None,
         };
         let value = self.expr(value, expected.as_ref())?;
@@ -3746,6 +3753,14 @@ impl<'s, 'a> Checker<'s, 'a> {
                         Ok(Checker::error_expr(*line))
                     }
                 }
+            }
+            // `acc?.limit = 3`: the null check and the store are not lowered yet (row 15u41e3).
+            ast::Expr::Member { safe: true, .. } => {
+                self.error(
+                    line,
+                    "an assignment through a safe call `a?.p = v` is not lowered yet (row 15u41e3)",
+                );
+                Ok(Checker::error_expr(line))
             }
             ast::Expr::Member { .. } => match self.expr(target, None)? {
                 Expr::GetProperty {
