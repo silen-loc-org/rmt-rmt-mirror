@@ -2073,9 +2073,12 @@ fn movable_argument(facades: &Module<'_>, expr: &Expr<'_>) -> Option<bool> {
         Some(inline)
     }
     match expr {
+        // A `super` receiver is a plain `aload_0` like `this`; `maxOf(super<W>.f(), 3)` is not
+        // unsafe to move (derived from kotlinc output, `Duck.speed` of the sweep program e37, row 15u41i4).
         Expr::Const { .. }
         | Expr::GetLocal { .. }
         | Expr::This { .. }
+        | Expr::Super { .. }
         | Expr::Object { .. }
         | Expr::EnumEntry { .. }
         | Expr::ClassLiteral { .. } => Some(false),

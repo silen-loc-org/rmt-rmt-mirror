@@ -2213,6 +2213,12 @@ impl<'s, 'a> Checker<'s, 'a> {
                 }
                 self.assign_numbers_expr(value);
             }
+            Expr::SafeCompound {
+                receiver, value, ..
+            } => {
+                self.assign_numbers_expr(receiver);
+                self.assign_numbers_expr(value);
+            }
             Expr::SetLocal { value, .. }
             | Expr::Throw { value, .. }
             | Expr::TypeOp { operand: value, .. } => self.assign_numbers_expr(value),
@@ -2613,7 +2619,7 @@ impl<'s, 'a> Checker<'s, 'a> {
             // `Delegates.observable(null)` of a declared `var` takes its type argument from the property's type
             // (`String?`, not `Nothing?`): kotlinc infers it from the expected `ReadWriteProperty<*, T>` (row
             // 15r44a1a2e; `ReadWriteProperty<in T, V>`, `observable` returns `ReadWriteProperty<Any?, V>`).
-            let expected_delegate = (declared && symbol.is_var && is_observable_of_null(delegate))
+            let expected_delegate = (declared && symbol.is_var && is_observable_call(delegate))
                 .then(|| Type::Class {
                     id: ClassId::new("kotlin.properties", "ReadWriteProperty"),
                     args: vec![
@@ -3277,9 +3283,10 @@ pub struct LoopFlow {
     pub early: Vec<LocalId>,
 }
 
-/// Whether a delegate is `Delegates.observable(null)` or `vetoable(null)`, the one call whose type argument
-/// is inferred from the property's declared type (row 15r44a1a2e).
-fn is_observable_of_null(delegate: &kt_parse::ast::Expr) -> bool {
+/// Whether a delegate is `Delegates.observable(x)` or `vetoable(x)` with one initial value, whose type argument
+/// is inferred from the property's declared type, not from the value (rows 15r44a1a2e, 15r44a1a2b1: `observable(1)`
+/// of a `Byte` is a `Byte`, `observable("x")` of an `Any` is an `ObservableProperty<Object>`).
+fn is_observable_call(delegate: &kt_parse::ast::Expr) -> bool {
     use kt_parse::ast::Expr as Ast;
     let Ast::Call {
         callee, arguments, ..
@@ -3292,7 +3299,7 @@ fn is_observable_of_null(delegate: &kt_parse::ast::Expr) -> bool {
     };
     matches!(&**receiver, Ast::Name { name: owner, .. } if owner == "Delegates")
         && (name == "observable" || name == "vetoable")
-        && matches!(arguments.as_slice(), [argument] if argument.name.is_none() && matches!(argument.value, Ast::Null { .. }))
+        && matches!(arguments.as_slice(), [argument] if argument.name.is_none())
 }
 
 /// Whether a delegate expression is a call of `Delegates.observable` or `Delegates.vetoable`, the inline

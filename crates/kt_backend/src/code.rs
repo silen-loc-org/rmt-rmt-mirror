@@ -8760,6 +8760,13 @@ fn expression_inner<'a>(
             line,
             safe: true,
         } => safe_set_property(code, facades, property, receiver, value, *line),
+        Expr::SafeCompound {
+            property,
+            receiver,
+            temp,
+            value,
+            line,
+        } => safe_compound(code, facades, property, receiver, *temp, value, *line),
         Expr::SetProperty {
             property,
             dispatch,
@@ -13354,6 +13361,11 @@ fn set_package_property<'a>(
     }
     let pushed = expression(code, facades, value)?;
     checkcast_parameter(code, value, &pushed, &symbol.ty)?;
+    // A primitive value stored in a reference property (`var a: Any`) is boxed first, as kotlinc does
+    // (`Integer.valueOf` before `setTopAny`, probe `delegtypes15r44a1a2b1`).
+    if descriptor.starts_with('L') && !pushed.starts_with('L') && !pushed.starts_with('[') {
+        crate::lambda::box_value(code, &pushed);
+    }
     mark_store_line(code, value, line);
     // A private `lateinit` property is assigned in its own class only (fixture `lateinit15r19m`).
     // A top-level property with a custom setter is assigned through the setter, in its file too. A public
@@ -32586,6 +32598,60 @@ fn safe_set_property<'a>(
         ));
     }
     Ok(result)
+}
+
+/// `a?.p op= v` (row 15u41e6): the receiver is tested with `dup; ifnull`, then copied to the temporary `temp`
+/// (`astore`), and the setter and the getter inside `value` both read it. A `null` receiver is only popped.
+/// Derived from kotlinc output (fixture `safeset15u41e3c`): `aload; dup; ifnull L; astore t; aload t; aload t;
+/// getP; <v>; op; setP; goto end; L: pop; end:`. The temporary's slot is free after the statement.
+fn safe_compound<'a>(
+    code: &mut Code<'a>,
+    facades: &Module<'a>,
+    property: &kt_front::fir::PropertyTarget<'a>,
+    receiver: &Expr<'a>,
+    temp: kt_front::fir::LocalId,
+    value: &Expr<'a>,
+    line: u32,
+) -> Result<String, String> {
+    let entry_slot = code.next_slot;
+    if line != 0 {
+        code.line(line);
+    }
+    let descriptor = expression(code, facades, receiver)?;
+    if !descriptor.starts_with('L') {
+        return Err(
+            "a safe compound assignment of a primitive receiver is not lowered yet (row 15u41e6)"
+                .to_owned(),
+        );
+    }
+    let null = code.new_label();
+    let end = code.new_label();
+    code.op(op::DUP);
+    code.insn(Insn::Jump(op::IFNULL, null));
+    let slot = code.temporary(&descriptor);
+    code.store(&descriptor, slot);
+    code.slots.insert(temp, (slot, descriptor.clone()));
+    let receiver_ty = receiver.ty().with_nullable(false);
+    let access = Expr::SetProperty {
+        property: property.clone(),
+        dispatch: Some(Box::new(Expr::GetLocal {
+            id: temp,
+            ty: receiver_ty,
+            line,
+        })),
+        extension: None,
+        value: Box::new(value.clone()),
+        line,
+        safe: false,
+    };
+    expression(code, facades, &access)?;
+    code.insn(Insn::Jump(op::GOTO, end));
+    code.mark(null);
+    code.op(op::POP);
+    code.mark(end);
+    code.slots.remove(&temp);
+    code.next_slot = entry_slot;
+    Ok("V".to_owned())
 }
 
 fn safe_property_with<'a>(

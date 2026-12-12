@@ -3479,6 +3479,9 @@ impl<'s, 'a> Checker<'s, 'a> {
             // `c?.n += 1`: kotlinc stores the receiver in a temporary (`dup; ifnull; astore; ...`), shape measured
             // in row 15u41e3 but not lowered (row 15u41e6).
             if let ast::Expr::Member { safe: true, .. } = target {
+                if let Some(block) = self.safe_compound(&target_value, name, value, line)? {
+                    return Ok(block);
+                }
                 return Err(format!(
                     "line {line}: a compound assignment through a safe call `a?.p {operator} v` is not lowered yet (row 15u41e6)"
                 ));
@@ -3644,6 +3647,65 @@ impl<'s, 'a> Checker<'s, 'a> {
     /// of a `var c`): kotlinc stores the receiver in a temporary (`getValue; checkcast Box; astore t`), and the `get` and
     /// the `set` read the temporary (derived from kotlinc output, probes `p21` and `p22`). `None` when the receiver is
     /// `this` or a `val` or a parameter, the form the caller already lowers.
+    /// `a?.p op= v` on a `var` property (row 15u41e6): `Expr::SafeCompound`, whose temporary takes the
+    /// receiver after its `null` test. The getter and the setter read the temporary, and the operator
+    /// is the property's `plus`, `minus` or `times` (no `plusAssign` on the property's type).
+    /// Derived from kotlinc output: `aload; dup; ifnull L; astore t; aload t; aload t; getP; <v>; op; setP; goto end; L: pop; end:`.
+    fn safe_compound(
+        &mut self,
+        target_value: &Expr<'a>,
+        name: &str,
+        value: &'a ast::Expr,
+        line: u32,
+    ) -> Result<Option<Expr<'a>>, String> {
+        let Expr::GetProperty {
+            property: property @ PropertyTarget::Property(symbol),
+            dispatch: Some(dispatch),
+            extension: None,
+            safe: true,
+            ty,
+            ..
+        } = target_value
+        else {
+            return Ok(None);
+        };
+        if !symbol.is_var {
+            return Ok(None);
+        }
+        let receiver_ty = dispatch.ty().with_nullable(false);
+        let member_ty = ty.clone().with_nullable(false);
+        if !lookup::member_functions(self.session, &member_ty, &format!("{name}Assign"))?.is_empty()
+        {
+            return Ok(None);
+        }
+        let id = self.push_local(
+            "<receiver>",
+            receiver_ty.clone(),
+            LocalKind::Temporary,
+            line,
+        );
+        let member = Expr::GetProperty {
+            property: property.clone(),
+            dispatch: Some(Box::new(Expr::GetLocal {
+                id,
+                ty: receiver_ty,
+                line,
+            })),
+            extension: None,
+            safe: false,
+            ty: member_ty,
+            line,
+        };
+        let combined = self.operator_call(member, name, vec![value], None, line)?;
+        Ok(Some(Expr::SafeCompound {
+            property: property.clone(),
+            receiver: dispatch.clone(),
+            temp: id,
+            value: Box::new(combined),
+            line,
+        }))
+    }
+
     fn member_compound(
         &mut self,
         target_value: &Expr<'a>,

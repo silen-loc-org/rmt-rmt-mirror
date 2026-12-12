@@ -178,7 +178,7 @@ pub fn class<'a>(
         && !companion_delegates_lowered(checked)
     {
         return Err(format!(
-            "class {name}: a `Delegates` property of a companion is not lowered yet (rows 15r44a1a2c9, 15r44a1a2b1)"
+            "class {name}: a `Delegates` property of a companion is not lowered yet (row 15r44a1a2c9)"
         ));
     }
     if checked
@@ -3634,6 +3634,8 @@ fn boxed_signature(descriptor: &str) -> String {
         "F" => "Ljava/lang/Float;".to_owned(),
         "Z" => "Ljava/lang/Boolean;".to_owned(),
         "C" => "Ljava/lang/Character;".to_owned(),
+        "B" => "Ljava/lang/Byte;".to_owned(),
+        "S" => "Ljava/lang/Short;".to_owned(),
         _ => descriptor.to_owned(),
     }
 }
@@ -3912,15 +3914,14 @@ fn delegated_user_setter(
 /// Whether a `Delegates.observable` or `vetoable` property holds a value that is read back from the
 /// `ReadWriteProperty` as kotlinc reads it: `Int`, `Long`, `Double`, `Float` (`checkcast Number` and the
 /// primitive accessor), `Boolean` (`checkcast Boolean; booleanValue`), `Char` (`checkcast Character;
-/// charValue`), a class, and a primitive array (`checkcast [I`). `Object` (an `Any` property), `Byte` and
-/// `Short` are refused (row 15r44a1a2b1). Derived from kotlinc output (fixture `valtypes15r44a1a2b`); the casts are those of
-/// `lambda::unbox_result`, which kotlinc writes for a lambda's
+/// charValue`), `Byte` and `Short` (`checkcast Number; byteValue`/`shortValue`), an `Any` (no cast), a class and a
+/// primitive array (`checkcast [I`). Derived from kotlinc output (fixtures `valtypes15r44a1a2b`,
+/// `delegtypes15r44a1a2b1`); the casts are those of `lambda::unbox_result`, which kotlinc writes for a lambda's
 /// erased parameter.
 pub(crate) fn interface_value_cast(name: &str, descriptor: &str) -> Result<(), String> {
     match descriptor {
-        "I" | "J" | "D" | "F" | "Z" | "C" => Ok(()),
-        _ if descriptor.starts_with('L') && descriptor != "Ljava/lang/Object;" => Ok(()),
-        _ if descriptor.starts_with('[') => Ok(()),
+        "I" | "J" | "D" | "F" | "Z" | "C" | "B" | "S" => Ok(()),
+        _ if descriptor.starts_with('L') || descriptor.starts_with('[') => Ok(()),
         _ => Err(format!(
             "{name}: a `Delegates` property of this type is not lowered yet (row 15r44a1a2b1)"
         )),

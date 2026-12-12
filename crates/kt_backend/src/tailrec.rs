@@ -252,6 +252,12 @@ impl Collector<'_, '_> {
                 self.optional(extension.as_deref())?;
                 self.expr(value, false)
             }
+            Expr::SafeCompound {
+                receiver, value, ..
+            } => {
+                self.expr(receiver, false)?;
+                self.expr(value, false)
+            }
             Expr::TypeOp { operand, .. } | Expr::NotNull { operand, .. } => {
                 self.expr(operand, false)
             }

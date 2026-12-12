@@ -323,6 +323,15 @@ pub enum Expr<'a> {
         /// `a?.p = v`: the receiver is tested for `null` first, and a `null` receiver stores nothing (row 15u41e3).
         safe: bool,
     },
+    /// `a?.p op= v` (row 15u41e6): the receiver is tested for `null`, copied to the temporary `temp`, and the
+    /// setter's receiver and the getter inside `value` both read `temp`. A `null` receiver stores nothing.
+    SafeCompound {
+        property: PropertyTarget<'a>,
+        receiver: Box<Expr<'a>>,
+        temp: LocalId,
+        value: Box<Expr<'a>>,
+        line: u32,
+    },
     TypeOp {
         operator: TypeOperator,
         operand: Box<Expr<'a>>,
@@ -545,6 +554,7 @@ impl Expr<'_> {
             | Expr::GetProperty { line, .. }
             | Expr::IsInitialized { line, .. }
             | Expr::SetProperty { line, .. }
+            | Expr::SafeCompound { line, .. }
             | Expr::TypeOp { line, .. }
             | Expr::NotNull { line, .. }
             | Expr::Elvis { line, .. }
@@ -593,7 +603,9 @@ impl Expr<'_> {
             | Expr::AnonymousObject { ty, .. }
             | Expr::IncDec { ty, .. } => ty.clone(),
             Expr::Template { .. } => Type::string(),
-            Expr::SetLocal { .. } | Expr::SetProperty { .. } => Type::unit(),
+            Expr::SetLocal { .. } | Expr::SetProperty { .. } | Expr::SafeCompound { .. } => {
+                Type::unit()
+            }
             Expr::Equality { .. }
             | Expr::Comparison { .. }
             | Expr::And { .. }

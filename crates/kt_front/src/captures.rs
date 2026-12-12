@@ -396,6 +396,12 @@ impl<'l> Captures<'l> {
                 self.optional(extension.as_deref());
                 self.expr(value);
             }
+            Expr::SafeCompound {
+                receiver, value, ..
+            } => {
+                self.expr(receiver);
+                self.expr(value);
+            }
             Expr::TypeOp { operand, .. } | Expr::NotNull { operand, .. } => self.expr(operand),
             Expr::Elvis { left, right, .. }
             | Expr::Equality { left, right, .. }
@@ -784,6 +790,12 @@ impl SharedWrites {
             } => {
                 self.optional(dispatch.as_deref());
                 self.optional(extension.as_deref());
+                self.expr(value);
+            }
+            Expr::SafeCompound {
+                receiver, value, ..
+            } => {
+                self.expr(receiver);
                 self.expr(value);
             }
             Expr::TypeOp { operand, .. } | Expr::NotNull { operand, .. } => self.expr(operand),
