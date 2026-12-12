@@ -4458,6 +4458,33 @@ pub fn set_class_type_params(counts: HashMap<String, u32>) {
     CLASS_TYPE_PARAMS.with(|table| *table.borrow_mut() = counts);
 }
 
+thread_local! {
+    /// The metadata id of the first own type parameter of the class being lowered: the type parameters of its
+    /// enclosing classes come first, also for a nested class that is not inner (`Check.Ok`'s `T` is `TP#1` after
+    /// `Check`'s `T`). A `TypeParamRef::Class` index is written relative to this base.
+    static METADATA_TYPE_PARAM_BASE: std::cell::Cell<i32> = const { std::cell::Cell::new(0) };
+}
+
+/// Sets the metadata id base of the class being lowered and returns a guard that restores the previous one, so a
+/// class emitted inside another keeps the outer's base.
+pub fn enter_metadata_type_param_base(base: i32) -> MetadataTypeParamBase {
+    MetadataTypeParamBase(METADATA_TYPE_PARAM_BASE.with(|cell| cell.replace(base)))
+}
+
+/// Restores the metadata id base saved by `enter_metadata_type_param_base` when dropped.
+pub struct MetadataTypeParamBase(i32);
+
+impl Drop for MetadataTypeParamBase {
+    fn drop(&mut self) {
+        METADATA_TYPE_PARAM_BASE.with(|cell| cell.set(self.0));
+    }
+}
+
+/// The metadata id base of the class being lowered (see `enter_metadata_type_param_base`).
+pub fn metadata_type_param_base() -> i32 {
+    METADATA_TYPE_PARAM_BASE.with(std::cell::Cell::get)
+}
+
 /// The type parameters of the classes that enclose a class (`BiDiMapping` for `BiDiMapping$Companion`): they
 /// come before a member's own type parameters in the metadata's numbering.
 pub fn enclosing_type_parameter_count(internal: &str) -> u32 {
@@ -13067,7 +13094,20 @@ fn set_source_property<'a>(
         ));
         return Ok(());
     }
-    if inside {
+    // Inside its class, only a property that is not open is stored to its field. An `open` or `override`
+    // property (also in a final class) is assigned through its setter, which kotlinc calls. Derived from kotlinc
+    // output (fixture `overridesetter15u41g1`: `ov = ov + 1` in `open class` is `invokevirtual setOv`; `override
+    // var granted` in `final class User` is `invokevirtual setGranted`; a final `var plain` in an open class is
+    // `putfield`). Same rule as the read path above. Upstream source not fetched.
+    let direct_store = inside
+        && symbol.modality != kt_front::symbols::Modality::Open
+        && !symbol
+            .declaration
+            .is_some_and(|d| d.modifiers.has("override"))
+        && !symbol
+            .constructor_parameter
+            .is_some_and(|p| p.modifiers.has("override"));
+    if direct_store {
         load_setter_receiver(code, facades, receiver, owner)?;
         let pushed = expression(code, facades, value)?;
         checkcast_parameter(code, value, &pushed, &symbol.ty)?;
@@ -30464,7 +30504,9 @@ pub fn type_parameter_reference(
         return None;
     };
     if let Some(index) = class_scope.iter().position(|(param, _)| param == id) {
-        return Some(kt_metadata::TypeParamRef::Class(index as i32));
+        return Some(kt_metadata::TypeParamRef::Class(
+            metadata_type_param_base() + index as i32,
+        ));
     }
     scoped_type_parameter(ty, scope).map(kt_metadata::TypeParamRef::Name)
 }

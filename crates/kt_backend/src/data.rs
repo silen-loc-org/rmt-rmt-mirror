@@ -792,7 +792,7 @@ pub fn metadata<'a>(
     let mut copy = function_named("copy", parameters, class, member);
     copy.return_arguments = (0..scope.len())
         .map(|index| TypeArgRef::Param {
-            reference: TypeParamRef::Class(index as i32),
+            reference: TypeParamRef::Class(crate::code::metadata_type_param_base() + index as i32),
             nullable: false,
             parameter_name: None,
             definitely_not_null: false,

@@ -89,6 +89,25 @@ pub fn class<'a>(
     } else {
         Vec::new()
     };
+    // The metadata numbers the type parameters of the enclosing classes first, also for a nested class that is not
+    // inner (`Check.Ok`'s `T` is `TP#1`, probe `p2`: `Outer<A, B>.N<U>` has `U` as `TP#2`). An inner class's scope
+    // already holds them, and so does a local class's (`BiSpec$multi$1` names `IN` as `TP#0`, row 15u41l), so their
+    // own references need no base.
+    // An anonymous object (`BiSpec$multi$1`) is named by its number, and its scope holds them as well.
+    let anonymous = name
+        .rsplit('$')
+        .next()
+        .is_some_and(|last| !last.is_empty() && last.bytes().all(|b| b.is_ascii_digit()));
+    let nested_base = !symbol.is_inner && !anonymous && !facades.is_declared_local(&name);
+    let type_parameter_base = if symbol.is_inner {
+        outer_scope.len() as i32
+    } else if nested_base {
+        code::enclosing_type_parameter_count(&name) as i32
+    } else {
+        0
+    };
+    let _type_parameter_base_guard =
+        code::enter_metadata_type_param_base(if nested_base { type_parameter_base } else { 0 });
     // The outer's parameters come first: kotlinc's metadata numbers an inner class's own `V` after the outer `U`
     // (`TP#1`, probe `u5b`).
     let class_scope: Vec<_> = outer_scope
@@ -147,7 +166,8 @@ pub fn class<'a>(
             "class {name}: delegated properties are lowered only in classes and objects yet"
         ));
     }
-    // A `Delegates.observable` or `vetoable` property of a companion is not measured (row 15r44a1a2c1).
+    // A `Delegates` property of a companion is lowered only as `observable` of an `Int` (row 15r44a1a2c2); a
+    // `vetoable` or another type is refused (row 15r44a1a2c4).
     if symbol.kind == ClassKind::Companion
         && checked.property_initializers.iter().any(|initialized| {
             initialized
@@ -155,9 +175,10 @@ pub fn class<'a>(
                 .as_ref()
                 .is_some_and(|accessors| accessors.interface)
         })
+        && !companion_delegates_lowered(checked)
     {
         return Err(format!(
-            "class {name}: a `Delegates` property of a companion is not lowered yet (row 15r44a1a2c1)"
+            "class {name}: a `Delegates` property of a companion is not lowered yet (row 15r44a1a2c4)"
         ));
     }
     if checked
@@ -165,6 +186,7 @@ pub fn class<'a>(
         .iter()
         .any(|initialized| initialized.delegate_accessors.is_some())
         && !matches!(symbol.kind, ClassKind::Class | ClassKind::Object)
+        && !(symbol.kind == ClassKind::Companion && companion_delegates_lowered(checked))
     {
         return Err(format!(
             "class {name}: a property delegate of a user class is lowered only in a class or object without a companion yet (row 15r44a1a5a)"
@@ -1777,7 +1799,7 @@ pub fn class<'a>(
         None,
         &class_meta_annotations,
         facades.inner_outers(),
-        outer_scope.len() as i32,
+        type_parameter_base,
     );
     // A local class of a function names the file facade and the function (`EnclosingMethod`); kotlinc
     // writes the function's JVM descriptor (derived from kotlinc output, probe `lc1`: `MainKt.countDown`).
@@ -3221,6 +3243,138 @@ fn companion_delegated_getter(
     }
 }
 
+/// `int getY()` of a companion's `Delegates.observable` property: the outer class's `access$getY$delegate$cp()`
+/// gives the `ReadWriteProperty`, then `getValue(this, $$delegatedProperties[index])` through the interface and
+/// `checkcast Number; intValue`. Derived from kotlinc output (probe `compdeleg15r44a1a2c2`).
+#[allow(clippy::too_many_arguments)]
+fn companion_interface_getter(
+    companion: &str,
+    outer: &str,
+    line: u32,
+    property: &kt_front::symbols::PropertySymbol<'_>,
+    getter: &str,
+    descriptor: &str,
+    index: usize,
+    facades: &Module<'_>,
+) -> MethodNode {
+    facades.request_member_at(
+        outer,
+        crate::access::Synthetic::CompanionField {
+            field: format!("{}$delegate", property.name),
+            descriptor: READ_WRITE_PROPERTY.to_owned(),
+        },
+        line,
+        false,
+    );
+    let mut code = Code::default();
+    let start = code.new_label();
+    code.mark(start);
+    code.this_local(companion, start);
+    code.line(line);
+    code.insn(Insn::Method(
+        op::INVOKESTATIC,
+        outer.to_owned(),
+        format!("access$get{}$delegate$cp", capitalize_name(&property.name)),
+        format!("(){READ_WRITE_PROPERTY}"),
+        false,
+    ));
+    code.insn(Insn::Var(op::ALOAD, 0));
+    code.insn(Insn::Field(
+        op::GETSTATIC,
+        companion.to_owned(),
+        DELEGATED_PROPERTIES.to_owned(),
+        DELEGATED_PROPERTIES_DESC.to_owned(),
+    ));
+    code.push_int(index as i32);
+    code.op(op::AALOAD);
+    code.insn(Insn::Method(
+        op::INVOKEINTERFACE,
+        "kotlin/properties/ReadWriteProperty".to_owned(),
+        "getValue".to_owned(),
+        "(Ljava/lang/Object;Lkotlin/reflect/KProperty;)Ljava/lang/Object;".to_owned(),
+        true,
+    ));
+    crate::lambda::unbox_result(&mut code, descriptor).expect("an `Int` delegate value is unboxed");
+    code.return_value(descriptor);
+    let end = code.new_label();
+    code.mark(end);
+    MethodNode {
+        access: op::ACC_PUBLIC | op::ACC_FINAL,
+        name: getter.to_owned(),
+        descriptor: format!("(){descriptor}"),
+        signature: None,
+        exceptions: Vec::new(),
+        visible_annotations: Vec::new(),
+        invisible_annotations: nullability(&property.ty)
+            .map(annotation)
+            .into_iter()
+            .collect(),
+        visible_parameter_annotations: Vec::new(),
+        annotable_parameters: None,
+        invisible_parameter_annotations: Vec::new(),
+        code: Some(code.finish(end)),
+    }
+}
+
+/// `void setY(int)` of a companion's `Delegates.observable` property: `access$getY$delegate$cp().setValue(this,
+/// $$delegatedProperties[index], Integer.valueOf(value))`. Derived from kotlinc output (probe `compdeleg15r44a1a2c2`).
+fn companion_interface_setter(
+    companion: &str,
+    outer: &str,
+    line: u32,
+    property: &kt_front::symbols::PropertySymbol<'_>,
+    descriptor: &str,
+    index: usize,
+) -> MethodNode {
+    let mut code = Code::default();
+    let start = code.new_label();
+    code.mark(start);
+    code.this_local(companion, start);
+    let slot = code.anonymous_parameter("<set-?>", descriptor, start);
+    code.line(line);
+    code.insn(Insn::Method(
+        op::INVOKESTATIC,
+        outer.to_owned(),
+        format!("access$get{}$delegate$cp", capitalize_name(&property.name)),
+        format!("(){READ_WRITE_PROPERTY}"),
+        false,
+    ));
+    code.insn(Insn::Var(op::ALOAD, 0));
+    code.insn(Insn::Field(
+        op::GETSTATIC,
+        companion.to_owned(),
+        DELEGATED_PROPERTIES.to_owned(),
+        DELEGATED_PROPERTIES_DESC.to_owned(),
+    ));
+    code.push_int(index as i32);
+    code.op(op::AALOAD);
+    code.load(descriptor, slot);
+    crate::lambda::box_value(&mut code, descriptor);
+    code.insn(Insn::Method(
+        op::INVOKEINTERFACE,
+        "kotlin/properties/ReadWriteProperty".to_owned(),
+        "setValue".to_owned(),
+        "(Ljava/lang/Object;Lkotlin/reflect/KProperty;Ljava/lang/Object;)V".to_owned(),
+        true,
+    ));
+    code.op(op::RETURN);
+    let end = code.new_label();
+    code.mark(end);
+    MethodNode {
+        access: op::ACC_PUBLIC | op::ACC_FINAL,
+        name: crate::code::setter_name(&property.name),
+        descriptor: format!("({descriptor})V"),
+        signature: None,
+        exceptions: Vec::new(),
+        visible_annotations: Vec::new(),
+        invisible_annotations: Vec::new(),
+        visible_parameter_annotations: Vec::new(),
+        annotable_parameters: None,
+        invisible_parameter_annotations: Vec::new(),
+        code: Some(code.finish(end)),
+    }
+}
+
 /// The getter of a delegated property of a class: it reads the delegate field.
 fn delegated_getter<'a>(
     class: &str,
@@ -3409,6 +3563,31 @@ fn delegate_descriptor(name: &str, delegate: &Expr<'_>) -> Result<String, String
 /// The `$$delegatedProperties` array field and its descriptor (kotlinc `PropertyReferenceLowering`).
 const DELEGATED_PROPERTIES: &str = "$$delegatedProperties";
 const DELEGATED_PROPERTIES_DESC: &str = "[Lkotlin/reflect/KProperty;";
+const READ_WRITE_PROPERTY: &str = "Lkotlin/properties/ReadWriteProperty;";
+
+/// Whether a companion's `Delegates` properties are all lowered: `Delegates.observable` of an `Int`,
+/// public, with no `private` set (row 15r44a1a2c2). Derived from kotlinc output (probe `compdeleg15r44a1a2c2`).
+fn companion_delegates_lowered(checked: &CheckedClass<'_>) -> bool {
+    checked
+        .property_initializers
+        .iter()
+        .filter_map(|initialized| {
+            initialized
+                .delegate_accessors
+                .as_ref()
+                .map(|accessors| (initialized, accessors))
+        })
+        .all(|(initialized, accessors)| {
+            accessors.interface
+                && initialized.symbol.visibility != Visibility::Private
+                && !code::private_setter(&initialized.symbol)
+                && code::descriptor(&initialized.symbol.ty).is_ok_and(|d| d == "I")
+                && matches!(
+                    initialized.delegate.as_ref(),
+                    Some(Expr::Call { function, .. }) if function.name == "observable"
+                )
+        })
+}
 
 /// The member operators of a property whose delegate is a user class's (not `lazy`), as the checker
 /// resolved them.
@@ -6186,6 +6365,35 @@ fn companion_statics<'a>(
             });
             continue;
         }
+        // A companion's `observable` of an `Int` (row 15r44a1a2c2): the outer class holds the `ReadWriteProperty`
+        // field, made in the outer static initializer as an object's is (`initialize_properties`). Derived from
+        // kotlinc output (probe `compdeleg15r44a1a2c2`): `Holder.y$delegate` with `Signature` `<Object, Integer>`.
+        if initialized
+            .delegate_accessors
+            .as_ref()
+            .is_some_and(|accessors| accessors.interface)
+        {
+            statics.push(FieldNode {
+                access: op::ACC_PRIVATE | op::ACC_STATIC | op::ACC_FINAL,
+                name: format!("{}$delegate", property.name),
+                descriptor: READ_WRITE_PROPERTY.to_owned(),
+                signature: Some(
+                    "Lkotlin/properties/ReadWriteProperty<Ljava/lang/Object;Ljava/lang/Integer;>;"
+                        .to_owned(),
+                ),
+                constant: None::<Constant>,
+                visible_annotations: Vec::new(),
+                invisible_annotations: vec![annotation(NOT_NULL)],
+            });
+            initialize_properties(
+                &mut code,
+                &name,
+                facades,
+                std::slice::from_ref(initialized),
+                true,
+            )?;
+            continue;
+        }
         if let Some(delegate) = &initialized.delegate {
             delegate_descriptor(&property.name, delegate)?;
             let field = format!("{}$delegate", property.name);
@@ -6571,6 +6779,18 @@ fn companion_class<'a>(
     let interface_outer = name
         .rsplit_once('$')
         .is_some_and(|(outer, _)| facades.is_interface(outer));
+    // The `Delegates` properties of a companion of an interface are not measured (its field stays in the
+    // companion in kotlinc's output, probe `i1`); refused until measured.
+    if interface_outer
+        && checked
+            .property_initializers
+            .iter()
+            .any(|initialized| initialized.delegate_accessors.is_some())
+    {
+        return Err(format!(
+            "class {name}: a `Delegates` property of a companion of an interface is not lowered yet (row 15r44a1a2c6)"
+        ));
+    }
     // The supertypes of a companion are `Any` and interfaces (`companion object : Factory<Foo>`), which the
     // companion class implements with its bridges (`override_bridges`).
     // A companion has at most one superclass other than `Any` (`companion object : Base()`), as the class's own
@@ -6872,6 +7092,92 @@ fn companion_class<'a>(
                         },
                         synthetic_method: jvm_static_property(property)
                             .then(|| format!("{getter}$annotations")),
+                    });
+                    continue;
+                }
+                if user_delegate(checked, &property.name).is_some_and(|a| a.interface) {
+                    let getter = crate::mangle::getter_name(&property.name, &property.ty);
+                    let descriptor = code::descriptor(&property.ty)?;
+                    let line = property
+                        .declaration
+                        .map_or(checked.line, |declaration| declaration.line);
+                    let index = user_delegate_index(checked, &property.name);
+                    let mut group = vec![companion_interface_getter(
+                        &name,
+                        &outer,
+                        line,
+                        property,
+                        &getter,
+                        &descriptor,
+                        index,
+                        facades,
+                    )];
+                    if property.is_var {
+                        group.push(companion_interface_setter(
+                            &name,
+                            &outer,
+                            line,
+                            property,
+                            &descriptor,
+                            index,
+                        ));
+                    }
+                    member_methods.push((
+                        member_key(line, property_order(checked, &property.name)),
+                        group,
+                    ));
+                    property_signatures.push(PropertySignature {
+                        enum_constructor: false,
+                        enhanced: false,
+                        order: property
+                            .declaration
+                            .map_or(0, |declaration| declaration.order),
+                        declared: line,
+                        has_field: true,
+                        field_name: Some(format!("{}$delegate", property.name)),
+                        arguments: code::type_argument_refs(&[], &[], &property.ty)?,
+                        type_parameter: None,
+                        field_descriptor: Some(READ_WRITE_PROPERTY.to_owned()),
+                        // A delegate's accessors are not the default: their flags are the not-default bit and their
+                        // visibility, and the setter's `<set-?>` parameter is written (as the class's own delegates,
+                        // `class_members`; derived from kotlinc output, probe `compdeleg15r44a1a2c2`).
+                        setter_flags: if property.is_var {
+                            0x40 | (visibility_bits(property.visibility) << 1)
+                        } else {
+                            0
+                        },
+                        setter_parameter: property.is_var.then(|| "<set-?>".to_owned()),
+                        getter_flags: 0x40 | (visibility_bits(property.visibility) << 1),
+                        // A delegated property (`isDelegated`), with the `var` bits of a `var`.
+                        flags: 518
+                            | (1 << 15)
+                            | if property.is_var {
+                                IS_VAR_BIT | HAS_SETTER_BIT
+                            } else {
+                                0
+                            },
+                        name: property.name.clone(),
+                        class_name: code::metadata_class(&property.ty)?,
+                        nullable: false,
+                        alias: code::type_alias_ref(&[], &[], &property.ty)?,
+                        extension: property.ty.is_extension_function(),
+                        flexible: None,
+                        backing_field_annotations: Vec::new(),
+                        jvm_flags: 0,
+                        getter_name: getter,
+                        getter_descriptor: format!("(){descriptor}"),
+                        setter_name: if property.is_var {
+                            crate::code::setter_name(&property.name)
+                        } else {
+                            String::new()
+                        },
+                        setter_descriptor: if property.is_var {
+                            format!("({descriptor})V")
+                        } else {
+                            String::new()
+                        },
+                        annotations: Vec::new(),
+                        synthetic_method: None,
                     });
                     continue;
                 }
@@ -7319,6 +7625,25 @@ fn companion_class<'a>(
         methods.push(clinit);
     } else {
         methods.push(sealed_marker_constructor(&name, &[], "()V")?);
+    }
+    // A companion's `Delegates` properties are listed in its own `$$delegatedProperties`, its first field,
+    // built in its `<clinit>` after the synthetic constructor (derived from kotlinc output, probe
+    // `compdeleg15r44a1a2c2`: `Holder$Companion.$$delegatedProperties`, `MutablePropertyReference1Impl`).
+    let delegates = user_delegate_entries(&checked.property_initializers)?;
+    if !delegates.is_empty() {
+        fields.insert(
+            0,
+            FieldNode {
+                access: op::ACC_STATIC | op::ACC_FINAL | 0x1000,
+                name: DELEGATED_PROPERTIES.to_owned(),
+                descriptor: DELEGATED_PROPERTIES_DESC.to_owned(),
+                signature: Some("[Lkotlin/reflect/KProperty<Ljava/lang/Object;>;".to_owned()),
+                constant: None,
+                visible_annotations: Vec::new(),
+                invisible_annotations: Vec::new(),
+            },
+        );
+        methods.push(delegated_properties_initializer(&name, &delegates));
     }
     // The metadata names a nested class with a dot, such as `Counter.Companion`.
     // An internal companion is public in its class file and internal in its metadata (visibility 0).
