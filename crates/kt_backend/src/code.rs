@@ -7014,6 +7014,16 @@ fn expression_inner<'a>(
                 }
                 return Ok(underlying);
             }
+            // A smart cast of a source class value to one of its supertypes (`duck is Walker && duck is Swimmer`
+            // with `duck: Duck`, `Duck : Walker`) needs no `checkcast`: the value is already that type. Derived from
+            // kotlinc output (probe isfold15u41i6, `e`, `k`, and e37 `E37Kt.main`: `instanceof Walker; instanceof Swimmer`).
+            if let Type::Class { id, .. } = operand.ty()
+                && pushed == format!("L{};", id.internal_name())
+                && (id.internal_name() == class_internal_name(target)?
+                    || source_has_supertype(facades, &id, &class_internal_name(target)?))
+            {
+                return Ok(wanted);
+            }
             code.insn(Insn::Type(op::CHECKCAST, class_internal_name(target)?));
             Ok(wanted)
         }
@@ -13090,8 +13100,11 @@ fn set_source_property<'a>(
     }
     // The companion of an interface owns its field: its own code stores it with `putstatic`, with no receiver
     // (derived from kotlinc output, probe `e`-based fixture `compiface15r44a5e`).
+    // A `Delegates` property of this companion has no field: it is assigned through its setter (probe
+    // `sweep s15r44a1a2c6`: `y = y + 1` in `bump` is `aload_0; ...; invokevirtual setY`).
     if !has_custom_setter(symbol)
         && !is_jvm_field(symbol)
+        && !delegated
         && code.this_class.as_deref() == Some(owner_name.as_str())
         && facades
             .companion_of(&owner_name)

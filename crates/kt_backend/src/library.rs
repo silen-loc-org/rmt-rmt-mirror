@@ -5330,11 +5330,18 @@ fn expand_call<'a>(
                     // temporary is taken: its expansion's locals start at that slot, which its value
                     // then takes (`m[k] = v.ifEmpty { null }`: `$this$ifEmpty` and `value` share it).
                     // Kotlin: compiler/ir/backend.jvm/codegen/src/org/jetbrains/kotlin/backend/jvm/codegen/IrInlineCodegen.kt:genValueAndPut
-                    let late_frame = (index > 0
+                    // A `&&` / `||` argument of an `@InlineOnly` call (`require(n == h && cells.all { .. })`) is
+                    // lowered before the body's frame too: an inline call in it takes the slots from the
+                    // call's entry, as kotlinc's `all` does (derived from kotlinc output, probes of
+                    // `Grid.<init>` in sweep `e21`, row 15u41i3: the temps of `all` were at slot 5 instead of 3).
+                    let late_call = (index > 0
                         && !in_place
                         && matches!(value, Expr::Call { function, safe: false, .. }
                             if function.flags.inline && function.flags.body_class.is_some()))
-                    .then(|| {
+                        || (!in_place
+                            && library.inline_only
+                            && matches!(value, Expr::And { .. } | Expr::Or { .. }));
+                    let late_frame = late_call.then(|| {
                         let saved = code.save_slots();
                         let own = new_slot(slot_of[index]);
                         if own < saved {

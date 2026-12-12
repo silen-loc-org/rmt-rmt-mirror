@@ -28,6 +28,9 @@ pub struct Inference<'s, 'a> {
     order: Vec<TypeParamId>,
     /// Whether some variable had no constraint at all and took its declared bound.
     fell_back: bool,
+    /// Whether some variable took `Any` for an intersection of its lower bounds with no upper bound to
+    /// fit (`listOf(1, 2.5f)` as an argument): the call is checked again with its parameter's type.
+    approximated: bool,
 }
 
 impl<'s, 'a> Inference<'s, 'a> {
@@ -37,6 +40,7 @@ impl<'s, 'a> Inference<'s, 'a> {
             variables: HashMap::new(),
             order: Vec::new(),
             fell_back: false,
+            approximated: false,
         }
     }
 
@@ -361,9 +365,10 @@ impl<'s, 'a> Inference<'s, 'a> {
         let result = if let Some(first) = equal.first() {
             first.clone()
         } else if !lower.is_empty() {
-            // Several least common supertypes, all interfaces: kotlinc's intersection, which erases to
-            // `Object`; rmt has no intersection types, so `Any` stands for it.
-            let common = if self.session.is_interface_intersection(&lower)? {
+            // Several least common supertypes: kotlinc's intersection, which erases to `Object`; rmt has no
+            // intersection types, so `Any` stands for it when nothing above fits it.
+            let intersection = self.session.is_interface_intersection(&lower)?;
+            let common = if intersection {
                 Type::simple(crate::types::kotlin("Any"))
                     .with_nullable(lower.iter().any(|ty| ty.is_marked_nullable()))
             } else {
@@ -397,6 +402,9 @@ impl<'s, 'a> Inference<'s, 'a> {
                         }
                     }
                 }
+            }
+            if intersection && fitting.is_none() {
+                self.approximated = true;
             }
             fitting.unwrap_or(common)
         } else if let Some(first) = upper
@@ -439,6 +447,11 @@ impl<'s, 'a> Inference<'s, 'a> {
 
     pub fn fell_back(&self) -> bool {
         self.fell_back
+    }
+
+    /// Whether a variable took the approximated intersection `Any` (see `approximated`).
+    pub fn approximated(&self) -> bool {
+        self.approximated
     }
 
     /// Whether a variable is fixed or has some bound.

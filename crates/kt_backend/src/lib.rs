@@ -233,7 +233,16 @@ fn compile_pass<'a>(
             // An object whose `Delegates` property is copied into its static initializer leaves the copy's
             // inlined lines out of its map (probes `c1` and `c3b`: the object's map keeps only its other
             // inline calls, and has none when there are none; the copy keeps its own map).
-            let static_copy = checked.symbol.kind == kt_front::symbols::ClassKind::Object
+            // The companion of an interface keeps its copies in its own static initializer too (probe
+            // `ifacecompdeleg15r44a1a2c6`: kotlinc writes no SMAP for it, only the `Delegates` lines).
+            let static_copy = (checked.symbol.kind == kt_front::symbols::ClassKind::Object
+                || (checked.symbol.kind == kt_front::symbols::ClassKind::Companion
+                    && checked
+                        .symbol
+                        .id
+                        .internal_name()
+                        .rsplit_once('$')
+                        .is_some_and(|(outer, _)| shared.is_interface(outer))))
                 && checked.property_initializers.iter().any(|initialized| {
                     initialized
                         .delegate_accessors

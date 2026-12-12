@@ -201,10 +201,11 @@ impl Session<'_> {
         self.common_supertype_at(types, 0)
     }
 
-    /// Whether the common supertypes of class types have several least ones, all interfaces. kotlinc
-    /// infers an intersection type for them (`listOf("a", 1)` is `List<Comparable<*> & Serializable>`),
-    /// which erases to `Object` when no class is among them. rmt has no intersection types, so the
-    /// caller uses `Any` for that case.
+    /// Whether the common supertypes of class types have several least ones (classes or interfaces).
+    /// kotlinc infers an intersection type for them (`listOf("a", 1)` is `List<Comparable<*> & Serializable>`),
+    /// which is typed `Any` (`listOf(1, 2.0)`, `listOf({ 1 }, { "a" })` and `listOf(listOf(1), listOf("a"))`
+    /// are `Object` in kotlinc's output, derived from its Signatures). rmt has no intersection types, so the
+    /// caller uses `Any` for that case, and a type argument with several least ones becomes `Any`.
     /// Kotlin: compiler/fir/resolve/src/org/jetbrains/kotlin/fir/resolve/inference/ConeTypeIntersector.kt:intersectTypes
     pub fn is_interface_intersection(&self, types: &[Type]) -> Result<bool, String> {
         let mut plain: Vec<Type> = Vec::new();
@@ -270,10 +271,7 @@ impl Session<'_> {
             if below {
                 continue;
             }
-            let Some(class) = self.class(id)? else {
-                return Ok(false);
-            };
-            if class.kind != crate::symbols::ClassKind::Interface {
+            if self.class(id)?.is_none() {
                 return Ok(false);
             }
             least += 1;
@@ -354,7 +352,17 @@ impl Session<'_> {
                                     all_types.push(ty.clone());
                                 }
                             }
-                            if depth >= COMMON_SUPERTYPE_DEPTH {
+                            if self.is_interface_intersection(&all_types)? {
+                                // An intersection type argument is `Any` in kotlinc's output (derived from its
+                                // Signatures; no upstream rule read).
+                                // kotlinc writes no projection on this argument (metadata `Function0<Any>`).
+                                merged.push(TypeArg::Type(
+                                    Variance::Invariant,
+                                    Type::any().with_nullable(
+                                        all_types.iter().any(|ty| ty.is_marked_nullable()),
+                                    ),
+                                ));
+                            } else if depth >= COMMON_SUPERTYPE_DEPTH {
                                 merged.push(TypeArg::Star);
                             } else {
                                 merged.push(TypeArg::Type(

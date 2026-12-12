@@ -2458,7 +2458,8 @@ impl<'s, 'a> Checker<'s, 'a> {
                 checked[index] = Some(Expr::Lambda(Rc::new(value)));
             }
         }
-        let fell_back = inference.fell_back();
+        // A variable fixed without constraints, or to an approximated intersection, is checked again.
+        let fell_back = inference.fell_back() || inference.approximated();
         let return_type = self
             .session
             .mark_definitely_not_null(&return_type, &|id| inference.fixed_type(id));
