@@ -3881,7 +3881,7 @@ pub fn expand<'a>(
                 && lifted_function(function.name.as_str(), &mentioned))
         {
             return Err(format!(
-                "{}: an inline library call over a value class of the module is not boxed yet (row 15u39e10a)",
+                "{}: an inline library call over a value class of the module is not boxed yet (row 15u39e10i)",
                 function.name
             ));
         }
@@ -3924,6 +3924,7 @@ const LIFTED_FUNCTIONS: &[&str] = &[
     "onEach",
     "reduce",
     "runCatching",
+    "set",
     "sortedBy",
     "takeIf",
     "run",
@@ -3980,6 +3981,9 @@ fn lifted_position(ty: &Type) -> bool {
                     | "kotlin/collections/Set"
                     | "kotlin/Array"
                     | "kotlin/Result"
+                    | "kotlin/collections/Map"
+                    | "kotlin/collections/MutableMap"
+                    | "java/util/LinkedHashMap"
             ) || internal
                 .strip_prefix("kotlin/Function")
                 .is_some_and(|n| n.parse::<u32>().is_ok())

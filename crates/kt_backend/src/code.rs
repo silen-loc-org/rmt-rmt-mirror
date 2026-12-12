@@ -700,6 +700,9 @@ pub struct Code<'a> {
     /// The loop variables of a primitive element of a Java collection (`for (v in arrayList)` over `ArrayList<Int>`),
     /// stored unboxed in a primitive slot; `println` reads them in place (`println`).
     pub(crate) unboxed_loop_locals: HashSet<LocalId>,
+    /// Set while a destructured `for` element of a `SortedMap` or `NavigableMap` is destructured: its `getValue`
+    /// component of a primitive value is a platform wrapper (`destructure_element`, `entry_component_call`).
+    pub(crate) platform_entry_values: bool,
     /// The parameters of a lambda that the lambda checks on entry (`checkNotNullParameter`): they are
     /// non-null in the method, so a load of them is not a platform check (`check_platform_local`).
     pub(crate) entry_checked_parameters: HashSet<LocalId>,
@@ -7523,6 +7526,28 @@ fn expression_inner<'a>(
             code.mark(end);
             Ok("Z".to_owned())
         }
+        // `a == b` of two values of a value class of the module over a primitive is `equals-impl0` on their
+        // underlying values (derived from kotlinc output, fixture `vcprim15u39e8`: `constructor-impl` of each side,
+        // then `Meters.equals-impl0(DD)Z`). A `Double` or `Float` is compared with `Double.compare`, so `NaN == NaN`.
+        Expr::Equality {
+            operator: kt_front::fir::EqualityOperator::Equals,
+            left,
+            right,
+            ..
+        } if module_primitive_equality(left, right).is_some() => {
+            let (class, underlying) = module_primitive_equality(left, right).unwrap_or_default();
+            expression_equals_impl0(code, facades, left, right, &class, &underlying)?;
+            Ok("Z".to_owned())
+        }
+        Expr::Equality {
+            operator: kt_front::fir::EqualityOperator::NotEquals,
+            left,
+            right,
+            ..
+        } if module_primitive_equality(left, right).is_some() => Err(format!(
+            "line {}: a `!=` of two values of a value class over a primitive as a value is not lowered yet (row 15u39e8b)",
+            left.line()
+        )),
         Expr::Equality {
             operator: kt_front::fir::EqualityOperator::Equals,
             left,
@@ -8530,6 +8555,27 @@ fn expression_inner<'a>(
                 symbol.name
             ))
         }
+        // `c?.code` of a nullable `Char`: a safe access, whose receiver is tested for `null` before it is read
+        // (derived from kotlinc output, `List<Char?>.map { it?.code }`: `checkcast Character; dup; ifnull; charValue`).
+        Expr::GetProperty {
+            property,
+            extension: Some(receiver),
+            safe: true,
+            ty,
+            line,
+            ..
+        } if matches!(property, kt_front::fir::PropertyTarget::Property(symbol) if symbol.name == "code")
+            && matches!(&receiver.ty(), Type::Class { id, .. } if id.internal_name() == "kotlin/Char") =>
+        {
+            safe_access(code, facades, receiver, None, None, *line, |stacked| Expr::GetProperty {
+                property: property.clone(),
+                dispatch: None,
+                extension: Some(Box::new(stacked)),
+                safe: false,
+                ty: ty.clone(),
+                line: *line,
+            })
+        }
         // `Char.code` is an extension property: a `Char` is an `int` on the stack, so it is the value.
         Expr::GetProperty {
             property: kt_front::fir::PropertyTarget::Property(symbol),
@@ -8556,6 +8602,11 @@ fn expression_inner<'a>(
             // An erased receiver of a type parameter (`pair.second.code` of `Pair2<Int, Char>`) is unboxed first:
             // `checkcast Character; charValue` (derived from kotlinc output, probe `i20`).
             if pushed == OBJECT_DESCRIPTOR && (is_erased_property(receiver) || is_erased_call(receiver)) {
+                crate::lambda::unbox_result(code, "C")?;
+            }
+            // The not-null path of a safe `?.code` reads the `Character` of a nullable `Char` as its `char`
+            // (`charValue`, derived from kotlinc output: `ifnull; charValue; Integer.valueOf`, row 15u39e8c).
+            if pushed == "Ljava/lang/Character;" {
                 crate::lambda::unbox_result(code, "C")?;
             }
             // A `Char.code` of a constant (a literal, `Char.MAX_VALUE`, a `const val`) is folded by kotlinc
@@ -24209,6 +24260,25 @@ fn jump<'a>(
             code.insn(Insn::Jump(opcode, label));
             Ok(())
         }
+        // `a == b` of two values of a value class of the module over a primitive: `equals-impl0`, then `ifne`/`ifeq`
+        // (derived from kotlinc output, fixture `vcprim15u39e8`).
+        Expr::Equality {
+            operator,
+            left,
+            right,
+            ..
+        } if matches!(operator, Eq::Equals | Eq::NotEquals)
+            && module_primitive_equality(left, right).is_some() =>
+        {
+            let (class, underlying) = module_primitive_equality(left, right).unwrap_or_default();
+            expression_equals_impl0(code, facades, left, right, &class, &underlying)?;
+            let jump_when_equal = matches!(operator, Eq::Equals) == when_true;
+            code.insn(Insn::Jump(
+                if jump_when_equal { op::IFNE } else { op::IFEQ },
+                label,
+            ));
+            Ok(())
+        }
         Expr::Equality {
             operator,
             left,
@@ -24750,6 +24820,59 @@ fn is_reference_operand(expr: &Expr<'_>) -> bool {
 /// object (`box-impl`), as a `String`-based one already is a reference.
 fn is_boxed_value_operand(expr: &Expr<'_>) -> bool {
     is_value_class_type(&expr.ty()) && descriptor(&expr.ty()).is_ok_and(|d| !d.starts_with('L'))
+}
+
+/// The class and underlying descriptor of an equality of two non-null values of the same value class of the
+/// module over a primitive (`Meters(val v: Double)`), or `None`.
+fn module_primitive_equality(left: &Expr<'_>, right: &Expr<'_>) -> Option<(String, String)> {
+    match (left.ty(), right.ty()) {
+        (
+            Type::Class {
+                id: left_id,
+                nullable: false,
+                ..
+            },
+            Type::Class {
+                id: right_id,
+                nullable: false,
+                ..
+            },
+        ) if left_id.internal_name() == right_id.internal_name() => {
+            let class = left_id.internal_name();
+            let underlying = module_value_class_underlying(&class)?;
+            (!underlying.starts_with(['L', '['])).then_some((class, underlying))
+        }
+        _ => None,
+    }
+}
+
+/// Pushes both operands (their underlying values) and calls `equals-impl0` of their class on them, which leaves
+/// the `boolean` on the stack. Refused when an operand is not its underlying value.
+fn expression_equals_impl0<'a>(
+    code: &mut Code<'a>,
+    facades: &Module<'a>,
+    left: &Expr<'a>,
+    right: &Expr<'a>,
+    class: &str,
+    underlying: &str,
+) -> Result<(), String> {
+    for operand in [left, right] {
+        let pushed = expression(code, facades, operand)?;
+        if pushed != underlying {
+            return Err(format!(
+                "line {}: an operand of `==` of the value class {class} is pushed as {pushed}, not {underlying} (row 15u39e8b)",
+                operand.line()
+            ));
+        }
+    }
+    code.insn(Insn::Method(
+        op::INVOKESTATIC,
+        class.to_owned(),
+        "equals-impl0".to_owned(),
+        format!("({underlying}{underlying})Z"),
+        false,
+    ));
+    Ok(())
 }
 
 /// Whether an operand of an equality is the `null` constant.
@@ -27012,6 +27135,19 @@ fn set_local<'a>(
     ) && descriptor.starts_with('L')
     {
         crate::lambda::box_value(code, &pushed);
+        pushed = descriptor.clone();
+    }
+    // A reference value assigned to a local of another reference type is cast to the declared type, as the
+    // declaration is (`var e: Expr = Num(1); e = Bin(..)` is `checkcast Expr; astore`, a subclass value; `var s: String?`
+    // from an erased `HashMap.get` is `checkcast String; astore`). Derived from kotlinc output (fixture `varassign15u4c`),
+    // the upstream source of the assignment was not read.
+    if pushed != descriptor
+        && pushed.starts_with('L')
+        && descriptor.starts_with('L')
+        && let Some(declared) = code.types.get(&id).cloned()
+        && crate::code::descriptor(&declared).is_ok_and(|wanted| wanted == descriptor)
+    {
+        checkcast_parameter(code, value, &pushed, &declared)?;
         pushed = descriptor.clone();
     }
     if pushed != descriptor {
@@ -30051,8 +30187,33 @@ fn entry_component_call<'a>(
         true,
     ));
     code.line_again(call.line());
+    if let Some(wrapper) = platform_entry_wrapper(code, method, call)? {
+        // Kotlin: libraries/stdlib/src/kotlin/collections/Maps.kt:component2
+        // The platform `Integer` of `getValue` on a `SortedMap` is cast to its wrapper, not unboxed (derived from
+        // kotlinc output, fixture `sorteddestr15u37j1`: `getValue; checkcast Integer; astore`).
+        code.insn(Insn::Type(
+            op::CHECKCAST,
+            wrapper[1..wrapper.len() - 1].to_owned(),
+        ));
+        return Ok(());
+    }
     element_cast(code, &descriptor(&call.ty())?)?;
     Ok(())
+}
+
+/// The wrapper of a primitive `getValue` component of a destructured `SortedMap` or `NavigableMap` element (`Integer`
+/// for `Int`), when the loop is over such a map (`Code::platform_entry_values`). Derived from kotlinc output, fixture
+/// `sorteddestr15u37j1`: `for ((k, v) in m)` keeps `v` as the platform `Integer` of `getValue`.
+fn platform_entry_wrapper(
+    code: &Code<'_>,
+    method: &str,
+    call: &Expr<'_>,
+) -> Result<Option<String>, String> {
+    if !code.platform_entry_values || method != "getValue" {
+        return Ok(None);
+    }
+    let descriptor = descriptor(&call.ty())?;
+    Ok((descriptor.len() == 1).then(|| crate::lambda::boxed(&descriptor)))
 }
 
 /// The variable of a destructured `for` element: the element is stored in its temporary, which has no
@@ -30090,11 +30251,12 @@ fn destructure_element<'a>(
     {
         if element_descriptor == "Ljava/util/Map$Entry;" {
             if map_entry_component_stacked(code, call)? {
-                let descriptor = descriptor(&call.ty())?;
+                let (descriptor, platform) = component_local(code, call)?;
                 let slot = code.next_slot();
                 code.store(&descriptor, slot);
                 let start = code.here();
                 code.declare(*id, &descriptor, start, false);
+                mark_platform_component(code, *id, platform);
                 return Ok(());
             }
         } else if let Some(receiver) = dispatch.as_ref().or(extension.as_ref()) {
@@ -30148,13 +30310,36 @@ fn destructure_element<'a>(
             let pushed = expression(code, facades, call)?;
             checkcast_parameter(code, call, &pushed, &call.ty())?;
         }
-        let descriptor = descriptor(&call.ty())?;
+        let (descriptor, platform) = component_local(code, call)?;
         let slot = code.next_slot();
         code.store(&descriptor, slot);
         let start = code.here();
         code.declare(*id, &descriptor, start, false);
+        mark_platform_component(code, *id, platform);
     }
     Ok(())
+}
+
+/// The descriptor of a destructured component's local, and whether it is a platform wrapper (`Integer` for the
+/// `getValue` of a `SortedMap` element with an `Int` value; see `platform_entry_wrapper`).
+fn component_local(code: &Code<'_>, call: &Expr<'_>) -> Result<(String, bool), String> {
+    let method = match call {
+        Expr::Call { function, .. } if function.name.as_str() == "component2" => "getValue",
+        _ => "",
+    };
+    match platform_entry_wrapper(code, method, call)? {
+        Some(wrapper) => Ok((wrapper, true)),
+        None => Ok((descriptor(&call.ty())?, false)),
+    }
+}
+
+/// A platform wrapper component is read as its wrapper and unboxed at each use, checked by `println` once per slot
+/// (`load_local`, as the loop variable of a `SortedMap` `values` loop).
+fn mark_platform_component(code: &mut Code<'_>, id: LocalId, platform: bool) {
+    if platform {
+        code.platform_parameters.insert(id);
+        code.boxed_locals.insert(id);
+    }
 }
 
 /// The element type of the `Iterable` (or `Iterator`) supertype `target` of a source class (`class Span :
@@ -30405,7 +30590,15 @@ fn element_loop<'a>(
             && erased_class(&receiver.ty()).is_some_and(|id| matches!(
                 id.internal_name().as_str(),
                 "java/util/HashMap" | "java/util/LinkedHashMap" | "java/util/TreeMap"
+            ))
+        || matches!(property.name.as_str(), "entries")
+            && erased_class(&receiver.ty()).is_some_and(|id| matches!(
+                id.internal_name().as_str(),
+                "java/util/SortedMap" | "java/util/NavigableMap"
             )));
+    // `entries` of a `SortedMap` or `NavigableMap` is checked as a `TreeMap`'s is (derived from kotlinc output, probe `f`
+    // of fixture `sorteddestr15u37j1`: `next(...)` check, then `<get-value>(...)` on `e.value`). Its `values` and `keys`
+    // are not (`platloop15u41k3c`).
     let java_array_list = erased_class(&ty).is_some_and(|id| {
         matches!(
             id.internal_name().as_str(),
@@ -30475,17 +30668,12 @@ fn element_loop<'a>(
         )
     });
     // A `SortedMap` or `NavigableMap` with a primitive value (`for ((k, v) in m)` with `m: SortedMap<String, Int>`)
-    // gets the value's type as a primitive, where kotlinc keeps the platform `Integer` of `getValue` (derived from
-    // kotlinc output, probe `s5`; a `HashMap` of the same value matches). Refused until the front's nullability is
-    // fixed (row 15u37j1).
-    if matches!(
+    // keeps the platform `Integer` of `getValue` as a wrapper local, checked and unboxed at each use (derived from
+    // kotlinc output, fixture `sorteddestr15u37j1`; a `HashMap` or `TreeMap` of the same value is `Number`).
+    let platform_entries = matches!(
         map_descriptor.as_deref(),
         Some("Ljava/util/SortedMap;" | "Ljava/util/NavigableMap;")
-    ) && matches!(&ty, Type::Class { args, .. }
-        if matches!(args.get(1), Some(TypeArg::Type(_, value)) if descriptor(value).is_ok_and(|d| d.len() == 1)))
-    {
-        return Err("a for loop over a SortedMap or NavigableMap with a primitive value is not lowered yet (row 15u37j1)".to_owned());
-    }
+    );
     // A primitive element of `values` or `keys` of a `SortedMap` or `NavigableMap` receiver is a platform type (a Java
     // interface's generic result), so kotlinc casts it to its exact wrapper and keeps the wrapper in a local, checked
     // and unboxed where it is used. Unlike `HashMap` or `TreeMap` (`Number`, no check), no `Number` cast.
@@ -30811,7 +30999,11 @@ fn element_loop<'a>(
                 code.unboxed_loop_locals.insert(variable);
             }
         } else {
-            destructure_element(code, facades, variable, &element_descriptor, destructured)?;
+            code.platform_entry_values = platform_entries;
+            let destructured_result =
+                destructure_element(code, facades, variable, &element_descriptor, destructured);
+            code.platform_entry_values = false;
+            destructured_result?;
         }
         let back = match tail_if(body) {
             Some(tail) => loop_tail_if(code, facades, tail, head)?,
@@ -33813,6 +34005,13 @@ pub fn load_local<'a>(code: &mut Code<'a>, id: LocalId) -> Result<String, String
             return Ok(underlying);
         }
         if code.boxed_locals.contains(&id) {
+            // A platform wrapper read as an object (a string template part: `StringBuilder.append(Object)`) is
+            // not unboxed nor checked (derived from kotlinc output, fixture `sorteddestr15u37j1`, `"$k=$v"`).
+            // The flag stays set: the caller's tail (`expression_value`) reads and clears it.
+            if code.keep_platform_wrapper && code.platform_parameters.contains(&id) {
+                code.check_platform_load = false;
+                return Ok(descriptor);
+            }
             // Unboxed at each use, as kotlinc reads a boxed parameter (`Integer.intValue`). A platform wrapper
             // (a `SortedMap` loop's value) is checked first, once per slot (`aload; checkNotNull; aload; longValue`).
             if std::mem::take(&mut code.check_platform_load)

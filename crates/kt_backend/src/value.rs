@@ -1,4 +1,5 @@
-//! Value classes (`@JvmInline value class`) over a non-null `String`, `Long`, `Int` or `IntArray` with one
+//! Value classes (`@JvmInline value class`) over a non-null `String`, `Long`, `Int`, `Double`, `Float`, `Char`,
+//! `Boolean`, `Short`, `Byte` or `IntArray` with one
 //! read-only property: the class is `final`, its property is a `private final` field, and the members that
 //! kotlinc gives it are the static `-impl` functions over the underlying value, which the instance members
 //! call. The members of the class are static methods too, with the underlying value as their first parameter.
@@ -41,6 +42,12 @@ fn underlying_of(ty: &Type) -> Option<(&'static str, &'static str)> {
             "kotlin/String" => Some((STRING, "kotlin/String")),
             "kotlin/Long" => Some(("J", "kotlin/Long")),
             "kotlin/Int" => Some(("I", "kotlin/Int")),
+            "kotlin/Double" => Some(("D", "kotlin/Double")),
+            "kotlin/Float" => Some(("F", "kotlin/Float")),
+            "kotlin/Char" => Some(("C", "kotlin/Char")),
+            "kotlin/Boolean" => Some(("Z", "kotlin/Boolean")),
+            "kotlin/Short" => Some(("S", "kotlin/Short")),
+            "kotlin/Byte" => Some(("B", "kotlin/Byte")),
             "kotlin/IntArray" => Some(("[I", "kotlin/IntArray")),
             _ => None,
         },
@@ -120,7 +127,7 @@ pub fn value_class<'a>(
         Some((descriptor, class_name)) => (descriptor, class_name),
         None => {
             return Err(format!(
-                "value class {name}: only public final classes over a non-null String, Long, Int or IntArray are lowered yet (row 15u39e8)"
+                "value class {name}: only public final classes over a non-null String, Long, Int, Double, Float, Char, Boolean, Short, Byte or IntArray are lowered yet (row 15u39e8a)"
             ));
         }
     };
@@ -434,14 +441,12 @@ pub fn value_class<'a>(
                 false,
             ));
         }
-        "J" | "I" => {
-            // Derived from kotlinc output: `Long.hashCode(J)I` and `Integer.hashCode(I)I`.
+        "J" | "I" | "D" | "F" | "C" | "Z" | "S" | "B" => {
+            // Derived from kotlinc output: `Long.hashCode(J)I`, `Integer.hashCode(I)I`, `Double.hashCode(D)I`,
+            // `Float.hashCode(F)I`, `Character.hashCode(C)I`, `Boolean.hashCode(Z)I`, `Short.hashCode(S)I`,
+            // `Byte.hashCode(B)I` (fixture `vcprim15u39e8`).
             c.load(descriptor, slot);
-            let owner = if descriptor == "J" {
-                "java/lang/Long"
-            } else {
-                "java/lang/Integer"
-            };
+            let owner = wrapper_class(descriptor);
             c.insn(Insn::Method(
                 op::INVOKESTATIC,
                 owner.to_owned(),
@@ -552,8 +557,7 @@ pub fn value_class<'a>(
         c.load(descriptor, slot_value);
         c.load(descriptor, temporary);
         let equal = c.new_label();
-        if descriptor == "J" {
-            c.op(op::LCMP);
+        if compare_primitives(&mut c, descriptor) {
             c.insn(Insn::Jump(op::IFEQ, equal));
         } else {
             c.insn(Insn::Jump(op::IF_ICMPEQ, equal));
@@ -757,8 +761,7 @@ pub fn value_class<'a>(
         let end_label = c.new_label();
         c.load(descriptor, first);
         c.load(descriptor, second);
-        if descriptor == "J" {
-            c.op(op::LCMP);
+        if compare_primitives(&mut c, descriptor) {
             c.insn(Insn::Jump(op::IFNE, unequal));
         } else {
             c.insn(Insn::Jump(op::IF_ICMPNE, unequal));
@@ -1214,8 +1217,48 @@ fn append_value(code: &mut Code<'_>, descriptor: &str) {
             false,
         ));
         append(code, STRING);
+    } else if matches!(descriptor, "S" | "B") {
+        // `StringBuilder` has no `append(S)` or `append(B)`: kotlinc appends them as `int` (fixture `vcprim15u39e8`).
+        append(code, "I");
     } else {
         append(code, descriptor);
+    }
+}
+
+/// The wrapper class of a primitive underlying value, the owner of its static `hashCode` (`Integer.hashCode(I)I`).
+fn wrapper_class(descriptor: &str) -> &'static str {
+    match descriptor {
+        "J" => "java/lang/Long",
+        "D" => "java/lang/Double",
+        "F" => "java/lang/Float",
+        "C" => "java/lang/Character",
+        "Z" => "java/lang/Boolean",
+        "S" => "java/lang/Short",
+        "B" => "java/lang/Byte",
+        _ => "java/lang/Integer",
+    }
+}
+
+/// The comparison of two primitive values for `equals`, as the jump that is taken when they differ, or `None`
+/// for a comparison of `int`s (`if_icmpne`/`if_icmpeq`). Derived from kotlinc output: `lcmp`, and
+/// `Double.compare`/`Float.compare` (`ifeq`/`ifne` on the result).
+fn compare_primitives(code: &mut Code<'_>, descriptor: &str) -> bool {
+    match descriptor {
+        "J" => {
+            code.op(op::LCMP);
+            true
+        }
+        "D" | "F" => {
+            code.insn(Insn::Method(
+                op::INVOKESTATIC,
+                wrapper_class(descriptor).to_owned(),
+                "compare".to_owned(),
+                format!("({descriptor}{descriptor})I"),
+                false,
+            ));
+            true
+        }
+        _ => false,
     }
 }
 
