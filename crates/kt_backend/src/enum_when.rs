@@ -199,6 +199,28 @@ pub fn mapping_entry(owner: &str) -> kt_asm::tree::InnerClassNode {
     }
 }
 
+/// Whether a `when` condition is `null` compared with the subject (`null ->`).
+fn null_condition(condition: &Expr<'_>, subject: LocalId) -> bool {
+    match condition {
+        Expr::Equality {
+            operator: EqualityOperator::Equals,
+            left,
+            right,
+            ..
+        } => matches!(
+            (&**left, &**right),
+            (
+                Expr::GetLocal { id, .. },
+                Expr::Const {
+                    value: kt_front::fir::Constant::Null,
+                    ..
+                }
+            ) if *id == subject
+        ),
+        _ => false,
+    }
+}
+
 /// The enum entry that a `when` condition names, with its enum class, when the condition compares
 /// the subject with an entry.
 pub fn entry_condition<'a>(condition: &Expr<'a>, subject: LocalId) -> Option<(String, String)> {
@@ -234,6 +256,7 @@ pub fn enum_when<'a>(
     line: u32,
     owner: &str,
     enum_class: &str,
+    nullable: bool,
 ) -> Result<(), String> {
     let mut cases: Vec<(i32, usize)> = Vec::new();
     let mut else_index = None;
@@ -242,6 +265,19 @@ pub fn enum_when<'a>(
             else_index = Some(index);
         }
         for condition in &branch.conditions {
+            if null_condition(condition, temporary) {
+                // Derived from kotlinc output (`tests/pending/whennullenum15u41i1b`): `null` maps to `-1`,
+                // which no entry does (entries are numbered from 1), and is a case of its own.
+                if !nullable {
+                    return Err(
+                        "15u41i1b: a when over a non-null enum takes no null branch".to_owned()
+                    );
+                }
+                if !cases.iter().any(|(case, _)| *case == -1) {
+                    cases.push((-1, index));
+                }
+                continue;
+            }
             let (class, entry) = entry_condition(condition, temporary)
                 .ok_or_else(|| "a when over an enum takes entries only".to_owned())?;
             if class != enum_class {
@@ -266,16 +302,49 @@ pub fn enum_when<'a>(
         |index: usize| else_index.is_none() && !exhaustive && Some(index) == last_reachable;
     let mapping_class = mapping_class_name(owner);
     let (field, _) = facades.enum_switch(owner, enum_class, &entry_name_of(branches, temporary));
-    if let Some(slot) = slot {
-        code.load(descriptor, slot);
+    // A named subject (`when (val x = e)`) is a variable: its slot is read after the mapping
+    // (`getstatic; aload_1; invokevirtual ordinal`, probe `enumSub`). An unnamed subject in a slot is read
+    // first and swapped under the mapping (`aload_0; getstatic; swap`, fixture `whenenum1a15u41i1`).
+    // Derived from kotlinc output.
+    let named = code
+        .names
+        .get(&temporary)
+        .is_some_and(|name| !name.starts_with('<'));
+    if named && nullable {
+        // Not measured: a named nullable enum subject (`when (val x = e)` with `e: E?`).
+        return Err(
+            "15u41i1d: a when over a named nullable enum subject is not lowered yet (row 15u41i1d)"
+                .to_owned(),
+        );
     }
-    code.insn(Insn::Field(
-        op::GETSTATIC,
-        mapping_class,
-        field,
-        "[I".to_owned(),
-    ));
-    code.op(op::SWAP);
+    let get_mapping = Insn::Field(op::GETSTATIC, mapping_class, field, "[I".to_owned());
+    // A nullable subject maps `null` to `-1` before the `ordinal()` call, so `ordinal()` is never called on
+    // `null` (`dup; ifnonnull L; pop; iconst_m1; goto M; L: <mapped ordinal>; M:`). Derived from kotlinc output
+    // (fixture `whennullenum15u41i1b`: `f`, `h`, `k`, `m`, `n3` property, `n4` call result, `n8`): the same for
+    // a local, a property and a call result subject. No upstream rule cited (`SwitchGenerator` not fetched).
+    let mapped = code.new_label();
+    match slot {
+        Some(slot) if named => {
+            code.insn(get_mapping);
+            code.load(descriptor, slot);
+        }
+        _ => {
+            if let Some(slot) = slot {
+                code.load(descriptor, slot);
+            }
+            if nullable {
+                let present = code.new_label();
+                code.op(op::DUP);
+                code.insn(Insn::Jump(op::IFNONNULL, present));
+                code.op(op::POP);
+                code.push_int(-1);
+                code.insn(Insn::Jump(op::GOTO, mapped));
+                code.mark(present);
+            }
+            code.insn(get_mapping);
+            code.op(op::SWAP);
+        }
+    }
     code.insn(Insn::Method(
         op::INVOKEVIRTUAL,
         enum_class.to_owned(),
@@ -284,6 +353,7 @@ pub fn enum_when<'a>(
         false,
     ));
     code.op(op::IALOAD);
+    code.mark(mapped);
     // One constant is an `if` on the mapped ordinal, not a switch (kotlinc output, `whenenum1a15u41i1`:
     // `iconst_1; if_icmpne`). Derived from kotlinc output; no upstream rule cited. Two or more constants,
     // including several in one entry, are a switch (`m1`, `m7`).

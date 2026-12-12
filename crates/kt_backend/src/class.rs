@@ -187,14 +187,10 @@ pub fn class<'a>(
         .any(|initialized| initialized.delegate_accessors.is_some())
         && !matches!(symbol.kind, ClassKind::Class | ClassKind::Object)
         && !(symbol.kind == ClassKind::Companion
-            && (companion_delegates_lowered(checked)
-                || (name
-                    .rsplit_once('$')
-                    .is_some_and(|(outer, _)| facades.is_interface(outer))
-                    && companion_user_delegates_lowered(checked))))
+            && (companion_delegates_lowered(checked) || companion_user_delegates_lowered(checked)))
     {
         return Err(format!(
-            "class {name}: a property delegate of a user class is lowered only in a class or object without a companion yet (row 15r44a1a5a)"
+            "class {name}: a property delegate of a user class is lowered only in a class or object, or a companion with public user-class delegates alone (a `private`, `Map`, custom accessor or mixed delegate is not lowered yet, rows 15r44a1a5a1 to 15r44a1a5a4)"
         ));
     }
     if symbol.is_value {
@@ -1044,6 +1040,7 @@ pub fn class<'a>(
                 (&delegate_field, &get),
                 user_delegate_index(checked, &property.name),
                 object,
+                None,
             )
         } else if delegate_of(checked, &property.name).is_some() {
             // The platform check of a `lazy` whose initializer's value is a Java call's result.
@@ -1157,6 +1154,7 @@ pub fn class<'a>(
                         &set,
                         user_delegate_index(checked, &property.name),
                         object,
+                        None,
                     )
                 }
                 None => setter_method(&name, line, property, &descriptor, facades),
@@ -3678,10 +3676,10 @@ fn companion_delegates_lowered(checked: &CheckedClass<'_>) -> bool {
         })
 }
 
-/// Whether the delegated properties of a companion of an interface all use a user class's `getValue` and
-/// `setValue` (`val q: String by Named()`), and the companion has at least one: a public property with no custom
-/// accessor, no `private set`, not a `Map` delegate, and no `lazy` or `Delegates` property beside it. Derived from
-/// kotlinc output (probe `ifacecompuser15r44a1a2c6c`).
+/// Whether the delegated properties of a companion all use a user class's `getValue` and `setValue`
+/// (`val q: String by Named()`), and the companion has at least one: a public property with no custom accessor, no
+/// `private set`, not a `Map` delegate, and no `lazy` or `Delegates` property beside it. Derived from kotlinc output
+/// (probes `ifacecompuser15r44a1a2c6c` for an interface's companion, `m2` and `compuser15r44a1a5a` for a class's).
 fn companion_user_delegates_lowered(checked: &CheckedClass<'_>) -> bool {
     let mut any = false;
     for initialized in &checked.property_initializers {
@@ -3831,6 +3829,30 @@ fn load_delegate(code: &mut Code, class: &str, name: &str, delegate: &str, objec
     }
 }
 
+/// Loads a companion's user-class delegate in the companion's `getValue` or `setValue`: the outer class's static
+/// `access$getX$delegate$cp()` accessor (a companion of a class; kotlinc's `SyntheticAccessorLowering`), or the field
+/// of `load_delegate` when there is no outer class (a companion of an interface). Derived from kotlinc output (probe
+/// `m2`, `Comp$Companion.getY`: `invokestatic Comp.access$getY$delegate$cp:()LCounter;`).
+fn load_user_delegate(
+    code: &mut Code,
+    class: &str,
+    outer: Option<&str>,
+    name: &str,
+    delegate: &str,
+    object: bool,
+) {
+    match outer {
+        Some(outer) => code.insn(Insn::Method(
+            op::INVOKESTATIC,
+            outer.to_owned(),
+            format!("access$get{}$delegate$cp", capitalize_name(name)),
+            format!("(){delegate}"),
+            false,
+        )),
+        None => load_delegate(code, class, name, delegate, object),
+    }
+}
+
 /// The getter of a property delegated to a user class: `this.x$delegate.getValue(this,
 /// $$delegatedProperties[index])`, returned as the property's type (derived from kotlinc output).
 #[allow(clippy::too_many_arguments)]
@@ -3843,13 +3865,14 @@ fn delegated_user_getter(
     (delegate, get): (&str, &str),
     index: usize,
     object: bool,
+    outer: Option<&str>,
 ) -> MethodNode {
     let mut code = Code::default();
     let start = code.new_label();
     code.mark(start);
     code.this_local(class, start);
     code.line(line);
-    load_delegate(&mut code, class, &property.name, delegate, object);
+    load_user_delegate(&mut code, class, outer, &property.name, delegate, object);
     code.insn(Insn::Var(op::ALOAD, 0));
     code.insn(Insn::Field(
         op::GETSTATIC,
@@ -3923,6 +3946,7 @@ fn delegated_user_setter(
     set: &str,
     index: usize,
     object: bool,
+    outer: Option<&str>,
 ) -> MethodNode {
     let mut code = Code::default();
     let start = code.new_label();
@@ -3943,7 +3967,7 @@ fn delegated_user_setter(
         ));
     }
     code.line(line);
-    load_delegate(&mut code, class, &property.name, delegate, object);
+    load_user_delegate(&mut code, class, outer, &property.name, delegate, object);
     code.insn(Insn::Var(op::ALOAD, 0));
     code.insn(Insn::Field(
         op::GETSTATIC,
@@ -6554,6 +6578,24 @@ fn companion_statics<'a>(
             )?;
             continue;
         }
+        // A companion's user-class delegate (`var y: Int by Counter()`) is the outer class's own static field, of the
+        // delegate's class, built in the outer static initializer as the object's is (derived from kotlinc output,
+        // probe `m2`: `private static final Counter y$delegate`, `new Counter` at the property's line).
+        if initialized
+            .delegate_accessors
+            .as_ref()
+            .is_some_and(|accessors| !accessors.interface)
+        {
+            statics.push(user_interface_delegate_field(initialized)?);
+            initialize_properties(
+                &mut code,
+                &name,
+                facades,
+                std::slice::from_ref(initialized),
+                true,
+            )?;
+            continue;
+        }
         if let Some(delegate) = &initialized.delegate {
             delegate_descriptor(&property.name, delegate)?;
             let field = format!("{}$delegate", property.name);
@@ -7286,9 +7328,7 @@ fn companion_class<'a>(
                     });
                     continue;
                 }
-                if user_delegate(checked, &property.name).is_some_and(|a| a.interface)
-                    || (interface_outer && user_delegate(checked, &property.name).is_some())
-                {
+                if user_delegate(checked, &property.name).is_some() {
                     let getter = crate::mangle::getter_name(&property.name, &property.ty);
                     let descriptor = code::descriptor(&property.ty)?;
                     let line = property
@@ -7312,16 +7352,31 @@ fn companion_class<'a>(
                         _ => None,
                     };
                     let mut group = vec![match &user {
-                        Some((field, get, _)) => delegated_user_getter(
-                            &name,
-                            line,
-                            property,
-                            &getter,
-                            &descriptor,
-                            (field, get),
-                            index,
-                            true,
-                        ),
+                        Some((field, get, _)) => {
+                            // The outer class's accessor of the field is requested here, as the getter reads it.
+                            if !interface_outer {
+                                facades.request_member_at(
+                                    &outer,
+                                    crate::access::Synthetic::CompanionField {
+                                        field: format!("{}$delegate", property.name),
+                                        descriptor: field.clone(),
+                                    },
+                                    line,
+                                    false,
+                                );
+                            }
+                            delegated_user_getter(
+                                &name,
+                                line,
+                                property,
+                                &getter,
+                                &descriptor,
+                                (field, get),
+                                index,
+                                true,
+                                (!interface_outer).then_some(outer.as_str()),
+                            )
+                        }
                         None => companion_interface_getter(
                             &name,
                             &outer,
@@ -7343,6 +7398,17 @@ fn companion_class<'a>(
                                         property.name
                                     ));
                                 };
+                                if !interface_outer {
+                                    facades.request_member_at(
+                                        &outer,
+                                        crate::access::Synthetic::CompanionField {
+                                            field: format!("{}$delegate", property.name),
+                                            descriptor: field.clone(),
+                                        },
+                                        line,
+                                        false,
+                                    );
+                                }
                                 delegated_user_setter(
                                     &name,
                                     line,
@@ -7352,6 +7418,7 @@ fn companion_class<'a>(
                                     set,
                                     index,
                                     true,
+                                    (!interface_outer).then_some(outer.as_str()),
                                 )
                             }
                             None => companion_interface_setter(

@@ -2004,6 +2004,23 @@ impl<'s, 'a> Checker<'s, 'a> {
                     && !known.is_marked_nullable()
                     && !is_nothing(&known)
                 {
+                    // A smart-cast left keeps its cast to the elvis type: kotlinc writes `checkcast N$A; checkcast N` for
+                    // `return n ?: x` after `n is N.A` (derived from kotlinc output, probe smartret15u41i5e, `pickElvis`).
+                    // The outer smart cast to the elvis type marks it, so the return is not the bare smart cast.
+                    if let Expr::TypeOp {
+                        operator: TypeOperator::SmartCast,
+                        ..
+                    } = &left
+                    {
+                        let target = left_type.with_nullable(false);
+                        return Ok(Expr::TypeOp {
+                            operator: TypeOperator::SmartCast,
+                            operand: Box::new(left),
+                            target: target.clone(),
+                            ty: target,
+                            line,
+                        });
+                    }
                     return Ok(left);
                 }
                 let ty = if is_nothing(&right_type) && !right_type.is_marked_nullable() {

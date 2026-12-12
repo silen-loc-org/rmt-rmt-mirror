@@ -9190,7 +9190,16 @@ fn expression_inner<'a>(
                         .map(|close| code.function_descriptor[close + 1..].to_owned())
                         .filter(|_| !code.is_lambda && code.frames.is_empty());
                     let mut descriptor = match &wanted_return {
-                        Some(wanted) if matches!(value.as_ref(), Expr::If { .. }) => {
+                        Some(wanted)
+                            if matches!(
+                                value.as_ref(),
+                                Expr::If { .. }
+                                    | Expr::TypeOp {
+                                        operator: kt_front::fir::TypeOperator::SmartCast,
+                                        ..
+                                    }
+                            ) =>
+                        {
                             expression_returning(code, facades, value, wanted)?
                         }
                         // A platform wrapper returned for a nullable wrapper (`fun f(s: String): Int? = Integer.getInteger(s)`) is
@@ -21476,8 +21485,16 @@ fn when_expression<'a>(
         _ => None,
     };
     let this_subject = this_slot.is_some();
-    let local = this_subject
-        || matches!(&**value, Expr::GetLocal { id, .. } if code.slots.contains_key(id));
+    // A named subject (`when (val first = o)`) is always stored to its own slot, as kotlinc's variable is
+    // (derived from kotlinc output, probes: `one`, `constInt`, `enumSub`), so it is not a local read in place.
+    let named = code
+        .names
+        .get(temporary)
+        .is_some_and(|name| !name.starts_with('<'));
+    let value_local = matches!(&**value, Expr::GetLocal { id, .. } if code.slots.contains_key(id));
+    let local = !named && (this_subject || value_local);
+    // A named subject of a local is the copy stored by the value's lowering below (`copied`).
+    let copied = named && value_local;
     // An enum subject, whose conditions name entries, switches through its mapping.
     let enum_class = branches
         .iter()
@@ -21547,6 +21564,7 @@ fn when_expression<'a>(
             line,
             &owner,
             &enum_class,
+            is_nullable(&value.ty()),
         )?;
         code.free_temporaries(saved);
         return Ok(result.unwrap_or("V").to_owned());
@@ -21566,7 +21584,7 @@ fn when_expression<'a>(
         _ if this_slot.is_some() => this_slot.clone().expect("the subject is a this in a slot"),
         // A shared local's slot holds its `Ref` cell, not its value (row 15r44g): read it as an expression.
         Expr::GetLocal { id, .. }
-            if code.slots.contains_key(id) && !code.shared_locals.contains(id) =>
+            if code.slots.contains_key(id) && !code.shared_locals.contains(id) && !named =>
         {
             code.slot_of(*id)?
         }
@@ -21678,7 +21696,7 @@ fn when_expression<'a>(
     // `when (p) { null -> null; else -> p.E }` over a local: the safe call `p?.E` on the subject
     // (`aload; dup; ifnull`). A named subject (`when (val q = p)`) is a copy of `p` in a slot of its
     // own, with its name, which the safe call reads.
-    let rewritten = if local && descriptor.starts_with('L') {
+    let rewritten = if (local || copied) && descriptor.starts_with('L') {
         let subject = match &named_subject {
             Some(_) => Expr::GetLocal {
                 id: *temporary,
@@ -21692,13 +21710,8 @@ fn when_expression<'a>(
         None
     };
     if let Some(safe) = rewritten {
-        if let Some(name) = &named_subject {
-            code.load(&descriptor, slot);
-            let copy = code.temporary(&descriptor);
-            code.store(&descriptor, copy);
-            let after = code.here();
-            code.name_local(name, &descriptor, copy, after);
-            code.alias(*temporary, copy, &descriptor);
+        if copied {
+            code.alias(*temporary, slot, &descriptor);
         }
         let pushed = expression(code, facades, &safe)?;
         if let Some(scope) = subject_scope {
@@ -21764,6 +21777,7 @@ fn when_expression<'a>(
             line,
             &owner,
             &enum_class,
+            is_nullable(&value.ty()),
         )?;
     } else if descriptor == "Ljava/lang/String;"
         && !is_nullable(&value.ty())
@@ -22700,7 +22714,21 @@ pub fn expression_returning<'a>(
         && wanted != OBJECT_DESCRIPTOR
         && let Ok(own) = descriptor(ty)
         && own.starts_with('L')
-        && own != wanted
+        && (own != wanted
+            || matches!(
+                then.as_ref(),
+                Expr::TypeOp {
+                    operator: kt_front::fir::TypeOperator::SmartCast,
+                    ..
+                }
+            )
+            || matches!(
+                otherwise.as_ref(),
+                Expr::TypeOp {
+                    operator: kt_front::fir::TypeOperator::SmartCast,
+                    ..
+                }
+            ))
     {
         return if_value(code, facades, condition, then, otherwise, wanted, ty);
     }
@@ -22718,6 +22746,39 @@ pub fn expression_returning<'a>(
         && !elvis_has_safe_left(expr)
     {
         return elvis_value(code, facades, left, right, wanted, &own, None);
+    }
+    // A smart cast of a source class value to a subtype of the wanted supertype (`if (n is A) return n` in a function
+    // of `N`) is read as its own value, with no `checkcast` back to the supertype. Derived from kotlinc output (probe
+    // smartret15u41i5e: `pickOne` is `aload_0; areturn`, `pickLocal` is `astore_1; aload_1; areturn` for `val x: N = n`).
+    // A smart cast of a smart cast (the elvis of a smart-cast left, see the checker's elvis fold) keeps both casts.
+    if let Expr::TypeOp {
+        operator: kt_front::fir::TypeOperator::SmartCast,
+        operand,
+        ..
+    } = expr
+        && !matches!(
+            operand.as_ref(),
+            Expr::TypeOp {
+                operator: kt_front::fir::TypeOperator::SmartCast,
+                ..
+            }
+        )
+        && wanted.starts_with('L')
+        && wanted != OBJECT_DESCRIPTOR
+        && let Type::Class { id, .. } = operand.ty()
+        && (format!("L{};", id.internal_name()) == wanted
+            || source_has_supertype(facades, &id, &wanted[1..wanted.len() - 1]))
+    {
+        let own = format!("L{};", id.internal_name());
+        let pushed = expression(code, facades, operand)?;
+        if pushed != wanted && pushed != own {
+            code.insn(Insn::Type(
+                op::CHECKCAST,
+                wanted[1..wanted.len() - 1].to_owned(),
+            ));
+            return Ok(wanted.to_owned());
+        }
+        return Ok(pushed);
     }
     expression(code, facades, expr)
 }
@@ -22867,7 +22928,18 @@ fn if_value<'a>(
     code.branch_block = matches!(then, Expr::Block { .. });
     let reset_before = code.line_reset_at;
     let mut split = lateinit_split(code);
-    let pushed = expression(code, facades, then);
+    // A smart-cast branch to a subtype of the `if`'s type is read with no cast back (see `expression_returning`).
+    let pushed = if matches!(
+        then,
+        Expr::TypeOp {
+            operator: kt_front::fir::TypeOperator::SmartCast,
+            ..
+        }
+    ) {
+        expression_returning(code, facades, then, result)
+    } else {
+        expression(code, facades, then)
+    };
     lateinit_then_done(code, &mut split, then);
     code.branch_block = false;
     // A `Nothing` branch leaves no value: an inlined `error(..)` ends with its `athrow`, and its
@@ -22927,7 +22999,17 @@ fn if_value<'a>(
         return Ok(result.to_owned());
     }
     code.branch_block = matches!(otherwise, Expr::Block { .. });
-    let pushed = expression(code, facades, otherwise);
+    let pushed = if matches!(
+        otherwise,
+        Expr::TypeOp {
+            operator: kt_front::fir::TypeOperator::SmartCast,
+            ..
+        }
+    ) {
+        expression_returning(code, facades, otherwise, result)
+    } else {
+        expression(code, facades, otherwise)
+    };
     lateinit_join(code, split, is_nothing(&otherwise.ty()));
     code.branch_block = false;
     let pushed = nothing_branch_pushes_nothing(otherwise, pushed?);
@@ -25837,9 +25919,15 @@ fn statement_after<'a>(
                     code.return_value_at = std::ptr::from_ref::<Expr<'_>>(value) as usize;
                     let pushed = if array_call {
                         expression_value(code, facades, value)
-                    } else if let Expr::Elvis { .. } = value
-                        && let Some(declared) =
-                            code.types.get(id).and_then(|ty| descriptor(ty).ok())
+                    } else if matches!(
+                        value,
+                        Expr::Elvis { .. }
+                            | Expr::TypeOp {
+                                operator: kt_front::fir::TypeOperator::SmartCast,
+                                ..
+                            }
+                    ) && let Some(declared) =
+                        code.types.get(id).and_then(|ty| descriptor(ty).ok())
                     {
                         // An elvis of a supertype declared for the local casts each branch (see `expression_returning`).
                         expression_returning(code, facades, value, &declared)

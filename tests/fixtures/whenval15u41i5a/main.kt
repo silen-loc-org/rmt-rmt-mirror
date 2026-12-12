@@ -3,6 +3,8 @@ sealed class O<out T> {
     class F(val msg: String) : O<Nothing>()
 }
 
+enum class E { A, B }
+
 fun <T> pick(o: O<T>, b: Boolean): O<T> {
     return when (val first = o) {
         is O.S -> first
@@ -36,9 +38,17 @@ fun pickNon(n: N): N {
     }
 }
 
+fun one(o: O<Int>): Int = when (val first = o) { is O.S -> 1; else -> 2 }
+fun constInt(i: Int): Int = when (val x = i) { 1 -> 10; 2 -> 20; else -> x }
+fun constUnused(i: Int): Int = when (val x = i) { 1 -> 10; else -> 0 }
+fun enumSub(e: E): Int = when (val x = e) { E.A -> 1; E.B -> 2 }
+fun expr(i: Int): Int = when (val x = i + 1) { 1 -> 10; else -> x }
+fun two(o: O<Int>): Int = when (val first = o) { is O.S -> 1; is O.F -> 2; else -> 3 }
+
 fun main() {
     println(pick(O.S(1), true) is O.S<*>)
     println(pickUse(O.F("x")))
     println(pickNoVal(O.S(2)) is O.S<*>)
     println(pickNon(N.A(3)) is N.A)
+    println(one(O.S(1)) + constInt(2) + constUnused(1) + enumSub(E.A) + expr(3) + two(O.F("")))
 }
