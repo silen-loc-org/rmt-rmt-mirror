@@ -4822,8 +4822,13 @@ fn expand_call<'a>(
         // An operation with a value already on the stack (`1 + s.substring(1).toInt()`) writes no such `nop`:
         // the call's line starts at the body's first instruction (derived from kotlinc output, probes q3, q6
         // of row 15u41i5c).
+        // The same holds for an operand lowered on the call's line with nothing pushed (`s.substring(1).toInt() + 1`,
+        // a constructor's argument: `code.operand_line`).
         if movable_inline && (!code.operands.is_empty() || code.left_pushed) {
             code.line_again(call_line);
+        } else if movable_inline && code.operand_line == Some(call_line) {
+            code.line_again(call_line);
+            code.keep_last_line();
         } else if movable_inline {
             code.line(call_line);
             code.op(op::NOP);

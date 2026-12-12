@@ -709,9 +709,10 @@ fn callee_source(
         kt_front::symbols::Origin::Source { file } => *file,
         _ => code.file,
     };
-    // A callee of another facade (a member of a class, or a top-level function of another file) is a source
-    // of its own in the source map, as kotlinc has it.
-    let source = if callee_owner != facades.facade_of(code.file) {
+    // A callee of another class than the one being lowered (a member of a class, or a top-level function of
+    // another facade of the same file) is a source of its own in that class's source map, as kotlinc has it.
+    // Derived from kotlinc output: probe `smapcross15u41i5b2` (`Box.get` inlines `MainKt.guard`: `+ 2 main.kt MainKt`).
+    let source = if callee_owner != code.owner {
         let name = facades.file_name(callee_file);
         facades.source_id(code.file, &name, &callee_owner)
     } else {

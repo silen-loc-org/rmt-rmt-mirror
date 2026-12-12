@@ -176,6 +176,7 @@ pub fn class<'a>(
                 .is_some_and(|accessors| accessors.interface)
         })
         && !companion_delegates_lowered(checked)
+        && !companion_mixed_delegates_lowered(checked)
     {
         return Err(format!(
             "class {name}: a `Delegates` property of a companion is not lowered yet (row 15r44a1a2c9)"
@@ -187,7 +188,9 @@ pub fn class<'a>(
         .any(|initialized| initialized.delegate_accessors.is_some())
         && !matches!(symbol.kind, ClassKind::Class | ClassKind::Object)
         && !(symbol.kind == ClassKind::Companion
-            && (companion_delegates_lowered(checked) || companion_user_delegates_lowered(checked)))
+            && (companion_delegates_lowered(checked)
+                || companion_user_delegates_lowered(checked)
+                || companion_mixed_delegates_lowered(checked)))
     {
         return Err(format!(
             "class {name}: a property delegate of a user class is lowered only in a class or object, or a companion with public user-class delegates alone (a `private`, `Map`, custom accessor or mixed delegate is not lowered yet, rows 15r44a1a5a1 to 15r44a1a5a4)"
@@ -1120,6 +1123,7 @@ pub fn class<'a>(
                         &delegate_field,
                         user_delegate_index(checked, &property.name),
                         object,
+                        None,
                     )?
                 }
                 Some(accessors) if accessors.interface => {
@@ -3677,6 +3681,44 @@ fn companion_delegates_lowered(checked: &CheckedClass<'_>) -> bool {
         })
 }
 
+/// Whether a companion of a class mixes user-class delegates with `Delegates.observable` or `vetoable` ones (and
+/// `lazy`, which `companion_user_delegates_lowered` accepts). Each `observable` keeps its own `ReadWriteProperty`
+/// field, as `companion_statics` makes it. Derived from kotlinc output (probe `s15r44a1a5a4`, sweep).
+fn companion_mixed_delegates_lowered(checked: &CheckedClass<'_>) -> bool {
+    let mut user = false;
+    let mut observable = false;
+    for initialized in &checked.property_initializers {
+        let Some(delegate) = initialized.delegate.as_ref() else {
+            continue;
+        };
+        if code::private_setter(&initialized.symbol)
+            || initialized.getter.is_some()
+            || initialized.setter.is_some()
+        {
+            return false;
+        }
+        match initialized.delegate_accessors.as_ref() {
+            None if matches!(
+                delegate,
+                Expr::Call { function, .. } if function.name == "lazy"
+            ) => {}
+            Some(accessors) if accessors.interface => {
+                if !matches!(
+                    delegate,
+                    Expr::Call { function, .. } if matches!(function.name.as_str(), "observable" | "vetoable")
+                ) || initialized.symbol.visibility == Visibility::Private
+                {
+                    return false;
+                }
+                observable = true;
+            }
+            Some(accessors) if !accessors.map => user = true,
+            _ => return false,
+        }
+    }
+    user && observable
+}
+
 /// Whether the delegated properties of a companion all use a user class's `getValue` and `setValue`
 /// (`val q: String by Named()`), and the companion has at least one: a public property with no custom accessor, no
 /// `private set`, not a `Map` delegate, and no `lazy` or `Delegates` property beside it; a `private` one is lowered
@@ -3688,15 +3730,21 @@ fn companion_user_delegates_lowered(checked: &CheckedClass<'_>) -> bool {
         if initialized.delegate.is_none() {
             continue;
         }
-        any = true;
         let Some(accessors) = initialized.delegate_accessors.as_ref() else {
+            // A `lazy` property beside the user delegates is a field of `Lazy` in the outer class (row 15r44a1a5a4).
+            if matches!(
+                initialized.delegate.as_ref(),
+                Some(Expr::Call { function, .. }) if function.name == "lazy"
+            ) {
+                continue;
+            }
             return false;
         };
+        any = true;
         if accessors.interface
-            || (accessors.map
-                && (initialized.symbol.is_var
-                    || initialized.symbol.visibility == Visibility::Private))
-            || code::private_setter(&initialized.symbol)
+            || (accessors.map && initialized.symbol.visibility == Visibility::Private)
+            || code::setter_visibility(&initialized.symbol)
+                .is_some_and(|visibility| visibility != Visibility::Private)
             || initialized.getter.is_some()
             || initialized.setter.is_some()
         {
@@ -3959,6 +4007,7 @@ fn delegated_user_setter(
     // A `private` property's setter has no parameter null check (derived from kotlinc output, sweep `s15r44a1a5a1`).
     if nullability(&property.ty) == Some(NOT_NULL)
         && property.visibility != Visibility::Private
+        && !code::private_setter(property)
         && (descriptor.starts_with('L') || descriptor.starts_with('['))
     {
         code.insn(Insn::Var(op::ALOAD, i32::from(slot)));
@@ -4001,8 +4050,14 @@ fn delegated_user_setter(
     code.op(op::RETURN);
     let end = code.new_label();
     code.mark(end);
+    // A `private set` is a `private final` setter (derived from kotlinc output, probe `compset15r44a1a5a3`).
+    let private_set = code::private_setter(property);
     MethodNode {
-        access: getter_access(property),
+        access: if private_set {
+            op::ACC_PRIVATE | op::ACC_FINAL
+        } else {
+            getter_access(property)
+        },
         name: crate::code::setter_name(&property.name),
         descriptor: format!("({descriptor})V"),
         signature: None,
@@ -4014,7 +4069,8 @@ fn delegated_user_setter(
         invisible_parameter_annotations: match nullability(&property.ty) {
             Some(nullability)
                 if (descriptor.starts_with('L') || descriptor.starts_with('['))
-                    && property.visibility != Visibility::Private =>
+                    && property.visibility != Visibility::Private
+                    && !private_set =>
             {
                 vec![vec![annotation(nullability)]]
             }
@@ -4296,6 +4352,7 @@ fn delegated_map_setter(
     delegate: &str,
     index: usize,
     object: bool,
+    outer: Option<&str>,
 ) -> Result<MethodNode, String> {
     let boxed = match descriptor {
         "I" => Some((
@@ -4331,7 +4388,7 @@ fn delegated_map_setter(
         ));
     }
     code.line(line);
-    load_delegate(&mut code, class, &property.name, delegate, object);
+    load_user_delegate(&mut code, class, outer, &property.name, delegate, object);
     let map = code.temporary("Ljava/util/Map;");
     code.store("Ljava/util/Map;", map);
     code.insn(Insn::Field(
@@ -7463,8 +7520,33 @@ fn companion_class<'a>(
                         }
                     }];
                     if property.is_var {
-                        group.push(match &user {
-                            Some((field, _, set)) => {
+                        group.push(match (&user, &map_field) {
+                            (None, Some(field)) => {
+                                // A `var` `Map` delegate of a companion: the outer class's field, read by its accessor and
+                                // written with `Map.put` (derived from kotlinc output, probe `compmapvar15r44a1a5a2a`).
+                                if !interface_outer {
+                                    facades.request_member_at(
+                                        &outer,
+                                        crate::access::Synthetic::CompanionField {
+                                            field: format!("{}$delegate", property.name),
+                                            descriptor: field.clone(),
+                                        },
+                                        line,
+                                        false,
+                                    );
+                                }
+                                delegated_map_setter(
+                                    &name,
+                                    line,
+                                    property,
+                                    &descriptor,
+                                    field,
+                                    index,
+                                    true,
+                                    (!interface_outer).then_some(outer.as_str()),
+                                )?
+                            }
+                            (Some((field, _, set)), _) => {
                                 let Some(set) = set else {
                                     return Err(format!(
                                         "{}: a `var` has no setValue",
@@ -7494,7 +7576,7 @@ fn companion_class<'a>(
                                     (!interface_outer).then_some(outer.as_str()),
                                 )
                             }
-                            None => companion_interface_setter(
+                            (None, None) => companion_interface_setter(
                                 &name,
                                 &outer,
                                 line,
@@ -7529,8 +7611,11 @@ fn companion_class<'a>(
                         // A delegate's accessors are not the default: their flags are the not-default bit and their
                         // visibility, and the setter's `<set-?>` parameter is written (as the class's own delegates,
                         // `class_members`; derived from kotlinc output, probe `compdeleg15r44a1a2c2`).
+                        // A `private set` takes the setter's visibility (probe `compset15r44a1a5a3`).
                         setter_flags: if property.is_var {
-                            0x40 | (visibility_bits(property.visibility) << 1)
+                            0x40 | (visibility_bits(
+                                code::setter_visibility(property).unwrap_or(property.visibility),
+                            ) << 1)
                         } else {
                             0
                         },

@@ -769,6 +769,13 @@ pub struct Code<'a> {
     /// `Long` operators, which do not push `operands`); it keeps a call's line from moving before its
     /// first constant argument (`line_before_non_load`).
     pub(crate) left_pushed: bool,
+    /// The source line of the operator or constructor whose operand is being lowered with nothing pushed yet
+    /// (an `Int` operator's left operand, a constructor's arguments after `new; dup`). An inline call on that
+    /// line writes no `nop` of its own (`library.rs`: `expand_call`).
+    pub(crate) operand_line: Option<u32>,
+    /// The labels of line entries that an inline call on `operand_line` writes again at the same position
+    /// (`s.substring(1).toInt() + 1`): kotlinc keeps both, so `drop_duplicate_lines` does not drop them.
+    pub(crate) kept_line_labels: HashSet<usize>,
     /// Whether the next lambda call is the last expression of an inline body, which its value ends with.
     pub(crate) lambda_tail: bool,
     /// The number of `return`s lowered so far, which tells whether a lambda body returns.
@@ -1237,6 +1244,14 @@ impl<'a> Code<'a> {
         let label = self.here();
         let mapped = self.map_line(line);
         self.lines.push((label, mapped));
+    }
+
+    /// Keeps the last line entry when the cleanup would drop it as a repeat of the entry before it
+    /// (`drop_duplicate_lines`).
+    pub fn keep_last_line(&mut self) {
+        if let Some(&(label, _)) = self.lines.last() {
+            self.kept_line_labels.insert(label);
+        }
     }
 
     /// A line entry at an expansion's end that repeats the line of the entry before it, with only
@@ -3518,7 +3533,7 @@ impl<'a> Code<'a> {
             .unwrap_or_default();
         let insns = remove_redundant_gotos(insns, &lines, &kept);
         let (insns, lines, handlers) = eliminate_dead_code(insns, lines, handlers, &locals);
-        let lines = drop_duplicate_lines(&insns, lines);
+        let lines = drop_duplicate_lines(&insns, lines, &self.kept_line_labels);
         let insns = remove_redundant_nops(insns, &lines, &locals, &handlers);
         let referenced = label_references(&insns, &lines, &handlers, &locals);
         let insns = negate_jumps_over_gotos(insns, &referenced);
@@ -12141,7 +12156,12 @@ fn int_operation<'a>(
     // A platform `Int!` Java call as the left operand is read with `intValue` and no check (kotlinc:
     // `invokestatic getInteger; invokevirtual intValue; iconst_1; iadd`; derived from kotlinc output, probe a3 of
     // row 15r35aq17). The right operand is checked (below), and a Kotlin call's wrapper is already unchecked.
-    let mut left = platform_receiver(code, facades, receiver, "I")?;
+    // The left operand is lowered with nothing pushed, on the operator's line (`s.substring(1).toInt() + 1`:
+    // derived from kotlinc output, probes d, h, l of row 15u41i5c2).
+    let outer_line = std::mem::replace(&mut code.operand_line, (line != 0).then_some(line));
+    let left = platform_receiver(code, facades, receiver, "I");
+    code.operand_line = outer_line;
+    let mut left = left?;
     if platform_wrapper_primitive(receiver) == Some("I") && left == crate::lambda::boxed("I") {
         left = unbox_platform_operand(code, left, receiver, "I", false)?;
     }
@@ -13082,8 +13102,10 @@ fn set_source_property<'a>(
     // A companion's own `private` delegated property is assigned by its private setter from inside the companion,
     // with `invokespecial` and no `access$` (derived from kotlinc output, probe `comppriv15r44a1a2c9`: `bump` is
     // `aload_0; aload_0; invokespecial getY; iconst_1; iadd; invokespecial setY`).
+    // A public delegated property with a `private set` is the same: its private setter is called with `invokespecial`
+    // (derived from kotlinc output, probe `compset15r44a1a5a3`).
     let companion_private_delegate = delegated
-        && symbol.visibility == kt_front::symbols::Visibility::Private
+        && (symbol.visibility == kt_front::symbols::Visibility::Private || private_setter(symbol))
         && code.this_class.as_deref() == Some(owner_name.as_str())
         && facades.companion_of(&owner_name).is_some();
     if (has_custom_setter(symbol) || lateinit_setter || delegated)
@@ -18113,7 +18135,11 @@ pub const OPTIONAL_NOP: i32 = -2;
 /// Keeps one of two entries of the same line at the same position (only labels between their
 /// labels), the later one: an inline call that ends an inlined lambda writes its line once, as
 /// kotlinc does (`pattern.toRegex().run { BiDiMapping(..) }` of `StringBiDiMappings.regex`).
-fn drop_duplicate_lines(insns: &[Insn], lines: Vec<(usize, u32)>) -> Vec<(usize, u32)> {
+fn drop_duplicate_lines(
+    insns: &[Insn],
+    lines: Vec<(usize, u32)>,
+    keep: &HashSet<usize>,
+) -> Vec<(usize, u32)> {
     let mut position: HashMap<usize, usize> = HashMap::new();
     for (index, insn) in insns.iter().enumerate() {
         if let Insn::Label(label) = insn {
@@ -18124,6 +18150,7 @@ fn drop_duplicate_lines(insns: &[Insn], lines: Vec<(usize, u32)>) -> Vec<(usize,
     for (label, line) in lines {
         if let Some(&(last_label, last_line)) = kept.last()
             && last_line == line
+            && !keep.contains(&label)
             && let (Some(&from), Some(&to)) = (position.get(&last_label), position.get(&label))
             && from < to
             && insns[from..=to]
@@ -18551,7 +18578,15 @@ fn new_instance<'a>(
     for value in captured {
         expression(code, facades, value)?;
     }
-    let mask = arguments_with_lines(code, facades, constructor, args, call_line, true, false)?;
+    // The arguments are lowered after `new; dup` on the constructor's line, so an inline argument on that line
+    // writes no `nop` (`Box(s.substring(1).toInt(), e)`: derived from kotlinc output, probe c of row 15u41i5c2).
+    let outer_line = std::mem::replace(
+        &mut code.operand_line,
+        (call_line != 0).then_some(call_line),
+    );
+    let mask = arguments_with_lines(code, facades, constructor, args, call_line, true, false);
+    code.operand_line = outer_line;
+    let mask = mask?;
     if private_access {
         // A private constructor called from another class goes through the constructor that the
         // owner holds for it, which takes the `DefaultConstructorMarker` after the parameters.
