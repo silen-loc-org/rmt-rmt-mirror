@@ -466,7 +466,22 @@ pub fn inlined_class<'a>(
             ..
         } => match statements.first() {
             Some(kt_front::fir::Statement::Expr(first)) if *end_line >= first.line() => {
-                (first.line(), *end_line)
+                // The range ends at the last statement, or at the closing brace when the last statement is `Unit`
+                // (its implicit `return` is on the brace line). Derived from kotlinc output: `5,2:74` for
+                // `println` and `new >= 0` with `}` on line 7 (probe `classcompdeleg15u41e`), and for a
+                // `println` alone with `}` on line 6 (sweep `s15u41e`).
+                let last = match statements.last() {
+                    Some(kt_front::fir::Statement::Expr(last))
+                        if !matches!(
+                            last.ty(),
+                            kt_front::types::Type::Class { id, .. } if id.internal_name() == "kotlin/Unit"
+                        ) =>
+                    {
+                        last.line()
+                    }
+                    _ => *end_line,
+                };
+                (first.line(), last)
             }
             _ => (class.lambda.line, class.lambda.line),
         },

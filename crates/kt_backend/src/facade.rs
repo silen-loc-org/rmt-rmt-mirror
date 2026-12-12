@@ -271,17 +271,25 @@ pub fn class<'a>(
                 // The `Lazy` is not null, as kotlinc annotates it.
                 invisible_annotations: vec![annotation(NOT_NULL)],
             });
-            if property.symbol.visibility != Visibility::Private {
-                members.push((
-                    key,
-                    vec![delegated_property_getter(
-                        facade,
-                        property,
-                        &descriptor,
-                        facades,
-                    )?],
+            // A private delegated property has a private static getter too, which the file's reads call
+            // (derived from kotlinc output, probe `privlazy15r44a1a2d1b`).
+            if property.symbol.visibility == Visibility::Private
+                && property.symbol.receiver.is_some()
+            {
+                return Err(format!(
+                    "{}: a private top-level extension delegated property is not lowered yet (row 15r44a1a2d1c)",
+                    property.symbol.name
                 ));
             }
+            members.push((
+                key,
+                vec![delegated_property_getter(
+                    facade,
+                    property,
+                    &descriptor,
+                    facades,
+                )?],
+            ));
             continue;
         }
         // A `const val` has a static final `ConstantValue` field, no getter and no `<clinit>` store.
@@ -579,14 +587,16 @@ pub fn class<'a>(
                 },
                 delegated: property.delegate.is_some(),
                 delegate_descriptor: interface_delegate(property).then(|| READ_WRITE.to_owned()),
-                getter: ((!hidden || code::has_custom_getter(&property.symbol)) && !is_const).then(
-                    || {
+                getter: ((!hidden
+                    || code::has_custom_getter(&property.symbol)
+                    || property.delegate.is_some())
+                    && !is_const)
+                    .then(|| {
                         (
                             crate::mangle::getter_name(&property.symbol.name, &property.symbol.ty),
                             getter_descriptor,
                         )
-                    },
-                ),
+                    }),
             })
         })
         .collect::<Result<Vec<_>, String>>()?;
@@ -883,14 +893,21 @@ fn delegated_property_getter<'a>(
     } else {
         None
     };
+    // A private getter is `private static final` with no nullability annotation (kotlinc, probe `privlazy15r44a1a2d1b`).
+    let private = property.symbol.visibility == Visibility::Private;
     Ok(MethodNode {
-        access: op::ACC_PUBLIC | op::ACC_STATIC | op::ACC_FINAL,
+        access: if private {
+            op::ACC_PRIVATE | op::ACC_STATIC | op::ACC_FINAL
+        } else {
+            op::ACC_PUBLIC | op::ACC_STATIC | op::ACC_FINAL
+        },
         name: crate::mangle::getter_name(&property.symbol.name, &property.symbol.ty),
         descriptor: format!("({parameters}){descriptor}"),
         signature,
         exceptions: Vec::new(),
         visible_annotations: Vec::new(),
         invisible_annotations: nullability(&property.symbol.ty)
+            .filter(|_| !private)
             .map(annotation)
             .into_iter()
             .collect(),

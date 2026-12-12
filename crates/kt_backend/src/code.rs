@@ -12039,14 +12039,14 @@ fn int_operation<'a>(
     // `minOf { }` or `maxOf { }` of the `Comparable` overload (result a type parameter) as the right operand: the
     // expansion stores its erased result with `astore` while it pushes an `int` (VerifyError, probe `q3`:
     // `9 - listOf(1, 3).minOf { it }`). `last { }` as the right operand is identical (fixture inlslots15u13a1). Left
-    // operand `maxOf { } + 9` is fine. Refused (row 15u41a).
+    // operand `maxOf { } + 9` is fine. Refused (row 15u41a2: kotlinc spills the left operand, probe `a9`).
     if let Expr::Call { function, .. } = argument
         && function.flags.inline
         && matches!(function.name.as_str(), "minOf" | "maxOf")
         && matches!(function.return_type, Type::Param { .. })
     {
         return Err(format!(
-            "an Int operator with the inline generic call `{}` as its right operand is not lowered yet (row 15u41a)",
+            "an Int operator with the inline generic call `{}` as its right operand is not lowered yet (row 15u41a2)",
             function.name
         ));
     }
@@ -12719,15 +12719,40 @@ fn package_property<'a>(
         ));
     }
     if delegated && symbol.visibility == kt_front::symbols::Visibility::Private && !interface {
-        // A private delegated property has no getter: its `Lazy` field is read, and its value unwrapped.
-        code.insn(Insn::Field(
-            op::GETSTATIC,
-            facade,
-            format!("{}$delegate", symbol.name),
-            "Lkotlin/Lazy;".to_owned(),
-        ));
-        let line = symbol.declaration.map_or(0, |declaration| declaration.line);
-        crate::class::delegate_value(code, line, &descriptor, None);
+        // A private delegated property is read through its private static getter `getX()` of the file
+        // facade, which unwraps the `Lazy` field (derived from kotlinc output, probe `privlazy15r44a1a2d1b`:
+        // kotlinc's `main` calls `getFixed()`, never the field). The facade's getter is written in
+        // `facade.rs` (`delegated_property_getter`). From another class of its file, the facade's
+        // `access$getX` accessor calls it (`Synthetic::StaticCall`, as kotlinc's `SyntheticAccessorLowering`).
+        let getter = getter_name(&symbol.name);
+        let getter_descriptor = format!("(){descriptor}");
+        if code.owner == facade {
+            code.insn(Insn::Method(
+                op::INVOKESTATIC,
+                facade,
+                getter,
+                getter_descriptor,
+                false,
+            ));
+        } else {
+            facades.request_member_at(
+                &facade,
+                crate::access::Synthetic::StaticCall {
+                    name: getter.clone(),
+                    descriptor: getter_descriptor.clone(),
+                    names: Vec::new(),
+                },
+                code.last_line().unwrap_or(u32::MAX),
+                code.static_initializer,
+            );
+            code.insn(Insn::Method(
+                op::INVOKESTATIC,
+                facade,
+                crate::access::call_accessor(&getter),
+                getter_descriptor,
+                false,
+            ));
+        }
     } else if file == code.file
         && !delegated
         && !computed
@@ -24808,13 +24833,27 @@ fn operands_after<'a>(
     let first = unbox_erased_operand(code, left, first)?;
     // A `Long`, `Float` or `Double` compared with an `Int` literal (`seconds >= 0`, `x < 2`): kotlinc makes the
     // literal that kind's constant (`lconst_0`, `lcmp`; `ldc2_w 2.0d`, `dcmpg`), derived from kotlinc output.
-    if matches!(first.as_str(), "J" | "F" | "D")
-        && let Expr::Const {
+    // An `Int` constant read (`Int.MAX_VALUE`, `Int.MIN_VALUE`) is folded the same way (`s > Int.MAX_VALUE` is
+    // `ldc2_w 2147483647l; lcmp`, derived from kotlinc output, probe `e39`'s `checkedAdd`).
+    let int_literal = match right {
+        Expr::Const {
             value: kt_front::fir::Constant::Int(literal),
             ..
-        } = right
+        } => Some(*literal),
+        Expr::GetProperty {
+            property: kt_front::fir::PropertyTarget::Property(symbol),
+            extension: None,
+            ..
+        } => match primitive_companion_constant(symbol) {
+            Some(kt_asm::symbols::Constant::Int(literal)) => Some(literal),
+            _ => None,
+        },
+        _ => None,
+    };
+    if matches!(first.as_str(), "J" | "F" | "D")
+        && let Some(literal) = int_literal
     {
-        push_constant(code, &literal_constant(&first, *literal), &first);
+        push_constant(code, &literal_constant(&first, literal), &first);
         return Ok(first);
     }
     // Operands of different numeric kinds are converted to the wider one, the left one before the right is

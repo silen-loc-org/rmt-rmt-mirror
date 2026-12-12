@@ -164,7 +164,7 @@ pub fn class<'a>(
         .property_initializers
         .iter()
         .any(|initialized| initialized.delegate_accessors.is_some())
-        && (!matches!(symbol.kind, ClassKind::Class | ClassKind::Object) || companion.is_some())
+        && !matches!(symbol.kind, ClassKind::Class | ClassKind::Object)
     {
         return Err(format!(
             "class {name}: a property delegate of a user class is lowered only in a class or object without a companion yet (row 15r44a1a5a)"
@@ -1459,7 +1459,9 @@ pub fn class<'a>(
             .zip(lambdas.drain(..))
             .collect();
         for lambda in init_lambdas {
+            // An `init` block's lambda is placed by its own first line (`_init_$lambda$N` is no property's).
             let line = property_lambda_line(&lambda.name, &checked.property_initializers)
+                .or_else(|| lambda_source_line(&lambda))
                 .unwrap_or(first_property);
             let at = ordered
                 .iter()
@@ -1632,25 +1634,51 @@ pub fn class<'a>(
     if let Some(initializer) = object_init {
         methods.push(initializer);
     }
+    // A class with a property delegated to a user class has `$$delegatedProperties`, the `KProperty` of
+    // those properties, built in `<clinit>` after its other methods. It is the class's first field.
+    let user_delegates = user_delegate_entries(&checked.property_initializers)?;
+    // With a companion, the array is built first in the outer class's `<clinit>`, before the companion
+    // instance (derived from kotlinc output, probe `classcompdeleg15u41e`): one static initializer.
+    let companion_delegates: &[(String, String, bool)] = if companion_field_init.is_empty() {
+        &[]
+    } else {
+        &user_delegates
+    };
     if let Some((companion_name, field)) = companion_field_init.first() {
         match companion {
             Some(companion_checked) => {
                 let (statics, accessors, initializer) =
-                    companion_statics(checked, companion_checked, facades)?;
+                    companion_statics(checked, companion_checked, facades, companion_delegates)?;
                 fields.extend(statics);
                 methods.extend(accessors);
                 methods.push(initializer);
             }
-            None => methods.push(companion_initializer(&name, companion_name, field, facades)),
+            None => methods.push(companion_initializer(
+                &name,
+                companion_name,
+                field,
+                facades,
+                companion_delegates,
+            )),
         }
     }
-    // A class with a property delegated to a user class has `$$delegatedProperties`, the `KProperty` of
-    // those properties, built in `<clinit>` after its other methods. It is the class's first field.
-    let user_delegates = user_delegate_entries(&checked.property_initializers)?;
     if !user_delegates.is_empty() {
-        // An object's `$$delegatedProperties` follows its `INSTANCE` field (fixture `delegprop15r44a1a5`).
+        // An object's `$$delegatedProperties` follows its `INSTANCE` field (fixture `delegprop15r44a1a5`);
+        // a class's follows its `Companion` field, which kotlinc writes first (probe `classcompdeleg15u41e`).
+        let at = if object {
+            1
+        } else {
+            fields
+                .iter()
+                .position(|field| {
+                    companion_field_init
+                        .iter()
+                        .any(|(_, name)| *name == field.name)
+                })
+                .map_or(0, |at| at + 1)
+        };
         fields.insert(
-            usize::from(object),
+            at,
             FieldNode {
                 access: op::ACC_STATIC | op::ACC_FINAL | 0x1000,
                 name: DELEGATED_PROPERTIES.to_owned(),
@@ -1661,8 +1689,9 @@ pub fn class<'a>(
                 invisible_annotations: Vec::new(),
             },
         );
-        // An object's `<clinit>` builds the array first, in `object_initializer`.
-        if !object {
+        // An object's `<clinit>` builds the array first, in `object_initializer`; a class with a
+        // companion builds it in the companion's initializer.
+        if !object && companion_field_init.is_empty() {
             methods.push(delegated_properties_initializer(&name, &user_delegates));
         }
     }
@@ -1873,6 +1902,17 @@ fn property_lambda_line(
             prefix == property_name || prefix == format!("{property_name}_delegate")
         })
         .map(|property| property.line)
+}
+
+/// The smallest line of a lambda method, which is the line of its lambda expression.
+fn lambda_source_line(method: &MethodNode) -> Option<u32> {
+    method
+        .code
+        .as_ref()?
+        .lines
+        .iter()
+        .map(|(_, line)| *line)
+        .min()
 }
 
 fn object_initializer<'a>(
@@ -2158,6 +2198,22 @@ fn initialize_block<'a>(
     body: &kt_front::fir::Body<'a>,
     next_line: Option<u32>,
 ) -> Result<(), String> {
+    // The lambdas of an `init` block are methods named after `_init_`, in a class's constructor and in an
+    // object's or companion's static initializer alike (derived from kotlinc output, probes `h` and `O`:
+    // `K` has `_init_$lambda$0` and `_init_$lambda$1` around the property `a$lambda$0`, and `O`'s `init`
+    // has `_init_$lambda$0`). The counter is shared with the constructor's other `_init_` lambdas.
+    let function = std::mem::replace(&mut code.function_name, "_init_".to_owned());
+    let result = initialize_block_statements(code, facades, body, next_line);
+    code.function_name = function;
+    result
+}
+
+fn initialize_block_statements<'a>(
+    code: &mut Code<'a>,
+    facades: &Module<'a>,
+    body: &kt_front::fir::Body<'a>,
+    next_line: Option<u32>,
+) -> Result<(), String> {
     let saved = code.save_slots();
     code.set_names(&body.locals);
     if let Some(expr) = &body.body {
@@ -2176,9 +2232,14 @@ fn initialize_block<'a>(
                 if !first_on_line {
                     code.op(op::NOP);
                 }
+                // The block's locals end with it, before its end marker (derived from kotlinc output, probe
+                // `Holder`: `val k` in the first `init` block has its range end at the block's `nop`).
+                let scope = code.open_scope();
                 for statement in statements {
                     code::statement(code, facades, statement)?;
                 }
+                let end_of_locals = code.here();
+                code.close_scope(scope, end_of_locals);
                 // The block's end is marked as kotlinc's `markLineNumber(startOffset = false)` does it: not
                 // when the line is the last one's (`v03`, `init { }` on the class line, derived from kotlinc output).
                 // Kotlin: compiler/ir/backend.jvm/codegen/src/org/jetbrains/kotlin/backend/jvm/codegen/ExpressionCodegen.kt:visitBlock
@@ -6015,6 +6076,7 @@ fn companion_statics<'a>(
     outer: &CheckedClass<'a>,
     companion: &CheckedClass<'a>,
     facades: &Module<'a>,
+    delegates: &[(String, String, bool)],
 ) -> Result<(Vec<FieldNode>, Vec<MethodNode>, MethodNode), String> {
     let name = outer.symbol.id.internal_name();
     let companion_name = companion.symbol.id.internal_name();
@@ -6032,6 +6094,9 @@ fn companion_statics<'a>(
     }
     let start = code.new_label();
     code.mark(start);
+    if !delegates.is_empty() {
+        emit_delegated_properties(&mut code, &name, delegates);
+    }
     facades.request_member(&companion_name, crate::access::Synthetic::CompanionMarker);
     code.insn(Insn::Type(op::NEW, companion_name.clone()));
     code.op(op::DUP);
@@ -6446,10 +6511,14 @@ fn companion_initializer(
     companion: &str,
     field: &str,
     facades: &Module<'_>,
+    delegates: &[(String, String, bool)],
 ) -> MethodNode {
     let mut code = Code::default();
     let start = code.new_label();
     code.mark(start);
+    if !delegates.is_empty() {
+        emit_delegated_properties(&mut code, outer, delegates);
+    }
     facades.request_member(companion, crate::access::Synthetic::CompanionMarker);
     code.insn(Insn::Type(op::NEW, companion.to_owned()));
     code.op(op::DUP);
