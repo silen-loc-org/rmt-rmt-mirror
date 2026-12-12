@@ -544,6 +544,11 @@ pub struct Code<'a> {
     /// The number of line entries when a statement's inline call with a value that is discarded was popped; the
     /// next statement on the same line marks its line again (derived from kotlinc output, probe `a3i`).
     pub(crate) discarded_expansion_at: Option<usize>,
+    /// The previous statement was a call of an inline function (`n.also { }`), whose expansion ended on its line:
+    /// the next statement marks its line again, even on the same line (derived from kotlinc output, row 15r35aq12b).
+    pub(crate) after_inline_call: bool,
+    /// The statement being lowered follows an inline call statement (see `after_inline_call`).
+    pub(crate) statement_after_inline: bool,
     /// A line entry taken off a store that has no mark of its own, with the number of entries then:
     /// it is written at the next instruction of an expression (not a `new` or `dup`), unless
     /// another entry was written first.
@@ -590,6 +595,9 @@ pub struct Code<'a> {
     /// Set by `platform_equality` for a local of a platform type compared with a primitive: the local is
     /// read as its wrapper, without the unboxing a read does (the `null` test needs the wrapper).
     pub(crate) keep_platform_wrapper: bool,
+    /// Set by `println` for a platform wrapper local given as its value: the read is checked (`checkNotNull`, once per
+    /// slot) before it is unboxed (`load_local`). Other reads of the local (a receiver of `+`) are not checked.
+    pub(crate) check_platform_load: bool,
     /// The address of the generic Java call an `==` keeps as its wrapper (`platform_equality`), so that the call
     /// is read without its unboxing; only that call, not a receiver or argument of it.
     pub(crate) keep_generic_wrapper: Option<usize>,
@@ -20128,7 +20136,12 @@ fn println<'a>(
     code.erased_argument = matches!(value, Expr::Call { .. });
     let entries_before = code.lines.len();
     let reset_before = code.line_reset_at;
+    // A platform wrapper local given as the value is checked before its unboxing (`load_local`); kotlinc checks it
+    // once per slot, as a primitive argument (derived from kotlinc output, fixture `platloop15u41k3c`).
+    code.check_platform_load =
+        matches!(value, Expr::GetLocal { id, .. } if code.platform_parameters.contains(id));
     let pushed = expression(code, facades, value);
+    code.check_platform_load = false;
     code.erased_argument = false;
     code.println_call = 0;
     let pushed = pushed?;
@@ -25554,6 +25567,8 @@ pub fn statement<'a>(
     statement: &Statement<'a>,
 ) -> Result<(), String> {
     let after_unit = std::mem::take(&mut code.after_unit);
+    let after_inline = std::mem::take(&mut code.after_inline_call);
+    code.statement_after_inline = after_inline;
     // A declaration or a `return` (not an assignment) whose value starts with an empty array takes its line at the call.
     code.declaring_local = matches!(
         statement,
@@ -25561,6 +25576,14 @@ pub fn statement<'a>(
     );
     let writes = code.lateinit_writes;
     let result = statement_after(code, facades, statement, after_unit);
+    code.statement_after_inline = false;
+    // `println` is an `@InlineOnly` intrinsic, lowered in place with no reset of the line: the next statement does not mark its line
+    // (derived from kotlinc output, fixture `fin15u22f1`: the finally copy's `println("fin")` after `println("body")`).
+    code.after_inline_call = matches!(
+        statement,
+        Statement::Expr(Expr::Call { function, .. })
+            if function.flags.inline && function.name != "println" && function.name != "print"
+    );
     let stored = code.lateinit_writes - writes;
     if result.is_ok() && stored > 0 && !lateinit_stores_allowed(code, statement, stored) {
         return Err(
@@ -25672,6 +25695,11 @@ fn statement_after<'a>(
                     code.line_forced(mapped);
                 } else if after_unit || after_discard {
                     code.statement_line(expr.line());
+                } else if code.statement_after_inline {
+                    // Kotlin: compiler/ir/backend.jvm/codegen/src/org/jetbrains/kotlin/backend/jvm/codegen/LineNumberMapper.kt:markLineNumberAfterInlineIfNeeded
+                    // The inline call's expansion reset the last line, so the next statement's line is written again.
+                    let mapped = code.map_line(expr.line());
+                    code.line_replace_here(mapped);
                 } else {
                     code.line(expr.line());
                 }
@@ -25870,6 +25898,10 @@ fn statement_after<'a>(
             if !is_unbound_class(value) {
                 if after_unit {
                     code.statement_line(value.line());
+                } else if code.statement_after_inline {
+                    // The declaration after an inline call's expansion on its line marks the line again (row 15r35aq12b).
+                    let mapped = code.map_line(value.line());
+                    code.line_replace_here(mapped);
                 } else {
                     code.line(value.line());
                 }
@@ -30421,8 +30453,22 @@ fn element_loop<'a>(
     {
         return Err("a for loop over a SortedMap or NavigableMap with a primitive value is not lowered yet (row 15u37j1)".to_owned());
     }
+    // A primitive element of `values` or `keys` of a `SortedMap` or `NavigableMap` receiver is a platform type (a Java
+    // interface's generic result), so kotlinc casts it to its exact wrapper and keeps the wrapper in a local, checked
+    // and unboxed where it is used. Unlike `HashMap` or `TreeMap` (`Number`, no check), no `Number` cast.
+    // Derived from kotlinc output (probes `a`, `b`, `c`, `d` of fixture `platloop15u41k3c`; `SortedMap<String, Long>`
+    // `values`, `NavigableMap<String, Double>` `values`).
+    let platform_wrapper = matches!(iterable,
+    Expr::GetProperty { property: kt_front::fir::PropertyTarget::Property(property), dispatch: Some(receiver), .. }
+        if matches!(property.name.as_str(), "values" | "keys")
+            && erased_class(&receiver.ty()).is_some_and(|id| matches!(
+                id.internal_name().as_str(),
+                "java/util/SortedMap" | "java/util/NavigableMap"
+            )));
     let element_descriptor = if map || map_class {
         "Ljava/util/Map$Entry;".to_owned()
+    } else if platform_wrapper && descriptor(&element)?.len() == 1 {
+        crate::lambda::boxed(&descriptor(&element)?)
     } else {
         descriptor(&element)?
     };
@@ -30681,6 +30727,12 @@ fn element_loop<'a>(
         // (derived from kotlinc output, fixture uprint15u13f1: `for (v in xs.map { it.toUInt() })`).
         if source_iterator {
             // Unboxed above: a primitive wrapper by its value method, a reference element as it is.
+        } else if platform_wrapper && element_descriptor.starts_with('L') {
+            // The platform wrapper is cast to its exact class (`checkcast Long`), with no unboxing here.
+            code.insn(Insn::Type(
+                op::CHECKCAST,
+                element_descriptor[1..element_descriptor.len() - 1].to_owned(),
+            ));
         } else if is_non_null_result(&element) {
             // A `kotlin.Result` element is stored boxed (`box-impl`), so it is read back as `checkcast kotlin/Result;
             // unbox-impl()` (derived from kotlinc output, `for (x in listOf(r, f))`: `checkcast; unbox-impl; astore`).
@@ -30719,6 +30771,10 @@ fn element_loop<'a>(
             let start = code.here();
             name_inline_local(code, variable);
             code.declare(variable, &element_descriptor, start, false);
+            if platform_wrapper {
+                code.platform_parameters.insert(variable);
+                code.boxed_locals.insert(variable);
+            }
         } else {
             destructure_element(code, facades, variable, &element_descriptor, destructured)?;
         }
@@ -33722,7 +33778,13 @@ pub fn load_local<'a>(code: &mut Code<'a>, id: LocalId) -> Result<String, String
             return Ok(underlying);
         }
         if code.boxed_locals.contains(&id) {
-            // Unboxed at each use, as kotlinc reads a boxed parameter (`Integer.intValue`).
+            // Unboxed at each use, as kotlinc reads a boxed parameter (`Integer.intValue`). A platform wrapper
+            // (a `SortedMap` loop's value) is checked first, once per slot (`aload; checkNotNull; aload; longValue`).
+            if std::mem::take(&mut code.check_platform_load)
+                && code.platform_parameters.contains(&id)
+            {
+                check_platform_slot(code);
+            }
             let (method, primitive) = match descriptor.as_str() {
                 "Ljava/lang/Integer;" => ("intValue", "I"),
                 "Ljava/lang/Long;" => ("longValue", "J"),

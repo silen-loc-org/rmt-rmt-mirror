@@ -1955,6 +1955,15 @@ pub(crate) fn invokes_lambdas_in_place(
         })
 }
 
+/// Whether an expression is an array literal built by a builtin (`intArrayOf(1, 2)`, `arrayOf("a")`), whose
+/// temporary the lowering takes in the next free slot.
+fn is_array_literal(value: &Expr<'_>) -> bool {
+    matches!(value, Expr::Call { function, args, .. }
+        if matches!(function.origin, kt_front::symbols::Origin::Builtin)
+            && matches!(function.name.as_str(), "arrayOf" | "intArrayOf" | "longArrayOf" | "charArrayOf" | "booleanArrayOf" | "byteArrayOf" | "shortArrayOf" | "doubleArrayOf" | "floatArrayOf")
+            && matches!(args.as_slice(), [Argument::Vararg(..)]))
+}
+
 /// The first slot that the body of a method loads, after its parameter checks.
 /// Whether kotlinc can evaluate the arguments of a call of this body in place: the body loads every
 /// argument once, in order, before anything with a side effect, a jump or a protected range, and
@@ -5360,10 +5369,15 @@ fn expand_call<'a>(
                     // lowered before the body's frame too: an inline call in it takes the slots from the
                     // call's entry, as kotlinc's `all` does (derived from kotlinc output, probes of
                     // `Grid.<init>` in sweep `e21`, row 15u41i3: the temps of `all` were at slot 5 instead of 3).
+                    // An array literal given for a later parameter (`observable(intArrayOf(1, 2)) { .. }`) keeps its
+                    // temporary in the parameter's slot too: kotlinc stores the array in that slot, then copies it
+                    // into the body's local (`astore_2; aload_2; astore_2`), derived from kotlinc output (probe `b3`
+                    // of row 15r44a1a2f).
                     let late_call = (index > 0
                         && !in_place
                         && matches!(value, Expr::Call { function, safe: false, .. }
                             if function.flags.inline && function.flags.body_class.is_some()))
+                        || (index > 0 && !in_place && is_array_literal(value))
                         || (!in_place
                             && library.inline_only
                             && matches!(value, Expr::And { .. } | Expr::Or { .. }));

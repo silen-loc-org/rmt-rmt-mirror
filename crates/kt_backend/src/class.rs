@@ -2352,24 +2352,9 @@ fn initialize_properties<'a>(
                 .delegate_accessors
                 .as_ref()
                 .is_some_and(|accessors| accessors.interface);
-            // An array literal (`intArrayOf(1, 2)`) as the initial value of a `Delegates` property: kotlinc keeps
-            // the array in the initial value's temporary slot, rmt in a new one, so the bytes differ (probe
-            // `b3`, `b4` with a constructor parameter is identical). Refused until measured (row 15r44a1a2f).
-            if interface
-                && let kt_front::fir::Expr::Call { args, .. } = delegate
-                && args.iter().any(|argument| {
-                    matches!(
-                        argument,
-                        kt_front::fir::Argument::Value(kt_front::fir::Expr::Call { ty, .. })
-                            if code::descriptor(ty).is_ok_and(|d| d.starts_with('['))
-                    )
-                })
-            {
-                return Err(format!(
-                    "{}: an array literal as the initial value of a `Delegates` property is not lowered yet (row 15r44a1a2f)",
-                    initialized.symbol.name
-                ));
-            }
+            // An array literal (`intArrayOf(1, 2)`) as the initial value of a `Delegates` property takes its
+            // temporary in the initial value's slot, in `library.rs` (`late_call`, `is_array_literal`), as kotlinc
+            // does (derived from kotlinc output, row 15r44a1a2f, probe `obsarray15r44a1a2f`).
             // An object's `Delegates` property (its copy in `<clinit>`) has no SMAP in kotlinc's output (probe
             // `s2`); refused until measured (row 15r44a1a2c1).
 
@@ -6307,8 +6292,14 @@ fn property_static_bridges<'a>(
     code.return_value(&descriptor);
     let end = code.new_label();
     code.mark(end);
+    // A forwarder of an interface's companion is `public static` only: kotlinc writes no `final` there (derived from kotlinc output, fixture `jvmstaticiface15r44a5b3`).
+    let forwarder_final = if facades.is_interface(&outer_name) {
+        0
+    } else {
+        op::ACC_FINAL
+    };
     let mut getter_node = method(
-        op::ACC_PUBLIC | op::ACC_STATIC | op::ACC_FINAL,
+        op::ACC_PUBLIC | op::ACC_STATIC | forwarder_final,
         &getter,
         format!("(){descriptor}"),
         code,
@@ -6348,7 +6339,7 @@ fn property_static_bridges<'a>(
         let end = code.new_label();
         code.mark(end);
         let mut setter_node = method(
-            op::ACC_PUBLIC | op::ACC_STATIC | op::ACC_FINAL,
+            op::ACC_PUBLIC | op::ACC_STATIC | forwarder_final,
             &setter,
             format!("({descriptor})V"),
             code,
@@ -10802,8 +10793,9 @@ fn jvm_static_supported(
     property: &kt_front::symbols::PropertySymbol<'_>,
     interface_outer: bool,
 ) -> bool {
-    !interface_outer
-        && property.receiver.is_none()
+    property.receiver.is_none()
+        // kotlinc rejects a non-public `@JvmStatic` member of an interface's companion (`private`).
+        && (!interface_outer || property.visibility == Visibility::Public)
         && !code::is_const_property(property)
         && !code::is_jvm_field(property)
         && (!code::has_custom_getter(property) || computed_property(checked, property))
