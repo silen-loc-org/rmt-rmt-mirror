@@ -13334,6 +13334,14 @@ fn set_source_property<'a>(
     checkcast_parameter(code, value, &pushed, &symbol.ty)?;
     // The setter of an interface's `var` is called through the interface.
     let interface = owner_is_interface(facades, owner);
+    // An `internal` property of a source class has its setter mangled with the module name, as its getter is
+    // (`code.rs`, the getter call; derived from kotlinc output, probe `b1`: `Outer$Companion.setQ$main`).
+    let mut setter = setter_name(&symbol.name);
+    if matches!(symbol.origin, Origin::Source { .. })
+        && symbol.visibility == kt_front::symbols::Visibility::Internal
+    {
+        setter = format!("{setter}${}", facades.module_suffix());
+    }
     code.insn(Insn::Method(
         if interface {
             op::INVOKEINTERFACE
@@ -13341,7 +13349,7 @@ fn set_source_property<'a>(
             op::INVOKEVIRTUAL
         },
         owner_name,
-        setter_name(&symbol.name),
+        setter,
         format!("({descriptor})V"),
         interface,
     ));
@@ -14245,7 +14253,7 @@ fn increment_companion<'a>(
             code.insn(Insn::Method(
                 op::INVOKEVIRTUAL,
                 companion.to_owned(),
-                getter_name(&name),
+                module_accessor(symbol, getter_name(&name), facades),
                 format!("(){descriptor}"),
                 false,
             ));
@@ -14285,7 +14293,7 @@ fn increment_companion<'a>(
             code.insn(Insn::Method(
                 op::INVOKEVIRTUAL,
                 companion.to_owned(),
-                setter_name(&name),
+                module_accessor(symbol, setter_name(&name), facades),
                 format!("({descriptor})V"),
                 false,
             ));
@@ -15666,6 +15674,22 @@ pub fn setter_visibility(
 /// reference is read-only (fixture `cvar15r19f`).
 pub fn private_setter(property: &kt_front::symbols::PropertySymbol<'_>) -> bool {
     setter_visibility(property) == Some(kt_front::symbols::Visibility::Private)
+}
+
+/// The name of a property's accessor as a call of a source class names it: an `internal` one carries the module
+/// name (`getQ$main`), as the accessors of the companion do (derived from kotlinc output, probe `b1`).
+pub fn module_accessor(
+    symbol: &kt_front::symbols::PropertySymbol<'_>,
+    accessor: String,
+    facades: &Module<'_>,
+) -> String {
+    if matches!(symbol.origin, Origin::Source { .. })
+        && symbol.visibility == kt_front::symbols::Visibility::Internal
+    {
+        format!("{accessor}${}", facades.module_suffix())
+    } else {
+        accessor
+    }
 }
 
 pub fn getter_name(property: &str) -> String {
@@ -20974,7 +20998,14 @@ fn try_expression_lowered<'a>(
         code.store(&exception, caught);
         let after = code.here();
         code.declare(catch.parameter, &exception, after, false);
-        let value = part_value(code, facades, &catch.body, result)?;
+        // The locals of a catch body's block end where its value is computed, before the value is
+        // stored or popped (derived from kotlinc output, rows 15u41k4 probes `p1`, `p4`, `p7`: `err` of
+        // `catch (e: Exception) { val err = ..; list.add("a") }` ends before the `pop`, and before the
+        // `istore` of a value try's catch value). The same as an `if` branch's block.
+        code.branch_block = matches!(catch.body, Expr::Block { .. });
+        let value = part_value(code, facades, &catch.body, result);
+        code.branch_block = false;
+        let value = value?;
         store_value(code, &catch.body, &value, result, value_slot)?;
         let catch_end = code.new_label();
         code.mark(catch_end);
@@ -26460,6 +26491,7 @@ fn statement_after<'a>(
                 }
             }
             // A value that is a local is read in place; any other is stored in a temporary first.
+            let mut first_component: Option<u16> = None;
             match value {
                 Expr::GetLocal { id, ty, .. }
                     if *id != STACKED
@@ -26478,6 +26510,43 @@ fn statement_after<'a>(
                     // branch on line 80; derived from kotlinc output, `DefaultCookieStorage.store`).
                     // Kotlin: compiler/ir/backend.jvm/codegen/src/org/jetbrains/kotlin/backend/jvm/codegen/ExpressionCodegen.kt:visitVariable
                     let slot = code.temporary("Ljava/lang/Object;");
+                    // An inline initializer (`d.length.let { Parts(d, it) }`) leaves the slot after the
+                    // temporary to the first component: the inlined lambda's locals come after it, and
+                    // the component is stored there. Derived from kotlinc output (probes
+                    // `destrdata15u41k2a`, `destrprobe15u41k2a`: `it` is one slot above rmt's, as a local
+                    // initialized by an inline call is; `Holder.viaLet`, `Holder.viaRun`).
+                    // Kotlin: compiler/ir/backend.jvm/codegen/src/org/jetbrains/kotlin/backend/jvm/codegen/ExpressionCodegen.kt:visitVariable
+                    // Not for a receiver that is an inline call (`d.let { }.also { }`) or a `vararg` (`split(..).let`):
+                    // kotlinc's slots there are the ones rmt already gives (derived from kotlinc output).
+                    // A receiver makes temporaries when it is an inline call or has a `vararg`.
+                    let makes_temporaries = |receiver: &Expr| match receiver {
+                        Expr::Call { function, args, .. } => {
+                            function.flags.inline
+                                || args.iter().any(|a| matches!(a, Argument::Vararg(..)))
+                        }
+                        _ => false,
+                    };
+                    first_component = match (value, components.first()) {
+                        (
+                            Expr::Call {
+                                function,
+                                dispatch,
+                                extension,
+                                args,
+                                ..
+                            },
+                            Some((_, call)),
+                        ) if function.flags.inline
+                            // `with(d) { }` (a plain parameter, no extension receiver) gets no slot: its receiver is `$this$with`.
+                            && extension.is_some()
+                            && !dispatch.as_deref().is_some_and(makes_temporaries)
+                            && !extension.as_deref().is_some_and(makes_temporaries)
+                            && !args.iter().any(|a| matches!(a, Argument::Vararg(..))) =>
+                        {
+                            Some(code.temporary(&descriptor(&call.ty())?))
+                        }
+                        _ => None,
+                    };
                     let mut value_descriptor = expression(code, facades, value)?;
                     if !value_descriptor.starts_with(['L', '[']) {
                         return Err("destructuring a primitive is not lowered yet".to_owned());
@@ -26536,7 +26605,12 @@ fn statement_after<'a>(
                 facades.note_source_reference(&code.owner, internal);
             }
             let entry = code.slot_of(*temporary)?;
-            for (id, call) in components {
+            for (index, (id, call)) in components.iter().enumerate() {
+                let reserved = if index == 0 {
+                    first_component.take()
+                } else {
+                    None
+                };
                 // A component of a `Map.Entry` is inline (`map_entry_component`).
                 if !map_entry_component(code, entry.clone(), call)? {
                     // A component that is an inline call (`List.component1()`) is a variable's initializer for kotlinc's
@@ -26550,10 +26624,16 @@ fn statement_after<'a>(
                     checkcast_parameter(code, call, &pushed, &call.ty())?;
                 }
                 let descriptor = descriptor(&call.ty())?;
-                let slot = code.next_slot();
+                let slot = reserved.unwrap_or_else(|| code.next_slot());
                 code.store(&descriptor, slot);
                 let start = code.here();
-                code.declare(*id, &descriptor, start, false);
+                // A reserved slot was counted by `temporary` already, so it is declared in place.
+                match reserved {
+                    Some(slot) => code.declare_at(*id, &descriptor, slot, start),
+                    None => {
+                        code.declare(*id, &descriptor, start, false);
+                    }
+                }
             }
             if let Some(before) = lines_before {
                 code.lines.truncate(before);

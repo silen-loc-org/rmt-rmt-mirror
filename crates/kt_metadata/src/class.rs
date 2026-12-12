@@ -142,6 +142,9 @@ pub struct PropertySignature {
     /// The setter's flags when the setter is not the default, such as `66` for a `private set` (the
     /// notDefault bit and the setter's visibility); 0 for the default setter or no setter.
     pub setter_flags: i32,
+    /// Whether the accessors' flags are written even when they are 0: kotlinc writes the `0` of an `internal`
+    /// `@JvmStatic` companion property's getter and setter explicitly (derived from kotlinc output, probe `b1`).
+    pub explicit_accessor_flags: bool,
     /// The name of the setter's parameter when the setter is not the default, so the parameter (with the
     /// property's type) is written: `value` for a `private set`, the setter's own name for a setter with a body.
     pub setter_parameter: Option<String>,
@@ -259,10 +262,12 @@ fn property_message(strings: &mut StringTable, property: &PropertySignature) -> 
         FIELD_PROPERTY_RETURN_TYPE,
         property_type_message(strings, property),
     );
-    if property.getter_flags != 0 {
+    if property.getter_flags != 0 || property.explicit_accessor_flags {
         message.int32(FIELD_PROPERTY_GETTER_FLAGS, property.getter_flags);
     }
-    if property.setter_flags != 0 {
+    if property.setter_flags != 0
+        || (property.explicit_accessor_flags && !property.setter_name.is_empty())
+    {
         message.int32(FIELD_PROPERTY_SETTER_FLAGS, property.setter_flags);
     }
     if property.flags != 0 {

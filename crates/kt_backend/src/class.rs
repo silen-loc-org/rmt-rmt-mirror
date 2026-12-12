@@ -545,6 +545,7 @@ pub fn class<'a>(
             // `DescriptorSerializer.propertyProto`: `accessorFlags != defaultAccessorFlags`, `!setter.isDefault`).
             // A delegate's setter is not the default: its flags are the not-default bit and its visibility, and
             // its `<set-?>` parameter is written (kotlinc, fixture `delegprop15r44a1a`).
+            explicit_accessor_flags: false,
             setter_flags: if user_delegate(checked, &property.name).is_some() && property.is_var {
                 0x40 | (visibility_bits(property.visibility) << 1)
                     | if overriding { OPEN_BITS } else { 0 }
@@ -4986,6 +4987,7 @@ fn interface_class<'a>(
                 .map_or(0, |declaration| declaration.order),
             has_field: false,
             field_name: None,
+            explicit_accessor_flags: false,
             setter_flags: 0,
             setter_parameter: None,
             getter_flags: if default_getter {
@@ -5587,6 +5589,7 @@ fn enum_class<'a>(
                 .map_or(0, |declaration| declaration.order),
             has_field: true,
             field_name: None,
+            explicit_accessor_flags: false,
             setter_flags: 0,
             setter_parameter: None,
             getter_flags: 0,
@@ -5849,6 +5852,7 @@ fn enum_body_property_signature(
             .map_or(0, |declaration| declaration.order),
         has_field,
         field_name: None,
+        explicit_accessor_flags: false,
         setter_flags: code::setter_flags(property),
         setter_parameter: code::setter_parameter_name(property),
         getter_flags: if custom_getter {
@@ -7207,8 +7211,6 @@ fn companion_class<'a>(
             "15r44a5b3"
         } else if code::has_type_arguments(&property.ty) {
             "15r44a5b2"
-        } else if property.visibility == Visibility::Internal {
-            "15r44a5b1a"
         } else {
             "15r44a5b1"
         };
@@ -7312,6 +7314,7 @@ fn companion_class<'a>(
                         declared: line,
                         has_field: true,
                         field_name: None,
+                        explicit_accessor_flags: false,
                         setter_flags: 0,
                         setter_parameter: None,
                         getter_flags: 0,
@@ -7388,6 +7391,7 @@ fn companion_class<'a>(
                         declared: line,
                         has_field: false,
                         field_name: None,
+                        explicit_accessor_flags: false,
                         setter_flags: 0,
                         setter_parameter: None,
                         // A written getter is not the default: its flags are that and its visibility.
@@ -7626,6 +7630,7 @@ fn companion_class<'a>(
                         // visibility, and the setter's `<set-?>` parameter is written (as the class's own delegates,
                         // `class_members`; derived from kotlinc output, probe `compdeleg15r44a1a2c2`).
                         // A `private set` takes the setter's visibility (probe `compset15r44a1a5a3`).
+                        explicit_accessor_flags: false,
                         setter_flags: if property.is_var {
                             0x40 | (visibility_bits(
                                 code::setter_visibility(property).unwrap_or(property.visibility),
@@ -7717,6 +7722,7 @@ fn companion_class<'a>(
                         arguments: code::type_argument_refs(&[], &[], &property.ty)?,
                         type_parameter: None,
                         field_descriptor: Some(LAZY.to_owned()),
+                        explicit_accessor_flags: false,
                         setter_flags: 0,
                         setter_parameter: None,
                         getter_flags: 0x40 | (visibility_bits(property.visibility) << 1),
@@ -7951,6 +7957,10 @@ fn companion_class<'a>(
                     has_field: true,
                     field_name: None,
                     // A `@JvmField` `var` writes the default setter flags (it has no setter method).
+                    // An `internal` `@JvmStatic` property's `0` accessor flags are written (derived from kotlinc
+                    // output, probe `b1`; row 15r44a5b1a).
+                    explicit_accessor_flags: jvm_static
+                        && property.visibility == Visibility::Internal,
                     setter_flags: if jvm_field && property.is_var {
                         DEFAULT_FLAGS
                     } else if jvm_static && property.is_var {
@@ -9684,6 +9694,7 @@ fn anonymous_class<'a>(
                 .map_or(0, |declaration| declaration.order),
             has_field: !computed,
             field_name: None,
+            explicit_accessor_flags: false,
             setter_flags: 0,
             setter_parameter: None,
             // A written getter is not the default: its flags are that and its visibility (as a named class's).
@@ -10787,9 +10798,7 @@ fn jvm_static_supported(
         && !code::is_const_property(property)
         && !code::is_jvm_field(property)
         && (!code::has_custom_getter(property) || computed_property(checked, property))
-        // An internal property's accessor flags are the default ones of its visibility (`0`), which kotlinc writes
-        // explicitly and the metadata writer leaves out (row 15r44a5b1a).
-        && property.visibility != Visibility::Internal
+        // An `internal` property's accessors carry the module name and are written with `0` flags (row 15r44a5b1a).
         && !code::has_custom_setter(property)
         && !code::private_setter(property)
         && !code::has_type_arguments(&property.ty)
@@ -13021,6 +13030,7 @@ fn delegation_members(
                     declared: u32::MAX,
                     has_field: false,
                     field_name: None,
+                    explicit_accessor_flags: false,
                     setter_flags: 0,
                     setter_parameter: None,
                     getter_flags: 0,
