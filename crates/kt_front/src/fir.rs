@@ -320,6 +320,8 @@ pub enum Expr<'a> {
         extension: Option<Box<Expr<'a>>>,
         value: Box<Expr<'a>>,
         line: u32,
+        /// `a?.p = v`: the receiver is tested for `null` first, and a `null` receiver stores nothing (row 15u41e3).
+        safe: bool,
     },
     TypeOp {
         operator: TypeOperator,

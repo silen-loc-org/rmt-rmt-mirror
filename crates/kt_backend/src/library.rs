@@ -3517,14 +3517,23 @@ fn scan_boxes(
                 // A `Long` or `Double` box is removed only where the caller boxed a value for the erased local it
                 // is stored into (`fold(0.0)`'s accumulator); other boxes of them stay (`use`'s `R`, fixture
                 // `forelvis15s7k`, where kotlinc keeps `Long.valueOf; astore`).
-                let next_store = insns[index + 1..]
-                    .iter()
-                    .find(|insn| !matches!(insn, Insn::Label(_)));
+                // A `Comparable` cast between the box and its store is no part of the store (the erased local of
+                // `minOf { it.toLong() }`'s body: `Long.valueOf; checkcast Comparable; astore`).
+                let next_store = insns[index + 1..].iter().find(|insn| {
+                    !matches!(insn, Insn::Label(_))
+                        && !matches!(insn, Insn::Type(op::CHECKCAST, descriptor) if descriptor == "java/lang/Comparable")
+                });
+                // The `Long` box of a `Comparable` overload's erased result: `Long.valueOf; checkcast Comparable; astore`.
+                let comparable_store = matches!(
+                    insns[index + 1..].iter().find(|insn| !matches!(insn, Insn::Label(_))),
+                    Some(Insn::Type(op::CHECKCAST, descriptor)) if descriptor == "java/lang/Comparable"
+                ) && matches!(next_store, Some(Insn::Var(op::ASTORE, _)));
                 let box_of_seed = |kind: char| {
                     kind == 'I'
                         || kind == 'C'
                         || matches!(next_store, Some(Insn::Var(op::ASTORE, slot))
                             if seeds.iter().any(|(seed, _)| *seed as i32 == *slot))
+                        || (kind == 'J' && comparable_store)
                 };
                 if let Some(kind) = (*opcode == op::INVOKESTATIC && name == "valueOf")
                     .then(|| box_kind(owner, descriptor))
@@ -3566,6 +3575,26 @@ fn scan_boxes(
                         return None;
                     }
                     index += 2;
+                    continue;
+                } else if *opcode == op::INVOKEINTERFACE
+                    && owner == "java/lang/Comparable"
+                    && name == "compareTo"
+                    && descriptor == "(Ljava/lang/Object;)I"
+                    && let Some(Insn::Jump(jump, _)) = insns.get(index + 1)
+                    && (op::IFEQ..=op::IFLE).contains(jump)
+                    && stack.len() >= 2
+                    && stack[stack.len() - 2..]
+                        .iter()
+                        .all(|entry| matches!(entry, Some(('J', _))))
+                {
+                    // `a.compareTo(b)` of two boxed `Long`s followed by `if<cond>` is `lcmp; if<cond>` on the two
+                    // `long`s (derived from kotlinc output, `minOf { it.toLong() }`: `lload; lload; lcmp; ifle`).
+                    stack.truncate(stack.len() - 2);
+                    scan.replaced[index] = Some(vec![Insn::Op(op::LCMP)]);
+                    if stack.iter().any(Option::is_some) {
+                        return None;
+                    }
+                    index += 1;
                     continue;
                 } else if let Some(kind) = progression_nexts.get(&index).copied() {
                     // The `next()` of a progression's iterator: its element is read as the primitive
@@ -7532,7 +7561,7 @@ fn expand_call<'a>(
             code.shift_sites_after_removal(emit_start, &removed);
         }
     }
-    let mut trailing_unbox = false;
+    let mut trailing_unbox: Option<&'static str> = None;
     {
         let mut removed_flags: Option<Vec<usize>> = None;
         // The receiver's code, before the first argument, is kept as it is (see `arg_start`).
@@ -7566,18 +7595,24 @@ fn expand_call<'a>(
                         // whose body returns its `R` as an erased `Comparable`).
                         // A merged value (`getOrElse`'s) keeps its box, which the caller unboxes.
                         if merges_values
-                            || !(expected.as_deref() == Some("I")
+                            || !(matches!(expected.as_deref(), Some("I" | "J"))
                                 && matches!(function.return_type, Type::Param { .. }))
                         {
                             return None;
                         }
+                        let (accessor, accessor_desc) =
+                            unbox_accessor(if expected.as_deref() == Some("J") {
+                                'J'
+                            } else {
+                                'I'
+                            });
                         let mut with_unbox = emitted.to_vec();
                         with_unbox.push(Insn::Type(op::CHECKCAST, "java/lang/Number".to_owned()));
                         with_unbox.push(Insn::Method(
                             op::INVOKEVIRTUAL,
                             "java/lang/Number".to_owned(),
-                            "intValue".to_owned(),
-                            "()I".to_owned(),
+                            accessor.to_owned(),
+                            accessor_desc.to_owned(),
                             false,
                         ));
                         let (rewritten, slots, removed) =
@@ -7586,7 +7621,11 @@ fn expand_call<'a>(
                         if removed[emitted.len()] != 0 {
                             return None;
                         }
-                        trailing_unbox = true;
+                        trailing_unbox = Some(if expected.as_deref() == Some("J") {
+                            "J"
+                        } else {
+                            "I"
+                        });
                         (rewritten, slots, removed[..emitted.len()].to_vec())
                     }
                 };
@@ -7656,7 +7695,7 @@ fn expand_call<'a>(
     reload_spills(
         code,
         &stack_spills,
-        if trailing_unbox { "I" } else { &result },
+        trailing_unbox.unwrap_or(&result),
         spill_top_level,
     );
     if line_after_reload {
@@ -7920,8 +7959,8 @@ fn expand_call<'a>(
         return Ok("V".to_owned());
     }
     // The value of a generic result that is kept unboxed has the type the call is expected to have.
-    if trailing_unbox {
-        return Ok("I".to_owned());
+    if let Some(kind) = trailing_unbox {
+        return Ok(kind.to_owned());
     }
     match (receiver_cast, result_cast, expected) {
         (Some(expected), _, _) => Ok(expected),
@@ -9975,7 +10014,14 @@ fn lambda_body_value<'a>(
                 )?;
                 return Ok("V".to_owned());
             }
-            code.line(value.line());
+            // A value after a call statement on its line is marked again, even when it repeats the line
+            // (`{ println("x"); n.length < 5 }` in a copy: kotlinc writes `line 74` at the value after the
+            // call's own entry; after a `val` it does not). Derived from kotlinc output, probes `p1` (A2, A4, A6 vs A5).
+            if code.line_map.is_some() && matches!(rest.last(), Some(Statement::Expr(_))) {
+                code.line_again(value.line());
+            } else {
+                code.line(value.line());
+            }
             code.statement_call = discarded_value(lambda, value);
             let pushed = expression(code, facades, value);
             code.statement_call = false;

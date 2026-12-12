@@ -6053,7 +6053,7 @@ fn expression_inner<'a>(
                 && class.internal_name() == "kotlin/Long"
                 && let Some(opcode) = long_operator(&function.name)
             {
-                return long_operation(code, facades, receiver, args, opcode);
+                return long_operation(code, facades, receiver, args, opcode, expr.line());
             }
             // A `Double` operator on two primitive doubles is its JVM instruction.
             // Kotlin: compiler/ir/backend.jvm/codegen/src/org/jetbrains/kotlin/backend/jvm/intrinsics/BinaryOp.kt
@@ -6065,7 +6065,16 @@ fn expression_inner<'a>(
                 && descriptor(&argument.ty()).is_ok_and(|d| d == "D")
             {
                 expression(code, facades, receiver)?;
-                expression(code, facades, argument)?;
+                // The left operand is on the stack under the argument: an inline call in the argument spills it
+                // (`a + xs.maxOf { it.toDouble() }`, fixture `spillop15u41a5`, as `long_operation`).
+                code.operands.push("D".to_owned());
+                let argument_pushed = expression(code, facades, argument);
+                code.operands.pop();
+                argument_pushed?;
+                if expr.line() != 0 && expands_inline(argument) {
+                    let mapped = code.map_line(expr.line());
+                    code.line_mark(mapped);
+                }
                 code.op(opcode);
                 return Ok("D".to_owned());
             }
@@ -8745,10 +8754,19 @@ fn expression_inner<'a>(
         } => get_property(code, facades, property, dispatch.as_deref(), *line),
         Expr::SetProperty {
             property,
+            dispatch: Some(receiver),
+            extension: None,
+            value,
+            line,
+            safe: true,
+        } => safe_set_property(code, facades, property, receiver, value, *line),
+        Expr::SetProperty {
+            property,
             dispatch,
             extension,
             value,
             line,
+            safe: _,
         } => {
             set_property(
                 code,
@@ -11805,6 +11823,7 @@ fn long_operation<'a>(
     receiver: &Expr<'a>,
     args: &[Argument<'a>],
     opcode: i32,
+    line: u32,
 ) -> Result<String, String> {
     let [Argument::Value(argument)] = args else {
         return Err("a Long operator takes one argument".to_owned());
@@ -11844,7 +11863,11 @@ fn long_operation<'a>(
         return Ok("J".to_owned());
     }
     let left_pushed = std::mem::replace(&mut code.left_pushed, true);
+    // The left operand is on the stack under the argument, as an `Int` operator's is (`int_operation`): an inline
+    // call in the argument spills it (`minOf { it.toLong() }`, derived from kotlinc output, fixture `spillop15u41a5`).
+    code.operands.push("J".to_owned());
     let argument_pushed = expression(code, facades, argument);
+    code.operands.pop();
     code.left_pushed = left_pushed;
     let argument_pushed = argument_pushed?;
     // A shift distance is an `int` and is not read as a `Long` (the helper would emit `longValue`).
@@ -11865,6 +11888,12 @@ fn long_operation<'a>(
                 "a Long operator with a argument of another type is not lowered yet".to_owned(),
             );
         }
+    }
+    // The operator's line is written again after an argument that expanded inline (`a - xs.minOf { it.toLong() }`:
+    // kotlinc's `lsub` has `line 3`), as `int_operation` does (derived from kotlinc output, fixture `spillop15u41a5`).
+    if line != 0 && expands_inline(argument) {
+        let mapped = code.map_line(line);
+        code.line_mark(mapped);
     }
     code.op(opcode);
     Ok("J".to_owned())
@@ -32530,6 +32559,35 @@ fn move_line_before_cast(code: &mut Code<'_>) {
 
 /// A safe call `receiver?.f(args)`, as a safe access of the call on the stacked receiver.
 /// A safe property access `receiver?.p`, with the elvis's right side as its null value if there is one.
+/// `a?.p = v`: the receiver is tested with `dup; ifnull`, and the setter takes the value on the not-null
+/// path; a `null` receiver is only popped, and the store is not made (derived from kotlinc output, fixture
+/// `safeset15u41e3`: `aload; dup; ifnull L; <v>; invokevirtual setP; goto end; L: pop; end:`).
+fn safe_set_property<'a>(
+    code: &mut Code<'a>,
+    facades: &Module<'a>,
+    property: &kt_front::fir::PropertyTarget<'a>,
+    receiver: &Expr<'a>,
+    value: &Expr<'a>,
+    line: u32,
+) -> Result<String, String> {
+    let result = safe_access(code, facades, receiver, None, None, line, |stacked| {
+        Expr::SetProperty {
+            property: property.clone(),
+            dispatch: Some(Box::new(stacked)),
+            extension: None,
+            value: Box::new(value.clone()),
+            line,
+            safe: false,
+        }
+    })?;
+    if result != "V" {
+        return Err(format!(
+            "a safe store of a value of {result} is not lowered yet (row 15u41e3)"
+        ));
+    }
+    Ok(result)
+}
+
 fn safe_property_with<'a>(
     code: &mut Code<'a>,
     facades: &Module<'a>,

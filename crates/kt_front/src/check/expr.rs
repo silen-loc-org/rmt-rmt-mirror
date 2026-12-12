@@ -3476,6 +3476,13 @@ impl<'s, 'a> Checker<'s, 'a> {
                 _ => "rem",
             };
             let target_value = self.expr(target, None)?;
+            // `c?.n += 1`: kotlinc stores the receiver in a temporary (`dup; ifnull; astore; ...`), shape measured
+            // in row 15u41e3 but not lowered (row 15u41e6).
+            if let ast::Expr::Member { safe: true, .. } = target {
+                return Err(format!(
+                    "line {line}: a compound assignment through a safe call `a?.p {operator} v` is not lowered yet (row 15u41e6)"
+                ));
+            }
             // An indexed compound assignment on a receiver read from a type parameter (`arr.value[0] += 9` of `Box<IntArray>`)
             // stores the receiver in a temporary in kotlinc, and the erased read is not lowered with it yet (row 15u36i).
             let assign_name = format!("{name}Assign");
@@ -3522,7 +3529,14 @@ impl<'s, 'a> Checker<'s, 'a> {
                 Some(id) => Some(self.local_type(id)),
                 None => self.expr(target, None).ok().map(|t| t.ty()),
             },
-            ast::Expr::Member { .. } => self.expr(target, None).ok().map(|t| t.ty()),
+            // A safe store takes the property's own (not-null) type: `maybe?.total = 9` is a `Long` constant.
+            ast::Expr::Member { safe, .. } => self.expr(target, None).ok().map(|t| {
+                if *safe {
+                    t.ty().with_nullable(false)
+                } else {
+                    t.ty()
+                }
+            }),
             _ => None,
         };
         let value = self.expr(value, expected.as_ref())?;
@@ -3677,6 +3691,7 @@ impl<'s, 'a> Checker<'s, 'a> {
             extension: None,
             value: Box::new(combined),
             line,
+            safe: false,
         };
         Ok(Some(Expr::Block {
             statements: vec![
@@ -3747,6 +3762,7 @@ impl<'s, 'a> Checker<'s, 'a> {
                         extension,
                         value: Box::new(value),
                         line: *line,
+                        safe: false,
                     }),
                     _ => {
                         self.error(*line, format!("cannot assign to `{name}`"));
@@ -3754,14 +3770,32 @@ impl<'s, 'a> Checker<'s, 'a> {
                     }
                 }
             }
-            // `acc?.limit = 3`: the null check and the store are not lowered yet (row 15u41e3).
-            ast::Expr::Member { safe: true, .. } => {
-                self.error(
+            // `acc?.limit = 3`: the receiver is tested for `null` and the store is made on the not-null path
+            // (`dup; ifnull; 3; setLimit`, derived from kotlinc output, fixture `safeset15u41e3`). A safe store
+            // of an extension property is not lowered yet (row 15u41e3).
+            ast::Expr::Member { safe: true, .. } => match self.expr(target, None)? {
+                Expr::GetProperty {
+                    property,
+                    dispatch: Some(dispatch),
+                    extension: None,
+                    safe: true,
+                    ..
+                } => Ok(Expr::SetProperty {
+                    property,
+                    dispatch: Some(dispatch),
+                    extension: None,
+                    value: Box::new(value),
                     line,
-                    "an assignment through a safe call `a?.p = v` is not lowered yet (row 15u41e3)",
-                );
-                Ok(Checker::error_expr(line))
-            }
+                    safe: true,
+                }),
+                _ => {
+                    self.error(
+                        line,
+                        "an assignment through a safe call `a?.p = v` of an extension property is not lowered yet (row 15u41e3)",
+                    );
+                    Ok(Checker::error_expr(line))
+                }
+            },
             ast::Expr::Member { .. } => match self.expr(target, None)? {
                 Expr::GetProperty {
                     property,
@@ -3774,6 +3808,7 @@ impl<'s, 'a> Checker<'s, 'a> {
                     extension,
                     value: Box::new(value),
                     line,
+                    safe: false,
                 }),
                 _ => {
                     self.error(line, "cannot assign to this member");
