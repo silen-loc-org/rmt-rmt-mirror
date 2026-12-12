@@ -284,43 +284,56 @@ pub fn enum_when<'a>(
         false,
     ));
     code.op(op::IALOAD);
-    let mut sorted: Vec<(i32, usize)> = cases
-        .iter()
-        .map(|&(value, index)| (value, labels[index]))
-        .collect();
-    sorted.sort_by_key(|&(value, _)| value);
-    let low = sorted.first().map_or(0, |s| s.0);
-    let high = sorted.last().map_or(0, |s| s.0);
-    let range = i64::from(high) - i64::from(low) + 1;
-    if range > 2 * sorted.len() as i64 {
-        code.insn(Insn::LookupSwitch {
-            default: default_label,
-            keys: sorted.iter().map(|&(value, _)| value).collect(),
-            labels: sorted.iter().map(|&(_, label)| label).collect(),
-        });
+    // One constant is an `if` on the mapped ordinal, not a switch (kotlinc output, `whenenum1a15u41i1`:
+    // `iconst_1; if_icmpne`). Derived from kotlinc output; no upstream rule cited. Two or more constants,
+    // including several in one entry, are a switch (`m1`, `m7`).
+    // The branch's line is marked at the check, as kotlinc does for expression and statement alike
+    // (`line 5: 15` in `whenenum1a15u41i1`, `line 4: 15` in `m3`). Derived from kotlinc output.
+    let mut checked = None;
+    if let [(value, index)] = cases.as_slice() {
+        code.line(branches[*index].line);
+        checked = Some(*index);
+        code.push_int(*value);
+        code.insn(Insn::Jump(op::IF_ICMPNE, default_label));
     } else {
-        let targets = (0..range)
-            .map(|offset| {
-                let value = (i64::from(low) + offset) as i32;
-                sorted
-                    .iter()
-                    .find(|(case, _)| *case == value)
-                    .map_or(default_label, |&(_, label)| label)
-            })
+        let mut sorted: Vec<(i32, usize)> = cases
+            .iter()
+            .map(|&(value, index)| (value, labels[index]))
             .collect();
-        code.insn(Insn::TableSwitch {
-            min: low,
-            max: high,
-            default: default_label,
-            labels: targets,
-        });
+        sorted.sort_by_key(|&(value, _)| value);
+        let low = sorted.first().map_or(0, |s| s.0);
+        let high = sorted.last().map_or(0, |s| s.0);
+        let range = i64::from(high) - i64::from(low) + 1;
+        if range > 2 * sorted.len() as i64 {
+            code.insn(Insn::LookupSwitch {
+                default: default_label,
+                keys: sorted.iter().map(|&(value, _)| value).collect(),
+                labels: sorted.iter().map(|&(_, label)| label).collect(),
+            });
+        } else {
+            let targets = (0..range)
+                .map(|offset| {
+                    let value = (i64::from(low) + offset) as i32;
+                    sorted
+                        .iter()
+                        .find(|(case, _)| *case == value)
+                        .map_or(default_label, |&(_, label)| label)
+                })
+                .collect();
+            code.insn(Insn::TableSwitch {
+                min: low,
+                max: high,
+                default: default_label,
+                labels: targets,
+            });
+        }
     }
     for (index, branch) in branches.iter().enumerate() {
         if !reachable[index] {
             continue;
         }
         code.mark(labels[index]);
-        if !matches!(branch.body, Expr::Block { .. }) {
+        if !matches!(branch.body, Expr::Block { .. }) && checked != Some(index) {
             code.line(branch.line);
         }
         code::when_branch(code, facades, &branch.body, result)?;

@@ -186,7 +186,12 @@ pub fn class<'a>(
         .iter()
         .any(|initialized| initialized.delegate_accessors.is_some())
         && !matches!(symbol.kind, ClassKind::Class | ClassKind::Object)
-        && !(symbol.kind == ClassKind::Companion && companion_delegates_lowered(checked))
+        && !(symbol.kind == ClassKind::Companion
+            && (companion_delegates_lowered(checked)
+                || (name
+                    .rsplit_once('$')
+                    .is_some_and(|(outer, _)| facades.is_interface(outer))
+                    && companion_user_delegates_lowered(checked))))
     {
         return Err(format!(
             "class {name}: a property delegate of a user class is lowered only in a class or object without a companion yet (row 15r44a1a5a)"
@@ -3673,6 +3678,33 @@ fn companion_delegates_lowered(checked: &CheckedClass<'_>) -> bool {
         })
 }
 
+/// Whether the delegated properties of a companion of an interface all use a user class's `getValue` and
+/// `setValue` (`val q: String by Named()`), and the companion has at least one: a public property with no custom
+/// accessor, no `private set`, not a `Map` delegate, and no `lazy` or `Delegates` property beside it. Derived from
+/// kotlinc output (probe `ifacecompuser15r44a1a2c6c`).
+fn companion_user_delegates_lowered(checked: &CheckedClass<'_>) -> bool {
+    let mut any = false;
+    for initialized in &checked.property_initializers {
+        if initialized.delegate.is_none() {
+            continue;
+        }
+        any = true;
+        let Some(accessors) = initialized.delegate_accessors.as_ref() else {
+            return false;
+        };
+        if accessors.interface
+            || accessors.map
+            || initialized.symbol.visibility != Visibility::Public
+            || code::private_setter(&initialized.symbol)
+            || initialized.getter.is_some()
+            || initialized.setter.is_some()
+        {
+            return false;
+        }
+    }
+    any
+}
+
 /// The boxed type of a descriptor as a generic type argument (`I` is `Ljava/lang/Integer;`, a reference
 /// is itself). Derived from kotlinc output (probes `compdeleg15r44a1a2c4`, `c4` variants).
 fn boxed_signature(descriptor: &str) -> String {
@@ -6352,6 +6384,26 @@ fn companion_bridge(
 /// properties: a `private static final` field for each, typed as the property, an
 /// `access$getX$cp` accessor for each (read by the companion's getters), and the `<clinit>` that
 /// creates the companion, then each property from its initializer, at the initializer's line.
+/// The field of a user-class delegate of a companion of an interface: `private static final Named q$delegate`,
+/// `@NotNull`, no `Signature` (derived from kotlinc output, probe `ifacecompuser15r44a1a2c6c`).
+fn user_interface_delegate_field(
+    initialized: &kt_front::check::CheckedProperty<'_>,
+) -> Result<FieldNode, String> {
+    let delegate = initialized
+        .delegate
+        .as_ref()
+        .ok_or_else(|| format!("{}: a delegate is missing", initialized.symbol.name))?;
+    Ok(FieldNode {
+        access: op::ACC_PRIVATE | op::ACC_STATIC | op::ACC_FINAL,
+        name: format!("{}$delegate", initialized.symbol.name),
+        descriptor: delegate_descriptor(&initialized.symbol.name, delegate)?,
+        signature: None,
+        constant: None::<Constant>,
+        visible_annotations: Vec::new(),
+        invisible_annotations: vec![annotation(NOT_NULL)],
+    })
+}
+
 /// The `ReadWriteProperty` field of a companion's `Delegates.observable` or `vetoable` property: `private static final`,
 /// `Signature` `<Object, boxed type>`, `@NotNull` (derived from kotlinc output, probe `compdeleg15r44a1a2c2`). In an
 /// interface's companion it is the companion's own field (probe `ifacecompdeleg15r44a1a2c6`).
@@ -6918,6 +6970,7 @@ fn companion_class<'a>(
     // (derived from kotlinc output, probe `ifacecomplazy15r44a1a2c6a`). A user-class delegate is not measured: refused
     // (row 15r44a1a2c6a).
     if interface_outer
+        && !companion_user_delegates_lowered(checked)
         && checked.property_initializers.iter().any(|initialized| {
             initialized
                 .delegate_accessors
@@ -7233,35 +7286,85 @@ fn companion_class<'a>(
                     });
                     continue;
                 }
-                if user_delegate(checked, &property.name).is_some_and(|a| a.interface) {
+                if user_delegate(checked, &property.name).is_some_and(|a| a.interface)
+                    || (interface_outer && user_delegate(checked, &property.name).is_some())
+                {
                     let getter = crate::mangle::getter_name(&property.name, &property.ty);
                     let descriptor = code::descriptor(&property.ty)?;
                     let line = property
                         .declaration
                         .map_or(checked.line, |declaration| declaration.line);
                     let index = user_delegate_index(checked, &property.name);
-                    let mut group = vec![companion_interface_getter(
-                        &name,
-                        &outer,
-                        line,
-                        property,
-                        &getter,
-                        &descriptor,
-                        index,
-                        interface_outer,
-                        facades,
-                    )];
-                    if property.is_var {
-                        group.push(companion_interface_setter(
+                    // A user-class delegate is the companion's own field, with its `getValue` and `setValue` called
+                    // on it (derived from kotlinc output, probe `ifacecompuser15r44a1a2c6c`); a `Delegates` one is
+                    // the outer class's `ReadWriteProperty` accessor.
+                    let user = match user_delegate(checked, &property.name) {
+                        Some(accessors) if !accessors.interface => {
+                            let delegate =
+                                delegate_of(checked, &property.name).ok_or_else(|| {
+                                    format!("{}: a delegate is missing", property.name)
+                                })?;
+                            let field = delegate_descriptor(&property.name, delegate)?;
+                            let (get, set) =
+                                accessor_descriptors(accessors, &property.name, &descriptor)?;
+                            Some((field, get, set))
+                        }
+                        _ => None,
+                    };
+                    let mut group = vec![match &user {
+                        Some((field, get, _)) => delegated_user_getter(
+                            &name,
+                            line,
+                            property,
+                            &getter,
+                            &descriptor,
+                            (field, get),
+                            index,
+                            true,
+                        ),
+                        None => companion_interface_getter(
                             &name,
                             &outer,
                             line,
                             property,
+                            &getter,
                             &descriptor,
                             index,
                             interface_outer,
                             facades,
-                        ));
+                        ),
+                    }];
+                    if property.is_var {
+                        group.push(match &user {
+                            Some((field, _, set)) => {
+                                let Some(set) = set else {
+                                    return Err(format!(
+                                        "{}: a `var` has no setValue",
+                                        property.name
+                                    ));
+                                };
+                                delegated_user_setter(
+                                    &name,
+                                    line,
+                                    property,
+                                    &descriptor,
+                                    field,
+                                    set,
+                                    index,
+                                    true,
+                                )
+                            }
+                            None => companion_interface_setter(
+                                &name,
+                                &outer,
+                                line,
+                                property,
+                                &descriptor,
+                                index,
+                                interface_outer,
+                                facades,
+                            ),
+                        });
                     }
                     member_methods.push((
                         member_key(line, property_order(checked, &property.name)),
@@ -7278,7 +7381,12 @@ fn companion_class<'a>(
                         field_name: Some(format!("{}$delegate", property.name)),
                         arguments: code::type_argument_refs(&[], &[], &property.ty)?,
                         type_parameter: None,
-                        field_descriptor: Some(READ_WRITE_PROPERTY.to_owned()),
+                        field_descriptor: Some(
+                            user.as_ref()
+                                .map_or(READ_WRITE_PROPERTY.to_owned(), |(field, _, _)| {
+                                    field.clone()
+                                }),
+                        ),
                         // A delegate's accessors are not the default: their flags are the not-default bit and their
                         // visibility, and the setter's `<set-?>` parameter is written (as the class's own delegates,
                         // `class_members`; derived from kotlinc output, probe `compdeleg15r44a1a2c2`).
@@ -7837,13 +7945,16 @@ fn companion_class<'a>(
             fields.insert(1, delegated_properties);
             let mut at = 2;
             for initialized in &checked.property_initializers {
-                if initialized
-                    .delegate_accessors
-                    .as_ref()
-                    .is_some_and(|accessors| accessors.interface)
-                {
-                    fields.insert(at, interface_delegate_field(&initialized.symbol)?);
-                    at += 1;
+                match initialized.delegate_accessors.as_ref() {
+                    Some(accessors) if accessors.interface => {
+                        fields.insert(at, interface_delegate_field(&initialized.symbol)?);
+                        at += 1;
+                    }
+                    Some(_) => {
+                        fields.insert(at, user_interface_delegate_field(initialized)?);
+                        at += 1;
+                    }
+                    None => {}
                 }
             }
         } else {

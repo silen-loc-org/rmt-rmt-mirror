@@ -2448,7 +2448,7 @@ impl<'s, 'a> Checker<'s, 'a> {
         // A lambda given for a bare variable takes the fixed function type's result when that is nullable: the
         // lambdas of `listOf({ 1 }, { null })` return `Int?` (boxed), as kotlinc types them (derived from kotlinc
         // output, row 15u41f4; a non-null result keeps the body's type, as `listOf({ 1 }, { "a" })` does).
-        for (index, variable) in variable_lambdas {
+        for (index, variable) in variable_lambdas.clone() {
             let Some(Expr::Lambda(lambda)) = &checked[index] else {
                 continue;
             };
@@ -2466,6 +2466,84 @@ impl<'s, 'a> Checker<'s, 'a> {
                 value.ty = Type::function(receiver, inputs, result.clone());
                 value.return_type = result;
                 checked[index] = Some(Expr::Lambda(Rc::new(value)));
+            }
+        }
+        // The lambdas given for one variable keep their own results when those agree after the first one: the first
+        // lambda always keeps its own. When the rest disagree, they return the variable's result (boxed), except that
+        // integer literals in a tail of `Int` and `Long` results return `long` (`listOf({ 1 }, { 2L }, { 3L })` returns
+        // `long` from all three). Derived from kotlinc output (probes in row 15u41f6: `listOf({ 1 }, { "a" }, { 2.0 })`
+        // returns `Object` from its last two lambdas, `listOf({ 1 }, { 2.0 }, { 3.0 })` `double` from both); no upstream
+        // rule read.
+        let tail: Vec<usize> = variable_lambdas
+            .iter()
+            .skip(1)
+            .map(|(index, _)| *index)
+            .collect();
+        let tail_results: Vec<Type> = tail
+            .iter()
+            .filter_map(|index| match &checked[*index] {
+                Some(Expr::Lambda(value)) => {
+                    function_type_parts(&value.ty).map(|(_, _, result)| result)
+                }
+                _ => None,
+            })
+            .collect();
+        let variable_result = variable_lambdas
+            .first()
+            .and_then(|(_, variable)| function_type_parts(&inference.apply(variable)))
+            .map(|(_, _, result)| result);
+        if let Some(result) = variable_result
+            && tail_results.len() > 1
+            && !tail_results.windows(2).all(|pair| pair[0] == pair[1])
+        {
+            let int = Type::simple(kotlin("Int"));
+            let long = Type::simple(kotlin("Long"));
+            let widened = tail_results.iter().all(|t| *t == int || *t == long)
+                && tail_results.contains(&long);
+            for index in &tail {
+                let Some(Expr::Lambda(lambda)) = &checked[*index] else {
+                    continue;
+                };
+                let mut value = (**lambda).clone();
+                let Some((receiver, inputs, own)) = function_type_parts(&value.ty) else {
+                    continue;
+                };
+                if widened {
+                    if own != int {
+                        continue;
+                    }
+                    let Some(last) = lambda_last_value(&mut value.body) else {
+                        continue;
+                    };
+                    let literal = match last {
+                        Expr::Const {
+                            value: crate::fir::Constant::Int(v),
+                            line,
+                            ..
+                        } => Some((i64::from(*v), *line)),
+                        _ => None,
+                    };
+                    let Some((v, line)) = literal else {
+                        continue;
+                    };
+                    *last = Expr::Const {
+                        value: crate::fir::Constant::Long(v),
+                        ty: long.clone(),
+                        line,
+                    };
+                    if let Expr::Block { ty, .. } = value.body.as_mut() {
+                        *ty = long.clone();
+                    }
+                    value.ty = Type::function(receiver, inputs, long.clone());
+                    value.return_type = long.clone();
+                } else {
+                    if own == result {
+                        continue;
+                    }
+                    value.ty = Type::function(receiver, inputs, result.clone());
+                    value.return_type = result.clone();
+                }
+                checked[*index] = Some(Expr::Lambda(Rc::new(value)));
             }
         }
         for (index, result) in nullable_results {
@@ -3087,6 +3165,17 @@ fn is_extension_function_type(ty: &Type) -> bool {
 }
 
 /// The receiver, parameters and result of a function type, if the type is one.
+/// The expression that gives a lambda's result: the last statement of its block body, or the body itself.
+fn lambda_last_value<'a, 'b>(body: &'b mut Expr<'a>) -> Option<&'b mut Expr<'a>> {
+    match body {
+        Expr::Block { statements, .. } => match statements.last_mut() {
+            Some(Statement::Expr(last)) => Some(last),
+            _ => None,
+        },
+        other => Some(other),
+    }
+}
+
 pub fn function_type_parts(ty: &Type) -> Option<(Option<Type>, Vec<Type>, Type)> {
     let ty = match ty {
         Type::Flexible(lower, _) => lower.as_ref(),

@@ -21186,6 +21186,29 @@ pub(crate) fn when_branch<'a>(
     }
     match result {
         Some(descriptor) => {
+            // A smart cast of a value to a subtype, whose branch value is the `when`'s declared supertype (`is O.S -> first`
+            // of `O<T>`), is not cast back: the value is read as its own type, then `checkcast` to the subtype is not
+            // written. Derived from kotlinc output (probe whencast15u41i5, `pick`: `aload_2; goto`, no `checkcast`).
+            if let Expr::TypeOp {
+                operator: kt_front::fir::TypeOperator::SmartCast,
+                operand,
+                ..
+            } = body
+                && let Type::Class { id, .. } = operand.ty()
+                && descriptor.starts_with('L')
+                && descriptor != OBJECT_DESCRIPTOR
+                && (format!("L{};", id.internal_name()) == descriptor
+                    || source_has_supertype(facades, &id, &descriptor[1..descriptor.len() - 1]))
+            {
+                let pushed = expression(code, facades, operand)?;
+                if pushed != descriptor && pushed != format!("L{};", id.internal_name()) {
+                    code.insn(Insn::Type(
+                        op::CHECKCAST,
+                        descriptor[1..descriptor.len() - 1].to_owned(),
+                    ));
+                }
+                return Ok(());
+            }
             // The locals of a branch's block end where its value is computed, before the jump to
             // the end, as in an `if` branch (`if_expression`): kotlinc lowers a `when` to `if`s
             // (`bytesRead` in http4k `GZippingInputStream.read`, `64 19 4 bytesRead`).
