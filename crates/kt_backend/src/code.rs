@@ -23750,6 +23750,13 @@ fn int_constant(expr: &Expr<'_>) -> Option<i32> {
     }
 }
 
+/// The `Int` value of a bound that is a constant, a literal or a folded `const val` (`in 1..M`).
+/// Derived from kotlinc output (probe `andvalue15u41k7`: `in 1..M` with `const val M = 5` is `bipush 6; if_icmpge`,
+/// as `in 1..5` is).
+fn int_bound(expr: &Expr<'_>, facades: &Module<'_>) -> Option<i32> {
+    int_constant(expr).or_else(|| i32::try_from(integral_bound(expr, facades)?).ok())
+}
+
 /// `x in lo..hi` on `Int`s as a value, as kotlinc makes it: `lo` is above `x` (`if_icmpgt`) or `x` is
 /// above `hi` (`if_icmpgt`, or `x >= hi + 1` for a constant `hi`) gives `0`, else `1`.
 // Kotlin: compiler/ir/backend.jvm/lower/src/org/jetbrains/kotlin/backend/jvm/lower/RangeContainsLowering.kt (derived from kotlinc output: `h`, `m`, `n`)
@@ -23891,7 +23898,7 @@ fn int_range_value<'a>(
             // `lo until hi`: `x >= hi` is outside. A constant `hi` is pushed as it is, `0` is `ifge` (derived from kotlinc
             // output: `in 0 until n` is `iload_2; iload_1; if_icmpge`, `in 0 until 360` is `sipush 360; if_icmpge`,
             // `in 0 until 0` is `iload_1; ifge`).
-            match int_constant(high) {
+            match int_bound(high, facades) {
                 Some(0) => code.insn(Insn::Jump(op::IFGE, target)),
                 Some(bound) => {
                     code.push_int(bound);
@@ -23903,7 +23910,7 @@ fn int_range_value<'a>(
                 }
             }
         } else {
-            match int_constant(high) {
+            match int_bound(high, facades) {
                 Some(bound) if bound < i32::MAX && bound + 1 == 0 => {
                     code.insn(Insn::Jump(op::IFGE, target));
                 }
@@ -26501,8 +26508,11 @@ fn statement_after<'a>(
                     // local's is (`val (a, b) = m?.destructured ?: throw ..`, a value that ends on
                     // another line).
                     // Kotlin: compiler/ir/backend.jvm/codegen/src/org/jetbrains/kotlin/backend/jvm/codegen/ExpressionCodegen.kt:visitVariable
+                    // After an inline expansion (`text.split('.').let { .. }`) the line is written again even when
+                    // it is the last one's (`line 4: 96`, the store of the temporary; derived from kotlinc output,
+                    // `tests/sweep/e14.kt` `Money$Companion.parse`, row 15u41k2).
                     if value.line() != 0 {
-                        code.line_keeping(value.line());
+                        code.line_mark_again(value.line());
                     }
                     code.store(&descriptor, slot);
                     code.slots.insert(*temporary, (slot, descriptor));

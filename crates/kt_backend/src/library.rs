@@ -466,19 +466,18 @@ pub fn inlined_class<'a>(
             ..
         } => match statements.first() {
             Some(kt_front::fir::Statement::Expr(first)) if *end_line >= first.line() => {
-                // The range ends at the last statement, or at the closing brace when the last statement is `Unit`
-                // (its implicit `return` is on the brace line). Derived from kotlinc output: `5,2:74` for
-                // `println` and `new >= 0` with `}` on line 7 (probe `classcompdeleg15u41e`), and for a
-                // `println` alone with `}` on line 6 (sweep `s15u41e`).
+                // The range ends at the closing brace when the lambda returns `Unit` (its implicit `return` is on
+                // the brace line, whatever the last statement's type: `history.add(..)` in an `observable` is
+                // a `Boolean` coerced to `Unit`), and at the last statement otherwise (a `vetoable` returns the
+                // last statement's value). Derived from kotlinc output: `46,2:74` for `observable` with a
+                // non-`Unit` last statement and `}` on line 47 (sweep `e01`, probes `probe15u41k5` O1 to O12);
+                // `45:74` for `vetoable` with `}` on line 46 (O9), `50,2:74` for two statements and `}` on 52 (O10).
+                let returns_unit = matches!(
+                    &class.lambda.return_type,
+                    kt_front::types::Type::Class { id, .. } if id.internal_name() == "kotlin/Unit"
+                );
                 let last = match statements.last() {
-                    Some(kt_front::fir::Statement::Expr(last))
-                        if !matches!(
-                            last.ty(),
-                            kt_front::types::Type::Class { id, .. } if id.internal_name() == "kotlin/Unit"
-                        ) =>
-                    {
-                        last.line()
-                    }
+                    Some(kt_front::fir::Statement::Expr(last)) if !returns_unit => last.line(),
                     _ => *end_line,
                 };
                 (first.line(), last)
@@ -7784,12 +7783,20 @@ fn expand_call<'a>(
         // A variable's initializer without a lambda (`val a = l.component1()`) has no line after its unboxing:
         // its declaration's mark is the same line as the one before the cast, which kotlinc's `markLineNumber` skips.
         // Kotlin: compiler/ir/backend.jvm/codegen/src/org/jetbrains/kotlin/backend/jvm/codegen/ExpressionCodegen.kt:visitVariable
-        let unboxed_initializer =
-            merged_primitive && initializer_expansion && lambda_invokes.is_empty();
+        let unboxed_initializer = merged_primitive
+            && initializer_expansion
+            && !passed.iter().any(|p| matches!(p, Passed::Lambda(_)));
         if library.inline_only && !unboxed_initializer {
             code.line_again(call_line);
         }
-        if merged_primitive && !unboxed_initializer {
+        // A variable's initializer with a lambda (`val id = m.getOrPut(k) { n + 1 }` of an `Int`) has the line
+        // before its unboxing (`checkcast Number`), not after it (derived from kotlinc output, probe `lvt15u41k1`:
+        // `line 5: 71` at the `checkcast`, nothing at the `istore`).
+        // Kotlin: compiler/ir/backend.jvm/codegen/src/org/jetbrains/kotlin/backend/jvm/codegen/ExpressionCodegen.kt:visitVariable
+        if merged_primitive && initializer_expansion && !library.inline_only && !unboxed_initializer
+        {
+            code.line_again(call_line);
+        } else if merged_primitive && !unboxed_initializer {
             code.unbox_line = Some(call_line);
         }
     } else if (code.inside_condition
@@ -7916,6 +7923,15 @@ fn expand_call<'a>(
             // statement's line follows it; the call's line is not written again (derived from kotlinc output,
             // probes `p1`, sweep `a12`: `line 31: 31`, `nop`, `line 11: 32`; the nop's upstream origin not traced).
             code.nop_keeping_scopes(closed_before);
+        } else if unboxed_by_caller
+            && initializer_expansion
+            && !code.inside_condition
+            && passed.iter().any(|p| matches!(p, Passed::Lambda(_)))
+        {
+            // A variable's initializer (`val v = xs.first { }` on `Int`) has its line before the unboxing
+            // (`checkcast Number`), and the store writes none (derived from kotlinc output, probe `lvt15u41k1`, `b`).
+            // Kotlin: compiler/ir/backend.jvm/codegen/src/org/jetbrains/kotlin/backend/jvm/codegen/ExpressionCodegen.kt:visitVariable
+            code.line_again(call_line);
         } else if unboxed_by_caller {
             // A body's erased value that the caller unboxes (`first { }` on `Int`): kotlinc writes no line
             // before the unboxing, only the next one after it (derived from kotlinc output, fixture `inlslots15u13a`).
