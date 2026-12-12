@@ -616,7 +616,12 @@ fn expand_with<'a>(
     // another operation does not, as kotlinc has it.
     let unit = matches!(&body.return_type, kt_front::types::Type::Class { id, .. } if id.internal_name() == "kotlin/Unit");
     let tail = inline_tail(&body.body);
-    let ends_with_lambda = unit || tail_is_lambda_call(&body.body);
+    // A user inline function with a lambda parameter whose body is a `when` ends with the same `nop` on the
+    // body's closing line, before the return (`inline fun <T, R> O<T>.map(f: (T) -> R) = when (this) { .. }`
+    // called in a `return`, Kotlin's `Parser.run` in sweep `e38`). An `if` body (`if (this is S) .. else ..`) has none.
+    // Derived from kotlinc output: probe `p2` (`m1`, `m6`, `n3` have the `nop`, `m2` and `m5` do not).
+    let ends_with_when = with_lambda && matches!(body.body, Expr::When { .. });
+    let ends_with_lambda = unit || tail_is_lambda_call(&body.body) || ends_with_when;
     let ends_with_inline = tail
         .is_some_and(|tail| matches!(tail, Expr::Call { function, .. } if function.flags.inline));
     // A `Unit` body without a lambda parameter ends with the same `nop`, on its closing line; the call's
@@ -624,7 +629,12 @@ fn expand_with<'a>(
     // called as a statement, probes `m7`, `r11`, `m5`, `m6`, `m8`, `r14`).
     let unit_nop = !with_lambda && unit && ends_with_lambda;
     if (with_lambda || unit) && ends_with_lambda {
-        let end_line = code.map_line(body.end_line);
+        // A `when` body's `nop` is on the `when`'s closing line (`}`), not the function's first line.
+        let closing = match &body.body {
+            Expr::When { end_line, .. } if ends_with_when => *end_line,
+            _ => body.end_line,
+        };
+        let end_line = code.map_line(closing);
         code.line_forced(end_line);
         code.op(op::NOP);
         // A lambda with a nested inline call with jumps, whose value is cast after a `null` merge, ends with a

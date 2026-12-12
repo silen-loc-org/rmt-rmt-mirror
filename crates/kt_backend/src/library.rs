@@ -4815,10 +4815,16 @@ fn expand_call<'a>(
         }
         // A safe call's inline access is in its not-null branch, which leaves no `nop` (derived
         // from kotlinc output: `header(..)?.uppercase().orEmpty()`).
-        if passed.iter().any(|parameter| {
+        let movable_inline = passed.iter().any(|parameter| {
             matches!(parameter, Passed::Value(value) if movable_argument(facades, value) == Some(true)
                 && !matches!(value, Expr::Call { safe: true, .. } | Expr::GetProperty { safe: true, .. }))
-        }) {
+        });
+        // An operation with a value already on the stack (`1 + s.substring(1).toInt()`) writes no such `nop`:
+        // the call's line starts at the body's first instruction (derived from kotlinc output, probes q3, q6
+        // of row 15u41i5c).
+        if movable_inline && (!code.operands.is_empty() || code.left_pushed) {
+            code.line_again(call_line);
+        } else if movable_inline {
             code.line(call_line);
             code.op(op::NOP);
             code.line_again(call_line);

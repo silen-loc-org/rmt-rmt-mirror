@@ -31,6 +31,33 @@ pub fn switch_value(
     enum_class: &str,
     entry: &str,
 ) -> (String, i32) {
+    let (position, enum_index) = enum_position(mappings, owner, enum_class);
+    let entries = &mut mappings[position].enums[enum_index].1;
+    let value = match entries.iter().position(|e| e == entry) {
+        Some(index) => index,
+        None => {
+            entries.push(entry.to_owned());
+            entries.len() - 1
+        }
+    } as i32
+        + 1;
+    (format!("$EnumSwitchMapping${enum_index}"), value)
+}
+
+/// The field of an enum's array in the owner's mappings, with the enum registered (with no entries
+/// when no entry names it). Derived from kotlinc output (fixture `whennullonly15u41i1c`): a `when`
+/// whose only enum condition is `null` still maps through the enum's array.
+pub fn switch_field(mappings: &mut Vec<OwnerMappings>, owner: &str, enum_class: &str) -> String {
+    let (_, enum_index) = enum_position(mappings, owner, enum_class);
+    format!("$EnumSwitchMapping${enum_index}")
+}
+
+/// The positions of an owner's mappings and of an enum class in them, registered when absent.
+fn enum_position(
+    mappings: &mut Vec<OwnerMappings>,
+    owner: &str,
+    enum_class: &str,
+) -> (usize, usize) {
     let position = match mappings.iter().position(|m| m.owner == owner) {
         Some(index) => index,
         None => {
@@ -55,16 +82,7 @@ pub fn switch_value(
             owner_mappings.enums.len() - 1
         }
     };
-    let entries = &mut owner_mappings.enums[enum_index].1;
-    let value = match entries.iter().position(|e| e == entry) {
-        Some(index) => index,
-        None => {
-            entries.push(entry.to_owned());
-            entries.len() - 1
-        }
-    } as i32
-        + 1;
-    (format!("$EnumSwitchMapping${enum_index}"), value)
+    (position, enum_index)
 }
 
 /// The mapping class of an owner, with one array per enum class and the `<clinit>` that fills them.
@@ -93,6 +111,17 @@ pub fn mapping_class(owner: &OwnerMappings) -> ClassNode {
         ));
         code.op(op::ARRAYLENGTH);
         code.insn(Insn::IntOp(op::NEWARRAY, 10));
+        // With no entry the new array is stored directly, with no temporary (derived from kotlinc output, fixture
+        // `whennullonly15u41i1c`: `invokestatic values; arraylength; newarray int; putstatic`).
+        if entries.is_empty() {
+            code.insn(Insn::Field(
+                op::PUTSTATIC,
+                class.clone(),
+                format!("$EnumSwitchMapping${index}"),
+                "[I".to_owned(),
+            ));
+            continue;
+        }
         let saved = code.save_slots();
         let array = code.temporary("[I");
         code.store("[I", array);
@@ -200,7 +229,7 @@ pub fn mapping_entry(owner: &str) -> kt_asm::tree::InnerClassNode {
 }
 
 /// Whether a `when` condition is `null` compared with the subject (`null ->`).
-fn null_condition(condition: &Expr<'_>, subject: LocalId) -> bool {
+pub fn null_condition(condition: &Expr<'_>, subject: LocalId) -> bool {
     match condition {
         Expr::Equality {
             operator: EqualityOperator::Equals,
@@ -301,7 +330,7 @@ pub fn enum_when<'a>(
     let exit_is_next =
         |index: usize| else_index.is_none() && !exhaustive && Some(index) == last_reachable;
     let mapping_class = mapping_class_name(owner);
-    let (field, _) = facades.enum_switch(owner, enum_class, &entry_name_of(branches, temporary));
+    let field = facades.enum_field(owner, enum_class);
     // A named subject (`when (val x = e)`) is a variable: its slot is read after the mapping
     // (`getstatic; aload_1; invokevirtual ordinal`, probe `enumSub`). An unnamed subject in a slot is read
     // first and swapped under the mapping (`aload_0; getstatic; swap`, fixture `whenenum1a15u41i1`).
@@ -310,21 +339,16 @@ pub fn enum_when<'a>(
         .names
         .get(&temporary)
         .is_some_and(|name| !name.starts_with('<'));
-    if named && nullable {
-        // Not measured: a named nullable enum subject (`when (val x = e)` with `e: E?`).
-        return Err(
-            "15u41i1d: a when over a named nullable enum subject is not lowered yet (row 15u41i1d)"
-                .to_owned(),
-        );
-    }
     let get_mapping = Insn::Field(op::GETSTATIC, mapping_class, field, "[I".to_owned());
     // A nullable subject maps `null` to `-1` before the `ordinal()` call, so `ordinal()` is never called on
     // `null` (`dup; ifnonnull L; pop; iconst_m1; goto M; L: <mapped ordinal>; M:`). Derived from kotlinc output
     // (fixture `whennullenum15u41i1b`: `f`, `h`, `k`, `m`, `n3` property, `n4` call result, `n8`): the same for
     // a local, a property and a call result subject. No upstream rule cited (`SwitchGenerator` not fetched).
+    // A named nullable subject is read from its slot as an unnamed one is (`aload_1; dup; ifnonnull`, fixture
+    // `whennamednull15u41i1d`, derived from kotlinc output); only a named non-null subject reads the mapping first.
     let mapped = code.new_label();
     match slot {
-        Some(slot) if named => {
+        Some(slot) if named && !nullable => {
             code.insn(get_mapping);
             code.load(descriptor, slot);
         }
@@ -439,13 +463,4 @@ pub fn enum_when<'a>(
     }
     code.mark(end);
     Ok(())
-}
-
-/// The entry of the first condition of a `when` (its mapping is the enum's array, whichever entry).
-fn entry_name_of(branches: &[WhenBranch<'_>], subject: LocalId) -> String {
-    branches
-        .iter()
-        .flat_map(|branch| branch.conditions.iter())
-        .find_map(|condition| entry_condition(condition, subject).map(|(_, entry)| entry))
-        .unwrap_or_default()
 }

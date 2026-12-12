@@ -1564,6 +1564,11 @@ impl<'a> Module<'a> {
         )
     }
 
+    /// The field of an enum's array in the owner's mappings, for a `when` that names no entry.
+    pub fn enum_field(&self, owner: &str, enum_class: &str) -> String {
+        crate::enum_when::switch_field(&mut self.enum_mappings.borrow_mut(), owner, enum_class)
+    }
+
     /// The `$WhenMappings` class of an owner, when a `when` of it switches on an enum: added to the
     /// synthetic classes, so that the owner's `InnerClasses` names it.
     pub fn add_enum_mappings(&self, owner: &str) {

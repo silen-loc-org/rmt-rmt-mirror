@@ -21501,6 +21501,23 @@ fn when_expression<'a>(
         .flat_map(|branch| branch.conditions.iter())
         .find_map(|condition| crate::enum_when::entry_condition(condition, *temporary))
         .map(|(class, _)| class);
+    // A nullable enum subject whose only enum condition is `null` (`when (x) { null -> ..; else -> .. }`) maps
+    // through the enum's array too; an `else` alone does not (derived from kotlinc output: fixture
+    // `whennullonly15u41i1c`, and a probe with `else` only, which has no `ordinal()` call).
+    let enum_class = enum_class.or_else(|| {
+        let has_null = branches
+            .iter()
+            .flat_map(|branch| branch.conditions.iter())
+            .any(|condition| crate::enum_when::null_condition(condition, *temporary));
+        match value.ty() {
+            Type::Class { id, .. }
+                if has_null && is_nullable(&value.ty()) && facades.is_enum(&id.internal_name()) =>
+            {
+                Some(id.internal_name())
+            }
+            _ => None,
+        }
+    });
     let named_subject = code
         .names
         .get(temporary)
