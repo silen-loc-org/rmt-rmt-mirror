@@ -233,12 +233,6 @@ pub fn class<'a>(
         if interface_delegate(property) {
             // A `Delegates.observable` or `vetoable` `var` keeps its `ReadWriteProperty` in a field, with a getter
             // and a setter that call it with `null` as `thisRef` (derived from kotlinc output, probe `d1`).
-            if property.symbol.visibility == Visibility::Private {
-                return Err(format!(
-                    "{}: a private top-level `Delegates` property is not lowered yet (row 15r44a1a2d1)",
-                    property.symbol.name
-                ));
-            }
             if property.symbol.receiver.is_some() {
                 return Err(format!(
                     "{}: a top-level extension `Delegates` property is not lowered yet (row 15r44a1a2d2)",
@@ -507,6 +501,8 @@ pub fn class<'a>(
                 })
                 .transpose()?;
             let private = property.symbol.visibility == Visibility::Private;
+            // A private `ReadWriteProperty` delegate keeps its getter and setter, which the metadata lists (probe `rf`).
+            let hidden = private && !interface_delegate(property);
             let is_const = code::is_const_property(&property.symbol);
             Ok(kt_metadata::PackagePropertySignature {
                 flexible: code::flexible_type_ref(&[], &scope, &property.symbol.ty)?,
@@ -566,7 +562,7 @@ pub fn class<'a>(
                 mutable: property.symbol.is_var,
                 lateinit: property.symbol.is_lateinit,
                 setter: (property.symbol.is_var
-                    && (!private || code::has_custom_setter(&property.symbol))
+                    && (!hidden || code::has_custom_setter(&property.symbol))
                     && (!code::private_setter(&property.symbol)
                         || code::has_custom_setter(&property.symbol)))
                 .then(|| {
@@ -583,13 +579,14 @@ pub fn class<'a>(
                 },
                 delegated: property.delegate.is_some(),
                 delegate_descriptor: interface_delegate(property).then(|| READ_WRITE.to_owned()),
-                getter: ((!private || code::has_custom_getter(&property.symbol)) && !is_const)
-                    .then(|| {
+                getter: ((!hidden || code::has_custom_getter(&property.symbol)) && !is_const).then(
+                    || {
                         (
                             crate::mangle::getter_name(&property.symbol.name, &property.symbol.ty),
                             getter_descriptor,
                         )
-                    }),
+                    },
+                ),
             })
         })
         .collect::<Result<Vec<_>, String>>()?;
@@ -667,9 +664,13 @@ fn delegated_interface_accessor(
     let start = code.new_label();
     code.mark(start);
     let slot = setter.then(|| code.anonymous_parameter("<set-?>", descriptor, start));
+    // A private property's accessors have no parameter null check and no nullability annotation (derived from
+    // kotlinc output, probe `rf`, as row 15b's private functions).
+    let private = property.symbol.visibility == Visibility::Private;
     if let Some(slot) = slot {
         // The null check of a non-null reference value has no line (as in `property_setter`).
-        if nullability(&property.symbol.ty) == Some(NOT_NULL)
+        if !private
+            && nullability(&property.symbol.ty) == Some(NOT_NULL)
             && (descriptor.starts_with('L') || descriptor.starts_with('['))
         {
             code.insn(Insn::Var(op::ALOAD, i32::from(slot)));
@@ -733,9 +734,15 @@ fn delegated_interface_accessor(
             format!("(){descriptor}"),
         ),
     };
-    let annotation_class = nullability(&property.symbol.ty);
+    let annotation_class = nullability(&property.symbol.ty).filter(|_| !private);
+    // A private property's accessors are private static methods too (derived from kotlinc output, probe `rf`).
+    let access = if property.symbol.visibility == Visibility::Private {
+        op::ACC_PRIVATE | op::ACC_STATIC | op::ACC_FINAL
+    } else {
+        op::ACC_PUBLIC | op::ACC_STATIC | op::ACC_FINAL
+    };
     Ok(MethodNode {
-        access: op::ACC_PUBLIC | op::ACC_STATIC | op::ACC_FINAL,
+        access,
         name,
         descriptor: method_descriptor,
         signature: None,

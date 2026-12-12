@@ -4954,7 +4954,10 @@ pub fn expression<'a>(
             if matches!(symbol.ty, kt_front::types::Type::Param { .. })))
         && is_non_null_result(&expr.ty());
     let pushed = expression_lowered(code, facades, expr)?;
-    if generic_result && pushed == OBJECT_DESCRIPTOR {
+    // A discarded statement (`ms.removeAt(0)`) keeps the boxed `Result` it returns: kotlinc pops the `Object`
+    // without `checkcast; unbox-impl` (derived from kotlinc output, probe p24, row 15u39c5d).
+    let discarded = code.discarded_java_call == std::ptr::from_ref(expr) as usize;
+    if generic_result && !discarded && pushed == OBJECT_DESCRIPTOR {
         code.insn(Insn::Type(op::CHECKCAST, "kotlin/Result".to_owned()));
         code.insn(Insn::Method(
             op::INVOKEVIRTUAL,
@@ -12704,7 +12707,18 @@ fn package_property<'a>(
     let lateinit_getter =
         symbol.is_lateinit && symbol.visibility != kt_front::symbols::Visibility::Private;
     let computed = computed || lateinit_getter;
-    if delegated && symbol.visibility == kt_front::symbols::Visibility::Private {
+    // A `ReadWriteProperty` delegate (`Delegates.observable`) keeps its getter, which a private property has too (probe `rf`).
+    let interface = facades.is_interface_delegate(&facade, &symbol.name);
+    if interface
+        && symbol.visibility == kt_front::symbols::Visibility::Private
+        && code.owner != facade
+    {
+        return Err(format!(
+            "{}: a private top-level `Delegates` property read from another class is not lowered yet (row 15r44a1a2d1a)",
+            symbol.name
+        ));
+    }
+    if delegated && symbol.visibility == kt_front::symbols::Visibility::Private && !interface {
         // A private delegated property has no getter: its `Lazy` field is read, and its value unwrapped.
         code.insn(Insn::Field(
             op::GETSTATIC,
@@ -13178,6 +13192,17 @@ fn set_package_property<'a>(
     // before the accessors of the assigned value: it visits the assignment before its children, so
     // `count = count + 5` asks for `access$setCount$p` before `access$getCount$p` (fixture `accorder15r19q2`).
     // Kotlin: compiler/ir/backend.jvm/lower/src/org/jetbrains/kotlin/backend/jvm/lower/SyntheticAccessorLowering.kt:visitSetField
+    // A private `Delegates` property written from another class of its file needs kotlinc's `access$setX` (probe
+    // `cc`), which is not lowered: refused (row 15r44a1a2d1a).
+    if symbol.visibility == kt_front::symbols::Visibility::Private
+        && code.owner != facade
+        && facades.is_interface_delegate(&facade, &symbol.name)
+    {
+        return Err(format!(
+            "{}: a private top-level `Delegates` property written from another class is not lowered yet (row 15r44a1a2d1a)",
+            symbol.name
+        ));
+    }
     let through_setter = file == code.file
         && symbol.visibility == kt_front::symbols::Visibility::Private
         && code.owner != facade;
@@ -30542,6 +30567,18 @@ fn generic_text(
                 class_internal_name(ty)?
             };
             let declared = module.map(|module| module.class_variance(id).parameters);
+            // An `out` type parameter given `Nothing` (`Check<Nothing>` of `class Check<out T>`) is written
+            // raw, `LCheck;`, with no type argument (derived from kotlinc 2.4.21 output: fixture
+            // `nothingstr15u41c`, receiver and parameter `Check<Nothing>`).
+            let nothing_out = !reflect
+                && args.iter().enumerate().any(|(index, argument)| {
+                    matches!(argument, TypeArg::Type(_, argument) if is_nothing(argument))
+                        && declared.as_ref().and_then(|declared| declared.get(index))
+                            == Some(&Variance::Out)
+                });
+            if nothing_out && !args.is_empty() {
+                return Ok(format!("L{name};"));
+            }
             let mut text = format!("L{name}<");
             for (index, argument) in args.iter().enumerate() {
                 if reflect && index + 1 != args.len() {

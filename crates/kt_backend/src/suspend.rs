@@ -2726,6 +2726,7 @@ pub(crate) fn sequence_lambda<'a>(
             &name,
             &source_file,
             facades.line_count(code.file),
+            None,
         );
         crate::attach_source_map(&mut class, smap);
         facades.end_body(code.file, stash);

@@ -293,6 +293,9 @@ pub struct Module<'a> {
     companions: HashMap<String, (String, String)>,
     /// Compile-time constant values of `const val` properties in the module, keyed by `(owner, name)`.
     const_values: HashMap<(String, String), kt_asm::symbols::Constant>,
+    /// Top-level properties of the module delegated to a `ReadWriteProperty` (`Delegates.observable`), keyed by
+    /// `(facade, name)`: a private one is read through its getter, not its `Lazy` field (probe `rf`).
+    interface_delegates: HashSet<(String, String)>,
     /// Cached Java `static final` `ConstantValue` fields from classpath/JDK classes.
     java_const_values: RefCell<HashMap<(String, String), Option<kt_asm::symbols::Constant>>>,
     /// The first classpath class file that cannot be read (row 15r44c7d). A lookup that meets it
@@ -746,6 +749,18 @@ impl<'a> Module<'a> {
             }
             const_values.extend(found);
         }
+        let interface_delegates: HashSet<(String, String)> = check
+            .properties
+            .iter()
+            .enumerate()
+            .flat_map(|(file_index, properties)| {
+                properties
+                    .iter()
+                    .filter(|property| crate::facade::interface_delegate(property))
+                    .map(|property| (facades[file_index].clone(), property.symbol.name.clone()))
+                    .collect::<Vec<_>>()
+            })
+            .collect();
         let class_hierarchy: HashMap<String, (Vec<TypeParamId>, Vec<Type>)> = check
             .classes
             .iter()
@@ -834,6 +849,7 @@ impl<'a> Module<'a> {
                 .collect(),
             type_params: check.type_params.clone(),
             const_values,
+            interface_delegates,
             java_const_values: RefCell::new(HashMap::new()),
             classpath_error: RefCell::new(None),
             lambda_counts: RefCell::new(HashMap::new()),
@@ -1097,6 +1113,12 @@ impl<'a> Module<'a> {
     }
 
     /// The compile-time constant value of a `const val` property of this module, if known.
+    /// Whether a top-level property of the facade is delegated to a `ReadWriteProperty`.
+    pub fn is_interface_delegate(&self, facade: &str, name: &str) -> bool {
+        self.interface_delegates
+            .contains(&(facade.to_owned(), name.to_owned()))
+    }
+
     pub fn const_value(&self, owner: &str, name: &str) -> Option<kt_asm::symbols::Constant> {
         self.const_values
             .get(&(owner.to_owned(), name.to_owned()))

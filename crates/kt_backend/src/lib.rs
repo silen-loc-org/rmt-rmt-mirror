@@ -230,8 +230,9 @@ fn compile_pass<'a>(
             if let Ok(class) = &mut lowered {
                 shared.finalize_lambda_lines(index, class);
             }
-            // kotlinc writes no `SourceDebugExtension` for an object whose `Delegates` property is copied into its
-            // static initializer (probe `c1`, `Config`; the copy keeps its own map).
+            // An object whose `Delegates` property is copied into its static initializer leaves the copy's
+            // inlined lines out of its map (probes `c1` and `c3b`: the object's map keeps only its other
+            // inline calls, and has none when there are none; the copy keeps its own map).
             let static_copy = checked.symbol.kind == kt_front::symbols::ClassKind::Object
                 && checked.property_initializers.iter().any(|initialized| {
                     initialized
@@ -239,13 +240,16 @@ fn compile_pass<'a>(
                         .as_ref()
                         .is_some_and(|accessors| accessors.interface)
                 });
-            let smap = lowered
-                .as_ref()
-                .ok()
-                .filter(|_| !static_copy)
-                .and_then(|class| {
-                    source_map(&shared, index, &class.name, &source_file, file.lines)
-                });
+            let smap = lowered.as_ref().ok().and_then(|class| {
+                source_map(
+                    &shared,
+                    index,
+                    &class.name,
+                    &source_file,
+                    file.lines,
+                    static_copy.then_some("kotlin/properties/Delegates"),
+                )
+            });
             shared.end_body(index, stash);
             let mut class = lowered?;
             // The subclass of an enum entry with a body has the entry's constructor (`Op$PLUS(String, int)`).
@@ -372,7 +376,7 @@ fn compile_pass<'a>(
                 .ok()
                 .and_then(|opt| opt.as_ref())
                 .and_then(|impls| {
-                    source_map(&shared, index, &impls.name, &source_file, file.lines)
+                    source_map(&shared, index, &impls.name, &source_file, file.lines, None)
                 });
             shared.end_body(index, impls_stash);
             if let Some(mut impls) = impls_result? {
@@ -482,7 +486,7 @@ fn compile_pass<'a>(
         let smap = if static_copy {
             None
         } else {
-            source_map(&shared, index, &facade, &source_file, file.lines)
+            source_map(&shared, index, &facade, &source_file, file.lines, None)
         };
         attach_source_map(&mut class, smap);
         outputs.push(Output {
@@ -627,26 +631,51 @@ fn attach_source_map(class: &mut kt_asm::tree::ClassNode, smap: Option<String>) 
 /// The source map of a file's inlined code, which `SourceDebugExtension` holds: the lines of each
 /// inline function body (`Kotlin` stratum) and the call lines that they are inlined at
 /// (`KotlinDebug`), with the virtual lines that they map to. None when nothing is inlined.
+/// `omit` names a library facade whose inlined lines are left out of the map (an object's copied `Delegates`
+/// property), and its source file is dropped from the list; the other files are renumbered from `+ 2`.
 pub(crate) fn source_map(
     shared: &module::Module<'_>,
     file: usize,
     facade: &str,
     source_file: &str,
     lines: u32,
+    omit: Option<&str>,
 ) -> Option<String> {
-    let ranges = shared.ranges(file);
-    if ranges.is_empty() {
-        return None;
-    }
+    let mut ids: Vec<Option<u32>> = Vec::new();
     let mut files = String::new();
-    for (index, (name, library_facade)) in shared.sources(file).iter().enumerate() {
-        files.push_str(&format!("+ {} {name}\n{library_facade}\n", index + 2));
+    let mut next = 2;
+    for (name, library_facade) in shared.sources(file) {
+        if omit == Some(library_facade.as_str()) {
+            ids.push(None);
+            continue;
+        }
+        files.push_str(&format!("+ {next} {name}\n{library_facade}\n"));
+        ids.push(Some(next));
+        next += 1;
+    }
+    // The ranges of an omitted file are dropped; the others take their renumbered file.
+    let mut mapped: Vec<module::InlineRange> = shared
+        .ranges(file)
+        .into_iter()
+        .filter_map(|mut range| {
+            // File 1 is the source file itself, which is never omitted.
+            let id = match range.file {
+                1 => 1,
+                file => (file as usize)
+                    .checked_sub(2)
+                    .and_then(|index| ids.get(index).copied().flatten())?,
+            };
+            range.file = id;
+            Some(range)
+        })
+        .collect();
+    if mapped.is_empty() {
+        return None;
     }
     let mut text = format!(
         "SMAP\n{source_file}\nKotlin\n*S Kotlin\n*F\n+ 1 {source_file}\n{facade}\n{files}*L\n1#1,{lines}:1\n"
     );
     // The mappings of each source file come together, in the order of their output lines.
-    let mut mapped = ranges.clone();
     mapped.sort_by_key(|range| (range.file, range.virt));
     for range in &mapped {
         text.push_str(&format!(
