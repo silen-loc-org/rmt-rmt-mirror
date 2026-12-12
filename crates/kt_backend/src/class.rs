@@ -167,7 +167,7 @@ pub fn class<'a>(
         ));
     }
     // A `Delegates` property of a companion is lowered as `observable` or `vetoable` of a reference or primitive
-    // type (rows 15r44a1a2c2, 15r44a1a2c4); a `private` one is refused (row 15r44a1a2c9).
+    // type (rows 15r44a1a2c2, 15r44a1a2c4, 15r44a1a2c9 for `private`).
     if symbol.kind == ClassKind::Companion
         && checked.property_initializers.iter().any(|initialized| {
             initialized
@@ -3298,17 +3298,28 @@ fn companion_interface_getter(
     code.return_value(descriptor);
     let end = code.new_label();
     code.mark(end);
+    // A `private` property's getter is `private final` with no `NotNull` annotation (derived from kotlinc output,
+    // probe `comppriv15r44a1a2c9`, as `companion_delegated_getter`).
+    let private = property.visibility == kt_front::symbols::Visibility::Private;
     MethodNode {
-        access: op::ACC_PUBLIC | op::ACC_FINAL,
+        access: if private {
+            op::ACC_PRIVATE | op::ACC_FINAL
+        } else {
+            op::ACC_PUBLIC | op::ACC_FINAL
+        },
         name: getter.to_owned(),
         descriptor: format!("(){descriptor}"),
         signature: None,
         exceptions: Vec::new(),
         visible_annotations: Vec::new(),
-        invisible_annotations: nullability(&property.ty)
-            .map(annotation)
-            .into_iter()
-            .collect(),
+        invisible_annotations: if private {
+            Vec::new()
+        } else {
+            nullability(&property.ty)
+                .map(annotation)
+                .into_iter()
+                .collect()
+        },
         visible_parameter_annotations: Vec::new(),
         annotable_parameters: None,
         invisible_parameter_annotations: Vec::new(),
@@ -3375,7 +3386,11 @@ fn companion_interface_setter(
     let end = code.new_label();
     code.mark(end);
     MethodNode {
-        access: op::ACC_PUBLIC | op::ACC_FINAL,
+        access: if property.visibility == kt_front::symbols::Visibility::Private {
+            op::ACC_PRIVATE | op::ACC_FINAL
+        } else {
+            op::ACC_PUBLIC | op::ACC_FINAL
+        },
         name: crate::code::setter_name(&property.name),
         descriptor: format!("({descriptor})V"),
         signature: None,
@@ -3585,8 +3600,8 @@ const DELEGATED_PROPERTIES_DESC: &str = "[Lkotlin/reflect/KProperty;";
 const READ_WRITE_PROPERTY: &str = "Lkotlin/properties/ReadWriteProperty;";
 
 /// Whether a companion's `Delegates` properties are all lowered: `Delegates.observable` or `vetoable` of a type
-/// `interface_value_cast` accepts, public, with no `private` set (rows 15r44a1a2c2, 15r44a1a2c4). Derived from
-/// kotlinc output (probes `compdeleg15r44a1a2c2`, `compveto15r44a1a2c4`).
+/// `interface_value_cast` accepts, not with a `private set` (rows 15r44a1a2c2, 15r44a1a2c4, 15r44a1a2c9 for a `private`
+/// property). Derived from kotlinc output (probes `compdeleg15r44a1a2c2`, `compveto15r44a1a2c4`, `comppriv15r44a1a2c9`).
 fn companion_delegates_lowered(checked: &CheckedClass<'_>) -> bool {
     checked
         .property_initializers
@@ -3599,7 +3614,6 @@ fn companion_delegates_lowered(checked: &CheckedClass<'_>) -> bool {
         })
         .all(|(initialized, accessors)| {
             accessors.interface
-                && initialized.symbol.visibility != Visibility::Private
                 && !code::private_setter(&initialized.symbol)
                 && code::descriptor(&initialized.symbol.ty)
                     .is_ok_and(|d| interface_value_cast(&initialized.symbol.name, &d).is_ok())
@@ -7183,8 +7197,10 @@ fn companion_class<'a>(
                         },
                         setter_parameter: property.is_var.then(|| "<set-?>".to_owned()),
                         getter_flags: 0x40 | (visibility_bits(property.visibility) << 1),
-                        // A delegated property (`isDelegated`), with the `var` bits of a `var`.
-                        flags: 518
+                        // A delegated property (`isDelegated`), with the `var` bits of a `var` and its visibility
+                        // (a `private` one is `private`, derived from kotlinc output, probe `comppriv15r44a1a2c9`).
+                        flags: 512
+                            | (visibility_bits(property.visibility) << 1)
                             | (1 << 15)
                             | if property.is_var {
                                 IS_VAR_BIT | HAS_SETTER_BIT
@@ -7193,7 +7209,9 @@ fn companion_class<'a>(
                             },
                         name: property.name.clone(),
                         class_name: code::metadata_class(&property.ty)?,
-                        nullable: false,
+                        // The type as written: a `String?` is nullable in the metadata (row 15r44a1a2c7; derived
+                        // from kotlinc output, probe `compnull15r44a1a2c7`).
+                        nullable: code::is_marked_nullable(&property.ty),
                         alias: code::type_alias_ref(&[], &[], &property.ty)?,
                         extension: property.ty.is_extension_function(),
                         flexible: None,

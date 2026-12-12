@@ -4330,7 +4330,7 @@ fn expand_call<'a>(
     // In a method whose in-place pass is rejected (`code::inplace_blocked`), kotlinc stores every argument of an
     // `@InlineOnly` call, the receiver too (`m["b"] = 2` is `aload_0; astore_1; ldc "b"; astore_2; ..`).
     let copied_receiver = passed.len() > 1
-        && (library.inline_only && code::inplace_blocked(code)
+        && (library.inline_only && (code::inplace_blocked(code) || !code.operands.is_empty())
             || passed.iter().skip(1).any(|parameter| {
                 matches!(parameter, Passed::Value(value)
                     if !matches!(value, Expr::GetLocal { .. } | Expr::Const { .. }))
@@ -7652,7 +7652,13 @@ fn expand_call<'a>(
     if spill_top_level {
         code.spill_depth -= spill_width;
     }
-    reload_spills(code, &stack_spills, &result, spill_top_level);
+    // The result of a trailing unboxing is an `int` (`9 - xs.minOf { it }`): its store and load are `istore`/`iload`.
+    reload_spills(
+        code,
+        &stack_spills,
+        if trailing_unbox { "I" } else { &result },
+        spill_top_level,
+    );
     if line_after_reload {
         code.line_again(call_line);
     }

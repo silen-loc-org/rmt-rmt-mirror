@@ -2341,6 +2341,23 @@ impl<'s, 'a> Checker<'s, 'a> {
                     }
                 }
             }
+            // A lambda whose expected type is a bare variable (`T` of `listOf({ 1 }, { 2 })`, a vararg
+            // element) has no function type to check against: its own function type is a lower bound of
+            // the variable, as an argument's type is.
+            // Kotlin: compiler/fir/resolve/src/org/jetbrains/kotlin/fir/resolve/calls/stages/ArgumentCheckingProcessor.kt:createResolvedLambdaAtom
+            // (derived from kotlinc output: `listOf({ 1 }, { 2 })` is `List<() -> Int>`, row 15u41f2)
+            // Only a lambda whose parameters are all written has a type that is known without its expected type;
+            // a variable with an upper bound (`B` of `to` against an expected `Pair<_, (Int, Int) -> Int>`) is
+            // left to that bound, as before.
+            let written_inputs = lambda.parameters.iter().all(|parameter| {
+                matches!(parameter, ast::LambdaParameter::Name { ty: Some(_), .. })
+            });
+            let variable_target = (function_type.is_none()
+                && written_inputs
+                && inference
+                    .is_variable(&target)
+                    .is_some_and(|variable| !inference.has_upper_bound(variable)))
+            .then(|| target.clone());
             let target = inference.apply(&function_type.unwrap_or(target));
             let label = label.clone().or_else(|| Some(name.to_owned()));
             self.lambda_result_bound =
@@ -2401,6 +2418,9 @@ impl<'s, 'a> Checker<'s, 'a> {
                 // A lambda whose expected result is `T?` has that nullable result, whatever its
                 // body's type is (`generateSequence { 7 }` is `() -> Int?`, as kotlinc types it).
                 nullable_results.push((index, result));
+            }
+            if let Some(variable) = &variable_target {
+                inference.add_subtype(&lambda_expr.ty(), variable)?;
             }
             checked[index] = Some(lambda_expr);
         }

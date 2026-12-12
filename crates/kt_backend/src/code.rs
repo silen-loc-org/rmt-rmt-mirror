@@ -12105,20 +12105,10 @@ fn int_operation<'a>(
     if left != "I" {
         return Err("an Int operator over other types is not lowered yet".to_owned());
     }
-    // `minOf { }` or `maxOf { }` of the `Comparable` overload (result a type parameter) as the right operand: the
-    // expansion stores its erased result with `astore` while it pushes an `int` (VerifyError, probe `q3`:
-    // `9 - listOf(1, 3).minOf { it }`). `last { }` as the right operand is identical (fixture inlslots15u13a1). Left
-    // operand `maxOf { } + 9` is fine. Refused (row 15u41a2: kotlinc spills the left operand, probe `a9`).
-    if let Expr::Call { function, .. } = argument
-        && function.flags.inline
-        && matches!(function.name.as_str(), "minOf" | "maxOf")
-        && matches!(function.return_type, Type::Param { .. })
-    {
-        return Err(format!(
-            "an Int operator with the inline generic call `{}` as its right operand is not lowered yet (row 15u41a2)",
-            function.name
-        ));
-    }
+    // `minOf { }` or `maxOf { }` of the `Comparable` overload (result a type parameter) as the right operand, over a
+    // `List<Int>`: the receiver is copied to a local under the spilled left operand, and the body's `Int` result is
+    // stored with `istore` after its box is removed (`library.rs`: `expand_call`, `int_result`). Measured with kotlinc:
+    // fixture `spillop15u41a2` (row 15u41a2, rows 15u41a4).
     if line != 0 && expands_inline(receiver) {
         let mapped = code.map_line(line);
         code.line_mark(mapped);
@@ -13034,7 +13024,16 @@ fn set_source_property<'a>(
     let delegated = symbol
         .declaration
         .is_some_and(|declaration| declaration.delegate.is_some());
-    if (has_custom_setter(symbol) || lateinit_setter || delegated) && (inside || in_object) {
+    // A companion's own `private` delegated property is assigned by its private setter from inside the companion,
+    // with `invokespecial` and no `access$` (derived from kotlinc output, probe `comppriv15r44a1a2c9`: `bump` is
+    // `aload_0; aload_0; invokespecial getY; iconst_1; iadd; invokespecial setY`).
+    let companion_private_delegate = delegated
+        && symbol.visibility == kt_front::symbols::Visibility::Private
+        && code.this_class.as_deref() == Some(owner_name.as_str())
+        && facades.companion_of(&owner_name).is_some();
+    if (has_custom_setter(symbol) || lateinit_setter || delegated)
+        && (inside || in_object || companion_private_delegate)
+    {
         load_setter_receiver(code, facades, receiver, owner)?;
         let pushed = expression(code, facades, value)?;
         checkcast_parameter(code, value, &pushed, &symbol.ty)?;
@@ -22628,7 +22627,150 @@ pub fn expression_returning<'a>(
     {
         return if_value(code, facades, condition, then, otherwise, wanted, ty);
     }
+    // An elvis returned, or initializing a local, as a supertype of its own class casts each branch (kotlinc's
+    // `ifnull; checkcast; goto; pop; ldc; checkcast`; derived from kotlinc output, `nest` and `callRight` of fixture
+    // `elviscs15u41e4b`). An elvis passed as an argument keeps its one cast after the join, as before.
+    if let Expr::Elvis {
+        left, right, ty, ..
+    } = expr
+        && wanted.starts_with('L')
+        && wanted != OBJECT_DESCRIPTOR
+        && let Ok(own) = descriptor(ty)
+        && own.starts_with('L')
+        && own != wanted
+        && !elvis_has_safe_left(expr)
+    {
+        return elvis_value(code, facades, left, right, wanted, &own, None);
+    }
     expression(code, facades, expr)
+}
+
+/// Whether an elvis, or an elvis nested in it, has a safe call or a safe property read on a left side. Those keep the
+/// generic lowering, which the cast-per-branch lowering does not cover.
+fn elvis_has_safe_left(expr: &Expr<'_>) -> bool {
+    match expr {
+        Expr::Elvis { left, right, .. } => {
+            matches!(
+                left.as_ref(),
+                Expr::Call { safe: true, .. } | Expr::GetProperty { safe: true, .. }
+            ) || elvis_has_safe_left(left)
+                || elvis_has_safe_left(right)
+        }
+        _ => false,
+    }
+}
+
+/// `left ?: right` as a value of the supertype `wanted`: the non-null left value is cast on its path, the right value
+/// after its computation, and the join has no cast. Nested elvises on the right are lowered the same way. Derived from
+/// kotlinc output (fixture `elviscs15u41e4b`): `dup; ifnull; checkcast; goto; pop; <right>; checkcast`.
+// Kotlin: compiler/ir/backend.jvm/codegen/src/org/jetbrains/kotlin/backend/jvm/codegen/ExpressionCodegen.kt:visitWhen
+fn elvis_value<'a>(
+    code: &mut Code<'a>,
+    facades: &Module<'a>,
+    left: &Expr<'a>,
+    right: &Expr<'a>,
+    wanted: &str,
+    own: &str,
+    outer_end: Option<usize>,
+) -> Result<String, String> {
+    // `(a ?: b) ?: right` is tested as `a ?: (b ?: right)`: the first test is on `a` (derived from kotlinc output,
+    // `nest` of fixture `elviscs15u41e4b`).
+    if let Expr::Elvis {
+        left: first,
+        right: second,
+        ty,
+        line,
+    } = left
+        && descriptor(ty).is_ok_and(|d| d == own)
+    {
+        let inner = Expr::Elvis {
+            left: second.clone(),
+            right: Box::new(right.clone()),
+            ty: ty.clone(),
+            line: *line,
+        };
+        return elvis_value(code, facades, first, &inner, wanted, own, outer_end);
+    }
+    if matches!(
+        left,
+        Expr::Call { safe: true, .. } | Expr::GetProperty { safe: true, .. }
+    ) {
+        return Err(format!(
+            "line {}: an elvis of this left side as a {wanted} value is not lowered yet",
+            left.line()
+        ));
+    }
+    let start = expr_start_line(left);
+    if start != 0 {
+        code.line(start);
+    }
+    let inside_condition = std::mem::replace(&mut code.inside_condition, true);
+    let lowered = expression(code, facades, left);
+    code.inside_condition = inside_condition;
+    let left_descriptor = lowered?;
+    if left_descriptor != own {
+        return Err(format!(
+            "line {}: an elvis whose left side is erased is not lowered yet",
+            left.line()
+        ));
+    }
+    if start != 0 {
+        code.line(start);
+    }
+    let null = code.new_label();
+    let end = outer_end.unwrap_or_else(|| code.new_label());
+    code.op(op::DUP);
+    code.insn(Insn::Jump(op::IFNULL, null));
+    if left_descriptor != wanted {
+        code.insn(Insn::Type(
+            op::CHECKCAST,
+            wanted[1..wanted.len() - 1].to_owned(),
+        ));
+    }
+    code.insn(Insn::Jump(op::GOTO, end));
+    code.mark(null);
+    code.op(op::POP);
+    if right.line() != 0 {
+        code.line(right.line());
+    }
+    match right {
+        // A nested elvis on the right joins at this elvis's end, and casts its own branches.
+        Expr::Elvis {
+            left: inner_left,
+            right: inner_right,
+            ty,
+            ..
+        } if descriptor(ty).is_ok_and(|d| d == own) => {
+            elvis_value(
+                code,
+                facades,
+                inner_left,
+                inner_right,
+                wanted,
+                own,
+                Some(end),
+            )?;
+        }
+        _ => {
+            let right_descriptor = expression(code, facades, right)?;
+            if right_descriptor != wanted && !is_nothing(&right.ty()) {
+                if !right_descriptor.starts_with('L') {
+                    return Err(format!(
+                        "line {}: an elvis's right side is not a reference",
+                        right.line()
+                    ));
+                }
+                code.insn(Insn::Type(
+                    op::CHECKCAST,
+                    wanted[1..wanted.len() - 1].to_owned(),
+                ));
+            }
+        }
+    }
+    if outer_end.is_none() {
+        code.mark(end);
+    }
+    Ok(wanted.to_owned())
 }
 
 fn if_value<'a>(
@@ -25618,6 +25760,12 @@ fn statement_after<'a>(
                     code.return_value_at = std::ptr::from_ref::<Expr<'_>>(value) as usize;
                     let pushed = if array_call {
                         expression_value(code, facades, value)
+                    } else if let Expr::Elvis { .. } = value
+                        && let Some(declared) =
+                            code.types.get(id).and_then(|ty| descriptor(ty).ok())
+                    {
+                        // An elvis of a supertype declared for the local casts each branch (see `expression_returning`).
+                        expression_returning(code, facades, value, &declared)
                     } else {
                         expression(code, facades, value)
                     };

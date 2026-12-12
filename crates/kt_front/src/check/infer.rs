@@ -448,6 +448,13 @@ impl<'s, 'a> Inference<'s, 'a> {
         })
     }
 
+    /// Whether a variable has an upper bound (from an expected type, or a declared bound).
+    pub fn has_upper_bound(&self, variable: TypeParamId) -> bool {
+        self.variables
+            .get(&variable)
+            .is_some_and(|v| !v.upper.is_empty())
+    }
+
     /// Fixes a variable if it has some bound; a variable without any is left open.
     pub fn fix_if_constrained(&mut self, variable: TypeParamId) -> Result<(), String> {
         let constrained = self
