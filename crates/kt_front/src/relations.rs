@@ -365,8 +365,21 @@ impl Session<'_> {
                             } else if depth >= COMMON_SUPERTYPE_DEPTH {
                                 merged.push(TypeArg::Star);
                             } else {
+                                // A parameter declared `out` (`Function0<out R>`) has no projection in
+                                // kotlinc's metadata: the `out` is the declared variance (derived from
+                                // kotlinc output, `listOf({ 1 }, { null })` writes `Function0<Int?>`, row 15u41f4).
+                                let declared_out = self.class(id)?.is_some_and(|class| {
+                                    class.type_params.get(position).is_some_and(|p| {
+                                        self.type_param(*p).variance == Variance::Out
+                                    })
+                                });
+                                let projection = if declared_out {
+                                    Variance::Invariant
+                                } else {
+                                    Variance::Out
+                                };
                                 merged.push(TypeArg::Type(
-                                    Variance::Out,
+                                    projection,
                                     self.common_supertype_at(&all_types, depth + 1)?,
                                 ));
                             }

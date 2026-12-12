@@ -2242,6 +2242,7 @@ impl<'s, 'a> Checker<'s, 'a> {
         // against: it gets the variable's solved type once the call is fixed.
         let mut diverging: Vec<(usize, Type)> = Vec::new();
         let mut nullable_results: Vec<(usize, Type)> = Vec::new();
+        let mut variable_lambdas: Vec<(usize, Type)> = Vec::new();
         // The parameter types written in a lambda bound the expected ones as soon as the candidate
         // is resolved, before any lambda is analyzed: FIR adds the lambda's function type (written
         // parameter types, a fresh result) as a subtype of the parameter's type when it
@@ -2421,6 +2422,7 @@ impl<'s, 'a> Checker<'s, 'a> {
             }
             if let Some(variable) = &variable_target {
                 inference.add_subtype(&lambda_expr.ty(), variable)?;
+                variable_lambdas.push((index, variable.clone()));
             }
             checked[index] = Some(lambda_expr);
         }
@@ -2438,6 +2440,29 @@ impl<'s, 'a> Checker<'s, 'a> {
             let mut value = (**lambda).clone();
             if let Some((receiver, inputs, _)) = function_type_parts(&value.ty) {
                 let result = inference.apply(&result);
+                value.ty = Type::function(receiver, inputs, result.clone());
+                value.return_type = result;
+                checked[index] = Some(Expr::Lambda(Rc::new(value)));
+            }
+        }
+        // A lambda given for a bare variable takes the fixed function type's result when that is nullable: the
+        // lambdas of `listOf({ 1 }, { null })` return `Int?` (boxed), as kotlinc types them (derived from kotlinc
+        // output, row 15u41f4; a non-null result keeps the body's type, as `listOf({ 1 }, { "a" })` does).
+        for (index, variable) in variable_lambdas {
+            let Some(Expr::Lambda(lambda)) = &checked[index] else {
+                continue;
+            };
+            let Some((receiver, inputs, result)) = function_type_parts(&inference.apply(&variable))
+            else {
+                continue;
+            };
+            if !nullable_type(&result) {
+                continue;
+            }
+            let mut value = (**lambda).clone();
+            if let Some((_, _, own)) = function_type_parts(&value.ty)
+                && own != result
+            {
                 value.ty = Type::function(receiver, inputs, result.clone());
                 value.return_type = result;
                 checked[index] = Some(Expr::Lambda(Rc::new(value)));

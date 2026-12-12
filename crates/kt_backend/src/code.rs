@@ -18856,7 +18856,7 @@ fn call_member<'a>(
             super_of_interface = owner_is_interface(facades, id);
             (op::INVOKESPECIAL, id.internal_name())
         }
-        other => match erased_class(&other.ty()) {
+        other => match smart_cast_receiver_class(facades, other) {
             Some(id)
                 if owner_is_interface(facades, &id)
                     && matches!(&function.owner, Owner::Class(decl) if decl.internal_name() == "kotlin/Any") =>
@@ -29882,6 +29882,26 @@ fn source_chain_declares<'a>(facades: &Module<'a>, class: &ClassId, name: &str) 
         current = superclass.internal_name();
     }
     false
+}
+
+/// The class a member call on `receiver` is made on. A smart cast of a source class value to one of its
+/// supertypes keeps the value's own class: kotlinc calls `Duck.move` on `duck` after `duck is Walker`
+/// (`Duck : Walker`), whether `move` is inherited, overridden or a property, not `Walker.move`. Other
+/// receivers use their static type. Derived from kotlinc output (probe smartcall15u41i7).
+fn smart_cast_receiver_class(facades: &Module<'_>, receiver: &Expr) -> Option<ClassId> {
+    if let Expr::TypeOp {
+        operator: kt_front::fir::TypeOperator::SmartCast,
+        operand,
+        target,
+        ..
+    } = receiver
+        && let Type::Class { id, .. } = operand.ty()
+        && let Some(target) = erased_class(target)
+        && source_has_supertype(facades, &id, &target.internal_name())
+    {
+        return Some(id);
+    }
+    erased_class(&receiver.ty())
 }
 
 /// Whether a source class has the class `target` among its supertypes, directly or through source supertypes.

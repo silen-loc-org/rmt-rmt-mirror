@@ -3188,31 +3188,42 @@ fn companion_delegated_getter(
     getter: &str,
     descriptor: &str,
     public: bool,
+    in_interface: bool,
     facades: &Module<'_>,
 ) -> MethodNode {
-    // The outer class's accessor of its delegate field is requested here, when the getter is lowered, so it
-    // follows the members the companion asked for before (kotlinc's `SyntheticAccessorLowering`).
-    facades.request_member_at(
-        outer,
-        crate::access::Synthetic::CompanionField {
-            field: format!("{}$delegate", property.name),
-            descriptor: LAZY.to_owned(),
-        },
-        line,
-        false,
-    );
     let mut code = Code::default();
     let start = code.new_label();
     code.mark(start);
     code.this_local(companion, start);
     code.line(line);
-    code.insn(Insn::Method(
-        op::INVOKESTATIC,
-        outer.to_owned(),
-        format!("access$get{}$delegate$cp", capitalize_name(&property.name)),
-        format!("(){LAZY}"),
-        false,
-    ));
+    if in_interface {
+        // In an interface's companion the `Lazy` field is the companion's own `getstatic` (no accessor).
+        code.insn(Insn::Field(
+            op::GETSTATIC,
+            companion.to_owned(),
+            format!("{}$delegate", property.name),
+            LAZY.to_owned(),
+        ));
+    } else {
+        // The outer class's accessor of its delegate field is requested here, when the getter is lowered, so it
+        // follows the members the companion asked for before (kotlinc's `SyntheticAccessorLowering`).
+        facades.request_member_at(
+            outer,
+            crate::access::Synthetic::CompanionField {
+                field: format!("{}$delegate", property.name),
+                descriptor: LAZY.to_owned(),
+            },
+            line,
+            false,
+        );
+        code.insn(Insn::Method(
+            op::INVOKESTATIC,
+            outer.to_owned(),
+            format!("access$get{}$delegate$cp", capitalize_name(&property.name)),
+            format!("(){LAZY}"),
+            false,
+        ));
+    }
     delegate_value(&mut code, line, descriptor, None);
     let end = code.new_label();
     code.mark(end);
@@ -6903,19 +6914,19 @@ fn companion_class<'a>(
             "class {name}: a `private` `Delegates` property of a companion of an interface is not lowered yet (row 15r44a1a2c6b)"
         ));
     }
-    // A `lazy` (or user class) delegate of a companion of an interface takes the class companion's accessor path,
-    // which calls the outer interface's `access$` (not measured): refused (row 15r44a1a2c6a).
+    // A `lazy` delegate of a companion of an interface is `private static final Lazy` in the companion itself
+    // (derived from kotlinc output, probe `ifacecomplazy15r44a1a2c6a`). A user-class delegate is not measured: refused
+    // (row 15r44a1a2c6a).
     if interface_outer
         && checked.property_initializers.iter().any(|initialized| {
-            initialized.delegate.is_some()
-                && !initialized
-                    .delegate_accessors
-                    .as_ref()
-                    .is_some_and(|accessors| accessors.interface)
+            initialized
+                .delegate_accessors
+                .as_ref()
+                .is_some_and(|accessors| !accessors.interface)
         })
     {
         return Err(format!(
-            "class {name}: a `lazy` or user-class delegate of a companion of an interface is not lowered yet (row 15r44a1a2c6a)"
+            "class {name}: a user-class delegate of a companion of an interface is not lowered yet (row 15r44a1a2c6a)"
         ));
     }
     // The supertypes of a companion are `Any` and interfaces (`companion object : Factory<Foo>`), which the
@@ -7331,6 +7342,7 @@ fn companion_class<'a>(
                         &getter,
                         &descriptor,
                         public,
+                        interface_outer,
                         facades,
                     );
                     getter_method.signature =
@@ -7763,6 +7775,50 @@ fn companion_class<'a>(
     // A companion's `Delegates` properties are listed in its own `$$delegatedProperties`, its first field,
     // built in its `<clinit>` after the synthetic constructor (derived from kotlinc output, probe
     // `compdeleg15r44a1a2c2`: `Holder$Companion.$$delegatedProperties`, `MutablePropertyReference1Impl`).
+    // A `lazy` delegate of an interface's companion: `private static final Lazy<T> z$delegate`, after `$$INSTANCE`
+    // (derived from kotlinc output, probe `ifacecomplazy15r44a1a2c6a`). Mixed with a `Delegates` property it is not
+    // measured: refused.
+    if interface_outer {
+        let lazy_fields: Vec<_> = checked
+            .property_initializers
+            .iter()
+            .filter(|initialized| {
+                initialized.delegate.is_some() && initialized.delegate_accessors.is_none()
+            })
+            .collect();
+        if !lazy_fields.is_empty() {
+            let delegates_interface = checked.property_initializers.iter().any(|initialized| {
+                initialized
+                    .delegate_accessors
+                    .as_ref()
+                    .is_some_and(|accessors| accessors.interface)
+            });
+            if delegates_interface {
+                return Err(format!(
+                    "class {name}: a `lazy` delegate with a `Delegates` property of a companion of an interface is not lowered yet (row 15r44a1a2c6a)"
+                ));
+            }
+            let first = fields
+                .iter()
+                .position(|field| field.name == "$$INSTANCE")
+                .map_or(0, |index| index + 1);
+            for (offset, initialized) in lazy_fields.into_iter().enumerate() {
+                let descriptor = code::descriptor(&initialized.symbol.ty)?;
+                fields.insert(
+                    first + offset,
+                    FieldNode {
+                        access: op::ACC_PRIVATE | op::ACC_STATIC | op::ACC_FINAL,
+                        name: format!("{}$delegate", initialized.symbol.name),
+                        descriptor: LAZY.to_owned(),
+                        signature: Some(format!("Lkotlin/Lazy<{}>;", boxed_signature(&descriptor))),
+                        constant: None::<Constant>,
+                        visible_annotations: Vec::new(),
+                        invisible_annotations: vec![annotation(NOT_NULL)],
+                    },
+                );
+            }
+        }
+    }
     let delegates = user_delegate_entries(&checked.property_initializers)?;
     if !delegates.is_empty() {
         let delegated_properties = FieldNode {
