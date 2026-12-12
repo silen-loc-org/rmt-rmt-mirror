@@ -23676,6 +23676,14 @@ fn is_wide_inline_call(expr: &Expr<'_>) -> bool {
         && matches!(descriptor(&expr.ty()).as_deref(), Ok("J" | "D"))
 }
 
+/// Whether an expression is a constant that folds to a value with no side effect: a literal, a folded `String`
+/// call (`"x".length`) or a folded operation (`1 + 2`), the same folds the value is pushed with.
+pub(crate) fn is_pure_constant(expr: &Expr<'_>, facades: &Module<'_>) -> bool {
+    matches!(expr, Expr::Const { .. })
+        || folded_string_call(expr, facades).is_some()
+        || folded_call(expr, facades).is_some()
+}
+
 /// The `Unit` object, which has no effect when its value is not used.
 pub(crate) fn is_unit_object(expr: &Expr<'_>) -> bool {
     matches!(expr, Expr::Object { class, companion_of: None, .. } if class.internal_name() == "kotlin/Unit")
@@ -30249,6 +30257,20 @@ fn mentions_param(ty: &Type) -> bool {
     }
 }
 
+/// The check of a platform-typed result on the stack, which is kept: `dup; ldc "<name>(...)";
+/// Intrinsics.checkNotNullExpressionValue` (kotlinc's check of a platform value, as `iterator(...)` and `next(...)`).
+fn check_platform_result(code: &mut Code<'_>, name: &str) {
+    code.op(op::DUP);
+    code.insn(Insn::Ldc(Constant::String(name.to_owned())));
+    code.insn(Insn::Method(
+        op::INVOKESTATIC,
+        "kotlin/jvm/internal/Intrinsics".to_owned(),
+        "checkNotNullExpressionValue".to_owned(),
+        "(Ljava/lang/Object;Ljava/lang/String;)V".to_owned(),
+        false,
+    ));
+}
+
 /// A `for` over an `Iterable`, which calls its iterator, or over an array of references, which indexes
 /// it, as kotlinc compiles them. The loop variable is the element, cast to its class.
 #[allow(clippy::too_many_arguments)]
@@ -30306,6 +30328,29 @@ fn element_loop<'a>(
     code.line(line);
     let scope = code.open_scope();
     let ty = iterable.ty();
+    // The `next()` of a Java collection's iterator is platform typed, so kotlinc checks its result before the element
+    // is cast (`dup; ldc "next(...)"; checkNotNullExpressionValue`). That holds for `values`, `keys` and `entries` of
+    // a `HashMap`, `LinkedHashMap` or `TreeMap` receiver (the property is Kotlin's `MutableMap`, so the receiver's
+    // class decides), and for an `ArrayList` value, whose `iterator()` is checked too (`dup; ldc "iterator(...)"`).
+    // Derived from kotlinc output (probes `p1`, `a`, `c`, `d`, `e`, `g`, `i`, `j`); a `Map`, `MutableMap`, `List` or
+    // `Collection` receiver has no check.
+    let java_map_values = matches!(iterable,
+    Expr::GetProperty { property: kt_front::fir::PropertyTarget::Property(property), dispatch: Some(receiver), .. }
+        if matches!(property.name.as_str(), "values" | "keys" | "entries")
+            && erased_class(&receiver.ty()).is_some_and(|id| matches!(
+                id.internal_name().as_str(),
+                "java/util/HashMap" | "java/util/LinkedHashMap" | "java/util/TreeMap"
+            )));
+    let java_array_list = erased_class(&ty).is_some_and(|id| {
+        matches!(
+            id.internal_name().as_str(),
+            "java/util/ArrayList"
+                | "java/util/HashSet"
+                | "java/util/TreeSet"
+                | "java/util/LinkedList"
+        )
+    });
+    let platform_next = java_map_values || java_array_list;
     // A primitive array (`IntArray`, and a `vararg xs: Int`, which is an `int[]`) is indexed too.
     let primitive = descriptor(&ty)
         .ok()
@@ -30575,6 +30620,10 @@ fn element_loop<'a>(
                 "()Ljava/util/Iterator;".to_owned(),
                 interface,
             ));
+            // An `ArrayList`'s platform `iterator()` result is checked (`dup; ldc "iterator(...)"`), as its `next()`.
+            if java_array_list {
+                check_platform_result(code, "iterator(...)");
+            }
         }
         code.store(&iterator_descriptor, iterator);
         let head = code.here();
@@ -30621,6 +30670,9 @@ fn element_loop<'a>(
                 "()Ljava/lang/Object;".to_owned(),
                 true,
             ));
+            if platform_next {
+                check_platform_result(code, "next(...)");
+            }
         }
         // A primitive element is unboxed from its wrapper's supertype `Number` (or `Character`,
         // `Boolean`), as kotlinc does (`checkcast Number; intValue`).

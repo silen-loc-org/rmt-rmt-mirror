@@ -4107,7 +4107,14 @@ fn expand_call<'a>(
             .receiver
             .clone()
             .ok_or_else(|| format!("{}: a receiver is not declared", function.name))?;
-        descriptors.push(code::descriptor(&ty)?);
+        // A platform `Int!`/`Long!` receiver of an inline `let`/`also` is stored as its wrapper (see the push below).
+        let wrapper = index0_receiver_is_platform_wrapper(function, receiver)
+            .then(|| code::descriptor(&ty).map(|d| crate::lambda::boxed(&d)))
+            .transpose()?;
+        descriptors.push(match wrapper {
+            Some(boxed) => boxed,
+            None => code::descriptor(&ty)?,
+        });
         types.push(ty);
         passed.push(Passed::Value(receiver));
     }
@@ -4669,7 +4676,15 @@ fn expand_call<'a>(
         code.inline_only_argument = library.inline_only
             && !receiver_like_argument(receiver)
             && feeds_lambda(&library.code, slot_of[0]);
+        // A platform `Int!` receiver of an inline `let`/`also` keeps its wrapper: kotlinc stores the call's
+        // `Integer` in the lambda's parameter, read with `intValue` at each use (derived from kotlinc output,
+        // fixture platlet15r35aq12).
+        let platform_wrapper_receiver = index0_receiver_is_platform_wrapper(function, value);
+        if platform_wrapper_receiver {
+            code.keep_generic_wrapper = Some(std::ptr::from_ref(value) as usize);
+        }
         let pushed = expression(code, facades, value);
+        code.keep_generic_wrapper = None;
         code.no_return_line = false;
         code.defer_call_line = false;
         let mut pushed = pushed?;
@@ -4882,6 +4897,7 @@ fn expand_call<'a>(
         && receiver.is_some_and(|value| matches!(value.ty(), Type::Flexible(..)))
         && receiver
             .is_some_and(|value| code::descriptor(&value.ty()).is_ok_and(|d| d == "I" || d == "J"))
+        && !platform_wrapper_shape_is_identical(function, receiver, passed.last(), call_discarded)
     {
         return Err(format!(
             "a platform `Int!` receiver of `{}` is not lowered yet (row 15r35aq12)",
@@ -6255,6 +6271,7 @@ fn expand_call<'a>(
     if function.name == "also"
         && primitive_let_receiver
         && let Some(Passed::Value(value)) = passed.first()
+        && !index0_receiver_is_platform_wrapper(function, value)
         && let Ok(prim) = code::descriptor(&value.ty())
     {
         retyped.insert(0, prim);
@@ -8798,6 +8815,71 @@ struct LambdaHints<'h> {
     declared_result: Option<String>,
 }
 
+/// Whether an inline `let` or `also` receiver is a platform `Int!`/`Long!` value that kotlinc keeps as its wrapper.
+fn index0_receiver_is_platform_wrapper(function: &FunctionSymbol, value: &Expr<'_>) -> bool {
+    function.flags.inline
+        && matches!(function.name.as_str(), "let" | "also")
+        && matches!(value.ty(), Type::Flexible(..))
+        && code::descriptor(&value.ty()).is_ok_and(|d| d == "I" || d == "J")
+}
+
+/// Whether an inline `let`/`also` on a platform `Int!`/`Long!` receiver is one of the shapes measured identical with
+/// kotlinc (fixture `platlet15r35aq12`, probes in `target/probe/grid`): a call receiver, with `let` whose body is one
+/// `it op const` or a template with one `it`, and `also` with an empty body. Other shapes are refused: kotlinc adds a
+/// `checkNotNull` on the parameter when it is read twice or passed as an argument, and returns it bare differently.
+fn platform_wrapper_shape_is_identical(
+    function: &FunctionSymbol,
+    receiver: Option<&Expr<'_>>,
+    last: Option<&Passed<'_, '_>>,
+    call_discarded: bool,
+) -> bool {
+    let Some(Expr::Call { .. }) = receiver else {
+        return false;
+    };
+    let Some(Passed::Lambda(lambda)) = last else {
+        return false;
+    };
+    let body: &Expr = match lambda.body.as_ref() {
+        Expr::Block { statements, .. } if statements.len() == 1 => match &statements[0] {
+            Statement::Expr(value) => value,
+            _ => return false,
+        },
+        other => other,
+    };
+    match function.name.as_str() {
+        "let" => {
+            let Some(&parameter) = lambda.parameters.first() else {
+                return false;
+            };
+            let is_it = |expr: &Expr| matches!(expr, Expr::GetLocal { id, .. } if *id == parameter);
+            match body {
+                Expr::Call {
+                    function: operator,
+                    dispatch: Some(dispatch),
+                    args,
+                    ..
+                } => {
+                    matches!(operator.name.as_str(), "plus" | "minus" | "times")
+                        && is_it(dispatch)
+                        && matches!(args.as_slice(), [Argument::Value(Expr::Const { .. })])
+                }
+                Expr::Template { parts, .. } => {
+                    parts.iter().filter(|part| is_it(part)).count() == 1
+                        && parts
+                            .iter()
+                            .all(|part| is_it(part) || matches!(part, Expr::Const { .. }))
+                }
+                _ => false,
+            }
+        }
+        "also" => {
+            call_discarded
+                && matches!(body, Expr::Block { statements, .. } if statements.is_empty())
+        }
+        _ => false,
+    }
+}
+
 /// Inlines a lambda literal whose parameter is on the stack: its parameter is stored in a slot, and
 /// the body runs with the marker `$i$a` of the call. The value of the body is boxed unless the
 /// library unboxes it right after the call, which is then left out. Returns how many of the following
@@ -8867,9 +8949,22 @@ fn inline_lambda_body<'a>(
         }
         lambda.parameters.clone()
     };
+    // A platform `Int!`/`Long!` parameter of an inline `let`/`also` (the receiver, `it`) is the lambda's wrapper: kotlinc
+    // stores it as `Integer` and reads it with `intValue` at each use (derived from kotlinc output, platlet15r35aq12).
     let descriptors = parameters
         .iter()
-        .map(code::descriptor)
+        .enumerate()
+        .map(|(index, ty)| match code::descriptor(ty) {
+            Ok(d)
+                if index == 0
+                    && matches!(callee, "let" | "also")
+                    && matches!(ty, Type::Flexible(..))
+                    && (d == "I" || d == "J") =>
+            {
+                Ok(crate::lambda::boxed(&d))
+            }
+            other => other,
+        })
         .collect::<Result<Vec<_>, _>>()?;
     // A primitive receiver is lowered only for `run` (its receiver goes straight into the lambda's slot, see
     // `primitive_let_receiver`); other inline functions with a primitive receiver are refused (row 15u22c6).
@@ -10034,6 +10129,19 @@ fn lambda_body_value<'a>(
                 )?;
                 code.statement_increment = false;
                 code.inline_tail_increment = false;
+                return Ok("V".to_owned());
+            }
+            // A constant tail of a `Unit` lambda (`observable { _, o, n -> println(o); 1 }`, `forEach { println(it); 7 }`)
+            // writes no value: kotlinc writes one `nop` on the constant's line in its place, then the body's end.
+            // Only a copy of a library class or a discarded call (`lambda_discarded`) qualifies: `require { "neg" }`
+            // consumes its value inside the library body. `run { ..; 5 }` (an `Int` result) is not handled (row 15u41k5a2).
+            // Derived from kotlinc output, probe `obsconst15u41k5a`.
+            if is_unit_result(lambda)
+                && (code.lambda_discarded || code.line_map.is_some())
+                && crate::code::is_pure_constant(value, facades)
+            {
+                code.line(value.line());
+                code.op(op::NOP);
                 return Ok("V".to_owned());
             }
             // A safe call that ends a `Unit` lambda is coerced to `Unit`: kotlinc lowers it as a

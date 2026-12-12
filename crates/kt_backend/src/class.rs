@@ -6307,7 +6307,7 @@ fn property_static_bridges<'a>(
     code.return_value(&descriptor);
     let end = code.new_label();
     code.mark(end);
-    let mut methods = vec![method(
+    let mut getter_node = method(
         op::ACC_PUBLIC | op::ACC_STATIC | op::ACC_FINAL,
         &getter,
         format!("(){descriptor}"),
@@ -6318,7 +6318,11 @@ fn property_static_bridges<'a>(
             .into_iter()
             .collect(),
         Vec::new(),
-    )];
+    );
+    // The generic `Signature` of a type with type arguments, as the companion's own getter (row 15r44a5b2).
+    getter_node.signature = generic_property_signature(&property.ty, &[], facades)?
+        .map(|signature| format!("(){signature}"));
+    let mut methods = vec![getter_node];
     if property.is_var {
         let setter = format!("{}{suffix}", crate::code::setter_name(&property.name));
         let mut code = Code::default();
@@ -6343,7 +6347,7 @@ fn property_static_bridges<'a>(
         code.op(op::RETURN);
         let end = code.new_label();
         code.mark(end);
-        methods.push(method(
+        let mut setter_node = method(
             op::ACC_PUBLIC | op::ACC_STATIC | op::ACC_FINAL,
             &setter,
             format!("({descriptor})V"),
@@ -6356,7 +6360,10 @@ fn property_static_bridges<'a>(
                     .into_iter()
                     .collect(),
             ],
-        ));
+        );
+        setter_node.signature = generic_property_signature(&property.ty, &[], facades)?
+            .map(|signature| format!("({signature})V"));
+        methods.push(setter_node);
     }
     Ok(methods)
 }
@@ -7204,13 +7211,11 @@ fn companion_class<'a>(
             "companion {name}: a setter with a body of a private companion property, or of a `private set`, is not lowered yet (row 15r44a5a1)"
         ));
     }
-    if let Some(property) = symbol.properties.iter().find(|property| {
+    if symbol.properties.iter().any(|property| {
         jvm_static_property(property) && !jvm_static_supported(checked, property, interface_outer)
     }) {
         let row = if interface_outer {
             "15r44a5b3"
-        } else if code::has_type_arguments(&property.ty) {
-            "15r44a5b2"
         } else {
             "15r44a5b1"
         };
@@ -8004,6 +8009,10 @@ fn companion_class<'a>(
                     } else if has_const_init {
                         518 | HAS_CONSTANT_BIT
                     } else if property.is_var {
+                        518
+                    } else if jvm_static {
+                        // A `@JvmStatic` `val` with no constant is not the default (`0`) once it has `HAS_ANNOTATIONS`:
+                        // kotlinc writes `519` (derived from kotlinc output, fixture `jvmstaticgen15r44a5b2`).
                         518
                     } else {
                         0
@@ -10785,9 +10794,9 @@ fn jvm_static_property(property: &kt_front::symbols::PropertySymbol<'_>) -> bool
     })
 }
 
-/// Whether a `@JvmStatic` property of a companion is lowered: a public plain property (a backing field,
-/// no receiver, not `const`, `@JvmField` or delegated, no type arguments: their `Signature` is not written
-/// yet) of a class, not of an interface's companion.
+/// Whether a `@JvmStatic` property of a companion is lowered: a plain property (a backing field, no receiver,
+/// not `const`, `@JvmField` or delegated) of a class, not of an interface's companion. A type with type
+/// arguments gets the generic `Signature` of its forwarders (`property_static_bridges`, row 15r44a5b2).
 fn jvm_static_supported(
     checked: &CheckedClass<'_>,
     property: &kt_front::symbols::PropertySymbol<'_>,
@@ -10801,7 +10810,6 @@ fn jvm_static_supported(
         // An `internal` property's accessors carry the module name and are written with `0` flags (row 15r44a5b1a).
         && !code::has_custom_setter(property)
         && !code::private_setter(property)
-        && !code::has_type_arguments(&property.ty)
         && delegate_of(checked, &property.name).is_none()
 }
 
