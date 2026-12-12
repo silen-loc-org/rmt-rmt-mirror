@@ -635,8 +635,7 @@ fn expand_with<'a>(
             _ => body.end_line,
         };
         let end_line = code.map_line(closing);
-        code.line_forced(end_line);
-        code.op(op::NOP);
+        code.line_end_nop(end_line);
         // A lambda with a nested inline call with jumps, whose value is cast after a `null` merge, ends with a
         // second `nop` (`g2 { p.pick(bindings) }`): kotlinc writes no line before that cast.
         // Derived from kotlinc output: `runinl15s1i` (function `v4`).

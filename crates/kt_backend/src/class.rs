@@ -1515,6 +1515,24 @@ pub fn class<'a>(
     } else {
         None
     };
+    // The companion's statics (its `<clinit>` and the lambdas of its delegates) are built before the forwarders:
+    // kotlinc writes the outer class's delegate lambda before the `@JvmStatic` forwarders of a delegated property
+    // (derived from kotlinc output, fixture `jvmstaticdel15r44a5b1`).
+    let mut companion_parts = match companion {
+        Some(companion_checked) if !companion_field_init.is_empty() => {
+            let delegates = user_delegate_entries(&checked.property_initializers)?;
+            Some(companion_statics(
+                checked,
+                companion_checked,
+                facades,
+                &delegates,
+            )?)
+        }
+        _ => None,
+    };
+    if let Some((_, lambdas, _)) = companion_parts.as_mut() {
+        methods.extend(std::mem::take(lambdas));
+    }
     // The static bridges of a companion's `@JvmStatic` members come before the bridges of overrides,
     // which kotlinc makes later (`Uri.of` before `compareTo(Object)`).
     if let Some(companion_checked) = companion {
@@ -1677,11 +1695,11 @@ pub fn class<'a>(
     };
     if let Some((companion_name, field)) = companion_field_init.first() {
         match companion {
-            Some(companion_checked) => {
-                let (statics, accessors, initializer) =
-                    companion_statics(checked, companion_checked, facades, companion_delegates)?;
+            Some(_) => {
+                let (statics, _, initializer) = companion_parts
+                    .take()
+                    .ok_or_else(|| format!("{name}: a companion's statics are expected"))?;
                 fields.extend(statics);
-                methods.extend(accessors);
                 methods.push(initializer);
             }
             None => methods.push(companion_initializer(
@@ -6690,9 +6708,11 @@ fn companion_statics<'a>(
         if let Some(delegate) = &initialized.delegate {
             delegate_descriptor(&property.name, delegate)?;
             let field = format!("{}$delegate", property.name);
+            // The type argument of `Lazy<T>` is boxed: `Lazy<Ljava/lang/Integer;>` for an `Int` (derived from
+            // kotlinc output, fixture `jvmstaticdel15r44a5b1`).
             let argument = match generic_property_signature(&property.ty, &[], facades)? {
                 Some(signature) => signature,
-                None => code::descriptor(&property.ty)?,
+                None => boxed_signature(&code::descriptor(&property.ty)?),
             };
             statics.push(FieldNode {
                 access: op::ACC_PRIVATE | op::ACC_STATIC | op::ACC_FINAL,
@@ -7202,11 +7222,17 @@ fn companion_class<'a>(
             "companion {name}: a setter with a body of a private companion property, or of a `private set`, is not lowered yet (row 15r44a5a1)"
         ));
     }
-    if symbol.properties.iter().any(|property| {
+    if let Some(property) = symbol.properties.iter().find(|property| {
         jvm_static_property(property) && !jvm_static_supported(checked, property, interface_outer)
     }) {
+        // A `private` delegated one needs the companion's `access$getX` and the outer class's private getter, which
+        // is not lowered yet (derived from kotlinc output, probe `pa`).
         let row = if interface_outer {
             "15r44a5b3"
+        } else if property.visibility == Visibility::Private
+            && delegate_of(checked, &property.name).is_some()
+        {
+            "15r44a5b1b"
         } else {
             "15r44a5b1"
         };
@@ -7602,6 +7628,14 @@ fn companion_class<'a>(
                             ),
                         });
                     }
+                    // A `@JvmStatic` delegated property's annotations method follows its accessors (kotlinc: `getO`,
+                    // `setO`, `getO$annotations`; derived from kotlinc output, fixture `jvmstaticdel15r44a5b1`).
+                    if jvm_static_property(property) {
+                        group.push(property_annotations_method(
+                            &getter,
+                            property.visibility == Visibility::Private,
+                        ));
+                    }
                     member_methods.push((
                         member_key(line, property_order(checked, &property.name)),
                         group,
@@ -7645,7 +7679,8 @@ fn companion_class<'a>(
                                 IS_VAR_BIT | HAS_SETTER_BIT
                             } else {
                                 0
-                            },
+                            }
+                            | i32::from(jvm_static_property(property)),
                         name: property.name.clone(),
                         class_name: code::metadata_class(&property.ty)?,
                         // The type as written: a `String?` is nullable in the metadata (row 15r44a1a2c7; derived
@@ -7656,7 +7691,7 @@ fn companion_class<'a>(
                         flexible: None,
                         backing_field_annotations: Vec::new(),
                         jvm_flags: 0,
-                        getter_name: getter,
+                        getter_name: getter.clone(),
                         getter_descriptor: format!("(){descriptor}"),
                         setter_name: if property.is_var {
                             crate::code::setter_name(&property.name)
@@ -7668,8 +7703,13 @@ fn companion_class<'a>(
                         } else {
                             String::new()
                         },
-                        annotations: Vec::new(),
-                        synthetic_method: None,
+                        annotations: if jvm_static_property(property) {
+                            vec![kt_metadata::MetaAnnotation::new("kotlin/jvm/JvmStatic")]
+                        } else {
+                            Vec::new()
+                        },
+                        synthetic_method: jvm_static_property(property)
+                            .then(|| format!("{getter}$annotations")),
                     });
                     continue;
                 }
@@ -7727,7 +7767,8 @@ fn companion_class<'a>(
                             514
                         } else {
                             518
-                        } | (1 << 15),
+                        } | (1 << 15)
+                            | i32::from(jvm_static_property(property)),
                         name: property.name.clone(),
                         class_name: code::metadata_class(&property.ty)?,
                         nullable: false,
@@ -7736,12 +7777,17 @@ fn companion_class<'a>(
                         flexible: None,
                         backing_field_annotations: Vec::new(),
                         jvm_flags: 0,
-                        getter_name: getter,
+                        getter_name: getter.clone(),
                         getter_descriptor: format!("(){descriptor}"),
                         setter_name: String::new(),
                         setter_descriptor: String::new(),
-                        annotations: Vec::new(),
-                        synthetic_method: None,
+                        annotations: if jvm_static_property(property) {
+                            vec![kt_metadata::MetaAnnotation::new("kotlin/jvm/JvmStatic")]
+                        } else {
+                            Vec::new()
+                        },
+                        synthetic_method: jvm_static_property(property)
+                            .then(|| format!("{getter}$annotations")),
                     });
                     continue;
                 }
@@ -10802,7 +10848,8 @@ fn jvm_static_supported(
         // An `internal` property's accessors carry the module name and are written with `0` flags (row 15r44a5b1a).
         && !code::has_custom_setter(property)
         && !code::private_setter(property)
-        && delegate_of(checked, &property.name).is_none()
+        // A private delegated one is refused (row 15r44a5b1b).
+        && !(property.visibility == Visibility::Private && delegate_of(checked, &property.name).is_some())
 }
 
 fn computed_property(

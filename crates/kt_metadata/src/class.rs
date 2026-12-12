@@ -291,14 +291,8 @@ fn property_message(strings: &mut StringTable, property: &PropertySignature) -> 
     // The setter's names are numbered after the getter's, before the field's.
     let setter = (!property.setter_name.is_empty())
         .then(|| method_signature(strings, &property.setter_name, &property.setter_descriptor));
-    // The annotations are numbered after the setter, and written in field 14 (sorted by the field number).
-    for annotation in &property.annotations {
-        message.message(
-            FIELD_PROPERTY_ANNOTATION,
-            annotation_message(strings, annotation),
-        );
-    }
-    // The field's name is the property's, which kotlinc leaves out.
+    // The field's name is the property's, which kotlinc leaves out. A delegate's field (`name$delegate`) is numbered
+    // before the annotations (derived from kotlinc output, fixture `jvmstaticdel15r44a5b1`).
     let field = match &property.field_descriptor {
         Some(descriptor) => {
             let mut field = Message::new();
@@ -313,6 +307,13 @@ fn property_message(strings: &mut StringTable, property: &PropertySignature) -> 
         }
         None => Message::new(),
     };
+    // The annotations are numbered after the setter and the field, and written in field 14 (sorted by the field number).
+    for annotation in &property.annotations {
+        message.message(
+            FIELD_PROPERTY_ANNOTATION,
+            annotation_message(strings, annotation),
+        );
+    }
     let mut jvm = Message::new();
     if property.has_field {
         jvm.message(FIELD_PROPERTY_SIGNATURE_FIELD, field);

@@ -4041,6 +4041,20 @@ fn same_capture(a: &kt_front::fir::Capture, b: &kt_front::fir::Capture) -> bool 
     }
 }
 
+/// Whether an inline lambda of the call hoists a captured local of an anonymous object into a slot of its own
+/// (`captured_fields`). kotlinc then stores the receiver uncast and casts the lambda's copy after the hoist
+/// (derived from kotlinc output, probe `sharedinc15r44g3b`: `aload_0; astore_1; aload_0; getfield $x; istore_2;
+/// aload_1; checkcast; astore_3`). Row 15r44g3b2.
+fn lambda_hoists_captured(code: &Code<'_>, lambdas: &HashMap<u32, Rc<Lambda<'_>>>) -> bool {
+    !code.in_reference
+        && code.this_class.is_some()
+        && lambdas.values().any(|lambda| {
+            lambda.captures.iter().any(|capture| {
+                matches!(capture, kt_front::fir::Capture::Local { id, .. } if code.captured_fields.contains_key(id))
+            })
+        })
+}
+
 fn expand_call<'a>(
     code: &mut Code<'a>,
     facades: &Module<'a>,
@@ -5478,7 +5492,8 @@ fn expand_call<'a>(
                     } if pushed.starts_with('L')
                         && pushed != OBJECT
                         && erasure == OBJECT
-                        && function.receiver.is_none() =>
+                        && function.receiver.is_none()
+                        && !lambda_hoists_captured(code, &lambda_slots) =>
                     {
                         code.insn(Insn::Type(
                             op::CHECKCAST,
@@ -5500,7 +5515,8 @@ fn expand_call<'a>(
                         && function.receiver.is_some()
                         && !lambda_slots.is_empty()
                         && loads.get(&slot_of[index]) == Some(&1)
-                        && !returns_receiver(&library.code, Some(slot_of[index])) =>
+                        && !returns_receiver(&library.code, Some(slot_of[index]))
+                        && !lambda_hoists_captured(code, &lambda_slots) =>
                     {
                         code.insn(Insn::Type(
                             op::CHECKCAST,
@@ -5972,6 +5988,8 @@ fn expand_call<'a>(
     // before the body's locals, and the lambda reads the temporary.
     // Kotlin: compiler/ir/backend.jvm/codegen/src/org/jetbrains/kotlin/backend/jvm/codegen/IrInlineCodegen.kt:genValueAndPut
     let mut bound_values: Vec<LocalId> = Vec::new();
+    // The hoisted `Ref` cells that the body marks as shared locals, unmarked when the body ends (row 15r44g3b2).
+    let mut hoisted_cells: Vec<LocalId> = Vec::new();
     // The slot after the bound values, where an inlined lambda's frame starts at the earliest.
     let mut bound_end: u16 = 0;
     // A bound reference's receiver field is read into a temporary first (`aload_0; getfield; astore`), before
@@ -6047,6 +6065,12 @@ fn expand_call<'a>(
                     descriptor.clone(),
                 ));
                 code.store(&descriptor, slot);
+                // A hoisted `Ref` cell is a shared local of the body: its reads and writes go through `element`
+                // (derived from kotlinc output, probe `sharedinc15r44g3b`). Row 15r44g3b2.
+                if code::is_cell(&descriptor) && !code.shared_locals.contains(id) {
+                    code.shared_locals.insert(*id);
+                    hoisted_cells.push(*id);
+                }
                 code.slots.insert(*id, (slot, descriptor));
                 bound_values.push(*id);
                 bound_end = bound_end.max(slot + width as u16);
@@ -7995,6 +8019,9 @@ fn expand_call<'a>(
     }
     for id in bound_values {
         code.slots.remove(&id);
+    }
+    for id in hoisted_cells {
+        code.shared_locals.remove(&id);
     }
     code.expansion_inline_only = library.inline_only && !value_nop;
     // The load that ends a discarded `Unit` expansion becomes a `nop`: kotlinc loads it and pops it, and

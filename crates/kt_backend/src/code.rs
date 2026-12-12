@@ -697,6 +697,9 @@ pub struct Code<'a> {
     /// The parameters of a lambda converted to a Java SAM method, which are platform types though the
     /// front end gives them a non-null type (`check_platform_local`).
     pub(crate) platform_parameters: HashSet<LocalId>,
+    /// The loop variables of a primitive element of a Java collection (`for (v in arrayList)` over `ArrayList<Int>`),
+    /// stored unboxed in a primitive slot; `println` reads them in place (`println`).
+    pub(crate) unboxed_loop_locals: HashSet<LocalId>,
     /// The parameters of a lambda that the lambda checks on entry (`checkNotNullParameter`): they are
     /// non-null in the method, so a load of them is not a platform check (`check_platform_local`).
     pub(crate) entry_checked_parameters: HashSet<LocalId>,
@@ -1205,6 +1208,32 @@ impl<'a> Code<'a> {
     pub fn line_forced(&mut self, line: u32) {
         let label = self.here();
         self.lines.push((label, line));
+    }
+
+    /// The `nop` that ends an inlined body on `line`. When the last line entry is on the same line and only
+    /// `nop`s follow it, kotlinc writes no second entry: the `nop` is optional, and the line-range cleanup
+    /// drops it. Derived from kotlinc output: probe `myinl15r35aq12b2` (`fun p1(n: Int): Int { myInl { }; return 9 }`
+    /// with a one-line `inline fun myInl(f: () -> Unit) { f() }` has two `nop`s, not three).
+    pub fn line_end_nop(&mut self, line: u32) {
+        let last = self.lines.last().copied();
+        let entry = last.and_then(|(label, entry_line)| {
+            self.insns
+                .iter()
+                .rposition(|insn| matches!(insn, Insn::Label(at) if *at == label))
+                .map(|index| (index, entry_line))
+        });
+        let merged = entry.is_some_and(|(index, entry_line)| {
+            entry_line == line
+                && self.insns[index + 1..]
+                    .iter()
+                    .all(|insn| matches!(insn, Insn::Label(_) | Insn::Op(op::NOP | OPTIONAL_NOP)))
+        });
+        if merged {
+            self.optional_nop_op();
+        } else {
+            self.line_forced(line);
+            self.op(op::NOP);
+        }
     }
 
     /// A line at the current position that replaces the line entry the expansion wrote at the same
@@ -14886,7 +14915,7 @@ fn increment_local<'a>(
     let delta: i32 = if function == "inc" { 1 } else { -1 };
     if is_cell(&descriptor) {
         return Err(format!(
-            "line {line}: increment of a shared local in an inlined lambda of an anonymous object is not lowered yet (row 15r44g3b)"
+            "line {line}: increment of a shared local in an inlined lambda of an anonymous object is not lowered yet (row 15r44g3b3)"
         ));
     }
     if !matches!(descriptor.as_str(), "I" | "J" | "D" | "F" | "S" | "B" | "C") {
@@ -20079,7 +20108,11 @@ fn println<'a>(
         && !(matches!(value.ty(), Type::Flexible(..))
             && descriptor(&value.ty()).is_ok_and(|d| !d.starts_with('L'))
             // A local a generic member's result made non-null (`val g = al.get(1)`) is an `int`, not a platform value.
-            && !matches!(value, Expr::GetLocal { id, .. } if matches!(code.types.get(id), Some(Type::Class { nullable: false, .. }))))
+            && !matches!(value, Expr::GetLocal { id, .. } if matches!(code.types.get(id), Some(Type::Class { nullable: false, .. })))
+            // A loop variable of a primitive element of a Java collection (`for (v in arrayList)` over `ArrayList<Int>`)
+            // is a platform `Int!` stored unboxed in its loop slot, which kotlinc reads in place (derived from kotlinc
+            // output, fixture `loopprint15u41k3e`: `istore_3; getstatic; iload_3`). A `val` of a platform wrapper is not.
+            && !matches!(value, Expr::GetLocal { id, .. } if code.unboxed_loop_locals.contains(id)))
         // A boxed parameter of a primitive type (`Optional<Int>.ifPresent { n -> println(n) }`, the `Integer`
         // slot of `Int`) is unboxed into a temporary, as a computed value is (derived from kotlinc output,
         // probe `oi` of row 15s4i11: `aload_0; intValue; istore_1; getstatic; iload_1`).
@@ -30774,6 +30807,8 @@ fn element_loop<'a>(
             if platform_wrapper {
                 code.platform_parameters.insert(variable);
                 code.boxed_locals.insert(variable);
+            } else if platform_next && element_descriptor.len() == 1 {
+                code.unboxed_loop_locals.insert(variable);
             }
         } else {
             destructure_element(code, facades, variable, &element_descriptor, destructured)?;
