@@ -4511,6 +4511,7 @@ fn interface_class<'a>(
             &parameters,
             result_of(&descriptor),
             checked.start_line,
+            last_is_vararg(&function.symbol.params),
         ));
     }
     // The defaults an interface inherits from its superinterfaces are bridged in it too, with
@@ -4531,6 +4532,7 @@ fn interface_class<'a>(
             &sub_params,
             &sub_result,
             inherited_line(checked),
+            last_is_vararg(&default_symbol.params),
         ));
     }
     if let (Some(companion_id), Some(field)) = (&symbol.companion, companion_simple_name(symbol)) {
@@ -7506,6 +7508,7 @@ pub fn default_impls<'a>(
             &parameters,
             Some(line),
             end_line,
+            last_is_vararg(&function.symbol.params),
         );
         method.signature = signature;
         method.exceptions = function
@@ -7547,6 +7550,7 @@ pub fn default_impls<'a>(
             &sub_params,
             None,
             None,
+            last_is_vararg(&default_symbol.params),
         );
         method.signature = default_impls_signature_substituted(
             default_symbol,
@@ -7758,6 +7762,16 @@ fn result_of(descriptor: &str) -> &str {
         + 1..]
 }
 
+/// Whether the last parameter is a `vararg`: such a method has `ACC_VARARGS`, including the
+/// synthetic `$DefaultImpls`, `access$...$jd` and inherited bridge methods of an interface default.
+// Kotlin: compiler/ir/backend.jvm/codegen/src/org/jetbrains/kotlin/backend/jvm/codegen/FunctionCodegen.kt:calculateMethodFlags
+// (`ACC_VARARGS` only when the last parameter is the `vararg`; checked against kotlinc on `$DefaultImpls`, the bridges and `access$...$jd`).
+fn last_is_vararg(params: &[kt_front::symbols::ValueParam]) -> bool {
+    params
+        .last()
+        .is_some_and(|parameter| parameter.vararg_element.is_some())
+}
+
 /// `public static R access$name$jd(Iface $this, params...)` in the interface: calls the default
 /// method of the interface with the parameters, which `$DefaultImpls` calls.
 fn default_access_bridge(
@@ -7767,6 +7781,7 @@ fn default_access_bridge(
     parameters: &[(String, String, bool)],
     bridge_result: &str,
     line: u32,
+    vararg: bool,
 ) -> MethodNode {
     let raw_result = result_of(descriptor);
     let receiver = format!("L{interface};");
@@ -7807,7 +7822,10 @@ fn default_access_bridge(
     let end = code.new_label();
     code.mark(end);
     MethodNode {
-        access: op::ACC_PUBLIC | op::ACC_STATIC | op::ACC_SYNTHETIC,
+        access: op::ACC_PUBLIC
+            | op::ACC_STATIC
+            | op::ACC_SYNTHETIC
+            | if vararg { op::ACC_VARARGS } else { 0 },
         name: format!("access${name}$jd"),
         descriptor: format!("({receiver}{arguments}){bridge_result}"),
         signature: None,
@@ -7830,6 +7848,7 @@ fn default_impls_method(
     parameters: &[(String, String, bool)],
     line: Option<u32>,
     end_line: Option<u32>,
+    vararg: bool,
 ) -> MethodNode {
     let result = result_of(descriptor);
     let receiver = format!("L{interface};");
@@ -7882,7 +7901,10 @@ fn default_impls_method(
     // kotlinc hides these methods: `@Deprecated`, with the `Deprecated` attribute.
     let reference_result = result.starts_with('L');
     MethodNode {
-        access: op::ACC_PUBLIC | op::ACC_STATIC | op::ACC_DEPRECATED,
+        access: op::ACC_PUBLIC
+            | op::ACC_STATIC
+            | op::ACC_DEPRECATED
+            | if vararg { op::ACC_VARARGS } else { 0 },
         name: name.to_owned(),
         descriptor: format!("({receiver}{arguments}){result}"),
         signature: None,
@@ -7917,6 +7939,7 @@ fn inherited_default_bridge(
     descriptor: &str,
     parameters: &[(String, String, bool)],
     line: u32,
+    vararg: bool,
 ) -> MethodNode {
     let result = &descriptor[descriptor
         .rfind(')')
@@ -7946,7 +7969,7 @@ fn inherited_default_bridge(
     let end = code.new_label();
     code.mark(end);
     MethodNode {
-        access: op::ACC_PUBLIC | op::ACC_BRIDGE,
+        access: op::ACC_PUBLIC | op::ACC_BRIDGE | if vararg { op::ACC_VARARGS } else { 0 },
         name: name.to_owned(),
         descriptor: descriptor.to_owned(),
         signature: None,
@@ -8318,6 +8341,7 @@ fn inherited_default_forwarders<'a>(
                                 .map(|((n, _, c), (_, d, _))| (n.clone(), d.clone(), *c))
                                 .collect::<Vec<_>>(),
                             line,
+                            last_is_vararg(&default_symbol.params),
                         );
                         // The call is to the interface's method, with its own erasure, and its
                         // value is cast to the substituted result (`R : OUT` as `Msg`).
@@ -8357,6 +8381,7 @@ fn inherited_default_forwarders<'a>(
                         &descriptor,
                         &parameters,
                         line,
+                        last_is_vararg(&default_symbol.params),
                     ),
                 };
                 bridge.exceptions = exceptions;

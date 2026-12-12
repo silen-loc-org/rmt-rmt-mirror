@@ -8867,15 +8867,14 @@ fn expression_inner<'a>(
                 }
                 other => other,
             };
-            // `throw x ?: IllegalStateException(..)` of a `x` that is not a `Throwable`: kotlinc casts each branch to
-            // `Throwable` and tests with `ifnull` (probe `u1`), which is not written yet; the elvis as it is reads
-            // `Object` at `athrow` (VerifyError, sweep `e23`). Refused (row 15u41d).
-            if matches!(value, Expr::Elvis { .. })
-                && descriptor(&value.ty()).is_ok_and(|d| d != "Ljava/lang/Throwable;")
-            {
-                return Err(
-                    "`throw` of an elvis whose value is not a `Throwable` is not lowered yet (row 15u41d)".to_owned(),
-                );
+            // `throw x ?: IllegalStateException(..)` of a `x` that is not a `Throwable`: each side is cast to `Throwable`
+            // and the elvis ends in one `athrow` (row 15u41d).
+            if matches!(value, Expr::Elvis { .. }) {
+                let end = code.new_label();
+                throw_elvis(code, facades, value, end)?;
+                code.mark(end);
+                code.op(op::ATHROW);
+                return Ok("V".to_owned());
             }
             expression_returning(code, facades, value, "Ljava/lang/Throwable;")?;
             if is_control_flow(value) {
@@ -9373,9 +9372,23 @@ fn expression_inner<'a>(
     }
 }
 
-/// A constant `String` part of a template (a literal text).
-fn is_literal_part(expr: &Expr<'_>) -> bool {
-    template_text_part(expr).is_some()
+/// The text of a template part that kotlinc folds into the neighbouring literals: a literal, a constant `Int`
+/// expression (`${WIDTH * 2}`), or a reference to a `const val` (of a companion, an object or the file) whose value is known. kotlinc replaces such a reference by its
+/// value before the string concatenation is lowered, so `"limit ${Gauge.LIMIT}"` is one `ldc` and `r + Report.SEP`
+/// appends a `char` (derived from kotlinc output, probe constfold15u41e2 and sweep s15u41e2).
+// Kotlin: compiler/ir/ir.interpreter/src/org/jetbrains/kotlin/ir/interpreter/transformer/IrConstTransformer.kt:runConstOptimizations
+fn part_text(facades: &Module<'_>, part: &Expr<'_>) -> Option<String> {
+    if let Some(text) = template_text_part(part) {
+        return Some(text);
+    }
+    if !matches!(part, Expr::GetProperty { .. } | Expr::Call { .. }) {
+        return None;
+    }
+    let lookup = |symbol: &kt_front::symbols::PropertySymbol<'_>| {
+        const_key(symbol, &|file| facades[file].clone())
+            .and_then(|(owner, name)| facades.const_value(&owner, &name))
+    };
+    constant_part_in(part, &lookup)
 }
 
 /// The text of a template part that is a string literal or a `null` literal: kotlinc's string conversion of
@@ -9704,7 +9717,7 @@ fn template<'a>(
     // at a time, each chain's result dropped.
     // Kotlin: compiler/ir/backend.jvm/lower/src/org/jetbrains/kotlin/backend/jvm/lower/JvmStringConcatenationLowering.kt:lowerConcatenationPlain
     const MAX_STRING_CONCAT_DEPTH: usize = 23;
-    let is_literal = is_literal_part;
+    let is_literal = |part: &Expr<'a>| part_text(facades, part).is_some();
     let units = parts
         .iter()
         .enumerate()
@@ -9725,14 +9738,14 @@ fn template<'a>(
         }
         let part_line = parts[index].line();
         let mut changed_line = false;
-        let parameter = match template_text_part(parts[index]) {
+        let parameter = match part_text(facades, parts[index]) {
             Some(first) => {
                 // Consecutive string literals from flattened templates (`"...xx" + ".${code}"`)
                 // fold into one `append`, as kotlinc's `StringConcatenationLowering` folds them.
                 let mut merged = first;
                 while let Some(next) = parts
                     .get(index + 1)
-                    .and_then(|part| template_text_part(part))
+                    .and_then(|part| part_text(facades, part))
                 {
                     merged.push_str(&next);
                     index += 1;
@@ -20112,6 +20125,74 @@ fn box_short_byte<'a>(code: &mut Code<'a>, pushed: String) -> String {
 
 /// Whether a value comes from control flow (a `when` or an `if`), which kotlinc stores in a
 /// temporary before it is used as an argument.
+/// The value of a `throw` of an elvis chain `a ?: b ?: c` that is not a `Throwable` (row 15u41d). Derived from kotlinc
+/// output (fixture `throwelvis15u41d`, probes `p1`, `p2`, `p4`, `p7`, `p9`): the chain is flat, every operand but the
+/// last is tested in turn and all the non-null paths go to one end label, then `athrow`. An operand that is a
+/// `Throwable` jumps on `ifnonnull`; any other one is `dup; ifnull; checkcast Throwable; goto end`. The last
+/// operand is popped to and cast to `Throwable` unless it is one already.
+fn throw_elvis<'a>(
+    code: &mut Code<'a>,
+    facades: &Module<'a>,
+    expr: &Expr<'a>,
+    end: usize,
+) -> Result<(), String> {
+    fn operands<'b, 'a>(expr: &'b Expr<'a>, out: &mut Vec<&'b Expr<'a>>) {
+        match expr {
+            Expr::Elvis { left, right, .. } => {
+                operands(left, out);
+                operands(right, out);
+            }
+            other => out.push(other),
+        }
+    }
+    let mut chain = Vec::new();
+    operands(expr, &mut chain);
+    let Some((last, tests)) = chain.split_last() else {
+        return Err("an empty elvis chain is not lowered (row 15u41d1)".to_owned());
+    };
+    for (index, test) in tests.iter().enumerate() {
+        if matches!(
+            test,
+            Expr::Call { safe: true, .. } | Expr::GetProperty { safe: true, .. }
+        ) || !matches!(test.ty(), Type::Class { nullable: true, .. })
+        {
+            return Err(
+                "`throw` of an elvis over a safe call or a non-null value is not lowered yet (row 15u41d1)".to_owned(),
+            );
+        }
+        if index == 0 {
+            let start = expr_start_line(test);
+            if start != 0 {
+                code.line(start);
+            }
+        }
+        let test_descriptor = expression(code, facades, test)?;
+        if !test_descriptor.starts_with('L') || test_descriptor == OBJECT_DESCRIPTOR {
+            return Err("`throw` of an elvis over an erased or primitive value is not lowered yet (row 15u41d1)".to_owned());
+        }
+        code.op(op::DUP);
+        if test_descriptor == "Ljava/lang/Throwable;" {
+            code.insn(Insn::Jump(op::IFNONNULL, end));
+        } else {
+            let next = code.new_label();
+            code.insn(Insn::Jump(op::IFNULL, next));
+            code.insn(Insn::Type(op::CHECKCAST, "java/lang/Throwable".to_owned()));
+            code.insn(Insn::Jump(op::GOTO, end));
+            code.mark(next);
+        }
+        code.op(op::POP);
+        let following = chain[index + 1];
+        if following.line() != 0 {
+            code.line(following.line());
+        }
+    }
+    let last_descriptor = expression(code, facades, last)?;
+    if last_descriptor != "Ljava/lang/Throwable;" {
+        code.insn(Insn::Type(op::CHECKCAST, "java/lang/Throwable".to_owned()));
+    }
+    Ok(())
+}
+
 fn is_control_flow<'a>(expr: &Expr<'a>) -> bool {
     matches!(expr, Expr::When { .. } | Expr::If { .. })
 }

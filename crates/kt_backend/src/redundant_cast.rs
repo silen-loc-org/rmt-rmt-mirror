@@ -725,7 +725,15 @@ fn data_flow(
         let Insn::Label(start_label) = insns[start] else {
             return None;
         };
-        if let Some(next) = insns.get(start + 1)
+        // A `nop` that starts the try block, after its line labels, takes the edge too (derived from kotlinc output,
+        // probe `h` of row 15u41d: a `checkcast` of a catch variable is kept after the `try`).
+        let first = (start + 1..n).find(|&i| !matches!(insns[i], Insn::Label(_)));
+        if let Some(first) = first
+            && first < end.min(n)
+            && matches!(insns[first], Insn::Op(op::NOP))
+        {
+            is_try_start[first] = true;
+        } else if let Some(next) = insns.get(start + 1)
             && !matches!(next, Insn::Label(_))
             && !lines.iter().any(|(label, _)| *label == start_label)
         {
