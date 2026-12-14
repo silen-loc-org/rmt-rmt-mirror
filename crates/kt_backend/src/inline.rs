@@ -66,6 +66,11 @@ fn expand_with<'a>(
     args: &[Argument<'a>],
     call_line: u32,
 ) -> Result<String, String> {
+    // The call's value is taken as the same module value class (`takeS(id(s))`), see `inline_value_sink`.
+    let sink_value = std::mem::take(&mut code.inline_value_sink);
+    let sink_object = std::mem::take(&mut code.inline_object_sink);
+    // Set by the refusal block below: each value argument of the body is boxed at its store (`box-impl`).
+    let mut store_boxed = false;
     let body = facades
         .inline(callee)
         .ok_or_else(|| format!("{}: not an inline function", callee.name))?;
@@ -119,12 +124,58 @@ fn expand_with<'a>(
                 }
                 _ => false,
             });
-        // Each refused shape names its row: a receiver (15u39e10d), a value the body returns (15u39e10b), a body
-        // that returns `Any` (15u39e10e), and any other shape (a primitive underlying, a type argument) (15u39e10c).
+        // kotlinc keeps each value argument unboxed when the body returns it and the call's value is taken as the
+        // same class (`takeS(id(s))`, `val x: Sku = pick(a, b, f)`; derived from kotlinc output, probes `a1`, `a3`,
+        // `b1`, `b3`, `d1`, `d3`, `e1`, `e3`). A reified `T` is refused (`castOr`: the fallback is boxed at the
+        // store, then `checkcast`, row 15u39e10b1), and so is an `Object` consumer (`println(id(s))`: boxed at the
+        // store, row 15u39e10b2).
+        let returns_all = args
+            .iter()
+            .enumerate()
+            .all(|(index, argument)| match argument {
+                Argument::Value(value) if unboxed(index, value) => body
+                    .parameters
+                    .get(index)
+                    .is_some_and(|id| returns_local(&body.body, &[*id])),
+                _ => true,
+            });
+        // A primitive underlying returned from a branch (`pick(q, ..)` over `Qty`) is boxed in the body's `if` by
+        // the erasure here (`Integer.valueOf` on each branch, where kotlinc keeps `iload`): refused (row 15u39e10b3).
+        let primitive_branch = args
+            .iter()
+            .enumerate()
+            .any(|(index, argument)| match argument {
+                Argument::Value(value) => callee
+                    .params
+                    .get(index)
+                    .and_then(|parameter| code::inline_unboxed_underlying(parameter, value))
+                    .is_some_and(|d| !d.starts_with('L')),
+                _ => false,
+            })
+            && inline_tail(&body.body).is_some_and(|tail| !matches!(tail, Expr::GetLocal { .. }));
+        let reified_returned = returned_unboxed
+            && callee
+                .type_params
+                .iter()
+                .any(|id| code::type_param_reified(*id));
+        // kotlinc boxes each value argument at its store when the call's value is an `Object` (`println(id(s))`:
+        // `box-impl; astore`, both arguments of `pick`), and a reified `castOr` boxes its fallback whatever the
+        // consumer, then reads the join with `checkcast; unbox-impl` for a value-class sink (derived from kotlinc
+        // output, probes `a2`, `b2`, `c1`, `c2`, `c3`).
+        let kept_value = sink_value && returns_all && !primitive_branch && !reified_returned;
+        let kept_object = sink_object && returns_all;
+        let kept = !returned_unboxed || kept_value || kept_object;
+        store_boxed = returned_unboxed && kept_object;
+        // Each refused shape names its row: a receiver (15u39e10d), a value the body returns (15u39e10b1, 15u39e10b2),
+        // a body that returns `Any` (15u39e10e), and any other shape (a primitive underlying, a type argument) (15u39e10c).
         let row = if receiver.is_some_and(|r| mentions(&r.ty())) {
             "15u39e10d"
-        } else if returned_unboxed {
-            "15u39e10b"
+        } else if reified_returned && !kept {
+            "15u39e10b1"
+        } else if returned_unboxed && !kept && primitive_branch {
+            "15u39e10b3"
+        } else if returned_unboxed && !kept {
+            "15u39e10b2"
         } else if unboxed_result_only {
             "15u39e10e"
         } else {
@@ -135,7 +186,7 @@ fn expand_with<'a>(
         if receiver.is_some_and(|r| mentions(&r.ty()))
             || in_args
             || unboxed_result_only
-            || returned_unboxed
+            || (returned_unboxed && !kept)
         {
             return Err(format!(
                 "{}: an inline call over a value class of the module is not boxed yet (row {row})",
@@ -288,7 +339,9 @@ fn expand_with<'a>(
                 // A module value class given to a type parameter of the body stays its underlying value (kotlinc
                 // inlines the substituted body, see `inline_unboxed_underlying`).
                 let unboxed = code::inline_unboxed_underlying(parameter, value);
+                let boxed_store = store_boxed && unboxed.is_some();
                 let descriptor = match &unboxed {
+                    Some(_) if boxed_store => String::new(),
                     Some(underlying) => underlying.clone(),
                     None => code::parameter_descriptor(parameter)?,
                 };
@@ -308,6 +361,15 @@ fn expand_with<'a>(
                 let pushed = code::push_argument(code, facades, callee, index, argument);
                 code.current_call_line = saved_call_line;
                 pushed?;
+                // A value class boxed at its store is an `Object` local (`t$iv` is `Object` in kotlinc's LocalVariableTable,
+                // derived from kotlinc output, probe `a2`); its box is written by `box_for` at the store.
+                let descriptor = match &unboxed {
+                    Some(underlying) if boxed_store => {
+                        code::box_for(code, underlying, &value.ty());
+                        "Ljava/lang/Object;".to_owned()
+                    }
+                    _ => descriptor,
+                };
                 let slot = code.temporary(&descriptor);
                 code.store(&descriptor, slot);
                 values.push((
@@ -515,6 +577,7 @@ fn expand_with<'a>(
     // A type parameter returned by the body whose argument is a value class kept unboxed (`pick(Sku(..), ..)`)
     // is the underlying value: the body's `if` is typed `Object` by the erasure, but its value is the `String`.
     if value == "Ljava/lang/Object;"
+        && !store_boxed
         && let Type::Param { id: returned, .. } = &callee.return_type
         && let Some(underlying) =
             callee

@@ -3889,11 +3889,10 @@ pub fn expand<'a>(
         }));
         let mentions_any = mentioned.iter().any(mentions_module_value_class);
         if mentions_any
-            && !(mentioned.iter().all(lifted_position)
-                && lifted_function(function.name.as_str(), &mentioned))
+            && !(mentioned.iter().all(lifted_position) && lifted_function(function.name.as_str()))
         {
             return Err(format!(
-                "{}: an inline library call over a value class of the module is not boxed yet (row 15u39e10i)",
+                "{}: an inline library call over a value class of the module is not boxed yet (row 15u39e10i, 15u39e10a2b)",
                 function.name
             ));
         }
@@ -3919,6 +3918,8 @@ pub fn expand<'a>(
 /// measured on the grid `target/e10a/grid` (probes of `List<Sku>`, `List<Qty>`, `List<Cents>`), derived from kotlinc
 /// output. A function that is not listed is refused, as are shapes outside `lifted_position`.
 const LIFTED_FUNCTIONS: &[&str] = &[
+    "buildList",
+    "compareBy",
     "listOf",
     "associateBy",
     "filter",
@@ -3944,34 +3945,16 @@ const LIFTED_FUNCTIONS: &[&str] = &[
     "with",
 ];
 
-/// The functions whose value class of a primitive underlying (`Qty(val units: Int)`) is not lowered yet: the
-/// boxing of their erased locals and results differs from kotlinc (`VerifyError` of `fold`, `Integer` cast of
-/// `mapNotNull`, `takeIf`); refused naming row 15u39e10a.
-const PRIMITIVE_UNLOWERED: &[&str] = &["fold", "mapNotNull", "reduce", "takeIf"];
-
-/// Whether a library inline function is lowered over these value-class type arguments.
-fn lifted_function(name: &str, mentioned: &[Type]) -> bool {
-    if !LIFTED_FUNCTIONS.contains(&name) {
-        return false;
-    }
-    let primitive = mentioned.iter().any(primitive_argument);
-    !(primitive && PRIMITIVE_UNLOWERED.contains(&name))
+/// Whether a lambda returns a value class of the module over a primitive (`{ acc, q -> Qty(..) }` of `fold`).
+fn lambda_returns_primitive_value_class(lambda: &Lambda<'_>) -> bool {
+    lambda::function_types(&lambda.ty).is_ok_and(|(_, ret)| code::is_primitive_value_class(&ret))
 }
 
-/// Whether a value class of a primitive underlying is among a type's arguments (`List<Qty>`).
-fn primitive_argument(ty: &Type) -> bool {
-    match ty {
-        Type::Class { id, args, .. } => {
-            (code::is_module_value_class(ty)
-                && code::value_class_underlying(id).is_some_and(|d| !d.starts_with('L')))
-                || args.iter().any(|arg| match arg {
-                    kt_front::types::TypeArg::Type(_, inner) => primitive_argument(inner),
-                    kt_front::types::TypeArg::Star => false,
-                })
-        }
-        Type::Flexible(lower, upper) => primitive_argument(lower) || primitive_argument(upper),
-        _ => false,
-    }
+/// Whether a library inline function is lowered over these value-class type arguments. The primitive
+/// underlyings (`Qty(val units: Int)`, `Cents(val raw: Long)`) are lowered too (row 15u39e10a2: `fold`, `reduce`,
+/// `mapNotNull`, `takeIf`, derived from kotlinc output, fixture `vcprimlib15u39e10a2`).
+fn lifted_function(name: &str) -> bool {
+    LIFTED_FUNCTIONS.contains(&name)
 }
 
 /// Whether a type is one the lowered library shapes take: a value class of the module itself, or a collection
@@ -4270,6 +4253,20 @@ fn expand_call<'a>(
                     code.names.insert(*id, format!("p{index}"));
                 }
                 Passed::Lambda(Rc::new(lambda))
+            }
+            // A lambda parameter of a user inline function, passed on by name to a library inline function
+            // (`xs.map(f)`), is read as a value, which the copy does not hold: refused, row 15u21a3b. Its
+            // inlined form differs from kotlinc's (the marker is named after the library function, the
+            // lambda's parameter after the library's, the line table differs).
+            Expr::GetLocal { id, .. }
+                if code.params.contains_key(id)
+                    && !code.slots.contains_key(id)
+                    && !code.captured_fields.contains_key(id) =>
+            {
+                return Err(format!(
+                    "{}: a lambda parameter of an inline function passed by name to a library inline function is not lowered yet (row 15u21a3b)",
+                    function.name
+                ));
             }
             other => Passed::Value(other),
         });
@@ -6913,16 +6910,17 @@ fn expand_call<'a>(
                     // The result is stored in a local that the body reads before the `invoke` (an accumulator of a
                     // loop, `reduce`'s `accumulator`), and the call has no erased parameter of its own (`fold`'s
                     // `initial`): the lambda's primitive result is boxed for that `Object` local.
-                    accumulator: !function.params.iter().any(|param| {
+                    accumulator: (!function.params.iter().any(|param| {
                         !crate::lambda::is_function_type(&param.ty)
                             && matches!(param.ty, Type::Param { .. })
-                    }) && matches!(
-                        insns.get(index + 1),
-                        Some(Insn::Var(op::ASTORE, slot))
-                            if insns[..index]
-                                .iter()
-                                .any(|insn| matches!(insn, Insn::Var(op::ALOAD, read) if read == slot))
-                    ),
+                    }) || lambda_returns_primitive_value_class(&lambda))
+                        && matches!(
+                            insns.get(index + 1),
+                            Some(Insn::Var(op::ASTORE, slot))
+                                if insns[..index]
+                                    .iter()
+                                    .any(|insn| matches!(insn, Insn::Var(op::ALOAD, read) if read == slot))
+                        ),
                     call_line: Some(call_line),
                     invoke_line: last_virt,
                     extension: function.receiver.is_some(),
@@ -7041,7 +7039,9 @@ fn expand_call<'a>(
             primitive_result = (!diverges && !boxed_tail)
                 .then(|| crate::code::descriptor(&lambda.return_type).ok())
                 .flatten()
-                .filter(|d| primitive_var_opcode(d, false).is_some());
+                .filter(|d| primitive_var_opcode(d, false).is_some())
+                // A value class over a primitive is stored as its box (`box-impl; astore`, `fold`'s accumulator).
+                .filter(|_| !code::is_primitive_value_class(&lambda.return_type));
             // The line after the lambda is at its end label, before the body goes on (`require`'s
             // `message` store), when the body has a line entry after it.
             // So is a line before a test of the lambda's value (`takeIf`'s `ifeq`), which kotlinc's

@@ -592,6 +592,12 @@ pub struct Code<'a> {
     /// Set by an inline expansion for a module value class given directly to a type parameter of the inlined
     /// user function: `push_argument` leaves it unboxed (kotlinc substitutes the type argument in the body).
     pub(crate) inline_unboxed_argument: bool,
+    /// Set for an inline call whose value is given to a parameter or a local of the same module value class
+    /// (`takeS(id(s))`, `val x: Sku = pick(a, b, f)`): `expand_with` keeps its returned arguments unboxed.
+    pub(crate) inline_value_sink: bool,
+    /// Set for an inline call whose value is given to an `Object` parameter: `expand_with` boxes its returned
+    /// value arguments at their store.
+    pub(crate) inline_object_sink: bool,
     /// Set by `platform_equality` for a local of a platform type compared with a primitive: the local is
     /// read as its wrapper, without the unboxing a read does (the `null` test needs the wrapper).
     pub(crate) keep_platform_wrapper: bool,
@@ -700,6 +706,9 @@ pub struct Code<'a> {
     /// The loop variables of a primitive element of a Java collection (`for (v in arrayList)` over `ArrayList<Int>`),
     /// stored unboxed in a primitive slot; `println` reads them in place (`println`).
     pub(crate) unboxed_loop_locals: HashSet<LocalId>,
+    /// The parameters of the method (declared as parameters): a non-null value class cast of one of them is not checked
+    /// again (its `checkNotNullParameter` already did), as kotlinc does (derived from kotlinc output, probe `t1`).
+    pub(crate) parameter_locals: HashSet<LocalId>,
     /// Set while a destructured `for` element of a `SortedMap` or `NavigableMap` is destructured: its `getValue`
     /// component of a primitive value is a platform wrapper (`destructure_element`, `entry_component_call`).
     pub(crate) platform_entry_values: bool,
@@ -2442,6 +2451,9 @@ impl<'a> Code<'a> {
     /// Declares a local whose value is in its slot, from `start` (after its store). Returns the slot.
     pub fn declare(&mut self, id: LocalId, descriptor: &str, start: usize, parameter: bool) -> u16 {
         let slot = self.skip_holes();
+        if parameter {
+            self.parameter_locals.insert(id);
+        }
         self.slots.insert(id, (slot, descriptor.to_owned()));
         let node = LocalVariableNode {
             name: match self.names.get(&id).map(String::as_str) {
@@ -4485,6 +4497,8 @@ thread_local! {
     /// The upper bounds of the type parameters of the module being lowered, by id. A type parameter
     /// is erased to its first bound (`Object` for `Any` or none). Set by `set_type_param_bounds`.
     static TYPE_PARAM_BOUNDS: RefCell<Vec<Vec<Type>>> = const { RefCell::new(Vec::new()) };
+    /// Whether each type parameter of the module, by id, is `reified`. Set by `set_type_param_bounds`.
+    static TYPE_PARAM_REIFIED: RefCell<Vec<bool>> = const { RefCell::new(Vec::new()) };
 }
 
 thread_local! {
@@ -4695,6 +4709,10 @@ pub fn method_name(function: &FunctionSymbol<'_>) -> String {
             .chain(function.params.iter().map(|parameter| &parameter.ty)),
         &mangled_return,
     ) {
+        // A member whose name is already mangled (an interface's abstract getter `getSku-<hash>`, named by
+        // `mangle::getter_name`) keeps its suffix: it is not mangled twice (kotlinc writes `getSku-<hash>()` on
+        // the interface and the class alike; derived from kotlinc output, probe `c01`, row 15u39e10a2a).
+        Some(suffix) if function.name.ends_with(&format!("-{suffix}")) => function.name.clone(),
         Some(suffix) => format!("{}-{suffix}", function.name),
         // A member of a value class that takes no value class is the static `-impl` of its class (derived
         // from kotlinc output: `Flags.has-impl(II)Z`, `Cents.isNegative-impl(J)Z`).
@@ -4824,6 +4842,19 @@ pub fn set_type_param_bounds(params: &[kt_front::symbols::TypeParamData]) {
     TYPE_PARAM_BOUNDS.with(|table| {
         *table.borrow_mut() = params.iter().map(|param| param.bounds.clone()).collect();
     });
+    TYPE_PARAM_REIFIED.with(|table| {
+        *table.borrow_mut() = params.iter().map(|param| param.reified).collect();
+    });
+}
+
+/// Whether a type parameter of the module is `reified`.
+pub fn type_param_reified(id: TypeParamId) -> bool {
+    TYPE_PARAM_REIFIED.with(|table| table.borrow().get(id.0 as usize).copied().unwrap_or(false))
+}
+
+/// Whether a value is a call of a user inline function (`inline_value_sink`).
+pub fn is_inline_value(facades: &Module<'_>, value: &Expr<'_>) -> bool {
+    matches!(value, Expr::Call { function, .. } if facades.inline(function).is_some())
 }
 
 /// The erasure of a type parameter: the descriptor of its first bound that is not `Any`.
@@ -7287,8 +7318,20 @@ fn expression_inner<'a>(
                         expr.line()
                     ));
                 }
-                if !*nullable && operand_nullable {
-                    code.op(op::DUP);
+                // A local that is not a parameter of the method (a lambda's or an inlined lambda's parameter, a `val`) is
+                // checked too: kotlinc has no `checkNotNullParameter` for it (derived from kotlinc output, sweep `d24`
+                // `flags.fold(0) { acc, f -> .. (f as Flag).bit }`: `ldc "null cannot be cast to non-null type <root>.Flag"`).
+                let unchecked_local = matches!(operand.as_ref(), Expr::GetLocal { id, .. } if code.parameter_locals.contains(id));
+                if !*nullable && (operand_nullable || !unchecked_local && matches!(operand.as_ref(), Expr::GetLocal { .. })) {
+                    // A local read in place is loaded again after the check (`aload; ldc; checkNotNull; aload; checkcast`),
+                    // any other value is duplicated (as the reference cast does).
+                    let reload = match (operand.as_ref(), code.insns().last()) {
+                        (Expr::GetLocal { .. }, Some(Insn::Var(op::ALOAD, slot))) => Some(*slot),
+                        _ => None,
+                    };
+                    if reload.is_none() {
+                        code.op(op::DUP);
+                    }
                     code.insn(Insn::Ldc(Constant::String(format!(
                         "null cannot be cast to non-null type {}",
                         kotlin_name(target, code, facades)?
@@ -7300,6 +7343,9 @@ fn expression_inner<'a>(
                         "(Ljava/lang/Object;Ljava/lang/String;)V".to_owned(),
                         false,
                     ));
+                    if let Some(slot) = reload {
+                        code.insn(Insn::Var(op::ALOAD, slot));
+                    }
                 }
                 code.insn(Insn::Type(op::CHECKCAST, id.internal_name()));
                 if *nullable && !underlying.starts_with('L') {
@@ -7707,7 +7753,8 @@ fn expression_inner<'a>(
             local_path,
                 ..
         } if crate::reference::needs_lambda(function)
-            && !crate::reference::is_unbound_member_with_value_class(function) =>
+            && !crate::reference::is_unbound_member_with_value_class(function)
+            && !crate::reference::is_local_reference(facades, function) =>
         {
             let mut lambda = crate::library::reference_lambda(function, false, None, ty, *line)?;
             lambda.local_number = *local_number;
@@ -16056,7 +16103,17 @@ pub fn push_argument<'a>(
         && function.params.get(index).is_some_and(|parameter| {
             descriptor(&parameter.ty).is_ok_and(|d| !d.starts_with('L') && d != "V")
         });
+    code.inline_value_sink = function
+        .params
+        .get(index)
+        .is_some_and(|parameter| same_value_class(&parameter.ty, &value.ty()))
+        && is_inline_value(facades, value);
+    code.inline_object_sink = function.params.get(index).is_some_and(|parameter| {
+        parameter_descriptor(parameter).as_deref() == Ok(OBJECT_DESCRIPTOR)
+    }) && is_inline_value(facades, value);
     let pushed = expression(code, facades, value);
+    code.inline_value_sink = false;
+    code.inline_object_sink = false;
     code.keep_platform_wrapper = false;
     if let Some(saved) = check_slots {
         code.free_temporaries(saved);
@@ -20362,7 +20419,10 @@ fn println<'a>(
     // once per slot, as a primitive argument (derived from kotlinc output, fixture `platloop15u41k3c`).
     code.check_platform_load =
         matches!(value, Expr::GetLocal { id, .. } if code.platform_parameters.contains(id));
+    // `println(Object)` is an `Object` consumer of an inline call of a value class (`println(id(s))`, see `expand_with`).
+    code.inline_object_sink = is_inline_value(facades, value) && is_module_value_class(&value.ty());
     let pushed = expression(code, facades, value);
+    code.inline_object_sink = false;
     code.check_platform_load = false;
     code.erased_argument = false;
     code.println_call = 0;
@@ -26465,6 +26525,11 @@ fn statement_after<'a>(
                     code.local_initializer = code.stored_expansion;
                     code.chain_inline_receiver = chain_on_inline(value);
                     code.return_value_at = std::ptr::from_ref::<Expr<'_>>(value) as usize;
+                    code.inline_value_sink = code
+                        .types
+                        .get(id)
+                        .is_some_and(|declared| same_value_class(declared, &value.ty()))
+                        && is_inline_value(facades, value);
                     let pushed = if array_call {
                         expression_value(code, facades, value)
                     } else if matches!(
@@ -26482,6 +26547,7 @@ fn statement_after<'a>(
                     } else {
                         expression(code, facades, value)
                     };
+                    code.inline_value_sink = false;
                     code.local_initializer = false;
                     code.chain_inline_receiver = false;
                     code.return_value_at = 0;
@@ -30419,8 +30485,34 @@ fn entry_component_call<'a>(
         ));
         return Ok(());
     }
-    element_cast(code, &descriptor(&call.ty())?)?;
+    // A value class component (`Map<Key, Big>` entries, `(k, v)`) is unboxed by its `unbox-impl`, not cast to its
+    // underlying (derived from kotlinc output, fixture vckeys15u39e10i3: `checkcast Big; unbox-impl()J`).
+    if !unbox_value_class(code, &call.ty())? {
+        element_cast(code, &descriptor(&call.ty())?)?;
+    }
     Ok(())
+}
+
+/// Reads a non-null value class (of the module or the library, over a reference or a primitive) from the value on the
+/// stack: `checkcast Key; invokevirtual Key.unbox-impl()<underlying>`, as kotlinc does for an erased element. Returns
+/// whether it did. `Result` is not one (it has its own `unbox-impl` path). Derived from kotlinc output (fixture
+/// vckeys15u39e10i3, and the primitive value class elements of earlier fixtures).
+fn unbox_value_class(code: &mut Code<'_>, ty: &Type) -> Result<bool, String> {
+    if !is_value_class_type(ty) || is_non_null_result(ty) {
+        return Ok(false);
+    }
+    let Type::Class { id, .. } = ty else {
+        return Ok(false);
+    };
+    code.insn(Insn::Type(op::CHECKCAST, id.internal_name()));
+    code.insn(Insn::Method(
+        op::INVOKEVIRTUAL,
+        id.internal_name(),
+        "unbox-impl".to_owned(),
+        format!("(){}", descriptor(ty)?),
+        false,
+    ));
+    Ok(true)
 }
 
 /// The wrapper of a primitive `getValue` component of a destructured `SortedMap` or `NavigableMap` element (`Integer`
@@ -30830,8 +30922,7 @@ fn element_loop<'a>(
                 | "java/util/LinkedList"
         )
     });
-    let platform_next = java_map_values || java_array_list;
-    // A primitive array (`IntArray`, and a `vararg xs: Int`, which is an `int[]`) is indexed too.
+    let platform_next = java_map_values || java_array_list; // A primitive array (`IntArray`, and a `vararg xs: Int`, which is an `int[]`) is indexed too.
     let primitive = descriptor(&ty)
         .ok()
         .and_then(|array| primitive_array_element(&array));
@@ -31187,19 +31278,10 @@ fn element_loop<'a>(
                 "()Ljava/lang/Object;".to_owned(),
                 false,
             ));
-        } else if is_primitive_value_class(&element) {
-            let Type::Class { id, .. } = &element else {
-                // Not reached from user input: a value class element is a class type, as the checker builds it.
-                unreachable!("a value class element is a class type");
-            };
-            code.insn(Insn::Type(op::CHECKCAST, id.internal_name()));
-            code.insn(Insn::Method(
-                op::INVOKEVIRTUAL,
-                id.internal_name(),
-                "unbox-impl".to_owned(),
-                format!("(){element_descriptor}"),
-                false,
-            ));
+        } else if !map && !map_class && unbox_value_class(code, &element)? {
+            // A reference-underlying value class (`Key(val s: String)`) is read the same way: `checkcast Key;
+            // unbox-impl()Ljava/lang/String;`, not `checkcast String` (derived from kotlinc output, fixture
+            // vckeys15u39e10i3: `for (k in m.keys)` over a `LinkedHashMap<Key, Int>`).
         } else {
             element_cast(code, &element_descriptor)?;
         }
@@ -31217,7 +31299,13 @@ fn element_loop<'a>(
             if platform_wrapper {
                 code.platform_parameters.insert(variable);
                 code.boxed_locals.insert(variable);
-            } else if platform_next && element_descriptor.len() == 1 {
+            } else if platform_next
+                && element_descriptor.len() == 1
+                && !is_value_class_type(&element)
+            {
+                // A value class element is a value of its class, not a platform wrapper: its `J` slot is read as
+                // the class (derived from kotlinc output, `for (x in arrayList)` over `ArrayList<Big>`, fixture
+                // vckeys15u39e10i3; the wrapper mark made `x.n` a stack merge error).
                 code.unboxed_loop_locals.insert(variable);
             }
         } else {

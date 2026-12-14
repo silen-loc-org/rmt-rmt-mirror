@@ -893,10 +893,14 @@ pub fn class<'a>(
         constructor_initializers,
         constructor_init_blocks,
         facades,
-        private_constructor || mangled_constructor,
+        private_constructor,
+        mangled_constructor,
         outer_name.as_deref(),
         &local_captures,
     )?;
+    if mangled_constructor {
+        constructor.access = (constructor.access & !op::ACC_PUBLIC) | op::ACC_PRIVATE;
+    }
     // A constructor of an inner class of a generic class has a `Signature` without the outer instance
     // (derived from kotlinc output, probe `g2`: `(I)V`).
     if parameters
@@ -2582,6 +2586,10 @@ fn constructor_method<'a>(
     init_blocks: &[(u32, u32, kt_front::fir::Body<'a>)],
     facades: &Module<'a>,
     private: bool,
+    // The primary constructor of a class with a value class parameter (`mangled`): private, yet its non-null
+    // parameters are checked and annotated, and its nullable ones are not annotated (derived from kotlinc output,
+    // probes `c01`'s `Receive` and fixture `elvis15r35g`'s `Directives`).
+    mangled: bool,
     outer: Option<&str>,
     captured: &[LocalCapture],
 ) -> Result<(MethodNode, Vec<MethodNode>), String> {
@@ -2611,7 +2619,9 @@ fn constructor_method<'a>(
         code.alias(index_id(slots.len()), slot, &parameter_descriptor);
         slots.push(slot);
         // A private constructor's parameters are neither checked nor annotated, as kotlinc writes them.
-        parameter_annotations.push(if private {
+        // The primary constructor of a value class parameter has no parameter annotations (kotlinc writes none on
+        // the private one or on the synthetic marker one; derived from kotlinc output, probe `c01`, fixture `elvis15r35g`).
+        parameter_annotations.push(if private || mangled {
             Vec::new()
         } else {
             nullability(&parameter.ty)
@@ -2621,7 +2631,7 @@ fn constructor_method<'a>(
         });
     }
     for (parameter, slot) in parameters.iter().zip(&slots) {
-        if !private && nullability(&parameter.ty) == Some(NOT_NULL) {
+        if (!private || mangled) && nullability(&parameter.ty) == Some(NOT_NULL) {
             code.insn(Insn::Var(op::ALOAD, i32::from(*slot)));
             code.insn(Insn::Ldc(Constant::String(parameter.name.clone())));
             code.insn(Insn::Method(
@@ -7278,6 +7288,7 @@ fn companion_class<'a>(
             &[],
             facades,
             true,
+            false,
             None,
             &[],
         )?

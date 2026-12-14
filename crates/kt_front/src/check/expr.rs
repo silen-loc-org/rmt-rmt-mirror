@@ -3202,6 +3202,22 @@ impl<'s, 'a> Checker<'s, 'a> {
                 else {
                     return Ok(Statement::Expr(Checker::error_expr(*line)));
                 };
+                // A value class element of a Java collection (`HashSet<Key>`) is platform typed (`Key!`) by `next()`. The
+                // loop variable is the value class itself, as kotlinc types it (derived from kotlinc output, fixture
+                // vckeys15u39e10i3: `dup; checkNotNullExpressionValue; checkcast Key; unbox-impl`, then `x.s` on `Key`).
+                let element = match &element {
+                    Type::Flexible(lower, _) => match lower.as_ref() {
+                        Type::Class {
+                            id,
+                            nullable: false,
+                            ..
+                        } if self.session.class(id)?.is_some_and(|class| class.is_value) => {
+                            lower.as_ref().clone()
+                        }
+                        _ => element.clone(),
+                    },
+                    _ => element.clone(),
+                };
                 self.scopes.push(LocalScope::default());
                 let loop_key = self.key();
                 let (variable_id, destructured, discard) = match variable {

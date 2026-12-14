@@ -49,6 +49,117 @@ const INLINED_COPY_EXTRA_FLAGS: i32 = 816;
 /// and the reified one, as kotlinc writes them.
 const ENUM_VALUE_OF_EXTRA_FLAGS: i32 = 944;
 
+/// A local function that a reference class calls through its facade's `access$` method (row 15u21a3a).
+pub struct LocalTarget {
+    /// The local function's method on the file facade (`memoFib$fib`).
+    pub method: String,
+    /// The locals the function captures, read from the reference's fields `$name`, first in the method's
+    /// parameters.
+    pub captured: Vec<CapturedField>,
+    /// The names of the accessor's parameters: the captured names, then the function's.
+    pub names: Vec<String>,
+}
+
+/// A captured local of a reference class: a final synthetic field `$name`, set by its constructor.
+pub struct CapturedField {
+    pub id: kt_front::fir::LocalId,
+    pub name: String,
+    pub descriptor: String,
+    /// The generic `Signature` of the field, when the captured type is generic.
+    pub signature: Option<String>,
+}
+
+/// Whether a reference to the function is a class that calls a local function of the module (kotlinc's
+/// `FunctionReferenceImpl` subclass of a local function, `return ::fib`): a source function with no
+/// receiver, inline body, default or `vararg` parameter, known to the module.
+pub fn is_local_reference(facades: &Module<'_>, function: &FunctionSymbol<'_>) -> bool {
+    let Owner::Local(key) = &function.owner else {
+        return false;
+    };
+    matches!(function.origin, kt_front::symbols::Origin::Source { .. })
+        && function.receiver.is_none()
+        && !function.flags.inline
+        && !function.flags.is_static
+        && !function.flags.jvm_static
+        && facades.local_function(*key).is_some()
+        && function.params.iter().all(|parameter| {
+            !parameter.has_default
+                && parameter.vararg_element.is_none()
+                && code::parameter_descriptor(parameter).is_ok()
+        })
+}
+
+/// The local function that a reference to it is a class of (see `is_local_reference`): its file facade,
+/// the target, and the descriptor of the method with the captured values as its first parameters.
+pub fn local_reference<'a>(
+    code: &Code<'a>,
+    facades: &Module<'a>,
+    function: &FunctionSymbol<'a>,
+) -> Result<Option<(String, LocalTarget, String)>, String> {
+    if !is_local_reference(facades, function) {
+        return Ok(None);
+    }
+    let Owner::Local(key) = &function.owner else {
+        return Ok(None);
+    };
+    let Some((owner, method, captures)) = facades.local_function(*key) else {
+        return Ok(None);
+    };
+    let mut captured = Vec::new();
+    let mut names = Vec::new();
+    for capture in &captures {
+        match capture {
+            Capture::Local {
+                id,
+                name,
+                ty,
+                shared,
+            } => {
+                if *shared {
+                    return Err(format!(
+                        "{}: a reference to a local function that captures a `var` is not lowered yet (row 15u21a3a)",
+                        function.name
+                    ));
+                }
+                let signature = code::generic_type_signature(ty, &code.type_names)?;
+                captured.push(CapturedField {
+                    id: *id,
+                    name: format!("${name}"),
+                    descriptor: code::captured_descriptor(ty, *shared)?,
+                    signature: signature.contains('<').then_some(signature),
+                });
+                names.push(name.clone());
+            }
+            _ => {
+                return Err(format!(
+                    "{}: a reference to a local function that takes `this` or a receiver is not lowered yet (row 15u21a3a)",
+                    function.name
+                ));
+            }
+        }
+    }
+    names.extend(
+        function
+            .params
+            .iter()
+            .map(|parameter| parameter.name.clone()),
+    );
+    let descriptor = crate::facade::with_local_captures(
+        &code::function_descriptor(function)?,
+        &captures,
+        &owner,
+    )?;
+    Ok(Some((
+        owner,
+        LocalTarget {
+            method,
+            captured,
+            names,
+        },
+        descriptor,
+    )))
+}
+
 /// The value of an unbound reference to a member function, which is the `INSTANCE` of its synthetic
 /// class, checked to the function type. Returns the descriptor of the function type's interface.
 pub fn reference_instance<'a>(
@@ -1105,6 +1216,13 @@ fn reference_value_of<'a>(
     bound: Option<&kt_front::fir::Expr<'a>>,
     constructor: bool,
 ) -> Result<String, String> {
+    // A local function is called through its file facade's `access$` method, with its captured values
+    // in the reference's fields (row 15u21a3a).
+    let local = if bound.is_none() && !constructor {
+        local_reference(code, facades, function)?
+    } else {
+        None
+    };
     // An `enumValueOf` reference in an inlined body is a copy of its class, typed with the reified
     // type arguments of the call, and named after the caller (`MainKt$main$$inlined$pick$1`).
     let copy = is_enum_value_of(function) && !code.frames.is_empty();
@@ -1129,7 +1247,9 @@ fn reference_value_of<'a>(
     } else {
         None
     };
-    let is_static = (is_static_reference(function) || library) && bound.is_none() && !constructor;
+    let is_static = (is_static_reference(function) || library || local.is_some())
+        && bound.is_none()
+        && !constructor;
     // A bound extension of a top-level function (`s::startsWith`) is called as a static method of its
     // facade with the bound value as its receiver, so it has no declaring class.
     // Kotlin: compiler/ir/backend.jvm/lower/src/org/jetbrains/kotlin/backend/jvm/lower/FunctionReferenceLowering.kt:FunctionReferenceBuilder.superClass
@@ -1142,6 +1262,7 @@ fn reference_value_of<'a>(
         &function.origin,
         is_static || bound_extension,
     ) {
+        _ if local.is_some() => local.as_ref().map(|(owner, _, _)| owner.clone()),
         (
             Owner::Package {
                 facade: Some(facade),
@@ -1249,7 +1370,11 @@ fn reference_value_of<'a>(
         // Not reached from user input: the lowering builds a reference with a declaring class or a facade.
         (None, None) => unreachable!("a reference has a declaring class or a facade"),
     };
-    let member_descriptor = code::function_descriptor(function)?;
+    // A local function's descriptor takes its captured values first.
+    let member_descriptor = match &local {
+        Some((_, _, descriptor)) => descriptor.clone(),
+        None => code::function_descriptor(function)?,
+    };
     // A constructor's JVM descriptor returns `void`, whatever the type of the object it makes.
     let member_descriptor = if constructor {
         let close = member_descriptor
@@ -1381,18 +1506,54 @@ fn reference_value_of<'a>(
             result_signature,
             public_body: code.public_inline,
             source,
+            local: local.as_ref().map(|(_, target, _)| target),
         },
         facades,
     )?;
     facades.add_synthetic(class);
     record_lambda_outer(code, facades, &name);
     match bound {
-        None => code.insn(Insn::Field(
-            op::GETSTATIC,
-            name.clone(),
-            "INSTANCE".to_owned(),
-            format!("L{name};"),
-        )),
+        None if local
+            .as_ref()
+            .is_none_or(|(_, target, _)| target.captured.is_empty()) =>
+        {
+            code.insn(Insn::Field(
+                op::GETSTATIC,
+                name.clone(),
+                "INSTANCE".to_owned(),
+                format!("L{name};"),
+            ))
+        }
+        None => {
+            // A reference to a local function with captured values is made with them, in the order of its
+            // fields (`new AKt$memoFib$1; dup; aload_0; invokespecial`, derived from kotlinc output, probe `a`).
+            let captured: Vec<kt_front::fir::LocalId> = local
+                .as_ref()
+                .map(|(_, target, _)| target.captured.iter().map(|field| field.id).collect())
+                .unwrap_or_default();
+            let descriptors: String = local
+                .as_ref()
+                .map(|(_, target, _)| {
+                    target
+                        .captured
+                        .iter()
+                        .map(|field| field.descriptor.as_str())
+                        .collect()
+                })
+                .unwrap_or_default();
+            code.insn(Insn::Type(op::NEW, name.clone()));
+            code.op(op::DUP);
+            for id in captured {
+                code::load_capture(code, id)?;
+            }
+            code.insn(Insn::Method(
+                op::INVOKESPECIAL,
+                name.clone(),
+                "<init>".to_owned(),
+                format!("({descriptors})V"),
+                false,
+            ));
+        }
         Some(receiver) => {
             code.insn(Insn::Type(op::NEW, name.clone()));
             code.op(op::DUP);
@@ -1545,6 +1706,9 @@ struct ReferenceClass<'r, 'a> {
     outer: &'r str,
     method: Option<&'r str>,
     enclosing: &'r str,
+    /// The local function that `invoke` calls through its facade's `access$` method, with its captured
+    /// values in fields (row 15u21a3a).
+    local: Option<&'r LocalTarget>,
 }
 
 /// The boxed Java wrapper class and JVM primitive descriptor for a Kotlin primitive receiver class
@@ -1655,6 +1819,8 @@ fn reference_class<'a>(
         && function.receiver.is_some();
     let jvm_name = if class.constructor {
         "<init>".to_owned()
+    } else if let Some(local) = class.local {
+        local.method.clone()
     } else {
         code::method_name(function)
     };
@@ -1906,6 +2072,23 @@ fn reference_class<'a>(
     let start = init.new_label();
     init.mark(start);
     init.this_local(name, start);
+    // The captured values are stored in their fields before the superclass constructor, as kotlinc does.
+    let captured_fields: &[CapturedField] =
+        class.local.map_or(&[], |local| local.captured.as_slice());
+    for field in captured_fields {
+        let slot = init.anonymous_parameter(&field.name, &field.descriptor, start);
+        init.insn(Insn::Var(op::ALOAD, 0));
+        init.insn(Insn::Var(
+            code::load_opcode(&field.descriptor),
+            i32::from(slot),
+        ));
+        init.insn(Insn::Field(
+            op::PUTFIELD,
+            name.to_owned(),
+            field.name.clone(),
+            field.descriptor.clone(),
+        ));
+    }
     init.insn(Insn::Var(op::ALOAD, 0));
     init.push_int(class.params.len() as i32);
     if class.bound {
@@ -1919,6 +2102,9 @@ fn reference_class<'a>(
             "TYPE".to_owned(),
             "Ljava/lang/Class;".to_owned(),
         ));
+    } else if class.local.is_some() {
+        // A local function's owner is the `Kotlin` object of `Intrinsics`, as kotlinc names it (probe `a`).
+        init.insn(Insn::Ldc(Constant::Class(ENUM_VALUE_OF_OWNER.to_owned())));
     } else {
         init.insn(Insn::Ldc(Constant::Class(class.owner.to_owned())));
     }
@@ -1948,10 +2134,18 @@ fn reference_class<'a>(
     init.op(op::RETURN);
     let end = init.new_label();
     init.mark(end);
-    let constructor = method(
+    let mut constructor = method(
         public,
         "<init>",
-        if class.bound {
+        if !captured_fields.is_empty() {
+            format!(
+                "({})V",
+                captured_fields
+                    .iter()
+                    .map(|field| field.descriptor.as_str())
+                    .collect::<String>()
+            )
+        } else if class.bound {
             format!("({OBJECT})V")
         } else {
             "()V".to_owned()
@@ -1961,6 +2155,22 @@ fn reference_class<'a>(
         Vec::new(),
         Vec::new(),
     );
+    // A generic captured value is a generic parameter of the constructor (`(Ljava/util/HashMap<...>;)V`).
+    if captured_fields
+        .iter()
+        .any(|field| field.signature.is_some())
+    {
+        constructor.signature = Some(format!(
+            "({})V",
+            captured_fields
+                .iter()
+                .map(|field| field
+                    .signature
+                    .as_deref()
+                    .unwrap_or(field.descriptor.as_str()))
+                .collect::<String>()
+        ));
+    }
 
     let mut invoke = Code::default();
     let start = invoke.new_label();
@@ -2031,6 +2241,17 @@ fn reference_class<'a>(
             }
             invoke.line(class.line);
         }
+        // A local function's captured values are read from the fields, before the parameters (`aload_0;
+        // getfield $cache`, derived from kotlinc output, probe `a`).
+        for field in captured_fields {
+            invoke.insn(Insn::Var(op::ALOAD, 0));
+            invoke.insn(Insn::Field(
+                op::GETFIELD,
+                name.to_owned(),
+                field.name.clone(),
+                field.descriptor.clone(),
+            ));
+        }
         for (slot, (parameter, _)) in slots.iter().zip(&parameters) {
             invoke.insn(Insn::Var(code::load_opcode(parameter), i32::from(*slot)));
         }
@@ -2087,13 +2308,31 @@ fn reference_class<'a>(
                 false,
             ));
         } else if class.is_static || value_receiver.is_some() || value_constructor.is_some() {
+            // A local function is private to its file: `invoke` calls its `access$` method, which the facade
+            // gets from the request (`Synthetic::StaticCall`, as kotlinc's `SyntheticAccessorLowering`).
+            let target = match class.local {
+                Some(local) => {
+                    facades.request_member_at(
+                        class.owner,
+                        crate::access::Synthetic::StaticCall {
+                            name: local.method.clone(),
+                            descriptor: descriptor.to_owned(),
+                            names: local.names.clone(),
+                        },
+                        class.line,
+                        false,
+                    );
+                    crate::access::call_accessor(&local.method)
+                }
+                None => jvm_name.clone(),
+            };
             invoke.insn(Insn::Method(
                 op::INVOKESTATIC,
                 class.owner.to_owned(),
                 if value_constructor.is_some() {
                     "constructor-impl".to_owned()
                 } else {
-                    jvm_name.clone()
+                    target
                 },
                 descriptor.to_owned(),
                 false,
@@ -2324,7 +2563,8 @@ fn reference_class<'a>(
                     INNER_ACCESS
                 },
             }];
-            if class.result_signature.is_some() {
+            // A local function's class names the `Kotlin` object of `Intrinsics` as its owner class (its `ldc`).
+            if class.result_signature.is_some() || class.local.is_some() {
                 entries.push(InnerClassNode {
                     name: ENUM_VALUE_OF_OWNER.to_owned(),
                     outer: Some(INTRINSICS.to_owned()),
@@ -2360,7 +2600,20 @@ fn reference_class<'a>(
                 }]
             })
             .unwrap_or_default(),
-        fields: if class.bound {
+        fields: if !captured_fields.is_empty() {
+            captured_fields
+                .iter()
+                .map(|field| FieldNode {
+                    access: op::ACC_FINAL | op::ACC_SYNTHETIC,
+                    name: field.name.clone(),
+                    descriptor: field.descriptor.clone(),
+                    signature: field.signature.clone(),
+                    constant: None,
+                    visible_annotations: Vec::new(),
+                    invisible_annotations: Vec::new(),
+                })
+                .collect()
+        } else if class.bound {
             Vec::new()
         } else {
             vec![FieldNode {
@@ -2376,7 +2629,7 @@ fn reference_class<'a>(
         methods: {
             let mut methods = vec![constructor, invoke_method];
             methods.extend(bridge);
-            if !class.bound {
+            if !class.bound && captured_fields.is_empty() {
                 methods.push(initializer);
             }
             methods
