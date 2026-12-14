@@ -3892,7 +3892,7 @@ pub fn expand<'a>(
             && !(mentioned.iter().all(lifted_position) && lifted_function(function.name.as_str()))
         {
             return Err(format!(
-                "{}: an inline library call over a value class of the module is not boxed yet (row 15u39e10i, 15u39e10a2b)",
+                "{}: an inline library call over a value class of the module is not boxed yet (row 15u39e10i, 15u39e10a2b1)",
                 function.name
             ));
         }
@@ -3902,8 +3902,14 @@ pub fn expand<'a>(
     // A later expansion among a constructor's arguments has its `new; dup` under it too.
     let uninitialized_below = code.uninitialized_below;
     let references_before = code.reference_markers.len();
+    // A type argument that is a reified parameter of the user inline function being expanded is its call's type
+    // (`xs.filterIsInstance<T>()` in `typedMap<Id>`: the library's `is T` checks `Id`, sweep `d33`).
+    let type_args: Vec<Type> = type_args
+        .iter()
+        .map(|ty| code::substitute_reified(ty, &code.reified))
+        .collect();
     let expanded = expand_call(
-        code, facades, function, type_args, receiver, args, call_line,
+        code, facades, function, &type_args, receiver, args, call_line,
     );
     code.uninitialized_below = uninitialized_below;
     // The lambdas made from this call's callable references are gone: their addresses are free.
@@ -3920,7 +3926,9 @@ pub fn expand<'a>(
 const LIFTED_FUNCTIONS: &[&str] = &[
     "buildList",
     "compareBy",
+    "count",
     "listOf",
+    "maxBy",
     "associateBy",
     "filter",
     "find",
@@ -3935,11 +3943,14 @@ const LIFTED_FUNCTIONS: &[&str] = &[
     "map",
     "mapNotNull",
     "maxByOrNull",
+    "mapValues",
     "onEach",
     "reduce",
     "runCatching",
     "set",
     "sortedBy",
+    "sortedByDescending",
+    "sumOf",
     "takeIf",
     "run",
     "with",
@@ -3968,6 +3979,13 @@ fn lifted_position(ty: &Type) -> bool {
         Type::Class { .. } if code::is_module_value_class(ty) => true,
         Type::Class { id, args, .. } => {
             let internal = id.internal_name();
+            // The type arguments are lifted positions themselves (`Pair<Sku, Qty>`, `Map.Entry<Sku, Qty>` of
+            // `map { Pair(it.key, it.value) }`, `Function1<Sku, _>`). A user generic class (`Event<Payload>`) is
+            // not: its `toString` and `copy` of a value class field are not lowered (rows 15u39e10a2a, 15u39e10a2b1).
+            let arguments_lifted = args.iter().all(|arg| match arg {
+                kt_front::types::TypeArg::Type(_, inner) => lifted_position(inner),
+                kt_front::types::TypeArg::Star => true,
+            });
             matches!(
                 internal.as_str(),
                 "kotlin/collections/List"
@@ -3975,19 +3993,24 @@ fn lifted_position(ty: &Type) -> bool {
                     | "kotlin/collections/Iterable"
                     | "kotlin/collections/Collection"
                     | "kotlin/collections/Set"
+                    | "kotlin/collections/MutableSet"
                     | "kotlin/Array"
                     | "kotlin/Result"
                     | "kotlin/collections/Map"
                     | "kotlin/collections/MutableMap"
                     | "java/util/LinkedHashMap"
                     | "java/util/HashMap"
-            ) || internal
-                .strip_prefix("kotlin/Function")
-                .is_some_and(|n| n.parse::<u32>().is_ok())
-                && args.iter().all(|arg| match arg {
-                    kt_front::types::TypeArg::Type(_, inner) => lifted_position(inner),
-                    kt_front::types::TypeArg::Star => true,
-                })
+            ) || (matches!(
+                internal.as_str(),
+                "kotlin/Pair"
+                    | "java/util/Map$Entry"
+                    | "kotlin/collections/Map$Entry"
+                    | "kotlin/collections/MutableMap$MutableEntry"
+            ) && arguments_lifted)
+                || (internal
+                    .strip_prefix("kotlin/Function")
+                    .is_some_and(|n| n.parse::<u32>().is_ok())
+                    && arguments_lifted)
         }
         Type::Flexible(lower, upper) => lifted_position(lower) && lifted_position(upper),
         _ => false,
@@ -4263,10 +4286,12 @@ fn expand_call<'a>(
                     && !code.slots.contains_key(id)
                     && !code.captured_fields.contains_key(id) =>
             {
-                return Err(format!(
-                    "{}: a lambda parameter of an inline function passed by name to a library inline function is not lowered yet (row 15u21a3b)",
-                    function.name
-                ));
+                let (pending, lambda) = code.params[id].clone();
+                code.by_name_lambdas.insert(
+                    std::ptr::from_ref(lambda.as_ref()) as usize,
+                    (pending, code.callee.clone()),
+                );
+                Passed::Lambda(lambda)
             }
             other => Passed::Value(other),
         });
@@ -9115,7 +9140,15 @@ fn inline_lambda_body<'a>(
             .is_some_and(|tail| !tail.is_empty() && tail.chars().all(|c| c.is_ascii_digit()))
     });
     // The marker follows the values below the lambda in a user inline body, as in the copy (see above).
-    let marker_first = if code.user_inline_depth > 0 && code.marker_scope.is_empty() {
+    // A lambda passed by name from a user inline function is numbered by its user call, and its marker comes
+    // before the values below it (derived from kotlinc output, probe `a`: `$i$a$-pick` in slot 10, the spilled
+    // list in slot 11).
+    let by_name_lambda = code
+        .by_name_lambdas
+        .contains_key(&(std::ptr::from_ref(lambda) as usize));
+    let marker_first = if by_name_lambda {
+        true
+    } else if code.user_inline_depth > 0 && code.marker_scope.is_empty() {
         below.is_empty()
     } else {
         top_level || below.is_empty() || !in_user_lambda
@@ -9332,10 +9365,16 @@ fn inline_lambda_body<'a>(
     let marker_start = code.here();
     // A lambda that the body calls twice (`minOf`'s selector) keeps its marker's name in both copies.
     let lambda_key = std::ptr::from_ref(lambda) as usize;
+    // A lambda of a user inline function's parameter passed by name is numbered by that call's marker, and named
+    // after the user function (`$i$a$-pick-MainKt$main$1` for `xs.map(f)` in `pick`; derived from kotlinc output, probe `a`).
+    let by_name = code.by_name_lambdas.get(&lambda_key).cloned();
     let marker_suffix = match code.lambda_markers.get(&lambda_key) {
         Some(suffix) => suffix.clone(),
         None => {
-            let (suffix, _) = code.next_marker_for(lambda.local_number);
+            let (suffix, _) = match &by_name {
+                Some((pending, _)) => code.number_marker(pending),
+                None => code.next_marker_for(lambda.local_number),
+            };
             code.lambda_markers.insert(lambda_key, suffix.clone());
             if lambda.from_reference {
                 code.reference_markers.push(lambda_key);
@@ -9343,7 +9382,8 @@ fn inline_lambda_body<'a>(
             suffix
         }
     };
-    let marker = format!("$i$a$-{callee}-{marker_suffix}");
+    let marker_callee = by_name.map_or_else(|| callee.to_owned(), |(_, user)| user);
+    let marker = format!("$i$a$-{marker_callee}-{marker_suffix}");
     // The marker's variable is declared first, so that it ends before the parameter, as kotlinc's
     // table lists them.
     code.name_local(&marker, "I", marker_slot, marker_start);
@@ -9375,7 +9415,19 @@ fn inline_lambda_body<'a>(
         code.receiver_key = Some(lambda.key);
     } else {
         // A parameter of a lambda inlined in an expansion of an inline function is named with its `$iv`s.
+        // A lambda passed by name is the caller's: its parameters are named by the caller's frame (`it`), with no `$iv`.
+        let caller_names = code.frames.last().map(|frame| frame.names.clone());
         for id in &lambda_parameters {
+            if by_name_lambda {
+                if let Some(name) = caller_names
+                    .as_ref()
+                    .and_then(|names| names.get(id))
+                    .cloned()
+                {
+                    code.names.insert(*id, name);
+                }
+                continue;
+            }
             if let Some(name) = code.names.get(id).cloned() {
                 code.names
                     .insert(*id, format!("{name}{}", "$iv".repeat(code.frames.len())));
@@ -9425,7 +9477,17 @@ fn inline_lambda_body<'a>(
     code.node_spills_live.push(0);
     facades.begin_lambda_scope(code.file);
     code.inline_lambda_depth += 1;
+    // A lambda passed by name keeps its lines: they are the caller's, and map to themselves (derived from kotlinc
+    // output, probe `a`: `line 4: 102` and no source entry for the body's line 4).
+    let outer_body_lines = if by_name_lambda {
+        code.body_lines.take()
+    } else {
+        None
+    };
     let pushed = lambda_value(code, facades, lambda, declared_result.as_deref());
+    if by_name_lambda {
+        code.body_lines = outer_body_lines;
+    }
     let loop_tail = std::mem::take(&mut code.loop_tail_unit);
     code.inline_lambda_depth -= 1;
     let start = *code

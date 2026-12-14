@@ -776,6 +776,10 @@ pub struct Code<'a> {
     pub(crate) keep_vararg_array: bool,
     /// The marker suffix of each lambda inlined so far, by the lambda's address.
     pub(crate) lambda_markers: HashMap<usize, String>,
+    /// The lambdas of a user inline function's parameter that a library inline call takes by name (`xs.map(f)`),
+    /// by the lambda's address: the marker of the user call that gave the lambda (numbered when it is inlined)
+    /// and the user function's name, which the marker is named after.
+    pub(crate) by_name_lambdas: HashMap<usize, (PendingMarker, String)>,
     /// The addresses in `lambda_markers` of the lambdas made from callable references, which live
     /// only as long as their call's expansion: another reference made later may take the address.
     pub(crate) reference_markers: Vec<usize>,
@@ -5089,6 +5093,10 @@ pub fn expression<'a>(
         || matches!(expr, Expr::GetProperty { property: kt_front::fir::PropertyTarget::Property(symbol), .. }
             if matches!(symbol.ty, kt_front::types::Type::Param { .. })))
         && is_non_null_result(&expr.ty());
+    // A property read given to an erased parameter (`Pair(p.first, ..)`'s `Object`) stays the `Object` (see the value class
+    // read below); the flag is taken here, before the property's receiver is lowered.
+    let erased_property =
+        matches!(expr, Expr::GetProperty { .. }) && std::mem::take(&mut code.erased_argument);
     let pushed = expression_lowered(code, facades, expr)?;
     // A discarded statement (`ms.removeAt(0)`) keeps the boxed `Result` it returns: kotlinc pops the `Object`
     // without `checkcast; unbox-impl` (derived from kotlinc output, probe p24, row 15u39c5d).
@@ -5102,6 +5110,31 @@ pub fn expression<'a>(
             "()Ljava/lang/Object;".to_owned(),
             false,
         ));
+    }
+    // A value class of the module read from a property declared as a type parameter (`p.first` of a `Pair<Sku, Qty>`,
+    // `val a: Sku = p.first`) is the erased `Object`, which is the boxed class: `checkcast Sku; unbox-impl`, as kotlinc
+    // reads it (derived from kotlinc output, probe p2, row 15u39e10a2b; the same as an erased generic call, row 15u39e10h).
+    if let Expr::GetProperty {
+        property: kt_front::fir::PropertyTarget::Property(symbol),
+        ..
+    } = expr
+        && matches!(symbol.ty, Type::Param { .. })
+        && pushed == OBJECT_DESCRIPTOR
+        && !erased_property
+        && code.println_call != std::ptr::from_ref(expr) as usize
+        && is_module_value_class(&expr.ty())
+        && let Type::Class { id, .. } = expr.ty()
+        && let Some(underlying) = value_class_underlying(&id)
+    {
+        code.insn(Insn::Type(op::CHECKCAST, id.internal_name()));
+        code.insn(Insn::Method(
+            op::INVOKEVIRTUAL,
+            id.internal_name(),
+            "unbox-impl".to_owned(),
+            format!("(){underlying}"),
+            false,
+        ));
+        return Ok(underlying);
     }
     Ok(pushed)
 }
@@ -5548,6 +5581,13 @@ fn expression_value<'a>(
                 .as_ref()
                 .is_some_and(|receiver| is_primitive_value_class(&receiver.ty()))
     };
+    // A top-level extension of the module over a value class (`Cents.bump(k)`) is a static method of its
+    // facade that takes the unboxed receiver first (derived from kotlinc output, probe p2: `bump-BavFYYY(JI)J`).
+    let source_extension = |_dispatch: &Option<Box<Expr<'a>>>, function: &FunctionSymbol<'a>| {
+        matches!(function.origin, Origin::Source { .. })
+            && matches!(function.owner, Owner::Package { .. })
+            && function.receiver.is_some()
+    };
     if let Expr::Call {
         dispatch,
         extension,
@@ -5556,13 +5596,14 @@ fn expression_value<'a>(
     } = expr
         && !function.flags.inline
         && !library_extension(dispatch, extension, function)
+        && !source_extension(dispatch, function)
         && [dispatch, extension]
             .into_iter()
             .flatten()
             .any(|receiver| is_value_class_type(&receiver.ty()))
     {
         return Err(format!(
-            "{}: a member call on a value class is not lowered yet",
+            "{}: a member call on a value class is not lowered yet (row 15u39e12)",
             function.name
         ));
     }
@@ -6162,13 +6203,16 @@ fn expression_inner<'a>(
                 && descriptor(&receiver.ty()).is_ok_and(|d| d == "D")
                 && descriptor(&argument.ty()).is_ok_and(|d| d == "D")
             {
-                expression(code, facades, receiver)?;
+                // An erased generic member as either operand (`p.first * p.second` of a `Pair<Double, Double>`) is
+                // unboxed through `Number` before the instruction, as kotlinc has it (row 15r35aq7c).
+                let left_pushed = expression(code, facades, receiver)?;
+                unbox_erased_part(code, receiver, left_pushed, "D")?;
                 // The left operand is on the stack under the argument: an inline call in the argument spills it
                 // (`a + xs.maxOf { it.toDouble() }`, fixture `spillop15u41a5`, as `long_operation`).
                 code.operands.push("D".to_owned());
                 let argument_pushed = expression(code, facades, argument);
                 code.operands.pop();
-                argument_pushed?;
+                unbox_erased_part(code, argument, argument_pushed?, "D")?;
                 if expr.line() != 0 && expands_inline(argument) {
                     let mapped = code.map_line(expr.line());
                     code.line_mark(mapped);
@@ -12506,6 +12550,10 @@ fn int_operation<'a>(
         ));
         right = crate::lambda::unbox_result(code, "I")?;
     }
+    // An erased generic member as the right operand (`a.second` of `Pair<Int, Int>` in `a.first * a.second`,
+    // in a lambda or an override too) is unboxed as the left one is. Derived from kotlinc output (row 15r35aq7c:
+    // `getSecond; checkcast Number; intValue; imul`).
+    right = unbox_erased_part(code, argument, right, "I")?;
     if right != "I" {
         return Err(
             "an Int operator over other types is not lowered yet (row 15r35aq7)".to_owned(),
@@ -16021,6 +16069,25 @@ pub fn push_argument<'a>(
     {
         return Err(format!(
             "{}: a value class given to a parameter of another class type is not boxed yet (row 15u40f)",
+            function.name
+        ));
+    }
+    // A local of a reified parameter of a user inline function, a value class over a primitive (`x: T` with `T := Id`),
+    // is kept unboxed in the copy; given to an `Object` parameter it is boxed by kotlinc (`register`'s `add(x)`, sweep
+    // `d33`), which is not lowered yet (row 15u21a3b2).
+    if let Some(parameter) = function.params.get(index)
+        && parameter_descriptor(parameter).as_deref() == Ok(OBJECT_DESCRIPTOR)
+        && let Expr::GetLocal {
+            ty: Type::Param { id, .. },
+            ..
+        } = value
+        && code
+            .reified
+            .iter()
+            .any(|(param, bound)| param == id && is_primitive_value_class(bound))
+    {
+        return Err(format!(
+            "{}: a value class of a reified parameter given to an `Object` parameter is not boxed yet (row 15u21a3b2)",
             function.name
         ));
     }
@@ -23875,10 +23942,13 @@ fn compare_call<'a>(
     function: &Rc<FunctionSymbol<'a>>,
     line: u32,
 ) -> Expr<'a> {
+    // A top-level `operator fun Cents.compareTo` takes the left operand as its extension receiver, not as a
+    // dispatch receiver (the call is the facade's static method; derived from kotlinc output, probe p1).
+    let top_level = matches!(function.owner, Owner::Package { .. });
     Expr::Call {
         function: Rc::clone(function),
-        dispatch: Some(Box::new(left.clone())),
-        extension: None,
+        dispatch: (!top_level).then(|| Box::new(left.clone())),
+        extension: top_level.then(|| Box::new(left.clone())),
         type_args: Vec::new(),
         args: vec![Argument::Value(right.clone())],
         safe: false,
@@ -24852,6 +24922,9 @@ fn jump<'a>(
                 unbox_wrapper(code, "Z");
                 descriptor = "Z".to_owned();
             }
+            // An erased generic `Boolean` member (`p.first` of a `Pair<Boolean, Char>`) is `checkcast Boolean;
+            // booleanValue` before the jump (derived from kotlinc output, row 15r35aq7c).
+            descriptor = unbox_erased_part(code, other, descriptor, "Z")?;
             if descriptor != "Z" {
                 return Err(
                     "a condition that is not Boolean is not lowered yet (row 15r35aq7)".to_owned(),
@@ -34302,6 +34375,11 @@ pub fn load_local<'a>(code: &mut Code<'a>, id: LocalId) -> Result<String, String
         }
         code.load(&descriptor, slot);
         if let Some(underlying) = code.value_class_locals.get(&id).cloned() {
+            // A platform value class parameter (`Cents!` of a SAM's function value) is checked before its unboxing, once
+            // per slot (`aload_0; checkNotNull; aload_0; unbox-impl`; derived from kotlinc output, probe a1).
+            if code.platform_parameters.contains(&id) {
+                check_platform_slot(code);
+            }
             // Unboxed at each use by the class's `unbox-impl` (`aload_0; invokevirtual Qty.unbox-impl()I`, as kotlinc reads
             // a value class parameter of a lambda; derived from kotlinc output, probe `gp_qty`).
             let class = descriptor[1..descriptor.len() - 1].to_owned();

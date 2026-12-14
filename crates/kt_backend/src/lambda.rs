@@ -878,7 +878,20 @@ fn lambda_with<'a>(
     // A lambda given to a JDK member of a mapped collection class is a function value first, which
     // a wrapper method then adapts to the interface (derived from kotlinc output: `keys.removeIf { }`
     // has `remove$lambda$2` and `remove$lambda$3(Function1, Object)`).
-    if lambda.sam_via_function
+    // A SAM conversion whose function type takes a value class of the module (`sortedWith { a, b -> .. }` over
+    // `Cents`) is a function value too, adapted by a wrapper (derived from kotlinc output, probe a1: `main$lambda$0(Cents, Cents)`
+    // and `main$lambda$1(Function2, Object, Object)`); an indy SAM would type its parameters as the underlying value.
+    let value_class_input = lambda.sam.is_some()
+        && function_types(&lambda.ty).is_ok_and(|(inputs, _)| {
+            inputs.iter().any(|input| {
+                let input = match input {
+                    Type::Flexible(lower, _) => lower.as_ref(),
+                    other => other,
+                };
+                code::is_any_value_class(input)
+            })
+        });
+    if (lambda.sam_via_function || value_class_input)
         && let Some((owner, sam)) = &lambda.sam
     {
         let mut plain = lambda.clone();
@@ -1113,6 +1126,12 @@ fn lambda_with<'a>(
     for (index, (id, ty)) in lambda.parameters.iter().zip(declared).enumerate() {
         let mut descriptor = code::descriptor(ty)?;
         // A value class over a primitive is the box in a lambda's method (`main$lambda$0(Qty)`), unboxed at each use.
+        // A platform parameter of a SAM's function value (`Cents!`) is its lower bound here (derived from kotlinc output,
+        // probe a1: `main$lambda$0(LCents;LCents;)I`).
+        let ty = match ty {
+            Type::Flexible(lower, _) => lower.as_ref(),
+            other => other,
+        };
         if let Type::Class { id: class_id, .. } = ty
             && let Some(boxed_class) = code::primitive_value_class_box(ty)
             && let Some(underlying) = code::value_class_underlying(class_id)

@@ -2259,7 +2259,9 @@ pub fn overload_methods<'a>(
                     start,
                 );
                 kept_descriptor.push_str(&receiver_descriptor);
-                if nullability(ty) == Some(NOT_NULL) {
+                // A non-null `kotlin.Result` receiver is not checked either, as its parameter is not (derived from
+                // kotlinc output, probe p4: `keep(Object)` has `@NotNull` and no `checkNotNullParameter`).
+                if nullability(ty) == Some(NOT_NULL) && !unboxed_result(ty) {
                     checks.push((slot, "<this>".to_owned()));
                 }
                 Some((slot, receiver_descriptor))
@@ -2541,6 +2543,7 @@ fn generic_signature<'a>(
     scope: &[(kt_front::types::TypeParamId, String)],
     captured: &[(kt_front::types::Type, bool)],
     module: &Module<'a>,
+    boxed_result: bool,
 ) -> Result<Option<String>, String> {
     // A non-null `kotlin.Result` is passed as its underlying `Object`, so its type arguments are not in
     // the signature (derived from kotlinc output: `fun h(): Result<Int>` has no `Signature`).
@@ -2613,12 +2616,15 @@ fn generic_signature<'a>(
         });
     }
     text.push(')');
-    text.push_str(&top_level_signature(
-        scope,
-        &symbol.return_type,
-        false,
-        module,
-    )?);
+    // An override of a generic member returns the wrapper of its primitive result, and its `Signature` says so too
+    // (derived from kotlinc output, probe `t7`: `apply(Pair<Int, Int>)Ljava/lang/Integer;` with the signature
+    // `(Lkotlin/Pair<...>;)Ljava/lang/Integer;`).
+    let result = top_level_signature(scope, &symbol.return_type, false, module)?;
+    text.push_str(&if boxed_result {
+        crate::lambda::boxed(&result)
+    } else {
+        result
+    });
     Ok(Some(text))
 }
 
@@ -3170,6 +3176,7 @@ pub fn lower_function<'a>(
         .as_ref()
         .filter(|_| !abstract_member && !private)
         && nullability(receiver) == Some(NOT_NULL)
+        && !unboxed_result(receiver)
     {
         let slot = code.receiver.expect("the receiver has a slot");
         code.insn(Insn::Var(op::ALOAD, i32::from(slot)));
@@ -3372,6 +3379,25 @@ pub fn lower_function<'a>(
                 && !crate::code::is_non_null_result(&symbol.return_type)
             {
                 crate::code::box_for(&mut code, &pushed, &expression.ty())
+            } else {
+                pushed
+            };
+            // A `Unit` body of a function whose descriptor is `Object` (an override of a generic member with `Unit` as
+            // its type argument, `Transformer<Any, Unit>`) returns the `Unit` object (derived from kotlinc output, probe
+            // `t11`: `getstatic kotlin/Unit.INSTANCE; areturn`; rmt wrote a bare `areturn`, a VerifyError).
+            let pushed = if return_descriptor == "Ljava/lang/Object;"
+                && pushed == "V"
+                && symbol
+                    .return_type
+                    .is_class(&kt_front::types::kotlin("Unit"))
+            {
+                code.insn(Insn::Field(
+                    op::GETSTATIC,
+                    "kotlin/Unit".to_owned(),
+                    "INSTANCE".to_owned(),
+                    "Lkotlin/Unit;".to_owned(),
+                ));
+                "Lkotlin/Unit;".to_owned()
             } else {
                 pushed
             };
@@ -3764,7 +3790,14 @@ pub fn lower_function<'a>(
             },
         name: fields.local_name.clone().unwrap_or(jvm_method_name),
         descriptor,
-        signature: generic_signature(symbol, &type_params, &scope, &captured_types, facades)?,
+        signature: generic_signature(
+            symbol,
+            &type_params,
+            &scope,
+            &captured_types,
+            facades,
+            boxed_result,
+        )?,
         exceptions: symbol
             .flags
             .throws

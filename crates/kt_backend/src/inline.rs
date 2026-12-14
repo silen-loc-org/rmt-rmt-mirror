@@ -314,6 +314,23 @@ fn expand_with<'a>(
                 params.insert(*id, (pending, Rc::clone(lambda)));
                 let _ = code.next_lambda_index(facades);
             }
+            // An unbound function reference passed to an inline function is inlined as the lambda that calls it, as the
+            // library path does (`library::expand_call`); kotlinc inlines the reference's body, with no class for it.
+            Argument::Value(Expr::CallableReference {
+                target: kt_front::fir::CallableTarget::Function(function),
+                bound: None,
+                ty,
+                line,
+                ..
+            }) if !noinline => {
+                let lambda = crate::library::reference_lambda(function, false, None, ty, *line)?;
+                for (index, id) in lambda.parameters.iter().enumerate() {
+                    code.names.insert(*id, format!("p{index}"));
+                }
+                let pending = code.pending_marker();
+                params.insert(*id, (pending, Rc::new(lambda)));
+                let _ = code.next_lambda_index(facades);
+            }
             // A local given for a function-typed parameter that is inlined (`match` passed on) is
             // read from its own slot: kotlinc's `genOrGetLocal` remaps the parameter to it, with no
             // temporary and no `match$iv` local.

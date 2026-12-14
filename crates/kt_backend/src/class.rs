@@ -11364,6 +11364,17 @@ fn override_bridge_with(
     {
         code.insn(Insn::Type(op::CHECKCAST, internal.to_owned()));
     }
+    // An override that returns `Unit` (`void`) of a generic member whose result is erased (`Transformer<Any, Unit>`)
+    // returns the `Unit` object from its bridge (derived from kotlinc output, probe `t11`: `invokevirtual; getstatic
+    // kotlin/Unit.INSTANCE; areturn`).
+    if target_ret == "V" && erased_ret.starts_with('L') {
+        code.insn(Insn::Field(
+            op::GETSTATIC,
+            "kotlin/Unit".to_owned(),
+            "INSTANCE".to_owned(),
+            "Lkotlin/Unit;".to_owned(),
+        ));
+    }
     code.return_value(erased_ret);
     let end = code.new_label();
     code.mark(end);
