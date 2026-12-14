@@ -5442,7 +5442,11 @@ fn expand_call<'a>(
         && function.flags.inline
         && temporary_first
         && library.code.handlers.is_empty();
-    if (receiver_is_inline_call
+    // A receiver that is an inline call leaves the gap below its store only for a call that returns its
+    // receiver's type (`also`, `let`). `sumOf` on an inline `filterIsInstance` (a `T`-free `Int` result) takes
+    // the first free slot, as kotlinc does, with no gap (derived from kotlinc output, probes `p2`, `v` a1 and a4;
+    // sweep `a31`, `A31Kt.main` at offset 698).
+    if ((receiver_is_inline_call && (returns_type_param || returns_receiver_value))
         || (chain_from_inline && !primitive_let_receiver)
         || temporary_let_receiver)
         && library.inline_only

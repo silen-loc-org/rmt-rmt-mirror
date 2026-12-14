@@ -9,6 +9,7 @@ use std::collections::HashMap;
 
 use crate::names::ClassId;
 use crate::session::{Session, substitute};
+use crate::symbols::ClassKind;
 use crate::types::{Type, TypeArg, TypeParamId, Variance, kotlin};
 
 impl Session<'_> {
@@ -215,7 +216,24 @@ impl Session<'_> {
     /// The least common supertype of the types, as kotlinc infers it for branches of `if`, `when`
     /// and `?:`, and for the lower bounds of a type variable.
     pub fn common_supertype(&self, types: &[Type]) -> Result<Type, String> {
+        // An intersection of interfaces only (`Comparable<*> & Serializable` of `if (c) 1 else "a"`) has no
+        // class to be typed as: kotlinc keeps the value as `Object` (no cast after a branch; derived from
+        // kotlinc output, `if (c) 1 else "a"` as a local is `Ljava/lang/Object;`, fixture 15u43m1).
+        if self.is_interface_only_intersection(types)? {
+            let nullable = types.iter().any(|ty| ty.is_marked_nullable());
+            return Ok(Type::simple(kotlin("Any")).with_nullable(nullable));
+        }
         self.common_supertype_at(types, 0)
+    }
+
+    /// Whether the least common supertypes of the types are all interfaces, and there are several.
+    pub fn is_interface_only_intersection(&self, types: &[Type]) -> Result<bool, String> {
+        Ok(match self.least_common_kinds(types)? {
+            Some(kinds) => {
+                kinds.len() > 1 && kinds.iter().all(|kind| *kind == ClassKind::Interface)
+            }
+            None => false,
+        })
     }
 
     /// Whether the common supertypes of class types have several least ones (classes or interfaces).
@@ -225,6 +243,14 @@ impl Session<'_> {
     /// caller uses `Any` for that case, and a type argument with several least ones becomes `Any`.
     /// Kotlin: compiler/fir/resolve/src/org/jetbrains/kotlin/fir/resolve/inference/ConeTypeIntersector.kt:intersectTypes
     pub fn is_interface_intersection(&self, types: &[Type]) -> Result<bool, String> {
+        Ok(self
+            .least_common_kinds(types)?
+            .is_some_and(|kinds| kinds.len() > 1))
+    }
+
+    /// The kinds of the least common supertypes of class types (`None` when the types are not all classes,
+    /// or there are fewer than two of them, or a supertype is unknown).
+    fn least_common_kinds(&self, types: &[Type]) -> Result<Option<Vec<ClassKind>>, String> {
         let mut plain: Vec<Type> = Vec::new();
         for ty in types {
             if is_nothing(ty) {
@@ -237,11 +263,11 @@ impl Session<'_> {
                         plain.push(stripped);
                     }
                 }
-                _ => return Ok(false),
+                _ => return Ok(None),
             }
         }
         if plain.len() < 2 {
-            return Ok(false);
+            return Ok(None);
         }
         // Classes reached from the first type that every other type is a subtype of.
         let mut candidates: Vec<Type> = Vec::new();
@@ -270,7 +296,7 @@ impl Session<'_> {
             queue.extend(self.direct_supertypes(&current)?);
         }
         // The least ones: no other candidate is a subtype of them.
-        let mut least = 0;
+        let mut least = Vec::new();
         for candidate in &candidates {
             let Type::Class { id, .. } = candidate else {
                 continue;
@@ -288,12 +314,12 @@ impl Session<'_> {
             if below {
                 continue;
             }
-            if self.class(id)?.is_none() {
-                return Ok(false);
-            }
-            least += 1;
+            let Some(symbol) = self.class(id)? else {
+                return Ok(None);
+            };
+            least.push(symbol.kind);
         }
-        Ok(least > 1)
+        Ok(Some(least))
     }
 
     /// The common supertype at a depth of type arguments; past the limit, differing arguments

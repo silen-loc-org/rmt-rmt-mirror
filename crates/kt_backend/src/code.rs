@@ -928,6 +928,10 @@ pub struct Code<'a> {
     /// The descriptor of the value that the call being lowered is expected to have, for an inlined
     /// library call whose lambda result stays unboxed.
     pub(crate) call_result: Option<String>,
+    /// The address of a `when` branch body whose `when` has an `Object` result: an inlined call there is read as
+    /// `Object`, so it is not cast to its own type (`'s' -> raw.ifEmpty { null }` of an `Any?` `when`, fixture
+    /// 15u43m1; derived from kotlinc output, no `checkcast String` after the inlined body).
+    pub(crate) object_branch: usize,
     /// The exception handlers of the method, in the order they were added.
     pub(crate) handlers: Vec<TryCatchNode>,
     /// Whether the code being lowered is the body of a reference to a function, which an inline
@@ -6045,6 +6049,9 @@ fn expression_value<'a>(
     }
     let boxed_store = std::mem::take(&mut code.boxed_store);
     code.call_result = match expr {
+        Expr::Call { .. } if code.object_branch == std::ptr::from_ref(expr) as usize => {
+            Some(OBJECT_DESCRIPTOR.to_owned())
+        }
         Expr::Call { .. } => descriptor(&expr.ty()).ok(),
         _ => None,
     };
@@ -13440,17 +13447,15 @@ fn class_literal<'a>(
         ));
         // A `KClass` (`T::class`) is the class of `T`'s erasure (`Enum` for `T : Enum<T>`), a `Class`
         // (`T::class.java`) is `Object` cast to `Class` (derived from kotlinc output).
-        let placeholder = if cast {
-            "java/lang/Object".to_owned()
-        } else {
-            descriptor(class)
-                .ok()
-                .filter(|d| d.starts_with('L'))
-                .map_or_else(
-                    || "java/lang/Object".to_owned(),
-                    |d| class_constant_name(&d),
-                )
-        };
+        // The erasure of `T` is its first bound (`Event` for `E : Event`), for `.java` as for `KClass`. Derived from
+        // kotlinc output (fixture `classlit15u37i10`: `ldc Event; checkcast Class` in `subscribe`).
+        let placeholder = descriptor(class)
+            .ok()
+            .filter(|d| d.starts_with('L'))
+            .map_or_else(
+                || "java/lang/Object".to_owned(),
+                |d| class_constant_name(&d),
+            );
         code.insn(Insn::Ldc(Constant::Class(placeholder)));
         if cast {
             code.insn(Insn::Type(op::CHECKCAST, "java/lang/Class".to_owned()));
@@ -17796,7 +17801,18 @@ pub(crate) fn vararg_array<'a>(
                     crate::lambda::boxed(&wanted)
                 }
             }
-            None => OBJECT_DESCRIPTOR.to_owned(),
+            // An empty `arrayOf<E>()` takes the call's inferred type argument: `E`'s erasure, its first bound
+            // (`anewarray Event` for `E : Event`). Derived from kotlinc output (`arr` of fixture `classlit15u37i10`).
+            // Where the function is inlined the type argument's class is the element (`anewarray Login`).
+            None => match inferred {
+                Some(param @ Type::Param { .. }) => match reified_operand(code, facades, param) {
+                    Some(ReifiedOperand::Bound(argument)) => {
+                        crate::lambda::boxed(&descriptor(&argument)?)
+                    }
+                    _ => descriptor(param)?,
+                },
+                _ => OBJECT_DESCRIPTOR.to_owned(),
+            },
         }
     } else if let Some(class) = value_class_element(element) {
         class
@@ -17832,10 +17848,23 @@ pub(crate) fn vararg_array<'a>(
         }
     };
     if elements.is_empty() {
+        // An empty array of a reified type parameter (`arrayOf<E>()` in the function itself) is kotlinc's
+        // `reifiedOperationMarker` of operation 0 (`NEW_ARRAY`) between the size and the `anewarray`.
+        // Derived from kotlinc output (fixture `classlit15u37i10`: `iconst_0; iconst_0; ldc "E"; reifiedOperationMarker`).
+        // Kotlin: compiler/backend/src/org/jetbrains/kotlin/codegen/inline/ReifiedTypeInliner.kt:processNewArray
+        let marker = match inferred {
+            Some(param @ Type::Param { .. }) => match reified_operand(code, facades, param) {
+                Some(ReifiedOperand::Marker(name)) => Some(name),
+                _ => None,
+            },
+            _ => None,
+        };
         // The line that starts the statement is written at the call that takes the empty array, not before the
         // array (derived from kotlinc output: `val out = sortedSetOf<String>()` has its line at the `invokestatic`,
-        // `arrayOf<String>()` likewise; probes `t1`, `t6`, `t7`, `t9` of target/scratch/p15u39t).
-        if code.declaring_local
+        // `arrayOf<String>()` likewise; probes `t1`, `t6`, `t7`, `t9` of target/scratch/p15u39t). The marker is
+        // such a call only for its own `invokestatic`; with a marker the line is at the `astore` (fixture `classlit15u37i10`).
+        if marker.is_none()
+            && code.declaring_local
             && let Some(&(label, line)) = code.lines.last()
             && matches!(code.insns.last(), Some(Insn::Label(found)) if *found == label)
             && code.pinned_line != Some(code.lines.len() - 1)
@@ -17843,6 +17872,9 @@ pub(crate) fn vararg_array<'a>(
             code.pending_invoke_line = Some((label, line));
         }
         code.push_int(0);
+        if let Some(name) = marker {
+            emit_reified_marker(code, 0, &name);
+        }
         new_array(code);
         return Ok(());
     }
@@ -18116,6 +18148,19 @@ fn starts_with_empty_vararg<'a>(args: &[Argument<'a>]) -> bool {
 // Kotlin: compiler/ir/backend.jvm/codegen/src/org/jetbrains/kotlin/backend/jvm/codegen/ExpressionCodegen.kt:visitClassReference
 pub(crate) fn is_unbound_class(expr: &Expr<'_>) -> bool {
     matches!(expr, Expr::ClassLiteral { bound: None, .. })
+}
+
+/// An empty `arrayOf<E>()` of a type parameter: its line is marked at the store, after the array's reified
+/// marker (kotlinc's line of `val a = arrayOf<E>()` is its `astore`; fixture `classlit15u37i10`). Derived from
+/// kotlinc output.
+fn is_empty_type_parameter_array(expr: &Expr<'_>) -> bool {
+    matches!(
+        expr,
+        Expr::Call { function, args, .. }
+            if function.name == "arrayOf"
+                && matches!(args.as_slice(), [Argument::Vararg(elements, element)]
+                    if elements.is_empty() && matches!(element.as_ref(), Some(Type::Param { .. })))
+    )
 }
 
 /// A `return` of a `T::class` value: its line is left to the `return` (see `is_unbound_class`).
@@ -22706,6 +22751,18 @@ fn elvis_right_value<'a>(
     if matches!(right, Expr::Call { .. }) && is_nothing(&right.ty()) {
         discard(code, &pushed);
         nothing_value_exception(code);
+        // An inline `Nothing` call (`s ?: error(..)`) writes its line once more, unvisited (offset 0), after the
+        // call's code, which is dead; a non-inline one (`throw`, `fail(..)`) does not (derived from kotlinc output:
+        // `pop()` of fixture `loopwhen15u43k1a`, and probe `c`, `line N: 0` twice).
+        if matches!(right, Expr::Call { function, .. } if function.flags.inline)
+            && right.line() != 0
+        {
+            code.line_unvisited(right.line());
+            code.keep_last_line();
+            if let Some(&(label, _)) = code.lines.last() {
+                code.unvisited_lines.insert(label);
+            }
+        }
     }
     Ok(pushed)
 }
@@ -22814,7 +22871,11 @@ pub(crate) fn when_branch<'a>(
                 return Ok(());
             }
             code.branch_block = matches!(body, Expr::Block { .. });
+            if descriptor == OBJECT_DESCRIPTOR {
+                code.object_branch = std::ptr::from_ref(body) as usize;
+            }
             let pushed = expression(code, facades, body);
+            code.object_branch = 0;
             code.branch_block = false;
             let mut pushed = pushed?;
             // A non-null `kotlin.Result` branch of a `when` of another type is boxed by its `box-impl`, as kotlinc coerces
@@ -28010,7 +28071,7 @@ fn statement_after<'a>(
             }
             // A `T::class` value takes its line after the value is computed, at the store (see
             // `is_unbound_class_return`), not at the statement's start.
-            if !is_unbound_class(value) {
+            if !is_unbound_class(value) && !is_empty_type_parameter_array(value) {
                 if after_unit {
                     code.statement_line(value.line());
                 } else if code.statement_after_inline {
@@ -28246,7 +28307,7 @@ fn statement_after<'a>(
                 }
             };
             code.marker_local = None;
-            if is_unbound_class(value) {
+            if is_unbound_class(value) || is_empty_type_parameter_array(value) {
                 code.line(value.line());
             } else if matches!(value, Expr::Call { function, .. } if function.flags.inline)
                 && code.source_reset_at != Some(code.line_count())
