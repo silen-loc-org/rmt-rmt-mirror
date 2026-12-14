@@ -5035,12 +5035,15 @@ pub fn method_name(function: &FunctionSymbol<'_>) -> String {
     {
         name = format!("{name}${part}");
     }
+    // A `@PublishedApi internal` function is public in the class file, so its name is not mangled
+    // (derived from kotlinc output, fixture `publishedapi15u37i9`: `bump()`).
     if matches!(function.origin, Origin::Source { .. })
         && matches!(function.owner, Owner::Class(_))
         && function.visibility == kt_front::symbols::Visibility::Internal
         && !function
             .declaration
             .is_some_and(|d| d.modifiers.has("override"))
+        && !function_published_api(function)
     {
         MODULE_SUFFIX.with(|suffix| {
             name = format!("{name}${}", suffix.borrow());
@@ -5140,10 +5143,27 @@ pub fn same_value_class(declared: &Type, ty: &Type) -> bool {
     matches!((declared, ty), (Type::Class { id: a, .. }, Type::Class { id: b, .. }) if a == b)
 }
 
-/// Sets the upper bounds of the type parameters of the module, by id, for their erasure.
-pub fn set_type_param_bounds(params: &[kt_front::symbols::TypeParamData]) {
+/// Sets the upper bounds of the type parameters of the module, by id, for their erasure. The erasure is the
+/// first class bound (`is_class`), which the JVM signature writes first, else the first bound: `<T : Named, T :
+/// Base>` is erased to `Base`, so the table keeps the class bound first (derived from kotlinc output: probe
+/// `r15u43n`, `fun <T> f(x: T) where T : Named, T : Base` is `<T extends Base & Named>` with `(LBase;)`).
+// Kotlin: compiler/backend/src/org/jetbrains/kotlin/codegen/state/KotlinTypeMapper.kt:writeFormalTypeParameter
+pub fn set_type_param_bounds(
+    params: &[kt_front::symbols::TypeParamData],
+    is_class: impl Fn(&Type) -> bool,
+) {
     TYPE_PARAM_BOUNDS.with(|table| {
-        *table.borrow_mut() = params.iter().map(|param| param.bounds.clone()).collect();
+        *table.borrow_mut() = params
+            .iter()
+            .map(|param| {
+                let mut bounds = param.bounds.clone();
+                if let Some(class) = bounds.iter().position(&is_class) {
+                    let first = bounds.remove(class);
+                    bounds.insert(0, first);
+                }
+                bounds
+            })
+            .collect();
     });
     TYPE_PARAM_REIFIED.with(|table| {
         *table.borrow_mut() = params.iter().map(|param| param.reified).collect();
@@ -14273,9 +14293,7 @@ fn set_source_property<'a>(
     // An `internal` property of a source class has its setter mangled with the module name, as its getter is
     // (`code.rs`, the getter call; derived from kotlinc output, probe `b1`: `Outer$Companion.setQ$main`).
     let mut setter = setter_name(&symbol.name);
-    if matches!(symbol.origin, Origin::Source { .. })
-        && symbol.visibility == kt_front::symbols::Visibility::Internal
-    {
+    if matches!(symbol.origin, Origin::Source { .. }) && module_mangled(symbol) {
         setter = format!("{setter}${}", facades.module_suffix());
     }
     code.insn(Insn::Method(
@@ -16528,6 +16546,19 @@ fn get_property<'a>(
         {
             code.insn(Insn::Type(op::CHECKCAST, java_name.clone()));
         }
+        // A property of an interface bound of a type parameter that is not its erasure (`it.price` of `T : Named,
+        // T : Priced`, `x.b` of `T : A, T : B`): the receiver is cast to the declaring interface before the getter,
+        // as call_member does for a method (derived from kotlinc output, probe r15u43n: `checkcast Priced;
+        // invokeinterface Priced.getPrice`). A call or property receiver is cast above.
+        if matches!(receiver.ty(), Type::Param { .. })
+            && !matches!(receiver, Expr::Call { .. } | Expr::GetProperty { .. })
+            && owner_is_interface(facades, class)
+            && class.internal_name() != "kotlin/Any"
+            && erased_class(&receiver.ty())
+                .is_some_and(|erased| erased.internal_name() != class.internal_name())
+        {
+            code.insn(Insn::Type(op::CHECKCAST, jvm_name(&class.internal_name())));
+        }
         if own_line {
             code.line(line);
         } else if line != 0
@@ -16562,9 +16593,7 @@ fn get_property<'a>(
         } else {
             let mut getter = crate::mangle::getter_name(&symbol.name, &symbol.ty);
             // An `internal` property of a source class/companion has its getter mangled with the module name.
-            if matches!(symbol.origin, Origin::Source { .. })
-                && symbol.visibility == kt_front::symbols::Visibility::Internal
-            {
+            if matches!(symbol.origin, Origin::Source { .. }) && module_mangled(symbol) {
                 getter = format!("{getter}${}", facades.module_suffix());
             }
             (java_name, getter)
@@ -16694,6 +16723,33 @@ pub fn private_setter(property: &kt_front::symbols::PropertySymbol<'_>) -> bool 
     setter_visibility(property) == Some(kt_front::symbols::Visibility::Private)
 }
 
+/// Whether a function is `@PublishedApi` (no use-site target). kotlinc does not mangle the name of a
+/// `@PublishedApi internal` member: it is public in the class file (derived from kotlinc output, fixture
+/// `publishedapi15u37i9`).
+pub fn function_published_api(function: &FunctionSymbol<'_>) -> bool {
+    function.declaration.is_some_and(|declaration| {
+        declaration.modifiers.annotations.iter().any(|annotation| {
+            annotation.target.is_none() && annotation.simple_name() == Some("PublishedApi")
+        })
+    })
+}
+
+/// Whether a property is `@PublishedApi` (no use-site target), see `function_published_api`.
+pub fn property_published_api(property: &kt_front::symbols::PropertySymbol<'_>) -> bool {
+    property.declaration.is_some_and(|declaration| {
+        declaration.modifiers.annotations.iter().any(|annotation| {
+            annotation.target.is_none() && annotation.simple_name() == Some("PublishedApi")
+        })
+    })
+}
+
+/// Whether an accessor of a property carries the module name: an `internal` one does, unless it is
+/// `@PublishedApi` (`getListeners`, `setCount`; derived from kotlinc output, fixture `publishedapi15u37i9`).
+pub fn module_mangled(property: &kt_front::symbols::PropertySymbol<'_>) -> bool {
+    property.visibility == kt_front::symbols::Visibility::Internal
+        && !property_published_api(property)
+}
+
 /// The name of a property's accessor as a call of a source class names it: an `internal` one carries the module
 /// name (`getQ$main`), as the accessors of the companion do (derived from kotlinc output, probe `b1`).
 pub fn module_accessor(
@@ -16701,9 +16757,7 @@ pub fn module_accessor(
     accessor: String,
     facades: &Module<'_>,
 ) -> String {
-    if matches!(symbol.origin, Origin::Source { .. })
-        && symbol.visibility == kt_front::symbols::Visibility::Internal
-    {
+    if matches!(symbol.origin, Origin::Source { .. }) && module_mangled(symbol) {
         format!("{accessor}${}", facades.module_suffix())
     } else {
         accessor
@@ -23146,12 +23200,13 @@ fn when_expression<'a>(
         {
             code.slot_of(*id)?
         }
-        // An unnamed `Int` subject that is an expression stays on the stack: no branch can read it, so kotlinc
-        // switches on the value without a temporary (`when (size) { 0 -> .. }`).
+        // An unnamed `Int` or `Char` subject that is an expression stays on the stack: no branch can read it, so kotlinc
+        // switches on the value without a temporary (`when (size) { 0 -> .. }`; a `Char` property `ins.op` or `s[i]`,
+        // derived from kotlinc output, probe `b40` `Vm.run`: `getOp; lookupswitch`, row 15u43o).
         other
             if named_subject.is_none()
                 && !range_temp
-                && crate::code::descriptor(&other.ty()).is_ok_and(|d| d == "I") =>
+                && crate::code::descriptor(&other.ty()).is_ok_and(|d| d == "I" || d == "C") =>
         {
             // An erased generic member (`pair.first` of a `Pair<Int, _>`) is unboxed to its `Int` first, as kotlinc
             // reads it (`getFirst; checkcast Number; intValue; tableswitch`, probe `w1`).

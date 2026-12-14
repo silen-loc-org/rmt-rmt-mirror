@@ -504,8 +504,9 @@ pub fn class<'a>(
         }
         let private = property.visibility == Visibility::Private;
         let internal = property.visibility == Visibility::Internal;
+        let mangled = code::module_mangled(property);
         let protected = property.visibility == Visibility::Protected;
-        let getter = if internal {
+        let getter = if mangled {
             format!(
                 "{}${}",
                 crate::mangle::getter_name(&property.name, &property.ty),
@@ -514,7 +515,7 @@ pub fn class<'a>(
         } else {
             crate::mangle::getter_name(&property.name, &property.ty)
         };
-        let setter_mangled = if internal {
+        let setter_mangled = if mangled {
             format!(
                 "{}${}",
                 crate::code::setter_name(&property.name),
@@ -540,7 +541,8 @@ pub fn class<'a>(
             // `DescriptorSerializer.propertyProto`: `accessorFlags != defaultAccessorFlags`, `!setter.isDefault`).
             // A delegate's setter is not the default: its flags are the not-default bit and its visibility, and
             // its `<set-?>` parameter is written (kotlinc, fixture `delegprop15r44a1a`).
-            explicit_accessor_flags: false,
+            // A `@PublishedApi` property writes its accessors' flags as `0` (derived from kotlinc output, fixture `publishedapi15u37i9`).
+            explicit_accessor_flags: code::property_published_api(property),
             setter_flags: if user_delegate(checked, &property.name).is_some() && property.is_var {
                 0x40 | (visibility_bits(property.visibility) << 1)
                     | if overriding { OPEN_BITS } else { 0 }
@@ -682,9 +684,23 @@ pub fn class<'a>(
             } else {
                 String::new()
             },
-            annotations: Vec::new(),
-            synthetic_method: None,
+            // A `@PublishedApi` property's annotation is on its `getX$annotations` method, named here
+            // (derived from kotlinc output, fixture `publishedapi15u37i9`).
+            annotations: if code::property_published_api(property) {
+                vec![kt_metadata::MetaAnnotation::new("kotlin/PublishedApi")]
+            } else {
+                Vec::new()
+            },
+            synthetic_method: code::property_published_api(property)
+                .then(|| format!("{getter}$annotations")),
         });
+        // A `@PublishedApi` property has annotations: `HAS_ANNOTATIONS` (bit 0) is set, `513` for an internal one
+        // (derived from kotlinc output, fixture `publishedapi15u37i9`).
+        if code::property_published_api(property)
+            && let Some(signature) = property_signatures.last_mut()
+        {
+            signature.flags |= 1;
+        }
         // An override of a property of the standard library inherits its must-use return value
         // (`ReturnValueStatus.MUST_USE`, bits 17-18 of the property flags): `override val cause` of a
         // `Throwable` (kotlinc 2.4.21, measured on `LensFailure`).
@@ -1174,6 +1190,20 @@ pub fn class<'a>(
                 member_key(line, property_order(checked, &property.name)),
                 vec![method],
             )),
+        }
+    }
+    // A `@PublishedApi` property's `getX$annotations` follows its accessors (kotlinc: `getListeners`, `setCount`,
+    // `getCount$annotations`; derived from kotlinc output, fixture `publishedapi15u37i9`).
+    for property in symbol.properties.iter() {
+        if code::property_published_api(property)
+            && !jvm_static_property(property)
+            && let Some(&index) = property_groups.get(&property.name)
+        {
+            let getter = crate::mangle::getter_name(&property.name, &property.ty);
+            groups[index].1.push(published_annotations_method(
+                &getter,
+                property.visibility == Visibility::Private,
+            ));
         }
     }
     for secondary in &checked.secondary {
@@ -2876,7 +2906,7 @@ fn custom_setter_method<'a>(
     let end = code.new_label();
     code.mark(end);
     let mut name = crate::code::setter_name(&property.name);
-    if property.visibility == Visibility::Internal {
+    if code::module_mangled(property) {
         name = format!("{name}${}", facades.module_suffix());
     }
     let access = if code::private_setter(property) || property.visibility == Visibility::Private {
@@ -2961,7 +2991,7 @@ fn setter_method(
     let end = code.new_label();
     code.mark(end);
     let mut setter = crate::code::setter_name(&property.name);
-    if property.visibility == Visibility::Internal {
+    if code::module_mangled(property) {
         setter = format!("{setter}${}", facades.module_suffix());
     }
     MethodNode {
@@ -6300,7 +6330,7 @@ fn property_static_bridges<'a>(
         .declaration
         .map_or(0, |declaration| declaration.line);
     // An internal property's accessors carry the module suffix (`getQ$main`, probe `b1`).
-    let suffix = if property.visibility == Visibility::Internal {
+    let suffix = if code::module_mangled(property) {
         format!("${}", facades.module_suffix())
     } else {
         String::new()
@@ -6423,6 +6453,17 @@ fn property_annotations_method(getter: &str, private: bool) -> MethodNode {
         Vec::new(),
     );
     node.visible_annotations = vec![annotation("Lkotlin/jvm/JvmStatic;")];
+    node
+}
+
+/// The synthetic `getX$annotations()V` of a `@PublishedApi` property: a static method with the `kotlin/PublishedApi`
+/// annotation, invisible at run time (kotlinc, fixture `publishedapi15u37i9`).
+// Derived from kotlinc output (`publishedapi15u37i9`): `public static void getListeners$annotations()`, `Deprecated`,
+// `RuntimeInvisibleAnnotations: kotlin.PublishedApi`.
+fn published_annotations_method(getter: &str, private: bool) -> MethodNode {
+    let mut node = property_annotations_method(getter, private);
+    node.visible_annotations = Vec::new();
+    node.invisible_annotations = vec![annotation("Lkotlin/PublishedApi;")];
     node
 }
 
@@ -7387,7 +7428,7 @@ fn companion_class<'a>(
                 if computed_property(checked, property) {
                     let descriptor = code::descriptor(&property.ty)?;
                     let mut getter = crate::mangle::getter_name(&property.name, &property.ty);
-                    if property.visibility == Visibility::Internal {
+                    if code::module_mangled(property) {
                         getter = format!("{getter}${}", facades.module_suffix());
                     }
                     let line = property
@@ -7815,8 +7856,9 @@ fn companion_class<'a>(
                 let jvm_field = code::is_jvm_field(property);
                 let private = property.visibility == Visibility::Private;
                 let internal = property.visibility == Visibility::Internal;
+                let mangled = code::module_mangled(property);
                 let mut getter = crate::mangle::getter_name(&property.name, &property.ty);
-                if internal {
+                if mangled {
                     getter = format!("{getter}${}", facades.module_suffix());
                 }
                 let line = checked
@@ -8006,7 +8048,8 @@ fn companion_class<'a>(
                 };
                 // A `@JvmStatic` property's annotations are on its `getX$annotations` method (`property_annotations_method`).
                 let jvm_static = jvm_static_property(property);
-                let synthetic_method = jvm_static.then(|| format!("{getter}$annotations"));
+                let synthetic_method = (jvm_static || code::property_published_api(property))
+                    .then(|| format!("{getter}$annotations"));
                 property_signatures.push(PropertySignature {
                     enum_constructor: false,
                     enhanced: false,
@@ -8112,7 +8155,7 @@ fn companion_class<'a>(
                         && !code::private_setter(property)
                     {
                         // An internal `var`'s setter carries the module suffix (`setQ$main`).
-                        if property.visibility == Visibility::Internal {
+                        if code::module_mangled(property) {
                             format!(
                                 "{}${}",
                                 code::setter_name(&property.name),
@@ -10996,7 +11039,7 @@ fn companion_setter<'a>(
     let end = code.new_label();
     code.mark(end);
     let mut setter = crate::code::setter_name(&property.name);
-    if property.visibility == Visibility::Internal {
+    if code::module_mangled(property) {
         setter = format!("{setter}${}", facades.module_suffix());
     }
     MethodNode {

@@ -371,7 +371,28 @@ impl<'a> Module<'a> {
         classpath: &'a Classpath,
         module: Option<&str>,
     ) -> Self {
-        crate::code::set_type_param_bounds(&check.type_params);
+        // A class bound is a bound that is neither an interface nor a type parameter: the module's interfaces,
+        // and a classpath class whose access flags say so (read here, as `Module::is_interface` will).
+        let source_interfaces: HashSet<String> = check
+            .classes
+            .iter()
+            .flatten()
+            .filter(|class| class.symbol.kind == ClassKind::Interface)
+            .map(|class| class.symbol.id.internal_name())
+            .collect();
+        crate::code::set_type_param_bounds(&check.type_params, |bound| match bound {
+            Type::Class { id, .. } => {
+                let internal = id.internal_name();
+                !source_interfaces.contains(&internal)
+                    && !classpath
+                        .class_file(&crate::code::jvm_name(&internal))
+                        .ok()
+                        .flatten()
+                        .and_then(|bytes| kt_asm::reader::read_class(&bytes).ok())
+                        .is_some_and(|node| node.access & ACC_INTERFACE != 0)
+            }
+            _ => false,
+        });
         let value_classes = check
             .classes
             .iter()

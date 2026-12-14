@@ -1187,6 +1187,51 @@ fn lambda_arguments(insns: &[Insn], start: usize) -> Option<(Vec<(i32, u32)>, us
     }
 }
 
+/// Whether the `Integer.valueOf` at `box_at` boxes the `Int` parameter of the lambda that the copy
+/// invokes next: the arguments after it are loads, then `invoke` of the lambda's `FunctionN`, and the
+/// boxed one is the `Int` parameter at `arity - 1 - after`. Labels between them are passed over.
+fn boxed_lambda_argument(insns: &[Insn], box_at: usize, lambda: &Lambda<'_>) -> bool {
+    let Ok((params, _)) = lambda::function_types(&lambda.ty) else {
+        return false;
+    };
+    let arity = params.len();
+    let mut at = box_at + 1;
+    let mut after = 0;
+    loop {
+        match insns.get(at) {
+            Some(Insn::Label(_)) => at += 1,
+            Some(Insn::Var(op::ALOAD, _)) => {
+                after += 1;
+                at += 1;
+            }
+            // A primitive argument may be boxed by the copy too (`iload; valueOf`): one argument.
+            Some(Insn::Var(op::ILOAD, _)) => {
+                after += 1;
+                at += 1;
+                if matches!(
+                    insns.get(at),
+                    Some(Insn::Method(op::INVOKESTATIC, owner, name, descriptor, _))
+                        if owner == "java/lang/Integer" && name == "valueOf" && descriptor == "(I)Ljava/lang/Integer;"
+                ) {
+                    at += 1;
+                }
+            }
+            _ => break,
+        }
+    }
+    let Some(position) = arity.checked_sub(after + 1) else {
+        return false;
+    };
+    let invokes = matches!(
+        insns.get(at),
+        Some(Insn::Method(op::INVOKEINTERFACE, owner, name, _, _))
+            if name == "invoke" && *owner == format!("kotlin/jvm/functions/Function{arity}")
+    );
+    arity >= 2
+        && invokes
+        && code::descriptor(&params[position]).is_ok_and(|descriptor| descriptor == "I")
+}
+
 fn invoke_arguments(insns: &[Insn], start: usize) -> Option<(Vec<u32>, usize)> {
     let mut arguments = Vec::new();
     let mut at = start;
@@ -6943,6 +6988,21 @@ fn expand_call<'a>(
             index += 1;
             continue;
         }
+        // A primitive `Int` argument of an inlined lambda is boxed by the library's copy as the lambda's
+        // argument: `mapIndexed`'s index is `iload; valueOf` before the element's `aload`, and an `IntArray`'s
+        // element is `valueOf` before the index's `iload`. kotlinc passes the `int` as it is: the box is left
+        // out, and the parameter store takes the primitive raw (derived from kotlinc output, probes `p1`, `p2`).
+        if let Insn::Method(op::INVOKESTATIC, owner, name, descriptor, _) = insn
+            && owner == "java/lang/Integer"
+            && name == "valueOf"
+            && descriptor == "(I)Ljava/lang/Integer;"
+            && let Some(lambda) = pending.as_ref()
+            && lambda.receiver.is_none()
+            && boxed_lambda_argument(insns, index, lambda)
+        {
+            index += 1;
+            continue;
+        }
         if let Insn::Method(opcode, owner, name, _, _) = insn
             && *opcode == op::INVOKEINTERFACE
             && name == "invoke"
@@ -9640,10 +9700,9 @@ fn inline_lambda_body<'a>(
             if !descriptor.starts_with(['L', '[']) {
                 // A primitive that reached the lambda unboxed (the receiver of `x.let { }` on an `Int`)
                 // is stored as it is.
-                let unboxed = descriptors.len() == 1
-                    && caller_stack(code)
-                        .and_then(|stack| stack.last().copied())
-                        .is_some_and(|kind| kind != Kind::A);
+                let unboxed = caller_stack(code)
+                    .and_then(|stack| stack.last().copied())
+                    .is_some_and(|kind| kind != Kind::A);
                 if !unboxed {
                     // A boxed value class (`Duration?`) read by a lambda parameter of the class is unboxed with
                     // its `unbox-impl`, not as a `Number` (derived from kotlinc output: `req.maxAge?.let { age > it }`).
