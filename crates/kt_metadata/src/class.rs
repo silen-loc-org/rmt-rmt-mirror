@@ -661,16 +661,18 @@ pub fn encode_class(
     for message in entry_messages {
         class.message(FIELD_CLASS_ENUM_ENTRY, message);
     }
+    // The nested classes are numbered first, in declaration order, so the companion's name (which is
+    // one of them) keeps its place in that list (`Tree`: `Node`, `Builder`, `Companion`, probe c03).
+    let nested_indices: Vec<i32> = nested
+        .iter()
+        .map(|name| strings.string_index(name))
+        .collect();
     if let Some(name) = companion_object {
         let index = strings.string_index(name);
         class.int32(FIELD_CLASS_COMPANION_OBJECT_NAME, index);
     }
     if !nested.is_empty() {
-        let indices: Vec<i32> = nested
-            .iter()
-            .map(|name| strings.string_index(name))
-            .collect();
-        class.packed_int32s(FIELD_CLASS_NESTED_CLASS_NAME, &indices);
+        class.packed_int32s(FIELD_CLASS_NESTED_CLASS_NAME, &nested_indices);
     }
     if !sealed_subclasses.is_empty() {
         let indices: Vec<i32> = sealed_subclasses

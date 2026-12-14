@@ -9450,6 +9450,26 @@ fn function_type_invoke_bridge(
     Ok(None)
 }
 
+/// The type parameters a type mentions, each once, in the order they appear.
+fn collect_type_params(ty: &Type, out: &mut Vec<kt_front::types::TypeParamId>) {
+    match ty {
+        Type::Param { id, .. } => {
+            if !out.contains(id) {
+                out.push(*id);
+            }
+        }
+        Type::Class { args, .. } => {
+            for argument in args {
+                if let TypeArg::Type(_, inner) = argument {
+                    collect_type_params(inner, out);
+                }
+            }
+        }
+        Type::Flexible(lower, _) => collect_type_params(lower, out),
+        _ => {}
+    }
+}
+
 /// An anonymous object: a final class named by its enclosing function, with a package-private
 /// constructor at the object's line, its members, and the `EnclosingMethod` of its function.
 fn anonymous_class<'a>(
@@ -9465,12 +9485,37 @@ fn anonymous_class<'a>(
         if let Owner::Class(owner_class) = &enclosing.owner {
             enclosing_scope.extend(facades.class_type_scope(&owner_class.internal_name()));
         }
-        enclosing_scope.extend(
-            enclosing
-                .type_params
+        // The outer class's parameters keep their place; the function's parameters that the object
+        // mentions are numbered in the order it first mentions them (supertypes, then members), and
+        // the others follow. Derived from kotlinc output (probe `swap`/`skip` in row 15u43g: `Box<B, A>`
+        // is `B` 0 and `A` 1, `Box<A, C>` is `A` 0 and `C` 1).
+        let function_scope: Vec<(kt_front::types::TypeParamId, String)> = enclosing
+            .type_params
+            .iter()
+            .filter_map(|id| facades.type_param_name(*id).map(|name| (*id, name)))
+            .collect();
+        let mut order: Vec<kt_front::types::TypeParamId> = Vec::new();
+        let member_types = checked.functions.iter().flat_map(|function| {
+            function
+                .symbol
+                .params
                 .iter()
-                .filter_map(|id| facades.type_param_name(*id).map(|name| (*id, name))),
-        );
+                .map(|param| &param.ty)
+                .chain(std::iter::once(&function.symbol.return_type))
+        });
+        for ty in symbol.supertypes.iter().chain(member_types) {
+            collect_type_params(ty, &mut order);
+        }
+        for (id, _) in &function_scope {
+            if !order.contains(id) {
+                order.push(*id);
+            }
+        }
+        for id in &order {
+            if let Some(entry) = function_scope.iter().find(|(param, _)| param == id) {
+                enclosing_scope.push(entry.clone());
+            }
+        }
     } else if let Some(prop_owner) = &checked.property_owner {
         enclosing_scope.extend(facades.class_type_scope(&prop_owner.internal_name()));
     }
@@ -13126,7 +13171,15 @@ fn delegation_members(
                     explicit_accessor_flags: false,
                     setter_flags: 0,
                     setter_parameter: None,
-                    getter_flags: 0,
+                    // A delegated getter of an interface property with a body is not the default: its flags
+                    // are the not-default bit, its visibility and `open` (`86` for a public one). An abstract
+                    // interface property's getter is the default, `0`. Derived from kotlinc output (probe
+                    // `display` in `interface M { val display get() = .. }` with `S : M by base`, row 15u43g).
+                    getter_flags: if property.declaration.is_some_and(|d| d.getter.is_some()) {
+                        0x40 | (visibility_bits(property.visibility) << 1) | OPEN_BITS
+                    } else {
+                        0
+                    },
                     arguments: code::type_argument_refs(class_scope, class_scope, ty)?,
                     type_parameter: code::type_parameter_reference(class_scope, class_scope, ty),
                     field_descriptor: None,

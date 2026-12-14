@@ -1012,7 +1012,10 @@ fn lambda_with<'a>(
             }
         }
     };
-    if code.marker_scope.is_empty() {
+    // A lambda in a local's initializer (`val n = countBy(xs) { }`) is counted with the local's markers,
+    // not with the method's unnamed ones (the inline call after it is `$main$2`, not `$main$3`).
+    // Derived from kotlinc output: probe `q1` (`val lengths = countBy(raw) { it.length }`, then `sortedBy`).
+    if code.marker_scope.is_empty() && code.marker_local.is_none() {
         code.method_markers += 1;
     }
     // A lambda takes a number of its method's class names too, as kotlinc numbers it before it is

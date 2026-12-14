@@ -730,6 +730,12 @@ fn property_value<'a>(
             } else {
                 facades.next_reference(&outer, &naming.name_part)
             };
+            // A reference of the method takes a number of its unnamed markers too: the next inline marker
+            // follows it (`C27Kt$main$4` for `Int::plus`, then `$i$a$-sortedByDescending-C27Kt$main$5`).
+            // Derived from kotlinc output: probe `c27` (sweep).
+            if naming.name_part == code.function_name {
+                code.method_markers = code.method_markers.max(number);
+            }
             (
                 class_name(&outer, &naming.name_part, number),
                 naming
@@ -1458,6 +1464,10 @@ fn reference_value_of<'a>(
                 } else {
                     facades.next_reference(&outer, &naming.name_part)
                 };
+                // A reference of the method takes a number of its unnamed markers too (see above).
+                if naming.name_part == code.function_name {
+                    code.method_markers = code.method_markers.max(number);
+                }
                 (
                     class_name(&outer, &naming.name_part, number),
                     naming.method.map(Some),

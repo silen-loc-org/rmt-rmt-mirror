@@ -1253,6 +1253,7 @@ impl<'a> Code<'a> {
     pub fn line_forced(&mut self, line: u32) {
         let label = self.here();
         self.lines.push((label, line));
+        self.line_reset_at = None;
     }
 
     /// The `nop` that ends an inlined body on `line`. When the last line entry is on the same line and only
@@ -1340,6 +1341,8 @@ impl<'a> Code<'a> {
         let label = self.here();
         let mapped = self.map_line(line);
         self.lines.push((label, mapped));
+        // An entry written after a reset is the mark that the reset asked for: no reset is pending any more.
+        self.line_reset_at = None;
     }
 
     /// A line entry whose label no instruction visits, so that its offset is 0 (ASM writes an unvisited label's
@@ -3732,6 +3735,10 @@ impl<'a> Code<'a> {
             .unwrap_or_default();
         let insns = remove_redundant_gotos(insns, &lines, &kept);
         let (insns, lines, handlers) = eliminate_dead_code(insns, lines, handlers, &locals);
+        // A temporary whose only store was dead code (the value of a `try` that ends in `throw`) is unused once the
+        // dead code goes: the slots after it move down, as kotlinc's optimizer renumbers them (derived from kotlinc
+        // output, probe `k`: `finally` rethrow temporary in slot 0).
+        let (insns, locals) = remove_unused_local_variables(insns, locals, self.parameter_end);
         let lines = drop_duplicate_lines(&insns, lines, &self.kept_line_labels);
         let insns = remove_redundant_nops(insns, &lines, &locals, &handlers);
         let referenced = label_references(&insns, &lines, &handlers, &locals);
@@ -9387,9 +9394,13 @@ fn expression_inner<'a>(
                 .unwrap_or_else(|| getter_name(&property.name));
             let name = if name.ends_with("-impl") { name } else { format!("{name}-impl") };
             let returned = descriptor(&property.ty)?;
-            // The getter is a call, marked on its line (again after an inline expansion).
+            // The getter is a call, marked on its line again only after an inline receiver's expansion reset kotlinc's
+            // last line (derived from kotlinc output: `println(runCatching { }.isFailure)` marks, `r.isFailure` of a local `r`
+            // does not, `t02`, `runcatch15g6gg`).
             let mapped = code.map_line(*line);
-            code.line_mark(mapped);
+            if matches!(receiver.as_ref(), Expr::Call { function, .. } if function.flags.inline) {
+                code.line_mark(mapped);
+            }
             code.insn(Insn::Method(
                 op::INVOKESTATIC,
                 class.internal_name(),
@@ -22070,7 +22081,7 @@ fn try_expression_lowered<'a>(
     for (index, catch) in catches.iter().enumerate() {
         let handler = code.new_label();
         code.mark(handler);
-        code.line_mark_again(catch.line);
+        code.line_mark_reset_or_new(catch.line);
         let exception = descriptor(&catch.ty)?;
         cover_handler(
             code,

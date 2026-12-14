@@ -1479,6 +1479,9 @@ fn property_initializer<'a>(
         let saved = code.save_slots();
         code.set_names(&property.locals);
         code.lambda_count = 0;
+        // The markers of an initializer are numbered per property (`$byScore$1`, `$byRankOr$1`), not with the
+        // method's counter that the initializers before it advanced. Derived from kotlinc output: probe `15u43c3`.
+        code.method_markers = 0;
         let function = std::mem::replace(&mut code.function_name, property.symbol.name.clone());
         let copy = code
             .initializer_copy
