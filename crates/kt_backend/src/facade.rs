@@ -1977,6 +1977,7 @@ pub fn default_method_with<'a>(
             invisible_parameter_annotations: Vec::new(),
             code: Some(CodeNode {
                 inline_refs: Vec::new(),
+                slot_overflow: false,
                 label_count: base + label_count,
                 insns: all,
                 handlers: all_handlers,
@@ -4103,6 +4104,7 @@ fn any_member_flags(name: &str, descriptor: &str) -> i32 {
 fn entry_point(facade: &str) -> MethodNode {
     let code = CodeNode {
         inline_refs: Vec::new(),
+        slot_overflow: false,
         label_count: 2,
         insns: vec![
             Insn::Label(0),
@@ -4231,6 +4233,7 @@ pub fn multifile_stubs(part: &ClassNode) -> Vec<MethodNode> {
                 annotable_parameters: method.annotable_parameters,
                 code: Some(CodeNode {
                     inline_refs: Vec::new(),
+                    slot_overflow: false,
                     label_count: 2,
                     insns,
                     handlers: Vec::new(),

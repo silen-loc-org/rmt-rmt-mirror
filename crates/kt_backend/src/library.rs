@@ -843,6 +843,7 @@ pub fn inlined_class<'a>(
                             fake_line: None,
                             inline_only: false,
                             extension: false,
+                            erased_join: false,
                             body_start: false,
                             body_same_line: true,
                             reused: Vec::new(),
@@ -929,6 +930,7 @@ pub fn inlined_class<'a>(
                                     fake_line: None,
                                     inline_only: false,
                                     extension: false,
+                                    erased_join: false,
                                     body_start: false,
                                     body_same_line: true,
                                     reused: Vec::new(),
@@ -4019,7 +4021,8 @@ pub fn expand<'a>(
         if mentions_any
             && !(mentioned.iter().all(lifted_position)
                 && (lifted_function(function.name.as_str())
-                    || unboxed_result_class(receiver, function.name.as_str()).is_some()))
+                    || unboxed_result_class(receiver, function.name.as_str()).is_some()
+                    || result_list_getter(receiver, function.name.as_str())))
         {
             return Err(format!(
                 "{}: an inline library call over a value class of the module is not boxed yet (row 15u39e10i, 15u39e10a2b1, 15u39e10a2b1g)",
@@ -4048,6 +4051,19 @@ pub fn expand<'a>(
     }
     code.library_depth -= 1;
     expanded
+}
+
+/// Whether a call is `Result.fold(onSuccess = f, onFailure = { .. })` with `onSuccess` a function value rather than a
+/// lambda literal (`thenTry`'s `fold(onSuccess = f, ..)`). kotlinc's `invoke` of `f` returns the boxed `Result` as an
+/// `Object`, so the expansion joins a boxed value: the `onFailure` lambda's unboxed `Result` is boxed (`box-impl`),
+/// and the call's value is `checkcast kotlin/Result; unbox-impl` after the join. Derived from kotlinc output (probes
+/// `p2` of row 15u39e12b: `a1`, `a5`, `a6`, `a7`, `a8`; `a4` and `a9` with a literal `onSuccess` are not boxed).
+pub(crate) fn fold_of_function_value(function: &FunctionSymbol<'_>, args: &[Argument<'_>]) -> bool {
+    function.name == "fold"
+        && function.flags.inline
+        && matches!(&function.receiver, Some(Type::Class { id, .. }) if id.internal_name() == "kotlin/Result")
+        && matches!(args, [Argument::Value(on_success), Argument::Value(Expr::Lambda(_))]
+            if !matches!(on_success, Expr::Lambda(_)))
 }
 
 /// The library inline functions over a value class of the module that are lowered (row 15u39e10a). Each one is
@@ -4098,6 +4114,20 @@ const LIFTED_FUNCTIONS: &[&str] = &[
     "recover",
     "all",
 ];
+
+/// Whether `getOrThrow()` of a non-null `Result` over a reference that mentions a value class of the module (`Result<List<Token>>`)
+/// is lowered: its erased value is cast to the class of the result (`checkcast java/util/List`), and the join of a `fold`
+/// is unboxed where it is read (`library::fold_of_function_value`). Derived from kotlinc output (probe `p3` of row
+/// 15u39e12b: `lst`, `direct`, `cnt`, `viaMap`).
+fn result_list_getter(receiver: Option<&Expr<'_>>, name: &str) -> bool {
+    if name != "getOrThrow" {
+        return false;
+    }
+    matches!(receiver.map(Expr::ty), Some(Type::Class { id, args, .. })
+        if id.internal_name() == "kotlin/Result"
+            && matches!(args.as_slice(), [kt_front::types::TypeArg::Type(_, value)]
+                if !code::is_module_value_class(value) && code::descriptor(value).is_ok_and(|d| d.starts_with('L') || d.starts_with('['))))
+}
 
 /// The value class of the module that `Result<Email>.getOrThrow()` and `getOrDefault(..)` return: a non-null value
 /// class over a reference (`Email(val raw: String)`). The erased value is cast to the class and unboxed, as kotlinc
@@ -4269,6 +4299,7 @@ fn expand_call<'a>(
     let expected = code.call_result.take();
     let nullable_value_result = code.nullable_value_result.take();
     let unboxed_result = unboxed_result_class(receiver, function.name.as_str());
+    let fold_function_value = fold_of_function_value(function, args);
     let erased_argument = std::mem::take(&mut code.erased_inline_argument);
     let erased_result = std::mem::take(&mut code.erased_result);
     let erased_println = std::mem::take(&mut code.erased_println_result);
@@ -6254,7 +6285,7 @@ fn expand_call<'a>(
         code.store(&descriptor, slot);
         code.slots.insert(*id, (slot, descriptor));
         bound_values.push(*id);
-        bound_end = bound_end.max(slot + width as u16);
+        bound_end = bound_end.max(slot.saturating_add(width as u16));
     }
     // The captured hoists are written here; a line entry at their start moves past them.
     let hoist_from = code.insns().len();
@@ -6292,7 +6323,7 @@ fn expand_call<'a>(
                     ));
                     code.store(&field_descriptor, slot);
                     code.receiver_hoists.insert(*key, (slot, field_descriptor));
-                    bound_end = bound_end.max(slot + width as u16);
+                    bound_end = bound_end.max(slot.saturating_add(width as u16));
                     continue;
                 }
                 let kt_front::fir::Capture::Local { id, .. } = capture else {
@@ -6324,7 +6355,7 @@ fn expand_call<'a>(
                 }
                 code.slots.insert(*id, (slot, descriptor));
                 bound_values.push(*id);
-                bound_end = bound_end.max(slot + width as u16);
+                bound_end = bound_end.max(slot.saturating_add(width as u16));
             }
         }
     }
@@ -6756,7 +6787,10 @@ fn expand_call<'a>(
             // An `@InlineOnly` body's line entries are all the call's line (kotlinc's
             // `SourceMapper` maps them to the call site); one after a lambda's body is written
             // again, as the lambda's lines are between them (`return this` of `apply`).
-            if inline_only_lines.contains(label) && std::mem::take(&mut lambda_since_line) {
+            if inline_only_lines.contains(label)
+                && std::mem::take(&mut lambda_since_line)
+                && !code.stored_unit_pushed
+            {
                 code.line_again(call_line);
             }
             if let Some(line) = lines.get(label) {
@@ -7167,6 +7201,7 @@ fn expand_call<'a>(
                     call_line: Some(call_line),
                     invoke_line: last_virt,
                     extension: function.receiver.is_some(),
+                    erased_join: fold_function_value,
                     fake_line: (library.inline_only && same_line_lambda)
                         .then(|| fake_line(facades, code.file, call_line)),
                     body_same_line: same_line_lambda,
@@ -7213,16 +7248,15 @@ fn expand_call<'a>(
             let lambda_frame_end = code.insns()[lambda_insns_start..]
                 .iter()
                 .filter_map(|insn| match insn {
-                    Insn::Var(opcode, slot) => Some(
-                        *slot as u16
-                            + if matches!(*opcode, op::LLOAD | op::DLOAD | op::LSTORE | op::DSTORE)
-                            {
-                                2
-                            } else {
-                                1
-                            },
-                    ),
-                    Insn::Iinc(slot, _) => Some(*slot as u16 + 1),
+                    // Saturated: a slot past 65535 latches `Code::slot_overflow`, and the method is refused.
+                    Insn::Var(opcode, slot) => Some((*slot as u16).saturating_add(
+                        if matches!(*opcode, op::LLOAD | op::DLOAD | op::LSTORE | op::DSTORE) {
+                            2
+                        } else {
+                            1
+                        },
+                    )),
+                    Insn::Iinc(slot, _) => Some((*slot as u16).saturating_add(1)),
                     _ => None,
                 })
                 .filter(|end| *end > lambda_frame_start)
@@ -7301,6 +7335,7 @@ fn expand_call<'a>(
             );
             if lambda_since_line
                 && library.inline_only
+                && !code.stored_unit_pushed
                 && (tested
                     || insns[index..].iter().any(|insn| {
                         matches!(insn, Insn::Label(label) if inline_only_lines.contains(label))
@@ -7502,6 +7537,7 @@ fn expand_call<'a>(
                             && lambda_slots.is_empty())
                         && !(line_after_lambda_written && !stored_expansion)
                         && !(value_nop && stored_expansion && after_null_test)
+                        && !code.stored_unit_pushed
                     {
                         // After spilled values, the line follows their reload.
                         // So has a body whose call's line is before its moved receiver
@@ -8245,7 +8281,8 @@ fn expand_call<'a>(
         && !cast_line_only
         && !(value_line_marked && stored_expansion && lambda_invokes.is_empty()))
     .then(|| code.line_count());
-    if !defer_call_line && !unit_expansion {
+    let stored_unit_pushed = std::mem::take(&mut code.stored_unit_pushed);
+    if !defer_call_line && !unit_expansion && !stored_unit_pushed {
         // Inside a condition (an elvis's left side), kotlinc writes the line at once.
         // Kotlin: compiler/ir/backend.jvm/codegen/src/org/jetbrains/kotlin/backend/jvm/codegen/ExpressionCodegen.kt:markLineNumberAfterInlineIfNeeded
         if (no_return_line || in_place_argument) && !code.inside_condition {
@@ -9198,6 +9235,9 @@ struct LambdaHints<'h> {
     /// (`flatMap`'s `(T) -> Iterable<R>`): the lambda's value is cast to it, not to the lambda's own
     /// result type.
     declared_result: Option<String>,
+    /// Whether the call is `Result.fold` with a function value as `onSuccess` (see `fold_of_function_value`): the
+    /// lambda's `Result` value is joined with the value of that generic call, so it is boxed (`box-impl`).
+    erased_join: bool,
 }
 
 /// Whether an inline `let` or `also` receiver is a platform `Int!`/`Long!` value that kotlinc keeps as its wrapper.
@@ -9318,7 +9358,11 @@ fn inline_lambda_body<'a>(
         body_same_line,
         reused,
         declared_result,
+        erased_join,
     } = hints;
+    // The initializer's own `Unit` inline call is this lambda's expansion when it is the first one lowered
+    // (`stored_unit_call`, read here so that the body's lambdas do not take it).
+    let stored_unit = std::mem::take(&mut code.stored_unit_call);
     let (parameters, return_type) = lambda::function_types(&lambda.ty)?;
     // The one value of a lambda with a receiver is its receiver, which the body reads as `this`;
     // otherwise each parameter of the lambda is a value of the call.
@@ -9854,6 +9898,8 @@ fn inline_lambda_body<'a>(
     let mut leaves_value = true;
     let mut deferred_unit = false;
     let mut dropped_unit = false;
+    // A stored `Unit` inline call's two `nop`s, whose `Unit` is marked with the call's line before it.
+    let mut stored_nops = false;
     let consumed = if unit {
         // A `Unit` lambda's value is dropped. The library pops the `Unit` that its call returns,
         // and otherwise the `Unit` object is pushed.
@@ -9890,7 +9936,29 @@ fn inline_lambda_body<'a>(
                 true
             }
         };
+        // A `Unit` inline call stored in a local (`val r = run { Unit }`): its body's `nop` and a second one
+        // on the call's line come before the `Unit` that the store takes (derived from kotlinc output, probes
+        // `r19q5b1`, `p3`: `iconst_0; istore_1; nop; nop; getstatic Unit; astore_0`).
         if inline_only
+            && (dropped_unit || pushed == "V")
+            && !returns
+            && stored_unit
+            && !matches!(following.first(), Some(Insn::Op(op::POP)))
+        {
+            if let Some(line) = lambda_end.or(call_line) {
+                raw_line(code, line);
+            }
+            code.op(op::NOP);
+            // The body's locals end before the second `nop`, as kotlinc's do.
+            let body_end = code.here();
+            code.close_lambda_scope(scope, body_end, parameter_start);
+            if let Some(line) = call_line {
+                raw_line(code, line);
+            }
+            code.op(op::NOP);
+            stored_nops = true;
+            code.stored_unit_pushed = true;
+        } else if inline_only
             && dropped_unit
             && !returns
             && matches!(following.first(), Some(Insn::Op(op::POP)))
@@ -9999,6 +10067,9 @@ fn inline_lambda_body<'a>(
         // temporary nor `swap`).
         deferred_unit = !popped && spills.len() == 1 && result_temp.is_none();
         if !popped && !deferred_unit {
+            if stored_nops && let Some(line) = call_line {
+                raw_line(code, line);
+            }
             code.insn(Insn::Field(
                 op::GETSTATIC,
                 "kotlin/Unit".to_owned(),
@@ -10111,8 +10182,14 @@ fn inline_lambda_body<'a>(
             && code::is_module_value_class(&return_type)
             && matches!(&return_type, Type::Class { id, .. }
                 if code::value_class_underlying(id).as_deref() == Some(result.as_str()));
+        // The `Result` of a `fold` whose `onSuccess` is a function value is boxed where it joins that value (`box-impl`).
+        let erased_join_box = erased_join
+            && consumed == 0
+            && result == "Ljava/lang/Object;"
+            && code::is_non_null_result(&return_type);
         let boxes = boxes
             || value_result
+            || erased_join_box
             || consumed == 0
                 && into_generic
                 && result == "Ljava/lang/Object;"

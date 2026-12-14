@@ -239,6 +239,27 @@ fn a_method_over_64k_of_code_is_an_error_not_a_panic() {
     assert!(error.contains("65535"), "names the limit: {error}");
 }
 
+/// Row 15r44c7e1: a method that needs more than 65535 local slots is an error that names the method and
+/// the JVM limit (JVMS 4.11), not a class with wrapped slots. `Code` sets the flag past the limit.
+#[test]
+fn a_method_over_65535_local_slots_is_an_error_not_a_panic() {
+    use crate::opcodes as op;
+    use crate::tree::Insn;
+
+    let mut class = class_with_code(vec![Insn::Op(op::RETURN)]);
+    class.methods[0]
+        .code
+        .as_mut()
+        .expect("the method has code")
+        .slot_overflow = true;
+    let error = class
+        .to_bytes()
+        .expect_err("the method needs more slots than the JVM holds");
+    assert!(error.contains("Broken.f()V"), "names the method: {error}");
+    assert!(error.contains("65535"), "names the limit: {error}");
+    assert!(error.contains("15r44c7e1"), "names the row: {error}");
+}
+
 /// Row 15r44c7d: a class with more than 65535 constant-pool entries is an error that names the
 /// class. Thirty thousand fields, each with its own name and string constant, take three entries
 /// apiece (the descriptor is shared), so 90000 in all.

@@ -67,6 +67,8 @@ pub struct MethodWriter {
     /// The first index or increment that does not fit its `u2` or `i16` field (row 15r44c7e): such
     /// a value is written truncated, so `visit_maxs` reports it instead of the bytes.
     limit_error: Option<String>,
+    /// The code needs more than 65535 local variable slots (row 15r44c7e1), which `visit_maxs` reports.
+    slot_overflow: bool,
 }
 
 /// A local variable's entry: its name, descriptor and optional generic signature, the labels that
@@ -148,6 +150,7 @@ impl MethodWriter {
             last_bytecode_offset: 0,
             error: None,
             limit_error: None,
+            slot_overflow: false,
         };
         let first = writer.new_label();
         writer.first_block = first;
@@ -637,7 +640,20 @@ impl MethodWriter {
     /// `visitMaxs`: the flow graph is complete; the frames and the maximum stack are computed.
     /// An inconsistency of the code (a stack depth that differs between paths, a bad slot, a
     /// jump the writer cannot encode) is an error naming the method and the row (row 15r44c7c).
+    /// The code needs more slots than the JVM holds (`max_locals` is a `u2`, JVMS 4.11; row 15r44c7e1).
+    pub fn visit_slot_overflow(&mut self) {
+        self.slot_overflow = true;
+    }
+
     pub fn visit_maxs(&mut self, symbols: &mut SymbolTable) -> Result<(), String> {
+        if self.slot_overflow {
+            return Err(format!(
+                "cannot write method {}.{}{}: needs more than 65535 local variable slots (JVMS 4.11, row 15r44c7e1)",
+                symbols.class_name(),
+                self.name,
+                self.descriptor
+            ));
+        }
         let result = match self.error.take() {
             Some(reason) => Err(reason),
             None => self.compute_all_frames(symbols),

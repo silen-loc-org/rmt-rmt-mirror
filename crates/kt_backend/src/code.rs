@@ -496,6 +496,9 @@ pub struct Code<'a> {
     pub marker_max: u16,
     /// The highest slot of a value (not an inline marker) in the method, so far.
     pub frame_high: u16,
+    /// Set when a slot past 65535 was needed (row 15r44c7e1): the JVM cannot hold the method, so `finish`
+    /// marks the `CodeNode` and the class writer reports it instead of writing wrapped slots.
+    pub slot_overflow: bool,
     /// The loads and stores of the values under a top-level inline lambda, by their place in the code and
     /// their offset from the first spill slot, which the method sets once all its markers are known.
     pub spill_sites: Vec<(usize, u16)>,
@@ -759,6 +762,12 @@ pub struct Code<'a> {
     pub(crate) no_return_line: bool,
     /// Whether the inline call being lowered is the value of a local's assignment (`set_local`).
     pub(crate) stored_expansion: bool,
+    /// Whether the initializer being lowered is an inline call of type `Unit` (`val r = run { Unit }`): its first
+    /// inlined lambda, read and cleared by `library::inline_lambda_body`, ends with two `nop`s and the `Unit`.
+    pub(crate) stored_unit_call: bool,
+    /// Whether a stored `Unit` inline call's `Unit` was pushed after its two `nop`s (`library::inline_lambda_body`),
+    /// so the expansion writes no line after its value.
+    pub(crate) stored_unit_pushed: bool,
     /// Whether the expression being lowered is the value of a local's declaration or assignment: a constant
     /// operand of an unsigned operation there is stored in a temporary by kotlinc (`call_value_member`).
     pub(crate) store_value: bool,
@@ -1633,6 +1642,30 @@ impl<'a> Code<'a> {
         count >= 2 && self.lines[count - 1].1 == self.lines[count - 2].1
     }
 
+    /// Whether the last two line entries repeat one line at the same pc (only labels between them), which kotlinc never
+    /// writes: the second is dropped by the caller.
+    pub fn same_pc_line_repeat(&self) -> bool {
+        let count = self.lines.len();
+        if count < 2 || self.lines[count - 1].1 != self.lines[count - 2].1 {
+            return false;
+        }
+        let position = |label: usize| {
+            self.insns
+                .iter()
+                .position(|insn| matches!(insn, Insn::Label(found) if *found == label))
+        };
+        let (Some(first), Some(second)) = (
+            position(self.lines[count - 2].0),
+            position(self.lines[count - 1].0),
+        ) else {
+            return false;
+        };
+        let (from, to) = (first.min(second), first.max(second));
+        self.insns[from..to]
+            .iter()
+            .all(|insn| matches!(insn, Insn::Label(_)))
+    }
+
     /// Removes the line entry of `line` that is at the end of the code, and reports whether it did.
     pub fn take_line_at_end(&mut self, line: u32) -> bool {
         let before = self.lines.len();
@@ -2439,7 +2472,7 @@ impl<'a> Code<'a> {
     /// parameters): its slot is the next free one.
     pub fn unlisted_parameter(&mut self, descriptor: &str) -> u16 {
         let slot = self.skip_holes();
-        self.next_slot += width(descriptor);
+        self.advance(width(descriptor).into());
         self.parameter_end = self.parameter_end.max(self.next_slot);
         slot
     }
@@ -2456,7 +2489,7 @@ impl<'a> Code<'a> {
             end: usize::MAX,
             index: i32::from(slot),
         });
-        self.next_slot += width(descriptor);
+        self.advance(width(descriptor).into());
         self.parameter_end = self.parameter_end.max(self.next_slot);
         slot
     }
@@ -2477,7 +2510,7 @@ impl<'a> Code<'a> {
     pub fn unnamed_parameter(&mut self, id: LocalId, descriptor: &str) {
         let slot = self.skip_holes();
         self.slots.insert(id, (slot, descriptor.to_owned()));
-        self.next_slot += width(descriptor);
+        self.advance(width(descriptor).into());
         self.parameter_end = self.parameter_end.max(self.next_slot);
     }
 
@@ -2507,10 +2540,11 @@ impl<'a> Code<'a> {
             index: i32::from(slot),
         };
         if parameter {
-            self.parameter_end = self.parameter_end.max(slot + width(descriptor));
+            let end = self.slot_end(slot, width(descriptor));
+            self.parameter_end = self.parameter_end.max(end);
             // A destructured lambda parameter (`<destruct>`) is not in the table.
             if node.name.starts_with('<') && node.name != "<unused var>" {
-                self.next_slot += width(descriptor);
+                self.advance(width(descriptor).into());
                 return slot;
             }
             self.parameters.push(node);
@@ -2518,7 +2552,7 @@ impl<'a> Code<'a> {
             // A temporary (`<tmp>`) has no entry in the table.
             self.open.push(node);
         }
-        self.next_slot += width(descriptor);
+        self.advance(width(descriptor).into());
         slot
     }
 
@@ -2565,9 +2599,33 @@ impl<'a> Code<'a> {
     /// Advances the first free slot past the reserved ones, and returns it.
     pub fn skip_holes(&mut self) -> u16 {
         while self.reserved.contains(&self.next_slot) || self.holes.contains(&self.next_slot) {
-            self.next_slot += 1;
+            self.advance(1);
         }
         self.next_slot
+    }
+
+    /// Advances the first free slot by `by` slots. The JVM holds at most 65535 slots in a method
+    /// (`max_locals` is a `u2`, JVMS 4.11). Past that the slot stays at 65535 and `slot_overflow` is
+    /// set (row 15r44c7e1), so no slot wraps.
+    fn advance(&mut self, by: u32) {
+        let end = u32::from(self.next_slot) + by;
+        if end > MAX_SLOTS {
+            self.slot_overflow = true;
+            self.next_slot = MAX_SLOTS as u16;
+        } else {
+            self.next_slot = end as u16;
+        }
+    }
+
+    /// The slot after `width` slots from `slot`, latching `slot_overflow` past 65535 (row 15r44c7e1).
+    fn slot_end(&mut self, slot: u16, width: u16) -> u16 {
+        let end = u32::from(slot) + u32::from(width);
+        if end > MAX_SLOTS {
+            self.slot_overflow = true;
+            MAX_SLOTS as u16
+        } else {
+            end as u16
+        }
     }
 
     /// Keeps the slot of a local occupied after the slots of its value's temporaries are freed: the
@@ -2890,7 +2948,7 @@ impl<'a> Code<'a> {
             end: usize::MAX,
             index: i32::from(slot),
         });
-        self.next_slot += width(descriptor);
+        self.advance(width(descriptor).into());
         slot
     }
 
@@ -2910,7 +2968,7 @@ impl<'a> Code<'a> {
     /// Reserves `count` slots after the slots in use, and returns the first of them.
     pub fn reserve(&mut self, count: u32) -> u32 {
         let base = u32::from(self.skip_holes());
-        self.next_slot += count as u16;
+        self.advance(count);
         base
     }
 
@@ -2929,7 +2987,7 @@ impl<'a> Code<'a> {
 
     /// Advances the first free slot past `count` more slots of a frame that skips `holes`.
     pub fn reserve_more(&mut self, count: u16) {
-        self.next_slot += count;
+        self.advance(count.into());
     }
 
     /// Adds a local variable whose range has ended, to the table in the order of its ending.
@@ -2968,8 +3026,9 @@ impl<'a> Code<'a> {
     /// Allocates a temporary of the given descriptor; it is freed by the enclosing scope.
     pub fn temporary(&mut self, descriptor: &str) -> u16 {
         let slot = self.skip_holes();
-        self.next_slot += width(descriptor);
-        self.frame_high = self.frame_high.max(slot + width(descriptor) - 1);
+        self.advance(width(descriptor).into());
+        let end = self.slot_end(slot, width(descriptor));
+        self.frame_high = self.frame_high.max(end.saturating_sub(1));
         slot
     }
 
@@ -2984,7 +3043,7 @@ impl<'a> Code<'a> {
     /// The slot of an inline marker: a temporary that does not count in `frame_high`.
     pub fn marker_temporary(&mut self) -> u16 {
         let slot = self.skip_holes();
-        self.next_slot += 1;
+        self.advance(1);
         slot
     }
 
@@ -2995,8 +3054,8 @@ impl<'a> Code<'a> {
     pub fn result_temporary(&mut self, descriptor: &str) -> u16 {
         let slot = self.skip_holes().max(self.frame_high);
         let size = width(descriptor);
-        self.next_slot = slot + size;
-        self.frame_high = self.frame_high.max(slot + size - 1);
+        self.next_slot = self.slot_end(slot, size);
+        self.frame_high = self.frame_high.max(self.next_slot.saturating_sub(1));
         slot
     }
 
@@ -3010,7 +3069,7 @@ impl<'a> Code<'a> {
         if (slot..slot + width)
             .all(|taken| self.reserved.contains(&taken) && !self.holes.contains(&taken))
         {
-            self.next_slot += width;
+            self.advance(width.into());
             return slot;
         }
         self.temporary(descriptor)
@@ -3425,6 +3484,19 @@ impl<'a> Code<'a> {
     }
 
     pub fn finish(mut self, end: usize) -> CodeNode {
+        // Past 65535 slots the slots are saturated, so the method is not laid out: the class writer refuses
+        // it (row 15r44c7e1), and nothing below reads the wrapped numbering.
+        if self.slot_overflow {
+            return CodeNode {
+                label_count: self.label_count,
+                insns: Vec::new(),
+                handlers: Vec::new(),
+                lines: Vec::new(),
+                locals: Vec::new(),
+                inline_refs: Vec::new(),
+                slot_overflow: true,
+            };
+        }
         let gaps = std::mem::take(&mut self.local_gaps);
         let mut locals = Vec::new();
         // The first part of each closed local is listed in the order of its ending; the parts after a copy's
@@ -3654,6 +3726,7 @@ impl<'a> Code<'a> {
             lines,
             locals,
             inline_refs,
+            slot_overflow: self.slot_overflow,
         }
     }
 
@@ -3699,6 +3772,8 @@ impl<'a> Code<'a> {
 /// across it) keeps its numbers.
 // Kotlin: compiler/backend/src/org/jetbrains/kotlin/codegen/inline/MethodInliner.kt:doInline
 /// The first placeholder slot of a wide captured `var` (`Code::captured_wide_slot`); the method's slots stay below it.
+/// The most slots a method holds: `max_locals` is a `u2` (JVMS 4.11).
+const MAX_SLOTS: u32 = 65_535;
 const CAPTURED_WIDE_BASE: u16 = 0xFE00;
 
 /// Whether a `var` of `zero`'s kind that an inlined lambda writes, initialized with `value`, keeps one store: an `Int`,
@@ -5125,11 +5200,16 @@ pub fn expression<'a>(
     // argument it came from is stored boxed (`box-impl`, row 15u39c5b), so its value is read back as
     // `checkcast kotlin/Result; unbox-impl()` (derived from kotlinc output, row 15u39c5).
     // A property whose declared type is a type parameter (`Box<Result<String>>.v`, `Pair.first`) is read the same way.
+    // A `Result.fold` with a function value as `onSuccess` joins a boxed value, which is unboxed after the join
+    // (`thenTry`; see `library::fold_of_function_value`).
+    let fold_join = matches!(expr, Expr::Call { function, args, .. }
+        if crate::library::fold_of_function_value(function, args));
     let generic_result = (matches!(expr, Expr::Call { function, .. }
         if !function.flags.inline
             && matches!(function.return_type, kt_front::types::Type::Param { .. }))
         || matches!(expr, Expr::GetProperty { property: kt_front::fir::PropertyTarget::Property(symbol), .. }
-            if matches!(symbol.ty, kt_front::types::Type::Param { .. })))
+            if matches!(symbol.ty, kt_front::types::Type::Param { .. }))
+        || fold_join)
         && is_non_null_result(&expr.ty());
     // A property read given to an erased parameter (`Pair(p.first, ..)`'s `Object`) stays the `Object` (see the value class
     // read below); the flag is taken here, before the property's receiver is lowered.
@@ -5140,6 +5220,12 @@ pub fn expression<'a>(
     // without `checkcast; unbox-impl` (derived from kotlinc output, probe p24, row 15u39c5d).
     let discarded = code.discarded_java_call == std::ptr::from_ref(expr) as usize;
     if generic_result && !discarded && pushed == OBJECT_DESCRIPTOR {
+        // The join's line is written once, at its `checkcast`: a `fold`'s join is marked twice at the same place by the
+        // expansion's end and by the join, and kotlinc writes no entry twice at one pc (derived from kotlinc output,
+        // probe `p2`, fixture `15u39e12b`).
+        if fold_join && code.same_pc_line_repeat() {
+            code.lines.pop();
+        }
         code.insn(Insn::Type(op::CHECKCAST, "kotlin/Result".to_owned()));
         code.insn(Insn::Method(
             op::INVOKEVIRTUAL,
@@ -15079,8 +15165,7 @@ fn increment_package<'a>(
         .is_some_and(|declaration| declaration.delegate.is_some());
     // A top-level `var` of another file is read and written through its facade's accessors, as kotlinc does
     // (`direct` is false): `getTotal`, `setTotal` (derived from kotlinc output, probe `m3`, row 15r44a3).
-    if delegated
-        || symbol.is_lateinit
+    if symbol.is_lateinit
         || has_custom_getter(symbol)
         || has_custom_setter(symbol)
         || !matches!(
@@ -15097,9 +15182,27 @@ fn increment_package<'a>(
     let private = symbol.visibility == kt_front::symbols::Visibility::Private;
     let delta: i32 = if function == "inc" { 1 } else { -1 };
     let direct = code.owner == facade;
+    // A private delegated property has no field here: from another class of its file it goes through the
+    // facade's `access$getX` and `access$setX`, which call its private `getX`/`setX` (derived from kotlinc
+    // output, probe `p1`: `bump` is `access$getCount; istore; iload; iconst_1; iadd; access$setCount`). Its
+    // own facade and a public delegate are not measured yet (row 15r44a1a2d1a1a).
+    if delegated && (direct || !private) {
+        return Err(refused("15r44a1a2d1a1a"));
+    }
     let name = symbol.name.clone();
     let request_getter = |code: &Code<'a>, facades: &Module<'a>| {
-        if !direct && private {
+        if delegated && !direct {
+            facades.request_member_at(
+                &facade,
+                crate::access::Synthetic::StaticCall {
+                    name: getter_name(&name),
+                    descriptor: format!("(){descriptor}"),
+                    names: Vec::new(),
+                },
+                code.last_line().unwrap_or(u32::MAX),
+                code.static_initializer,
+            );
+        } else if !direct && private {
             facades.request_member_at(
                 &facade,
                 crate::access::Synthetic::StaticField {
@@ -15112,7 +15215,18 @@ fn increment_package<'a>(
         }
     };
     let request_setter = |code: &Code<'a>, facades: &Module<'a>| {
-        if !direct && private {
+        if delegated && !direct {
+            facades.request_member_at(
+                &facade,
+                crate::access::Synthetic::StaticCall {
+                    name: setter_name(&name),
+                    descriptor: format!("({descriptor})V"),
+                    names: vec!["<set-?>".to_owned()],
+                },
+                code.last_line().unwrap_or(u32::MAX),
+                code.static_initializer,
+            );
+        } else if !direct && private {
             facades.request_member_at(
                 &facade,
                 crate::access::Synthetic::StaticFieldSet {
@@ -15137,7 +15251,9 @@ fn increment_package<'a>(
                 descriptor.clone(),
             ));
         } else {
-            let accessor = if private {
+            let accessor = if delegated {
+                crate::access::call_accessor(&getter_name(&name))
+            } else if private {
                 crate::access::field_accessor(&name)
             } else {
                 getter_name(&name)
@@ -15160,7 +15276,9 @@ fn increment_package<'a>(
                 descriptor.clone(),
             ));
         } else {
-            let accessor = if private {
+            let accessor = if delegated {
+                crate::access::call_accessor(&setter_name(&name))
+            } else if private {
                 crate::access::field_setter_accessor(&name)
             } else {
                 setter_name(&name)
@@ -27098,8 +27216,15 @@ fn statement_after<'a>(
             let reserved = match value {
                 _ if array_call => None,
                 Expr::Try { ty, .. } => Some(code.temporary(&descriptor(ty)?)),
+                // A `Unit` inline call (`val r = run { Unit }`) takes its object's slot before the marker,
+                // as its local does (derived from kotlinc output, probes `r19q5b1`, `p3`).
                 Expr::Call { function, ty, .. } if function.flags.inline => {
-                    Some(code.temporary(&descriptor(ty)?))
+                    let stored = if is_unit(ty) {
+                        UNIT_OBJECT.to_owned()
+                    } else {
+                        descriptor(ty)?
+                    };
+                    Some(code.temporary(&stored))
                 }
                 // A call whose arguments are reordered into temporaries (`Block`) has them after
                 // the local; in an inlined lambda, whose locals kotlinc remaps, after them.
@@ -27228,6 +27353,7 @@ fn statement_after<'a>(
                     // marks with its line again after the expansion's return (`library::expand`).
                     code.stored_expansion =
                         matches!(value, Expr::Call { function, .. } if function.flags.inline);
+                    code.stored_unit_call = code.stored_expansion && is_unit(&value.ty());
                     code.initializer_expansion = code.stored_expansion;
                     code.store_value = true;
                     code.boxed_store = boxed_platform_elvis(value)
@@ -27281,6 +27407,7 @@ fn statement_after<'a>(
                     code.return_value_at = 0;
                     code.keep_platform_wrapper = false;
                     code.stored_expansion = false;
+                    code.stored_unit_call = false;
                     code.store_value = false;
                     code.boxed_store = false;
                     code.initializer_expansion = false;
@@ -27293,6 +27420,8 @@ fn statement_after<'a>(
             } else if matches!(value, Expr::Call { function, .. } if function.flags.inline)
                 && code.source_reset_at != Some(code.line_count())
                 && descriptor(&value.ty()).is_ok_and(|d| d.len() == 1)
+                // A `Unit` inline call's line is marked before its `Unit` push, not at the store (`library`).
+                && !is_unit(&value.ty())
             {
                 // `visitVariable` marks the initializer's line after its value, before the store (kotlinc's
                 // `initializer.markLineNumber`), which an inline expansion of the value has reset.
@@ -27460,10 +27589,16 @@ fn statement_after<'a>(
             // After an expansion that reset kotlinc's last line (`val k = c.code`), the declaration's
             // line is written again at the store, as kotlinc's `markLineNumber` does.
             // Kotlin: compiler/ir/backend.jvm/codegen/src/org/jetbrains/kotlin/backend/jvm/codegen/ExpressionCodegen.kt:visitVariable
-            if *declaration_line != 0 && code.char_code_reset_at == Some(code.line_count()) {
+            // A `Unit` inline call's line is marked before its `Unit` push, and not again at the store (`library`).
+            let unit_expansion = matches!(value, Expr::Call { function, .. } if function.flags.inline)
+                && is_unit(&value.ty());
+            if *declaration_line != 0
+                && !unit_expansion
+                && code.char_code_reset_at == Some(code.line_count())
+            {
                 let mapped = code.map_line(*declaration_line);
                 code.line_mark(mapped);
-            } else if *declaration_line != 0 {
+            } else if *declaration_line != 0 && !unit_expansion {
                 code.line_keeping(*declaration_line);
             }
             // The zero value was stored with the local's type before the initializer, so the initializer's own
@@ -27506,7 +27641,15 @@ fn statement_after<'a>(
                     // freed at the store: the next local takes their slot. Derived from kotlinc output
                     // (`val arr = arrayOf("x", "y"); val ia = IntArray(3)`: `ia` is slot 1, the array's
                     // temporary slot 1 is free after `astore_0`, sweep `s33`).
-                    code.free_temporaries(slot + width(&descriptor));
+                    // A `Unit` inline call's local is its object's slot (`val r = run { Unit }`), one slot wide.
+                    let kept = if descriptor == "V"
+                        && matches!(value, Expr::Call { function, .. } if function.flags.inline)
+                    {
+                        1
+                    } else {
+                        width(&descriptor)
+                    };
+                    code.free_temporaries(slot + kept);
                 }
                 (None, None) => {
                     let slot = code.skip_holes();
@@ -33722,7 +33865,7 @@ fn safe_access_link<'a>(
     if let Some(slot) = granted
         && code.next_slot <= slot
     {
-        code.next_slot = slot + 1;
+        code.next_slot = slot.saturating_add(1);
     }
     code.chain_temps = chain_temps;
     if inner_temp && matches!(link, Expr::Call { function, .. } if function.flags.inline) {
@@ -36065,4 +36208,37 @@ fn generic_unit_result(expr: &Expr<'_>) -> bool {
 fn is_inline_lambda_call(expr: &Expr<'_>) -> bool {
     matches!(expr, Expr::Call { args, .. }
         if is_inline_call(expr) && args.iter().any(|arg| matches!(arg, Argument::Value(Expr::Lambda(_)))))
+}
+
+#[cfg(test)]
+mod slot_tests {
+    use super::*;
+
+    /// Row 15r44c7e1: 40000 long temporaries need 80000 slots, past the 65535 the JVM holds. The
+    /// counter stops at 65535 and latches `slot_overflow`, and `finish` hands the flag to the class
+    /// writer, which refuses the method.
+    #[test]
+    fn more_than_65535_slots_latch_an_overflow() {
+        let mut code = Code::default();
+        for _ in 0..40_000 {
+            code.temporary("J");
+        }
+        assert!(code.slot_overflow, "the slot counter latched");
+        assert!(
+            code.finish(0).slot_overflow,
+            "the method is flagged for the class writer"
+        );
+    }
+
+    /// Row 15r44c7e1: exactly 65535 slots fit the JVM's `max_locals` and do not latch.
+    #[test]
+    fn exactly_65535_slots_do_not_latch() {
+        let mut code = Code::default();
+        for _ in 0..65_535 {
+            code.temporary("I");
+        }
+        assert_eq!(code.next_slot(), 65_535);
+        assert!(!code.slot_overflow);
+        assert!(!code.finish(0).slot_overflow);
+    }
 }

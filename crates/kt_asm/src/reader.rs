@@ -771,6 +771,7 @@ fn read_code(
     }
     Ok(CodeNode {
         inline_refs: Vec::new(),
+        slot_overflow: false,
         label_count: labels.len(),
         insns,
         handlers,

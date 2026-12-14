@@ -1195,6 +1195,7 @@ impl Body {
             lines: self.lines,
             locals: self.locals,
             inline_refs: Vec::new(),
+            slot_overflow: false,
         }
     }
 }

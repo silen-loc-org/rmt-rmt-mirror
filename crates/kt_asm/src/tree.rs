@@ -109,6 +109,9 @@ pub struct CodeNode {
     /// Classes that the method's code references without an instruction, which the class file still lists
     /// as referenced (`InnerClasses`): the `Ref` cell of a `var` that an inlined lambda touches (row 15r44c1).
     pub inline_refs: Vec<String>,
+    /// The method needs more than 65535 local slots (row 15r44c7e1): the code is empty and the class writer
+    /// reports it.
+    pub slot_overflow: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -462,6 +465,9 @@ impl CodeNode {
     }
 
     fn accept(&self, writer: &mut ClassWriter, method: &mut MethodWriter) -> Result<(), String> {
+        if self.slot_overflow {
+            method.visit_slot_overflow();
+        }
         let redirected = self.redirected_jumps();
         let labels: Vec<usize> = (0..self.label_count).map(|_| method.new_label()).collect();
         for handler in &self.handlers {
