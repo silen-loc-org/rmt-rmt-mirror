@@ -312,6 +312,13 @@ impl<'s, 'a> Checker<'s, 'a> {
             return Ok(Vec::new());
         }
         // The constructed type carries the class's type parameters, which the call infers (`o.Box(6)`).
+        // The outer instance's type arguments are recorded on it (`Bst<Int>().Cursor()` is `Bst<Int>.Cursor`), so the
+        // inner class's supertypes and members see them (row 15u42a1).
+        let outer_ty = outer.ty();
+        let outer_args = match &outer_ty {
+            Type::Class { args, .. } => args.clone(),
+            _ => Vec::new(),
+        };
         let constructed = Type::class(
             symbol.id.clone(),
             symbol
@@ -319,7 +326,8 @@ impl<'s, 'a> Checker<'s, 'a> {
                 .iter()
                 .map(|p| TypeArg::Type(Variance::Invariant, platform_param(*p, false)))
                 .collect(),
-        );
+        )
+        .with_outer_args(outer_args);
         Ok(symbol
             .constructors
             .iter()
@@ -3055,10 +3063,13 @@ impl<'s, 'a> Checker<'s, 'a> {
     }
 
     fn class_fits(&self, have: &Type, want: &Type) -> Result<bool, String> {
-        let want = match want {
-            Type::Flexible(lower, _) => lower.as_ref().clone(),
-            other => other.clone(),
-        };
+        // A platform type `(Mutable)Collection<*>..` takes any subtype of its upper bound, so a
+        // read-only `List<Int>` fits a Java `Collection<?>` parameter. Derived from kotlinc output:
+        // `Collections.frequency(listOf(1, 2), 1)` compiles.
+        if let Type::Flexible(lower, upper) = want {
+            return Ok(self.class_fits(have, lower)? || self.class_fits(have, upper)?);
+        }
+        let want = want.clone();
         let Some(id) = want.class_id() else {
             return Ok(true);
         };

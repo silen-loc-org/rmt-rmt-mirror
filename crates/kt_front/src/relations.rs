@@ -20,12 +20,29 @@ impl Session<'_> {
                 let Some(class) = self.class(id)? else {
                     return Ok(Vec::new());
                 };
-                let map: HashMap<TypeParamId, TypeArg> = class
+                let mut map: HashMap<TypeParamId, TypeArg> = class
                     .type_params
                     .iter()
                     .copied()
                     .zip(args.iter().cloned())
                     .collect();
+                // An inner class's supertypes mention the outer class's parameters (row 15u42a1).
+                if class.is_inner
+                    && !ty.outer_args().is_empty()
+                    && let Some((outer_relative, _)) = id.relative.rsplit_once('.')
+                    && let Some(outer) = self.class(&crate::names::ClassId::new(
+                        id.package.clone(),
+                        outer_relative,
+                    ))?
+                {
+                    map.extend(
+                        outer
+                            .type_params
+                            .iter()
+                            .copied()
+                            .zip(ty.outer_args().iter().cloned()),
+                    );
+                }
                 Ok(class
                     .supertypes
                     .iter()

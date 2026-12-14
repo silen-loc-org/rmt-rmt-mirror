@@ -2564,6 +2564,19 @@ pub fn substitute(ty: &Type, map: &HashMap<TypeParamId, TypeArg>) -> Type {
                     nullable: abbrev.nullable,
                 }));
             }
+            if !meta.outer_args().is_empty() {
+                let outer = meta
+                    .outer_args()
+                    .iter()
+                    .map(|arg| match arg {
+                        TypeArg::Star => TypeArg::Star,
+                        TypeArg::Type(variance, inner) => {
+                            TypeArg::Type(*variance, substitute(inner, map))
+                        }
+                    })
+                    .collect();
+                new_meta.set_outer_args(outer);
+            }
             Type::Class {
                 id: id.clone(),
                 args: args

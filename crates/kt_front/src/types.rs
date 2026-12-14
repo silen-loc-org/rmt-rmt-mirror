@@ -44,6 +44,9 @@ struct TypeMetaInner {
     definitely_not_null: bool,
     /// A `suspend` function type (`suspend SequenceScope<T>.() -> Unit`), from `Type.flags` `SUSPEND_TYPE` (bit 0).
     suspend: bool,
+    /// The type arguments of the outer class of an inner class type (`Bst<Int>.Cursor`): the type parameters of
+    /// the outer class that the inner class's supertypes and members mention. Empty when unknown.
+    outer: Vec<TypeArg>,
 }
 
 /// Non-semantic metadata carried by a `Type` for Kotlin metadata emission (`abbreviated_type`
@@ -90,7 +93,11 @@ impl TypeMeta {
                 .enhanced = true;
         } else if let Some(inner) = self.0.as_mut() {
             inner.enhanced = false;
-            if inner.abbreviated.is_none() && inner.parameter_name.is_none() && !inner.suspend {
+            if inner.abbreviated.is_none()
+                && inner.parameter_name.is_none()
+                && !inner.suspend
+                && inner.outer.is_empty()
+            {
                 self.0 = None;
             }
         }
@@ -136,6 +143,7 @@ impl TypeMeta {
                 && inner.parameter_name.is_none()
                 && !inner.enhanced
                 && !inner.suspend
+                && inner.outer.is_empty()
             {
                 self.0 = None;
             }
@@ -149,7 +157,11 @@ impl TypeMeta {
                 .abbreviated = Some(abbrev);
         } else if let Some(inner) = self.0.as_mut() {
             inner.abbreviated = None;
-            if inner.parameter_name.is_none() && !inner.enhanced && !inner.suspend {
+            if inner.parameter_name.is_none()
+                && !inner.enhanced
+                && !inner.suspend
+                && inner.outer.is_empty()
+            {
                 self.0 = None;
             }
         }
@@ -162,9 +174,30 @@ impl TypeMeta {
                 .parameter_name = Some(name);
         } else if let Some(inner) = self.0.as_mut() {
             inner.parameter_name = None;
-            if inner.abbreviated.is_none() && !inner.enhanced && !inner.suspend {
+            if inner.abbreviated.is_none()
+                && !inner.enhanced
+                && !inner.suspend
+                && inner.outer.is_empty()
+            {
                 self.0 = None;
             }
+        }
+    }
+
+    /// The outer class's type arguments of an inner class type (empty when unknown).
+    pub fn outer_args(&self) -> &[TypeArg] {
+        self.0.as_ref().map_or(&[], |inner| inner.outer.as_slice())
+    }
+
+    pub fn set_outer_args(&mut self, args: Vec<TypeArg>) {
+        if args.is_empty() {
+            if let Some(inner) = self.0.as_mut() {
+                inner.outer.clear();
+            }
+        } else {
+            self.0
+                .get_or_insert_with(|| Box::new(TypeMetaInner::default()))
+                .outer = args;
         }
     }
 
@@ -207,6 +240,21 @@ pub fn collections(name: &str) -> ClassId {
 }
 
 impl Type {
+    /// The type with the outer class's type arguments recorded (`Bst<Int>.Cursor`), see `TypeMeta::outer_args`.
+    pub fn with_outer_args(mut self, args: Vec<TypeArg>) -> Type {
+        if let Type::Class { meta, .. } = &mut self {
+            meta.set_outer_args(args);
+        }
+        self
+    }
+
+    pub fn outer_args(&self) -> &[TypeArg] {
+        match self {
+            Type::Class { meta, .. } => meta.outer_args(),
+            _ => &[],
+        }
+    }
+
     pub fn class(id: ClassId, args: Vec<TypeArg>) -> Type {
         Type::Class {
             id,

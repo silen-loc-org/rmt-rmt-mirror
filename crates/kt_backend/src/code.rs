@@ -633,6 +633,9 @@ pub struct Code<'a> {
     /// The address of the argument of `println` being lowered, so that a `getOrDefault` of a Java map is
     /// checked under its text before it is unboxed (only there; a template reads it unchecked).
     pub(crate) println_call: usize,
+    /// The address of a generic call given as the receiver of an extension whose receiver is an erased `Array<out T>`
+    /// (`interleave(a, b).toList()`): its erased `Object[]` result is passed as it is, with no array cast.
+    pub(crate) erased_array_receiver: usize,
     /// The address of a template's single part being lowered (read without the platform check).
     pub(crate) template_part: usize,
     /// Whether the increment lowered next is a statement (its value is discarded): a postfix `count++`
@@ -794,6 +797,13 @@ pub struct Code<'a> {
     /// The descriptors of the values that an enclosing operation has pushed and not yet consumed, bottom
     /// first: an inline lambda call under them spills them while its body runs, as kotlinc does.
     pub(crate) operands: Vec<String>,
+    /// The descriptors of the receiver and of the arguments that a call has pushed and not yet consumed, bottom
+    /// first, for a `break` or `continue` inside one of them: it pops them down to its loop's depth first (derived
+    /// from kotlinc output, sweep `d12`: `out.add(x ?: continue)` is `aload_1; aload 4; dup; ifnonnull; pop; pop;
+    /// goto`, the second `pop` is the receiver). Unlike `operands`, it is read only by the jump.
+    pub(crate) jump_stack: Vec<String>,
+    /// The `jump_stack` depth when each loop began, by its key.
+    pub(crate) loop_jump_base: HashMap<u32, usize>,
     /// Whether an operator has its left operand on the stack while its right operand is lowered (the
     /// `Long` operators, which do not push `operands`); it keeps a call's line from moving before its
     /// first constant argument (`line_before_non_load`).
@@ -1300,6 +1310,16 @@ impl<'a> Code<'a> {
     /// the return of an inline expansion on the call's line again.
     pub fn line_again(&mut self, line: u32) {
         let label = self.here();
+        let mapped = self.map_line(line);
+        self.lines.push((label, mapped));
+    }
+
+    /// A line entry whose label no instruction visits, so that its offset is 0 (ASM writes an unvisited label's
+    /// offset as 0). kotlinc writes this for the call's line at the handler of a `try` whose body ends with a
+    /// `Nothing` call: the code after the `KotlinNothingValueException` is dead (derived from kotlinc output,
+    /// `runCatching<Nothing> { fail(..) }`, `line 4: 0` in the `main` line table).
+    pub(crate) fn line_unvisited(&mut self, line: u32) {
+        let label = self.new_label();
         let mapped = self.map_line(line);
         self.lines.push((label, mapped));
     }
@@ -2287,7 +2307,8 @@ impl<'a> Code<'a> {
     /// Removes the cast that ends the code so far, if there is one, and says whether it did.
     /// Drops the cast of an erased call result (`invoke` of a function value, `Object` returned)
     /// whose value is discarded: kotlinc casts a call's value only where it is used.
-    pub fn drop_discarded_result_cast(&mut self) {
+    /// Whether a cast was dropped.
+    pub fn drop_discarded_result_cast(&mut self) -> bool {
         let mut real = self
             .insns
             .iter()
@@ -2297,11 +2318,9 @@ impl<'a> Code<'a> {
         let (Some((_, Insn::Type(op::CHECKCAST, _))), Some((_, Insn::Method(_, _, _, called, _)))) =
             (real.next(), real.next())
         else {
-            return;
+            return false;
         };
-        if called.ends_with(")Ljava/lang/Object;") {
-            self.drop_checkcast();
-        }
+        called.ends_with(")Ljava/lang/Object;") && self.drop_checkcast()
     }
 
     /// Removes a trailing unboxing (`checkcast Number; invokevirtual Number.intValue()`), leaving
@@ -2993,6 +3012,7 @@ impl<'a> Code<'a> {
     pub fn set_loop(&mut self, key: u32, continue_label: usize, break_label: usize) {
         self.loops.insert(key, (continue_label, break_label));
         self.loop_depth.insert(key, self.try_frames.len());
+        self.loop_jump_base.insert(key, self.jump_stack.len());
     }
 
     /// Hides the line entry that was written last from the table, after the passes that use it.
@@ -5646,6 +5666,7 @@ fn expression_value<'a>(
     let erased_result = code.erased_result;
     code.call_discarded =
         std::mem::take(&mut code.statement_call) && matches!(expr, Expr::Call { .. });
+    let discarded_call = code.call_discarded;
     let saved_anchor = code.lambda_anchor;
     // The call's offset is its name's (`.joinToString(` of a chain), not its receiver's.
     if let Expr::Call { line, .. } = expr
@@ -5669,6 +5690,9 @@ fn expression_value<'a>(
     if let Expr::Call { function, .. } = expr
         && matches!(function.origin, Origin::Java)
         && pushed == OBJECT_DESCRIPTOR
+        // A discarded result is popped as its erased `Object`, with no cast (`putIfAbsent(k, v)` as a statement of
+        // `buildMap`, `d03`; derived from kotlinc output, probe `g1`: `invokeinterface Map.putIfAbsent; pop`).
+        && !discarded_call
         && {
             let ty = match expr.ty() {
                 Type::Flexible(lower, _) => *lower,
@@ -5780,6 +5804,7 @@ fn expression_value<'a>(
     if let Expr::Call { function, .. } = expr
         && !function.flags.inline
         && pushed.starts_with('[')
+        && code.erased_array_receiver != std::ptr::from_ref(expr) as usize
         && let Ok(wanted) = descriptor(&expr.ty())
         && wanted.starts_with('[')
         && wanted != pushed
@@ -5852,6 +5877,39 @@ fn expression_value<'a>(
         {
             code.insn(Insn::Type(op::CHECKCAST, id.internal_name()));
             return Ok(format!("L{};", id.internal_name()));
+        }
+        // A nullable value class of the module over a reference (`val single = onlyOne(listOf(b))`, `T?` with `T` =
+        // `Sku`) read from an erased `Object`: cast to its class, then unboxed null-safely to its underlying
+        // (`checkcast Sku; dup; ifnull; unbox-impl; goto; pop; aconst_null`), as kotlinc does; `println` takes the box
+        // as it is (derived from kotlinc output, probe `a8`, sweep `d01`).
+        if pushed == OBJECT_DESCRIPTOR
+            && code.println_call != std::ptr::from_ref(expr) as usize
+            && code.template_part != std::ptr::from_ref(expr) as usize
+            && matches!(expr, Expr::Call { .. })
+            && let Type::Class {
+                id, nullable: true, ..
+            } = &value_ty
+            && is_module_value_class(&value_ty)
+            && let Some(underlying) = value_class_underlying(id).filter(|u| u.starts_with('L'))
+        {
+            let null = code.new_label();
+            let end = code.new_label();
+            code.insn(Insn::Type(op::CHECKCAST, id.internal_name()));
+            code.op(op::DUP);
+            code.insn(Insn::Jump(op::IFNULL, null));
+            code.insn(Insn::Method(
+                op::INVOKEVIRTUAL,
+                id.internal_name(),
+                "unbox-impl".to_owned(),
+                format!("(){underlying}"),
+                false,
+            ));
+            code.insn(Insn::Jump(op::GOTO, end));
+            code.mark(null);
+            code.op(op::POP);
+            code.op(op::ACONST_NULL);
+            code.mark(end);
+            return Ok(underlying);
         }
         if (is_primitive_value_class(&value_ty) || reference_value_class)
             && erased_comparable
@@ -9238,12 +9296,14 @@ fn expression_inner<'a>(
         Expr::Break { loop_key, .. } => {
             let depth = code.loop_depth_of(*loop_key);
             let (_, end) = code.loop_labels(*loop_key)?;
+            pop_jump_stack(code, *loop_key);
             jump_out_of_try(code, facades, depth, end)?;
             Ok("V".to_owned())
         }
         Expr::Continue { loop_key, .. } => {
             let depth = code.loop_depth_of(*loop_key);
             let (next, _) = code.loop_labels(*loop_key)?;
+            pop_jump_stack(code, *loop_key);
             jump_out_of_try(code, facades, depth, next)?;
             Ok("V".to_owned())
         }
@@ -16189,7 +16249,6 @@ pub fn push_argument<'a>(
             Expr::Call {
                 function: callee, ..
             } => matches!(callee.origin, Origin::Java),
-            Expr::GetLocal { .. } => true,
             _ => false,
         }
     {
@@ -16253,9 +16312,15 @@ pub fn push_argument<'a>(
     });
     // A platform local given for a primitive parameter is pushed as its wrapper, so its `checkNotNull` reads the
     // slot (kotlinc: `aload; checkNotNull; aload; intValue`; derived from kotlinc output, row 15r35aq9).
+    // A platform local given to an erased type parameter (`adj[node]` of `Map<Int, _>.get(key: K)`) is passed as its
+    // wrapper too, with no unboxing and reboxing (derived from kotlinc output, probe `plat17g`: `aload_2` then `Map.get`).
     code.keep_platform_wrapper = matches!(value, Expr::GetLocal { .. })
         && function.params.get(index).is_some_and(|parameter| {
-            descriptor(&parameter.ty).is_ok_and(|d| !d.starts_with('L') && d != "V")
+            (descriptor(&parameter.ty).is_ok_and(|d| !d.starts_with('L') && d != "V"))
+                || match &parameter.ty {
+                    Type::Flexible(lower, _) => matches!(lower.as_ref(), Type::Param { .. }),
+                    other => matches!(other, Type::Param { .. }),
+                }
         });
     code.inline_value_sink = function
         .params
@@ -16537,6 +16602,7 @@ pub fn arguments_with_lines<'a>(
     }
     let mut mask = 0;
     let mut moved = false;
+    let jump_base = code.jump_stack.len();
     let after_inline = std::mem::take(&mut code.args_after_inline) && !function.flags.inline;
     for (index, argument) in args.iter().enumerate() {
         match argument {
@@ -16595,10 +16661,19 @@ pub fn arguments_with_lines<'a>(
                 }
             }
         }
-        if push_argument(code, facades, function, index, argument)? {
+        let defaulted = push_argument(code, facades, function, index, argument)?;
+        // A value argument stays on the stack under the next ones, at its parameter's type, so a `break` or
+        // `continue` in a later argument pops it (derived from kotlinc output, sweep `d12`).
+        if let (Argument::Value(_), Some(parameter)) = (argument, function.params.get(index))
+            && let Ok(descriptor) = descriptor(&parameter.ty)
+        {
+            code.jump_stack.push(descriptor);
+        }
+        if defaulted {
             mask |= 1 << index;
         }
     }
+    code.jump_stack.truncate(jump_base);
     code.current_call_line = saved_call_line;
     // Kotlin: compiler/ir/backend.jvm/codegen/src/org/jetbrains/kotlin/backend/jvm/codegen/ExpressionCodegen.kt:visitFunctionAccess
     // (the call's line is marked before the call instruction; without arguments it is new only
@@ -17010,6 +17085,15 @@ pub(crate) fn vararg_array<'a>(
         // The element type the call inferred (`CharSequence` for a `String` and a `StringBuilder`).
         if let Some(class) = value_class_element(inferred) {
             class
+        } else if let Type::Class {
+            id, nullable: true, ..
+        } = inferred
+            && is_module_value_class(inferred)
+        {
+            // A nullable value class of the module over a reference (`vararg items: T?` with `T` = `Name`) is
+            // a `Name` element, each non-null one boxed by `box-impl`; the underlying `String` array is wrong
+            // (derived from kotlinc output, probe `p4`, sweep `d24`).
+            format!("L{};", id.internal_name())
         } else {
             let wanted = nothing_as_void(descriptor(inferred)?);
             if wanted.starts_with('L') || wanted.starts_with('[') {
@@ -17242,7 +17326,19 @@ fn spread_array<'a>(
         code.object_spread = *spread;
         let pushed = expression(code, facades, value);
         code.object_spread = false;
-        pushed?;
+        let pushed = pushed?;
+        // A value (not a spread array) of a value class or a primitive is boxed before `add(Object)`, as the
+        // reference array path boxes it (`combine(*preset, Flag(0))` of `vararg flags: Any`: `constructor-impl`,
+        // then `box-impl`; derived from kotlinc output, probe `p1`, sweep `d24`).
+        if !*spread {
+            let reference_value_class = pushed.starts_with('L')
+                && pushed != element_descriptor
+                && matches!(value.ty(), Type::Class { ref id, nullable: false, .. }
+                    if value_class_underlying(id).as_deref() == Some(pushed.as_str()));
+            if !pushed.starts_with('L') || reference_value_class {
+                box_for(code, &pushed, &value.ty());
+            }
+        }
         code.insn(Insn::Method(
             op::INVOKEVIRTUAL,
             BUILDER.to_owned(),
@@ -19083,7 +19179,11 @@ fn new_instance<'a>(
     if private_access {
         // A private constructor called from another class goes through the constructor that the
         // owner holds for it, which takes the `DefaultConstructorMarker` after the parameters.
-        if mask != 0 {
+        // A constructor marked by a value class parameter with defaults is called through its public `$default`
+        // constructor, `(params, int mask, DefaultConstructorMarker)`, as the public path below does (derived from
+        // kotlinc output, probe row 15u42b `Box(Email, Int = 0)`: `Box(String, int, int, DefaultConstructorMarker)`
+        // with the default value, the mask and `null`). A private constructor without a marker is not lowered yet.
+        if mask != 0 && !marked {
             return Err(format!(
                 "{}: a private constructor with default arguments is not lowered yet",
                 constructor.name
@@ -19102,15 +19202,26 @@ fn new_instance<'a>(
         if after_inline && code.line_is_at_end() {
             code.lines.pop();
         }
+        if mask != 0 {
+            code.push_int(mask as i32);
+        }
         code.op(op::ACONST_NULL);
         if after_inline {
             code.line_again(call_line);
         }
+        let descriptor = if mask == 0 {
+            crate::access::marked_constructor(&target)
+        } else {
+            format!(
+                "{}I{MARKER_DESCRIPTOR})V",
+                &parameters[..parameters.len() - 1]
+            )
+        };
         code.insn(Insn::Method(
             op::INVOKESPECIAL,
             owner,
             "<init>".to_owned(),
-            crate::access::marked_constructor(&target),
+            descriptor,
             false,
         ));
         return self::descriptor(ty);
@@ -19352,7 +19463,11 @@ fn call_member<'a>(
     }
     code.args_after_inline =
         matches!(receiver, Expr::Call { function, .. } if function.flags.inline);
-    let mask = arguments_with_lines(code, facades, function, args, call_line, true, true)?;
+    // The receiver stays on the stack under the arguments, so a `break` or `continue` in them pops it.
+    code.jump_stack.push(pushed.clone());
+    let mask = arguments_with_lines(code, facades, function, args, call_line, true, true);
+    code.jump_stack.pop();
+    let mask = mask?;
     mark_after_inline_receiver(code, receiver, args, call_line);
     // The `invoke` of a class that implements a function type returns the boxed result.
     let boxed_invoke = function.name == "invoke"
@@ -20026,9 +20141,16 @@ fn call_static_extension<'a>(
     // A generic receiver of an erased one (`A.to`) is passed as the `Object` it is (`push_argument`).
     code.erased_argument =
         matches!(receiver_type, Type::Param { .. }) && wanted == OBJECT_DESCRIPTOR;
+    // kotlinc passes the erased `Object[]` of a generic call to an extension on `Array<out T>` (`toList`) without
+    // the cast to its array type (derived from kotlinc output, sweep `d15`: `interleave(..).toList()` has no
+    // `checkcast`).
+    if wanted == "[Ljava/lang/Object;" && matches!(receiver, Expr::Call { .. }) {
+        code.erased_array_receiver = std::ptr::from_ref(receiver) as usize;
+    }
     code.call_nesting += 1;
     let pushed = expression(code, facades, receiver);
     code.call_nesting -= 1;
+    code.erased_array_receiver = 0;
     if let Some(saved) = check_slots {
         code.free_temporaries(saved);
     }
@@ -20654,7 +20776,9 @@ fn println<'a>(
     let value_class = (is_primitive_value_class(&value.ty()) && !pushed.starts_with('L'))
         || module_class
         || is_non_null_result(&value.ty());
-    let pushed = if module_class && is_nullable(&value.ty()) {
+    // A nullable value class already read as its `Object` (an erased generic call, `println(onlyOne(xs))`) is the box
+    // already: kotlinc passes it as it is, with no null check (derived from kotlinc output, probe `a8`, sweep `d01`).
+    let pushed = if module_class && is_nullable(&value.ty()) && pushed != OBJECT_DESCRIPTOR {
         let null = code.new_label();
         let end = code.new_label();
         code.op(op::DUP);
@@ -21239,6 +21363,22 @@ fn copy_locals_from_store<'a>(
 
 /// A `break` or a `continue` to the loop at `depth` of `try_frames`: the `finally` blocks of the `try`s it
 /// leaves are copied before the jump, which ends at the label after it.
+/// Pops the values that calls have pushed inside the loop, down to its depth, before a `break` or `continue`
+/// jumps (kotlinc pops them too: `pop` for a one-word value, `pop2` for `Long` and `Double`).
+// Kotlin: derived from kotlinc output (sweep `d12`, `chain`: `pop; pop; goto` for `out.add(x ?: continue)`).
+fn pop_jump_stack(code: &mut Code<'_>, loop_key: u32) {
+    let base = code.loop_jump_base.get(&loop_key).copied().unwrap_or(0);
+    let pending = code.jump_stack.split_off(base.min(code.jump_stack.len()));
+    for descriptor in pending.iter().rev() {
+        code.op(if width(descriptor) == 2 {
+            op::POP2
+        } else {
+            op::POP
+        });
+    }
+    code.jump_stack.extend(pending);
+}
+
 fn jump_out_of_try<'a>(
     code: &mut Code<'a>,
     facades: &Module<'a>,
@@ -21681,7 +21821,7 @@ impl Code<'_> {
 
 /// A call of a function returning `Nothing` that is not an inlined body: kotlinc ends its path with a
 /// `KotlinNothingValueException` (see `nothing_value_exception`).
-fn ends_with_nothing_exception(body: &Expr<'_>) -> bool {
+pub(crate) fn ends_with_nothing_exception(body: &Expr<'_>) -> bool {
     matches!(body, Expr::Call { function, .. } if !(function.flags.inline && function.flags.body_class.is_some()))
         && is_nothing(&body.ty())
 }
@@ -21831,7 +21971,7 @@ fn elvis_right_value<'a>(
 
 /// The end of a path that a call of a function returning `Nothing` does not leave: kotlinc throws a
 /// `KotlinNothingValueException` after the call, as the code after it is unreachable.
-fn nothing_value_exception(code: &mut Code<'_>) {
+pub(crate) fn nothing_value_exception(code: &mut Code<'_>) {
     code.insn(Insn::Type(
         op::NEW,
         "kotlin/KotlinNothingValueException".to_owned(),
@@ -24346,7 +24486,7 @@ fn inline_lambda_increment(expr: &Expr<'_>) -> bool {
 }
 
 /// Drops a value that nothing uses: `pop`, or `pop2` for a long or double.
-fn discard<'a>(code: &mut Code<'a>, descriptor: &str) {
+pub(crate) fn discard<'a>(code: &mut Code<'a>, descriptor: &str) {
     match descriptor {
         "V" => {}
         "J" | "D" => code.op(op::POP2),
@@ -31574,6 +31714,35 @@ fn element_loop<'a>(
                 "()Ljava/lang/Object;".to_owned(),
                 false,
             ));
+        } else if !map
+            && !map_class
+            && let Type::Class {
+                id, nullable: true, ..
+            } = &element
+            && is_module_value_class(&element)
+            && value_class_underlying(id).is_some_and(|u| u.starts_with('L'))
+        {
+            // A nullable value class of the module over a reference (`for (x in l)` of `List<Key?>`) is cast to its
+            // class, then unboxed null-safely (`checkcast Key; dup; ifnull; unbox-impl; goto; pop; aconst_null`), as
+            // kotlinc does; the local is its underlying (derived from kotlinc output, sweep `s15u39e10i3`).
+            let underlying = value_class_underlying(id).unwrap_or_default();
+            let null = code.new_label();
+            let end = code.new_label();
+            code.insn(Insn::Type(op::CHECKCAST, id.internal_name()));
+            code.op(op::DUP);
+            code.insn(Insn::Jump(op::IFNULL, null));
+            code.insn(Insn::Method(
+                op::INVOKEVIRTUAL,
+                id.internal_name(),
+                "unbox-impl".to_owned(),
+                format!("(){underlying}"),
+                false,
+            ));
+            code.insn(Insn::Jump(op::GOTO, end));
+            code.mark(null);
+            code.op(op::POP);
+            code.op(op::ACONST_NULL);
+            code.mark(end);
         } else if !map && !map_class && unbox_value_class(code, &element)? {
             // A reference-underlying value class (`Key(val s: String)`) is read the same way: `checkcast Key;
             // unbox-impl()Ljava/lang/String;`, not `checkcast String` (derived from kotlinc output, fixture
@@ -35386,7 +35555,17 @@ fn array_constructor<'a>(
     if is_reference(&element) {
         // A primitive value is boxed into the reference element (`Integer.valueOf`).
         if !is_reference(&pushed) {
-            crate::lambda::box_value(code, &pushed);
+            // A value class element (`Array(3) { Flag(it) }` of `Array<Flag>`) is boxed by its `box-impl`, not by
+            // the wrapper of its underlying `int` (`Integer`, a `VerifyError`/`ArrayStoreException`; derived from
+            // kotlinc output, probe `p2`, sweep `d24`).
+            match array_element_type(ty) {
+                Some(element_ty) => {
+                    box_for(code, &pushed, &element_ty);
+                }
+                None => {
+                    crate::lambda::box_value(code, &pushed);
+                }
+            }
         }
     } else if pushed != element {
         return Err(format!(
@@ -35404,6 +35583,17 @@ fn array_constructor<'a>(
     code.load(&array, result);
     code.close_scope(scope, finish);
     Ok(array)
+}
+
+/// The element type of an `Array<T>` type (`Array<Flag>` gives `Flag`), if it is a class type argument.
+fn array_element_type(ty: &Type) -> Option<Type> {
+    match ty {
+        Type::Class { args, .. } => match args.first() {
+            Some(TypeArg::Type(_, element)) => Some(element.clone()),
+            _ => None,
+        },
+        _ => None,
+    }
 }
 
 /// The line the body of a lambda starts on: its first statement's line for a block (the block's own line is the

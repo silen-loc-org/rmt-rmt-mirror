@@ -10394,14 +10394,29 @@ fn constructor_default_method<'a>(
     for (slot, parameter_descriptor) in &slots {
         code.load(parameter_descriptor, *slot);
     }
+    // A class whose constructor is marked by a value class parameter (private, with a public constructor that takes
+    // the marker) calls that marked constructor with `null`, not the private one (derived from kotlinc output,
+    // probe row 15u42b `Box(Email, Int = 0)`: `Box(String, int, int, DefaultConstructorMarker)` calls
+    // `<init>(String, int, DefaultConstructorMarker)`).
+    let marked =
+        crate::mangle::constructor_marked(parameters.iter().map(|parameter| &parameter.ty));
+    let called_descriptor = if marked {
+        code.op(op::ACONST_NULL);
+        format!(
+            "({outer_descriptor}{}Lkotlin/jvm/internal/DefaultConstructorMarker;)V",
+            slots.iter().map(|(_, d)| d.as_str()).collect::<String>()
+        )
+    } else {
+        format!(
+            "({outer_descriptor}{})V",
+            slots.iter().map(|(_, d)| d.as_str()).collect::<String>()
+        )
+    };
     code.insn(Insn::Method(
         op::INVOKESPECIAL,
         class.to_owned(),
         "<init>".to_owned(),
-        format!(
-            "({outer_descriptor}{})V",
-            slots.iter().map(|(_, d)| d.as_str()).collect::<String>()
-        ),
+        called_descriptor,
         false,
     ));
     code.line(end_line);

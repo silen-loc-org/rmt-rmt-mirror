@@ -168,12 +168,28 @@ fn hierarchy_of(
                 let Some(class) = session.class(id)? else {
                     continue;
                 };
-                let map: HashMap<TypeParamId, TypeArg> = class
+                let mut map: HashMap<TypeParamId, TypeArg> = class
                     .type_params
                     .iter()
                     .copied()
                     .zip(args.iter().cloned())
                     .collect();
+                // An inner class's supertypes and members mention the outer class's type parameters: they
+                // take the outer type arguments of the type (`Bst<Int>.Cursor`, `Iterator<T>` is `Iterator<Int>`).
+                if class.is_inner
+                    && !current.outer_args().is_empty()
+                    && let Some((outer_relative, _)) = id.relative.rsplit_once('.')
+                    && let Some(outer) =
+                        session.class(&ClassId::new(id.package.clone(), outer_relative))?
+                {
+                    map.extend(
+                        outer
+                            .type_params
+                            .iter()
+                            .copied()
+                            .zip(current.outer_args().iter().cloned()),
+                    );
+                }
                 let java_class = id.internal_name().starts_with("java/");
                 if java_view || !java_class {
                     for supertype in &class.supertypes {

@@ -786,12 +786,12 @@ pub fn inlined_class<'a>(
                 }
                 // The lambda's field, invoked in place: `this.$keySelector.invoke(element)`.
                 (Insn::Var(op::ALOAD, 0), Some(Insn::Field(op::GETFIELD, _, field, _)), _)
-                    if *field == lambda_field && invoke_arguments(insns, index + 2).is_some() =>
+                    if *field == lambda_field && lambda_arguments(insns, index + 2).is_some() =>
                 {
-                    let (arguments, invoke) =
-                        invoke_arguments(insns, index + 2).ok_or_else(|| {
-                            format!("{}: a lambda call is not lowered yet", class.library)
-                        })?;
+                    let (loads, invoke) = lambda_arguments(insns, index + 2).ok_or_else(|| {
+                        format!("{}: a lambda call is not lowered yet", class.library)
+                    })?;
+                    let arguments: Vec<u32> = loads.iter().map(|(_, slot)| *slot).collect();
                     // The unused reference parameters of the lambda are not loaded (derived from kotlinc output).
                     let elided = unused_reference_parameters(
                         &class.lambda,
@@ -799,12 +799,12 @@ pub fn inlined_class<'a>(
                         method,
                         &arguments,
                     )?;
-                    for (position, argument) in arguments.iter().enumerate() {
+                    for (position, (opcode, argument)) in loads.iter().enumerate() {
                         if elided.get(position).copied().unwrap_or(false) {
                             continue;
                         }
                         code.insn(Insn::Var(
-                            op::ALOAD,
+                            *opcode,
                             copy_slot(&slots, parameter_slots, *argument as i32)?,
                         ));
                     }
@@ -893,11 +893,11 @@ pub fn inlined_class<'a>(
                     index += 1
                 }
                 (Insn::Var(op::ALOAD, slot), _, _) if lambda_locals.contains(&(*slot as u32)) => {
-                    match invoke_arguments(insns, index + 1) {
-                        Some((arguments, invoke)) => {
-                            for argument in &arguments {
+                    match lambda_arguments(insns, index + 1) {
+                        Some((loads, invoke)) => {
+                            for (opcode, argument) in &loads {
                                 code.insn(Insn::Var(
-                                    op::ALOAD,
+                                    *opcode,
                                     copy_slot(&slots, parameter_slots, *argument as i32)?,
                                 ));
                             }
@@ -921,7 +921,9 @@ pub fn inlined_class<'a>(
                                     expected: None,
                                     alias: None,
                                     box_in_scope: true,
-                                    erased_return: false,
+                                    erased_return: loads
+                                        .iter()
+                                        .any(|(opcode, _)| *opcode != op::ALOAD),
                                     accumulator: false,
                                     call_line: None,
                                     fake_line: None,
@@ -991,9 +993,16 @@ pub fn inlined_class<'a>(
                     index += 1;
                 }
                 (Insn::Method(opcode, owner, name, descriptor, interface), _, _) => {
+                    // A call of the library class's own method (the bridge `keyOf(Object)` calls `keyOf(char)`) is a
+                    // call of the copy's method, as kotlinc's copy has it (derived from kotlinc output, probe `c1`).
+                    let owner = if *owner == class.library && *opcode == op::INVOKEVIRTUAL {
+                        class.name.clone()
+                    } else {
+                        owner.clone()
+                    };
                     code.insn(Insn::Method(
                         *opcode,
-                        owner.clone(),
+                        owner,
                         name.clone(),
                         descriptor.clone(),
                         *interface,
@@ -1097,6 +1106,64 @@ pub fn inlined_class<'a>(
 
 /// The arguments of a call of a lambda's `invoke` at `start`: the slots that its loads push, and the
 /// index of the call. A call of the `FunctionN` interface takes `N` loads.
+/// The arguments of a lambda's `invoke` at `start` as loads (opcode, slot), and the index of the call. Either the
+/// loads of the reference arguments, or one primitive load that the library boxes with `valueOf` before the call
+/// (`keyOf(char)` of `CharSequence.groupingBy`: `iload_1; Character.valueOf; invoke`). The inlined lambda takes the
+/// primitive itself, as kotlinc's copy does (derived from kotlinc output, probe `c1`), so the box is left out.
+fn lambda_arguments(insns: &[Insn], start: usize) -> Option<(Vec<(i32, u32)>, usize)> {
+    if let Some((arguments, invoke)) = invoke_arguments(insns, start) {
+        return Some((
+            arguments
+                .into_iter()
+                .map(|slot| (op::ALOAD, slot))
+                .collect(),
+            invoke,
+        ));
+    }
+    let Some(Insn::Var(opcode @ (op::ILOAD | op::LLOAD | op::FLOAD | op::DLOAD), slot)) =
+        insns.get(start)
+    else {
+        return None;
+    };
+    let Some(Insn::Method(op::INVOKESTATIC, owner, name, descriptor, _)) = insns.get(start + 1)
+    else {
+        return None;
+    };
+    let wrapper = matches!(
+        owner.as_str(),
+        "java/lang/Character"
+            | "java/lang/Integer"
+            | "java/lang/Long"
+            | "java/lang/Double"
+            | "java/lang/Float"
+            | "java/lang/Boolean"
+            | "java/lang/Byte"
+            | "java/lang/Short"
+    );
+    let primitive = match descriptor.as_str() {
+        "(C)Ljava/lang/Character;"
+        | "(Z)Ljava/lang/Boolean;"
+        | "(B)Ljava/lang/Byte;"
+        | "(S)Ljava/lang/Short;"
+        | "(I)Ljava/lang/Integer;" => op::ILOAD,
+        "(J)Ljava/lang/Long;" => op::LLOAD,
+        "(F)Ljava/lang/Float;" => op::FLOAD,
+        "(D)Ljava/lang/Double;" => op::DLOAD,
+        _ => return None,
+    };
+    if !wrapper || name != "valueOf" || primitive != *opcode {
+        return None;
+    }
+    match insns.get(start + 2) {
+        Some(Insn::Method(op::INVOKEINTERFACE, owner, name, _, _))
+            if name == "invoke" && owner == "kotlin/jvm/functions/Function1" =>
+        {
+            Some((vec![(*opcode, *slot as u32)], start + 2))
+        }
+        _ => None,
+    }
+}
+
 fn invoke_arguments(insns: &[Insn], start: usize) -> Option<(Vec<u32>, usize)> {
     let mut arguments = Vec::new();
     let mut at = start;
@@ -1415,8 +1482,15 @@ fn substitute_signature(signature: &str, arguments: &[(String, Type)]) -> Result
             let name: String = chars[index + 1..end].iter().collect();
             match arguments.iter().find(|(parameter, _)| *parameter == name) {
                 Some((_, ty)) => {
-                    // A primitive type argument is its wrapper class in a generic signature.
-                    let descriptor = crate::lambda::boxed(&crate::code::descriptor(ty)?);
+                    // A primitive type argument is its wrapper class in a generic signature, and a value class of
+                    // the module is its own class (`Grouping<Word, Word>` of `groupingBy` over `List<Word>`, derived
+                    // from kotlinc output, sweep `d17`), not its underlying type.
+                    let descriptor = match ty {
+                        Type::Class { id, .. } if crate::code::is_any_value_class(ty) => {
+                            format!("L{};", id.internal_name())
+                        }
+                        _ => crate::lambda::boxed(&crate::code::descriptor(ty)?),
+                    };
                     // An array is its descriptor in a signature (`ObservableProperty<[I>` for an `IntArray`,
                     // derived from kotlinc output, fixture `valtypes15r44a1a2b`).
                     if !descriptor.starts_with('[')
@@ -3888,19 +3962,34 @@ pub fn expand<'a>(
             _ => None,
         }));
         let mentions_any = mentioned.iter().any(mentions_module_value_class);
-        // `filterIsInstance` over an `Array` is BAD (a `VerifyError` in `main`, sweep `d24`): only a `List` is lifted
-        // (row 15u39e10i2).
-        let array_filter = function.name == "filterIsInstance"
-            && mentioned.iter().any(
-                |ty| matches!(ty, Type::Class { id, .. } if id.internal_name() == "kotlin/Array"),
+        // `filterIsInstance` is lowered over a `List`, `MutableList`, `Iterable` and `Array` receiver (row 15u39e10i2,
+        // 15u39e10i6); a `Set` or `Collection` receiver is not (row 15u39e10i6).
+        let lowered_receiver = receiver.is_some_and(|r| {
+            matches!(r.ty(), Type::Class { id, .. }
+                if matches!(id.internal_name().as_str(),
+                    "kotlin/collections/List" | "kotlin/collections/MutableList" | "kotlin/collections/Iterable" | "kotlin/Array"))
+        });
+        if mentions_any && function.name == "filterIsInstance" && !lowered_receiver {
+            return Err(
+                "filterIsInstance: over a Set or Collection receiver of a value class of the module is not lowered yet (row 15u39e10i6)"
+                    .to_owned(),
             );
+        }
+        // `groupingBy` over a nullable value class (`List<Word?>`) is refused: the copy's `keyOf` boxes a `null`
+        // element (`Word.box-impl(null)`, a NullPointerException in `hashCode`; sweep `d17`, row 15u39e10a2b1k).
+        let nullable_key =
+            function.name == "groupingBy" && mentioned.iter().any(mentions_nullable_value_class);
+        if nullable_key {
+            return Err(format!(
+                "{}: a nullable value class of the module given to an inline library call is not boxed yet (row 15u39e10a2b1k)",
+                function.name
+            ));
+        }
         if mentions_any
-            && (array_filter
-                || !(mentioned.iter().all(lifted_position)
-                    && lifted_function(function.name.as_str())))
+            && !(mentioned.iter().all(lifted_position) && lifted_function(function.name.as_str()))
         {
             return Err(format!(
-                "{}: an inline library call over a value class of the module is not boxed yet (row 15u39e10i, 15u39e10a2b1)",
+                "{}: an inline library call over a value class of the module is not boxed yet (row 15u39e10i, 15u39e10a2b1, 15u39e10a2b1g)",
                 function.name
             ));
         }
@@ -3933,18 +4022,23 @@ pub fn expand<'a>(
 /// output. A function that is not listed is refused, as are shapes outside `lifted_position`.
 const LIFTED_FUNCTIONS: &[&str] = &[
     "buildList",
+    "buildMap",
+    "filterValues",
     "compareBy",
     "count",
     "listOf",
     "maxBy",
+    "associate",
     "associateBy",
     "filter",
     "find",
     "firstOrNull",
     "forEach",
+    "filterIsInstance",
     "fold",
     "getOrElse",
     "getOrPut",
+    "groupingBy",
     "groupBy",
     "ifEmpty",
     "let",
@@ -3981,6 +4075,23 @@ fn lifted_function(name: &str) -> bool {
 /// Whether a type is one the lowered library shapes take: a value class of the module itself, or a collection
 /// (`List`, `Iterable`, `Set`, `Collection`, `Array`, `Result`) whose arguments are such types or do not mention a
 /// value class. A value class inside another class (`IndexedValue<Sku>`, `Pair<Sku, _>`) is refused.
+/// Whether a type is or mentions a nullable value class of the module (`Word?`, `List<Word?>`).
+fn mentions_nullable_value_class(ty: &Type) -> bool {
+    match ty {
+        Type::Class { nullable, args, .. } => {
+            (*nullable && code::is_any_value_class(ty))
+                || args.iter().any(|arg| match arg {
+                    kt_front::types::TypeArg::Type(_, inner) => {
+                        mentions_nullable_value_class(inner)
+                    }
+                    kt_front::types::TypeArg::Star => false,
+                })
+        }
+        Type::Flexible(lower, _) => mentions_nullable_value_class(lower),
+        _ => false,
+    }
+}
+
 fn lifted_position(ty: &Type) -> bool {
     if !mentions_module_value_class(ty) {
         return true;
@@ -4006,13 +4117,14 @@ fn lifted_position(ty: &Type) -> bool {
                     | "kotlin/collections/MutableSet"
                     | "kotlin/Array"
                     | "kotlin/Result"
+                    | "kotlin/collections/Grouping"
                     | "kotlin/collections/Map"
                     | "kotlin/collections/MutableMap"
                     | "java/util/LinkedHashMap"
                     | "java/util/HashMap"
             ) || (matches!(
                 internal.as_str(),
-                "kotlin/Pair"
+                "kotlin/Pair" | "kotlin/Triple"
                     | "java/util/Map$Entry"
                     | "kotlin/collections/Map$Entry"
                     | "kotlin/collections/MutableMap$MutableEntry"
@@ -5713,7 +5825,9 @@ fn expand_call<'a>(
                 // an error, not wrong bytes (row 15r35aq9).
                 let pushed = match code::descriptor(&types[index]) {
                     Ok(wanted)
+                        // A primitive only: a platform array (`int[]!` of `Arrays.copyOfRange`) is not unboxed.
                         if !wanted.starts_with('L')
+                            && !wanted.starts_with('[')
                             && pushed == crate::lambda::boxed(&wanted)
                             && matches!(value.ty(), kt_front::types::Type::Flexible(..)) =>
                     {
@@ -6531,7 +6645,19 @@ fn expand_call<'a>(
                 index += 1;
                 continue;
             }
-            dead_after_lambda = false;
+            // The end label of a `try` whose body is dead keeps the code dead, and so does the `goto` after it: kotlinc
+            // writes neither (derived from kotlinc output, `runCatching<Nothing>`: the library's `goto` past its handler).
+            let try_end_goto = matches!(insn, Insn::Label(label)
+                    if library.code.handlers.iter().any(|handler| handler.end == *label))
+                && matches!(
+                    insns[index + 1..]
+                        .iter()
+                        .find(|next| !matches!(next, Insn::Label(_))),
+                    Some(Insn::Jump(op::GOTO, _))
+                );
+            if !try_end_goto {
+                dead_after_lambda = false;
+            }
         }
         if let Insn::Label(label) = insn {
             // The lambda's own end `nop` is written before the library's label that follows it, so the
@@ -7063,10 +7189,14 @@ fn expand_call<'a>(
             }
             // A lambda that throws has no value, and the code after its `invoke` is dead, which kotlinc does not write.
             dead_after_lambda = diverges;
+            // A lambda ending in a `Nothing` call is followed by `KotlinNothingValueException` (see `lambda_ends_with_nothing`).
+            let after_nothing = lambda_ends_with_nothing(&lambda);
             last_virt = None;
             index += 1 + consumed;
             after_lambda = true;
-            lambda_since_line = !diverges;
+            // After a `Nothing` call's `KotlinNothingValueException` the call's line is written again at the next label
+            // (derived from kotlinc output, `runCatching<Nothing>`: `line 4` at the handler).
+            lambda_since_line = !diverges || after_nothing;
             // A value that the lambda boxed (`Boolean.valueOf` as the erasure of `groupBy`'s `K`) is on
             // the stack as an object: it is stored as the box, and `remove_boxed_locals` unboxes it when
             // every load does (`Insn::Method` `valueOf` at the lambda's end, derived from kotlinc output).
@@ -7104,7 +7234,11 @@ fn expand_call<'a>(
                         matches!(insn, Insn::Label(label) if inline_only_lines.contains(label))
                     }))
             {
-                code.line_again(call_line);
+                if after_nothing {
+                    code.line_unvisited(call_line);
+                } else {
+                    code.line_again(call_line);
+                }
                 lambda_since_line = false;
                 line_after_lambda_written = true;
             }
@@ -8771,6 +8905,18 @@ fn lambda_diverges(lambda: &Lambda<'_>) -> bool {
     code::is_nothing(&lambda.body.ty())
 }
 
+/// Whether a lambda's body ends with a call of a function returning `Nothing` (`{ fail("always") }`), which kotlinc
+/// follows with `KotlinNothingValueException` (see `code::nothing_value_exception`).
+fn lambda_ends_with_nothing(lambda: &Lambda<'_>) -> bool {
+    lambda_diverges(lambda)
+        && match &*lambda.body {
+            Expr::Block { statements, .. } => {
+                matches!(statements.last(), Some(Statement::Expr(last)) if code::ends_with_nothing_exception(last))
+            }
+            body => code::ends_with_nothing_exception(body),
+        }
+}
+
 /// The virtual lines of a library expansion: each run of consecutive source lines of the library's
 /// file that its code uses gets consecutive virtual lines, from the file's next free line. Returns
 /// the virtual line of each line of the class's line table, and the virtual line of each source line.
@@ -9547,7 +9693,16 @@ fn inline_lambda_body<'a>(
     }
     code.receiver = outer_receiver;
     let pushed = pushed?;
-    let pushed = if diverges && pushed == "V" {
+    // A body that is a call of a function returning `Nothing` (`fail("always")`) is discarded and followed by kotlinc's
+    // `KotlinNothingValueException`, which ends the path, so the code after the inlined call is dead (derived from
+    // kotlinc output, sweep `d12` line 63: `runCatching<Nothing> { fail(..) }` is `invokestatic fail; pop; new
+    // KotlinNothingValueException; dup; invokespecial; athrow`, then the handler).
+    let nothing_body = lambda_ends_with_nothing(lambda);
+    if nothing_body {
+        code::discard(code, &pushed);
+        code::nothing_value_exception(code);
+    }
+    let pushed = if diverges && (pushed == "V" || nothing_body) {
         result.clone()
     } else {
         pushed
@@ -10331,6 +10486,15 @@ fn lambda_body_value<'a>(
                 && code.drop_unbox()
             {
                 code.drop_discarded_result_cast();
+                Ok("Ljava/lang/Object;".to_owned())
+            // A member call of a generic container that ends a `Unit` lambda (`put(k, v)` of `buildMap` over a value
+            // class value): its erased `Object` is popped, and kotlinc does not cast it to the value class
+            // (derived from kotlinc output, probe `e1`; the statement form is `code.rs`, `statement_after`).
+            } else if is_unit_result(lambda)
+                && matches!(value, Expr::Call { function, .. } if !function.flags.inline)
+                && pushed.starts_with('L')
+                && code.drop_discarded_result_cast()
+            {
                 Ok("Ljava/lang/Object;".to_owned())
             } else {
                 Ok(pushed)
